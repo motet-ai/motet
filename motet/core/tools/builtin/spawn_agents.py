@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-04
 
 Description:
     Parallel sub-agent fan-out as an ordinary tool.
 
     The calling loop names concrete work items; each becomes one sub-agent
-    running on its own Celery worker via the ``agent_loop`` command. Children write
+    running on its own Taskiq worker via the ``agent_loop`` command. Children write
     tokens and thinking to the parent task stream with ``{parent}.spawn-N``
     as ``agent_id``. Each child is claimed and registered at mint, and the
     spawn instruction is persisted as that conversation's first user
@@ -22,7 +22,7 @@ Description:
     to fan out again or act on what came back.
 
 Dependencies:
-    - agent_loop / AgentData: the sub-agent entry point; one Celery task per task item
+    - agent_loop / AgentData: the sub-agent entry point; one worker task per task item
       so workers actually overlap
     - MotetContext.join: parallel dispatch and fan-in
     - motet.core.conversations.children: the child-conversation lifecycle
@@ -750,6 +750,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
         )
 
         registry_agent, surface_id = parent_registry_scope(motet, parent_agent_id)
+        command_id = str(getattr(motet, "command_id", None) or "").strip()
         for index, task in enumerate(tasks):
             children_by_index.append(
                 create_child_conversation(
@@ -765,6 +766,9 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
                         "tools": list(allowed_by_task[index]),
                         "tool_filter_metadata": child_filters[index],
                     },
+                    # Replay-stable mint: the same tool_execution command_id
+                    # plus task index is reused on every journal re-entry.
+                    owner_id=f"{command_id}:{index}" if command_id else None,
                 )
             )
     else:
@@ -860,7 +864,13 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             calls.append((agent_loop, child_data))
 
     try:
-        results = motet.join(calls, fail_fast=False)
+        from motet.core.reasoning.react.suspend_policy import suspend_turn_waits
+
+        # When the hosting tool_execution is resumable and the flag is on,
+        # release this slot for the child agent_loop barrier (no gather slice).
+        results = motet.join(
+            calls, fail_fast=False, suspend=suspend_turn_waits(motet)
+        )
     except GatherExecutionError as exc:
         # fail_fast=False stops gather from *cancelling* the siblings, but join
         # still raises when any child fails. The successful branches are on

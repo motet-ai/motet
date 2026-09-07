@@ -8,7 +8,7 @@ Author: Matt Chisholm <matt@motet.dev>
 Last Modified: 2026-08-14
 
 Description:
-    Lane C coverage for ``/api/v1/chat/ws`` against real Celery workers.
+    Lane C coverage for ``/api/v1/chat/ws`` against real Taskiq workers.
     Native HTTP SSE lives in ``test_sse_streaming.py``; this file only
     covers the WebSocket seam.
 
@@ -46,8 +46,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless a Celery worker is ready."""
+def _workers(ready_workers):
+    """Skip unless a Taskiq worker is ready."""
 
 
 def test_ws_chat_echoes_prompt_from_worker(native_chat_app) -> None:

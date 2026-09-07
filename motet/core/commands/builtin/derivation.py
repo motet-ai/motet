@@ -54,8 +54,7 @@ Usage:
     result = asyncio.to_thread(global_invoker.execute_command, image_cmd)
 
 Notes:
-    - This is a hard cutover from direct Celery tasks; derivation is executed via the
-      distributed command system for reuse and consistent routing/observability.
+    - Derivation runs as a distributed command for reuse and consistent routing/observability.
 """
 
 from typing import Any, Dict, List

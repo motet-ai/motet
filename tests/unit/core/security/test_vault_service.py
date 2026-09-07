@@ -608,8 +608,13 @@ class TestVaultClient:
         """Test credential retrieval from cache."""
         credential_data = {"api_key": "test-key"}
         
-        # Store in cache first
-        cache_key = vault_client._make_cache_key(command_context.principal_id, "test_credential")
+        # Store in cache first (key is scoped by tenant/motet from the context)
+        cache_key = vault_client._make_cache_key(
+            command_context.principal_id,
+            "test_credential",
+            tenant_id=command_context.tenant_id,
+            motet_id=command_context.motet_id,
+        )
         vault_client._store_in_cache(cache_key, credential_data)
         
         result = vault_client.get_credential(
@@ -621,6 +626,41 @@ class TestVaultClient:
         # Should not call vault service
         assert not vault_client.vault_service.retrieve_credential.called
     
+    def test_local_cache_does_not_leak_across_tenants(self, vault_client):
+        """Same principal in two tenants must not share local cache entries."""
+        ctx_a = CommandContext(task_id="t1", principal_id="admin", tenant_id="tenant_a")
+        ctx_b = CommandContext(task_id="t2", principal_id="admin", tenant_id="tenant_b")
+
+        vault_client.vault_service.retrieve_credential = Mock(
+            return_value=CredentialAccessResponse(
+                success=True, credential_data={"api_key": "TENANT-A-KEY"}
+            )
+        )
+        got_a = vault_client.get_credential("openai_api_key", ctx_a)
+        assert got_a == {"api_key": "TENANT-A-KEY"}
+
+        # Tenant B within TTL: must go to the vault service, not the local cache
+        vault_client.vault_service.retrieve_credential = Mock(
+            return_value=CredentialAccessResponse(
+                success=True, credential_data={"api_key": "TENANT-B-KEY"}
+            )
+        )
+        got_b = vault_client.get_credential("openai_api_key", ctx_b)
+        assert got_b == {"api_key": "TENANT-B-KEY"}
+        assert vault_client.vault_service.retrieve_credential.called
+
+        # Same tenant again is a local cache hit
+        vault_client.vault_service.retrieve_credential = Mock(
+            side_effect=AssertionError("should be served from local cache")
+        )
+        assert vault_client.get_credential("openai_api_key", ctx_a) == {
+            "api_key": "TENANT-A-KEY"
+        }
+
+        # Eviction drops every tenant variant for the principal + key
+        removed = vault_client.clear_cached_credential("admin", "openai_api_key")
+        assert removed == 2
+
     def test_get_credential_retry_logic(self, vault_client, command_context):
         """Test retry logic for credential retrieval."""
         with patch.object(vault_client.vault_service, 'retrieve_credential') as mock_retrieve:
@@ -694,17 +734,19 @@ class TestVaultClient:
     
     def test_clear_cache(self, vault_client):
         """Test cache clearing."""
-        # Add some test data to cache
-        vault_client._local_cache["principal1:cred1"] = {"data": "test1"}
-        vault_client._local_cache["principal2:cred2"] = {"data": "test2"}
-        vault_client._cache_timestamps["principal1:cred1"] = 1234567890
-        vault_client._cache_timestamps["principal2:cred2"] = 1234567890
+        # Add some test data to cache (keys are (principal, tenant, motet, credential_key))
+        key1 = ("principal1", "tenant_a", "default", "cred1")
+        key2 = ("principal2", "tenant_a", "default", "cred2")
+        vault_client._local_cache[key1] = {"data": "test1"}
+        vault_client._local_cache[key2] = {"data": "test2"}
+        vault_client._cache_timestamps[key1] = 1234567890
+        vault_client._cache_timestamps[key2] = 1234567890
         
         # Clear cache for specific principal
         vault_client.clear_cache("principal1")
         
-        assert "principal1:cred1" not in vault_client._local_cache
-        assert "principal2:cred2" in vault_client._local_cache
+        assert key1 not in vault_client._local_cache
+        assert key2 in vault_client._local_cache
         
         # Clear entire cache
         vault_client.clear_cache()

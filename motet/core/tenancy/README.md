@@ -30,7 +30,7 @@ Client id for `get_sync_redis_client`: `tenant_registry`.
 - **Not** `ScopedRegistry` (in-process visibility grants)
 - **Not** bundle content catalogs (`bundle:{id}:catalog`)
 
-Tenant ids `motet`, `imf`, and other shared first segments (`celery`,
-`worker`, `lock`, …) are reserved. Those prefixes are the shared control plane
+Tenant ids `motet`, `imf`, and other shared first segments (`worker`,
+`lock`, …) are reserved. Those prefixes are the shared control plane
 (`motet:events:…`) and an ElastiCache glob `~motet:*` would match them.
 `motet-global` is allowed (different first segment).

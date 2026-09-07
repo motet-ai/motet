@@ -5,11 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-16
+Last Modified: 2026-09-05
 
 Description:
     Unit tests for envelope-encrypted Redis memory hashes, including decrypt
-    AAD fallback after tenant-prefix RENAME and keep-on-decrypt-failure.
+    AAD fallback after tenant-prefix RENAME, keep-on-decrypt-failure, the
+    portal Redis facade wrap, and batched list decrypt.
 
 Dependencies:
     - motet.core.memory.redis_store
@@ -23,6 +24,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict
 
+from motet.core.distributed.redis_manager import PortalRedisClient
 from motet.core.memory.redis_store import RedisStore
 from motet.core.types import MemoryItem
 
@@ -70,6 +72,11 @@ class FakeRedis:
     def delete(self, *keys: str) -> None:
         for key in keys:
             self.hashes.pop(key, None)
+
+    def zrem(self, key: str, member: str) -> None:
+        bucket = self.sorted_sets.get(key)
+        if bucket is not None:
+            bucket.pop(member, None)
 
 
 def _memory_item() -> MemoryItem:
@@ -133,4 +140,55 @@ def test_get_keeps_ciphertext_when_decrypt_fails() -> None:
     assert store.get(item.id) is None
     assert key in redis.hashes
     assert "_envelope" in redis.hashes[key]
+
+
+def test_redis_store_wraps_injected_client_in_portal_facade() -> None:
+    redis = FakeRedis()
+    store = RedisStore(redis_client=redis, motet_id="prod", tenant_id="tenant-a")
+    assert isinstance(store._r, PortalRedisClient)
+    scoped = RedisStore(
+        redis_client=store._r,
+        motet_id="prod",
+        tenant_id="tenant-b",
+        encryption_service=DummyEncryptionService(),
+    )
+    assert scoped._r is store._r
+
+
+def test_list_decrypts_fetched_hashes_in_one_offload(monkeypatch) -> None:
+    redis = FakeRedis()
+    store = RedisStore(redis_client=redis, motet_id="prod", tenant_id="tenant-a")
+    store._encryption_service = DummyEncryptionService()
+
+    now = datetime.now(timezone.utc)
+    for index, name in enumerate(("one", "two", "three")):
+        store.upsert(
+            MemoryItem(
+                id=f"mem-{name}",
+                type="note",
+                content=name,
+                tags=["wm"],
+                tenant_id="tenant-a",
+                motet_id="prod",
+                conversation_id="conv-batch",
+                created_at=now.replace(microsecond=index),
+            )
+        )
+
+    hops: list[str] = []
+    original = store._items_from_hash_rows
+
+    def _spy(rows, *, tag=None, types=None):
+        hops.append("decrypt_batch")
+        return original(rows, tag=tag, types=types)
+
+    monkeypatch.setattr(store, "_items_from_hash_rows", _spy)
+
+    loaded = store.by_conversation("conv-batch", limit=10)
+    assert [item.content for item in loaded] == ["three", "two", "one"]
+    assert hops == ["decrypt_batch"]
+
+    tagged = store.search_by_tag("wm")
+    assert {item.id for item in tagged} == {"mem-one", "mem-two", "mem-three"}
+    assert hops == ["decrypt_batch", "decrypt_batch"]
 

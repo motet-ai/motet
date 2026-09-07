@@ -63,7 +63,7 @@ The portable index uses vector search plus TAG/NUMERIC metadata filters. `conten
 
 ## Hybrid Retrieval
 
-Retrieval uses application-layer hybrid fusion by default. The retriever over-fetches vector candidates from Valkey Search, performs a bounded scoped scan of chunk HASHes for keyword/phrase scoring, then merges candidates with weighted vector and lexical scores. This preserves keyword-sensitive retrieval without requiring native Valkey/RediSearch `TEXT` support.
+Retrieval uses application-layer hybrid fusion by default. The retriever over-fetches vector candidates from Valkey Search, performs a bounded scoped scan of chunk HASHes for keyword/phrase scoring, then merges candidates with weighted vector and lexical scores. This preserves keyword-sensitive retrieval without requiring native Valkey/RediSearch `TEXT` support. All Valkey I/O (`FT.SEARCH`, `SCAN`, `HGETALL`, index create/drop, chunk `HSET`/`EXPIREAT`, deletes) uses `portal_redis_call`.
 
 ## Position-Ordered Retrieval
 
@@ -71,4 +71,4 @@ When the retrieval plan sets `position_ordered=True` (artifact-scoped retrieval 
 
 ## Fallback Behavior
 
-`RagContextProvider` is no-op unless `artifact_rag_enabled` is true. Supersession of inline attachment text is budget-gated: full derived text that fits the configured token budget is kept and retrieval is skipped (`full_text_in_budget`); signal-free queries over a single this-turn attachment also skip retrieval (`signal_free_single_attachment`). When retrieval does run and hits, chunks replace the oversized inline text; if retrieval has no hits or errors, the existing full-document injection remains as fallback.
+`RagContextProvider` is no-op unless `artifact_rag_enabled` is true. Conversation-scoped retrieve requires a conversation id; the provider skips before `core.rag_retrieve_context` when the turn has none (`rag_context_skipped=conversation_id_missing`). The retrieve command still fail-closes if conversation scope is invoked without an id. Supersession of inline attachment text is budget-gated: full derived text that fits the configured token budget is kept and retrieval is skipped (`full_text_in_budget`); signal-free queries over a single this-turn attachment also skip retrieval (`signal_free_single_attachment`). When retrieval does run and hits, chunks replace the oversized inline text; if retrieval has no hits or errors, the existing full-document injection remains as fallback.

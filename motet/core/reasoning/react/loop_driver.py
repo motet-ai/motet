@@ -10,7 +10,7 @@ Last Modified: 2026-08-24
 Description:
     In-process driver for the agentic ReAct loop. ``agentic_loop`` is
     one iteration of glue (model call, tools, observation) and is **not** a
-    Celery command. ``run_agentic_loop`` calls that body on the current worker
+    queued worker command. ``run_agentic_loop`` calls that body on the current worker
     until a terminal result. Model inference, tool execution, and workflows
     remain distributed via ``motet.do``.
 
@@ -42,7 +42,7 @@ Usage:
 
 Notes:
     - Not a MotetContext primitive. Only the agentic loop uses this driver.
-    - Continuation is an in-memory ``AgenticLoopData`` (no Celery result hop).
+    - Continuation is an in-memory ``AgenticLoopData`` (no extra worker hop).
     - ``stamp_agentic_loop_iteration`` writes the 1-based round onto
       ``motet.metadata`` so child ``motet.do`` inherits it for cmd:meta.
     - Rebinds MotetContext at the start of each iteration, then restores the

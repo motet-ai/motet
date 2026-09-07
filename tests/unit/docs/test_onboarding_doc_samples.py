@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-21
+Last Modified: 2026-09-04
 
 Description:
     Static validation of the Python samples in docs/developer_onboarding/ against
@@ -122,6 +122,7 @@ _HELPER_CLASSES: Dict[str, str] = {
     "schedules": "MotetSchedulesHelper",
     "commands": "MotetCommandsHelper",
     "conversations": "MotetConversationsHelper",
+    "vault": "MotetVaultHelper",
 }
 
 

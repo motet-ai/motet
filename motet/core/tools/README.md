@@ -22,7 +22,7 @@
 
 #### Tool Discovery & Execution
 - **`distributed_discovery.py`**: Embedding-first `ToolDiscoveryService` — ranked `ToolCandidate` lists via `FunctionDiscoveryVectorStore`. Shared types: `ToolDiscoveryContext`, `ToolCandidate`. No native function-calling path (NFC removed, #112).
-- **`function_discovery_vector_store.py`**: Hybrid search (Valkey vector KNN + app-layer keyword fusion) across tools, workflows, and distributed commands
+- **`function_discovery_vector_store.py`**: Hybrid search (Valkey vector KNN + app-layer keyword fusion) across tools, workflows, and distributed commands. All Valkey I/O (queries, `HSET` writes, index create/drop) uses `portal_redis_call`; shared-manifest reads/publishes (WATCH/MULTI) run via `run_blocking_io`.
 - **`parameter_injection.py`** / **`parameter_sources.py`**: `ParameterInjectionService` fills user context, credentials, and system parameters *after* LLM tool selection; `ParameterSource` classifies where each parameter may originate
 - **`meta_tool_policy.py`**: Shared authorization for `core.tool_call` and disclosure filtering for `core.tools_search`, so generic dispatch cannot bypass an agent's `ToolFilter`
 - **`schema_normalizer.py`**: Normalizes Pydantic, MCP, and OpenAPI schemas to one shape
@@ -30,7 +30,7 @@
 - **Command**: `tool_discovery` (`motet/core/commands/builtin/tool.py`) — worker-side embedding discovery returning candidate payloads for a query
 
 #### Built-in Tools (`builtin/`)
-- **HTTP Tools**: Enhanced web requests with content extraction and browser automation
+- **HTTP Tools**: `core.http_get` / `core.http_post` / `core.oauth_download_url_with_token` await on a command portal (`portal_http`). Browser fetch is `core.http_get_browser`. Conversation, task, and schedule fields come from MotetContext (`get_tool_execution_context()`), not MotetStack attributes. Host edge bridges (shell, process control, clipboard) use `run_blocking_io` so urllib does not stick the Taskiq loop.
 - **File Tools**: `core.file_read` / `core.file_write` / `core.file_edit` / `core.file_search` / `core.file_grep` require **`EDGE_EXECUTION`** plus **`EDGE_FILE_READ`**, **`EDGE_FILE_WRITE`**, or **`EDGE_FILE_SEARCH`** respectively (device worker with mounts/allowlists only; not cloud workers). `core.file_edit` does exact string replacement (unique match unless `replace_all`); `core.file_grep` searches file contents with regex (ripgrep when available, Python fallback). Generic **`file_operations`** remains for other commands (e.g. artifacts) that still run on cloud workers. The self-hosted **app-builder** worker (own compose project `motet-sdk/examples/bundles/app-builder/deploy/docker-compose.yml`, managed via `deploy/app-builder.sh`) is an edge worker whose allowlists are locked to `/srv/app-builder/imf`.
 - **Clipboard Tools**: `core.clipboard_read` / `core.clipboard_write` (`EDGE_EXECUTION` + `EDGE_CLIPBOARD`). `motet-cli device start` spawns a **host** loopback bridge and sets `MOTET_CLIPBOARD_BRIDGE_*` so Docker workers reach the real OS clipboard; `--no-clipboard-bridge` skips that.
 - **Host exec**: `core.host_exec` (`TOOL_EXECUTION` + `EDGE_EXECUTION` + `EDGE_SHELL_EXEC`) runs **argv-only** subprocesses on the **host** via **`device start --shell-exec-bridge`** + host **`MOTET_SHELL_BRIDGE_CWD_ALLOWLIST`** (optional **`MOTET_SHELL_BRIDGE_COMMAND_ALLOWLIST`**). The caller-facing schema does **not** accept `cwd`; the tool always generates a unique per-call run dir under **`MOTET_HOST_EXEC_DEFAULT_CWD_ROOT`** (or first bridge allowlist prefix) and returns it as `effective_cwd`. Bridge-only (no in-container fallback).
@@ -65,7 +65,7 @@
  - Planner hints: `default_timeout_seconds`, `suggested_max_calls`, `cost_class`
  - `data_types`, `keywords`: Tool capability declarations for discovery
  - `context_requirement`: Context management configuration
-- `execute(name, params, allow=..., deny=..., timeout=..., role=...)`: Enforces allow/deny, role policies, validation, breakers, retries, metrics/tracing, **automatic context management**
+- `execute(name, params, allow=..., deny=..., timeout=..., role=...)`: Enforces allow/deny, role policies, validation, breakers, retries, metrics/tracing, **automatic context management**. Bundle-origin tools without `@motet.tool(on_loop=True)` run through `run_blocking_io`.
  - Before Pydantic validation, boolean arguments are coerced to `null` for `string | null` fields (small local models emit e.g. `execute_js: false`;) — see `_coerce_boolean_null_params`
 - `parse_line(text) -> {name, params, priority}`: Maps inline triggers to tool actions
 - `estimate(name, params) -> int`: Token estimate for planning/budgeting
@@ -182,7 +182,7 @@ Tools may still produce **capped preview text** for inspection and UI display, b
 - `POST /api/v1/mcp/servers/{service_id}/restart|disable|enable|register`: Manager control plane
 
 ### MCP interoperability
-MCP servers are owned by the **sibling manager process** (`mcp_motet/manager/`,), not by an in-process client bridge. Workers reach them over Redis Streams via `mcp_motet/client/`; there is no per-worker MCP server, which is why worker memory does not grow with the number of servers attached.
+MCP servers are owned by the **sibling manager process** (`mcp_motet/manager/`,), not by an in-process client bridge. Workers reach them over Redis Streams via `mcp_motet/client/`; there is no per-worker MCP server, which is why worker memory does not grow with the number of servers attached. On a command portal `call_tool` / `list_tools` await stream `XADD` / `XREADGROUP` / `XACK` on the Taskiq loop.
 
 - **Configuration, not discovery calls**: services are declared in `mcp_instance_manager.yaml` (see `config/mcp_instance_manager.yaml`) and started by the manager. Set `MOTET_MCP_ENABLED=true`.
 - **Registration**: remote tools register as `mcp.<server_id>.<tool_name>` (canonical dotted form). The `mcp__server__tool` wire form is applied only at the provider boundary — see the MCP Tool Naming rules in `AGENTS.md`.

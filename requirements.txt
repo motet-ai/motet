@@ -18,7 +18,9 @@ aiofiles>=23.0.0
 jinja2>=3.1.0
 
 # Distributed task execution
-celery>=5.3.0
+taskiq>=0.12.0
+taskiq-redis>=1.2.0
+greenback>=1.2.0
 redis>=4.5.0
 valkey-glide>=2.5.0
 valkey-glide-sync>=2.5.0
@@ -28,6 +30,7 @@ sqlalchemy>=2.0.0
 alembic>=1.12.0
 psycopg[binary]>=3.1.0
 boto3>=1.42.97
+obstore>=0.8.0
 
 # LLM providers
 # openai >=2.0 required for httpx 0.28+ compatibility (no `proxies` kwarg)
@@ -78,12 +81,9 @@ pyyaml>=6.0.0
 toml>=0.10.0
 
 # Monitoring
-flower>=2.0.0
 psutil>=5.9.0
 
-# Concurrency backends (ADR-0033)
-gevent>=23.9.0
-asyncio-gevent
+# Concurrency
 asgiref>=3.7.0
 
 # Host clipboard (local edge tools: core.clipboard_*)

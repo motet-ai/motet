@@ -65,4 +65,4 @@ RUN chmod +x /entrypoint.sh
 RUN mkdir -p /var/motet/worker-exec && chmod 700 /var/motet/worker-exec
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["celery", "-A", "motet.core.workers.tasks", "worker", "--loglevel=info"]
+CMD ["taskiq", "worker", "motet.core.workers.taskiq_app:broker", "--workers", "1", "--max-async-tasks", "1000", "--log-level", "INFO"]

@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-09-02
 
 Description:
-    Worker tasks for the Motet distributed framework, including Celery worker
-    context construction, function-discovery index adoption/rebuild, and
-    registry reconciliation for tools, workflows, and commands.
+    Worker context construction, function-discovery index adoption/rebuild,
+    and registry reconciliation for tools, workflows, and commands. Taskiq
+    task modules register from here so one import loads the worker surface.
 
 Dependencies:
     - typing: Type hints and annotations
@@ -41,12 +41,9 @@ import uuid
 from typing import Dict, Any, Optional
 import structlog
 
-# Import centralized Celery app
-from .celery_app import get_celery_app
-
 # Canonical capability enum (source of truth for advertised capability strings)
 from motet.core.commands.capabilities import WorkerCapability
-from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
+from motet.core.constants import PROCESS_COMMAND_TASK
 
 # Structured logger
 logger = structlog.get_logger(__name__)
@@ -89,7 +86,7 @@ from .command_tasks import (
 
 def _create_worker_context() -> Dict[str, Any]:
     """
-    Worker context creation for Celery processes (ADR-0038, ADR-0069).
+    Worker context creation for Taskiq processes.
     
     Creates a cached worker context with:
     - MotetStack initialization with tool registry (built-in tools only at creation time)
@@ -190,8 +187,7 @@ def _create_worker_context() -> Dict[str, Any]:
         available_tools = stack.tool_registry.list_items()
         _startup_log("MCP tools will be added by watcher (event-driven)", worker_id=worker_id)
         
-        # Set worker ID in environment for metrics collection
-        os.environ['CELERY_WORKER_ID'] = worker_id
+        os.environ["MOTET_WORKER_ID"] = worker_id
         
         # Initialize state registry for state-aware routing (sync)
         try:
@@ -715,7 +711,7 @@ def _create_worker_context() -> Dict[str, Any]:
         try:
             fallback_worker_id = get_worker_id()
         except Exception:
-            fallback_worker_id = f"celery_worker_fallback_{current_pid}"
+            fallback_worker_id = f"worker_fallback_{current_pid}"
         
         # Detect pool type even in fallback scenario (ADR-0033)
         from .worker_utils import detect_worker_pool_type
@@ -1033,16 +1029,15 @@ def get_worker_info() -> Dict[str, Any]:
         Dict containing worker information
     """
     try:
-        from .celery_app import get_celery_worker_info
-        
-        celery_info = get_celery_worker_info()
-        
+        from motet.core.workers.taskiq_app import current_transport_task_id
+        from motet.core.workers.worker_utils import get_worker_id
+
         return {
-            "celery_worker_info": celery_info,
+            "worker_id": get_worker_id(),
+            "transport_task_id": current_transport_task_id() or None,
             "task_modules_loaded": {
                 "worker_tasks": "worker_tasks" in globals(),
                 "command_tasks": "command_tasks" in globals()
-                # event_tasks removed - using EventObserverManager instead
             },
             "available_tasks": [
                 # NOTE: imf.worker.warmup_with_coordination REMOVED (ADR-0038 Enhanced)
@@ -1052,7 +1047,7 @@ def get_worker_info() -> Dict[str, Any]:
                 "imf.events.broadcast",
                 "imf.events.cleanup",
                 "imf.events.batch_deliver",
-                CELERY_PROCESS_COMMAND_TASK,
+                PROCESS_COMMAND_TASK,
                 "imf.commands.batch_process",
                 "imf.commands.retry",
                 "imf.commands.health_check"
@@ -1065,13 +1060,13 @@ def get_worker_info() -> Dict[str, Any]:
     except Exception as e:
         return {
             "error": str(e),
-            "celery_worker_info": None
+            "worker_id": None,
         }
 
 
 # Ensure all task modules are properly imported and registered
 def _ensure_tasks_registered():
-    """Ensure all task modules are imported and their tasks are registered with Celery."""
+    """Ensure all task modules are imported and their Taskiq tasks are registered."""
     try:
         # Import all task modules to trigger task registration
         import motet.core.workers.worker_tasks
@@ -1089,73 +1084,14 @@ def _ensure_tasks_registered():
 _ensure_tasks_registered()
 
 
-# ============================================================================
-# Celery Signal Handlers for Parent Process Coordination (ADR-0038)
-# ============================================================================
-
-from celery.signals import worker_ready, worker_shutdown as worker_shutdown_signal
-
-# NOTE (ADR-0033): Worker ready handler moved to celery_app.py for pool-aware initialization
-# The new initialize_worker_unified() handler handles:
-# - Parent coordination (all pool types)
-# - Worker context initialization (single-process pools: threads/eventlet/gevent)
-# - Pool-specific EventObserver consumer spawning
-# 
-# This replaces the old on_worker_ready() handler which only did parent coordination.
-# See: motet/core/eventing/celery_app.py - initialize_worker_unified()
-# See: docs/architecture/decisions/ADR-0033-io-worker-support.md
-
-
-@worker_shutdown_signal.connect
-def on_worker_shutdown(sender, **kwargs):
-    """
-    Called when Celery worker is shutting down (ADR-0038).
-    
-    Stop parent coordination threads gracefully.
-    """
-    logger.info("Celery worker shutdown signal received")
-
-    # ADR-0105 §R0 (2026-04-20): the worker no longer spawns or owns the MCP
-    # manager subprocess. The sibling ``mcp-manager`` service is
-    # supervised by docker compose / k8s; SIGTERM is delivered by the
-    # orchestrator on stack teardown. No worker-side shutdown call is needed.
-
-    from .parent_coordinator import is_celery_parent_process, shutdown_parent_coordination
-
-    if is_celery_parent_process():
-        worker_id = getattr(sender, 'hostname', 'unknown_worker')
-
-        logger.info(f"🛑 Shutting down parent coordination for {worker_id}")
-
-        result = shutdown_parent_coordination(worker_id)
-
-        if result.get('status') == 'shutdown':
-            logger.info(f"✅ Parent coordination shutdown complete")
-        else:
-            logger.error(f"❌ Parent coordination shutdown failed: {result}")
-
-
-# Export the Celery app for external use
-celery_app = get_celery_app()
-
-# Export commonly used functions
 __all__ = [
-    # Celery app
-    'celery_app',
-    'get_celery_app',
-    
-    # Worker context
     '_create_worker_context',
     '_clear_worker_context_cache',
     'get_worker_context_cache_stats',
     'get_worker_info',
-    
-    # Worker tasks
-    'worker_shutdown',  # Manual shutdown only - heartbeat/health_check now via background threads
-    
-    # Command tasks
+    'worker_shutdown',
     'process_distributed_command',
     'batch_process_commands',
     'retry_failed_command',
-    'command_processor_health_check'
+    'command_processor_health_check',
 ]

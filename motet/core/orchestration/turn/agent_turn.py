@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-04
 
 Description:
     The `agent_turn` command: one complete turn of agent execution.
@@ -338,6 +338,9 @@ def _suspended_turn_response(
     priority=EventPriority.HIGH,
     required_capabilities=[WorkerCapability.REASONING, WorkerCapability.TOOL_EXECUTION],
     streaming_enabled=True,
+    # Journaled re-entry is always armed for turns; MOTET_TURN_SUSPEND_WAITS
+    # flips the loop's model/tool waits from parked to suspended (ADR-0150).
+    resumable=True,
 )
 def agent_turn(data: AgentTurnData) -> Dict[str, Any]:
     """
@@ -577,12 +580,15 @@ def agent_turn(data: AgentTurnData) -> Dict[str, Any]:
     # later get higher numbers. The sequence is passed to finalize_turn via
     # FinalizeTurnData and then stored on the completed transcript row.
     # Redis is a hard requirement — if INCR fails the system is unhealthy.
-    from motet.core.conversations.transcript_storage import allocate_transcript_sequence
+    # Owner-keyed allocation: a resumable turn re-runs this line on every
+    # journal re-entry and must get the same number back (ADR-0150).
+    from motet.core.conversations.transcript_storage import allocate_transcript_sequence_once
 
     assert motet.redis is not None, "Redis is required for transcript sequence allocation"
-    reserve_sequence = allocate_transcript_sequence(
+    reserve_sequence = allocate_transcript_sequence_once(
         motet.conversation_id,
         motet.redis,
+        owner_id=str(motet.command_id),
         tenant_id=getattr(motet, "tenant_id", None),
     )
 

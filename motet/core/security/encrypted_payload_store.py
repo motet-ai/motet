@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-05
 
 Description:
     Provides an explicit, opt-in API for storing and retrieving sensitive payloads in Redis
@@ -18,11 +18,15 @@ Description:
     - Store an encrypted `_envelope` field containing the payload bytes
     - Require tenant_id (fail closed) when encryption is enabled
 
+    Sync put/get run envelope encrypt/decrypt via ``run_blocking_io`` and leave
+    the Redis hash write/read to the injected client (portal facade or sync).
+
 Dependencies:
     - json: Serialize envelope structures for Redis hash storage
     - motet.core.security.envelope_helper: Envelope encryption primitives (DEK + wrapped DEK)
     - motet.core.security.encryption_service: KEK wrapping/unwrapping and tenant key management
     - motet.core.distributed.redis_manager: Redis client acquisition
+    - motet.core.utils.async_helpers: run_blocking_io for envelope CPU on a portal
 
 Usage:
     from motet.core.security.encrypted_payload_store import get_sync_encrypted_payload_store
@@ -54,6 +58,9 @@ Notes:
       ``{tenant}:imf:…``, unprefixed ``imf:…``). Re-seal leftovers with
       ``scripts/backfill_encrypted_payload_aad.py`` so reads hit the current
       binding first.
+    - Sync ``put_bytes`` / ``get_bytes`` offload envelope CPU via
+      ``run_blocking_io`` and leave hash I/O on the injected Redis client.
+      ``decrypt_json`` is CPU-only for callers that already hold the hash.
 """
 
 from __future__ import annotations
@@ -71,6 +78,7 @@ from .encryption_contexts import EncryptionContext
 from .envelope_helper import envelope_encrypt_bytes, envelope_decrypt_bytes, EnvelopeEncryptResult, EnvelopeDecryptResult
 from .json_helpers import json_dumps_compact, json_dumps_compact_bytes, json_loads
 from .redis_decode_helpers import normalize_redis_str_mapping
+from ..utils.async_helpers import run_blocking_io
 
 logger = structlog.get_logger(__name__)
 
@@ -256,7 +264,7 @@ class _EncryptedPayloadLogic:
 
 class SyncEncryptedPayloadStore:
     """
-    Synchronous encrypted payload store (Celery/task-friendly).
+    Synchronous encrypted payload store (worker-task-friendly).
     Stores payloads in Redis hashes under `_envelope` and plaintext routing fields.
     """
 
@@ -291,13 +299,17 @@ class SyncEncryptedPayloadStore:
         plaintext_fields: Optional[Dict[str, Any]] = None,
     ) -> None:
         started = time.time()
-        mapping, encrypt_result = self._logic.prepare_put(
-            key=key,
-            payload=payload,
-            isolation=isolation,
-            context=context,
-            plaintext_fields=plaintext_fields,
-        )
+
+        def _encrypt() -> Tuple[Dict[str, str], EnvelopeEncryptResult]:
+            return self._logic.prepare_put(
+                key=key,
+                payload=payload,
+                isolation=isolation,
+                context=context,
+                plaintext_fields=plaintext_fields,
+            )
+
+        mapping, encrypt_result = run_blocking_io(_encrypt)
 
         self._redis.hset(key, mapping=mapping)
         if ttl_seconds is not None:
@@ -325,12 +337,15 @@ class SyncEncryptedPayloadStore:
         if not data:
             raise KeyError(key)
 
-        decrypt_result = self._logic.process_get(
-            key=key,
-            data=data,
-            isolation=isolation,
-            context=context,
-        )
+        def _decrypt() -> EnvelopeDecryptResult:
+            return self._logic.process_get(
+                key=key,
+                data=data,
+                isolation=isolation,
+                context=context,
+            )
+
+        decrypt_result = run_blocking_io(_decrypt)
 
         logger.debug(
             "encrypted_payload_get_bytes",
@@ -374,6 +389,23 @@ class SyncEncryptedPayloadStore:
         """Convenience wrapper for JSON payloads."""
         raw = self.get_bytes(key=key, isolation=isolation, context=context)
         return json_loads(raw.decode("utf-8", errors="ignore"))
+
+    def decrypt_json(
+        self,
+        *,
+        key: str,
+        data: Dict[Any, Any],
+        isolation: IsolationContext,
+        context: str,
+    ) -> Any:
+        """Decrypt a hash already read from Redis. CPU only — no Redis I/O."""
+        decrypt_result = self._logic.process_get(
+            key=key,
+            data=data,
+            isolation=isolation,
+            context=context,
+        )
+        return json_loads(decrypt_result.plaintext.decode("utf-8", errors="ignore"))
 
 
 class AsyncEncryptedPayloadStore:

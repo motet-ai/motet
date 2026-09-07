@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-19
+Last Modified: 2026-09-03
 
 Description:
     Event bus system for the Motet distributed framework.
@@ -18,7 +18,8 @@ Dependencies:
     - threading: Thread synchronization
     - json: JSON serialization
     - typing: Type hints and annotations
-    - Redis: Distributed event storage
+    - Redis: Distributed event storage (``portal_redis_call`` — publish awaits
+      the async client on a command portal, sync client otherwise)
 
 Usage:
     from motet.core.workers.events import EventBus, global_bus
@@ -34,6 +35,9 @@ Notes:
     - Events with no usable tenant publish to ``motet:events:channel``
     - ``get_stats()`` reports the platform channel name only
     - Integrates with Redis pub/sub for distributed events
+    - Publish is portal-aware: on a Taskiq command portal the PUBLISH (and
+      debug-mode RPUSH/EXPIRE) await the async client instead of blocking
+      the worker loop
 """
 
 from __future__ import annotations
@@ -47,7 +51,7 @@ import structlog
 
 # Import observer classes directly
 from .observers import Event, Observer, EventFilter
-from ..distributed.redis_manager import get_sync_redis_client
+from ..distributed.redis_manager import get_sync_redis_client, portal_redis_call
 from ..distributed.tenant_keys import event_bus_channel
 
 logger = structlog.get_logger(__name__)
@@ -99,7 +103,12 @@ class EventBus:
                 data = event_dict.get("data") if isinstance(event_dict.get("data"), dict) else {}
                 tenant_id = str(data.get("tenant_id") or "").strip() or None
                 channel = event_bus_channel(tenant_id)
-                self._redis.publish(channel, json.dumps(event_dict))  # type: ignore
+                payload = json.dumps(event_dict)
+                portal_redis_call(
+                    lambda c: c.publish(channel, payload),
+                    client_id="event_bus",
+                    sync_client=self._redis,
+                )
                 if DEBUG_MODE:
                     logger.debug(
                         "event_bus_published",
@@ -159,12 +168,17 @@ class EventBus:
                 from datetime import datetime
                 event_dict["timestamp"] = datetime.utcnow().isoformat()
             
-            # Store event as JSON in Redis list
-            self._redis.rpush(event_key, json.dumps(event_dict))
-            
-            # Set TTL based on debug mode (extended TTL for debugging)
+            # Store event as JSON in Redis list (RPUSH + EXPIRE in one round trip)
+            payload = json.dumps(event_dict)
             ttl_hours = int(os.getenv("MOTET_DEBUG_TTL_HOURS", "6"))
-            self._redis.expire(event_key, ttl_hours * 3600)
+
+            def _store(c: Any) -> Any:
+                pipe = c.pipeline()
+                pipe.rpush(event_key, payload)
+                pipe.expire(event_key, ttl_hours * 3600)
+                return pipe.execute()
+
+            portal_redis_call(_store, client_id="event_bus", sync_client=self._redis)
             
         except Exception as exc:
             # Silently fail - event storage is non-critical

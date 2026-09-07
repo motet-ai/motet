@@ -1,11 +1,11 @@
 """
 Motet - Redis Store
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-05
 
 Description:
     Redis-based memory store implementation for the Motet distributed framework.
@@ -13,11 +13,17 @@ Description:
     memory management. Includes memory indexing, tagging, search capabilities,
     and distributed memory coordination for production systems.
 
+    Hash and index Redis I/O uses the portal-aware client facade. Envelope
+    encrypt/decrypt CPU runs via ``run_blocking_io`` (one hop per write or
+    single get; list/clear decrypt a fetched batch in one hop).
+
 Dependencies:
     - typing: Type hints and annotations
     - Memory types and item definitions
     - Base store implementation
-    - Redis client for distributed storage
+    - motet.core.distributed.redis_manager: PortalRedisClient facade
+    - motet.core.security.encrypted_payload_store: envelope hash put/get
+    - motet.core.utils.async_helpers: run_blocking_io for envelope CPU
 
 Usage:
     from motet.core.memory.redis_store import RedisStore
@@ -42,28 +48,43 @@ Notes:
     - Supports distributed memory coordination
     - Integrates with Redis client and base store
     - Includes comprehensive observability and logging
+    - Injected sync clients are wrapped in ``PortalRedisClient``
+      (``memory_store``, binary). A client that is already the facade is
+      reused so scoped views share one wrapper.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 import structlog
 
 from ..types import MemoryItem
 from .base import BaseStore
+from ..distributed.redis_manager import PortalRedisClient, get_portal_redis_client
 from ..distributed.tenant_keys import (
-    decode_redis_id,
     tenant_key,
     zrevrange_ids_with_fallback,
 )
 from ..security.encrypted_payload_store import IsolationContext, SyncEncryptedPayloadStore
 from ..security.encryption_contexts import EncryptionContext
+from ..utils.async_helpers import run_blocking_io
 
 logger = structlog.get_logger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..security.encryption_service import EncryptionService
+
+
+def _portal_memory_client(redis_client: Any) -> Any:
+    """Wrap an injected sync client in the portal facade; reuse if already wrapped."""
+    if isinstance(redis_client, PortalRedisClient):
+        return redis_client
+    return get_portal_redis_client(
+        "memory_store",
+        binary=True,
+        sync_client=redis_client,
+    )
 
 
 class RedisStore(BaseStore):
@@ -87,7 +108,7 @@ class RedisStore(BaseStore):
         encryption_service=None,
     ) -> None:
         super().__init__(ttl_seconds=None)
-        self._r = redis_client
+        self._r = _portal_memory_client(redis_client)
         self._motet_id = motet_id or "default"
         self._tenant_id = tenant_id or "default"
         # Collapsed logical prefix (issue #218). Readers use ``{tenant}:mem:`` only.
@@ -143,6 +164,110 @@ class RedisStore(BaseStore):
     def _zrevrange_ids(self, keys: tuple[str, ...], start: int = 0, end: int = -1) -> List[str]:
         return zrevrange_ids_with_fallback(self._r, keys, start=start, end=end)
 
+    def _payload_store(self) -> SyncEncryptedPayloadStore:
+        if not self._encryption_service:
+            raise RuntimeError("Encryption service not available for memory store")
+        if self._encrypted_store is None:
+            self._encrypted_store = SyncEncryptedPayloadStore(
+                service_name="memory_store",
+                redis_client=self._r,
+                encryption_service=self._encryption_service,
+            )
+        return self._encrypted_store
+
+    def _read_isolation(self) -> IsolationContext:
+        return IsolationContext(
+            tenant_id=self._tenant_id,
+            principal_id=None,
+            motet_id=self._motet_id,
+        )
+
+    def _item_from_payload(self, payload: Any) -> Optional[MemoryItem]:
+        if not isinstance(payload, dict):
+            return None
+        memory_data = payload.get("memory", payload)
+        if not isinstance(memory_data, dict):
+            return None
+        return MemoryItem(**memory_data)
+
+    def _decrypt_hash_row(
+        self,
+        item_id: str,
+        key: str,
+        data: Dict[Any, Any],
+    ) -> Optional[MemoryItem]:
+        try:
+            payload = self._payload_store().decrypt_json(
+                key=key,
+                data=data,
+                isolation=self._read_isolation(),
+                context=EncryptionContext.MEMORY.value,
+            )
+            return self._item_from_payload(payload)
+        except KeyError:
+            return None
+        except PermissionError as exc:
+            logger.debug(
+                "memory_scope_mismatch_skip",
+                memory_id=item_id,
+                tenant_id=self._tenant_id,
+                motet_id=self._motet_id,
+                error=str(exc),
+            )
+            return None
+        except Exception as exc:
+            logger.error(
+                "memory_decryption_failed",
+                error=str(exc),
+                memory_id=item_id,
+                tenant_id=self._tenant_id,
+                exc_info=True,
+            )
+            return None
+
+    def _fetch_hash_rows(
+        self, item_ids: Sequence[str]
+    ) -> List[Tuple[str, str, Dict[Any, Any]]]:
+        rows: List[Tuple[str, str, Dict[Any, Any]]] = []
+        for mid in item_ids:
+            for key in self._item_keys(mid):
+                data = self._r.hgetall(key) or {}
+                if data:
+                    rows.append((mid, key, data))
+                    break
+        return rows
+
+    def _items_from_hash_rows(
+        self,
+        rows: Sequence[Tuple[str, str, Dict[Any, Any]]],
+        *,
+        tag: Optional[str] = None,
+        types: Optional[List[str]] = None,
+    ) -> List[MemoryItem]:
+        items: List[MemoryItem] = []
+        for mid, key, data in rows:
+            item = self._decrypt_hash_row(mid, key, data)
+            if item is None:
+                continue
+            if tag is not None and tag not in (item.tags or []):
+                continue
+            if types and item.type not in types:
+                continue
+            items.append(item)
+        return items
+
+    def _load_items(
+        self,
+        item_ids: Sequence[str],
+        *,
+        tag: Optional[str] = None,
+        types: Optional[List[str]] = None,
+    ) -> List[MemoryItem]:
+        rows = self._fetch_hash_rows(item_ids)
+        if not rows:
+            return []
+        return run_blocking_io(self._items_from_hash_rows, rows, tag=tag, types=types)
+
     def conversation_index_count(self, conversation_id: str) -> int:
         """Member count of the conversation index. Does not decrypt payloads."""
         return len(self._zrevrange_ids(self._conversation_index_keys(conversation_id)))
@@ -177,23 +302,14 @@ class RedisStore(BaseStore):
             item.motet_id = self._motet_id
         if not item.tenant_id:
             raise ValueError("Memory encryption requires tenant_id")
-        if not self._encryption_service:
-            raise RuntimeError("Encryption service not available for memory store")
-        
-        if self._encrypted_store is None:
-            # Reuse existing redis client + encryption service; keep this explicit and fail-closed.
-            self._encrypted_store = SyncEncryptedPayloadStore(
-                service_name="memory_store",
-                redis_client=self._r,
-                encryption_service=self._encryption_service,
-            )
+        store = self._payload_store()
 
         payload = {
             "schema_version": "redis-memory-envelope-v1",
             "memory": item.model_dump(mode="json"),
         }
         
-        self._encrypted_store.put_json(
+        store.put_json(
             key=self._key(item.id),
             payload=payload,
             isolation=IsolationContext(
@@ -234,36 +350,20 @@ class RedisStore(BaseStore):
 
     def get(self, item_id: str) -> Optional[MemoryItem]:
         try:
-            if self._encrypted_store is None:
-                self._encrypted_store = SyncEncryptedPayloadStore(
-                    service_name="memory_store",
-                    redis_client=self._r,
-                    encryption_service=self._encryption_service,
-                )
-
+            store = self._payload_store()
             payload = None
             for key in self._item_keys(item_id):
                 try:
-                    payload = self._encrypted_store.get_json(
+                    payload = store.get_json(
                         key=key,
-                        isolation=IsolationContext(
-                            tenant_id=self._tenant_id,
-                            # principal/motet are optional in reads; access checks are enforced when provided.
-                            principal_id=None,
-                            motet_id=self._motet_id,
-                        ),
+                        isolation=self._read_isolation(),
                         context=EncryptionContext.MEMORY.value,
                     )
                     if payload is not None:
                         break
                 except KeyError:
                     continue
-            if not isinstance(payload, dict):
-                return None
-            memory_data = payload.get("memory", payload)
-            if not isinstance(memory_data, dict):
-                return None
-            return MemoryItem(**memory_data)
+            return self._item_from_payload(payload)
         except KeyError:
             return None
         except PermissionError as exc:
@@ -290,33 +390,18 @@ class RedisStore(BaseStore):
 
     def search_by_tag(self, tag: str, scope: str = "global") -> List[MemoryItem]:
         """Search memories by tag within a specific scope (ADR-0027)"""
-        ids = self._zrevrange_ids(self._index_keys(scope))
-        results: List[MemoryItem] = []
-        for mid in ids:
-            item = self.get(mid)
-            if item and tag in (item.tags or []):
-                results.append(item)
-        return results
+        return self._load_items(self._zrevrange_ids(self._index_keys(scope)), tag=tag)
 
     def all(self, scope: str = "global") -> List[MemoryItem]:
         """Get all memories within a specific scope (ADR-0027)"""
-        ids = self._zrevrange_ids(self._index_keys(scope))
-        out: List[MemoryItem] = []
-        for mid in ids:
-            item = self.get(mid)
-            if item:
-                out.append(item)
-        return out
+        return self._load_items(self._zrevrange_ids(self._index_keys(scope)))
 
     def recent(self, limit: int = 5, tag: Optional[str] = None, scope: str = "global") -> List[MemoryItem]:
         """Get recent memories within a specific scope (ADR-0027)"""
-        ids = self._zrevrange_ids(self._index_keys(scope), start=0, end=limit - 1)
-        items: List[MemoryItem] = []
-        for mid in ids:
-            item = self.get(mid)
-            if item and (tag is None or tag in (item.tags or [])):
-                items.append(item)
-        return items
+        return self._load_items(
+            self._zrevrange_ids(self._index_keys(scope), start=0, end=limit - 1),
+            tag=tag,
+        )
 
     def by_conversation(
         self,
@@ -338,21 +423,12 @@ class RedisStore(BaseStore):
         Returns:
             List of MemoryItem objects for the conversation, sorted by timestamp (most recent first)
         """
-        # Use the conversation-specific index for O(k) retrieval
-        ids = self._zrevrange_ids(
-            self._conversation_index_keys(conversation_id), start=0, end=limit - 1
+        return self._load_items(
+            self._zrevrange_ids(
+                self._conversation_index_keys(conversation_id), start=0, end=limit - 1
+            ),
+            types=types,
         )
-        
-        items: List[MemoryItem] = []
-        for mid in ids:
-            item = self.get(mid)
-            if item:
-                # Filter by types if specified
-                if types and item.type not in types:
-                    continue
-                items.append(item)
-        
-        return items
 
     def by_principal(
         self,
@@ -374,56 +450,42 @@ class RedisStore(BaseStore):
         Returns:
             List of MemoryItem objects for the principal, sorted by timestamp (most recent first)
         """
-        # Use the principal-specific index for O(k) retrieval
-        ids = self._zrevrange_ids(
-            self._principal_index_keys(principal_id), start=0, end=limit - 1
+        return self._load_items(
+            self._zrevrange_ids(
+                self._principal_index_keys(principal_id), start=0, end=limit - 1
+            ),
+            types=types,
         )
-        
-        items: List[MemoryItem] = []
-        for mid in ids:
-            item = self.get(mid)
-            if item:
-                # Filter by types if specified
-                if types and item.type not in types:
-                    continue
-                items.append(item)
-        
-        return items
 
     def _all_ids(self, scope: str = "global") -> List[str]:
         """Get all memory IDs within a specific scope"""
         return self._zrevrange_ids(self._index_keys(scope))
 
+    def _delete_ids(self, item_ids: Sequence[str], items: Sequence[MemoryItem]) -> None:
+        by_id = {item.id: item for item in items}
+        for mid in item_ids:
+            self._r.delete(*self._item_keys(mid))
+            self._drop_index_members(mid, by_id.get(mid))
+
     def clear_all(self) -> int:
         """Clear all memories for this motet/tenant (ADR-0027)"""
         ids = self._all_ids(scope="global")
-        for mid in ids:
-            item = self.get(mid)
-            self._r.delete(*self._item_keys(mid))
-            self._drop_index_members(mid, item)
+        self._delete_ids(ids, self._load_items(ids))
         return len(ids)
 
     def clear_by_type(self, type_name: str) -> int:
         """Clear memories by type within this motet/tenant (ADR-0027)"""
-        removed = 0
-        for mid in self._all_ids(scope="global"):
-            item = self.get(mid)
-            if item and item.type == type_name:
-                self._r.delete(*self._item_keys(mid))
-                self._drop_index_members(mid, item)
-                removed += 1
-        return removed
+        ids = self._all_ids(scope="global")
+        items = [item for item in self._load_items(ids) if item.type == type_name]
+        self._delete_ids([item.id for item in items], items)
+        return len(items)
 
     def clear_by_tag(self, tag: str) -> int:
         """Clear memories by tag within this motet/tenant (ADR-0027)"""
-        removed = 0
-        for mid in self._all_ids(scope="global"):
-            item = self.get(mid)
-            if item and tag in (item.tags or []):
-                self._r.delete(*self._item_keys(mid))
-                self._drop_index_members(mid, item)
-                removed += 1
-        return removed
+        ids = self._all_ids(scope="global")
+        items = self._load_items(ids, tag=tag)
+        self._delete_ids([item.id for item in items], items)
+        return len(items)
 
 __all__ = ["RedisStore"]
 

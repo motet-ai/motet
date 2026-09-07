@@ -65,7 +65,7 @@ flowchart TB
 - `motet-sdk/` — bundle-author SDK; example bundles under `motet-sdk/examples/bundles/`
 - `hosting/` — deploy targets (AWS EC2, Fargate) + motet-host CLI
 - `config/mcp_instance_manager.yaml` — MCP configuration
-- `docs/developer_onboarding/`, `docs/architecture/`, `docs/operations/`, `docs/motet/`
+- `docs/developer_onboarding/`, `docs/architecture/`, `docs/operations/`
 
 ## Key Directories
 

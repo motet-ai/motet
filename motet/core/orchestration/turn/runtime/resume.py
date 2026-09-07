@@ -10,7 +10,7 @@ Last Modified: 2026-08-25
 Description:
     Resume half of Turn Runtime. Lives in ``turn/runtime/resume.py``
     next to persist.py so checkpoint writes and re-entry stay one owner.
-    ``resume_agent_turn`` is the public Celery command; this module is the
+    ``resume_agent_turn`` is the public worker command; this module is the
     private in-process primitive it calls.
 
     Loads the checkpoint, re-authorizes the principal, validates observations

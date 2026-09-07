@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-03
 
 Description:
     Centralized cost tracking using canonical protocol.
@@ -47,7 +47,9 @@ Usage:
 Notes:
     - Cost events are stored in Redis Streams for durability
     - Aggregations are updated atomically using pipelines
-    - All Redis operations use get_sync_redis_client() (AGENTS.md)
+    - All Redis I/O goes through the portal-aware client facade
+      (get_portal_redis_client): on a Taskiq command portal it awaits the
+      async client; off-portal it uses the sync client
     - Non-critical path - failures are logged but never raised
 """
 
@@ -58,7 +60,11 @@ from typing import Any, Dict, List, Optional, cast
 import structlog
 
 from ..types import LLMUsage
-from ..distributed.redis_manager import get_sync_redis_client
+from ..distributed.redis_manager import (
+    PortalRedisClient,
+    get_portal_redis_client,
+    get_sync_redis_client,
+)
 from ..distributed.tenant_keys import (
     hgetall_first,
     smembers_union,
@@ -106,6 +112,12 @@ class CostTrackingService:
         """
         self.cost_calculator = cost_calculator or get_cost_calculator()
         self.client_id = client_id
+
+    def _portal_client(self) -> PortalRedisClient:
+        """Portal-aware Redis client pinned to this service's sync client."""
+        return get_portal_redis_client(
+            self.client_id, sync_client=get_sync_redis_client(self.client_id)
+        )
     
     def track_model_usage(
         self,
@@ -182,7 +194,7 @@ class CostTrackingService:
             )
             
             # Write to Redis stream
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
             stream_key = write_key(redis, tenant_id, f"cost:model_usage:{tenant_id}")
             
             try:
@@ -292,7 +304,7 @@ class CostTrackingService:
     def _update_aggregations(self, tenant_id: str, event: Dict[str, Any]) -> None:
         """Update real-time cost aggregations in Redis (tenant and per-principal)."""
         try:
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
             date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             summary_key = write_key(redis, tenant_id, f"cost:summary:{tenant_id}:{date_key}")
             cost_usd = float(event["cost_usd"])
@@ -300,14 +312,20 @@ class CostTrackingService:
             # Sanitize principal_id for use as Redis hash field (no colons)
             principal_field = (principal_id or "anonymous").replace(":", "_") or "anonymous"
             
-            # Atomic updates using Redis pipeline for efficiency
+            # Per-principal cost aggregation (cost by principal who called the model)
+            by_principal_key = write_key(
+                redis, tenant_id, f"cost:summary:{tenant_id}:{date_key}:by_principal"
+            )
+
+            # Atomic updates using one Redis pipeline; portal-aware so the
+            # per-inference rollup never blocks the Taskiq loop.
             pipe = redis.pipeline()
-            
+
             # Update tenant totals
             pipe.hincrbyfloat(summary_key, "total_cost_usd", cost_usd)
             pipe.hincrbyfloat(summary_key, "model_costs_usd", cost_usd)
             pipe.hincrby(summary_key, "total_requests", 1)
-            
+
             # Update canonical token metrics
             pipe.hincrby(summary_key, "total_prompt_tokens", int(event["prompt_tokens"]))
             pipe.hincrby(summary_key, "total_output_tokens", int(event["output_tokens"]))
@@ -318,20 +336,16 @@ class CostTrackingService:
                 int(event.get("cache_creation_tokens") or 0),
             )
             pipe.hincrby(summary_key, "total_reasoning_tokens", int(event["reasoning_tokens"]))
-            
+
             # Update cache savings
             pipe.hincrbyfloat(summary_key, "cache_savings_usd", float(event["cache_savings_usd"]))
-            
-            # Per-principal cost aggregation (cost by principal who called the model)
-            by_principal_key = write_key(
-                redis, tenant_id, f"cost:summary:{tenant_id}:{date_key}:by_principal"
-            )
+
             pipe.hincrbyfloat(by_principal_key, principal_field, cost_usd)
             pipe.expire(by_principal_key, 604800)
-            
+
             # Set TTL for cleanup (7 days)
             pipe.expire(summary_key, 604800)
-            
+
             pipe.execute()
             
         except Exception as e:
@@ -370,9 +384,24 @@ class CostTrackingService:
         if not cid:
             return
         try:
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
             base = write_key(redis, tenant_id, self._conversation_totals_logical(tenant_id, cid))
             ttl = _CONVERSATION_TOTALS_TTL_SECONDS
+
+            root = str(event.get("root_conversation_id") or "").strip()
+            if not root:
+                from ..conversations.lineage import root_conversation_id_of
+
+                root = root_conversation_id_of(cid, tenant_id=tenant_id) or ""
+            children_key = (
+                write_key(
+                    redis,
+                    tenant_id,
+                    f"{self._conversation_totals_logical(tenant_id, root)}:children",
+                )
+                if root and root != cid
+                else None
+            )
 
             pipe = redis.pipeline()
             pipe.hincrbyfloat(base, "cost_usd", float(event["cost_usd"]))
@@ -392,17 +421,7 @@ class CostTrackingService:
                 pipe.sadd(f"{base}:providers", provider)
                 pipe.expire(f"{base}:providers", ttl)
 
-            root = str(event.get("root_conversation_id") or "").strip()
-            if not root:
-                from ..conversations.lineage import root_conversation_id_of
-
-                root = root_conversation_id_of(cid, tenant_id=tenant_id) or ""
-            if root and root != cid:
-                children_key = write_key(
-                    redis,
-                    tenant_id,
-                    f"{self._conversation_totals_logical(tenant_id, root)}:children",
-                )
+            if children_key:
                 pipe.sadd(children_key, cid)
                 pipe.expire(children_key, ttl)
 
@@ -435,7 +454,7 @@ class CostTrackingService:
             if not date_key:
                 date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
             summary_key = f"cost:summary:{tenant_id}:{date_key}"
             data = cast(
                 Dict[str, str],
@@ -497,7 +516,7 @@ class CostTrackingService:
             if not date_key:
                 date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
             by_principal_key = f"cost:summary:{tenant_id}:{date_key}:by_principal"
             data = cast(
                 Dict[Any, Any],
@@ -552,10 +571,10 @@ class CostTrackingService:
             List of (event_id, event_data) tuples, newest first
         """
         try:
-            redis = get_sync_redis_client(self.client_id)
-            stream_key = f"cost:model_usage:{tenant_id}"
+            redis = self._portal_client()
+            stream_key = tenant_key(tenant_id, f"cost:model_usage:{tenant_id}")
             events = cast(
-                Any, redis.xrevrange(tenant_key(tenant_id, stream_key), max=start_id, count=count)
+                Any, redis.xrevrange(stream_key, max=start_id, count=count)
             ) or []
             
             # Parse event data
@@ -621,7 +640,7 @@ class CostTrackingService:
             return empty
 
         try:
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
 
             ids: List[str] = [cid]
             child_ids: List[str] = []
@@ -645,7 +664,9 @@ class CostTrackingService:
 
             for one_id in ids:
                 logical = self._conversation_totals_logical(tenant_id, one_id)
-                raw = cast(Dict[Any, Any], hgetall_first(redis, tenant_key(tenant_id, logical))) or {}
+                raw = cast(
+                    Dict[Any, Any], hgetall_first(redis, tenant_key(tenant_id, logical))
+                ) or {}
                 data = {_to_str(k): _to_str(v) for k, v in raw.items()}
                 cost_usd += float(data.get("cost_usd") or 0)
                 full_cost_usd += float(data.get("full_cost_usd") or 0)

@@ -6,7 +6,7 @@
 |------|-----------|-----------------|
 | **A — Unit (local)** | Fast tests, no Docker stack | `pytest tests/unit/ -v` |
 | **B — Docker integration (CI default)** | Unit + integration in Compose with Redis, Postgres, Keycloak. The `test-runner` command uses `-m "not distributed"`. | `cd tests && docker compose -f docker-compose.test.yml run --rm test-runner` |
-| **C — Full stack / distributed E2E** | Tests marked `@pytest.mark.distributed` dispatch to real Celery workers (`--profile workers`). Native chat uses in-process ASGI + `WorkerReadinessService`; a few suites still need `MOTET_DISTRIBUTED_STACK_HTTP_URL`. | See [TESTING_GUIDE.md](./TESTING_GUIDE.md); `--profile workers` + optional embedding env for artifact/RAG. |
+| **C — Full stack / distributed E2E** | Tests marked `@pytest.mark.distributed` dispatch to real Taskiq workers (`--profile workers`). Native chat uses in-process ASGI + `WorkerReadinessService`; a few suites still need `MOTET_DISTRIBUTED_STACK_HTTP_URL`. | See [TESTING_GUIDE.md](./TESTING_GUIDE.md); `--profile workers` + optional embedding env for artifact/RAG. |
 | **D — Live local models** | Gated GGUF smoke suite for all configured local models: chat/stop behavior plus capability-scoped structured output, tool use, and thinking controls. | `MOTET_RUN_LOCAL_MODEL_TESTS=1 MOTET_LOCAL_MODEL_DIR="$(pwd)/models" pytest tests/local_models/ -s` |
 
 Lane B is **not** the same as full E2E: it matches CI and skips distributed tests by default.
@@ -94,7 +94,7 @@ docker compose -f docker-compose.test.yml run --rm test-runner \
  python -m pytest tests/integration/api/test_openai_compat_agent_e2e.py -v
 ```
 
-The third is lane C: it dispatches to a real Celery worker, which is the only
+The third is lane C: it dispatches to a real Taskiq worker, which is the only
 way to cover tokens crossing a process boundary as encrypted stream frames.
 
 ```bash
@@ -113,7 +113,7 @@ forgetting the profile reports a skip rather than a timeout.
 
 Native `/api/v1/chat` (SSE, WebSocket, memory, events, health, `core.math_eval`)
 uses the same `--profile workers` gate. Fixtures live in
-`tests/integration/conftest.py` (`isolated_async_redis`, `ready_celery_workers`,
+`tests/integration/conftest.py` (`isolated_async_redis`, `ready_workers`,
 `native_chat_client`). Compose `mock-small` replies `You said: <prompt>` — assert
 the echo, not live-model essays. Live-provider CoT/tool checks are
 `tests/integration/reasoning/test_reasoning_live.py` (not `@distributed`; skip on mock).

@@ -25,7 +25,7 @@ Workflow runtime package for. This package exposes a stable public API at
 - `executor_suspend.py`: enter-pause mixin (checkpoint, operator control, nested/OAuth)
 - `executor_resume.py`: leave-pause mixin (tagged resume, parent–child continue)
 - `executor_lifecycle.py`: thin compatibility shim (`WorkflowLifecycleMixin`)
-- `executor_steps.py`: level / step / foreach-until / events / conditions mixin
+- `executor_steps.py`: level / step / foreach-until / events / conditions mixin. Independent levels use `portal_run_many`.
 - `checkpoint.py`: `WorkflowCheckpoint` Redis store for mid-graph suspension
 - `registry.py`: `WorkflowRegistry` scoped registry and schema export
 - `utils.py`: command lookup, validation, and parameter substitution helpers
@@ -36,7 +36,7 @@ detail and keep a single `self` surface.
 
 ### Step ownership and suspension (issue #149)
 
-Workflows may pause mid-graph without holding a Celery worker. Resume uses a
+Workflows may pause mid-graph without holding a worker slot. Resume uses a
 claim (`resume_epoch`) so replayed payloads cannot re-run Motet side effects.
 
 | Mechanism | How to author | Resume | Agent / OpenAI facade |

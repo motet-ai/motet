@@ -20,13 +20,18 @@ from motet.core.distributed.worker_readiness import (
 #       Parent process handles registration automatically via parent_coordinator.py
 
 
+def _redis_url() -> str:
+    """Compose test Redis, or local default when MOTET_REDIS_URL is unset."""
+    return os.environ.get("MOTET_REDIS_URL", "redis://localhost:6379/0")
+
+
 class TestReadinessServiceDebug:
     """Debug tests to identify readiness registration issues"""
     
     @pytest.mark.asyncio
     async def test_redis_connection_real(self):
         """Test actual Redis connection with the same URL workers use"""
-        redis_url = "redis://localhost:6379/0"
+        redis_url = _redis_url()
         
         try:
             # Test direct Redis connection
@@ -51,7 +56,7 @@ class TestReadinessServiceDebug:
     @pytest.mark.asyncio
     async def test_readiness_service_initialization(self):
         """Test readiness service initialization with real Redis"""
-        redis_url = "redis://localhost:6379/0"
+        redis_url = _redis_url()
         try:
             with patch.dict(os.environ, {"MOTET_REDIS_URL": redis_url}, clear=False):
                 service = WorkerReadinessService()
@@ -89,7 +94,7 @@ class TestReadinessServiceDebug:
     @pytest.mark.asyncio
     async def test_debug_redis_keys(self):
         """Debug what keys exist in Redis"""
-        redis_url = "redis://localhost:6379/0"
+        redis_url = _redis_url()
         
         try:
             redis_client = redis.from_url(redis_url)

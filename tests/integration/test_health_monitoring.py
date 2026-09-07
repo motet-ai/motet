@@ -56,9 +56,9 @@ async def test_api_health(native_chat_client) -> None:
         assert isinstance(components[name], bool), body
 
 
-def test_workers_are_ready(ready_celery_workers) -> None:
+def test_workers_are_ready(ready_workers) -> None:
     """Compose workers have registered ready in Redis."""
-    assert ready_celery_workers
+    assert ready_workers
     live = WorkerReadinessService().get_ready_workers()
     assert live, "WorkerReadinessService returned no ready workers"
-    assert set(ready_celery_workers) <= set(live)
+    assert set(ready_workers) <= set(live)

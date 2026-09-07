@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Recursively list file paths under an allowlisted root matching a safe glob/FNMATCH-style
@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from ...utils.async_helpers import run_blocking_io
 from ..protocol import err
 from ..registry import ToolRegistry
 from .path_policy import allowed_roots_from_csv, is_under_allowlist, resolve_allowlisted_path
@@ -151,7 +152,7 @@ def _run_walk(
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous path search (gevent/eventlet compatible)."""
+    """Path search; the directory walk offloads via ``run_blocking_io``."""
     root = params.get("root")
     pattern = params.get("pattern")
     if not root or not str(root).strip():
@@ -179,7 +180,8 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         if deny is not None:
             return deny
 
-        paths, truncated = _run_walk(
+        paths, truncated = run_blocking_io(
+            _run_walk,
             root_abs,
             str(pattern).strip(),
             max_results=max_results,

@@ -43,8 +43,9 @@ graph TB
 
 A worker's footprint depends mostly on its **pool type**, which you choose per worker:
 
-- **`eventlet` / `gevent`** pools are the cheapest per unit of concurrency. They are the right default for I/O-bound work — model calls, HTTP, Redis, most tool execution — and let one worker hold many concurrent tasks.
-- **`fork`** pools cost the most per process because each child carries a full interpreter and imported stack. Use them for CPU-bound work that must not block an event loop.
+- **`asyncio`** is the default Taskiq pool and the cheapest per unit of concurrency for I/O-bound work — model calls, HTTP, Redis, most tool execution.
+- **`threads`** is available when you want a multi-threaded process without an event loop as the worker scheduler.
+- **`fork`** costs the most per process because each child carries a full interpreter and imported stack. Use it for CPU-bound work that must not block an event loop.
 
 Independently of pool choice, keeping MCP servers out of the worker means the footprint stays flat as you attach more MCP servers. Adding a tenth MCP server does not make every worker larger.
 

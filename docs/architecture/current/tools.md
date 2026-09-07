@@ -25,7 +25,7 @@ Catalog reachability is `tools_search` → `tool_call`. `tools_search` returns m
 
 ## Built-ins worth knowing
 
-- HTTP: `core.http_get`, `core.http_post`, `core.http_get_browser`, `core.web_search`. Usable successes may attach `cache_control=same-turn`; a fresh same-signature hit replays a short notice instead of refetching. Default for other tools is `no-store`.
+- HTTP: `core.http_get`, `core.http_post`, `core.http_get_browser`, `core.web_search`, `core.oauth_download_url_with_token`. `http_get` / `http_post` / `oauth_download_url_with_token` and Instant Answers await on a command portal (`portal_http`). Usable successes may attach `cache_control=same-turn`; a fresh same-signature hit replays a short notice instead of refetching. Default for other tools is `no-store`. Builtin tools read conversation, task, and schedule fields from MotetContext (`get_tool_execution_context()`), not from attributes on the process MotetStack.
 - Files: `core.file_read`, `core.file_write`, `core.file_search` run on a **device worker**, not a datacenter worker.
 - Memory: `core.memory_store`, `core.memory_recall`, … — see [memory-artifacts.md](./memory-artifacts.md).
 - Skills: `core.activate_skill` — see [skills.md](./skills.md).

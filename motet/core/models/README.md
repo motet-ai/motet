@@ -23,7 +23,7 @@ The product catalog (providers, flagship ids, how to list the live registry) is 
 - Adapters are the only execution path.
 
 ### Implemented
-- OpenAI/Anthropic/Moonshot/DeepSeek/xAI/Meta/Gemini adapters with streaming, retries, and metrics/tracing.
+- OpenAI/Anthropic/Moonshot/DeepSeek/xAI/Meta/Gemini adapters with streaming, retries, and metrics/tracing. Cloud adapters use official async SDKs (`AsyncOpenAI`, `AsyncAnthropic`, Gemini `client.aio`) and `await_sdk` so `complete` / `stream` / `generate_images` await the Taskiq loop. Official clients are cached per credentials on a command portal so the worker reuses one HTTP pool bound to the Taskiq loop. Off-portal callers get a fresh client.
 - DeepSeek V4 Responses adapter (`deepseek-v4-flash`, `deepseek-v4-pro`) is the default path and maps `deepseek.web_search` to `{"type": "web_search"}`. Chat Completions remains registered as fallback (thinking toggle + `reasoning_content` replay).
 - xAI Grok 4.5 / 4.6 on `XAIResponsesAdapter` map `xai.web_search` to `{"type": "web_search"}`. Function tools can share that Responses request. Always-on reasoning + `prompt_cache_key` as before ($2/$0.50 cached/$6 per 1M tokens on 4.6).
 - Meta Muse Spark (`muse-spark-1.1`, `muse-spark-1.2`) on `MetaResponsesAdapter` at `https://api.meta.ai/v1`. Maps `meta.web_search` to `{"type": "web_search"}`. Always-on reasoning (`none` is a 400; thinking-off sends `minimal`; `max` clamps to `xhigh`). Inherits OpenAI `store=false` + encrypted reasoning replay. Standard-tier pricing $1.25 / $0.15 cached / $4.25 per 1M tokens. Contributor (train-on-your-data) is not registered.

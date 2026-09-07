@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-04
 
 Description:
     Shared types for the distributed command system (issue #158). Extracted from
@@ -81,6 +81,15 @@ class DistributedCommandContext(CommandContext):
     preferred_worker_ids: List[str] = Field(default_factory=list)
     priority: int = 5  # EventPriority.NORMAL
     preferred_pool_type: Optional[str] = None  # ADR-0033: "high_concurrency", "process", or None
+    on_loop: bool = False  # Bundle opt-in to the Taskiq portal; core ignores this
+
+    # Continuation (journaled re-entry). resumable commands may suspend at
+    # suspend=True composition calls; resume_epoch > 0 marks a resume slice;
+    # continuation_parent_id tags a child whose completion decrements the
+    # suspended parent's barrier.
+    resumable: bool = False
+    resume_epoch: int = 0
+    continuation_parent_id: Optional[str] = None
     target_worker_id: Optional[str] = None  # Force execution on specific worker
     worker_affinity: Optional[str] = None  # Affinity key for consistent worker selection
     avoid_worker_ids: List[str] = Field(default_factory=list)  # Workers to avoid

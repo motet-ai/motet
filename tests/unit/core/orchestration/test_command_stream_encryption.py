@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-03
 
 Description:
     Unit tests for ADR-0056 command streaming encryption. Ensures that
@@ -46,8 +46,11 @@ class DummyEncryptionService:
 
 def test_stream_event_writes_encrypted_envelope_not_plaintext():
     # Minimal MotetContext with required fields and a mocked redis client
+    # MotetContext wraps the injected client in the portal-aware facade, so
+    # assert against our own mock reference (off-portal calls delegate to it).
+    mock_redis = MagicMock()
     ctx = MotetContext(
-        redis=MagicMock(),
+        redis=mock_redis,
         task_id="task-1",
         command_id="cmd-1",
         tenant_id="tenant-a",
@@ -60,10 +63,10 @@ def test_stream_event_writes_encrypted_envelope_not_plaintext():
     with patch("motet.core.security.encryption_service.get_encryption_service", return_value=DummyEncryptionService()):
         ctx.stream_event("token", data="secret-token")
 
-    assert ctx.redis.xadd.called
-    _, kwargs = ctx.redis.xadd.call_args
+    assert mock_redis.xadd.called
+    _, kwargs = mock_redis.xadd.call_args
     # stream_key is positional in call; fields are second positional
-    args = ctx.redis.xadd.call_args[0]
+    args = mock_redis.xadd.call_args[0]
     assert len(args) >= 2
     fields = args[1]
 
@@ -73,8 +76,9 @@ def test_stream_event_writes_encrypted_envelope_not_plaintext():
 
 
 def test_stream_event_writes_parent_agent_id_plaintext():
+    mock_redis = MagicMock()
     ctx = MotetContext(
-        redis=MagicMock(),
+        redis=mock_redis,
         task_id="task-1",
         command_id="cmd-1",
         tenant_id="tenant-a",
@@ -92,7 +96,7 @@ def test_stream_event_writes_parent_agent_id_plaintext():
     ):
         ctx.stream_event("token", data="secret-token")
 
-    fields = ctx.redis.xadd.call_args[0][1]
+    fields = mock_redis.xadd.call_args[0][1]
     assert fields["agent_id"] == "core.default.spawn-1"
     assert fields["parent_agent_id"] == "core.default"
     assert "data" not in fields

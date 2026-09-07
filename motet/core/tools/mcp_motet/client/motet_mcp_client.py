@@ -5,10 +5,10 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-09-02
 
 Description:
-    Simplified distributed MCP client for Celery workers using Motet Streams in the Motet
+    Simplified distributed MCP client for Taskiq workers using Motet Streams in the Motet
     distributed framework. Provides synchronous tool calling interface compatible with
     existing LibTmuxMCPManager API. Includes comprehensive tool execution and
     schema discovery with distributed coordination.
@@ -20,6 +20,7 @@ Dependencies:
     - structlog: Structured logging and observability
     - typing: Type hints and annotations
     - MCP protocol and stream operations
+    - motet.core.workers.sync_portal: await stream I/O on a command portal
 
 Usage:
     from motet.core.tools.mcp_motet.client.motet_mcp_client import MotetMCPClient
@@ -34,20 +35,23 @@ Usage:
     result = client.call_tool("get_weather", {"location": "NYC"})
 
 Notes:
-    - Provides simplified distributed MCP client for Celery workers
+    - Provides simplified distributed MCP client for Taskiq workers
     - Includes synchronous tool calling interface
     - Supports Motet Streams for distributed coordination
     - Includes comprehensive tool execution and schema discovery
     - Supports timeout handling and error management
     - Integrates with MCP protocol and stream operations
     - Includes comprehensive observability and logging
+    - Stream XADD / XREADGROUP / XACK / XGROUP / EXPIRE await the Taskiq loop
+      on a command portal (same pattern as local inference). Off-portal
+      callers keep the sync Redis client.
 """
 
 import os
 import time
 import uuid
 import structlog
-from typing import Any, Dict, Optional, cast
+from typing import Any, Callable, Dict, Optional, cast
 import yaml
 from pathlib import Path
 from ....workers.concurrency_primitives import worker_sleep
@@ -88,7 +92,7 @@ def _resolve_mcp_routing_prefix(target_worker_id: Optional[str] = None) -> Optio
     meant "send this MCP request to a specific worker's stream"; in the
     sibling-manager world that semantic no longer applies — MCP routing
     is manager-keyed and worker affinity is enforced separately by the
-    Celery command bus.
+    Taskiq command bus.
 
     Order of precedence:
 
@@ -153,15 +157,15 @@ def _purge_worker_mcp_streams(redis_client: Any, worker_id: Optional[str], reaso
 
 class MotetMCPClient:
     """
-    Synchronous Motet MCP client for Celery workers.
+    Synchronous Motet MCP client for Taskiq workers.
     
     This is a thin client that publishes tool call requests to Motet Streams
     and waits for responses. All instance management (proxy creation, lifecycle,
     health monitoring) is handled by MCPInstanceManager running in the parent
-    Celery worker process.
+    Taskiq worker process.
     
     Key features:
-    - Synchronous API suitable for Celery worker tasks
+    - Synchronous API suitable for Taskiq worker tasks
     - Worker-affinity routing for stateful services
     - Context-aware stream naming (shared/conversation/task/tenant)
     - Compatible with existing LibTmuxMCPManager API
@@ -250,6 +254,66 @@ class MotetMCPClient:
             )
         return scope
     
+    def _mcp_redis_id(self) -> str:
+        return f"motet_mcp_manager_{self.manager_id}"
+
+    def _stream_call(self, redis_client: Any, op: Callable[[Any], Any]) -> Any:
+        """One MCP stream op, portal-aware (async client under a portal)."""
+        from motet.core.distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            op, client_id=self._mcp_redis_id(), sync_client=redis_client
+        )
+
+    def _xadd(self, redis_client: Any, stream: str, fields: Any) -> Any:
+        return self._stream_call(redis_client, lambda c: c.xadd(stream, fields))
+
+    def _xreadgroup(
+        self,
+        redis_client: Any,
+        group_name: str,
+        consumer_name: str,
+        streams: Dict[str, str],
+        *,
+        count: int,
+        block: int,
+    ) -> Any:
+        return self._stream_call(
+            redis_client,
+            lambda c: c.xreadgroup(
+                group_name, consumer_name, streams, count=count, block=block
+            ),
+        )
+
+    def _xack(
+        self, redis_client: Any, stream: str, group_name: str, message_id: Any
+    ) -> Any:
+        return self._stream_call(
+            redis_client, lambda c: c.xack(stream, group_name, message_id)
+        )
+
+    def _xgroup_create(
+        self,
+        redis_client: Any,
+        stream: str,
+        group_name: str,
+        *,
+        id: str = "$",
+        mkstream: bool = True,
+    ) -> Any:
+        return self._stream_call(
+            redis_client,
+            lambda c: c.xgroup_create(stream, group_name, id=id, mkstream=mkstream),
+        )
+
+    def _xgroup_destroy(self, redis_client: Any, stream: str, group_name: str) -> Any:
+        return self._stream_call(
+            redis_client, lambda c: c.xgroup_destroy(stream, group_name)
+        )
+
+    def _expire(self, redis_client: Any, key: str, ttl_seconds: int) -> Any:
+        return self._stream_call(redis_client, lambda c: c.expire(key, ttl_seconds))
+
     def _refresh_stream_ttl(self, redis_client, stream_name: str) -> None:
         """
         Refresh TTL for a stream based on lifecycle (ADR-0058).
@@ -278,7 +342,7 @@ class MotetMCPClient:
                     ttl_seconds = ttl_by_lifecycle.get(lifecycle)
 
                 if ttl_seconds is not None:
-                    redis_client.expire(stream_name, ttl_seconds)
+                    self._expire(redis_client, stream_name, ttl_seconds)
                     logger.debug(
                         "Refreshed stream TTL",
                         stream_name=stream_name,
@@ -301,11 +365,11 @@ class MotetMCPClient:
                   timeout_seconds: Optional[int] = None,
                   command_context: Optional[Any] = None) -> Dict[str, Any]:
         """
-        Call a tool on an MCP service (synchronous for Celery workers).
+        Call a tool on an MCP service (synchronous for Taskiq workers).
         
         This method provides compatibility with the existing LibTmuxMCPManager API
         while using Motet Streams for communication. Uses synchronous Redis operations
-        suitable for Celery worker context.
+        suitable for Taskiq worker context.
         
         Args:
             service_id: ID of the service
@@ -470,7 +534,7 @@ class MotetMCPClient:
             )
             
             self._prepare_response_group(request_id, response_stream, redis_client)
-            message_id = redis_client.xadd(request_stream, cast(Any, request_data))
+            message_id = self._xadd(redis_client, request_stream, cast(Any, request_data))
             
             # Refresh TTL to keep active streams alive
             self._refresh_stream_ttl(redis_client, request_stream)
@@ -612,7 +676,7 @@ class MotetMCPClient:
             message_type=request_msg.stream_type.value,
         )
         self._prepare_response_group(request_id, response_stream, redis_client)
-        message_id = redis_client.xadd(request_stream, cast(Any, request_data))
+        message_id = self._xadd(redis_client, request_stream, cast(Any, request_data))
         self._refresh_stream_ttl(redis_client, request_stream)
         logger.info(
             "Published MCP request to Motet Stream",
@@ -633,7 +697,9 @@ class MotetMCPClient:
         """
         group_name = f"manager-{self.manager_id}-{request_id}"
         try:
-            redis_client.xgroup_create(response_stream, group_name, id="$", mkstream=True)
+            self._xgroup_create(
+                redis_client, response_stream, group_name, id="$", mkstream=True
+            )
             logger.debug(
                 "mcp_client_created_consumer_group_pre_publish",
                 response_stream=response_stream,
@@ -652,7 +718,7 @@ class MotetMCPClient:
 
     def _wait_for_response_sync(self, request_id: str, response_stream: str, 
                                 timeout_ms: int, redis_client) -> Dict[str, Any]:
-        """Wait for a response to a specific request (synchronous for Celery workers)."""
+        """Wait for a response to a specific request (synchronous for Taskiq workers)."""
         import json
         
         start_time = time.time()
@@ -676,7 +742,9 @@ class MotetMCPClient:
             # Try to create consumer group (ignore if exists)
             try:
                 # Use "$" to read new responses after this request starts waiting.
-                redis_client.xgroup_create(response_stream, group_name, id="$", mkstream=True)
+                self._xgroup_create(
+                    redis_client, response_stream, group_name, id="$", mkstream=True
+                )
                 logger.debug("mcp_client_created_consumer_group",
                             response_stream=response_stream,
                             group_name=group_name)
@@ -700,11 +768,13 @@ class MotetMCPClient:
                                 timeout_seconds=timeout_seconds)
                 # Check for response messages (blocking read with 1s timeout)
                 try:
-                    messages = redis_client.xreadgroup(
-                        group_name, consumer_name,
+                    messages = self._xreadgroup(
+                        redis_client,
+                        group_name,
+                        consumer_name,
                         {response_stream: ">"},
                         count=10,
-                        block=1000
+                        block=1000,
                     )
                 except Exception as e:
                     logger.debug(f"Error reading from stream: {e}")
@@ -755,7 +825,9 @@ class MotetMCPClient:
                                           has_result="result" in response_msg.jsonrpc_response,
                                           has_error="error" in response_msg.jsonrpc_response)
                                 
-                                redis_client.xack(response_stream, group_name, message_id)
+                                self._xack(
+                                    redis_client, response_stream, group_name, message_id
+                                )
                                 
                                 # Return the JSON-RPC response
                                 jsonrpc_response = response_msg.jsonrpc_response
@@ -769,7 +841,9 @@ class MotetMCPClient:
                             
                             # Different request for this stream. Acknowledge for this
                             # per-request group only and keep waiting.
-                            redis_client.xack(response_stream, group_name, message_id)
+                            self._xack(
+                                redis_client, response_stream, group_name, message_id
+                            )
                             
                         except EncryptionError as e:
                             logger.error(
@@ -816,7 +890,7 @@ class MotetMCPClient:
         finally:
             # Best-effort cleanup: per-request consumer group should not persist.
             try:
-                redis_client.xgroup_destroy(response_stream, group_name)
+                self._xgroup_destroy(redis_client, response_stream, group_name)
             except Exception:
                 pass  # best-effort cleanup; consumer group may not exist
     def list_tools(self, service_id: str,
@@ -830,7 +904,7 @@ class MotetMCPClient:
                     target_worker_id: Optional[str] = None,
                     timeout_seconds: Optional[int] = None) -> Dict[str, Any]:
         """
-        List available tools from a service (synchronous for Celery workers).
+        List available tools from a service (synchronous for Taskiq workers).
         
         Args:
             service_id: ID of the service
@@ -993,7 +1067,7 @@ class MotetMCPClient:
             )
             
             self._prepare_response_group(request_id, response_stream, redis_client)
-            message_id = redis_client.xadd(request_stream, cast(Any, request_data))
+            message_id = self._xadd(redis_client, request_stream, cast(Any, request_data))
             
             # Refresh TTL to keep active streams alive
             self._refresh_stream_ttl(redis_client, request_stream)

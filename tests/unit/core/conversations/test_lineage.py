@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for motet.core.conversations.lineage: opaque isolated
@@ -74,7 +74,9 @@ def test_nested_mint_inherits_stored_root(fake_redis: FakeRedis) -> None:
 def test_root_of_requires_parentage_record(fake_redis: FakeRedis) -> None:
     iso = lineage.mint_isolated_conversation("parent", tenant_id="t1")
     assert lineage.root_conversation_id_of(iso.conversation_id, tenant_id="t1") == "parent"
+    assert lineage.parent_conversation_id_of(iso.conversation_id, tenant_id="t1") == "parent"
     assert lineage.root_conversation_id_of("plain-conversation", tenant_id="t1") is None
+    assert lineage.parent_conversation_id_of("plain-conversation", tenant_id="t1") is None
     assert lineage.root_conversation_id_of(iso.conversation_id) is None
     assert lineage.is_child_conversation_id(iso.conversation_id, tenant_id="t1")
     assert not lineage.is_child_conversation_id("plain", tenant_id="t1")
@@ -139,7 +141,13 @@ class FakeRedis:
 @pytest.fixture()
 def fake_redis(monkeypatch: pytest.MonkeyPatch) -> FakeRedis:
     fake = FakeRedis()
-    monkeypatch.setattr(lineage, "get_sync_redis_client", lambda client_id: fake)
+    from motet.core.distributed import redis_manager
+
+    # Lineage ops go through portal_redis_call, which resolves the sync
+    # client (no portal in unit tests) from redis_manager.
+    monkeypatch.setattr(
+        redis_manager, "get_sync_redis_client", lambda client_id="default": fake
+    )
     return fake
 
 
@@ -170,7 +178,9 @@ def test_record_and_list_swallow_redis_failures(monkeypatch: pytest.MonkeyPatch)
     def _boom(client_id: str) -> Any:
         raise ConnectionError("redis down")
 
-    monkeypatch.setattr(lineage, "get_sync_redis_client", _boom)
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_sync_redis_client", _boom
+    )
     assert (
         lineage.record_conversation_lineage_sync(
             tenant_id="t1",
@@ -211,10 +221,46 @@ def test_forget_removes_parentage_and_index(fake_redis: FakeRedis) -> None:
     assert lineage.root_conversation_id_of(child.conversation_id, tenant_id="t1") is None
 
 
+def test_parentage_awaits_async_client_on_portal(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    class _AsyncClient:
+        async def hgetall(self, key: str) -> Dict[str, str]:
+            calls.append(key)
+            return {"parent": "p", "root": "r"}
+
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_redis_client",
+        lambda client_id: _AsyncClient(),
+    )
+    monkeypatch.setattr(
+        "motet.core.workers.sync_portal.has_command_portal",
+        lambda: True,
+    )
+
+    def _await(awaitable: Any) -> Any:
+        import asyncio
+
+        return asyncio.run(awaitable)
+
+    monkeypatch.setattr(
+        "motet.core.workers.sync_portal.portal_await",
+        _await,
+    )
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_sync_redis_client",
+        lambda client_id: (_ for _ in ()).throw(AssertionError("sync Redis on portal")),
+    )
+    assert lineage.parent_conversation_id_of("iso-x", tenant_id="t1") == "p"
+    assert calls
+
+
 def test_forget_and_descendants_swallow_redis_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     def _boom(client_id: str) -> Any:
         raise ConnectionError("redis down")
 
-    monkeypatch.setattr(lineage, "get_sync_redis_client", _boom)
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_sync_redis_client", _boom
+    )
     lineage.forget_conversation_lineage_sync(tenant_id="t1", conversation_id="iso-abc")
     assert lineage.list_descendant_conversations_sync(tenant_id="t1", conversation_id="p") == []

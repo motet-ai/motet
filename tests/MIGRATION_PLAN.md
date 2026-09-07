@@ -117,15 +117,15 @@ services:
   # Add worker services
   reasoning-worker:
     build: .
-    command: celery -A motet.core.eventing.tasks worker --queues=reasoning
+    command: taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 1000 --log-level INFO
     
   tool-worker:
     build: .
-    command: celery -A motet.core.eventing.tasks worker --queues=tools
+    command: taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 1000 --log-level INFO
     
   model-worker:
     build: .
-    command: celery -A motet.core.eventing.tasks worker --queues=models
+    command: taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 1000 --log-level INFO
 ```
 
 #### **For MCP Tests** (External integration)

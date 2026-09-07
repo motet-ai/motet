@@ -4,7 +4,7 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-08-31
  *
  * Description:
  *     Tenant-scoped memory browser for the manage app. Lists recent memories
@@ -1099,7 +1099,7 @@ export function MemoryPage({ scope }: MemoryPageProps) {
             <InfoCircleOutlined />{" "}
             {searchMode === "contains"
               ? `Substring match on content and tags in the newest ${browseLimit} memories in this scope.`
-              : "Vector similarity via memory recall. Results are from the authenticated principal's index; pick a tenant to narrow KV filters."}
+              : "Vector similarity on the selected tenant's long-term index. An admin tenant or motet selection searches every principal in that scope."}
           </Text>
           <Space wrap>
             <Select

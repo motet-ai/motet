@@ -9,7 +9,7 @@ Last Modified: 2026-08-19
 
 Description:
     Lane C coverage for Redis pub/sub event delivery. A native chat turn
-    dispatched to a Celery worker must publish onto
+    dispatched to a Taskiq worker must publish onto
     ``{tenant}:events:channel`` (issue #233). Tests ``PSUBSCRIBE
     *:events:channel`` so tenant and leftover platform publishes are visible.
 
@@ -53,8 +53,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless a Celery worker is ready."""
+def _workers(ready_workers):
+    """Skip unless a Taskiq worker is ready."""
 
 
 async def test_worker_chat_publishes_events_on_redis(native_chat_client) -> None:

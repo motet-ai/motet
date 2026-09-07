@@ -94,7 +94,7 @@ def _filter_tools(items: List[Dict[str, Any]], params: ToolsListParams) -> List[
 
 
 def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
-    """List configured tools with optional filters (synchronous for Celery workers - ADR-0033)."""
+    """List configured tools with optional filters (synchronous for Taskiq workers)."""
     try:
         parsed = ToolsListParams(**(params or {}))
     except Exception as exc:

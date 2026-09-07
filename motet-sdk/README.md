@@ -70,6 +70,23 @@ rather than assigning afterwards. Methods like `do`, `join`, `apply`, and
 `maybe` raise `NotImplementedError` by default — override them on the instance
 to stub sub-command calls.
 
+For `resumable=True` commands, use `run_resume_check` to verify the body
+survives suspend/resume: it forces every `suspend=True` composition call
+through an in-memory suspend/resume cycle and fails on unstable call order
+or a child executed twice:
+
+```python
+from motet_sdk import run_resume_check
+
+def test_my_command_is_resume_safe():
+    report = run_resume_check(
+        my_command,
+        MyCommandData(input_value="x"),
+        child_results={"fetch_page": {"content": "..."}},
+    )
+    assert report.resume_count >= 1
+```
+
 ## Bundle manifest
 
 Validate a bundle directory:

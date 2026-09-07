@@ -41,6 +41,7 @@ Any other value runs as `auto`. There is no `strategy`, `react`, `direct`, `cot`
 - Fan-out: `core.spawn_agents`. Width cap 8 (reject over cap, do not truncate). Children cannot spawn again (`exclude_tools`). Handback tools are not inherited. Partial failure degrades the observation, not the turn. Each child is an isolated conversation with an opaque id and stored parent/root pointers; `agent_loop` joins with that `conversation_id`. The child is registered at mint under the parent chat agent (sidebar list) and records `turn_agent_id=core.subagent` plus the per-task tool cage. The spawn instruction is the first user message so opening the card shows that conversation while it runs. First-turn brief and follow-up `agent_turn` both resolve `core.subagent` (prompt, hooks, rails, no spawn). The parent turn stores a card pointer (`spawn_children`); live SSE still uses `{parent}.spawn-N`. Deleting the parent conversation deletes those isolated children.
 - Suspend/resume: Turn Runtime owns checkpoint write, start, resume, continue-after-budget. Checkpoints live in `motet/core/checkpoints/`. Handback tools checkpoint and return `stop_reason="suspended"`.
 - Budget wrap-up and forced finalize live in the loop, not in a second executor.
+- Wait policy: `agent_turn` is `resumable=True` (journaled re-entry armed on every turn). Local compose and EC2 stacks default `MOTET_TURN_SUSPEND_WAITS` on, so the loop's model call and tool batch run `suspend=True` — the worker slot is released for the duration of the child instead of parking (`suspend_policy.py`). Set `0` or `off` to park. Lifecycle events do not duplicate on re-entry (`motet.replaying` gates the emitters); the transcript sequence is owner-keyed so re-entry returns the same number; observation-cache hits ignore the wall-clock TTL in this mode so the hit/miss decision is identical on every slice; the `max_tool_time` rail accumulates from journaled child durations. Handback/turn-level suspension (`TurnCheckpoint`) is unchanged and completes the command normally. Manage task-flow shows a suspended turn as in-progress on the same `agent_turn` node (`resume_epoch` when stamped), not as complete.
 
 ## Agent contract
 
@@ -61,6 +62,6 @@ Analysis is observation only. It does not pick a turn mode (`turn_gate` stays lo
 ## Paths
 
 - Turn: `motet/core/orchestration/turn/agent_turn.py`, `gate.py`, `runtime/`
-- Loop: `motet/core/reasoning/react/agent.py`, `agentic_loop.py`, `agentic_loop_data.py`
+- Loop: `motet/core/reasoning/react/agent.py`, `agentic_loop.py`, `agentic_loop_data.py`, `suspend_policy.py`
 - Fan-out: `core.spawn_agents` tool
 - Onboarding (author-facing): `docs/developer_onboarding/07a-agent-loop.md`

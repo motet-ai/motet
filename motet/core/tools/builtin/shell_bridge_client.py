@@ -5,16 +5,19 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-03-30
+Last Modified: 2026-09-02
 
 Description:
     POST argv/cwd to the host shell bridge (motet-cli device start --shell-exec-bridge).
 
 Dependencies:
     - stdlib json, urllib
+    - motet.core.utils.async_helpers: run_blocking_io so the Taskiq loop
+      is not stuck on a host shell call (up to 120s)
 
 Notes:
     - cwd must be a host absolute path allowed by MOTET_SHELL_BRIDGE_CWD_ALLOWLIST on the bridge.
+    - urllib stays sync; the call hops to a worker thread on a command portal.
 """
 
 from __future__ import annotations
@@ -66,8 +69,13 @@ def exec_via_bridge(
     req.add_header("Content-Length", str(len(body)))
 
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode("utf-8")
+        from motet.core.utils.async_helpers import run_blocking_io
+
+        def _read() -> bytes:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return resp.read()
+
+        raw = run_blocking_io(_read).decode("utf-8")
     except urllib.error.HTTPError as e:
         msg = e.read().decode("utf-8", errors="replace")[:800]
         return err(f"shell bridge HTTP {e.code}: {msg}")

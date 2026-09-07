@@ -1,45 +1,37 @@
 # Concurrency Primitives
 
-Motet provides **pool-agnostic concurrency primitives** that automatically adapt to your worker pool type (fork, threads, or gevent). Write thread-safe code once, and it works correctly across all worker pools.
+Motet provides **stable concurrency primitives** (`WorkerLock`, `worker_sleep`, `WorkerExecutor`, …) so command and bundle code does not branch on worker pool type. Implementations are always threading. Detection reports `asyncio`, `threads`, or `fork` for health and logs.
 
 ## Overview
 
-Concurrency primitives enable safe coordination when multiple operations access shared resources. Motet's primitives are **drop-in replacements** for Python's `threading` module, with automatic adaptation to the worker pool type.
+Concurrency primitives enable safe coordination when multiple operations access shared resources. Motet's primitives are **drop-in replacements** for Python's `threading` module. Keep these names even on the default asyncio Taskiq worker — sync `def` command bodies still use threading locks, not `asyncio.Lock`.
 
-### Why Pool-Agnostic Primitives?
+### Worker pools
 
-Three pools are supported, and they do not share a concurrency model:
+- **asyncio**: default Taskiq worker. Command bodies stay sync; primitives are threading.
+- **threads**: multi-threaded process
+- **fork**: multi-process (Unix)
 
-- **Fork pool**: Multi-process (default on Unix)
-- **Threads pool**: Multi-threaded
-- **Gevent pool**: Green threads (cooperative multitasking)
+Gevent and eventlet are not supported. Monkeypatch or `--pool=gevent` / `--pool=eventlet` raises `RuntimeError`.
 
-The reason this matters is that `threading.Lock` is not merely suboptimal on gevent — it can deadlock, because a real OS lock blocks the entire hub rather than yielding to another greenlet. `WorkerLock` resolves to `gevent.lock.Semaphore(1)` there and to `threading.Lock` elsewhere, so the same code is correct on all three.
+### What each primitive is
 
-Eventlet is **not** supported. If eventlet monkey-patching is detected, pool detection raises `RuntimeError` rather than degrading quietly — use gevent for green threads.
-
-### What each primitive becomes
-
-Every primitive picks its implementation at construction, from the detected pool. You never select one yourself; this table is here so you can reason about behaviour and read a stack trace.
-
-| Primitive | Fork / Threads | Gevent |
-|-----------|----------------|--------|
-| `WorkerLock` | `threading.Lock` | `gevent.lock.Semaphore(1)` |
-| `WorkerRLock` | `threading.RLock` | `gevent.lock.RLock` |
-| `WorkerEvent` | `threading.Event` | `gevent.event.Event` |
-| `WorkerSemaphore` | `threading.Semaphore` | `gevent.lock.Semaphore` |
-| `WorkerLocal` | `threading.local` | `gevent.local.local` |
-| `WorkerThread` | `threading.Thread` | `gevent.spawn` |
-| `worker_sleep` | `time.sleep` | `gevent.sleep` |
-| `WorkerExecutor` | `ThreadPoolExecutor` | `gevent.pool.Pool` |
-
-If gevent is unavailable when the gevent pool is selected, each primitive logs a warning and falls back to its threading equivalent rather than failing.
+| Primitive | Implementation |
+|-----------|----------------|
+| `WorkerLock` | `threading.Lock` |
+| `WorkerRLock` | `threading.RLock` |
+| `WorkerEvent` | `threading.Event` |
+| `WorkerSemaphore` | `threading.Semaphore` |
+| `WorkerLocal` | `contextvars.ContextVar` (copy-on-write mapping) |
+| `WorkerThread` | `threading.Thread` |
+| `worker_sleep` | `asyncio.sleep` on a command portal; otherwise `time.sleep` |
+| `WorkerExecutor` | `ThreadPoolExecutor` |
 
 ## Pool-Agnostic Primitives
 
 ### WorkerLock - Mutual Exclusion
 
-Ensures only one thread/greenlet can access a resource at a time.
+Ensures only one thread can access a resource at a time.
 
 Examples on this page assume the standard command imports:
 
@@ -67,9 +59,13 @@ def update_cache(data: MyData, motet: MotetContext):
 
 Use it to protect a shared data structure, coordinate file access, or make a read-modify-write sequence atomic.
 
+**Do not hold `WorkerLock` across a park.** It is `threading.Lock`. Core commands and `@motet.command(on_loop=True)` bodies run on the Taskiq loop thread. If command A holds the lock and then awaits (`motet.do`, `worker_sleep`, `run_async_safe`, an SDK call) while command B blocks on `acquire()`, the worker deadlocks. Keep the critical section to in-memory work only; release before any wait. Bundle commands without `on_loop` run on a dedicated thread pool; a blocking call there costs that thread, not the worker.
+
+Unconverted blocking I/O on the portal (sync `requests`, a sync DB driver, CPU-heavy work, direct `get_sync_client()` on the command path) freezes every in-flight task on that worker. Use `run_async_safe` for official async clients. Use `run_blocking_io` (`from motet.core.utils.async_helpers import run_blocking_io`, or `motet_sdk.concurrency`) only for sync libraries that have no async client (it is `asyncio.to_thread` on a portal). Redis artifact store operations already wrap that hatch as whole methods. The S3 artifact store uses it only for envelope encrypt/decrypt; Redis indexes use the portal facade and obstore uses `*_async` via `run_async_safe`. Set `on_loop=True` only when the body never blocks; the bundle test harness runs those callables under BlockBuster.
+
 ### WorkerRLock - Reentrant Lock
 
-Allows the same thread/greenlet to acquire the lock multiple times (recursive locking).
+Allows the same thread to acquire the lock multiple times (recursive locking).
 
 ```python
 from motet.core.workers.concurrency_primitives import WorkerRLock
@@ -95,7 +91,7 @@ Use it when a locked function calls another that needs the same lock: nested hel
 
 ### WorkerEvent - Cross-Thread Signaling
 
-Allows threads/greenlets to signal each other.
+Allows threads to signal each other.
 
 ```python
 from motet.core.workers.concurrency_primitives import WorkerEvent, WorkerThread
@@ -153,9 +149,10 @@ def query_database(data: MyData, motet: MotetContext):
 
 Use it to cap a connection pool, enforce a quota, or hold concurrency below whatever limit the resource itself imposes.
 
-### WorkerLocal - Per-Worker Storage
+### WorkerLocal - Per-Task Storage
 
-Thread-local or greenlet-local storage for per-worker data.
+Task-local storage for per-command data. Concurrent `join` / `apply` children
+on the same worker thread each get their own mapping.
 
 ```python
 from motet.core.workers.concurrency_primitives import WorkerLocal
@@ -165,7 +162,7 @@ worker_local = WorkerLocal()
 
 @motet.command()
 def process_request(data: MyData, motet: MotetContext):
-    # Each worker gets its own copy
+    # Each command task gets its own copy
     worker_local.request_id = motet.task_id
     worker_local.start_time = time.time()
     worker_local.db_connection = create_db_connection()
@@ -197,7 +194,7 @@ Use it for per-request context such as a request id, for per-worker database con
 
 ### WorkerThread - Spawn Threads/Greenlets
 
-Spawns threads or greenlets depending on pool type.
+Spawns an OS thread.
 
 ```python
 from motet.core.workers.concurrency_primitives import WorkerThread
@@ -225,11 +222,11 @@ def parallel_processing(data: MyData, motet: MotetContext):
 
 Use it for parallel processing, background work, and concurrent I/O.
 
-**Important**: For async operations in gevent, use `run_async_safe()` instead (see Async Integration below).
+**Important**: For async libraries from sync command code, use `run_async_safe()` instead (see Async Integration below).
 
-### worker_sleep() - Cooperative Yielding
+### worker_sleep() - Delay
 
-Sleep function that cooperates with the pool type.
+Sleeps for the given seconds. On a Taskiq command portal this awaits the worker loop so other in-flight tasks can run. Otherwise it is `time.sleep`.
 
 ```python
 from motet.core.workers.concurrency_primitives import worker_sleep
@@ -241,7 +238,6 @@ def polling_operation(data: MyData, motet: MotetContext):
         if status == "complete":
             return {"status": status}
         
-        # Cooperative sleep - yields to other greenlets on gevent
         worker_sleep(1.0)  # Sleep 1 second
     
     return {"status": "timeout"}
@@ -251,7 +247,7 @@ Use it in polling loops, retry backoff, and anywhere else you would reach for a 
 
 ### WorkerExecutor - Pool-Aware Concurrent Execution
 
-Use `WorkerExecutor` when you would reach for `concurrent.futures.ThreadPoolExecutor`. It keeps a ThreadPoolExecutor-compatible API (`submit`, `map`, context manager) but picks the right backend for the worker pool.
+Use `WorkerExecutor` when you would reach for `concurrent.futures.ThreadPoolExecutor`. It keeps a ThreadPoolExecutor-compatible API (`submit`, `map`, context manager).
 
 ```python
 from motet.core.workers.concurrency_primitives import WorkerExecutor
@@ -268,14 +264,8 @@ def batch_process(data: MyData, motet: MotetContext):
 ```
 
 **Why this matters**:
-- `ThreadPoolExecutor` always spawns **real OS threads**. On a gevent worker configured for high concurrency, that can mean hundreds or thousands of OS threads (high memory, slow context switching).
-- `WorkerExecutor` uses **`gevent.pool.Pool`** on gevent (cooperative greenlets) and `ThreadPoolExecutor` on fork/threads.
-
-**Pool behavior**:
-| Pool | Backend |
-|------|---------|
-| Fork / Threads | `concurrent.futures.ThreadPoolExecutor` |
-| Gevent | `gevent.pool.Pool` |
+- Command and bundle code keep one executor name across asyncio, threads, and fork.
+- `WorkerExecutor` is `ThreadPoolExecutor` on every supported pool.
 
 **Submit + collect (with per-task errors)**:
 
@@ -312,20 +302,7 @@ def parallel_steps(data: MyData, motet: MotetContext):
 - Distributed fan-out across workers — use `motet.join()` / `motet.apply()` (or SDK equivalents), not an in-process executor
 - A single call — just invoke the function
 
-**Anti-pattern on gevent**:
-
-```python
-from concurrent.futures import ThreadPoolExecutor
-from motet.core.workers.concurrency_primitives import WorkerExecutor
-
-# BAD on gevent: up to N real OS threads
-with ThreadPoolExecutor(max_workers=1000) as executor:
-    futures = [executor.submit(task, i) for i in range(1000)]
-
-# GOOD: cooperative greenlets on gevent; ThreadPoolExecutor on fork/threads
-with WorkerExecutor(max_workers=1000) as executor:
-    futures = [executor.submit(task, i) for i in range(1000)]
-```
+Prefer `WorkerExecutor` over importing `ThreadPoolExecutor` in command bodies so the same code stays on the Motet primitive surface.
 
 ## Async Integration
 
@@ -342,18 +319,21 @@ def fetch_data(data: MyData, motet: MotetContext):
             response = await client.get(data.url)
             return response.json()
     
-    # Run async code - works on all pool types!
+    # On a command portal this awaits the Taskiq loop
     result = run_async_safe(fetch())
     return result
 ```
 
 **How It Works**:
-- **Fork/Threads**: Uses `asyncio.run()`
-- **Gevent**: Uses `asyncio-gevent` bridge (isolates asyncio in real OS thread)
+- Command portal open (Taskiq process): await on the worker loop
+- No running loop: create a loop on this thread and run until complete
+- Loop already running without a portal: run the coroutine on a new loop in a worker thread
 
-This is how you reach Playwright, async HTTP clients such as httpx and aiohttp, async database drivers, and anything else built on async/await.
+This is how you reach Playwright, official async provider SDKs (`AsyncOpenAI`, `AsyncAnthropic`, Gemini `client.aio`), async HTTP clients such as httpx and aiohttp, async database drivers, and Motet Redis helpers (`store_structured_data_sync`, stream `XADD`, local inference `XREAD`). Do not wrap those in `asyncio.to_thread` or `run_blocking_io` — that caps concurrency at the default thread pool. `run_blocking_io` is only for sync libraries with no async client (for example `ddgs`; Redis artifact store operations already wrap it as whole methods; the S3 artifact store uses it for envelope encrypt/decrypt only — Redis indexes go through the portal facade and obstore uses `*_async` via `run_async_safe`; memory `RedisStore` uses it for envelope encrypt/decrypt only — hashes and indices go through the portal Redis facade). `get_sync_client()` stays a real redis-py client for boot, health, and tests.
 
 **Important**: Don't use `await` directly in commands - use `run_async_safe()` instead.
+
+**Redis from commands**: `motet.redis` is portal-aware. Ordinary redis-py calls (`get`, `hset`, `xadd`, `pipeline().execute()`) await the shared async client when a command portal is open and use a sync client otherwise, so no `run_async_safe` or `run_blocking_io` wrapping is needed. It does not expose pubsub, `scan_iter` iterators, or WATCH/MULTI transactions — those hold a connection across control flow; wrap that logic in `run_blocking_io` with a dedicated sync client.
 
 ## Complete Examples
 
@@ -520,11 +500,11 @@ def process_request(data):
 
 ## Getting It Right
 
-**Always acquire with `with`.** A manual `acquire()`/`release()` pair leaks the lock whenever the body raises, and on gevent a leaked lock stalls every greenlet behind it rather than one thread.
+**Always acquire with `with`.** A manual `acquire()`/`release()` pair leaks the lock whenever the body raises.
 
 **Do the expensive part outside the lock.** Prepare data first, then take the lock only for the mutation. A critical section that holds a lock across I/O or heavy computation serialises the whole worker.
 
-**Clear `WorkerLocal` in a `finally`.** Threads and greenlets are reused, so a value left behind is visible to the next command that lands on the same one — a leak that presents as a bewildering cross-request bug rather than as memory growth.
+**Clear `WorkerLocal` in a `finally`.** Thread-pool workers reuse the same OS thread (and its context), so a value left behind is visible to the next command that lands on that thread — a leak that presents as a bewildering cross-request bug rather than as memory growth. Concurrent asyncio tasks on one thread are already isolated from each other.
 
 **Bound anything with a connection limit using `WorkerSemaphore`.** Without it, concurrency is capped by the worker's pool size, which is not the same number as your database's connection limit.
 
@@ -567,18 +547,20 @@ from motet.core.workers.concurrency_primitives import (
 )
 
 # Check current pool type
-pool_type = get_current_pool_type()  # "fork", "threads", or "gevent"
+pool_type = get_current_pool_type()  # "asyncio", "fork", or "threads"
 
 # Optional: richer snapshot for diagnostics
 info = get_pool_info()
-# e.g. {"pool_type": "gevent", "is_cooperative": True, ...}
-print(f"Running on: {pool_type}")  # "fork", "threads", or "gevent"
+# e.g. {"pool_type": "asyncio", "is_cooperative": False, ...}
+print(f"Running on: {pool_type}")  # "asyncio", "fork", or "threads"
 ```
 
 **Detection Logic**:
-1. Check for gevent monkey patching → "gevent"
-2. Check for fork capability (Unix) → "fork"
-3. Fallback → "threads"
+1. `MOTET_WORKER_POOL` (asyncio / threads / fork)
+2. Taskiq worker CLI → `asyncio`
+3. Gevent or eventlet monkeypatch → raise
+4. `os.fork` on Unix → `fork`
+5. Fallback → `threads`
 
 **Cached**: Detection runs once and caches result.
 
@@ -617,8 +599,8 @@ with WorkerExecutor(max_workers=10) as ex:
 
 **Benefits**:
 - Same API as `threading` / `ThreadPoolExecutor`
-- Works on gevent pools (plain `threading` / OS-thread executors don't scale there)
-- Automatic pool adaptation
+- Same names on asyncio, threads, and fork
+- Detection is for health and logs; primitives stay threading
 
 ## Troubleshooting
 
@@ -647,7 +629,7 @@ with lock:
 
 ### WorkerLocal Not Isolated
 
-**Symptoms**: Data leaking between requests
+**Symptoms**: Data leaking between requests, or two `join` children stamping the same identity
 
 **Diagnosis**:
 ```python
@@ -698,12 +680,12 @@ def my_command(data: MyData, motet: MotetContext):
     async def fetch():
         return await client.get(url)
     
-    return run_async_safe(fetch())  # Handles gevent bridge
+    return run_async_safe(fetch())
 ```
 
 ## Architecture Reference
 
-Concurrency primitives support the three worker pools (fork, threads, gevent); eventlet is rejected at detection.
+Concurrency primitives keep one threading implementation on asyncio, threads, and fork. Gevent and eventlet raise at detection.
 
 **Key Design Principles**:
 1. **Pool-Agnostic**: Write once, run on any pool

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-02
 
 Description:
     Isolated conversations use an opaque id plus stored parent and root
@@ -20,14 +20,16 @@ Description:
     may infer parentage from the conversation id string.
 
 Dependencies:
-    - motet.core.distributed.redis_manager: get_sync_redis_client for the
+    - motet.core.distributed.redis_manager: portal_redis_call for the
       parentage hash and parent→children index (sets are not covered by
-      store_structured_data helpers)
+      store_structured_data helpers); ops await the Taskiq loop when a
+      command portal is open
 
 Usage:
     from motet.core.conversations.lineage import (
         mint_isolated_conversation,
         root_conversation_id_of,
+        parent_conversation_id_of,
         record_conversation_lineage_sync,
         list_child_conversations_sync,
         list_descendant_conversations_sync,
@@ -49,17 +51,18 @@ Notes:
     - Root is denormalized on mint so cost events do not walk Redis.
     - Nested isolation uses the parent's stored root when present.
     - The lineage index is best-effort (30-day TTL, refreshed on write).
+    - Command-path Redis (parentage lookup on memory_store and transcript
+      replay) awaits the async client when a portal is open.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 import structlog
 
-from ..distributed.redis_manager import get_sync_redis_client
 from ..distributed.tenant_keys import tenant_key
 
 logger = structlog.get_logger(__name__)
@@ -105,22 +108,34 @@ def _parentage_key(tenant_id: str, conversation_id: str) -> str:
     return tenant_key(tenant_id, _logical_parentage_key(conversation_id))
 
 
+def _decode_redis_map(raw: Any) -> Dict[str, str]:
+    decoded: Dict[str, str] = {}
+    for key, value in (raw or {}).items():
+        k = key.decode("utf-8", errors="replace") if isinstance(key, (bytes, bytearray)) else str(key)
+        v = value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else str(value)
+        decoded[k] = v
+    return decoded
+
+
+def _lineage_call(op: Any) -> Any:
+    """Run one lineage Redis op; awaits the Taskiq loop on a command portal."""
+    from motet.core.distributed.redis_manager import portal_redis_call
+
+    return portal_redis_call(op, client_id=LINEAGE_CLIENT_ID)
+
+
 def _parentage_of(conversation_id: str, tenant_id: str) -> Optional[Dict[str, str]]:
     """Load stored parent/root for a conversation, or None."""
     cid = (conversation_id or "").strip()
     tid = (tenant_id or "").strip()
     if not cid or not tid:
         return None
+    key = _parentage_key(tid, cid)
     try:
-        redis = get_sync_redis_client(LINEAGE_CLIENT_ID)
-        raw = redis.hgetall(_parentage_key(tid, cid)) or {}
-        if not raw:
+        raw = _lineage_call(lambda client: client.hgetall(key))
+        decoded = _decode_redis_map(raw)
+        if not decoded:
             return None
-        decoded: Dict[str, str] = {}
-        for key, value in raw.items():
-            k = key.decode("utf-8", errors="replace") if isinstance(key, (bytes, bytearray)) else str(key)
-            v = value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else str(value)
-            decoded[k] = v
         parent = (decoded.get("parent") or "").strip()
         root = (decoded.get("root") or "").strip()
         if not parent or not root:
@@ -227,6 +242,27 @@ def root_conversation_id_of(
     return found["root"]
 
 
+def parent_conversation_id_of(
+    conversation_id: Optional[str],
+    *,
+    tenant_id: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Return the stored parent id, or None when this id is not a child.
+
+    Requires ``tenant_id`` to read the parentage hash. Do not infer
+    parentage from the conversation id string.
+    """
+    cid = (conversation_id or "").strip()
+    tid = (tenant_id or "").strip()
+    if not cid or not tid:
+        return None
+    found = _parentage_of(cid, tid)
+    if not found:
+        return None
+    return found["parent"]
+
+
 def record_conversation_lineage_sync(
     *,
     tenant_id: str,
@@ -248,23 +284,26 @@ def record_conversation_lineage_sync(
     if not tid or not child or not parent or not root:
         return None
     try:
-        redis = get_sync_redis_client(LINEAGE_CLIENT_ID)
         parentage = _parentage_key(tid, child)
         mapping: Dict[str, str] = {"parent": parent, "root": root}
         kind_text = (kind or "").strip()
         if kind_text:
             mapping["kind"] = kind_text
-        pipe = redis.pipeline()
-        pipe.hset(parentage, mapping=mapping)
-        pipe.expire(parentage, _LINEAGE_TTL_SECONDS)
         root_key = _lineage_key(tid, root)
-        pipe.sadd(root_key, child)
-        pipe.expire(root_key, _LINEAGE_TTL_SECONDS)
-        if parent != root:
-            parent_key = _lineage_key(tid, parent)
-            pipe.sadd(parent_key, child)
-            pipe.expire(parent_key, _LINEAGE_TTL_SECONDS)
-        pipe.execute()
+        parent_key = _lineage_key(tid, parent) if parent != root else None
+
+        def _record(client: Any) -> Any:
+            pipe = client.pipeline()
+            pipe.hset(parentage, mapping=mapping)
+            pipe.expire(parentage, _LINEAGE_TTL_SECONDS)
+            pipe.sadd(root_key, child)
+            pipe.expire(root_key, _LINEAGE_TTL_SECONDS)
+            if parent_key is not None:
+                pipe.sadd(parent_key, child)
+                pipe.expire(parent_key, _LINEAGE_TTL_SECONDS)
+            return pipe.execute()
+
+        _lineage_call(_record)
         return root
     except Exception as e:
         logger.warning(
@@ -293,8 +332,8 @@ def list_child_conversations_sync(
     if not tid or not cid:
         return []
     try:
-        redis = get_sync_redis_client(LINEAGE_CLIENT_ID)
-        members = redis.smembers(_lineage_key(tid, cid)) or set()
+        key = _lineage_key(tid, cid)
+        members = _lineage_call(lambda client: client.smembers(key)) or set()
         out: List[str] = []
         for member in members:
             if isinstance(member, (bytes, bytearray)):
@@ -361,18 +400,23 @@ def forget_conversation_lineage_sync(
     if not tid or not cid:
         return
     try:
-        redis = get_sync_redis_client(LINEAGE_CLIENT_ID)
         found = _parentage_of(cid, tid)
-        pipe = redis.pipeline()
-        pipe.delete(_parentage_key(tid, cid))
-        pipe.delete(_lineage_key(tid, cid))
-        if found:
-            parent = found["parent"]
-            root = found["root"]
-            pipe.srem(_lineage_key(tid, parent), cid)
-            if root != parent:
-                pipe.srem(_lineage_key(tid, root), cid)
-        pipe.execute()
+        parentage_key = _parentage_key(tid, cid)
+        children_key = _lineage_key(tid, cid)
+
+        def _forget(client: Any) -> Any:
+            pipe = client.pipeline()
+            pipe.delete(parentage_key)
+            pipe.delete(children_key)
+            if found:
+                parent = found["parent"]
+                root = found["root"]
+                pipe.srem(_lineage_key(tid, parent), cid)
+                if root != parent:
+                    pipe.srem(_lineage_key(tid, root), cid)
+            return pipe.execute()
+
+        _lineage_call(_forget)
     except Exception as e:
         logger.warning(
             "conversation_lineage_forget_failed",
@@ -389,6 +433,7 @@ __all__ = [
     "mint_isolated_conversation",
     "is_child_conversation_id",
     "root_conversation_id_of",
+    "parent_conversation_id_of",
     "resolve_root_conversation_id",
     "record_conversation_lineage_sync",
     "list_child_conversations_sync",

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     Comprehensive response models for distributed commands in the Motet distributed framework.
@@ -139,7 +139,7 @@ class CommandMetadata(BaseModel):
     )
     queue_time_ms: Optional[float] = Field(
         None,
-        description="Time spent in Celery queue before execution"
+        description="Time spent in the worker queue before execution"
     )
     network_time_ms: Optional[float] = Field(
         None,
@@ -153,7 +153,7 @@ class CommandMetadata(BaseModel):
     )
     pool_type: Optional[str] = Field(
         None,
-        description="Worker pool type: 'eventlet', 'gevent', 'threads', or 'fork'"
+        description="Worker pool type: asyncio, threads, or fork"
     )
     
     # Retry tracking

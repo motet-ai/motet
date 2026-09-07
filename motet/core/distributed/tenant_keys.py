@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-09-03
 
 Description:
     Leading ``{tenant_id}:`` prefix for application Redis keys and pub/sub
@@ -56,15 +56,15 @@ Usage:
         ...
 
 Notes:
-    - Do not prefix Celery, MCP lifecycle signals, worker readiness, or other
-      shared infrastructure keys (Phase 3 / shared control plane).
+    - Do not prefix MCP lifecycle signals, worker readiness, or other
+      shared infrastructure keys.
     - Tenant EventBus pub/sub is ``{tenant}:events:channel`` (issue #233).
       Workers ``PSUBSCRIBE *:events:channel``. SSE subscribes to the caller
       tenant only. Platform events stay on ``motet:events:channel``.
     - Task streams / cancel / live index are ``{tenant}:task:…`` (issue #228
-      slice B). Celery and ``_kombu`` stay unprefixed. Unprefixed
-      ``task:{id}:response`` keys are not read (ephemeral; in-flight turns drop
-      across deploy).
+      slice B). Unprefixed ``task:{id}:response`` keys are not read
+      (ephemeral; in-flight turns drop across deploy). Leftover
+      ``celery-`` / ``_kombu`` keys stay unprefixed if present.
     - MCP I/O streams (issue #235): physical
       ``{tid}:mcp:{manager_id}:mcp-{service}-{visibility}-{scope}-{type}``.
       ``mcp:`` is the family (second segment). GLOBAL / discovery stay
@@ -77,19 +77,19 @@ Notes:
     - FT.SEARCH isolation remains TAG filters; search bypasses
       key-pattern ACL.
     - ``RESERVED_TENANT_IDS`` blocks catalog slugs that collide with shared
-      prefixes (``motet``, ``imf``, ``celery``, ``worker``, ``lock``, …)
+      prefixes (``motet``, ``imf``, ``worker``, ``lock``, …)
       and the MCP I/O family (``mcp``). ``motet-global`` is allowed.
       Enforced in ``validate_catalog_id``.
     - ``tenant_acl_username`` / ``tenant_acl_access_string`` are the local
       ACL SETUSER and ElastiCache RBAC templates. Do not use that user as
-      the Celery login (Phase 3).
+      the worker broker login (Phase 3).
     - Debug/admin command scanners must use cmd_key_scan_patterns /
       iter_cmd_keys_sync. SCAN ``cmd:meta:*`` misses ``{tenant}:cmd:meta:*``.
     - Vault: infer tenant from ``encryption:tenant:{tid}`` in the credential
       id (ignore hash ``tenant_id=None``). Platform vault rows stay shared
       as unprefixed ``motet:vault:…``.
     - ``TENANT_SCOPED_PREFIXES`` / ``SHARED_KEY_PREFIXES`` list live families
-      only (``motet:…``, collapsed ``{family}:…``, Celery / ``worker:`` /
+      only (``motet:…``, collapsed ``{family}:…``, leftover broker / ``worker:`` /
       ``lock:``). Classifier rows use those live families only (issue #232).
     - Envelope AAD binds the collapsed logical name (``stable_aad_logical_key``).
       Decrypt retries prior physical key names
@@ -115,9 +115,6 @@ PRODUCT_PREFIX = "motet:"
 LEGACY_PRODUCT_PREFIX = "imf:"
 
 SHARED_KEY_PREFIXES: Tuple[str, ...] = (
-    "celery",
-    "_kombu",
-    "unacked",
     "healthcheck:",
     "motet:mcp:",
     "motet:manager_status:",
@@ -196,7 +193,7 @@ def _catalog_slug_segment(prefix: str) -> Optional[str]:
 
 
 # Tenant ids that would collide with shared control-plane keys (``motet:…``,
-# ``imf:…``, Celery, ``worker:``, ``lock:``, …) and with ElastiCache
+# ``imf:…``, ``worker:``, ``lock:``, …) and with ElastiCache
 # globs ``~{tenant_id}:*``. ``motet-global`` is a different first segment.
 # ``mcp`` is the MCP I/O family (``{tid}:mcp:…`` / GLOBAL ``mcp:…``).
 # Not derived from SHARED_KEY_PREFIXES — those use ``motet:mcp:``.
@@ -689,6 +686,9 @@ def hgetall_first(redis_client: Any, keys: Union[str, Sequence[str]]) -> Dict[st
         if data:
             return data
     return {}
+
+
+
 
 
 def smembers_union(redis_client: Any, keys: Union[str, Sequence[str]]) -> List[str]:

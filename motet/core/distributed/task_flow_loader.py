@@ -5,12 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-16
+Last Modified: 2026-09-05
 
 Description:
     Synchronous loader for task execution flow: command metadata, inputs, and results.
     Used by the debug API (via asyncio.to_thread) and by the motet_admin.get_task_flow tool.
     Provides the same data as GET /api/v1/debug/task-flow/{task_id} for agent consumption.
+    Resumable commands include ``resume_epoch`` when cmd:meta recorded a
+    suspend or a completing slice that had already resumed.
 
 Dependencies:
     - motet.core.distributed.redis_manager: sync Redis client
@@ -46,6 +48,20 @@ def _decode(value: Any) -> Any:
 
 def _decode_hash(raw: Dict[Any, Any]) -> Dict[str, Any]:
     return {str(_decode(k)): _decode(v) for k, v in (raw or {}).items()}
+
+
+def resume_epoch_from_metadata(metadata: Dict[str, Any]) -> Optional[int]:
+    """Non-negative ``resume_epoch`` from decrypted cmd:meta, or None."""
+    raw = metadata.get("resume_epoch")
+    if raw is None or raw == "":
+        return None
+    try:
+        epoch = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if epoch < 0:
+        return None
+    return epoch
 
 
 def extract_command_inputs_for_display(command_type: str, raw_inputs: Dict[str, Any]) -> Dict[str, Any]:
@@ -147,7 +163,7 @@ def get_task_flow_sync(
     """
     Load full task flow for a task: command metadata plus inputs and results per command.
 
-    Callable from sync context (e.g. Celery worker / admin tool). For async callers
+    Callable from sync context (e.g. Taskiq worker / admin tool). For async callers
     use asyncio.to_thread(get_task_flow_sync, task_id, tenant_id).
 
     Args:
@@ -158,7 +174,7 @@ def get_task_flow_sync(
         List of command dicts, each with: command_id, command_type, created_at,
         executed_at, completed_at, status, worker_id, parent_command_id, triggered_by,
         duration_ms, conversation_id, agentic_loop_iteration (when stamped),
-        inputs (formatted), results (truncated if large).
+        resume_epoch (when stamped), inputs (formatted), results (truncated if large).
     """
     redis_client = get_sync_redis_client("task_flow_loader")
     cmd_data_manager = get_redis_command_data_manager()
@@ -254,6 +270,9 @@ def get_task_flow_sync(
         )
         if iteration is not None:
             command_row[AGENTIC_LOOP_ITERATION_META_KEY] = iteration
+        resume_epoch = resume_epoch_from_metadata(metadata)
+        if resume_epoch is not None:
+            command_row["resume_epoch"] = resume_epoch
         task_commands.append(command_row)
 
         if len(task_commands) >= hard_limit:

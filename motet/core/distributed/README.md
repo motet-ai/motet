@@ -11,13 +11,11 @@
 ### Core Components
 
 #### Execution observability
-Live worker/task views use Motet Redis keys, not Flower and not Celery `celery-task-meta-*`:
+Live worker/task views use Motet Redis keys:
 - **Workers**: `worker:registered` + `worker:registration:{id}` / readiness via `/api/v1/workers`
-- **Commands**: `cmd:result:` / `cmd:outcome:` / `cmd:meta:` (tenant-prefixed). Parent wait and gather/map fan-in read `cmd:outcome:` (#229 / #242), not `celery-task-meta-*` or EventBus completion events. `retrieve_command_wait_outcome` hydrates `{_redis_result_key}` pointers from `cmd:result`.
+- **Commands**: `cmd:result:` / `cmd:outcome:` / `cmd:meta:` (tenant-prefixed). Parent wait and gather/map fan-in read `cmd:outcome:`. `retrieve_command_wait_outcome` hydrates `{_redis_result_key}` pointers from `cmd:result`.
 - **Tasks**: ephemeral `{tenant}:task:live:{task_id}` + `{tenant}:tasks:live:{principal}` for `/api/v1/tasks`
-- **Debug**: `/api/v1/debug` task-flow (`task:events:{task_id}` when `MOTET_DEBUG_MODE` is on)
-
-The Flower-replacement libraries (`direct_redis_monitor.py`, `execution_monitor.py`) were unused and retired (#230). Do not reintroduce `KEYS celery-task-meta-*`.
+- **Debug**: `/api/v1/debug` task-flow (`task:events:{task_id}` when `MOTET_DEBUG_MODE` is on). Command rows include `resume_epoch` when a resumable command has suspended or completed after a resume. Manage treats `status=suspended` as in-progress on the same command node.
 
 #### State-Aware Routing (`state_aware_routing.py`)
 Intelligent command routing based on worker state and capabilities:
@@ -39,20 +37,20 @@ Unified Redis connection management:
 - **Event-Loop Safe**: Automatic async/sync client management
 - **Service-Specific Clients**: Isolated clients for different services
 - **Distributed Locks**: `DistributedLock` for coordination across workers
-- **Structured Data Storage**: Type-safe data operations with format consistency
-- **Valkey GLIDE** (`glide_backend.py`): opt-in Rust-core client via `MOTET_VALKEY_CLIENT=glide`. Application get/set/hash/zset/BLPOP/FT.* use a redis-py-shaped adapter. Pub/Sub objects, pipelines, and Celery stay on redis-py. SCAN cursors are sent as bytes (GLIDE rejects ``int``); the adapter still returns an int cursor to redis-py callers. Sync adapters share one process-wide GLIDE client; adapter `close()` drops only the redis-py fallback so a health-check eviction cannot kill every later GET. Default request timeout is 30s (`MOTET_VALKEY_GLIDE_TIMEOUT_MS`) and inflight limit is 128 (`MOTET_VALKEY_GLIDE_INFLIGHT`) so a SCAN or large HGETALL does not starve chat GET/EXISTS. Live set/get/hash/zset coverage is `tests/integration/core/distributed/test_glide_live.py` (needs the GLIDE wheels in the test-runner image).
+- **Structured Data Storage**: Type-safe data operations with format consistency. `*_sync` helpers and lock `*_sync` await the async client when a command portal is open; `get_sync_client()` stays redis-py off-loop.
+- **Valkey GLIDE** (`glide_backend.py`): opt-in Rust-core client via `MOTET_VALKEY_CLIENT=glide`. Application get/set/hash/zset/BLPOP/FT.* use a redis-py-shaped adapter. Pub/Sub objects and pipelines stay on redis-py. SCAN cursors are sent as bytes (GLIDE rejects ``int``); the adapter still returns an int cursor to redis-py callers. Sync adapters share one process-wide GLIDE client; adapter `close()` drops only the redis-py fallback so a health-check eviction cannot kill every later GET. Default request timeout is 30s (`MOTET_VALKEY_GLIDE_TIMEOUT_MS`) and inflight limit is 128 (`MOTET_VALKEY_GLIDE_INFLIGHT`) so a SCAN or large HGETALL does not starve chat GET/EXISTS. Live set/get/hash/zset coverage is `tests/integration/core/distributed/test_glide_live.py` (needs the GLIDE wheels in the test-runner image).
 
 #### Tenant keys (`tenant_keys.py`)
 Leading `{tenant_id}:` prefix for application keys:
 - **`tenant_key`**: write and read collapsed `{tenant_id}:{family}:…` (no inner tenant, no `imf:`)
 - **`product_key`**: shared control-plane reads and writes `motet:{family}:…` only
 - **`event_bus_channel`**: tenant EventBus `{tenant_id}:events:channel`; no usable tenant → platform `motet:events:channel` (issue #233). Workers `PSUBSCRIBE *:events:channel`; SSE subscribes to the caller tenant only
-- **`task_response_stream` / `task_control_key` / `task_waiters_key` / `task_live_key` / `tasks_live_index_key`**: Motet task streams and join keys `{tenant}:task:…` (issue #228 slice B). No usable tenant → unprefixed shape. No dual-read. Celery / `_kombu` stay unprefixed.
+- **`task_response_stream` / `task_control_key` / `task_waiters_key` / `task_live_key` / `tasks_live_index_key`**: Motet task streams and join keys `{tenant}:task:…` (issue #228 slice B). No usable tenant → unprefixed shape. No dual-read. Leftover `celery-` / `_kombu` keys stay unprefixed if present.
 - **`payload_aad_key_candidates` / `stable_aad_logical_key`**: encrypt AAD uses the collapsed logical name; decrypt retries older physical keys (including `imf:` names). Re-seal leftovers with `scripts/backfill_encrypted_payload_aad.py`.
 - **Id-only lookups**: service-account tokens, device tokens, vault credential ids, and live task ids write a `motet:` locator at create time. Resolve is `GET` locator then the tenant key. Callers that have a tenant use `tenant_key`. Backfill missing locators with `scripts/backfill_valkey_locators.py` (dry-run; `--apply --confirm` to write).
 - **Vault list index**: `{tid}:vault:index` / `motet:vault:index` is a SET of credential ids. List is `SMEMBERS` then exact metadata `HGETALL`. Store `SADD`s; delete `SREM`s. Empty index means empty list until `scripts/backfill_valkey_vault_index.py` (dry-run; `--apply --confirm`).
 - **`cmd_key_scan_patterns` / `command_id_from_cmd_key` / `iter_cmd_keys_sync`**: debug/admin Tasks view must scan both `cmd:meta:*` and `*:cmd:meta:*` (writers store `{tenant}:cmd:meta:{id}`)
-- **`TENANT_SCOPED_PREFIXES` / `SHARED_KEY_PREFIXES`**: live families only (`motet:…`, collapsed `{family}:…`, Celery / `worker:` / `lock:`). User workflows are `{tenant}:user_wf:{id}` / `{tenant}:user_wf:index` (issue #234). Vault KEKs (`encryption:tenant:{tid}`) prefix; platform vault stays shared as `motet:vault:…`. `imf` remains a reserved tenant id (issue #232).
+- **`TENANT_SCOPED_PREFIXES` / `SHARED_KEY_PREFIXES`**: live families only (`motet:…`, collapsed `{family}:…`, `worker:` / `lock:`). User workflows are `{tenant}:user_wf:{id}` / `{tenant}:user_wf:index` (issue #234). Vault KEKs (`encryption:tenant:{tid}`) prefix; platform vault stays shared as `motet:vault:…`. `imf` remains a reserved tenant id (issue #232).
 - **`tenant_acl_access_string` / `tenant_acl_username`**: ElastiCache RBAC + local ACL user id (`~{tenant}:*`, `-@dangerous`)
 - **`tenant_acl.py`**: `ACL SETUSER` on tenant create; `scripts/apply_valkey_tenant_acl.py` for bulk local/AWS sync. Default user stays unrestricted.
 - Cutover: `docs/operations/valkey-9-tenant-prefix-cutover.md` and `scripts/rewrite_valkey_tenant_prefixes.py`
@@ -64,6 +62,7 @@ Worker health and capability management:
 - **Health Monitoring**: Comprehensive health checks and status reporting
 - **Capability Tracking**: Dynamic worker capability registration and updates
 - **Lifecycle Management**: Worker startup, heartbeat, and termination handling
+- **Active commands**: occupancy is `HINCRBY` on slice start/end. Heartbeat and other registration rewrites omit `active_commands` so a stale snapshot cannot stick Manage Active after work finishes.
 - **Product version**: each registration stores ``motet_version`` for ``GET /api/v1/version`` (API also probes configured embedding-server and mcp-manager health endpoints)
 
 #### Manager Status (`manager_status.py`)
@@ -75,9 +74,9 @@ MCP and local-inference manager health in Redis:
 Task-level cooperative cancel:
 - **Sticky cancel**: `{tenant}:task:control:{scope_id}` via UnifiedRedisManager JSON blobs (task id, root command id, or workflow_run_id)
 - **`cancel_scopes`**: each command inherits a small list and honors with one variadic `EXISTS`; key existence is the signal
-- **Per-waiter BLPOP wake**: `{celery_id}:wake:cancel` / `{celery_id}:wake:result` (hash-tagged); cancel fans out via `{tenant}:task:waiters:{scope_id}`
-- **Result signal**: store Motet `cmd:outcome:{command_id}` then `signal_command_result` (also `task_postrun` on `imf.commands.process`). Parents do not call Celery `ready` / `.result` / `.info`. Unary wait and gather/map fan-in load `cmd:outcome` after the wake (#229 / #242). Retrieve hydrates `cmd:result` pointers so large children are not joined as `{_redis_result_key}`. Leftover gather waits and hydrates run concurrently (`WorkerExecutor`; one hash-tagged BLPOP per waiter). `celery.group` is fan-out only; Celery may write a GroupResult/taskset key that Motet does not read. Events are observability, not the composition join.
-- **Wait path**: 15s BLPOP chunks; Redis probe errors are tri-state (`unknown` backs off, honor points fail closed)
+- **Per-waiter BLPOP wake**: `{waiter_id}:wake:cancel` / `{waiter_id}:wake:result` (hash-tagged); cancel fans out via `{tenant}:task:waiters:{scope_id}`
+- **Result signal**: store Motet `cmd:outcome:{command_id}` then `signal_command_result`. Unary wait and gather/map fan-in load `cmd:outcome` after the wake. Retrieve hydrates `cmd:result` pointers so large children are not joined as `{_redis_result_key}`. Leftover gather waits and hydrates run concurrently via `portal_run_many` (portal gather, `WorkerExecutor` otherwise; one hash-tagged BLPOP per waiter). Events are observability, not the composition join.
+- **Wait path**: 15s BLPOP chunks. On a command portal the wait awaits the Taskiq loop; otherwise it is sync BLPOP. Redis probe errors are tri-state (`unknown` backs off, honor points fail closed)
 - **Live index**: ephemeral `{tenant}:task:live:{task_id}` + `{tenant}:tasks:live:{principal}` for `/api/v1/tasks`
 - **Honor points**: `WorkerCommunicator` (pre-send + BLPOP wait) and `process_distributed_command` gate
 - **Auto-writers**: a command that gives up cancels `own_cancel_scope` if set (roots also write `task_id`; nested leaves are a no-op)
@@ -87,7 +86,7 @@ Task-level cooperative cancel:
 
 #### Execution observability
 ```python
-# Live views are HTTP APIs over Motet keys — not Flower / celery-task-meta-*.
+# Live views are HTTP APIs over Motet keys.
 # GET /api/v1/workers
 # GET /api/v1/tasks
 # GET /api/v1/debug/task-flow/{task_id}

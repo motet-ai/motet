@@ -1,11 +1,11 @@
 """
-Motet - openai_api video transcription backend tests (ADR-0119)
+Motet - openai_api video transcription backend tests
 
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-11
+Last Modified: 2026-09-07
 
 Description:
     Unit tests for the hosted OpenAI /v1/audio/transcriptions backend:
@@ -16,7 +16,8 @@ Description:
     that must never raise.
 
 Dependencies:
-    - pytest with monkeypatch for requests stubbing
+    - pytest with monkeypatch for portal_request stubbing
+    - httpx for transport-error degradation
 
 Usage:
     pytest tests/unit/core/media/test_video_transcription_openai_api.py -v
@@ -29,8 +30,8 @@ import tempfile
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
-import requests
 
 from motet.core.media import video_processing as vp
 
@@ -75,7 +76,7 @@ class _FakeResponse:
 def test_missing_api_key_skips_without_http_call(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     calls: list[Any] = []
-    monkeypatch.setattr(requests, "post", lambda *a, **k: calls.append(a) or _FakeResponse())
+    monkeypatch.setattr(vp, "portal_request", lambda *a, **k: calls.append(a) or _FakeResponse())
 
     segments = vp._transcribe_openai_api(wav_file, _config(openai_api_key=None))
 
@@ -86,10 +87,12 @@ def test_missing_api_key_skips_without_http_call(monkeypatch: pytest.MonkeyPatch
 def test_verbose_json_segments_are_mapped(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+    def fake_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
+        captured["method"] = method
         captured["url"] = url
         captured["data"] = kwargs.get("data")
         captured["headers"] = kwargs.get("headers")
+        captured["timeout"] = kwargs.get("timeout")
         return _FakeResponse(
             payload={
                 "text": "hello world",
@@ -101,12 +104,14 @@ def test_verbose_json_segments_are_mapped(monkeypatch: pytest.MonkeyPatch, wav_f
             }
         )
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(vp, "portal_request", fake_request)
 
     segments = vp._transcribe_openai_api(wav_file, _config())
 
+    assert captured["method"] == "POST"
     assert captured["url"] == "https://api.openai.com/v1/audio/transcriptions"
     assert captured["headers"]["Authorization"] == "Bearer sk-test"
+    assert captured["timeout"] == vp._OPENAI_API_TIMEOUT_SECONDS
     # Local whisper model name "base" must be mapped to the hosted default.
     assert captured["data"]["model"] == "whisper-1"
     assert captured["data"]["response_format"] == "verbose_json"
@@ -119,11 +124,11 @@ def test_verbose_json_segments_are_mapped(monkeypatch: pytest.MonkeyPatch, wav_f
 def test_explicit_hosted_model_and_language_pass_through(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+    def fake_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         captured["data"] = kwargs.get("data")
         return _FakeResponse(payload={"text": "bonjour", "duration": 2.0})
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(vp, "portal_request", fake_request)
 
     config = _config(video_transcription_model="gpt-4o-transcribe", video_transcription_language="fr")
     segments = vp._transcribe_openai_api(wav_file, config)
@@ -136,15 +141,17 @@ def test_explicit_hosted_model_and_language_pass_through(monkeypatch: pytest.Mon
 
 
 def test_http_error_degrades_to_empty(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
-    monkeypatch.setattr(requests, "post", lambda *a, **k: _FakeResponse(status_code=429, text="rate limited"))
+    monkeypatch.setattr(
+        vp, "portal_request", lambda *a, **k: _FakeResponse(status_code=429, text="rate limited")
+    )
     assert vp._transcribe_openai_api(wav_file, _config()) == []
 
 
 def test_network_failure_degrades_to_empty(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
-    def fake_post(*args: Any, **kwargs: Any) -> _FakeResponse:
-        raise requests.ConnectionError("boom")
+    def fake_request(*args: Any, **kwargs: Any) -> _FakeResponse:
+        raise httpx.HTTPError("boom")
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(vp, "portal_request", fake_request)
     assert vp._transcribe_openai_api(wav_file, _config()) == []
 
 
@@ -155,10 +162,10 @@ def test_chunk_offsets_shift_segment_timestamps(monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(vp, "_split_wav_for_api", lambda path: [wav_file, second_chunk])
 
-    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+    def fake_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         return _FakeResponse(payload={"segments": [{"start": 1.0, "end": 2.0, "text": "chunk"}]})
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(vp, "portal_request", fake_request)
 
     segments = vp._transcribe_openai_api(wav_file, _config())
 
@@ -177,7 +184,7 @@ def test_diarize_model_requests_diarized_json_and_maps_speakers(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+    def fake_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         captured["data"] = kwargs.get("data")
         return _FakeResponse(
             payload={
@@ -189,7 +196,7 @@ def test_diarize_model_requests_diarized_json_and_maps_speakers(
             }
         )
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(vp, "portal_request", fake_request)
 
     config = _config(video_transcription_model="gpt-4o-transcribe-diarize")
     segments = vp._transcribe_openai_api(wav_file, config)
@@ -218,9 +225,9 @@ def test_diarize_multi_chunk_logs_consistency_warning(
         vp.logger, "warning", lambda event, **kw: warnings.append((event, kw))
     )
     monkeypatch.setattr(
-        requests,
-        "post",
-        lambda url, **kwargs: _FakeResponse(
+        vp,
+        "portal_request",
+        lambda method, url, **kwargs: _FakeResponse(
             payload={"segments": [{"start": 0.0, "end": 1.0, "text": "x", "speaker": "A"}]}
         ),
     )

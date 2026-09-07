@@ -5,38 +5,36 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-09-02
 
 Description:
     Worker schedule tasks for the Motet distributed framework.
-    Celery Beat checks (delayed/recurring/conditional) enqueue
-    ``imf.commands.schedule`` onto the routed ``command_processing`` queue
-    (same path for delayed and recurring — do not hardcode ``queue='celery'``).
+    Taskiq scheduler ticks (delayed/recurring/conditional) enqueue
+    ``imf.commands.schedule`` onto the shared ``command_processing`` stream.
 
 Dependencies:
     - typing: Type hints and annotations
-    - Celery app task routing (``imf.commands.*`` → ``command_processing``)
+    - Taskiq broker tasks and ``enqueue_named_task``
     - ScheduledCommandManager for schedule metadata and locking
 
 Usage:
     from motet.core.workers.schedule_tasks import check_delayed_schedules
 
 Notes:
-    - Delayed and recurring both use ``schedule_distributed_command.delay(...)``
-      so task_routes apply; an explicit ``queue='celery'`` would land on a queue
-      no worker consumes.
+    - Delayed and recurring both kick ``schedule_distributed_command`` onto
+      ``command_processing`` so every worker can consume the fire.
 """
 
 
 import json
 import time
 import uuid
-from datetime import datetime
-from typing import Any, Dict, List, Optional, cast
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
 import structlog
 
-from .celery_app import celery_app
+from .taskiq_app import broker, current_transport_task_id, enqueue_named_task
 from motet.core.commands.distributed import DistributedCommand
 from ..orchestration.scheduling import ScheduledCommandManager, ScheduleExecutionResult, ScheduleStatus
 
@@ -59,16 +57,17 @@ def _resolve_scheduled_identity(
     raise ValueError("Schedule is missing created_by principal_id")
 
 
-@celery_app.task(name="imf.commands.schedule", bind=True)
-def schedule_distributed_command(self, schedule_data: str) -> Dict[str, Any]:
+@broker.task(task_name="imf.commands.schedule")
+def schedule_distributed_command(schedule_data: str) -> Dict[str, Any]:
     """
     Execute a scheduled command with schedule tracking.
     
-    This task is called by Celery Beat for scheduled executions.
+    This task is kicked by the Taskiq scheduler for scheduled executions.
     """
     start_time = time.time()
-    celery_task_id = self.request.id  # Celery task ID for this schedule execution
-    worker_id = self.request.hostname
+    transport_task_id = current_transport_task_id()
+    from .worker_utils import get_worker_id
+    worker_id = get_worker_id()
     
     # Generate a NEW task_id for each scheduled command execution
     # This ensures each execution has a unique task_id for proper tracking and isolation
@@ -76,7 +75,7 @@ def schedule_distributed_command(self, schedule_data: str) -> Dict[str, Any]:
     
     try:
         logger.info("Executing scheduled command",
-                   celery_task_id=celery_task_id,
+                   transport_task_id=transport_task_id,
                    execution_task_id=execution_task_id,
                    worker_id=worker_id)
         
@@ -325,7 +324,7 @@ def schedule_distributed_command(self, schedule_data: str) -> Dict[str, Any]:
     
     except Exception as e:
         error_msg = f"Unexpected error in scheduled command execution: {str(e)}"
-        logger.error(error_msg, execution_task_id=execution_task_id, celery_task_id=celery_task_id, exc_info=True)
+        logger.error(error_msg, execution_task_id=execution_task_id, transport_task_id=transport_task_id, exc_info=True)
         
         return {
             "status": "error",
@@ -336,7 +335,10 @@ def schedule_distributed_command(self, schedule_data: str) -> Dict[str, Any]:
         }
 
 
-@celery_app.task(name="imf.schedules.cleanup")
+@broker.task(
+    task_name="imf.schedules.cleanup",
+    schedule=[{"interval": timedelta(hours=1)}],
+)
 def cleanup_expired_schedules() -> Dict[str, Any]:
     """Periodic cleanup of expired schedules"""
     start_time = time.time()
@@ -385,7 +387,10 @@ def cleanup_expired_schedules() -> Dict[str, Any]:
         }
 
 
-@celery_app.task(name="imf.schedules.recurring_check")
+@broker.task(
+    task_name="imf.schedules.recurring_check",
+    schedule=[{"interval": timedelta(seconds=2)}],
+)
 def check_recurring_schedules() -> Dict[str, Any]:
     """Check and execute recurring schedules with global lock to prevent concurrent execution"""
     start_time = time.time()
@@ -465,14 +470,17 @@ def check_recurring_schedules() -> Dict[str, Any]:
                             }
                             
                             # Execute the scheduled command - must pass as JSON string
-                            # Celery serialization can fail with complex nested objects
+                            # Transport serialization can fail with complex nested objects
                             schedule_data_json = json.dumps(schedule_data)
-                            schedule_task = cast(Any, schedule_distributed_command)
-                            result = schedule_task.delay(schedule_data_json)
+                            waiter_id = enqueue_named_task(
+                                schedule_distributed_command,
+                                schedule_data_json,
+                                queue_name="command_processing",
+                            )
                             
                             logger.debug("Scheduled command task sent",
                                         schedule_id=schedule.schedule_id,
-                                        task_id=result.id if result else None)
+                                        task_id=waiter_id)
                             
                             executed_count += 1
                         else:
@@ -515,7 +523,10 @@ def check_recurring_schedules() -> Dict[str, Any]:
         }
 
 
-@celery_app.task(name="imf.schedules.delayed_check")
+@broker.task(
+    task_name="imf.schedules.delayed_check",
+    schedule=[{"interval": timedelta(seconds=5)}],
+)
 def check_delayed_schedules() -> Dict[str, Any]:
     """Check and execute delayed and immediate schedules (one-time scheduled commands)"""
     start_time = time.time()
@@ -575,16 +586,16 @@ def check_delayed_schedules() -> Dict[str, Any]:
                             "distributed_context": schedule.metadata.get("distributed_context", {})
                         }
                         
-                        # Same enqueue path as recurring: .delay() honors task_routes
-                        # (imf.commands.* → command_processing). Do not hardcode
-                        # queue='celery' — workers do not consume that queue.
                         schedule_data_json = json.dumps(schedule_data)
-                        schedule_task = cast(Any, schedule_distributed_command)
-                        result = schedule_task.delay(schedule_data_json)
+                        waiter_id = enqueue_named_task(
+                            schedule_distributed_command,
+                            schedule_data_json,
+                            queue_name="command_processing",
+                        )
                         
                         logger.debug("Scheduled command task sent",
                                    schedule_id=schedule.schedule_id,
-                                   task_id=result.id if result else None)
+                                   task_id=waiter_id)
                         
                         # Mark schedule as completed since delayed schedules execute only once
                         schedule.status = ScheduleStatus.COMPLETED
@@ -632,7 +643,10 @@ def check_delayed_schedules() -> Dict[str, Any]:
         }
 
 
-@celery_app.task(name="imf.schedules.condition_check")
+@broker.task(
+    task_name="imf.schedules.condition_check",
+    schedule=[{"interval": timedelta(minutes=1)}],
+)
 def check_conditional_schedules() -> Dict[str, Any]:
     """Check and execute conditional schedules"""
     start_time = time.time()

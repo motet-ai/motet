@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-04
 
 Description:
     Unit coverage for ``core.spawn_agents``, the parallel sub-agent fan-out.
@@ -24,7 +24,7 @@ Usage:
 
 Notes:
     - ``motet.join`` is stubbed; these assert the fan-out's contract with it
-      (one AgentData per task, in order, with the inherited filter), not Celery.
+      (one AgentData per task, in order, with the inherited filter), not a worker hop.
 """
 
 from __future__ import annotations
@@ -74,10 +74,12 @@ class _FakeMotet:
         self.motet_id = "default"
         self.command_id = "cmd-1"
         self.joined: List[Any] = []
+        self.join_kwargs: Dict[str, Any] = {}
         self._results = results
 
-    def join(self, calls: List[Any], **_kwargs: Any) -> List[Any]:
+    def join(self, calls: List[Any], **kwargs: Any) -> List[Any]:
         self.joined = calls
+        self.join_kwargs = kwargs
         if self._results is not None:
             return self._results
         return [
@@ -735,6 +737,26 @@ def test_join_failure_is_reported_not_swallowed():
 
     assert result["status"] == "error"
     assert "broker unreachable" in result["error"]
+
+
+def test_spawn_join_suspends_when_flag_and_journal(monkeypatch: Any):
+    """Flag plus a live continuation journal releases the spawn barrier slot."""
+    monkeypatch.setenv("MOTET_TURN_SUSPEND_WAITS", "1")
+    motet = _FakeMotet()
+    motet._continuation_journal = object()
+    result = _run(motet, ["a", "b"])
+
+    assert result["status"] == "success"
+    assert motet.join_kwargs.get("suspend") is True
+
+
+def test_spawn_join_stays_parked_without_flag():
+    motet = _FakeMotet()
+    motet._continuation_journal = object()
+    result = _run(motet, ["a", "b"])
+
+    assert result["status"] == "success"
+    assert motet.join_kwargs.get("suspend") is False
 
 
 @pytest.mark.parametrize("tasks", [["a", "", "b"], ["a", "   ", "b"]])

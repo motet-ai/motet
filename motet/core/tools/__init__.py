@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Tool ecosystem for the Motet distributed framework.
@@ -49,7 +49,13 @@ from __future__ import annotations
 
 # Facade: expose registry API and register built-in tools (single source of truth)
 
-from .registry import registry, ToolRegistry, set_runtime_stack, get_runtime_stack  # re-export
+from .registry import (  # re-export
+    registry,
+    ToolRegistry,
+    set_runtime_stack,
+    get_runtime_stack,
+    get_tool_execution_context,
+)
 from .distributed_discovery import ToolDiscoveryService, ToolCandidate, ToolDiscoveryContext  # re-export
 from .context_manager import ContextManager, ContextRequirement, ContextPriority, ContextStrategy  # re-export
 from .tool_calls_parser import extract_tool_calls_from_response, parse_tool_calls  # re-export
@@ -63,7 +69,8 @@ from .builtin import register_all_builtin_tools as _register_all_builtin_tools
 _register_all_builtin_tools(registry)
 
 __all__ = [
-    "registry", "ToolRegistry", "set_runtime_stack", "get_runtime_stack", 
+    "registry", "ToolRegistry", "set_runtime_stack", "get_runtime_stack",
+    "get_tool_execution_context", 
     "ToolDiscoveryService", "ToolCandidate", "ToolDiscoveryContext", 
     "ContextManager", "ContextRequirement", "ContextPriority", "ContextStrategy",
     "extract_tool_calls_from_response", "parse_tool_calls",

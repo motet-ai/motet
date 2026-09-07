@@ -39,7 +39,7 @@ Notes:
     - Status hashes expire after 30s; ``is_stale`` flags rows the API should mark stale
     - Lists managers with ``SMEMBERS manager:registered`` then a pipelined ``HGETALL``
     - Status hashes expire in 30s; empty members are skipped and dropped from the set
-    - Thread-safe and works across all Celery pool types
+    - Thread-safe and works across all worker pool types
     - Integrates seamlessly with ops dashboard
 """
 

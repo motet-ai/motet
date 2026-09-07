@@ -62,7 +62,7 @@ This starts:
 
 The stack sets Redis, Postgres, and the rest of the runtime configuration. Model calls still use the key from [Model API key](#model-api-key).
 
-Starting Redis, Postgres, Celery, and the API as host processes — without Compose — is unsupported. Use `motet-cli local up`.
+Starting Redis, Postgres, workers, and the API as host processes — without Compose — is unsupported. Use `motet-cli local up`.
 
 ## Log in
 

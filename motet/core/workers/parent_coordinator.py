@@ -5,12 +5,15 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-04
 
 Description:
     Worker parent coordinator for the Motet distributed framework.
     Owns parent-process readiness registration, heartbeats, health checks,
     and recovery re-registration after Redis/readiness key loss (#151).
+    The 60s cleanup thread also runs the fleet-singleton continuation sweep
+    (motet.core.commands.continuation.run_continuation_sweep) that reaps
+    expired suspended commands and recovers resumes lost to worker death.
 
 Dependencies:
     - typing: Type hints and annotations
@@ -69,75 +72,40 @@ _parent_cleanup_stop_event: Optional[threading.Event] = None
 _parent_coordination_initialized = False
 
 
-def is_celery_parent_process() -> bool:
+def is_worker_parent_process() -> bool:
     """
-    Detect if this is the Celery parent process or a child worker.
-    
-    Parent process characteristics:
-    - Has 'celery worker' in command line
-    - Has worker child processes (when running)
-    - Has specific environment markers
-    
-    Returns:
-        True if parent process, False if child
+    True when this process owns heartbeat and readiness (Taskiq worker).
+
+    The asyncio worker is one process, so the worker CLI is the parent.
     """
     try:
-        current_process = psutil.Process()
-        cmdline = ' '.join(current_process.cmdline())
-        
-        # Check for celery worker in command line
-        if 'celery' not in cmdline or 'worker' not in cmdline:
-            return False
-        
-        # Check if we're executing from main worker module
-        # Parent imports tasks module, children execute tasks
-        if os.getenv('CELERY_LOADER') and not os.getenv('CELERY_WORKER_PID'):
-            # This is parent - set marker for children
-            os.environ['CELERY_PARENT_PID'] = str(os.getpid())
-            return True
-        
-        # If CELERY_PARENT_PID is set and doesn't match us, we're a child
-        parent_pid = os.getenv('CELERY_PARENT_PID')
-        if parent_pid and int(parent_pid) != os.getpid():
-            return False
-        
-        # Check if we have child processes (after fork)
-        # Note: During startup, children may not exist yet
-        children = current_process.children(recursive=False)
-        
-        # If we have many children or none (startup), and celery in cmdline, we're parent
-        # The key is we're not a worker process (which would have CELERY_WORKER_PID set)
-        return True
-        
+        cmdline = " ".join(psutil.Process().cmdline())
+        return "taskiq" in cmdline and "worker" in cmdline
     except Exception as e:
         logger.warning(f"Could not determine parent process status: {e}")
-        # Conservative: assume child process
         return False
 
 
-def is_celery_child_process() -> bool:
+def get_worker_concurrency_from_args() -> int:
     """
-    Detect if this is a child worker process.
-    
-    Returns:
-        True if child process, False if parent
-    """
-    return not is_celery_parent_process()
+    Worker concurrency from env or CLI (``--max-async-tasks`` / ``--concurrency``).
 
-
-def get_celery_concurrency_from_args() -> int:
-    """
-    Parse Celery --concurrency value from command line arguments.
-    
     Returns:
-        Concurrency value from --concurrency flag, or 20 as default
+        Parsed concurrency, or 20 when unset
     """
     try:
         import sys
+        env_conc = os.environ.get("MOTET_WORKER_CONCURRENCY")
+        if env_conc:
+            return int(env_conc)
         for i, arg in enumerate(sys.argv):
             if arg.startswith('--concurrency='):
                 return int(arg.split('=')[1])
             elif arg == '--concurrency' and i + 1 < len(sys.argv):
+                return int(sys.argv[i + 1])
+            if arg.startswith('--max-async-tasks='):
+                return int(arg.split('=', 1)[1])
+            if arg == '--max-async-tasks' and i + 1 < len(sys.argv):
                 return int(sys.argv[i + 1])
         
         # Default if not found
@@ -201,7 +169,7 @@ def publish_worker_readiness_from_context(
     tool_count = int(worker_context.get("tool_count") or 0)
     mcp_tool_count = _count_mcp_tools(worker_context)
     pool_type = worker_context.get("pool_type", "unknown")
-    initial_concurrency = get_celery_concurrency_from_args()
+    initial_concurrency = get_worker_concurrency_from_args()
     usable = _is_usable_worker_context(worker_context)
 
     readiness_service = get_readiness_service()
@@ -270,7 +238,7 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
     """
     Initialize parent process coordination + worker registration (ADR-0038 Enhanced).
     
-    This should be called ONCE when the Celery parent process starts,
+    This should be called ONCE when the Taskiq parent process starts,
     BEFORE the worker pool is forked.
     
     Parent now owns:
@@ -292,7 +260,7 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
         return {"status": "already_initialized", "worker_id": worker_id}
     
     # Verify we're in parent process
-    if not is_celery_parent_process():
+    if not is_worker_parent_process():
         logger.warning("initialize_parent_coordination called from child process - ignoring")
         return {"status": "error", "error": "not_parent_process"}
     
@@ -373,7 +341,7 @@ def shutdown_parent_coordination(worker_id: str) -> Dict[str, Any]:
     """
     Shutdown parent process coordination threads.
     
-    This should be called when the Celery worker is shutting down.
+    This should be called when the Taskiq worker is shutting down.
     
     Args:
         worker_id: The worker identifier
@@ -576,17 +544,15 @@ def _parent_health_check_thread_func(worker_id: str, stop_event: threading.Event
             parent_process = psutil.Process(parent_pid)
             child_processes = parent_process.children(recursive=False)
             
-            # ADR-0033: Detect pool type and get Celery concurrency for accurate monitoring
             from .worker_utils import detect_worker_pool_type
             pool_type = detect_worker_pool_type()
-            celery_concurrency = get_celery_concurrency_from_args()
-            
-            # Perform health checks on each child (or parent for single-process pools)
+            worker_concurrency = get_worker_concurrency_from_args()
+
             from .process_health_monitor import create_process_health_monitor
             health_monitor = create_process_health_monitor(
                 worker_id=worker_id,
                 pool_type=pool_type,
-                celery_concurrency=celery_concurrency
+                worker_concurrency=worker_concurrency,
             )
             
             # Comprehensive health check of all children
@@ -603,9 +569,13 @@ def _parent_health_check_thread_func(worker_id: str, stop_event: threading.Event
                 from ..distributed.worker_readiness import get_readiness_service
                 from .tasks import _create_worker_context
                 readiness_service = get_readiness_service()
+                if pool_type in ("asyncio", "threads"):
+                    advertised_slots = worker_concurrency
+                else:
+                    advertised_slots = utilization_summary.total_processes
                 readiness_service.update_worker_capacity(
                     worker_id=worker_id,
-                    max_concurrency=utilization_summary.total_processes
+                    max_concurrency=advertised_slots,
                 )
 
                 worker_context = _create_worker_context()
@@ -679,7 +649,24 @@ def _parent_cleanup_thread_func(worker_id: str, stop_event: threading.Event):
             
             # Perform cleanup
             readiness_service._cleanup_stale_workers()
-            
+
+            # Continuation sweep (journaled re-entry): reap suspended
+            # commands past their deadline and recover resumes lost to
+            # worker death. Fleet-singleton via distributed lock; skipped
+            # silently when another worker's cleanup thread holds it.
+            try:
+                from ..commands.continuation import run_continuation_sweep
+
+                sweep_stats = run_continuation_sweep()
+                if sweep_stats and (
+                    sweep_stats.get("expired")
+                    or sweep_stats.get("reenqueued")
+                    or sweep_stats.get("cleaned")
+                ):
+                    logger.info(f"🧹 Continuation sweep: {sweep_stats}")
+            except Exception as sweep_err:
+                logger.error(f"❌ Continuation sweep failed: {sweep_err}")
+
             # Get stats
             all_workers = readiness_service.get_all_workers()
             
@@ -878,9 +865,9 @@ def _stop_thread_health_monitor(worker_id: str):
 
 # Export main functions
 __all__ = [
-    'is_celery_parent_process',
-    'is_celery_child_process',
-    'initialize_parent_coordination',
-    'shutdown_parent_coordination'
+    "is_worker_parent_process",
+    "get_worker_concurrency_from_args",
+    "initialize_parent_coordination",
+    "shutdown_parent_coordination",
 ]
 

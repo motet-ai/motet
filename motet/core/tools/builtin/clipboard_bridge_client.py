@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-03-31
+Last Modified: 2026-09-02
 
 Description:
     When MOTET_CLIPBOARD_BRIDGE_URL and MOTET_CLIPBOARD_BRIDGE_TOKEN are set (by motet-cli
@@ -13,9 +13,12 @@ Description:
 
 Dependencies:
     - stdlib json, urllib
+    - motet.core.utils.async_helpers: run_blocking_io so the Taskiq loop
+      is not stuck on the host clipboard call
 
 Notes:
-    - Uses stdlib only so the worker does not require httpx for clipboard.
+    - Uses stdlib urllib (no httpx). On a command portal the call hops
+      to a worker thread.
     - GET supports ``mode=text|binary|auto``; PUT may send JSON for ``binary_base64``.
 """
 
@@ -64,8 +67,13 @@ def read_via_bridge(mode: str = "text") -> Optional[Dict[str, Any]]:
     req = urllib.request.Request(url, method="GET")
     req.add_header("Authorization", f"Bearer {tok}")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
+        from motet.core.utils.async_helpers import run_blocking_io
+
+        def _read() -> bytes:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+
+        raw = run_blocking_io(_read).decode("utf-8")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:500]
         return err(f"clipboard bridge HTTP {e.code}: {body}")
@@ -132,8 +140,13 @@ def write_via_bridge(
     req.add_header("Content-Type", ctype)
     req.add_header("Content-Length", str(len(body)))
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
+        from motet.core.utils.async_helpers import run_blocking_io
+
+        def _write() -> bytes:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+
+        raw = run_blocking_io(_write).decode("utf-8")
     except urllib.error.HTTPError as e:
         msg = e.read().decode("utf-8", errors="replace")[:500]
         return err(f"clipboard bridge HTTP {e.code}: {msg}")

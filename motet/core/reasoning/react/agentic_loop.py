@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-04
 
 Description:
-    One in-process ReAct iteration (model → tools → observation). Not a Celery
+    One in-process ReAct iteration (model → tools → observation). Not a queued worker
     command. ``run_agentic_loop`` in loop_driver.py runs this until a terminal
     result; model/tool/workflow work stays distributed via ``motet.do``. Do not
     ``motet.do(agentic_loop)``. Loop-control policy lives here: budgets, stall,
@@ -1234,6 +1234,8 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
                 iteration=current_iteration,
                 model_calls_used=data.model_calls_used,
             )
+            from .suspend_policy import suspend_turn_waits
+
             stream_data = motet.do(
                 model_stream,
                 data=ModelStreamData(
@@ -1253,6 +1255,9 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
                     request_context=request_context,
                     skill_refs=data.skill_refs,
                 ),
+                # ADR-0150: release the worker slot for the model call when
+                # MOTET_TURN_SUSPEND_WAITS is on; tokens stream from the child.
+                suspend=suspend_turn_waits(motet),
             )
         timings["llm_ms"] = (time.perf_counter() - t0_llm) * 1000
 

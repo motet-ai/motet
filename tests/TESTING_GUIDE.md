@@ -126,9 +126,9 @@ adding a worker service or debugging a command that never arrives.
    encrypted stream frames and decrypted by the HTTP process; mismatched keys
    surface as decrypt failures rather than as a missing-key error.
 
-Keep the celery invocation on **one line**. In a YAML folded scalar (`command: >`)
+Keep the Taskiq worker invocation on **one line**. In a YAML folded scalar (`command: >`)
 the more-indented continuation lines retain their newlines, which ends the
-command after `worker` and silently discards `--queues`, `--hostname`, and every
+command after `worker` and silently discards `--max-async-tasks`, `--log-level`, and every
 other flag.
 
 ### Accessing Services
@@ -237,7 +237,7 @@ tests/
 
 3. **E2E Tests** - Full system workflows
    - **MUST use Docker with distributed profile**
-   - Require all services + Celery workers
+   - Require all services + Taskiq workers
    - Test complete user workflows
 
 ## Common Test Patterns

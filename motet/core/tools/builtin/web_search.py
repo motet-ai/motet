@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     Web search tool for the Motet distributed framework.
@@ -17,7 +17,8 @@ Description:
 Dependencies:
     - json: Data serialization and processing
     - re: Regular expressions for content processing
-    - httpx: HTTP client for Instant Answers fallback
+    - motet.core.tools.portal_http: Instant Answers GET (awaits on a portal)
+    - motet.core.utils.async_helpers: run_blocking_io for ddgs
     - ddgs: Metasearch client for general web results (optional import)
     - pydantic: Data validation and model definitions
     - typing: Type hints and annotations
@@ -62,10 +63,12 @@ import httpx
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...workers.concurrency_primitives import WorkerLocal
+from motet.core.utils.async_helpers import run_blocking_io
+
 from ..cache_control import attach_snapshot_cache_control
 from ..protocol import err
 from ..registry import ToolRegistry
+from ..portal_http import portal_request
 
 logger = structlog.get_logger(__name__)
 
@@ -356,7 +359,9 @@ def _search_ddgs(query: str, max_results: int) -> Optional[Dict[str, Any]]:
 
     try:
         backend = (os.getenv("MOTET_WEB_SEARCH_DDGS_BACKEND") or "auto").strip() or "auto"
-        raw_hits = DDGS().text(query, max_results=max_results, backend=backend)
+        raw_hits = run_blocking_io(
+            lambda: DDGS().text(query, max_results=max_results, backend=backend)
+        )
     except Exception as e:
         logger.warning(
             "web_search_ddgs_failed",
@@ -393,9 +398,7 @@ def _search_ddgs(query: str, max_results: int) -> Optional[Dict[str, Any]]:
     return _normalize_success(query, results, path="ddgs")
 
 
-# HTTP client configuration for Instant Answers fallback
 HTTP_LIMITS = httpx.Limits(max_connections=10, max_keepalive_connections=5)
-_http_client_local = WorkerLocal()
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -411,29 +414,6 @@ BROWSER_HEADERS = {
 }
 
 
-def _get_http_client() -> httpx.Client:
-    """Get or create a per-worker synchronous HTTP client."""
-    if not hasattr(_http_client_local, "client") or _http_client_local.client is None:
-        _http_client_local.client = httpx.Client(
-            limits=HTTP_LIMITS,
-            headers=BROWSER_HEADERS,
-            follow_redirects=True,
-            timeout=30.0,
-        )
-    elif _http_client_local.client.is_closed:
-        try:
-            _http_client_local.client.close()
-        except Exception:
-            pass
-        _http_client_local.client = httpx.Client(
-            limits=HTTP_LIMITS,
-            headers=BROWSER_HEADERS,
-            follow_redirects=True,
-            timeout=30.0,
-        )
-    return _http_client_local.client
-
-
 def _search_instant_answers(query: str, max_results: int) -> Optional[Dict[str, Any]]:
     """
     Last-resort DuckDuckGo Instant Answers API (entity/QA lookups).
@@ -441,13 +421,19 @@ def _search_instant_answers(query: str, max_results: int) -> Optional[Dict[str, 
     Not a general SERP — kept only after ddgs fails or is unavailable.
     """
     try:
-        client = _get_http_client()
         encoded_query = quote_plus(query)
         ddg_url = (
             f"https://api.duckduckgo.com/?q={encoded_query}"
             f"&format=json&no_html=1&skip_disambig=1"
         )
-        response = client.get(ddg_url)
+        response = portal_request(
+            "GET",
+            ddg_url,
+            timeout=30.0,
+            headers=BROWSER_HEADERS,
+            limits=HTTP_LIMITS,
+            follow_redirects=True,
+        )
         response.raise_for_status()
         data = response.json()
 

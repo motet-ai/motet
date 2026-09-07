@@ -21,7 +21,7 @@ Usage:
 
 Notes:
     - Tests call the command's wrapped function directly with a patched Motet
-      context to avoid worker/Celery dependencies.
+      context to avoid worker/Taskiq dependencies.
 """
 
 from __future__ import annotations

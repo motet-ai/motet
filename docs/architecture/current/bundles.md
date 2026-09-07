@@ -16,7 +16,7 @@ config/                # optional routing, models, MCP
 
 ## SDK vs runtime
 
-Bundle authors import from **`motet_sdk`**: `motet`, `MotetContext`, `BaseCommandData`, the command error types, manifest helpers, concurrency helpers, and `MockMotetContext` for tests. The SDK has no runtime imports. When the bundle runs on a worker, `bundle_reload.py` injects the real implementations — it builds fresh bridge modules rather than mutating the installed SDK, so restoring `sys.modules` returns to the plain SDK.
+Bundle authors import from **`motet_sdk`**: `motet`, `MotetContext`, the resource-helper protocols (`MemoryHelper`, `ToolsHelper`, …), `BaseCommandData`, the command error types, manifest helpers, concurrency helpers, and `MockMotetContext` for tests. The SDK Protocol types each helper; `stack` and `distributed_context` are not on it. Resource helpers raise on infrastructure failure (empty list / `None` means absent). `tools.execute` returns a tool observation dict on tool-level failure. The SDK has no runtime imports. When the bundle runs on a worker, `bundle_reload.py` injects the real implementations — it builds fresh bridge modules rather than mutating the installed SDK, so restoring `sys.modules` returns to the plain SDK.
 
 **Outside a worker** (unit tests, lint, an author's REPL) bundle code gets the SDK's own behavior: a no-op decorator path, stdlib-threading fallbacks for the concurrency names, and `MockMotetContext` in place of the runtime context. Same imports, both places.
 

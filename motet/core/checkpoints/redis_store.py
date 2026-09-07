@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     DRY Redis plumbing for turn and workflow checkpoint stores. Both stores persist nested JSON blobs with TTL and
@@ -15,7 +15,7 @@ Description:
     owns storage shape and resume auth helpers.
 
 Dependencies:
-    - motet.core.distributed.redis_manager: store/retrieve + sync Redis client
+    - motet.core.distributed.redis_manager: store/retrieve + portal-aware Redis calls
     - structlog: Structured logging
 
 Usage:
@@ -30,6 +30,9 @@ Usage:
 Notes:
     - Must not import reasoning or orchestration (package cycle rule).
     - store_json_blob raises on failure; load_json_blob soft-fails to None.
+    - TTL and index-delete ops use the portal-aware client facade
+      (``get_portal_redis_client``); blob reads/writes go through the
+      portal-aware structured-data helpers.
 """
 
 from __future__ import annotations
@@ -127,14 +130,13 @@ def store_json_blob(
 ) -> None:
     """Persist a JSON blob and set TTL. Raises RuntimeError on failure."""
     from motet.core.distributed.redis_manager import (
-        get_sync_redis_client,
+        get_portal_redis_client,
         store_structured_data_sync,
     )
 
     try:
         store_structured_data_sync(service, key, payload, format_type="json_string")
-        client = get_sync_redis_client(service)
-        client.expire(key, ttl_seconds)
+        get_portal_redis_client(service).expire(key, ttl_seconds)
     except Exception as e:
         logger.error(
             f"{error_label}_store_failed",
@@ -182,7 +184,7 @@ def write_id_index(
 ) -> None:
     """Write a handle→resource index entry with the same TTL as the primary blob."""
     from motet.core.distributed.redis_manager import (
-        get_sync_redis_client,
+        get_portal_redis_client,
         store_structured_data_sync,
     )
 
@@ -192,8 +194,7 @@ def write_id_index(
         {target_field: target_id},
         format_type="json_string",
     )
-    client = get_sync_redis_client(service)
-    client.expire(index_key, ttl_seconds)
+    get_portal_redis_client(service).expire(index_key, ttl_seconds)
 
 
 def lookup_id_index(
@@ -220,11 +221,9 @@ def clear_id_index(
     if not keys:
         return
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(service)
-        for key in keys:
-            client.delete(key)
+        get_portal_redis_client(service).delete(*keys)
     except Exception as e:
         logger.warning(
             f"{error_label}_clear_failed",

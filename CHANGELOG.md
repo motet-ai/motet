@@ -6,6 +6,49 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-09-07
+
+The snapshot after 0.1.2: Taskiq command transport, resumable commands, and
+obstore for S3 artifacts. HTTP `/api/v1` is unchanged. The command-author
+contract grows two opt-in flags (`on_loop`, `resumable` / `suspend=True`);
+defaults keep 0.1.2 placement and parked waits.
+
+### Added
+- Resumable commands: `@motet.command(resumable=True)` and `suspend=True` on
+  `do` / `join` / `apply` / `maybe`. The worker slice ends for the wait; the
+  body re-enters from the top and replays completed children from a journal.
+- Manage task-flow shows a suspended command as in-progress (`suspended`,
+  `resume_epoch`).
+- `MOTET_TURN_SUSPEND_WAITS` (default on for local compose and EC2): the
+  turn's model call, tool batch, and spawn join suspend instead of parking.
+  Set `0` or `off` to park. The test compose stays unset so CI keeps the
+  parked path.
+- `motet_sdk.run_resume_check` so a resumable body fails in CI on unstable
+  call order or a twice-executed child.
+- `@motet.command(on_loop=True)` / `@motet.tool(on_loop=True)`: bundle code
+  may run on the Taskiq portal. Default stays the thread pool. Orthogonal
+  to `resumable`.
+
+### Changed
+- Commands enqueue and run on Taskiq (Valkey streams). Celery is removed.
+- Sync command bodies on the Taskiq worker open a portal so parks and I/O
+  yield the loop: portal Redis facade, official async provider SDKs, and
+  `run_async_safe` / `run_blocking_io`.
+- S3 artifact object I/O uses obstore. Instance role and `AWS_PROFILE` go
+  through `Boto3CredentialProvider`. Envelope encryption, Redis indexes, and
+  SSE for raw video are unchanged.
+- Long hops that pinned the worker loop now yield: Taskiq kicks
+  (`wrap_future` plus a batch `kiq` for `join` / `apply` / spawn children),
+  S3 object `*_async`, and hosted video transcription via `portal_request`.
+- MotetContext is the typed SDK surface; vault identity binds on the context.
+
+### Fixed
+- Raw-video metadata rehydrates from `{id}.bin.metadata.json` after a Redis
+  flush (recovery used to look only at the envelope sidecar).
+- Worker heartbeat no longer sticks Manage Active after a slice ends.
+- Hosted video transcription no longer blocks the worker loop for up to 300s
+  per chunk.
+
 ## [0.1.2] - 2026-08-31
 
 ### Added

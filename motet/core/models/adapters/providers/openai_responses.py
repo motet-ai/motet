@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Responses API** (`/v1/responses`) and
@@ -19,7 +19,8 @@ Description:
     CAP_PROMPT_CACHING, sets ``prompt_cache_key`` from ``conversation_id``.
 
 Dependencies:
-    - openai: OpenAI Python SDK (sync)
+    - openai: official AsyncOpenAI client; await_sdk bridges to sync adapter methods
+    - motet.core.models.adapters.async_sdk: await official async SDK calls on the Taskiq loop
     - motet.core.types: canonical protocol models (LLMRequest/LLMResponse, parts, tool calls, usage, stop reasons)
     - motet.core.models.rendering: OpenAI multimodal renderer
     - motet.core.models.specs: model capability constants + registry lookup
@@ -103,6 +104,7 @@ from ....observability.tracing import get_tracer
 from ....config import Config
 from ....resilience import get_breaker_configured
 from ....workers.concurrency_primitives import worker_sleep
+from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
 from ..base import CapabilityDescriptor
 from ..prompt_caching import apply_prompt_cache_key
 from ..tool_call_codec import (
@@ -848,17 +850,11 @@ class OpenAIResponsesAdapter:
     credentials: Optional[Dict[str, Any]] = None
 
     def _client(self):
-        try:
-            from openai import OpenAI
-        except Exception as exc:
-            raise RuntimeError("openai package not available") from exc
-
         creds = self.credentials or {}
-        api_key = creds.get("openai_api_key") or creds.get("api_key")
-        base_url = creds.get("base_url")
-        if base_url:
-            return OpenAI(api_key=api_key, base_url=base_url)
-        return OpenAI(api_key=api_key)
+        return build_async_openai(
+            api_key=creds.get("openai_api_key") or creds.get("api_key"),
+            base_url=creds.get("base_url"),
+        )
 
     def _web_search_canonical_names(self) -> Set[str]:
         """Unified ``web_search`` plus ``{provider}.web_search`` for this host."""
@@ -962,7 +958,7 @@ class OpenAIResponsesAdapter:
             kwargs["response_format"] = response_format
 
         try:
-            result = client.images.generate(**kwargs)
+            result = await_sdk(client.images.generate(**kwargs))
         except Exception as exc:
             increment_model_errors(provider=self.provider, model=str(model_name))
             logger.error(
@@ -1099,7 +1095,7 @@ class OpenAIResponsesAdapter:
                     )
 
                     def _call() -> Any:
-                        return cast(Any, client).responses.create(**params)
+                        return await_sdk(cast(Any, client).responses.create(**params))
 
                     resp = br.call(_call)
 
@@ -1267,11 +1263,11 @@ class OpenAIResponsesAdapter:
                 )
 
                 def _call() -> Any:
-                    return cast(Any, client).responses.create(**params)
+                    return await_sdk(cast(Any, client).responses.create(**params))
 
                 stream = br.call(_call)
 
-            for ev in stream:
+            for ev in iter_sdk_stream(stream):
                 ev_raw = _event_to_dict(ev)
                 t = _get_event_type(ev, ev_raw)
                 if not t:

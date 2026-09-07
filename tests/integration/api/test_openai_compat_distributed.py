@@ -9,7 +9,7 @@ Last Modified: 2026-07-28
 
 Description:
     Lane C coverage for the OpenAI-compatible facade (ADR-0125): the facade
-    running against real Celery workers instead of in-process command execution.
+    running against real Taskiq workers instead of in-process command execution.
 
     This suite exists for the one seam the other facade suites cannot reach.
     When inference happens in a worker process, the assistant's tokens cross a
@@ -23,7 +23,7 @@ Description:
     test_openai_compat_worker_e2e.py for real command bodies and translation.
 
 Dependencies:
-    - Celery workers from the compose "workers" profile
+    - Taskiq workers from the compose "workers" profile
     - Redis: command routing, worker readiness, encrypted stream frames
     - httpx: ASGI transport client for in-process HTTP calls
 
@@ -36,7 +36,7 @@ Usage:
 
 Notes:
     - The distributed marker keeps this out of the default lane B suite
-    - Ready Celery workers satisfy the marker gate (no Motet HTTP URL required;
+    - Ready Taskiq workers satisfy the marker gate (no Motet HTTP URL required;
       this suite uses ASGI + workers). Full-stack UI e2e still needs
       MOTET_DISTRIBUTED_STACK_HTTP_URL via the distributed_stack fixture.
     - Workers and the runner must share MOTET_VAULT_MASTER_KEY (set in compose)
@@ -74,13 +74,13 @@ def _async_redis(isolated_async_redis):
 
 @pytest.fixture(autouse=True)
 def ready_workers() -> List[str]:
-    """Skip unless Celery workers are actually up to serve the commands."""
+    """Skip unless Taskiq workers are actually up to serve the commands."""
     from motet.core.distributed.worker_readiness import WorkerReadinessService
 
     workers = WorkerReadinessService().get_ready_workers()
     if not workers:
         pytest.skip(
-            "No ready Celery workers; start them with "
+            "No ready Taskiq workers; start them with "
             "`docker compose -f docker-compose.test.yml --profile workers up -d worker-1`"
         )
     return workers
@@ -174,7 +174,7 @@ def data_frames(body: str) -> List[Dict[str, Any]]:
 
 
 async def test_chat_completion_runs_on_a_real_worker(app, token):
-    """A completion dispatched to a Celery worker comes back in OpenAI shape."""
+    """A completion dispatched to a Taskiq worker comes back in OpenAI shape."""
     async with client_for(app) as client:
         response = await client.post(
             "/v1/chat/completions",
@@ -244,7 +244,7 @@ async def test_responses_endpoint_runs_on_a_real_worker(app, token):
 
 
 async def test_agent_mode_runs_on_a_real_worker(app, agent_token):
-    """Agent mode over Celery returns content and turn-aggregated usage."""
+    """Agent mode over Taskiq returns content and turn-aggregated usage."""
     async with client_for(app) as client:
         response = await client.post(
             "/v1/chat/completions",

@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Redis-backed implementation of the Artifact Store.
     Uses a dedicated encrypted payload store for encryption-at-rest
     and serves as the default ArtifactStore backend for ToolArtifacts
-    and User Uploads.
+    and User Uploads. Payload put/get/get_range run through
+    run_blocking_io so a command portal does not stall the Taskiq loop
+    on Redis payload I/O or envelope CPU.
 
 Dependencies:
     - uuid: ID generation
@@ -19,11 +21,18 @@ Dependencies:
     - motet.core.distributed.redis_manager: Unified Redis access
     - motet.core.security.encrypted_payload_store: Envelope-encrypted payload storage
     - motet.core.config: Artifact store policy (encryption required, max size, TTL)
+    - motet.core.utils.async_helpers: run_blocking_io for portal-safe payload I/O
 
 Usage:
     store = RedisArtifactStore()
     id = store.put({"data": "big payload"}, ttl_seconds=3600)
     data = store.get(id)
+
+Notes:
+    - All store operations (put / get / get_range / get_metadata /
+      update_metadata / list / delete) wrap their blocking bodies in
+      run_blocking_io (asyncio.to_thread on a command portal; inline
+      off-portal).
 """
 
 import base64
@@ -45,6 +54,7 @@ from ..distributed.tenant_keys import (
     zrevrange_ids_with_fallback,
 )
 from ..security.encrypted_payload_store import IsolationContext, get_sync_encrypted_payload_store
+from ..utils.async_helpers import run_blocking_io
 
 logger = structlog.get_logger(__name__)
 
@@ -97,6 +107,31 @@ class RedisArtifactStore(ArtifactStoreProtocol):
         kind: Union[ArtifactKind, str] = ArtifactKind.UNKNOWN,
         source_artifact_id: Optional[str] = None,
         # Isolation
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> str:
+        return run_blocking_io(
+            self._put_blocking,
+            payload,
+            content_type,
+            metadata,
+            ttl_seconds,
+            kind,
+            source_artifact_id,
+            tenant_id,
+            principal_id,
+            motet_id,
+        )
+
+    def _put_blocking(
+        self,
+        payload: Union[Dict[str, Any], str, bytes],
+        content_type: str = "application/json",
+        metadata: Optional[Dict[str, Any]] = None,
+        ttl_seconds: Optional[int] = None,
+        kind: Union[ArtifactKind, str] = ArtifactKind.UNKNOWN,
+        source_artifact_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
         motet_id: Optional[str] = None,
@@ -231,6 +266,21 @@ class RedisArtifactStore(ArtifactStoreProtocol):
         principal_id: Optional[str] = None,
         motet_id: Optional[str] = None,
     ) -> Optional[Any]:
+        return run_blocking_io(
+            self._get_blocking,
+            artifact_id,
+            tenant_id,
+            principal_id,
+            motet_id,
+        )
+
+    def _get_blocking(
+        self,
+        artifact_id: str,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> Optional[Any]:
         try:
             wrapper = self._get_wrapper(artifact_id, tenant_id, principal_id, motet_id)
             if not wrapper:
@@ -254,8 +304,27 @@ class RedisArtifactStore(ArtifactStoreProtocol):
         principal_id: Optional[str] = None,
         motet_id: Optional[str] = None,
     ) -> Optional[bytes]:
+        return run_blocking_io(
+            self._get_range_blocking,
+            artifact_id,
+            start,
+            end,
+            tenant_id,
+            principal_id,
+            motet_id,
+        )
+
+    def _get_range_blocking(
+        self,
+        artifact_id: str,
+        start: int,
+        end: int,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> Optional[bytes]:
         try:
-            payload = self.get(
+            payload = self._get_blocking(
                 artifact_id,
                 tenant_id=tenant_id,
                 principal_id=principal_id,
@@ -281,6 +350,17 @@ class RedisArtifactStore(ArtifactStoreProtocol):
         principal_id: Optional[str] = None,
         motet_id: Optional[str] = None,
     ) -> Optional[ArtifactMetadata]:
+        return run_blocking_io(
+            self._get_metadata_blocking, artifact_id, tenant_id, principal_id, motet_id
+        )
+
+    def _get_metadata_blocking(
+        self,
+        artifact_id: str,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> Optional[ArtifactMetadata]:
         try:
             wrapper = self._get_wrapper(artifact_id, tenant_id, principal_id, motet_id)
             if not wrapper:
@@ -300,7 +380,23 @@ class RedisArtifactStore(ArtifactStoreProtocol):
         motet_id: Optional[str] = None,
     ) -> Optional[ArtifactMetadata]:
         """Merge metadata_patch into an artifact wrapper without changing payload bytes."""
+        return run_blocking_io(
+            self._update_metadata_blocking,
+            artifact_id,
+            metadata_patch,
+            tenant_id,
+            principal_id,
+            motet_id,
+        )
 
+    def _update_metadata_blocking(
+        self,
+        artifact_id: str,
+        metadata_patch: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> Optional[ArtifactMetadata]:
         try:
             if not isinstance(metadata_patch, dict):
                 raise ValueError("metadata_patch must be a dict")
@@ -370,6 +466,29 @@ class RedisArtifactStore(ArtifactStoreProtocol):
         principal_id: Optional[str] = None,
         motet_id: Optional[str] = None,
     ) -> List[ArtifactMetadata]:
+        return run_blocking_io(
+            self._list_blocking,
+            kind,
+            conversation_id,
+            source_artifact_id,
+            limit,
+            offset,
+            tenant_id,
+            principal_id,
+            motet_id,
+        )
+
+    def _list_blocking(
+        self,
+        kind: Optional[Union[ArtifactKind, str]] = None,
+        conversation_id: Optional[str] = None,
+        source_artifact_id: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> List[ArtifactMetadata]:
         try:
             if not tenant_id:
                 # Listing requires at least tenant context
@@ -406,7 +525,7 @@ class RedisArtifactStore(ArtifactStoreProtocol):
                 # Fetch metadata for each
                 # We can optimize this by implementing a multi-get in encrypted_payload_store
                 # For now, we loop (N+1 query problem, but batch size is small)
-                meta = self.get_metadata(aid, tenant_id, principal_id, motet_id)
+                meta = self._get_metadata_blocking(aid, tenant_id, principal_id, motet_id)
                 if meta:
                     # Filter by conversation_id if requested (requires opening the envelope/metadata)
                     if conversation_id:
@@ -432,6 +551,17 @@ class RedisArtifactStore(ArtifactStoreProtocol):
             return []
 
     def delete(
+        self,
+        artifact_id: str,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> bool:
+        return run_blocking_io(
+            self._delete_blocking, artifact_id, tenant_id, principal_id, motet_id
+        )
+
+    def _delete_blocking(
         self,
         artifact_id: str,
         tenant_id: Optional[str] = None,

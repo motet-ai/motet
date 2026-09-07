@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-07
 
 Description:
     Configuration management system for the Motet distributed framework.
@@ -502,6 +502,9 @@ class Config(BaseSettings):
         ),
         description="When true, greetings and acknowledgements skip the tool loop.",
     )
+
+    bundle_thread_pool: int = 0  # 0 = match advertised worker concurrency (--max-async-tasks)
+    loop_watchdog_threshold_ms: int = 400
 
     memory_collections_enabled: bool = False
     memory_insights_enabled: bool = False

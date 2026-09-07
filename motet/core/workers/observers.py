@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-04
+Last Modified: 2026-09-02
 
 Description:
     Event observer system for the Motet distributed framework.
@@ -519,7 +519,7 @@ class WorkerObserver(Observer):
                 "worker_health_check",
                 "task_state_changed"
             },
-            sources={"distributed_orchestrator", "celery_worker", "command_invoker"},
+            sources={"distributed_orchestrator", "taskiq_worker", "command_invoker"},
             min_priority=EventPriority.LOW,
             max_priority=EventPriority.CRITICAL
         )
@@ -870,7 +870,7 @@ class DistributedExecutionObserver(Observer):
                 "distributed_command_completed",
                 "system_health_check"
             },
-            sources={"distributed_orchestrator", "celery_worker", "command_invoker"},
+            sources={"distributed_orchestrator", "taskiq_worker", "command_invoker"},
             min_priority=EventPriority.NORMAL,
             max_priority=EventPriority.CRITICAL
         )

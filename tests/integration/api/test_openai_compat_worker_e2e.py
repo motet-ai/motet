@@ -19,7 +19,7 @@ Description:
     canonical command results and Redis stream envelopes being translated into
     the OpenAI wire format a third-party client expects.
 
-    Commands run through an in-process invoker rather than Celery, following the
+    Commands run through an in-process invoker rather than Taskiq, following the
     pattern established by test_artifact_rag_e2e.py. This keeps real command
     bodies, real Redis, real encryption, and real translation in the path while
     removing broker routing, which is not a facade concern and is covered
@@ -87,7 +87,7 @@ class InProcessInvoker:
     for real (same registry workers use after builtin registration).
 
     ``motet.join`` / ``motet.dispatch`` are executed in-process: this invoker
-    runs gather/dispatch children directly instead of waiting on Celery
+    runs gather/dispatch children directly instead of waiting on Taskiq
     completion events that never arrive without a worker.
     """
 

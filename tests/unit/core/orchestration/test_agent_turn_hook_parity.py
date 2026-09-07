@@ -122,15 +122,28 @@ class _FakeMotet:
 
 
 class _FakeRedis:
-    """Redis subset needed by transcript sequence allocation."""
+    """Redis subset needed by owner-keyed transcript sequence allocation."""
 
     def __init__(self) -> None:
         self.values: Dict[str, int] = {}
+        self.strings: Dict[str, str] = {}
         self.expirations: Dict[str, int] = {}
 
     def incr(self, key: str) -> int:
         self.values[key] = self.values.get(key, 0) + 1
         return self.values[key]
+
+    def get(self, key: str) -> Optional[str]:
+        return self.strings.get(key)
+
+    def set(self, key: str, value: Any, ex: Optional[int] = None) -> bool:
+        self.strings[key] = str(value)
+        if ex is not None:
+            self.expirations[key] = ex
+        return True
+
+    def exists(self, key: str) -> int:
+        return int(key in self.values or key in self.strings)
 
     def expire(self, key: str, seconds: int) -> bool:
         self.expirations[key] = seconds

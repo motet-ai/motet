@@ -29,6 +29,8 @@ def distributed_command(
     stream_key: Optional[str] = None,
     can_undo: bool = False,
     preferred_pool_type: Optional[Any] = None,
+    on_loop: bool = False,
+    resumable: bool = False,
     description: Optional[str] = None,
     namespace: Optional[str] = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -49,6 +51,13 @@ def distributed_command(
         stream_key: Stream key pattern when streaming.
         can_undo: Whether the command supports undo.
         preferred_pool_type: Preferred worker pool type.
+        on_loop: Bundle opt-in to run on the Taskiq event loop. Default False
+            (dedicated thread pool). Requires no blocking I/O.
+        resumable: Opt-in to journaled re-entry. The body may pass
+            ``suspend=True`` to ``motet.do`` / ``motet.join`` / ``motet.apply``
+            to release the worker slot while children run. The body must route
+            side effects through child commands and keep composition-call
+            order stable across re-entry.
         description: Optional help/discovery summary. In the runtime, defaults to
             the first line of the function docstring when omitted.
         namespace: Explicit namespace prefix for command type.

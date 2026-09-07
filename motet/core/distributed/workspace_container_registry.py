@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-03
 
 Description:
     Redis-backed routing registry for per-conversation workspace containers.
@@ -78,6 +78,10 @@ Usage:
     bindings = registry.list_for_tenant("tenant-a")
 
 Notes:
+    - **Portal-aware I/O:** exec-path ops (lookup, bind, touch, activity,
+      unbind) go through the portal-aware client facade (``portal_redis``),
+      awaiting the async client on a command portal; ops-dashboard listings
+      use the sync client directly.
     - **Cross-tenant guard:** the routing key MUST start
       with ``tenant_id``. The registry never serves a binding from one
       tenant to a request whose context says otherwise. This is the
@@ -110,9 +114,8 @@ import redis
 import structlog
 from pydantic import BaseModel, Field
 
-from .redis_manager import get_sync_redis_client
+from .redis_manager import PortalRedisClient, get_portal_redis_client, get_sync_redis_client
 from .tenant_keys import (
-    delete_candidate_keys,
     family_scan_patterns,
     first_existing_key,
     hgetall_first,
@@ -271,6 +274,7 @@ class WorkspaceContainerRegistry:
 
     KEY_PREFIX = "workspace:container"
     DEFAULT_IDLE_TTL_SECONDS = 1800  # 30 minutes; matches ADR-0106 default
+    CLIENT_ID = "workspace_container_registry"
     TENANT_INDEX_PREFIX = "workspace:container:index:tenant"
 
     def __init__(self, idle_ttl_seconds: Optional[int] = None) -> None:
@@ -283,7 +287,12 @@ class WorkspaceContainerRegistry:
                 at deploy time per ADR-0106 §rule 5 (quota and TTL are
                 platform-enforced).
         """
-        self.redis = cast(redis.Redis, get_sync_redis_client("workspace_container_registry"))
+        self.redis = cast(redis.Redis, get_sync_redis_client(self.CLIENT_ID))
+        #: Portal-aware facade over the same client: async on a command
+        #: portal, ``self.redis`` off-portal. Exec-path ops go through this.
+        self.portal_redis: PortalRedisClient = get_portal_redis_client(
+            self.CLIENT_ID, sync_client=self.redis
+        )
         self._idle_ttl_seconds = self._resolve_idle_ttl(idle_ttl_seconds)
 
     @staticmethod
@@ -374,7 +383,7 @@ class WorkspaceContainerRegistry:
         image_stack: str,
     ) -> Optional[str]:
         return first_existing_key(
-            self.redis,
+            self.portal_redis,
             self._routing_keys(tenant_id, conversation_id, bundle_id, skill_name, image_stack),
         )
 
@@ -407,7 +416,7 @@ class WorkspaceContainerRegistry:
         binding.last_active_at = time.time()
         mapping = binding.to_redis_mapping()
 
-        pipe = self.redis.pipeline()
+        pipe = self.portal_redis.pipeline()
         pipe.delete(key)
         pipe.hset(key, mapping=mapping)
         pipe.expire(key, self._idle_ttl_seconds)
@@ -442,7 +451,7 @@ class WorkspaceContainerRegistry:
         always re-read the registry.
         """
         keys = self._routing_keys(tenant_id, conversation_id, bundle_id, skill_name, image_stack)
-        raw = cast(Dict[Any, Any], hgetall_first(self.redis, keys))
+        raw = cast(Dict[Any, Any], hgetall_first(self.portal_redis, keys))
         if not raw:
             return None
         try:
@@ -489,7 +498,7 @@ class WorkspaceContainerRegistry:
         if not key:
             return False
         now = time.time()
-        pipe = self.redis.pipeline()
+        pipe = self.portal_redis.pipeline()
         pipe.hset(key, "last_active_at", str(now))
         pipe.expire(key, self._idle_ttl_seconds)
         pipe.expire(index_key, self._idle_ttl_seconds * 4)
@@ -512,7 +521,7 @@ class WorkspaceContainerRegistry:
         if not key:
             return False
         now = time.time()
-        pipe = self.redis.pipeline()
+        pipe = self.portal_redis.pipeline()
         pipe.hincrby(key, "active_execs", 1)
         pipe.hset(key, "last_active_at", str(now))
         pipe.expire(key, self._idle_ttl_seconds)
@@ -534,9 +543,9 @@ class WorkspaceContainerRegistry:
         key = self._resolve_routing_key(tenant_id, conversation_id, bundle_id, skill_name, image_stack)
         if not key:
             return False
-        remaining = int(cast(Any, self.redis).hincrby(key, "active_execs", -1))
+        remaining = int(self.portal_redis.hincrby(key, "active_execs", -1))
         if remaining < 0:
-            cast(Any, self.redis).hset(key, "active_execs", "0")
+            self.portal_redis.hset(key, "active_execs", "0")
         return True
 
     def unbind(
@@ -555,10 +564,13 @@ class WorkspaceContainerRegistry:
         if a binding was removed, False if no binding existed.
         """
         keys = self._routing_keys(tenant_id, conversation_id, bundle_id, skill_name, image_stack)
-        deleted = bool(delete_candidate_keys(self.redis, keys))
+        pipe = self.portal_redis.pipeline()
+        for key in keys:
+            pipe.delete(key)
         for index_key in self._tenant_index_keys(tenant_id):
-            for member in keys:
-                cast(Any, self.redis).srem(index_key, member)
+            pipe.srem(index_key, *keys)
+        results = pipe.execute() or []
+        deleted = any(bool(r) for r in results[: len(keys)])
 
         if deleted:
             logger.info(

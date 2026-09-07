@@ -314,7 +314,7 @@ async def remove_conversation(
         raise
 
 
-# --- Sync versions for use from Celery workers (distributed commands) ---
+# --- Sync versions for use from Taskiq workers (distributed commands) ---
 
 
 def list_conversations_sync(

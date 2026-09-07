@@ -11,7 +11,7 @@ Description:
     MCP Motet Client package for the Motet distributed framework.
     Contains the synchronous client for distributed MCP operations using
     Motet Streams. Includes comprehensive client management and
-    distributed coordination for Celery workers.
+    distributed coordination for Taskiq workers.
 
 Dependencies:
     - MotetMCPClient: Synchronous client for distributed MCP operations

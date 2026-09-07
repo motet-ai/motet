@@ -5,17 +5,19 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-04
 
 Description:
     Builds LoopContext + AgenticLoopData from AgentData and runs the loop via
     Turn Runtime ``start``.
 
     The turn path (``agent_turn``) calls ``run_agent``
-    in-process so it does not park a second Celery slot. The ``@motet.command``
+    in-process so it does not park a second worker slot. The ``@motet.command``
     wrapper remains for (1) ``core.spawn_agents`` children that need overlapping
     workers (``motet.do(agent_loop)`` / ``motet.join``) and (2) the OpenAI-compat
     ``hosted_tools`` hop (allowlist + handback, no ``agent_turn`` hooks).
+    Spawn children are ``resumable=True`` so ``MOTET_TURN_SUSPEND_WAITS``
+    releases their slot on model/tool waits the same way ``agent_turn`` does.
 
 Dependencies:
     - motet.command, get_motet_context: Command decorator and context
@@ -31,7 +33,7 @@ Usage:
     # Turn path — in-process (no extra slot)
     result = run_agent(motet, AgentData(agent_id="core.default", input="..."))
 
-    # Parallel sub-agent or hosted_tools hop — Celery hop is intentional
+    # Parallel sub-agent or hosted_tools hop — worker hop is intentional
     result = motet.do(agent_loop, data=AgentData(agent_id="core.default.spawn-1", input="..."))
 
 Notes:
@@ -40,6 +42,8 @@ Notes:
     - agent_turn must call run_agent / runtime.start, not motet.do(agent_loop).
     - spawn_agents children set use_task_stream and stamp metadata.agent_id
       so tokens and thinking land on the parent task stream with the child id.
+    - agent_loop is always resumable; MOTET_TURN_SUSPEND_WAITS flips the
+      loop's model/tool waits from parked to suspended.
 """
 
 from typing import Any, Dict
@@ -187,10 +191,12 @@ def run_agent(motet_ctx: Any, data: AgentData) -> Dict[str, Any]:
     priority=EventPriority.HIGH,
     required_capabilities=[WorkerCapability.REASONING, WorkerCapability.TOOL_EXECUTION],
     streaming_enabled=True,
+    # Same journal as agent_turn so spawn children can suspend model/tool waits.
+    resumable=True,
 )
 def agent_loop(data: AgentData) -> Dict[str, Any]:
     """
-    Celery entry for ``core.spawn_agents`` children and the OpenAI-compat
+    Worker-command entry for ``core.spawn_agents`` children and the OpenAI-compat
     hosted_tools hop (allowlist + handback, no agent_turn hooks). Turn
     owners call ``run_agent`` in-process.
     """

@@ -6,7 +6,7 @@ Licensed under the Functional Source License, Version 1.1, or a commercial licen
 
 Description:
     Integration test for the full upload -> derivation -> context injection flow.
-    Requires running services (Redis, Celery, API).
+    Requires running services (Redis, Taskiq workers, API).
 """
 
 import pytest
@@ -87,7 +87,7 @@ def test_upload_flow(distributed_stack):
         "stream": False
     }
     
-    # Wait a bit for derivation if async (local celery might be slow)
+    # Wait a bit for derivation if async (local workers might be slow)
     # Ideally we poll for metadata to see `derived_artifact_ids` but our API 
     # doesn't expose `derived_artifact_ids` on the *source* artifact metadata easily 
     # (metadata is in the envelope, we might need to fetch it).

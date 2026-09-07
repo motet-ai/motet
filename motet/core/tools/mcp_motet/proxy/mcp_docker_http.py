@@ -9,7 +9,7 @@ Last Modified: 2026-08-13
 
 Description:
     Runs ``start_server`` HTTP MCP binaries in a detached container with the
-    MCP port published to the Docker host (default bind ``0.0.0.0``) so a Celery
+    MCP port published to the Docker host (default bind ``0.0.0.0``) so a Taskiq
     worker in another container can reach the sidecar via ``host.docker.internal``
     or ``MOTET_MCP_HTTP_CLIENT_HOST`` (see ``HTTPMCPTransport``).
 

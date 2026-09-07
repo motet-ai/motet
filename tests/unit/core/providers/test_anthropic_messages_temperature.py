@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-03
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for the Anthropic adapter's temperature parameter gating.
@@ -97,6 +97,7 @@ def _install_fake_anthropic() -> None:
     """
     mod = types.ModuleType("anthropic")
     mod.Anthropic = _FakeAnthropic  # type: ignore[attr-defined]
+    mod.AsyncAnthropic = _FakeAnthropic  # type: ignore[attr-defined]
     sys.modules["anthropic"] = mod
 
 
@@ -105,7 +106,10 @@ def _run_complete(model_name: str, model_settings: Dict[str, Any]) -> Dict[str, 
     from motet.core.models.adapters.providers.anthropic_messages import AnthropicMessagesAdapter
     from motet.core.types import LLMRequest, Message
 
+    from motet.core.models.adapters.async_sdk import reset_sdk_client_cache
+
     _FakeAnthropic.captured = {}
+    reset_sdk_client_cache()
     _install_fake_anthropic()
     adapter = AnthropicMessagesAdapter(
         provider="anthropic",
@@ -128,7 +132,10 @@ def _run_stream(model_name: str, model_settings: Dict[str, Any]) -> Dict[str, An
     from motet.core.models.adapters.providers.anthropic_messages import AnthropicMessagesAdapter
     from motet.core.types import LLMRequest, Message
 
+    from motet.core.models.adapters.async_sdk import reset_sdk_client_cache
+
     _FakeAnthropic.captured = {}
+    reset_sdk_client_cache()
     _install_fake_anthropic()
     adapter = AnthropicMessagesAdapter(
         provider="anthropic",

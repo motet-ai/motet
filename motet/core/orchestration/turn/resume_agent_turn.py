@@ -39,7 +39,7 @@ Notes:
       then still runs the TurnOutcome gate on ``.payload`` so the public
       command shape (``suspended`` / ``outcome`` / ``stop_reason``) stays
       stable for the facade.
-    - resume_turn is a private in-process function, not a Celery
+    - resume_turn is a private in-process function, not a queued worker
       command. Direct callers against an agent-owned checkpoint still log a
       warning that they skip orchestration finalize.
     - The transcript is rebuilt here from the checkpoint (loads are

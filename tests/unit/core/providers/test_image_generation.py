@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for image generation (ADR-0113): the mock and OpenAI adapter
@@ -232,3 +232,27 @@ def test_image_generation_command_capability_gate(monkeypatch: pytest.MonkeyPatc
     )
     with pytest.raises(ValueError, match="does not support image generation"):
         model_mod.image_generation.__wrapped__(data)
+
+
+def test_fetch_image_bytes_uses_portal_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.commands.builtin import model as model_mod
+    from motet.core.tools.portal_http import PortalResponse
+
+    seen: Dict[str, Any] = {}
+
+    def _fake(method: str, url: str, **_kwargs: Any) -> PortalResponse:
+        seen["method"] = method
+        seen["url"] = url
+        return PortalResponse(
+            status_code=200,
+            headers={"content-type": "image/png"},
+            text="",
+            content=b"PNG",
+        )
+
+    monkeypatch.setattr(model_mod, "portal_request", _fake)
+    payload, ctype = model_mod._fetch_image_bytes(GeneratedImage(url="https://cdn.example/i.png"))
+    assert payload == b"PNG"
+    assert ctype == "image/png"
+    assert seen["method"] == "GET"
+    assert seen["url"] == "https://cdn.example/i.png"

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Sticky Redis cancel control plane. Writes
@@ -15,18 +15,19 @@ Description:
     honor with one variadic ``EXISTS``. Parked ``WorkerCommunicator`` waiters
     use per-waiter ``LPUSH``/``BLPOP`` wakes (cancel + command result) with
     Redis hash tags so both keys share a cluster slot — no pub/sub and no
-    Celery ``ready()`` poll. Parents read SUCCESS/FAILURE from Motet
+    broker-result poll. Parents read SUCCESS/FAILURE from Motet
     ``cmd:outcome:{command_id}`` after the wake (issue #229).     Gather/map
     fan-in uses ``wait_for_command_outcomes`` over those same wakes
     (issue #242) — leftover unary waits run concurrently via
-    ``WorkerExecutor`` (one hash-tagged BLPOP per waiter). Not EventBus
-    completion events. Redis probe errors are tri-state (not treated as
-    "not cancelled"). Also maintains an ephemeral live task index for
-    ``GET /api/v1/tasks/live``.
+    ``portal_run_many`` (one hash-tagged BLPOP per waiter). Not EventBus
+    completion events. Redis probe errors
+    are tri-state (not treated as "not cancelled"). Also maintains an
+    ephemeral live task index for ``GET /api/v1/tasks/live``.
 
 Dependencies:
     - motet.core.checkpoints.redis_store: JSON blob store/load helpers
-    - motet.core.distributed.redis_manager: sync Redis client for wake / EXISTS
+    - motet.core.distributed.redis_manager: Redis clients for wake / EXISTS
+    - motet.core.workers.sync_portal: await BLPOP when a command portal is open
     - structlog: Structured logging
 
 Usage:
@@ -43,7 +44,7 @@ Usage:
     )
 
     request_task_cancel(task_id, reason="operator", principal_id="u1")
-    waited = wait_for_command_outcome(task_id, celery_task_id, timeout_seconds=60)
+    waited = wait_for_command_outcome(task_id, transport_task_id, timeout_seconds=60)
     # waited.outcome is "cancelled" | "completed" | "timeout"
 
 Notes:
@@ -57,6 +58,10 @@ Notes:
     - Authz for HTTP cancel lives at the API boundary (owning principal).
     - Task keys are tenant-prefixed via ``tenant_keys`` helpers. Bind tenant
       for the command lifetime (``bind_task_key_tenant``) or pass ``tenant_id``.
+    - Probe / registry / wake / live-index ops use the portal-aware client
+      facade (``get_portal_redis_client``): on a command portal they await
+      the async client; off-portal they use the sync client.
+      ``list_live_tasks`` (API listing) stays sync.
 """
 
 from __future__ import annotations
@@ -64,7 +69,7 @@ from __future__ import annotations
 import os
 import time
 from contextvars import ContextVar, Token
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional, Sequence
 
 import structlog
 
@@ -269,9 +274,9 @@ def _live_locate_key(task_id: str) -> str:
 
 def _locator_tenant_for_live_task(task_id: str) -> Optional[str]:
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        raw = get_sync_redis_client(_SERVICE).get(_live_locate_key(task_id))
+        raw = get_portal_redis_client(_SERVICE).get(_live_locate_key(task_id))
     except Exception:
         return None
     if isinstance(raw, (bytes, bytearray)):
@@ -318,11 +323,10 @@ def probe_scopes_cancelled(
     if not ids:
         return "active"
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
         keys = [control_key(sid, tenant_id=tenant_id) for sid in ids]
-        if client.exists(*keys):
+        if get_portal_redis_client(_SERVICE).exists(*keys):
             return "cancelled"
         return "active"
     except Exception as e:
@@ -374,9 +378,9 @@ def first_cancelled_scope(
     if not ids:
         return None
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
+        client = get_portal_redis_client(_SERVICE)
         for sid in ids:
             if client.exists(control_key(sid, tenant_id=tenant_id)):
                 return sid
@@ -407,15 +411,16 @@ def register_command_waiter(
     if not ids or not wid:
         return
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
         for sid in ids:
             reg = waiter_registry_key(sid, tenant_id=tenant_id)
-            client.sadd(reg, wid)
-            client.expire(reg, WAITER_TTL_SECONDS)
-        client.expire(cancel_wake_key(wid), WAITER_TTL_SECONDS)
-        client.expire(result_wake_key(wid), WAITER_TTL_SECONDS)
+            pipe.sadd(reg, wid)
+            pipe.expire(reg, WAITER_TTL_SECONDS)
+        pipe.expire(cancel_wake_key(wid), WAITER_TTL_SECONDS)
+        pipe.expire(result_wake_key(wid), WAITER_TTL_SECONDS)
+        pipe.execute()
     except Exception as e:
         logger.warning(
             "task_control_register_waiter_failed",
@@ -440,14 +445,15 @@ def unregister_command_waiter(
         return
     ids = append_cancel_scope(scopes, task_id)
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
         for sid in ids:
-            client.srem(waiter_registry_key(sid, tenant_id=tenant_id), wid)
-        client.delete(
+            pipe.srem(waiter_registry_key(sid, tenant_id=tenant_id), wid)
+        pipe.delete(
             cancel_wake_key(wid), result_wake_key(wid), result_done_key(wid)
         )
+        pipe.execute()
     except Exception as e:
         logger.debug(
             "task_control_unregister_waiter_failed",
@@ -463,9 +469,9 @@ def probe_command_result_done(waiter_id: Optional[str]) -> ResultDoneProbe:
     if not wid:
         return "pending"
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        if get_sync_redis_client(_SERVICE).exists(result_done_key(wid)):
+        if get_portal_redis_client(_SERVICE).exists(result_done_key(wid)):
             return "done"
         return "pending"
     except Exception as e:
@@ -488,14 +494,14 @@ def signal_command_result(waiter_id: Optional[str]) -> None:
     if not wid:
         return
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
-        done = result_done_key(wid)
-        client.set(done, "1", ex=RESULT_DONE_TTL_SECONDS)
         wake = result_wake_key(wid)
-        client.lpush(wake, "result")
-        client.expire(wake, min(300, WAITER_TTL_SECONDS))
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        pipe.set(result_done_key(wid), "1", ex=RESULT_DONE_TTL_SECONDS)
+        pipe.lpush(wake, "result")
+        pipe.expire(wake, min(300, WAITER_TTL_SECONDS))
+        pipe.execute()
     except Exception as e:
         logger.warning(
             "task_control_signal_result_failed",
@@ -510,9 +516,9 @@ def _wake_registered_cancel_waiters(
     tenant_id: Optional[str] = None,
 ) -> int:
     """LPUSH cancel onto each registered waiter's private list. Returns count."""
-    from motet.core.distributed.redis_manager import get_sync_redis_client
+    from motet.core.distributed.redis_manager import get_portal_redis_client
 
-    client = get_sync_redis_client(_SERVICE)
+    client = get_portal_redis_client(_SERVICE)
     try:
         members = client.smembers(waiter_registry_key(task_id, tenant_id=tenant_id)) or set()
     except Exception as e:
@@ -531,8 +537,10 @@ def _wake_registered_cancel_waiters(
             continue
         try:
             key = cancel_wake_key(wid)
-            client.lpush(key, "cancel")
-            client.expire(key, min(300, WAITER_TTL_SECONDS))
+            pipe = client.pipeline()
+            pipe.lpush(key, "cancel")
+            pipe.expire(key, min(300, WAITER_TTL_SECONDS))
+            pipe.execute()
             woken += 1
         except Exception as e:
             logger.warning(
@@ -555,9 +563,8 @@ def _emit_task_cancelled_stream(
 ) -> None:
     """Best-effort ``task_cancelled`` event on the unified task stream."""
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
         stream_key = task_response_stream(_resolve_tenant(tenant_id), task_id)
         fields = {
             "event": "task_cancelled",
@@ -567,7 +574,7 @@ def _emit_task_cancelled_stream(
             "source": source or "",
             "ts": str(time.time()),
         }
-        client.xadd(stream_key, fields, maxlen=10000)
+        get_portal_redis_client(_SERVICE).xadd(stream_key, fields, maxlen=10000)
     except Exception as e:
         logger.debug(
             "task_control_stream_event_failed",
@@ -739,6 +746,13 @@ def _cooperative_sleep(seconds: float) -> None:
         time.sleep(seconds)
 
 
+def _wake_blpop(keys: Sequence[str], timeout: int) -> Optional[Any]:
+    """BLPOP cancel/result wakes. Awaits when a command portal is open."""
+    from motet.core.distributed.redis_manager import get_portal_redis_client
+
+    return get_portal_redis_client(_SERVICE).blpop(list(keys), timeout=timeout)
+
+
 def _blpop_timeout_seconds(
     remaining: float,
     *,
@@ -798,9 +812,6 @@ def wait_for_command_outcome(
     chunk = max(1, WAIT_BLPOP_CHUNK_SECONDS)
     backoff = WAIT_BLPOP_ERROR_BACKOFF_INITIAL_SECONDS
 
-    from motet.core.distributed.redis_manager import get_sync_redis_client
-
-    client = get_sync_redis_client(_SERVICE)
     cancel_key = cancel_wake_key(wid)
     result_key = result_wake_key(wid)
     deadline = time.time() + max(0.0, float(timeout_seconds))
@@ -858,7 +869,7 @@ def wait_for_command_outcome(
                 remaining, next_ready_in=None, chunk=chunk
             )
             try:
-                item = client.blpop([cancel_key, result_key], timeout=blpop_timeout)
+                item = _wake_blpop([cancel_key, result_key], blpop_timeout)
                 backoff = WAIT_BLPOP_ERROR_BACKOFF_INITIAL_SECONDS
             except Exception as e:
                 logger.warning(
@@ -906,6 +917,51 @@ def wait_for_command_outcome(
             reset_task_key_tenant(tenant_token)
 
 
+def _record_leftover_wait(
+    results: Dict[str, CommandWaitResult],
+    *,
+    task_id: Optional[str],
+    waiter_id: str,
+    waited: Any,
+) -> None:
+    """Store one leftover wait result; failures become timeout."""
+    if isinstance(waited, CommandWaitResult):
+        results[waiter_id] = waited
+        return
+    if isinstance(waited, BaseException):
+        logger.error(
+            "wait_for_command_outcomes_leftover_failed",
+            task_id=task_id,
+            waiter_id=waiter_id,
+            error=str(waited),
+            error_type=type(waited).__name__,
+            exc_info=True,
+        )
+    results[waiter_id] = CommandWaitResult("timeout")
+
+
+def _wait_leftovers_parallel(
+    still_waiting: Sequence[str],
+    wait_one: Callable[[str], CommandWaitResult],
+    *,
+    task_id: Optional[str],
+) -> Dict[str, CommandWaitResult]:
+    """Run leftover unary waits concurrently.
+
+    On a command portal this gathers so each BLPOP awaits the Taskiq loop.
+    Without a portal it uses ``WorkerExecutor`` (API thread, unit tests).
+    """
+    from motet.core.workers.sync_portal import portal_run_many
+
+    results: Dict[str, CommandWaitResult] = {}
+    parts = portal_run_many(wait_one, [(wid,) for wid in still_waiting])
+    for wid, waited in zip(still_waiting, parts):
+        _record_leftover_wait(
+            results, task_id=task_id, waiter_id=wid, waited=waited
+        )
+    return results
+
+
 def wait_for_command_outcomes(
     task_id: Optional[str],
     waiter_ids: Sequence[str],
@@ -921,8 +977,9 @@ def wait_for_command_outcomes(
     Each waiter hash-tags its own wake keys, so a single ``BLPOP`` across
     children is not cluster-safe. Probe sticky result-done, then run unary
     ``wait_for_command_outcome`` for leftovers in parallel (one BLPOP pair
-    per waiter). Shared ``cancel_scopes`` wake every parked leftover.
-    Does not call Celery ``AsyncResult``.
+    per waiter) via ``portal_run_many``. Shared ``cancel_scopes`` wake every
+    parked leftover.
+    Does not read a broker result backend.
     """
     deadline = time.time() + max(0.0, float(timeout_seconds))
     ordered: List[str] = []
@@ -968,30 +1025,9 @@ def wait_for_command_outcomes(
     if len(still_waiting) == 1:
         results[still_waiting[0]] = _wait_one(still_waiting[0])
     elif still_waiting:
-        from motet.core.workers.concurrency_primitives import WorkerExecutor
-
-        with WorkerExecutor(max_workers=len(still_waiting)) as executor:
-            futures = {
-                wid: executor.submit(_wait_one, wid) for wid in still_waiting
-            }
-            for wid, future in futures.items():
-                try:
-                    waited = future.result()
-                    results[wid] = (
-                        waited
-                        if isinstance(waited, CommandWaitResult)
-                        else CommandWaitResult("timeout")
-                    )
-                except Exception as wait_error:
-                    logger.error(
-                        "wait_for_command_outcomes_leftover_failed",
-                        task_id=task_id,
-                        waiter_id=wid,
-                        error=str(wait_error),
-                        error_type=type(wait_error).__name__,
-                        exc_info=True,
-                    )
-                    results[wid] = CommandWaitResult("timeout")
+        results.update(
+            _wait_leftovers_parallel(still_waiting, _wait_one, task_id=task_id)
+        )
 
     for wid in ordered:
         if wid not in results:
@@ -1043,8 +1079,6 @@ def register_live_task(
     if not tid:
         return
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
-
         meta = {
             "task_id": tid,
             "tenant_id": tenant_id or "",
@@ -1064,12 +1098,15 @@ def register_live_task(
             TASK_LIVE_TTL_SECONDS,
             error_label="task_live",
         )
-        client = get_sync_redis_client(_SERVICE)
+        from motet.core.distributed.redis_manager import get_portal_redis_client
+
         idx = live_index_key(tenant_id=tenant_id, principal_id=principal_id)
-        client.sadd(idx, tid)
-        client.expire(idx, TASK_LIVE_TTL_SECONDS)
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        pipe.sadd(idx, tid)
+        pipe.expire(idx, TASK_LIVE_TTL_SECONDS)
         if tenant_id:
-            client.set(_live_locate_key(tid), tenant_id, ex=TASK_LIVE_TTL_SECONDS)
+            pipe.set(_live_locate_key(tid), tenant_id, ex=TASK_LIVE_TTL_SECONDS)
+        pipe.execute()
     except Exception as e:
         logger.warning(
             "task_live_register_failed",
@@ -1118,19 +1155,18 @@ def unregister_live_task(
     if not tid:
         return
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
         meta = get_live_task(tid, tenant_id=tenant_id)
         tenant = tenant_id or (meta or {}).get("tenant_id")
         principal = principal_id or (meta or {}).get("principal_id")
-        client.delete(live_meta_key(tid, tenant_id=tenant))
-        client.delete(_live_locate_key(tid))
+
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        pipe.delete(live_meta_key(tid, tenant_id=tenant))
+        pipe.delete(_live_locate_key(tid))
         if tenant is not None or principal is not None:
-            client.srem(
-                live_index_key(tenant_id=tenant, principal_id=principal),
-                tid,
-            )
+            pipe.srem(live_index_key(tenant_id=tenant, principal_id=principal), tid)
+        pipe.execute()
     except Exception as e:
         logger.warning(
             "task_live_unregister_failed",

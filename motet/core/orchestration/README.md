@@ -6,7 +6,7 @@ This package implements the **distributed orchestration system** for the AI stac
 
 The distributed orchestration architecture:
 
-1. **Fully Distributed**: All operations execute as distributed commands across Celery workers
+1. **Fully Distributed**: All operations execute as distributed commands across Taskiq workers
 2. **Worker Coordination**: Intelligent routing based on worker capabilities and state
 3. **Command Pattern**: Unified command system for all AI operations
 4. **Event-Driven**: Real-time event streaming and worker-to-worker communication

@@ -18,7 +18,7 @@ Motet Streams-based MCP communication. Includes stream types, context
     ``[{tenant_id}:]mcp:[{manager_id}:]mcp-…`` so the second segment is the
     ``mcp:`` family (like ``task:`` / ``mem:``), Valkey ``~{tid}:*`` matches
     tenant streams, and ``manager_id`` is the bus address — not
-    Celery worker_id. GLOBAL / discovery omit ``{tid}:`` (``mcp:{manager}:…``).
+    Taskiq worker_id. GLOBAL / discovery omit ``{tid}:`` (``mcp:{manager}:…``).
     Tenant id ``mcp`` is reserved. ``motet:mcp:`` lifecycle signals and
     ``{manager_id}:mcp-control`` stay shared.
 

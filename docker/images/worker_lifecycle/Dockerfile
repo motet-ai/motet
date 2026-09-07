@@ -29,4 +29,4 @@ COPY pyproject.toml /app/
 
 RUN mkdir -p /var/motet/worker-exec && chmod 700 /var/motet/worker-exec
 
-CMD ["celery", "-A", "motet.core.workers.tasks", "worker", "--loglevel=info"]
+CMD ["taskiq", "worker", "motet.core.workers.taskiq_app:broker", "--workers", "1", "--max-async-tasks", "4", "--log-level", "INFO"]

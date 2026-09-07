@@ -24,7 +24,7 @@ Usage:
 pytest tests/unit/core/test_tool_param_coercion.py
 
 Notes:
-- Pure unit tests; no Redis/Celery/Docker stack required.
+- Pure unit tests; no Redis/Taskiq/Docker stack required.
 - Coercion only applies to fields typed ``Optional[str]`` (accepts None and str
   but no boolean/numeric type); boolean and numeric fields must be untouched.
 """

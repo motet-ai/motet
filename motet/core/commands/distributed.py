@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-04
 
 Description:
     Enhanced command system for distributed execution across worker pools with
@@ -102,6 +102,9 @@ class DistributedCommand(
         
         # Set pool type preference in context (ADR-0033)
         self.distributed_context.preferred_pool_type = self._get_preferred_pool_type()
+        self.distributed_context.on_loop = bool(self._get_on_loop())
+        if self._get_resumable():
+            self.distributed_context.resumable = True
         
         # Streaming support (optional - only used by streaming commands)
         # Initialize BEFORE _setup_command_specifics() so it can be enabled
@@ -230,7 +233,12 @@ class DistributedCommand(
             worker_affinity=kwargs.get('worker_affinity'),
             avoid_worker_ids=kwargs.get('avoid_worker_ids', []),
             # Schedule configuration
-            schedule_name=kwargs.get('schedule_name')
+            schedule_name=kwargs.get('schedule_name'),
+            on_loop=bool(kwargs.get("on_loop", False)),
+            # Continuation (journaled re-entry)
+            resumable=bool(kwargs.get("resumable", False)),
+            resume_epoch=int(kwargs.get("resume_epoch", 0) or 0),
+            continuation_parent_id=kwargs.get("continuation_parent_id"),
         )
 
 
@@ -300,6 +308,15 @@ class DistributedCommand(
             Optional pool type hint: "high_concurrency", "process", or None
         """
         return None  # Default: no preference, works on any pool
+
+
+    def _get_on_loop(self) -> bool:
+        """True when a bundle command opted into the Taskiq portal."""
+        return False
+
+    def _get_resumable(self) -> bool:
+        """True when this command may suspend at suspend=True composition calls."""
+        return False
 
 
     @classmethod
@@ -394,6 +411,12 @@ class DistributedCommand(
         try:
             # Execute the actual command logic
             result = self._do_execute(stack)
+
+            # Continuation: a suspended slice must reach the task layer as-is.
+            # No result offload (debug mode offloads everything) and no
+            # "completed" metadata — the resume slice finishes the command.
+            if isinstance(result, dict) and result.get("status") == "suspended":
+                return result
             
             # Update command metadata with completion info
             try:
@@ -646,6 +669,7 @@ class DistributedCommand(
             from motet.core.commands.builtin import rag
             from motet.core.commands.builtin import schedule  # ADR-0025
             from motet.core.commands.builtin import test_decorator_command  # ADR-0030 validation
+            from motet.core.commands.builtin import test_continuation_command  # journaled re-entry validation
             from motet.core.commands.builtin import tool
             from motet.core.commands.builtin import transform
             from motet.core.commands.builtin import worker_lifecycle
@@ -659,7 +683,7 @@ class DistributedCommand(
             # mcp_commands removed - MCP tools handled by tool_execution
             
             # Reasoning packages register their command types on import: react
-            # (agent_loop remains a Celery command so core.spawn_agents
+            # (agent_loop remains a worker command so core.spawn_agents
             # sub-agents run on separate workers; the turn path calls
             # run_agent in-process).
             try:

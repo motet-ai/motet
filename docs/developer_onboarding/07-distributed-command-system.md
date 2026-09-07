@@ -91,8 +91,8 @@ motet.commands       # list, get, run (by command type string)
 motet.conversations  # list, get, clear, register, rename
 
 # Model inference: use motet.models.infer/stream or motet.do(model_inference, ...) — no motet.agent
-motet.vault          # Vault client for credentials
-motet.redis          # Redis client (lazy-loaded)
+motet.vault          # Vault helper (identity is this MotetContext)
+motet.redis          # Portal-aware Redis client (redis-py calls; never blocks the worker loop)
 motet.event_bus      # Event bus for publishing custom events
 
 # Command Metadata
@@ -134,8 +134,8 @@ def my_command(data: MyData, motet: MotetContext) -> Dict[str, Any]:
     )
     # Or: motet.do(model_inference, data=ModelInferenceData(messages=[...]))
 
-    # Credentials: the vault client resolves per principal and tenant
-    api_key = motet.vault.get_api_key("openai", motet.distributed_context)
+    # Credentials: identity is this MotetContext (do not pass tenant or context)
+    creds = motet.vault.get_credential("openai_api_key")
 
     return {"result": tool_result}
 ```
@@ -241,6 +241,67 @@ def trigger_background(data: TriggerData, motet: MotetContext) -> Dict[str, Any]
 ```
 
 These differ mainly in what happens on failure — `do` and `join` raise, `apply` returns the successes, `maybe` hands you the error. [Common Patterns](./25-common-patterns.md) has a table for choosing between them.
+
+### Suspending waits (resumable commands)
+
+By default a composition call parks: your command's worker slot stays
+occupied while the child runs. A command declared
+`@motet.command(resumable=True)` may pass `suspend=True` to `do`, `join`,
+`apply`, or `maybe` instead. The children are enqueued, the worker slot is
+released, and the body re-enters from the top when they finish — completed
+calls replay their recorded results from a journal, so no work is re-done.
+A suspended command survives worker restarts and deploys: whichever worker
+finishes the last awaited child resumes the parent.
+
+```python
+@motet.command(resumable=True)
+def research_command(data: ResearchData, motet: MotetContext) -> Dict[str, Any]:
+    # Cheap lookup: default parked wait (a resume slice would cost more).
+    profile = motet.do(load_profile, data={"user_id": data.user_id})
+
+    # Minutes-long fan-out: release the slot while the scrapes run.
+    pages = motet.apply(
+        scrape_page,
+        inputs=[{"url": u} for u in profile["urls"]],
+        suspend=True,
+    )
+
+    # Model call: also worth suspending.
+    summary = motet.do(
+        summarize_pages, data={"pages": pages}, suspend=True,
+    )
+    return {"summary": summary}
+```
+
+Two rules make a body resumable, and both are checked by
+`run_resume_check` (see the [SDK reference](./38-sdk-reference.md)):
+
+1. **Side effects go through commands.** The body is orchestration; work
+   that writes anywhere runs in child commands, which the journal records
+   exactly once.
+2. **Composition-call order is stable.** Do not branch between waits on
+   wall-clock time, randomness, or anything outside the command's data and
+   prior call results — on re-entry the same calls must happen in the same
+   order.
+
+Use `suspend=True` for waits measured in seconds-to-minutes (model calls,
+tool runs, scrape fan-outs). Keep sub-second children on the default
+parked wait; a resume slice costs a task prologue. The agent turn, spawn
+children (`agent_loop`), and the `core.spawn_agents` barrier pass
+`suspend=True` on those long waits when `MOTET_TURN_SUSPEND_WAITS` is on
+(local compose and EC2 default on; set `0` or `off` to park). `dispatch` never takes
+`suspend` — it already returns without waiting (and in a resumable body it
+is journaled, so a replay does not re-fire it).
+
+On re-entry the glue between completed calls runs again. Event emission is
+handled for you — `stream_event`, `stream_token`, and `publish_event` are
+skipped while the journal is replaying — and any other repeat-unsafe side
+effect can be gated the same way with `motet.replaying`:
+
+```python
+if not motet.replaying:
+    metrics.increment("research_started")  # fires once across all slices
+```
 
 ## Responses and errors
 

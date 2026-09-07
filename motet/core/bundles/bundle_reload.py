@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     AI-worker distributed commands for bundle lifecycle management.
@@ -1110,7 +1110,10 @@ def _inject_motet_sdk_runtime_bridge() -> None:
         GatherExecutionError as RuntimeGatherExecutionError,
     )
     import motet.core.workers.concurrency_primitives as runtime_concurrency
-    from motet.core.utils.async_helpers import run_async_safe as runtime_run_async_safe
+    from motet.core.utils.async_helpers import (
+        run_async_safe as runtime_run_async_safe,
+        run_blocking_io as runtime_run_blocking_io,
+    )
 
     def _install_bridge(
         bridge: Any,
@@ -1150,6 +1153,7 @@ def _inject_motet_sdk_runtime_bridge() -> None:
         models_mod.ApplyExecutionError = RuntimeApplyExecutionError
         motet_ns_mod.motet = runtime_motet
         concurrency_mod.run_async_safe = runtime_run_async_safe
+        concurrency_mod.run_blocking_io = runtime_run_blocking_io
 
         bridge.capabilities = capabilities_mod
         bridge.context = context_mod

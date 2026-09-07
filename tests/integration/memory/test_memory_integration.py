@@ -8,13 +8,13 @@ Author: Matt Chisholm <matt@motet.dev>
 Last Modified: 2026-08-14
 
 Description:
-    After a native chat turn dispatched to a Celery worker, the shared Redis
+    After a native chat turn dispatched to a Taskiq worker, the shared Redis
     memory store should contain an assistant_response the HTTP process can
     inspect. Vector inspect remains a shape check (indexing is optional).
 
 Dependencies:
     - tests.integration.conftest: native_chat_client, ready workers, Redis reset
-    - Celery workers with MOTET_ENABLE_MEMORY=true and Redis backend
+    - Taskiq workers with MOTET_ENABLE_MEMORY=true and Redis backend
 
 Usage:
     docker compose -f tests/docker-compose.test.yml --profile workers up -d worker-1
@@ -45,8 +45,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless a Celery worker is ready."""
+def _workers(ready_workers):
+    """Skip unless a Taskiq worker is ready."""
 
 
 async def test_assistant_memory_stored(native_chat_client) -> None:

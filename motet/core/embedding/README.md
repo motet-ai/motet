@@ -11,7 +11,7 @@
 ### Components
 - `service.py`: Topology-aware `EmbeddingService` facade.
 - `backends.py`: In-process `SentenceTransformer` backend and shared backend protocol.
-- `client.py`: HTTP client for the sibling embedding server.
+- `client.py`: HTTP client for the sibling embedding server (`portal_request` on a command portal).
 - `server/`: FastAPI app, request/response models, and module entrypoint. ``GET /healthz`` includes ``motet_version`` for ``GET /api/v1/version``.
 
 ### Runtime

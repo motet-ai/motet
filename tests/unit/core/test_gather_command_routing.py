@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-02
 
 Description:
     Regression tests for concurrency command routing behavior. Validates that
@@ -22,20 +22,20 @@ Usage:
     pytest -q tests/unit/core/test_gather_command_routing.py
 
 Notes:
-    - These tests mock Celery task signatures and do not require running workers.
-    - Strict-routing guard prevents unsafe fallback to generic Celery routing.
+    - These tests mock WorkerRouter and do not require running workers.
+    - Strict-routing guard prevents unsafe fallback to generic queue routing.
 """
 
 import pytest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from motet.core.commands.concurrency import (
     DEFAULT_JOIN_TIMEOUT_SECONDS,
     GatherCommand,
     DispatchCommand,
     MapCommand,
-    join_celery_timeout_seconds,
+    join_timeout_seconds,
     join_wait_timeout_seconds,
 )
 from motet.core.commands.capabilities import WorkerCapability
@@ -74,18 +74,11 @@ def test_gather_routes_child_to_selected_worker_queue() -> None:
         error=None,
     )
 
-    base_sig = MagicMock(name="base_sig")
-    queued_sig = MagicMock(name="queued_sig")
-    base_sig.set.return_value = queued_sig
-    process_mock = MagicMock()
-    process_mock.s.return_value = base_sig
-
-    with patch("motet.core.workers.command_tasks.process_distributed_command", process_mock):
-        routed = gather._create_routed_tasks([child], mock_router)
+    routed = gather._create_routed_tasks([child], mock_router)
 
     assert len(routed) == 1
-    base_sig.set.assert_called_once_with(queue="worker.edge_123")
-    assert routed[0] is queued_sig
+    assert routed[0]["queue_name"] == "worker.edge_123"
+    assert routed[0]["command_data"]
 
 
 def test_gather_strict_routing_fails_when_no_worker_selected() -> None:
@@ -210,17 +203,17 @@ def test_map_aggregate_reports_partial_success_from_nested_status() -> None:
     assert aggregated["data"]["results"][1]["status"] == "error"
 
 
-def test_join_celery_timeout_covers_child_plus_overhead() -> None:
-    assert join_celery_timeout_seconds(requested=None, child_timeouts=[]) == DEFAULT_JOIN_TIMEOUT_SECONDS
-    assert join_celery_timeout_seconds(requested=366, child_timeouts=[366]) == 396
-    assert join_celery_timeout_seconds(requested=600, child_timeouts=[300]) == 600
+def test_join_timeout_covers_child_plus_overhead() -> None:
+    assert join_timeout_seconds(requested=None, child_timeouts=[]) == DEFAULT_JOIN_TIMEOUT_SECONDS
+    assert join_timeout_seconds(requested=366, child_timeouts=[366]) == 396
+    assert join_timeout_seconds(requested=600, child_timeouts=[300]) == 600
 
 
 def test_join_wait_timeout_leaves_persist_slack() -> None:
     assert join_wait_timeout_seconds(own_timeout=396, child_max=366) == 381.0
 
 
-def test_gather_create_sets_celery_timeout_from_children() -> None:
+def test_gather_create_sets_timeout_from_children() -> None:
     child = _make_edge_tool_command()
     child.distributed_context.timeout_seconds = 300
     gather = GatherCommand.create(

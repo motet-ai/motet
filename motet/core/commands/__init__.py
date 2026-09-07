@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     The command framework and the built-in command library.
@@ -16,6 +16,7 @@ Description:
     submodule you import directly:
 
         decorator.py            @distributed_command / @motet.command, MotetContext
+        context/                MotetContext implementation (motet_context.py is a shim)
         distributed.py          DistributedCommand base, routing, serialization
         command_data_classes.py payload models for the built-in commands
         concurrency.py          gather / dispatch / map primitives

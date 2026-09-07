@@ -5,16 +5,15 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-02
 
 Description:
     Builtin HTTP GET tool for the Motet distributed framework.
-    Provides synchronous HTTP GET capabilities with connection pooling,
-    timeout handling, and comprehensive error management. Includes
-    gevent/eventlet compatibility for distributed worker environments.
+    Provides a sync ``run`` that awaits ``httpx.AsyncClient`` on a Taskiq
+    command portal so the worker loop is not stuck on the request.
 
 Dependencies:
-    - httpx: HTTP client for web requests
+    - motet.core.tools.portal_http: portal-aware HTTP
     - pydantic: Data validation and model definitions
     - typing: Type hints and annotations
     - Tool registry and protocol system
@@ -30,18 +29,14 @@ Usage:
     })
 
 Notes:
-    - Provides synchronous HTTP GET capabilities
-    - Includes connection pooling and timeout handling
-    - Supports gevent/eventlet compatibility for distributed workers
-    - Includes comprehensive error handling and logging
-    - Supports custom headers and timeout configuration
+    - Tool ``run`` stays sync. The GET awaits on a command portal.
+    - Includes timeout handling and host allow/deny checks
     - Integrates with tool registry and protocol system
-    - Includes comprehensive observability and monitoring
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import httpx
 from pydantic import BaseModel, Field
@@ -49,33 +44,12 @@ from pydantic import BaseModel, Field
 from ...config import Config
 from ...constants import HTTP_MAX_CONNECTIONS, HTTP_MAX_KEEPALIVE_CONNECTIONS
 from ...workers.observers import EventPriority
-from ...workers.concurrency_primitives import WorkerLocal
 from ..cache_control import attach_snapshot_cache_control
-from ..protocol import ok, err
+from ..protocol import err
 from ..registry import ToolRegistry
-
+from ..portal_http import portal_request
 
 HTTP_LIMITS = httpx.Limits(max_connections=HTTP_MAX_CONNECTIONS, max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS)
-_http_client_local = WorkerLocal()
-
-
-def _get_http_client() -> httpx.Client:
-    """
-    Get or create synchronous HTTP client per worker/greenlet (thread-safe).
-    
-    Uses WorkerLocal to ensure each worker/thread/greenlet has its own
-    isolated HTTP client, preventing race conditions in concurrent environments.
-    """
-    if not hasattr(_http_client_local, 'client') or _http_client_local.client is None:
-        _http_client_local.client = httpx.Client(limits=HTTP_LIMITS)
-    elif _http_client_local.client.is_closed:
-        # Recreate if closed
-        try:
-            _http_client_local.client.close()
-        except Exception:
-            pass  # best-effort cleanup before recreate
-        _http_client_local.client = httpx.Client(limits=HTTP_LIMITS)
-    return _http_client_local.client
 
 
 class Params(BaseModel):
@@ -95,7 +69,7 @@ def _fmt(res: Dict[str, Any]) -> str:
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous HTTP GET (ADR-0033: gevent/eventlet compatible)."""
+    """HTTP GET. Awaits the Taskiq loop when a command portal is open."""
     url = params.get("url")
     timeout = float(params.get("timeout", 10))
     if not url:
@@ -116,11 +90,16 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         trace_id = None
     if trace_id:
         headers["X-Trace-Id"] = str(trace_id)
-    client = _get_http_client()
     import time as _t
     _t0 = _t.perf_counter()
     try:
-        r = client.get(url, headers=headers, timeout=timeout)
+        r = portal_request(
+            "GET",
+            url,
+            headers=headers,
+            timeout=timeout,
+            limits=HTTP_LIMITS,
+        )
         _dur = round((_t.perf_counter() - _t0) * 1000, 2)
         try:
             import structlog
@@ -129,7 +108,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             pass  # best-effort: logging must not fail
         return attach_snapshot_cache_control(
             "core.http_get",
-            {"status": r.status_code, "headers": dict(r.headers), "text": r.text},
+            {"status": r.status_code, "headers": r.headers, "text": r.text},
         )
     except Exception as e:
         _dur = round((_t.perf_counter() - _t0) * 1000, 2)
@@ -138,21 +117,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             structlog.get_logger().error("http_get_failed", url=url, error=str(e), ms=_dur)
         except Exception:
             pass  # best-effort: logging must not fail
-        
-        # Handle client closure issues
-        error_msg = str(e)
-        if "closed" in error_msg.lower():
-            # Reset the worker-local client to force recreation
-            if hasattr(_http_client_local, 'client') and _http_client_local.client is not None:
-                try:
-                    if not _http_client_local.client.is_closed:
-                        _http_client_local.client.close()
-                except Exception:
-                    pass  # best-effort cleanup on reset
-                _http_client_local.client = None
-            return err("HTTP request failed due to client closure - client reset for next request")
-        
-        return err(f"HTTP request failed: {error_msg}")
+        return err(f"HTTP request failed: {e}")
 
 
 def register(registry: ToolRegistry) -> None:

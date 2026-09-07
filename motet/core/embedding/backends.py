@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-04
+Last Modified: 2026-09-03
 
 Description:
     Local embedding backend implementations for the Motet runtime. The initial
@@ -14,6 +14,7 @@ Description:
 
 Dependencies:
     - sentence-transformers for in-process text embedding generation
+    - motet.core.utils.async_helpers: run_blocking_io so encode does not stall a portal
     - structlog for structured backend lifecycle and error logging
     - typing for API annotations
 
@@ -34,6 +35,8 @@ from __future__ import annotations
 from typing import Any, List, Optional, Protocol
 
 import structlog
+
+from motet.core.utils.async_helpers import run_blocking_io
 
 logger = structlog.get_logger(__name__)
 
@@ -91,8 +94,10 @@ class InProcessEmbeddingService:
         """
         model_name = model or self.default_model
         try:
-            model_instance = self._get_model(model_name)
-            embedding = model_instance.encode(text, convert_to_tensor=False)
+            model_instance = run_blocking_io(self._get_model, model_name)
+            embedding = run_blocking_io(
+                model_instance.encode, text, convert_to_tensor=False
+            )
             if hasattr(embedding, "tolist"):
                 embedding = embedding.tolist()
             embedding_list = [float(value) for value in embedding]
@@ -128,8 +133,13 @@ class InProcessEmbeddingService:
         if not texts:
             return []
         try:
-            model_instance = self._get_model(model_name)
-            embeddings = model_instance.encode(texts, convert_to_tensor=False, show_progress_bar=False)
+            model_instance = run_blocking_io(self._get_model, model_name)
+            embeddings = run_blocking_io(
+                model_instance.encode,
+                texts,
+                convert_to_tensor=False,
+                show_progress_bar=False,
+            )
             if hasattr(embeddings, "tolist"):
                 embeddings = embeddings.tolist()
             embedding_lists = [[float(value) for value in embedding] for embedding in embeddings]
@@ -162,4 +172,8 @@ class InProcessEmbeddingService:
             Embedding dimension.
         """
         model_name = model or self.default_model
-        return int(self._get_model(model_name).get_sentence_embedding_dimension())
+
+        def _dim() -> int:
+            return int(self._get_model(model_name).get_sentence_embedding_dimension())
+
+        return run_blocking_io(_dim)

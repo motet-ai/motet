@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Routing worker communicator for the Motet distributed framework.
@@ -16,9 +16,9 @@ Description:
     cloud workers.
 
     honors sticky cancel via inherited ``cancel_scopes`` (one
-    variadic EXISTS) before ``send_task`` and waits for child completion via
+    variadic EXISTS) before enqueue and waits for child completion via
     sticky control + per-waiter ``BLPOP`` wakes (cancel and result) — no
-    pub/sub and no Celery ``ready()`` poll. After the result wake the parent
+    pub/sub and no broker-result poll. After the result wake the parent
     loads SUCCESS/FAILURE from Motet ``cmd:outcome:{command_id}`` (issue
     #229). ``retrieve_command_wait_outcome`` hydrates ``cmd:result``
     pointers. Wait timeouts auto-cancel the waiting parent's own cancel scope
@@ -34,10 +34,10 @@ Usage:
     from motet.core.workers.routing.worker_communicator import WorkerCommunicator
 
 Notes:
-    - All command dispatch uses Celery send_task to per-worker queues
-    - Per-command ``timeout_seconds`` is passed as Celery ``time_limit`` /
-      ``soft_time_limit`` so long workflows (e.g. builder implement_cycle)
-      are not killed by the global 600s Celery default
+    - All command dispatch uses Taskiq enqueue onto per-worker queues
+    - Per-command ``timeout_seconds`` is passed through to the child
+      communicator wait so long workflows (e.g. builder implement_cycle)
+      are not killed by a short parent wait
 """
 
 
@@ -48,7 +48,6 @@ from typing import Dict, Any, Optional
 import structlog
 
 from motet.core.commands.distributed import DistributedCommand
-from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
 
 logger = structlog.get_logger(__name__)
 
@@ -58,7 +57,7 @@ class WorkerCommunicator:
     Clean interface for worker communication.
     
     This component handles:
-    - Celery task dispatch
+    - Taskiq task dispatch
     - Result polling and retrieval
     - Error handling and retries
     - Communication metrics
@@ -123,7 +122,7 @@ class WorkerCommunicator:
         command: DistributedCommand,
         worker_id: Optional[str],
         start_time: float,
-        celery_task_id: Optional[str] = None,
+        transport_task_id: Optional[str] = None,
         reason: str = "Task cancelled",
         error_code: str = "task_cancelled",
     ) -> Dict[str, Any]:
@@ -147,15 +146,15 @@ class WorkerCommunicator:
             'response_time_ms': response_time,
             'motet_task_id': motet_task_id,
         }
-        if celery_task_id:
-            out['task_id'] = celery_task_id
+        if transport_task_id:
+            out['task_id'] = transport_task_id
         return out
 
     def send_command(self, 
                          worker: Dict[str, Any], 
                          command: DistributedCommand) -> Dict[str, Any]:
         """
-        Send command to specific worker via Celery.
+        Send command to a specific worker via Taskiq.
         
         Args:
             worker: Worker information dict
@@ -198,7 +197,7 @@ class WorkerCommunicator:
                     ),
                 )
             
-            from ..celery_app import get_celery_app
+            from motet.core.workers.taskiq_app import enqueue_process_command
             
             command_data = command.serialize_for_transport()
             
@@ -208,7 +207,6 @@ class WorkerCommunicator:
                     f"Router must select a specific worker before sending command {command.command_id}"
                 )
 
-            celery_app = get_celery_app()
             queue_name = f"worker.{worker_id}"
 
             timeout = getattr(
@@ -220,26 +218,20 @@ class WorkerCommunicator:
                 timeout = self.default_timeout
             if timeout < 1:
                 timeout = self.default_timeout
-            # Override Celery's global task_time_limit (default 600s) so long
-            # commands like core.workflow_execution are not hard-killed early.
             soft_time_limit = max(timeout - 60, 1) if timeout > 60 else max(timeout - 1, 1)
 
-            celery_result = celery_app.send_task(
-                CELERY_PROCESS_COMMAND_TASK,
-                args=[command_data],
-                queue=queue_name,
-                time_limit=timeout,
-                soft_time_limit=soft_time_limit,
-                ignore_result=True,
+            transport_task_id = enqueue_process_command(
+                command_data,
+                queue_name=queue_name,
             )
-            
+
             logger.debug(
                 "worker_communicator_command_sent",
                 command_id=command.command_id,
                 command_type=command.get_command_type(),
                 worker_id=worker_id,
                 queue_name=queue_name,
-                celery_task_id=celery_result.id,
+                transport_task_id=transport_task_id,
                 time_limit=timeout,
                 soft_time_limit=soft_time_limit,
             )
@@ -250,10 +242,10 @@ class WorkerCommunicator:
                 from motet.core.distributed.task_control import wait_for_command_outcome
 
                 # ADR-0131: BLPOP cancel + result wakes. Payload is Motet
-                # ``cmd:outcome`` (#229), not Celery ``AsyncResult``.
+                # ``cmd:outcome`` (#229), not a broker result backend.
                 outcome = wait_for_command_outcome(
                     motet_task_id or None,
-                    celery_result.id,
+                    transport_task_id,
                     timeout_seconds=float(timeout),
                     cancel_scopes=cancel_scopes,
                 )
@@ -271,7 +263,7 @@ class WorkerCommunicator:
                         command=command,
                         worker_id=worker_id,
                         start_time=start_time,
-                        celery_task_id=celery_result.id,
+                        transport_task_id=transport_task_id,
                         reason=reason,
                         error_code=error_code,
                     )
@@ -343,7 +335,7 @@ class WorkerCommunicator:
                     'timing': rehydrated_result.get('result', {}).get('timing', {}) if isinstance(rehydrated_result, dict) and 'result' in rehydrated_result else {},
                     'worker_id': worker_id,
                     'response_time_ms': response_time,
-                    'task_id': celery_result.id
+                    'task_id': transport_task_id
                 }
 
             except Exception as e:
@@ -390,14 +382,17 @@ class WorkerCommunicator:
                     'error': error_msg,
                     'worker_id': worker_id,
                     'response_time_ms': response_time,
-                    'task_id': celery_result.id
+                    'task_id': transport_task_id
                 }
                 
         except Exception as e:
             response_time = int((time.time() - start_time) * 1000)
             self.comm_stats['failed_commands'] += 1
             
-            error_msg = f"Communication error: {str(e)}"
+            cause = e.__cause__ or e.__context__
+            error_msg = f"Communication error: {e}"
+            if cause is not None:
+                error_msg = f"{error_msg}: {cause}"
             logger.error(
                 "worker_communicator_send_failed",
                 command_id=command.command_id,

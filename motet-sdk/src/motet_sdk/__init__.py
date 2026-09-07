@@ -20,9 +20,22 @@ from motet_sdk.concurrency import (
     WorkerThread,
     worker_sleep,
     run_async_safe,
+    run_blocking_io,
 )
 from motet_sdk.command import distributed_command, get_motet_context, resolve_current_identity
-from motet_sdk.context import MotetContext
+from motet_sdk.context import (
+    AgentsHelper,
+    CommandsHelper,
+    ConversationsHelper,
+    MemoryHelper,
+    ModelsHelper,
+    MotetContext,
+    RedisLike,
+    SchedulesHelper,
+    ToolsHelper,
+    VaultHelper,
+    WorkflowsHelper,
+)
 from motet_sdk.manifest import BundleManifest, load_manifest, validate_manifest
 from motet_sdk.models import (
     ApplyExecutionError,
@@ -35,6 +48,11 @@ from motet_sdk.models import (
 )
 from motet_sdk.motet_namespace import motet
 from motet_sdk.preparation import ArtifactFeatureMatch, ArtifactPrepManifest
+from motet_sdk.resume_check import (
+    ResumeCheckError,
+    ResumeCheckReport,
+    run_resume_check,
+)
 from motet_sdk.testing import MockMotetContext
 from motet_sdk._version import get_version
 
@@ -47,6 +65,16 @@ __all__ = [
     "resolve_current_identity",
     "motet",
     "MotetContext",
+    "MemoryHelper",
+    "ToolsHelper",
+    "AgentsHelper",
+    "ModelsHelper",
+    "WorkflowsHelper",
+    "SchedulesHelper",
+    "CommandsHelper",
+    "ConversationsHelper",
+    "VaultHelper",
+    "RedisLike",
     "WorkerCapability",
     "BaseCommandData",
     "CommandError",
@@ -61,6 +89,9 @@ __all__ = [
     "load_manifest",
     "validate_manifest",
     "MockMotetContext",
+    "run_resume_check",
+    "ResumeCheckError",
+    "ResumeCheckReport",
     # Concurrency (pool-agnostic in the runtime)
     "WorkerLock",
     "WorkerRLock",
@@ -71,4 +102,5 @@ __all__ = [
     "WorkerExecutor",
     "worker_sleep",
     "run_async_safe",
+    "run_blocking_io",
 ]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-04
 
 Description:
     Tool execution, dedup, prefilled-tool-call, and fast-path helpers for the
@@ -941,6 +941,15 @@ def execute_tools_and_append_results(
         execution_commands: List[ExecutionCommand] = []
         executed_tool_calls: List[Dict[str, Any]] = []
         now = time.time()
+        # ADR-0150: in a suspending turn the hit/miss decision must be
+        # identical on every journal re-entry. stored_at and `now` both
+        # re-derive on replay, so a TTL comparison can flip and change which
+        # tools execute (journal mismatch, fails closed). Presence in the
+        # cache + executed_signatures decide alone; within-turn staleness is
+        # bounded by the turn itself.
+        from .suspend_policy import suspend_turn_waits
+
+        deterministic_cache = suspend_turn_waits(motet)
         for tool_call in unique_tool_calls:
             tool_name = tool_call["tool_name"]
             hit = take_fresh_cache_hit(
@@ -948,6 +957,7 @@ def execute_tools_and_append_results(
                 str(tool_call.get("signature") or ""),
                 now=now,
                 executed_signatures=data.executed_signatures,
+                ignore_ttl=deterministic_cache,
             )
             if hit is not None:
                 _append_cached_observation(
@@ -1057,20 +1067,37 @@ def execute_tools_and_append_results(
             inherited_metadata["tool_filter_metadata"] = data.tool_filter_metadata
 
         inherited_metadata = inherited_metadata or None
+        from .suspend_policy import suspend_turn_waits
+
+        suspending = suspend_turn_waits(motet)
         t0_tool_exec = time.perf_counter()
         results = motet.join(
             [(e.command, e.data) for e in execution_commands],
             fail_fast=False,
             metadata=inherited_metadata,
+            # ADR-0150: release the worker slot for the tool batch when
+            # MOTET_TURN_SUSPEND_WAITS is on (barrier fan-in, no gather slice).
+            suspend=suspending,
         )
-        tool_exec_ms = (time.perf_counter() - t0_tool_exec) * 1000
+        if suspending:
+            # Replay-stable tool time: derive from the journaled child payloads
+            # (a wall clock here reads ~0 on a journal hit, and the live value
+            # differs across slices — the max_tool_time rail must accumulate
+            # identically on every re-entry).
+            tool_exec_ms = float(sum(
+                duration_ms_from_payload(r) or 0.0
+                for r in results
+                if isinstance(r, dict)
+            ))
+        else:
+            tool_exec_ms = (time.perf_counter() - t0_tool_exec) * 1000
         timings["tool_execution_ms"] = tool_exec_ms
         accumulate_usage(accumulated_usage, {"tool_time_ms": tool_exec_ms})
 
         for idx, tool_result_data in enumerate(results):
             tool_call = executed_tool_calls[idx] if idx < len(executed_tool_calls) else unique_tool_calls[idx]
             # Detect errors from two sources:
-            # 1. motet.join() failure: sets "_error" key when the Celery command itself fails
+            # 1. motet.join() failure: sets "_error" key when the worker command itself fails
             # 2. tool_execution internal error: returns {"error": "...", "error_type": "..."} as
             #    a success-wrapped dict when an exception occurs inside tool_execution (e.g. TimeoutError)
             _is_command_error = isinstance(tool_result_data, dict) and tool_result_data.get("_error")

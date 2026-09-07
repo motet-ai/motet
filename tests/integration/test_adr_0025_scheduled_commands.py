@@ -6,7 +6,7 @@ Tests the core scheduling infrastructure including:
 - ScheduledCommandManager functionality
 - Schedule storage and retrieval
 - Basic scheduling workflow
-- ETA (delayed) scheduling
+- Delayed scheduling via Taskiq enqueue
 - Cron-based recurring schedules
 """
 
@@ -514,7 +514,7 @@ class TestImmediateScheduleFireAndForget:
 
     Creating an immediate schedule must return promptly with the schedule_id
     and dispatch info instead of blocking on target completion — the old
-    synchronous execute blew through core.schedule's 30s Celery time limit
+    synchronous execute blew through core.schedule's 30s command time limit
     for long targets (e.g. core.workflow_execution build cycles) and reported
     TimeLimitExceeded even though the target succeeded.
     """
@@ -557,18 +557,16 @@ class TestImmediateScheduleFireAndForget:
 
     @patch("motet.core.commands.builtin.schedule.ScheduleCommand._mark_immediate_schedule_dispatched")
     @patch("motet.core.distributed.redis_manager.acquire_distributed_lock_sync")
-    @patch("motet.core.workers.celery_app.get_celery_app")
+    @patch("motet.core.workers.taskiq_app.enqueue_process_command")
     @patch("motet.core.orchestration.scheduling.manager.ScheduledCommandManager.schedule_command")
     def test_immediate_dispatches_without_waiting(
-        self, mock_schedule_command, mock_get_app, mock_acquire_lock, mock_mark
+        self, mock_schedule_command, mock_enqueue, mock_acquire_lock, mock_mark
     ):
         """Immediate schedule enqueues the target and returns dispatch info."""
         mock_schedule_command.return_value = "sched-imm-1"
         mock_lock = Mock()
         mock_acquire_lock.return_value = mock_lock
-        mock_celery = Mock()
-        mock_celery.send_task.return_value = Mock(id="celery-task-1")
-        mock_get_app.return_value = mock_celery
+        mock_enqueue.return_value = "taskiq-task-1"
 
         patch_init, patch_router, mock_router = self._patched_invoker(
             selected_worker={"worker_id": "edge_app_builder_smoke"}
@@ -582,16 +580,11 @@ class TestImmediateScheduleFireAndForget:
         execution = result["execution"]
         assert execution["dispatched"] is True
         assert execution["worker_id"] == "edge_app_builder_smoke"
-        assert execution["celery_task_id"] == "celery-task-1"
+        assert execution["transport_task_id"] == "taskiq-task-1"
         assert execution["time_limit"] == 900
 
-        # Fire-and-forget: exactly one send_task, per-command time limits,
-        # correct per-worker queue, no result polling.
-        mock_celery.send_task.assert_called_once()
-        send_kwargs = mock_celery.send_task.call_args.kwargs
-        assert send_kwargs["queue"] == "worker.edge_app_builder_smoke"
-        assert send_kwargs["time_limit"] == 900
-        assert send_kwargs["soft_time_limit"] == 840
+        mock_enqueue.assert_called_once()
+        assert mock_enqueue.call_args.kwargs["queue_name"] == "worker.edge_app_builder_smoke"
 
         # Router honored the schedule's target_worker_id pin.
         assert (
@@ -620,16 +613,14 @@ class TestImmediateScheduleFireAndForget:
 
     @patch("motet.core.commands.builtin.schedule.ScheduleCommand._mark_immediate_schedule_dispatched")
     @patch("motet.core.distributed.redis_manager.acquire_distributed_lock_sync")
-    @patch("motet.core.workers.celery_app.get_celery_app")
+    @patch("motet.core.workers.taskiq_app.enqueue_process_command")
     @patch("motet.core.orchestration.scheduling.manager.ScheduledCommandManager.schedule_command")
     def test_immediate_beat_claim_skips_duplicate_dispatch(
-        self, mock_schedule_command, mock_get_app, mock_acquire_lock, mock_mark
+        self, mock_schedule_command, mock_enqueue, mock_acquire_lock, mock_mark
     ):
         """If check_delayed_schedules holds the lock, do not dispatch a second copy."""
         mock_schedule_command.return_value = "sched-imm-3"
-        mock_acquire_lock.return_value = None  # beat tick claimed the schedule
-        mock_celery = Mock()
-        mock_get_app.return_value = mock_celery
+        mock_acquire_lock.return_value = None  # scheduler tick claimed the schedule
 
         patch_init, patch_router, _ = self._patched_invoker(
             selected_worker={"worker_id": "edge_app_builder_smoke"}
@@ -640,16 +631,14 @@ class TestImmediateScheduleFireAndForget:
         assert result["status"] == "success"
         assert result["execution"]["dispatched"] is True
         assert "scheduler" in result["execution"]["note"]
-        mock_celery.send_task.assert_not_called()
+        mock_enqueue.assert_not_called()
         mock_mark.assert_not_called()
 
-    @patch("motet.core.workers.celery_app.get_celery_app")
+    @patch("motet.core.workers.taskiq_app.enqueue_process_command")
     @patch("motet.core.orchestration.scheduling.manager.ScheduledCommandManager.schedule_command")
-    def test_recurring_does_not_dispatch_inline(self, mock_schedule_command, mock_get_app):
+    def test_recurring_does_not_dispatch_inline(self, mock_schedule_command, mock_enqueue):
         """Non-immediate schedules never take the inline dispatch path."""
         mock_schedule_command.return_value = "sched-rec-1"
-        mock_celery = Mock()
-        mock_get_app.return_value = mock_celery
 
         result = self._make_schedule_command(
             schedule_type="recurring",
@@ -659,7 +648,7 @@ class TestImmediateScheduleFireAndForget:
 
         assert result["status"] == "success"
         assert "execution" not in result
-        mock_celery.send_task.assert_not_called()
+        mock_enqueue.assert_not_called()
 
 
 class TestScheduleFilter:
@@ -766,13 +755,15 @@ class TestETADelayedScheduling:
             next_execution_at=past_time
         )
         
-        # Mock storage to return our schedule
+        # Scan is list_schedules (no envelope decrypt); due rows re-fetch via retrieve.
         mock_storage.list_schedules.return_value = [schedule]
+        mock_storage.retrieve_schedule.return_value = schedule
         
         ready_schedules = manager.get_schedules_ready_for_execution()
         
         assert len(ready_schedules) == 1
         assert ready_schedules[0].schedule_id == "ready-123"
+        mock_storage.retrieve_schedule.assert_called_once_with("ready-123")
     
     def test_delayed_schedule_not_ready_future_eta(self, mock_storage):
         """Test that delayed schedules are not ready when ETA is in future"""
@@ -797,35 +788,48 @@ class TestETADelayedScheduling:
         
         assert len(ready_schedules) == 0
     
-    @patch('motet.core.workers.schedule_tasks.schedule_distributed_command')
-    def test_delayed_schedule_celery_eta_integration(self, mock_celery_task, mock_storage):
-        """Test that delayed schedules integrate with Celery ETA"""
-        from motet.core.workers.schedule_tasks import schedule_distributed_command
-
-        # Mock Celery task
-        mock_result = Mock()
-        mock_celery_task.apply_async.return_value = mock_result
-
-        # Create schedule data for a delayed execution
-        future_time = _utc_now() + timedelta(hours=1)
-        schedule_data = {
-            "schedule_id": "delayed-celery-123",
-            "command_data": {"test": "data"},
-            "distributed_context": {"task_id": "test-task"}
-        }
-        
-        # Test that we can schedule with ETA
-        # Note: In real implementation, this would be called by the scheduler
-        result = schedule_distributed_command.apply_async(
-            args=[schedule_data],
-            eta=future_time
+    @patch("motet.core.workers.schedule_tasks.enqueue_named_task")
+    @patch("motet.core.distributed.redis_manager.acquire_distributed_lock_sync")
+    def test_delayed_schedule_enqueues_via_taskiq(
+        self, mock_acquire_lock, mock_enqueue, mock_storage
+    ):
+        """Ready delayed schedules kick ``schedule_distributed_command`` via Taskiq."""
+        from motet.core.workers.schedule_tasks import (
+            check_delayed_schedules,
+            schedule_distributed_command,
         )
-        
-        # Verify the task was scheduled with ETA
-        mock_celery_task.apply_async.assert_called_once()
-        call_kwargs = mock_celery_task.apply_async.call_args[1]
-        assert 'eta' in call_kwargs
-        assert call_kwargs['eta'] == future_time
+
+        schedule = ScheduleMetadata(
+            schedule_id="delayed-transport-123",
+            command_id="cmd-456",
+            command_type="TestCommand",
+            schedule_type=ScheduleType.DELAYED,
+            scheduled_at=_utc_now() - timedelta(minutes=1),
+            status=ScheduleStatus.ACTIVE,
+            metadata={
+                "original_command_data": {"test": "data"},
+                "distributed_context": {"task_id": "test-task"},
+            },
+        )
+        mock_storage.list_schedules.return_value = [schedule]
+        mock_storage.update_schedule.return_value = True
+        mock_acquire_lock.return_value = Mock()
+        mock_enqueue.return_value = "transport-abc"
+
+        with patch(
+            "motet.core.workers.schedule_tasks.ScheduledCommandManager"
+        ) as mock_manager_cls:
+            manager = Mock()
+            manager.get_schedules_ready_for_execution.return_value = [schedule]
+            manager.storage = mock_storage
+            mock_manager_cls.return_value = manager
+            result = check_delayed_schedules()
+
+        mock_enqueue.assert_called_once()
+        args, kwargs = mock_enqueue.call_args
+        assert args[0] is schedule_distributed_command
+        assert kwargs["queue_name"] == "command_processing"
+        assert result["executed_count"] == 1
 
 
 class TestCronRecurringScheduling:
@@ -1033,8 +1037,8 @@ class TestCronRecurringScheduling:
         assert updated_schedule.execution_count == 6  # Should be incremented
     
     @patch('motet.core.workers.schedule_tasks.check_recurring_schedules')
-    def test_celery_beat_recurring_integration(self, mock_recurring_check):
-        """Test integration with Celery Beat for recurring schedules"""
+    def test_taskiq_scheduler_recurring_integration(self, mock_recurring_check):
+        """Recurring tick calls ``check_recurring_schedules``."""
         from motet.core.workers.schedule_tasks import check_recurring_schedules
         
         # Mock the recurring check task
@@ -1066,8 +1070,7 @@ class TestScheduleExecutionIntegration:
             mock.return_value = mock_instance
             yield mock_instance
     
-    @patch('motet.core.workers.schedule_tasks.schedule_distributed_command')
-    def test_delayed_to_recurring_transition(self, mock_celery_task, mock_storage):
+    def test_delayed_to_recurring_transition(self, mock_storage):
         """Test a schedule that starts delayed then becomes recurring"""
         manager = ScheduledCommandManager()
         

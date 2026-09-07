@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-12
+ * Last Modified: 2026-09-05
  *
  * Description:
  *     Interactive task-flow graph using React Flow (@xyflow/react) with dagre layout.
@@ -30,6 +30,8 @@
  * - Click a node to jump to the Commands tab detail for that command_id.
  * - Pass isDarkMode from ThemeContext so the canvas follows the manage app theme.
  * - Agentic-loop rounds render as dashed "Iteration N" boxes behind child commands.
+ * - Node fill is a command family (turn, model, tool, …). Live status is a
+ *   chip plus border: blue dashed EXECUTING vs purple dashed SUSPENDED.
  */
 import {
   useCallback,
@@ -59,10 +61,15 @@ import "@xyflow/react/dist/style.css";
 import dagre from "@dagrejs/dagre";
 import { Button, Space, Typography, theme } from "antd";
 import {
-  baseCommandType,
+  COMMAND_LIVE_STATUS,
+  commandLiveStatus,
   getCommandTypeColors,
   getCommandNodeLabelLines,
   getAgenticLoopIterationNumber,
+  getResumeEpochLabel,
+  isCommandInProgressStatus,
+  isCommandSuspended,
+  type CommandLiveStatus,
   type TaskFlowCommand,
   type TaskFlowData,
 } from "./taskFlowShared";
@@ -72,7 +79,7 @@ const { Text } = Typography;
 /** Auto-collapse deeper levels when the full tree exceeds this size. */
 const AUTO_COLLAPSE_THRESHOLD = 60;
 const NODE_WIDTH = 200;
-const NODE_HEIGHT = 88;
+const NODE_HEIGHT = 108;
 const ITER_GROUP_PAD_X = 16;
 const ITER_GROUP_PAD_TOP = 28;
 const ITER_GROUP_PAD_BOTTOM = 14;
@@ -85,6 +92,9 @@ export interface CommandFlowNodeData {
   stroke: string;
   textColor: string;
   inProgress: boolean;
+  suspended: boolean;
+  liveStatus: CommandLiveStatus | null;
+  epochLabel: string;
   hasChildren: boolean;
   isExpanded: boolean;
   hiddenDescendantCount: number;
@@ -109,8 +119,7 @@ type IterationGroupNode = Node<IterationGroupNodeData, "iterationGroup">;
 type TaskFlowRfNode = CommandFlowNode | IterationGroupNode;
 
 function isCommandInProgress(cmd: TaskFlowCommand | null | undefined): boolean {
-  if (!cmd?.status) return false;
-  return ["running", "executing", "pending"].includes(String(cmd.status).toLowerCase());
+  return isCommandInProgressStatus(cmd?.status);
 }
 
 function buildAdjacency(taskFlow: TaskFlowData): {
@@ -334,17 +343,25 @@ function buildIterationGroupNodes(
 }
 
 const CommandNode = memo(function CommandNode({ data }: NodeProps<CommandFlowNode>) {
+  const live = data.liveStatus ? COMMAND_LIVE_STATUS[data.liveStatus] : null;
+  const borderColor = live?.border ?? data.stroke;
   return (
     <div
-      className={
-        data.inProgress ? "task-flow-rf-node task-flow-rf-node--in-progress" : "task-flow-rf-node"
-      }
+      className={[
+        "task-flow-rf-node",
+        data.liveStatus === "suspended"
+          ? "task-flow-rf-node--suspended"
+          : data.liveStatus === "executing"
+            ? "task-flow-rf-node--in-progress"
+            : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
       style={{
         width: NODE_WIDTH,
         minHeight: NODE_HEIGHT - 8,
         background: data.fill,
-        border: `2px solid ${data.stroke}`,
-        borderStyle: data.inProgress ? "dashed" : "solid",
+        border: `${live ? 3 : 2}px ${live ? "dashed" : "solid"} ${borderColor}`,
         color: data.textColor,
         borderRadius: 6,
         padding: "8px 10px",
@@ -355,6 +372,27 @@ const CommandNode = memo(function CommandNode({ data }: NodeProps<CommandFlowNod
       }}
     >
       <Handle type="target" position={Position.Left} style={{ opacity: 0.5 }} />
+      {live && (
+        <div
+          style={{
+            display: "inline-block",
+            marginBottom: 4,
+            padding: "1px 6px",
+            borderRadius: 4,
+            background: live.chipBg,
+            color: live.chipFg,
+            fontSize: 10,
+            fontWeight: 700,
+            letterSpacing: 0.3,
+            textTransform: "uppercase",
+          }}
+        >
+          {live.label}
+          {data.liveStatus === "suspended" && data.epochLabel
+            ? ` · ${data.epochLabel}`
+            : ""}
+        </div>
+      )}
       <div style={{ fontWeight: 600, marginBottom: 2, wordBreak: "break-word" }}>
         {data.labelLines[0] ?? data.commandType}
       </div>
@@ -440,7 +478,6 @@ function TaskFlowGraphInner({
 }: TaskFlowGraphInnerProps) {
   const { token } = theme.useToken();
   const { fitView } = useReactFlow();
-  const colorPalette = getCommandTypeColors(isDarkMode);
 
   const adjacency = useMemo(() => buildAdjacency(taskFlow), [taskFlow]);
   const totalNodes = adjacency.nodes.length;
@@ -510,12 +547,8 @@ function TaskFlowGraphInner({
     const flowNodes: CommandFlowNode[] = [...visible].map((id) => {
       const raw = nodeById.get(id)!;
       const cmd = raw.data;
-      const baseType = baseCommandType(raw.type);
-      const colors =
-        colorPalette[baseType] ??
-        (isDarkMode
-          ? { fill: "#868e96", stroke: "#adb5bd", color: "#000" }
-          : { fill: "#6c757d", stroke: "#545b62", color: "#fff" });
+      const colors = getCommandTypeColors(raw.type, isDarkMode);
+      const live = commandLiveStatus(cmd);
       const kids = children.get(id) ?? [];
       const isExpanded = expandedSet.has(id);
       const hiddenDescendantCount = isExpanded
@@ -535,6 +568,9 @@ function TaskFlowGraphInner({
           stroke: colors.stroke,
           textColor: colors.color,
           inProgress: isCommandInProgress(cmd),
+          suspended: isCommandSuspended(cmd?.status),
+          liveStatus: live,
+          epochLabel: getResumeEpochLabel(cmd),
           hasChildren: kids.length > 0,
           isExpanded,
           hiddenDescendantCount,
@@ -590,7 +626,6 @@ function TaskFlowGraphInner({
     }
   }, [
     adjacency,
-    colorPalette,
     expandedSet,
     fitView,
     isDarkMode,
@@ -648,9 +683,33 @@ function TaskFlowGraphInner({
             </>
           )}
         </Space>
-        <Text type="secondary" style={{ fontSize: 11 }}>
-          Click a node to open command details · drag to pan · scroll to zoom
-        </Text>
+        <Space size={10} wrap>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: token.colorTextSecondary }}>
+            <span
+              style={{
+                width: 14,
+                height: 10,
+                border: `2px dashed ${COMMAND_LIVE_STATUS.executing.border}`,
+                borderRadius: 2,
+              }}
+            />
+            executing
+          </span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: token.colorTextSecondary }}>
+            <span
+              style={{
+                width: 14,
+                height: 10,
+                border: `2px dashed ${COMMAND_LIVE_STATUS.suspended.border}`,
+                borderRadius: 2,
+              }}
+            />
+            suspended
+          </span>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            Click a node for details · drag to pan · scroll to zoom
+          </Text>
+        </Space>
       </div>
       <div
         className={isDarkMode ? "task-flow-rf task-flow-rf--dark" : "task-flow-rf"}
@@ -688,7 +747,10 @@ function TaskFlowGraphInner({
               if (n.type === "iterationGroup") {
                 return isDarkMode ? "#1c3a5a" : "#d0e4ff";
               }
-              return (n.data as CommandFlowNodeData | undefined)?.fill ?? "#888";
+              const data = n.data as CommandFlowNodeData | undefined;
+              if (data?.liveStatus === "suspended") return COMMAND_LIVE_STATUS.suspended.border;
+              if (data?.liveStatus === "executing") return COMMAND_LIVE_STATUS.executing.border;
+              return data?.fill ?? "#888";
             }}
             maskColor={isDarkMode ? "rgba(0,0,0,0.55)" : "rgba(0,0,0,0.08)"}
           />

@@ -9,7 +9,7 @@ services:
   #   concurrent project instances / app-builder test gates do not collide (#126)
   # - Different external ports: Redis=6479, Postgres=5532, Keycloak=8180
   # - Same internal ports: Services use standard ports within their isolated network
-  # - Workers are optional: Use --profile workers to enable celery workers for distributed testing
+  # - Workers are optional: Use --profile workers to enable Taskiq workers for distributed testing
   # NOTE: This file is in tests/ directory, so paths are relative to project root (..)
   
   redis:
@@ -167,7 +167,7 @@ services:
       MOTET_REDIS_URL: "redis://redis:6379/1"
       MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: "redis://redis:6379/1"
       # Wheels are in the test-runner image. Live GLIDE tests opt in themselves;
-      # do not flip the whole suite (Celery broker stays redis-py).
+      # do not flip the whole suite (Taskiq broker stays redis-py).
 
       # Shared with the worker services on purpose: ADR-0056 envelope encryption
       # derives tenant keys from this value, so a worker writing command stream
@@ -188,6 +188,10 @@ services:
       # Test-specific settings
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
+      # Pass through so turn-suspend tests can flip the wait policy. Leave
+      # unset here so the default suite stays parked; set 1 for suspend.
+      # Local and EC2 stacks default on.
+      MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
       # The runner is a pytest driver, not the worker image. Vector behavior is
       # validated by worker-profile services wired to embedding-server.
       MOTET_ENABLE_VECTOR_MEMORY: "false"
@@ -234,6 +238,10 @@ services:
       MOTET_WORKER_ID: "test-worker-1"
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
+      # Pass through so turn-suspend tests can flip the wait policy. Leave
+      # unset here so the default suite stays parked; set 1 for suspend.
+      # Local and EC2 stacks default on.
+      MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       MOTET_ENABLE_VECTOR_MEMORY: "true"
@@ -248,8 +256,6 @@ services:
       MOTET_EMBEDDING_CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS: "30"
       MOTET_STORE_TOOL_OBSERVATIONS: "true"
       MOTET_TOOL_OBSERVATION_MAX_BYTES: "2048"
-      CELERY_BROKER_URL: "redis://redis:6379/1"
-      CELERY_RESULT_BACKEND: "redis://redis:6379/1"
       # Must match test-runner: the invoker coordinates dispatch through this DB,
       # so a worker on a different one never receives the runner's commands
       # (the distributed dev stack likewise shares one invoker DB).
@@ -257,6 +263,7 @@ services:
       # Must match test-runner: shared tenant key derivation (ADR-0056)
       MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
       MOTET_WORKER_EXEC_CWD_ALLOWLIST: "/var/motet/worker-exec"
+      MOTET_WORKER_CONCURRENCY: "200"
     volumes:
       - ..:/app
     networks:
@@ -269,10 +276,9 @@ services:
       embedding-server:
         condition: service_healthy
     working_dir: /app
-    # Single line on purpose: in a YAML folded scalar the more-indented
-    # continuation lines keep their newlines, which would end the celery
-    # invocation after "worker" and silently drop every flag after it.
-    command: bash -c "exec celery -A motet.core.workers.tasks worker --loglevel=info --pool=gevent --concurrency=10 --hostname=test-worker1@%h --queues=default,worker_management,event_delivery,command_processing,worker.cloud_test-worker-1"
+    # Single line on purpose: a folded YAML scalar would split the
+    # taskiq invocation and drop every flag after "worker".
+    command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 200 --log-level INFO"
     profiles: ["workers"]
 
   # Worker 2 - Mirrors distributed setup for realistic testing
@@ -288,6 +294,10 @@ services:
       MOTET_WORKER_ID: "test-worker-2"
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
+      # Pass through so turn-suspend tests can flip the wait policy. Leave
+      # unset here so the default suite stays parked; set 1 for suspend.
+      # Local and EC2 stacks default on.
+      MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       MOTET_ENABLE_VECTOR_MEMORY: "true"
@@ -302,8 +312,6 @@ services:
       MOTET_EMBEDDING_CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS: "30"
       MOTET_STORE_TOOL_OBSERVATIONS: "true"
       MOTET_TOOL_OBSERVATION_MAX_BYTES: "2048"
-      CELERY_BROKER_URL: "redis://redis:6379/1"
-      CELERY_RESULT_BACKEND: "redis://redis:6379/1"
       # Must match test-runner: the invoker coordinates dispatch through this DB,
       # so a worker on a different one never receives the runner's commands
       # (the distributed dev stack likewise shares one invoker DB).
@@ -311,6 +319,7 @@ services:
       # Must match test-runner: shared tenant key derivation (ADR-0056)
       MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
       MOTET_WORKER_EXEC_CWD_ALLOWLIST: "/var/motet/worker-exec"
+      MOTET_WORKER_CONCURRENCY: "200"
     volumes:
       - ..:/app
     networks:
@@ -324,7 +333,7 @@ services:
         condition: service_healthy
     working_dir: /app
     # Single line: see the note on worker-1
-    command: bash -c "exec celery -A motet.core.workers.tasks worker --loglevel=info --pool=gevent --concurrency=10 --hostname=test-worker2@%h --queues=default,worker_management,event_delivery,command_processing,worker.cloud_test-worker-2"
+    command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 200 --log-level INFO"
     profiles: ["workers"]
 
   # Deployer worker (ADR-0071) — runs deploy/validate/publish/rollback/undeploy commands
@@ -340,16 +349,19 @@ services:
       MOTET_WORKER_ID: "cloud_lifecycle_management"
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
+      # Pass through so turn-suspend tests can flip the wait policy. Leave
+      # unset here so the default suite stays parked; set 1 for suspend.
+      # Local and EC2 stacks default on.
+      MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
-      CELERY_BROKER_URL: "redis://redis:6379/1"
-      CELERY_RESULT_BACKEND: "redis://redis:6379/1"
       # Must match test-runner: the invoker coordinates dispatch through this DB,
       # so a worker on a different one never receives the runner's commands
       # (the distributed dev stack likewise shares one invoker DB).
       MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: "redis://redis:6379/1"
       # Must match test-runner: shared tenant key derivation (ADR-0056)
       MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
+      MOTET_WORKER_CONCURRENCY: "8"
     volumes:
       - ..:/app
     networks:
@@ -362,7 +374,7 @@ services:
     working_dir: /app
     # Single line: see the note on worker-1. The per-worker queue matches
     # MOTET_WORKER_ID so router-dispatched deploy commands land here.
-    command: bash -c "exec celery -A motet.core.workers.tasks worker --loglevel=info --pool=gevent --concurrency=2 --hostname=deployer@%h --queues=default,command_processing,worker_management,worker.cloud_lifecycle_management"
+    command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 8 --log-level INFO"
     profiles: ["workers"]
 
 volumes:

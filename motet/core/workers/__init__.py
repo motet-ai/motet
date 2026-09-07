@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Distributed worker system for the Motet framework.
@@ -51,7 +51,7 @@ from .event_observer_manager import (
 # IMPORTANT:
 # Keep command_invoker imports lazy to avoid circular-import chains during early
 # startup (e.g., registry modules importing concurrency primitives).
-# Command routing is WorkerRouter; dispatch is direct Celery send_task.
+# Command routing is WorkerRouter; dispatch is Taskiq enqueue onto worker.{id}.
 
 __all__ = [
     # Core event bus (Redis-only)

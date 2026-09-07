@@ -2,7 +2,8 @@
 Unit tests for pool-aware concurrency primitives (ADR-0033 Phase 0).
 
 These tests verify that WorkerLock, WorkerEvent, WorkerThread, and other
-primitives work correctly across all pool types: fork, threads, eventlet, gevent.
+primitives work correctly. Implementations are threading; detection reports
+asyncio, fork, or threads.
 
 Test Strategy:
 1. Mock pool type detection for deterministic testing
@@ -12,6 +13,8 @@ Test Strategy:
 5. Test edge cases (timeouts, blocking, reentrance)
 """
 
+import asyncio
+import contextvars
 import sys
 import time
 from unittest.mock import Mock, patch, MagicMock
@@ -57,19 +60,9 @@ def mock_threads_pool():
 
 
 @pytest.fixture
-def mock_eventlet_pool():
-    """Mock eventlet pool environment."""
-    with patch('motet.core.workers.concurrency_primitives.get_current_pool_type', return_value='eventlet'):
-        import motet.core.workers.concurrency_primitives as module
-        module._cached_pool_type = None
-        yield
-        module._cached_pool_type = None
-
-
-@pytest.fixture
-def mock_gevent_pool():
-    """Mock gevent pool environment."""
-    with patch('motet.core.workers.concurrency_primitives.get_current_pool_type', return_value='gevent'):
+def mock_asyncio_pool():
+    """Mock asyncio pool environment."""
+    with patch('motet.core.workers.concurrency_primitives.get_current_pool_type', return_value='asyncio'):
         import motet.core.workers.concurrency_primitives as module
         module._cached_pool_type = None
         yield
@@ -109,28 +102,13 @@ class TestWorkerLock:
         assert not lock.locked()
         print("✅ WorkerLock works on threads pool")
     
-    def test_lock_eventlet_pool_with_eventlet(self, mock_eventlet_pool):
-        """When eventlet is reported, WorkerLock falls back to threading (eventlet deprecated)."""
+    def test_lock_asyncio_pool(self, mock_asyncio_pool):
+        """WorkerLock uses threading.Lock on the asyncio worker."""
         lock = WorkerLock()
         assert hasattr(lock._lock, "acquire") and hasattr(lock._lock, "release")
         assert lock.acquire()
         lock.release()
-        print("✅ WorkerLock works on eventlet-mocked pool (threading fallback)")
-    
-    def test_lock_gevent_pool_with_gevent(self, mock_gevent_pool):
-        """WorkerLock uses gevent.lock on gevent pool (if available)."""
-        try:
-            import gevent.lock
-            lock = WorkerLock()
-            assert isinstance(lock._lock, gevent.lock.Semaphore)
-            
-            # Test basic functionality
-            assert lock.acquire()
-            lock.release()
-            print("✅ WorkerLock uses gevent.lock.Semaphore on gevent pool")
-        except ImportError:
-            pytest.skip("gevent not available")
-    
+
     def test_lock_timeout(self, mock_threads_pool):
         """WorkerLock supports timeout."""
         lock = WorkerLock()
@@ -183,15 +161,11 @@ class TestWorkerRLock:
         
         print("✅ WorkerRLock is reentrant")
     
-    def test_rlock_gevent_pool(self, mock_gevent_pool):
-        """WorkerRLock uses gevent.lock.RLock on gevent pool."""
-        try:
-            import gevent.lock
-            lock = WorkerRLock()
-            assert isinstance(lock._lock, gevent.lock.RLock)
-            print("✅ WorkerRLock uses gevent.lock.RLock on gevent pool")
-        except ImportError:
-            pytest.skip("gevent not available")
+    def test_rlock_asyncio_pool(self, mock_asyncio_pool):
+        """WorkerRLock uses threading.RLock on the asyncio worker."""
+        lock = WorkerRLock()
+        assert lock.acquire()
+        lock.release()
 
 
 # ============================================================================
@@ -230,27 +204,12 @@ class TestWorkerEvent:
         assert result
         print("✅ WorkerEvent timeout works")
     
-    def test_event_eventlet_pool(self, mock_eventlet_pool):
-        """When eventlet is reported, WorkerEvent falls back to threading (eventlet deprecated)."""
+    def test_event_asyncio_pool(self, mock_asyncio_pool):
+        """WorkerEvent uses threading.Event on the asyncio worker."""
         event = WorkerEvent()
         assert hasattr(event._event, "set") and hasattr(event._event, "wait")
         event.set()
         assert event.is_set()
-        print("✅ WorkerEvent works on eventlet-mocked pool (threading fallback)")
-    
-    def test_event_gevent_pool(self, mock_gevent_pool):
-        """WorkerEvent uses gevent.event on gevent pool."""
-        try:
-            import gevent.event
-            event = WorkerEvent()
-            assert isinstance(event._event, gevent.event.Event)
-            
-            # Test set/wait
-            event.set()
-            assert event.is_set()
-            print("✅ WorkerEvent uses gevent.event.Event on gevent pool")
-        except ImportError:
-            pytest.skip("gevent not available")
 
 
 # ============================================================================
@@ -301,11 +260,10 @@ class TestWorkerLocal:
     """Test WorkerLocal primitive."""
     
     def test_local_fork_pool(self, mock_fork_pool):
-        """WorkerLocal uses threading.local on fork pool."""
+        """WorkerLocal uses contextvars on fork pool."""
         worker_local = WorkerLocal()
         
-        import threading
-        assert isinstance(worker_local._local, threading.local)
+        assert isinstance(worker_local._var, contextvars.ContextVar)
         
         # Test basic attribute setting/getting
         worker_local.test_value = 42
@@ -313,11 +271,10 @@ class TestWorkerLocal:
         print("✅ WorkerLocal works on fork pool")
     
     def test_local_threads_pool(self, mock_threads_pool):
-        """WorkerLocal uses threading.local on threads pool."""
+        """WorkerLocal uses contextvars on threads pool."""
         worker_local = WorkerLocal()
         
-        import threading
-        assert isinstance(worker_local._local, threading.local)
+        assert isinstance(worker_local._var, contextvars.ContextVar)
         
         # Test attribute operations
         worker_local.name = "test"
@@ -327,20 +284,50 @@ class TestWorkerLocal:
         assert worker_local.count == 100
         print("✅ WorkerLocal works on threads pool")
     
-    def test_local_gevent_pool(self, mock_gevent_pool):
-        """WorkerLocal uses gevent.local on gevent pool."""
-        try:
-            import gevent.local
-            worker_local = WorkerLocal()
-            assert isinstance(worker_local._local, gevent.local.local)
-            
-            # Test basic functionality
-            worker_local.greenlet_id = 123
-            assert worker_local.greenlet_id == 123
-            print("✅ WorkerLocal uses gevent.local on gevent pool")
-        except ImportError:
-            pytest.skip("gevent not available")
-    
+    def test_local_asyncio_pool(self, mock_asyncio_pool):
+        """WorkerLocal uses contextvars on the asyncio worker."""
+        worker_local = WorkerLocal()
+        assert isinstance(worker_local._var, contextvars.ContextVar)
+        worker_local.request_id = "req-1"
+        assert worker_local.request_id == "req-1"
+
+    @pytest.mark.asyncio
+    async def test_local_isolates_asyncio_tasks(self, mock_asyncio_pool):
+        """Overlapping asyncio tasks do not share WorkerLocal attributes."""
+        worker_local = WorkerLocal()
+        worker_local.shared = "parent"
+
+        async def stamp(name: str) -> str:
+            worker_local.agent_id = name
+            await asyncio.sleep(0.01)
+            assert worker_local.shared == "parent"
+            return worker_local.agent_id
+
+        first, second = await asyncio.gather(stamp("spawn-1"), stamp("spawn-2"))
+        assert {first, second} == {"spawn-1", "spawn-2"}
+        assert not worker_local.has("agent_id")
+        assert worker_local.shared == "parent"
+
+    @pytest.mark.asyncio
+    async def test_motet_context_isolates_asyncio_tasks(self, mock_asyncio_pool):
+        """Overlapping commands do not share get_motet_context()."""
+        from types import SimpleNamespace
+
+        from motet.core.commands.motet_context import (
+            _clear_motet_context,
+            _set_motet_context,
+            get_motet_context,
+        )
+
+        async def stamp(name: str) -> str:
+            _set_motet_context(SimpleNamespace(agent_id=name))
+            await asyncio.sleep(0.01)
+            return get_motet_context().agent_id
+
+        first, second = await asyncio.gather(stamp("spawn-1"), stamp("spawn-2"))
+        assert {first, second} == {"spawn-1", "spawn-2"}
+        _clear_motet_context()
+
     def test_local_attribute_isolation(self, mock_threads_pool):
         """WorkerLocal isolates attributes per thread."""
         worker_local = WorkerLocal()
@@ -620,8 +607,8 @@ class TestWorkerThread:
         assert result == {'test': 123}
         print("✅ WorkerThread kwargs work")
     
-    def test_thread_eventlet_pool(self, mock_eventlet_pool):
-        """When eventlet is reported, WorkerThread falls back to threading (eventlet deprecated)."""
+    def test_thread_asyncio_pool(self, mock_asyncio_pool):
+        """WorkerThread uses OS threads on the asyncio worker."""
         result = []
 
         def target_func(value):
@@ -631,9 +618,7 @@ class TestWorkerThread:
         assert thread._pool_type == "threading"
         thread.start()
         thread.join(timeout=1.0)
-
         assert result == [99]
-        print("✅ WorkerThread works on eventlet-mocked pool (threading fallback)")
 
 
 # ============================================================================
@@ -661,25 +646,11 @@ class TestWorkerSleep:
         assert 0.03 < elapsed < 0.10
         print("✅ worker_sleep works on threads pool")
     
-    @patch('motet.core.workers.concurrency_primitives.get_current_pool_type', return_value='eventlet')
-    def test_sleep_eventlet_pool(self, mock_pool_type):
-        """When eventlet is reported, worker_sleep falls back to time.sleep (eventlet deprecated)."""
-        with patch.object(time, 'sleep') as mock_sleep:
+    def test_sleep_asyncio_pool(self, mock_asyncio_pool):
+        """worker_sleep uses time.sleep on the asyncio worker."""
+        with patch.object(time, "sleep") as mock_sleep:
             worker_sleep(0.5)
             mock_sleep.assert_called_once_with(0.5)
-        print("✅ worker_sleep works on eventlet-mocked pool (time.sleep fallback)")
-    
-    @patch('motet.core.workers.concurrency_primitives.get_current_pool_type', return_value='gevent')
-    def test_sleep_gevent_pool(self, mock_pool_type):
-        """worker_sleep uses gevent.sleep on gevent pool."""
-        try:
-            import gevent
-            with patch.object(gevent, 'sleep') as mock_sleep:
-                worker_sleep(0.3)
-                mock_sleep.assert_called_once_with(0.3)
-                print("✅ worker_sleep uses gevent.sleep on gevent pool")
-        except ImportError:
-            pytest.skip("gevent not available")
 
 
 # ============================================================================
@@ -706,15 +677,13 @@ class TestPoolDetection:
         
         print("✅ get_pool_info works")
     
-    def test_pool_info_cooperative(self, mock_eventlet_pool):
-        """get_pool_info correctly identifies cooperative pools."""
+    def test_pool_info_asyncio(self, mock_asyncio_pool):
+        """get_pool_info reports asyncio as a threading-backed worker."""
         info = get_pool_info()
-        
-        assert info['pool_type'] == 'eventlet'
-        assert info['is_cooperative'] is True
-        assert info['supports_os_threads'] is False
-        print("✅ Pool info correctly identifies cooperative pools")
-    
+        assert info["pool_type"] == "asyncio"
+        assert info["is_cooperative"] is False
+        assert info["supports_os_threads"] is True
+
     def test_pool_info_threads(self, mock_threads_pool):
         """get_pool_info correctly identifies thread pools."""
         info = get_pool_info()

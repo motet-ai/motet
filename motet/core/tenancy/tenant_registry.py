@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Redis-backed catalog of tenants and their Motets (deployment environments).
@@ -35,9 +35,9 @@ Notes:
     - Motet here means environment/deployment id (prod/staging/dev), not the
       Motet product name
     - ``create_tenant`` best-effort applies a tenant Valkey ACL user
-      (``ACL SETUSER``). Default/Celery login stays unrestricted.
+      (``ACL SETUSER``). Default login stays unrestricted.
     - Tenant ids ``motet``, ``imf``, and other shared first segments
-      (``celery``, ``worker``, ``lock``, …) are reserved so ``{tenant}:…``
+      (``worker``, ``lock``, …) are reserved so ``{tenant}:…``
       cannot collide with ``motet:…`` / ElastiCache ``~{tenant}:*``.
 """
 

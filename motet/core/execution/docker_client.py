@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Minimal HTTP-over-Unix-socket client for the Docker Engine API, shared by
@@ -14,6 +14,8 @@ Description:
 
 Dependencies:
     - http.client, io, json, os, socket, struct, tarfile, urllib.parse
+    - motet.core.utils.async_helpers: run_blocking_io — docker_request offloads
+      the socket round trip so a command portal keeps the worker loop running
 
 Usage:
     from motet.core.execution.docker_client import docker_request, docker_socket_path
@@ -77,6 +79,24 @@ def api_prefix() -> str:
 
 
 def docker_request(
+    sock_path: str,
+    method: str,
+    path: str,
+    body: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, bytes]:
+    """One Engine API round trip.
+
+    Socket I/O runs via ``run_blocking_io`` (``asyncio.to_thread`` on a
+    command portal; inline otherwise) so container calls never stall the
+    Taskiq loop.
+    """
+    from ..utils.async_helpers import run_blocking_io
+
+    return run_blocking_io(_docker_request_blocking, sock_path, method, path, body, headers)
+
+
+def _docker_request_blocking(
     sock_path: str,
     method: str,
     path: str,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     DeepSeek V4 provider adapter that extends OpenAI Chat Completions wire format
@@ -24,7 +24,8 @@ Description:
     compatible DeepSeek route is unused.
 
 Dependencies:
-    - openai: OpenAI Python SDK (sync) pointed at DeepSeek base URL
+    - openai: official AsyncOpenAI client pointed at DeepSeek base URL
+    - motet.core.models.adapters.async_sdk: await official async SDK calls on the Taskiq loop
     - motet.core.models.adapters.providers.openai_chat_completions: shared helpers
 
 Usage:
@@ -70,6 +71,7 @@ from ....observability.metrics import observe_model_latency, increment_model_err
 from ....observability.tracing import get_tracer
 from ....config import Config
 from ....resilience import get_breaker_configured
+from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
 from ..base import CapabilityDescriptor
 from ...registry import get_model_spec
 from ...specs import (
@@ -111,13 +113,8 @@ def _normalize_deepseek_credentials(credentials: Optional[Dict[str, Any]]) -> Di
 
 def _build_deepseek_client(credentials: Optional[Dict[str, Any]]) -> Any:
     """Build OpenAI client configured for DeepSeek Chat Completions."""
-    try:
-        from openai import OpenAI
-    except Exception as exc:
-        raise RuntimeError("openai package not available") from exc
-
     creds = _normalize_deepseek_credentials(credentials)
-    return OpenAI(api_key=creds.get("api_key"), base_url=creds["base_url"])
+    return build_async_openai(api_key=creds.get("api_key"), base_url=creds["base_url"])
 
 
 def _get_reasoning_content(m: Any) -> Optional[str]:
@@ -351,7 +348,7 @@ class DeepSeekChatCompletionsAdapter:
                             settings=settings,
                             openai_tools=openai_tools,
                         )
-                        return client.chat.completions.create(**params)
+                        return await_sdk(client.chat.completions.create(**params))
 
                     result = br.call(_call)
 
@@ -523,12 +520,12 @@ class DeepSeekChatCompletionsAdapter:
                 )
                 stream_params["stream_options"] = {"include_usage": True}
 
-                stream = client.chat.completions.create(**stream_params)
+                stream = await_sdk(client.chat.completions.create(**stream_params))
 
                 final_usage: Optional[LLMUsage] = None
                 reasoning_chunks: List[str] = []
 
-                for event in stream:
+                for event in iter_sdk_stream(stream):
                     choice = None
                     if getattr(event, "choices", None) and len(event.choices) > 0:
                         choice = event.choices[0]

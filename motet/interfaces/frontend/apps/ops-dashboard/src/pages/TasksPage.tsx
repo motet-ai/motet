@@ -5,14 +5,14 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-25
+ * Last Modified: 2026-09-05
  *
  * Description:
  *     Displays recent command executions from /api/v1/debug/commands.
  *     Sends the manage-app tenant/motet scope as query params.
  *     Shows command type, status, worker assignment, and timing info.
  *     Per-task Flow/JSON/Cancel actions are in the first column; TTL is last.
- *     Cancel calls POST /api/v1/tasks/{task_id}/cancel for running rows.
+ *     Cancel calls POST /api/v1/tasks/{task_id}/cancel for running or suspended rows.
  */
 import { useState, useMemo, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
@@ -27,6 +27,7 @@ import {
   CheckCircleOutlined,
   CloseCircleOutlined,
   SyncOutlined,
+  PauseCircleOutlined,
   CodeOutlined,
   NodeIndexOutlined,
   StopOutlined,
@@ -134,6 +135,7 @@ function groupCommandsIntoTasks(commands: CommandInfo[]): TaskRow[] {
   for (const [taskId, cmds] of taskMap) {
     // Determine overall status
     const hasRunning = cmds.some(c => ["running", "executing", "pending"].includes(c.status?.toLowerCase()));
+    const hasSuspended = cmds.some(c => c.status?.toLowerCase() === "suspended");
     const hasCancelled = cmds.some(c => c.status?.toLowerCase() === "cancelled");
     const hasFailed = cmds.some(c => ["failed", "error"].includes(c.status?.toLowerCase()));
     const allCompleted = cmds.every(c => ["completed", "success"].includes(c.status?.toLowerCase()));
@@ -142,6 +144,7 @@ function groupCommandsIntoTasks(commands: CommandInfo[]): TaskRow[] {
     if (hasRunning) status = "running";
     else if (hasCancelled) status = "cancelled";
     else if (hasFailed) status = "failed";
+    else if (hasSuspended) status = "suspended";
     else if (allCompleted) status = "completed";
     else if (cmds.length > 0) status = cmds[0].status;
 
@@ -213,6 +216,8 @@ function getStatusColor(status: string): string {
     case "executing":
     case "pending":
       return "processing";
+    case "suspended":
+      return "purple";
     case "failed":
     case "error":
       return "error";
@@ -233,6 +238,8 @@ function getStatusIcon(status: string) {
     case "executing":
     case "pending":
       return <SyncOutlined spin style={{ color: "#1890ff" }} />;
+    case "suspended":
+      return <PauseCircleOutlined style={{ color: "#722ed1" }} />;
     case "failed":
     case "error":
       return <CloseCircleOutlined style={{ color: "#ff4d4f" }} />;
@@ -346,7 +353,7 @@ export function TasksPage({ scope }: TasksPageProps) {
               okButtonProps={{ danger: true }}
               onConfirm={() => void handleCancelTask(record.task_id)}
             >
-              <Tooltip title="Cancel running task">
+              <Tooltip title="Cancel running or suspended task">
                 <Button
                   size="small"
                   danger
@@ -414,12 +421,13 @@ export function TasksPage({ scope }: TasksPageProps) {
         { text: "Completed", value: "completed" },
         { text: "Running", value: "running" },
         { text: "Executing", value: "executing" },
+        { text: "Suspended", value: "suspended" },
         { text: "Failed", value: "failed" },
         { text: "Cancelled", value: "cancelled" },
       ],
       onFilter: (value: any, record: TaskRow) => record.status?.toLowerCase() === value,
       render: (status: string) => (
-        <Tag color={getStatusColor(status)}>
+        <Tag color={getStatusColor(status)} icon={getStatusIcon(status)}>
           {status?.toUpperCase() || "UNKNOWN"}
         </Tag>
       ),

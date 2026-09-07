@@ -2,7 +2,7 @@
 
 Embeddings are a **local sibling service**, not a cloud API and not something each worker loads. Default model is `all-MiniLM-L12-v2`, baked into the embedding-server image at build time. There is no cloud embedding backend in the tree — indexing a document or writing LTM does not ship text to a third party.
 
-Workers talk to the service over HTTP (`HttpEmbeddingServiceClient`). A process without that sibling can still embed in-process (`InProcessEmbeddingService`) and advertises the `embeddings` capability only when a backend is actually there. The router will not send embedding work to a worker that does not advertise it.
+Workers talk to the service over HTTP (`HttpEmbeddingServiceClient` via `portal_request`). A process without that sibling can still embed in-process (`InProcessEmbeddingService`, `run_blocking_io` around encode) and advertises the `embeddings` capability only when a backend is actually there. The router will not send embedding work to a worker that does not advertise it. Query-time Valkey `FT.SEARCH` (memory, tool catalog, artifact RAG) uses `portal_redis_call`.
 
 ```mermaid
 graph LR
@@ -24,9 +24,9 @@ Do not conflate these. Semantic memory recall is not artifact RAG. `tools_search
 
 ## Artifact RAG
 
-When the flag is on, uploads and other eligible artifacts can be prepared, chunked, and indexed. Context assembly may pull passages into a turn, scoped to conversation or principal. Indexing every upload is the wrong default, which is why the flag starts off.
+When the flag is on, uploads and other eligible artifacts can be prepared, chunked, and indexed. Context assembly may pull passages into a turn, scoped to conversation or principal. Conversation-scoped retrieve requires a conversation id; `prepare_context` skips that retrieve when the turn has none (stateless chat) instead of dispatching a doomed command. The retrieve command still fail-closes if conversation scope is invoked without an id. Indexing every upload is the wrong default, which is why the flag starts off.
 
-Operators: `/api/v1/artifacts/indexing-status`, `reindex`, `indexing-policy`, preparation strategy list/plan. Preparation is type-specific (e.g. structure-aware DOCX).
+Operators: `/api/v1/artifacts?q=` (contains), `/api/v1/artifacts/search` (semantic), `/indexing-status`, `reindex`, `indexing-policy`, preparation strategy list/plan. Preparation is type-specific (e.g. structure-aware DOCX). The Manage Artifacts page uses contains and semantic search.
 
 ## Invariants
 

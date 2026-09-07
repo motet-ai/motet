@@ -28,7 +28,7 @@ Usage:
     result = run({"timezone": "America/New_York"})
 
 Notes:
-    - Synchronous for Celery worker pool compatibility
+    - Synchronous for worker pool compatibility
     - Defaults to UTC; optional IANA timezone for local wall-clock
     - Prefer ``delay_seconds`` on delayed schedules over computing absolute times
 """

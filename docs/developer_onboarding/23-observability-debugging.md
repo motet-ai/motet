@@ -180,7 +180,7 @@ task_flow = response.json()
 
 ### Task flow visualization
 
-`http://localhost:8000/manage` renders the same data as a graph — a 3D force-directed view and a 2D Mermaid flowchart, with per-command metadata, worker assignment, timings, and errors. It is the fastest way to see *where* a multi-command task stalled, as opposed to *that* it stalled.
+`http://localhost:8000/manage` renders the same data as a graph, with per-command metadata, worker assignment, timings, and errors. It is the fastest way to see *where* a multi-command task stalled, as opposed to *that* it stalled. A resumable command that released its slot shows `status=suspended` (purple, waiting) on the same node, with `resume_epoch` when the command has already resumed. Cancel still applies. Workers Active counts occupied slots only.
 
 ```bash
 open http://localhost:8000/manage?task_id=task-123
@@ -194,7 +194,7 @@ open http://localhost:8000/manage?task_id=task-123
 
 **Commands fail in production.** Filter logs by `task_id` rather than grepping for ERROR, so you get the whole causal chain instead of the last line. `GET /api/v1/debug/commands/{command_id}` returns the input that produced the failure, which is usually the thing you actually need.
 
-**Memory grows or workers get OOM-killed.** Check pool type first: `fork` pools carry a full interpreter per child, so a fleet sized for `eventlet` will not fit. `dmesg | grep -i oom` confirms a kill. Large command payloads are the other common cause — command data crosses a queue, so passing a large blob between commands costs memory in both.
+**Memory grows or workers get OOM-killed.** Check pool type first: `fork` pools carry a full interpreter per child, so a fleet sized for `asyncio` will not fit. `dmesg | grep -i oom` confirms a kill. Large command payloads are the other common cause — command data crosses a queue, so passing a large blob between commands costs memory in both.
 
 **Workers restart repeatedly.** Look for a single command type in the logs before each restart. A worker dying on the same command is usually a memory ceiling or a bundle loading a large model, not a fault in the worker.
 

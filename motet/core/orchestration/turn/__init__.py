@@ -48,7 +48,7 @@ Notes:
       helpers called *by* the turn; the commands are separately routable units
       that happen to cover related ground.
     - ``resume_turn`` is a private Turn Runtime function
-      (``runtime/resume.py``), not a Celery command. Prefer
+      (``runtime/resume.py``), not a queued worker command. Prefer
       ``resume_agent_turn`` when the suspended turn was agent_turn-owned.
 """
 

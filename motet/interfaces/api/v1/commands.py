@@ -366,7 +366,7 @@ async def _dispatch_bundle_command(
 
     The command is registered on workers under its namespaced type (e.g.
     'hello-world.hello_world'). We build a minimal DistributedCommand subclass
-    whose get_command_type() returns that type so the Celery routing and worker
+    whose get_command_type() returns that type so Taskiq routing and worker
     registry lookup both use the correct namespaced key.
 
     Required capabilities are loaded from the bundle catalog ``command_capabilities``

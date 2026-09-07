@@ -5,7 +5,7 @@
 ### Purpose
 
 - **`distributed_command` / `motet`**: Register commands and tools that execute on workers when the bundle loads.
-- **`MotetContext`**: Typed access to tools, memory (`motet.do`, `motet.join`, etc. as documented in SDK), vault, and composition helpers the protocol exposes.
+- **`MotetContext`**: Typed access to tools, memory (`motet.do`, `motet.join`, etc. as documented in SDK), vault (`get_credential` / `store_credential` / `get_api_key` — identity is this context), and composition helpers the protocol exposes.
 - **`MockMotetContext`**: Unit-test doubles that avoid a live stack.
 - **`load_manifest` / `validate_manifest`**: Authoring-time validation of **`manifest.yaml`**.
 - **Concurrency**: Pool-agnostic primitives and **`run_async_safe`** (stdlib fallbacks; runtime replaces with worker-aware implementations).

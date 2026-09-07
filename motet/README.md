@@ -1,6 +1,6 @@
 ## Runtime tree: motet
 
-**Motet runtime Python package** — orchestration, workers, tools, interfaces, and related code that executes in the FastAPI process and Celery workers (contrasts with **`motet-sdk/`**, which is the bundle-author contract only).
+**Motet runtime Python package** — orchestration, workers, tools, interfaces, and related code that executes in the FastAPI process and Taskiq workers (contrasts with **`motet-sdk/`**, which is the bundle-author contract only).
 
 ### Purpose
 

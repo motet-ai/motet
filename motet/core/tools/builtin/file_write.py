@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     File write tool for the Motet distributed framework. Writes UTF-8 text to a path
@@ -37,6 +37,7 @@ from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from ...utils.async_helpers import run_blocking_io
 from ..protocol import err
 from ..registry import ToolRegistry
 from .path_policy import allowed_roots_from_csv, resolve_allowlisted_path
@@ -66,7 +67,7 @@ def _fmt(res: Dict[str, Any]) -> str:
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous file write (gevent/eventlet compatible)."""
+    """Write a file; blocking FS work offloads via ``run_blocking_io``."""
     path = params.get("path")
     content = params.get("content")
     if content is None:
@@ -92,20 +93,19 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             return err(deny)
         assert abs_path is not None
 
-        parent = os.path.dirname(abs_path)
-        if create_parents and parent:
-            os.makedirs(parent, exist_ok=True)
-        elif parent and not os.path.isdir(parent):
-            return err("parent directory does not exist (set create_parents=true to create)")
+        def _write_blocking() -> Dict[str, Any]:
+            parent = os.path.dirname(abs_path)
+            if create_parents and parent:
+                os.makedirs(parent, exist_ok=True)
+            elif parent and not os.path.isdir(parent):
+                return err("parent directory does not exist (set create_parents=true to create)")
 
-        data = content.encode("utf-8")
-        if mode == "append":
-            with open(abs_path, "ab") as f:
+            data = content.encode("utf-8")
+            with open(abs_path, "ab" if mode == "append" else "wb") as f:
                 n = f.write(data)
-        else:
-            with open(abs_path, "wb") as f:
-                n = f.write(data)
-        return {"path": abs_path, "bytes_written": n, "mode": mode}
+            return {"path": abs_path, "bytes_written": n, "mode": mode}
+
+        return run_blocking_io(_write_blocking)
     except IsADirectoryError:
         return err("path is a directory")
     except PermissionError as e:

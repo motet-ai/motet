@@ -5,17 +5,20 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 When your bundle runs inside the Motet runtime, this module is replaced by the
-runtime's pool-aware implementation (fork/threads/gevent). Use these primitives
-in bundle code so that the same code works correctly on all worker pool types.
+runtime primitives (same names on asyncio, threads, and fork). Locks stay
+threading; WorkerLocal is contextvars.
 
 For async work from sync command code (e.g. httpx.AsyncClient, Playwright), use
-run_async_safe(coro) so execution is correct on gevent/fork/threads pools.
+run_async_safe(coro). Use run_blocking_io only for sync libraries with no async
+client. Do not hold WorkerLock across motet.do, worker_sleep, or run_async_safe.
 
 When the SDK is used standalone (e.g. tests, type checking), this module provides
-a threading-only fallback so imports and basic usage work without the runtime.
+the same stdlib fallbacks so imports and basic usage work without the runtime.
 
 Usage:
-    from motet_sdk.concurrency import WorkerLock, worker_sleep, WorkerExecutor, run_async_safe
+    from motet_sdk.concurrency import (
+        WorkerLock, worker_sleep, WorkerExecutor, run_async_safe, run_blocking_io,
+    )
 
     lock = WorkerLock()
     with lock:
@@ -28,7 +31,7 @@ Usage:
     data = run_async_safe(fetch())  # Safe from sync command on all pool types
 
 Dependencies:
-    - threading, time, concurrent.futures, asyncio (stdlib only for fallback)
+    - threading, contextvars, time, concurrent.futures, asyncio (stdlib only)
 
 Notes:
     - In the runtime: motet.core.workers.concurrency_primitives is injected;
@@ -39,6 +42,7 @@ Notes:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -51,12 +55,12 @@ from typing import Any, Callable, Coroutine, Iterator, Optional
 
 
 def worker_sleep(seconds: float) -> None:
-    """Sleep for the given duration. In the runtime, uses cooperative yielding on gevent."""
+    """Sleep for the given duration."""
     time.sleep(seconds)
 
 
 class WorkerLock:
-    """Pool-aware mutual exclusion lock. In the runtime, uses gevent lock on gevent pool."""
+    """Mutual exclusion lock (`threading.Lock` in the runtime and the SDK fallback)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -81,7 +85,7 @@ class WorkerLock:
 
 
 class WorkerRLock:
-    """Pool-aware reentrant lock. In the runtime, uses gevent RLock on gevent pool."""
+    """Reentrant lock (`threading.RLock` in the runtime and the SDK fallback)."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -103,7 +107,7 @@ class WorkerRLock:
 
 
 class WorkerEvent:
-    """Pool-aware event for cross-thread/greenlet signaling."""
+    """Cross-thread event (`threading.Event` in the runtime and the SDK fallback)."""
 
     def __init__(self) -> None:
         self._event = threading.Event()
@@ -150,41 +154,61 @@ class WorkerSemaphore:
 
 
 class WorkerLocal:
-    """Pool-aware thread-local/greenlet-local storage. In the runtime, uses gevent.local on gevent pool."""
+    """Task-local storage (`contextvars` in the runtime and the SDK fallback)."""
 
     def __init__(self) -> None:
-        self._local = threading.local()
+        self._var: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+            f"motet_sdk_worker_local_{id(self)}"
+        )
+
+    def _mapping(self) -> dict:
+        try:
+            value = self._var.get()
+        except LookupError:
+            return {}
+        return value if value is not None else {}
+
+    def _replace(self, mapping: dict) -> None:
+        self._var.set(mapping)
 
     def __getattr__(self, name: str) -> Any:
-        if name == "_local":
-            return object.__getattribute__(self, name)
-        return getattr(self._local, name)
+        mapping = self._mapping()
+        try:
+            return mapping[name]
+        except KeyError:
+            raise AttributeError(name) from None
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name == "_local":
+        if name.startswith("_"):
             object.__setattr__(self, name, value)
-        else:
-            setattr(self._local, name, value)
+            return
+        mapping = dict(self._mapping())
+        mapping[name] = value
+        self._replace(mapping)
 
     def __delattr__(self, name: str) -> None:
-        delattr(self._local, name)
+        mapping = dict(self._mapping())
+        try:
+            del mapping[name]
+        except KeyError:
+            raise AttributeError(name) from None
+        self._replace(mapping)
 
     def clear(self) -> None:
-        if hasattr(self._local, "__dict__"):
-            self._local.__dict__.clear()
+        self._replace({})
 
     def get(self, name: str, default: Any = None) -> Any:
-        return getattr(self._local, name, default)
+        return self._mapping().get(name, default)
 
     def set(self, name: str, value: Any) -> None:
-        setattr(self._local, name, value)
+        setattr(self, name, value)
 
     def has(self, name: str) -> bool:
-        return hasattr(self._local, name)
+        return name in self._mapping()
 
 
 class WorkerThread:
-    """Pool-aware thread/greenlet spawning. In the runtime, spawns greenlets on gevent pool."""
+    """OS thread wrapper (`threading.Thread` in the runtime and the SDK fallback)."""
 
     def __init__(
         self,
@@ -215,7 +239,7 @@ class WorkerThread:
 
 
 class WorkerExecutor:
-    """Pool-aware concurrent executor. In the runtime, uses gevent pool on gevent workers."""
+    """Concurrent executor (`ThreadPoolExecutor` in the runtime and the SDK fallback)."""
 
     def __init__(self, max_workers: Optional[int] = None) -> None:
         self.max_workers = max_workers
@@ -251,13 +275,18 @@ class WorkerExecutor:
             self._pool = None
 
 
+def run_blocking_io(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run a blocking callable. Runtime uses a thread on a command portal."""
+    return fn(*args, **kwargs)
+
+
 def run_async_safe(coro: Coroutine[Any, Any, Any]) -> Any:
     """
     Run an async coroutine from sync code in a pool-aware way.
 
-    In the runtime (gevent/fork/threads), uses the appropriate strategy so async
-    code (e.g. httpx, Playwright) works correctly. In the SDK fallback, uses
-    asyncio.run() or a thread with a new loop if one is already running.
+    In the runtime and the SDK fallback, runs the coroutine on this thread when
+    no loop is running, or on a worker thread with a new loop if one is already
+    running (Taskiq worker).
 
     Usage:
         async def fetch():
@@ -301,4 +330,5 @@ __all__ = [
     "WorkerExecutor",
     "worker_sleep",
     "run_async_safe",
+    "run_blocking_io",
 ]

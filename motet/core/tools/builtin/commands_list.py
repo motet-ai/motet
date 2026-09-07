@@ -197,7 +197,7 @@ def _extract_example_data(data_class: Any) -> Dict[str, Any]:
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """
-    List available command types (synchronous for Celery workers - ADR-0033).
+    List available command types (synchronous for Taskiq workers).
 
     Queries command_type_registry to retrieve all registered command types
     with their metadata, schemas, and example data structures.

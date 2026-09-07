@@ -17,7 +17,7 @@ Dependencies:
     - MotetMCPProxy: Bridges Motet Streams ↔ MCP server stdio
     - MotetMCPStreamBridge: Handles Redis Streams operations
     - MCPInstanceManager: Manages MCP server proxy instances
-    - MotetMCPClient: Synchronous client for Celery workers
+    - MotetMCPClient: Synchronous client for Taskiq workers
 
 Usage:
     from motet.core.tools.mcp_motet import (

@@ -31,7 +31,7 @@ Usage:
 Notes:
     - The test skips when no embedding endpoint is configured or reachable.
     - The production-like HTTP test runs decorated command execution in-process
-      to keep orchestration deterministic without requiring Celery workers.
+      to keep orchestration deterministic without requiring Taskiq workers.
 """
 
 from __future__ import annotations

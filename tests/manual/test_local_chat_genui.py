@@ -17,7 +17,7 @@ Description:
 
     This is the hoisted topology from ADR-0105: the LocalInferenceManager runs as an
     independent process (optionally auto-started here) and the client connects over
-    Redis Streams keyed on a shared manager_id, fully decoupled from any Celery worker
+    Redis Streams keyed on a shared manager_id, fully decoupled from any Taskiq worker
     lifecycle. --warm-check demonstrates the architectural payoff: a brand-new client
     (simulating a restarted worker) hits the still-running manager's warm model cache.
 
@@ -57,7 +57,7 @@ from typing import List
 # manager_id is the shared Redis Streams routing prefix (ADR-0105 §R2). Client and
 # manager must agree on it. worker_id rides only as an observability field in the body.
 MANAGER_ID = os.environ.setdefault("MOTET_LOCAL_INFERENCE_MANAGER_ID", "local-inference-test")
-os.environ.setdefault("CELERY_WORKER_ID", "local-test")
+os.environ.setdefault("MOTET_WORKER_ID", "local-test")
 # Default the model directory to <repo>/models if the caller did not set it.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ.setdefault("MOTET_LOCAL_MODEL_DIR", os.path.join(_REPO_ROOT, "models"))
@@ -246,7 +246,7 @@ def main() -> int:
 
     _print_header("Local chat smoke test")
     print(f"manager_id         : {MANAGER_ID}")
-    print(f"worker_id          : {os.environ['CELERY_WORKER_ID']} (observability only)")
+    print(f"worker_id          : {os.environ['MOTET_WORKER_ID']} (observability only)")
     print(f"model dir          : {os.environ['MOTET_LOCAL_MODEL_DIR']}")
     print(f"models             : {', '.join(models)}")
 

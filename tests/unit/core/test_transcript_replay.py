@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-30
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for transcript replay ordering behavior.
@@ -759,6 +759,71 @@ def test_replay_stamps_spawn_children_on_history_item(monkeypatch: pytest.Monkey
     assert item["content"] == "here is the synthesis"
     assert item["spawn_children"] == pointers
     assert "spawn_children" not in transcript_replay.message_to_history_item(user, "2026-08-29T00:00:00Z")
+
+
+def test_parent_replay_skips_leaked_subagent_transcripts(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_passthrough_render(monkeypatch)
+    monkeypatch.setattr(
+        "motet.core.conversations.lineage.is_child_conversation_id",
+        lambda conversation_id, *, tenant_id=None: False,
+    )
+    memories = [
+        SimpleNamespace(
+            created_at=1.0,
+            metadata={
+                "sequence": 1,
+                "agent_id": "core.default",
+                "root_turn": True,
+                "items": [
+                    {"role": "user", "content": "browse both"},
+                    {"role": "assistant", "content": "here is the synthesis"},
+                ],
+            },
+        ),
+        SimpleNamespace(
+            created_at=2.0,
+            metadata={
+                "sequence": 2,
+                "agent_id": "core.subagent",
+                "items": [
+                    {"role": "user", "content": "read cnn"},
+                    {"role": "assistant", "content": "cnn summary"},
+                ],
+            },
+        ),
+    ]
+    motet = _fake_motet(memories)
+    motet.tenant_id = "tenant-1"
+    out = transcript_replay.get_conversation_history_from_transcripts(motet, "parent-conv")
+    msgs = [m for _, m in out]
+    assert [m.role for m in msgs] == ["user", "assistant"]
+    assert [m.content for m in msgs] == ["browse both", "here is the synthesis"]
+
+
+def test_isolated_child_replay_keeps_subagent_transcripts(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_passthrough_render(monkeypatch)
+    monkeypatch.setattr(
+        "motet.core.conversations.lineage.is_child_conversation_id",
+        lambda conversation_id, *, tenant_id=None: True,
+    )
+    memories = [
+        SimpleNamespace(
+            created_at=1.0,
+            metadata={
+                "sequence": 1,
+                "agent_id": "core.subagent",
+                "items": [
+                    {"role": "user", "content": "read cnn"},
+                    {"role": "assistant", "content": "cnn summary"},
+                ],
+            },
+        ),
+    ]
+    motet = _fake_motet(memories)
+    motet.tenant_id = "tenant-1"
+    out = transcript_replay.get_conversation_history_from_transcripts(motet, "iso-child")
+    msgs = [m for _, m in out]
+    assert [m.content for m in msgs] == ["read cnn", "cnn summary"]
 
 
 def test_to_turn_messages_strips_display_spawn_children() -> None:

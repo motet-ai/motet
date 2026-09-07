@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Chat Completions API** (`/v1/chat/completions`)
@@ -22,7 +22,8 @@ Description:
     sets ``prompt_cache_key`` from ``conversation_id`` (complete + stream).
 
 Dependencies:
-    - openai: OpenAI Python SDK (sync)
+    - openai: official AsyncOpenAI client; await_sdk bridges to sync adapter methods
+    - motet.core.models.adapters.async_sdk: await official async SDK calls on the Taskiq loop
     - motet.core.resilience: circuit breaker integration
     - motet.core.observability: tracing + metrics
     - motet.core.types: canonical protocol models (LLMRequest/LLMResponse, stream events, stop reasons)
@@ -75,6 +76,7 @@ from ....observability.metrics import observe_model_latency, increment_model_err
 from ....observability.tracing import get_tracer
 from ....config import Config
 from ....resilience import get_breaker_configured
+from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
 from ..base import CapabilityDescriptor
 from ..prompt_caching import apply_prompt_cache_key
 from ...registry import get_model_spec
@@ -317,17 +319,11 @@ def _format_messages_for_openai(
 
 
 def _build_openai_client(credentials: Optional[Dict[str, Any]]) -> Any:
-    try:
-        from openai import OpenAI
-    except Exception as exc:
-        raise RuntimeError("openai package not available") from exc
-
     creds = credentials or {}
-    api_key = creds.get("openai_api_key") or creds.get("api_key")
-    base_url = creds.get("base_url")
-    if base_url:
-        return OpenAI(api_key=api_key, base_url=base_url)
-    return OpenAI(api_key=api_key)
+    return build_async_openai(
+        api_key=creds.get("openai_api_key") or creds.get("api_key"),
+        base_url=creds.get("base_url"),
+    )
 
 
 @dataclass
@@ -438,7 +434,7 @@ class OpenAIChatCompletionsAdapter:
                             )
                         # ADR-0124: prompt_cache_key when enabled + capable.
                         apply_prompt_cache_key(params, request, provider=self.provider)
-                        return client.chat.completions.create(**params)
+                        return await_sdk(client.chat.completions.create(**params))
 
                     result = br.call(_call)
 
@@ -632,14 +628,14 @@ class OpenAIChatCompletionsAdapter:
                 # ADR-0064 R9: Enable usage reporting in stream
                 stream_params["stream_options"] = {"include_usage": True}
 
-                stream = client.chat.completions.create(**stream_params)
+                stream = await_sdk(client.chat.completions.create(**stream_params))
 
                 # ADR-0064 R9: Track usage from streaming chunks
                 final_usage: Optional[LLMUsage] = None
                 # ADR-0064 R10: Accumulate reasoning (if model returns it)
                 reasoning_chunks: List[str] = []
 
-                for event in stream:
+                for event in iter_sdk_stream(stream):
                     # With stream_options.include_usage=True, final chunk may have usage but empty choices
                     choice = None
                     if getattr(event, "choices", None) and len(event.choices) > 0:

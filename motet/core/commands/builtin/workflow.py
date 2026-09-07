@@ -105,7 +105,7 @@ logger = structlog.get_logger(__name__)
 @motet.command(
     description="Start and run a workflow by id with inputs: multi-step command graph execution with parallelism and templating.",
     # Parent workflow can run for a long time (e.g. app-builder implement_cycle
-    # with foreach agent_turn chunks). Celery's global task_time_limit is overridden
+    # with foreach agent_turn chunks). The default worker time limit is overridden
     # per send_task from this value (see WorkerCommunicator).
     timeout_seconds=7200
     # No required_capabilities - can run on ANY worker (ADR-0049)

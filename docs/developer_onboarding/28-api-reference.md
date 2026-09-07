@@ -59,8 +59,8 @@ motet.conversations.get("conv-id")
 motet.conversations.register("conv-id", title="My Chat")
 
 # Vault, Redis, Event Bus (direct access)
-motet.vault.get_api_key("openai", motet.distributed_context)
-motet.redis
+motet.vault.get_credential("openai_api_key")
+motet.redis          # portal-aware: ordinary redis-py calls, safe on the worker loop
 motet.event_bus
 ```
 
@@ -332,7 +332,8 @@ Artifacts store large/binary payloads (user uploads, tool outputs) outside conve
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/v1/artifacts` | List artifacts (query: `kind`, `conversation_id`, `limit`, `offset`) |
+| GET | `/api/v1/artifacts` | List artifacts (query: `kind`, `conversation_id`, `q` contains match, `limit`, `offset`) |
+| GET | `/api/v1/artifacts/search` | Semantic search over indexed chunks (`q`, `top_k`, optional `conversation_id`, `artifact_tags`, `scope`) |
 | POST | `/api/v1/artifacts` | Upload file; body: multipart form; returns `artifact_id`, `filename`, `content_type`, `bytes`, `kind` |
 | GET | `/api/v1/artifacts/indexing-status` | Bulk preparation/indexing status: repeat query param `artifact_id` (max 80); returns per-strategy chunk counts, prep state, index health, and eligibility |
 | GET | `/api/v1/artifacts/{id}/metadata` | Get artifact metadata |
@@ -451,7 +452,7 @@ All REST APIs use the prefix `/api/v1/{resource}` and shared authentication (see
 | `/api/v1/commands` | Execute commands, list deployments, command status/history |
 | `/api/v1/chat` | Chat (POST with SSE streaming), WebSocket (`/ws`). See Chat API section above. |
 | `/api/v1/conversations` | List (GET), get (GET /:id), rename (PATCH /:id), clear (POST /:id/clear), delete (DELETE /:id) |
-| `/api/v1/artifacts` | List, upload, bulk indexing status, metadata/tag patching, download, preview, reindex/task status, preparation strategies/plan, indexing policy, delete |
+| `/api/v1/artifacts` | List (optional `q` contains match), semantic `/search`, upload, bulk indexing status, metadata/tag patching, download, preview, reindex/task status, preparation strategies/plan, indexing policy, delete |
 | `/api/v1/memories` | Store, browse, recall, tag, forget, consolidate memories |
 | `/api/v1/tools` | List tools, MCP discover, plugin load |
 | `/api/v1/mcp` | Per-service MCP health and control (ops **MCP Servers** page) |
@@ -696,20 +697,13 @@ The vault stores credentials (API keys, tokens) with encryption and tenant isola
 ```python
 from motet.core.security.vault_service import CredentialType
 
-# The vault derives tenant and principal from the command context
-context = motet.distributed_context
-
 # Get a credential (decrypted on read); returns None when absent
-credential = motet.vault.get_credential("openai_api_key", context)
-
-# Convenience for the common provider-key case
-api_key = motet.vault.get_api_key("openai", context)
+credential = motet.vault.get_credential("openai_api_key")
 
 # Store a credential (encrypted at rest, scoped to this tenant/principal)
 motet.vault.store_credential(
     credential_key="openai_api_key",
     credential_data={"api_key": "sk-secret-xyz"},
-    context=context,
     credential_type=CredentialType.API_KEY,
 )
 ```

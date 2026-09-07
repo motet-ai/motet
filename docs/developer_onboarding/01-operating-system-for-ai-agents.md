@@ -9,7 +9,7 @@ Think of Motet the way you think of an OS for agent workloads:
 | OS idea | In Motet |
 |---|---|
 | Processes / syscalls | **Commands** (`@motet.command`) |
-| Scheduler | **Workers** (Celery, capability routing) |
+| Scheduler | **Workers** (Taskiq, capability routing) |
 | Devices / I/O | **Tools** and **MCP** (manager process + stream proxy) |
 | Filesystem | **Memory**, **artifacts**, and **artifact RAG** (opt-in retrieval into the turn) |
 | Users | **Principal** and **tenant** context |
@@ -18,7 +18,7 @@ Think of Motet the way you think of an OS for agent workloads:
 | Cron / daemons | **Scheduled commands** and `motet.dispatch` (work off the chat turn) |
 | Included shell | **Chat Explorer** (`/chat-explorer/`) and **Manage** (`/manage/`) |
 
-Work runs as **distributed commands** on Celery workers:
+Work runs as **distributed commands** on Taskiq workers:
 
 - An **agent turn** is an LLM loop on the agent worker
 - **Model calls, tool calls, and workflows** are commands that may run on other workers
@@ -34,7 +34,7 @@ A typical compose stack is API + workers + Redis/Valkey + Postgres + identity (K
 A command is a typed unit of work (`@motet.command`, Pydantic input, `MotetContext`). Tools, memory, model inference, and deploy are commands. The agentic **loop** stays on one worker and dispatches those children.
 
 ### Workers
-Workers dequeue Celery tasks. They stay relatively thin because MCP servers are not embedded in each process. **Datacenter workers** sit next to the API. **Device (edge) workers** run on a machine you register (`motet-cli device`) for host-local tools. See [Worker System & Routing](./08-worker-system-routing.md#datacenter-workers-and-device-workers).
+Workers dequeue Taskiq tasks. They stay relatively thin because MCP servers are not embedded in each process. **Datacenter workers** sit next to the API. **Device (edge) workers** run on a machine you register (`motet-cli device`) for host-local tools. See [Worker System & Routing](./08-worker-system-routing.md#datacenter-workers-and-device-workers).
 
 ### MotetContext
 Injected into every command. Tools, memory, vault, models, agents, workflows, conversations, and `motet.do` / `motet.join` / `motet.apply` live here.

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-02
 
 Description:
     Read-only admin tools used by the Motet Admin Persona.
@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, cast
 from pydantic import BaseModel, Field
 
 from ..protocol import err, ok
-from ..registry import ToolRegistry, get_runtime_stack
+from ..registry import ToolRegistry, get_runtime_stack, get_tool_execution_context
 
 
 def _runtime_context() -> Dict[str, Any]:
@@ -46,7 +46,11 @@ def _runtime_context() -> Dict[str, Any]:
         ),
     )
     roles = list(getattr(principal, "roles", []) or [])
-    role_hint = getattr(stack, "_role", None) if stack else None
+    ctx = get_tool_execution_context()
+    for role in ctx.get("principal_roles") or []:
+        if isinstance(role, str) and role:
+            roles.append(role)
+    role_hint = ctx.get("role")
     if isinstance(role_hint, str) and role_hint:
         roles.append(role_hint)
     return {

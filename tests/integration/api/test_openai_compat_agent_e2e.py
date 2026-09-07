@@ -63,7 +63,7 @@ class NestedInProcessInvoker:
     Nested ``motet.do`` / ``motet.join`` resolve the invoker via
     ``get_distributed_invoker()``, which falls back to the patched
     ``global_invoker.execute_command``. Gather and dispatch children run
-    in-process so the suite does not wait on Celery completion events.
+    in-process so the suite does not wait on worker completion events.
     """
 
     def __init__(self, redis_client: Any) -> None:

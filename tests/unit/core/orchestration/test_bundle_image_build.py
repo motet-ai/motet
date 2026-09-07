@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-08-31
 
 ADR-0100 §"Deployer build orchestration" — unit tests for
 ``motet.core.bundles.bundle_image_build``.
@@ -34,6 +34,7 @@ backend ↔ subprocess seam is also exercised by the few tests that use the real
 
 from __future__ import annotations
 
+import os
 import stat
 import textwrap
 from dataclasses import dataclass
@@ -98,9 +99,10 @@ class _FakeBackend:
 
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strip the deployer-build env vars between tests so a leaked
-    MOTET_DEPLOYER_BUILD_REGISTRY from the developer's shell doesn't make
-    the disabled/skip tests pass for the wrong reason."""
+    """Strip deployer-build and image-stack env between tests so a leaked
+    MOTET_DEPLOYER_BUILD_REGISTRY or MOTET_IMAGE_STACK_PYTHON_OFFICE from
+    the developer's shell / test-runner .env does not change skip or
+    unpinned-stack behavior."""
     for key in (
         "MOTET_DEPLOYER_BUILD_ENABLED",
         "MOTET_DEPLOYER_BUILD_REGISTRY",
@@ -109,6 +111,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MOTET_DEPLOYER_PUSH_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if key.startswith("MOTET_IMAGE_STACK_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 # ---------------------------------------------------------------------------

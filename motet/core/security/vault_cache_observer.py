@@ -132,21 +132,13 @@ class VaultCacheObserver(Observer):
             # These match the patterns used in oauth_manager.py (ADR-0058 format)
             keys_to_clear = _get_oauth_tokens_key_candidates(service_id, tenant_id, motet_id, principal_id)
             
-            # Clear each potential cache key
+            # Clear each potential cache key for the principal (and the
+            # no-principal variant); eviction covers all tenant/motet variants.
             cleared_count = 0
             for credential_key in keys_to_clear:
-                # Build cache keys for both with and without principal_id prefix
-                cache_keys_to_try = [
-                    vault_client._make_cache_key(principal_id or "", credential_key),
-                    vault_client._make_cache_key("", credential_key),
-                ]
-                
-                for cache_key in cache_keys_to_try:
-                    if cache_key in vault_client._local_cache:
-                        del vault_client._local_cache[cache_key]
-                        cleared_count += 1
-                    if cache_key in vault_client._cache_timestamps:
-                        del vault_client._cache_timestamps[cache_key]
+                cleared_count += vault_client._evict_credential_entries(
+                    credential_key, principal_ids=[principal_id or "", ""]
+                )
             
             if cleared_count > 0:
                 logger.info(

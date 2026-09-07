@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-03
 
 Description:
     Vector store for discovering functions for native LLM function calling.
@@ -149,13 +149,29 @@ class _ValkeyVectorRetriever:
         self._embedder = None
         self._ensure_index()
 
+    def _portal_execute(self, *command: Any) -> Any:
+        return self._portal_call(
+            lambda client, cmd=command: client.execute_command(*cmd)
+        )
+
+    def _portal_call(self, op: Any) -> Any:
+        """Run one client operation portal-aware (async client on a command portal)."""
+        from ..distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            op,
+            client_id="function_discovery_valkey",
+            binary=False,
+            sync_client=self._redis,
+        )
+
     def _ensure_index(self) -> None:
         try:
-            self._redis.execute_command("FT.INFO", self._index_name)
+            self._portal_execute("FT.INFO", self._index_name)
             return
         except Exception:
             pass  # index check best-effort; fall through to create
-        self._redis.execute_command(
+        self._portal_execute(
             "FT.CREATE",
             self._index_name,
             "ON",
@@ -232,20 +248,18 @@ class _ValkeyVectorRetriever:
         for idx, doc_id in enumerate(doc_ids):
             key = f"{self._key_prefix}{doc_id}"
             vector_bytes = self._to_float32_bytes(embeddings[idx])
-            self._redis.hset(
-                key,
-                mapping={
-                    "doc_id": str(doc_id),
-                    "content": str(documents[idx]),
-                    "embedding": vector_bytes,
-                },
-            )
+            mapping = {
+                "doc_id": str(doc_id),
+                "content": str(documents[idx]),
+                "embedding": vector_bytes,
+            }
+            self._portal_call(lambda c, k=key, mp=mapping: c.hset(k, mapping=mp))
 
     def remove_documents_batch(self, doc_ids: List[str]) -> None:
         if not doc_ids:
             return
         keys = [f"{self._key_prefix}{doc_id}" for doc_id in doc_ids]
-        self._redis.delete(*keys)
+        self._portal_call(lambda c: c.delete(*keys))
 
     def clear_all(self) -> None:
         """
@@ -260,7 +274,7 @@ class _ValkeyVectorRetriever:
         looking healthy. Dropping the index first discards that pending work.
         """
         try:
-            self._redis.execute_command("FT.DROPINDEX", self._index_name)
+            self._portal_execute("FT.DROPINDEX", self._index_name)
         except Exception as e:
             # Absent index is the expected case on first run; anything else is
             # still non-fatal because _ensure_index recreates below.
@@ -273,13 +287,15 @@ class _ValkeyVectorRetriever:
         cursor = 0
         keys: List[str] = []
         while True:
-            cursor, batch = self._redis.scan(cursor=cursor, match=f"{self._key_prefix}*", count=500)
+            cursor, batch = self._portal_call(
+                lambda c, cur=cursor: c.scan(cursor=cur, match=f"{self._key_prefix}*", count=500)
+            )
             if batch:
                 keys.extend(batch)
             if cursor == 0:
                 break
         if keys:
-            self._redis.delete(*keys)
+            self._portal_call(lambda c: c.delete(*keys))
 
         self._ensure_index()
 
@@ -298,7 +314,7 @@ class _ValkeyVectorRetriever:
         probe_values[0] = 1.0
         probe = self._to_float32_bytes(probe_values)
         try:
-            response = self._redis.execute_command(
+            response = self._portal_execute(
                 *self._build_knn_search_command(n_results=limit, vec_bytes=probe)
             )
         except Exception as e:
@@ -326,7 +342,7 @@ class _ValkeyVectorRetriever:
         query_vec = self._embed_text(query_texts[0])
         vec_bytes = self._to_float32_bytes(query_vec)
         command_args = self._build_knn_search_command(n_results=n_results, vec_bytes=vec_bytes)
-        resp = self._redis.execute_command(*command_args)
+        resp = self._portal_execute(*command_args)
 
         ids: List[str] = []
         distances: List[float] = []
@@ -367,11 +383,15 @@ class _ValkeyVectorRetriever:
             embedding_list = embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
             return [float(value) for value in embedding_list]
 
+        from ..utils.async_helpers import run_blocking_io
+
         if self._embedder is None:
             from sentence_transformers import SentenceTransformer  # type: ignore
 
-            self._embedder = SentenceTransformer(self._embedding_model)
-        embedding = self._embedder.encode([text], convert_to_numpy=True)[0].tolist()
+            self._embedder = run_blocking_io(SentenceTransformer, self._embedding_model)
+        embedding = run_blocking_io(
+            self._embedder.encode, [text], convert_to_numpy=True
+        )[0].tolist()
         return [float(value) for value in embedding]
 
 
@@ -653,6 +673,11 @@ class FunctionDiscoveryVectorStore:
 
     def _read_shared_manifest(self) -> Optional[Dict[str, Any]]:
         """Fetch the manifest published in Redis, or None when absent/unavailable."""
+        from ..utils.async_helpers import run_blocking_io
+
+        return run_blocking_io(self._read_shared_manifest_blocking)
+
+    def _read_shared_manifest_blocking(self) -> Optional[Dict[str, Any]]:
         redis_client = getattr(self, "_valkey_redis", None)
         key = getattr(self, "_shared_manifest_key", None)
         if redis_client is None or not key:
@@ -757,7 +782,16 @@ class FunctionDiscoveryVectorStore:
         WATCH/MULTI and retry on contention rather than clobbering a concurrent
         publisher. The merged result is adopted locally as well, which is how a
         worker comes to rank tools that only other workers registered.
+
+        The WATCH/MULTI shape has no direct async-client twin, so the whole
+        publish runs via run_blocking_io (asyncio.to_thread on a command
+        portal; inline otherwise).
         """
+        from ..utils.async_helpers import run_blocking_io
+
+        run_blocking_io(self._publish_shared_manifest_blocking, authoritative=authoritative)
+
+    def _publish_shared_manifest_blocking(self, *, authoritative: bool) -> None:
         redis_client = getattr(self, "_valkey_redis", None)
         key = getattr(self, "_shared_manifest_key", None)
         if redis_client is None or not key:

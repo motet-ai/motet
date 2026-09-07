@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-02
 
 Description:
     Redis Command Data Manager for the Motet distributed framework.
@@ -30,6 +30,8 @@ Notes:
       omitted. A logical-only HGETALL leaves status at executing.
     - ``cmd:outcome.result`` may be ``{_redis_result_key:...}`` for large
       children; hydrate happens on retrieve, not at each waiter.
+    - Outcome GET uses the async binary client on a command portal so
+      parallel hydrates overlap on the Taskiq loop.
 """
 
 
@@ -46,7 +48,10 @@ from redis import Redis
 
 from motet.core.commands.distributed_types import AGENTIC_LOOP_ITERATION_META_KEY
 
-from .redis_manager import get_sync_binary_redis_client, get_redis_manager
+from .redis_manager import (
+    get_sync_binary_redis_client,
+    get_redis_manager,
+)
 from .tenant_keys import decode_redis_id, tenant_key
 from ..security.encryption_service import get_encryption_service, EncryptionError
 from ..security.aad_helpers import compute_command_data_aad, compute_command_result_aad
@@ -176,8 +181,16 @@ class RedisCommandDataManager:
             if logical.startswith(prefix):
                 logical = logical[len(prefix) :]
             candidates = (tenant_key(tid, logical),)
+
+        from motet.core.distributed.redis_manager import portal_redis_call
+
         for candidate in candidates:
-            data = self.redis.get(candidate)
+            data = portal_redis_call(
+                lambda c, k=candidate: c.get(k),
+                client_id="command_data_manager",
+                binary=True,
+                sync_client=self.redis,
+            )
             if data:
                 return cast(bytes, data), candidate
         return None, key

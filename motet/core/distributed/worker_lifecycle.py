@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Worker lifecycle management for the Motet distributed framework.
@@ -66,7 +66,6 @@ class TerminationMethod(Enum):
     """Methods for terminating workers"""
     GRACEFUL_SHUTDOWN = "graceful_shutdown"  # SIGTERM, allow cleanup
     FORCED_KILL = "forced_kill"              # SIGKILL, immediate termination
-    CELERY_REVOKE = "celery_revoke"          # Revoke all tasks and shutdown
     DOCKER_RESTART = "docker_restart"        # Restart Docker container
 
 
@@ -208,8 +207,6 @@ class WorkerLifecycleService:
                 result = self._graceful_shutdown(worker_id, timeout_seconds)
             elif method == TerminationMethod.FORCED_KILL:
                 result = self._forced_kill(worker_id)
-            elif method == TerminationMethod.CELERY_REVOKE:
-                result = self._celery_revoke(worker_id)
             elif method == TerminationMethod.DOCKER_RESTART:
                 result = self._docker_restart(worker_id)
             else:
@@ -460,16 +457,6 @@ class WorkerLifecycleService:
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def _celery_revoke(self, worker_id: str) -> Dict[str, Any]:
-        """Revoke all tasks and shutdown worker via Celery"""
-        try:
-            # This would require Celery app access
-            # For now, return placeholder
-            return {'success': False, 'error': 'Celery revoke not implemented yet'}
-            
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-    
     def _docker_restart(self, worker_id: str) -> Dict[str, Any]:
         """Restart worker via backend (used by terminate_worker for DOCKER_RESTART)."""
         readiness_service = get_readiness_service()
@@ -569,7 +556,7 @@ class WorkerLifecycleService:
     
     def _count_stuck_tasks(self, worker_id: str) -> int:
         """Count tasks that have been running too long"""
-        # This would check Celery active tasks
+        # This would check worker active commands
         # For now, return placeholder
         return 0
     

@@ -58,7 +58,7 @@ class DistributedCommandResponseMixin:
 
         Resolution order:
         1. Value set on the command during ``_do_execute`` (e.g. gather/dispatch/map).
-        2. Celery ``get_worker_context()`` dict (decorated commands and normal tasks).
+        2. Worker ``get_worker_context()`` dict (decorated commands and normal tasks).
         3. ``get_worker_id()`` from env/hostname (always defined in worker processes).
 
         Returns:

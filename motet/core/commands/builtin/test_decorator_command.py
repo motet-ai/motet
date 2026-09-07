@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-09-04
 
 Description:
     Test command demonstrating decorator pattern in the Motet distributed framework.
@@ -55,6 +55,7 @@ class TestDecoratorData(BaseCommandData):
     message: str = Field(default="Hello from decorator!", description="Test message to echo")
     count: int = Field(default=1, ge=1, le=10, description="Number of times to repeat message")
     test_motet_call: bool = Field(default=False, description="Test motet.do() nested composition")
+    delay_seconds: float = Field(default=0.0, ge=0.0, le=60.0, description="Optional sleep before returning (latency/durability scenarios)")
 
 
 @motet.command(
@@ -67,7 +68,7 @@ def test_decorator_command(data: TestDecoratorData) -> Dict[str, Any]:
     This command validates:
     - Decorator properly registers command
     - MotetContext is correctly initialized
-    - Command executes in Celery worker
+    - Command executes in a Taskiq worker
     - Task hierarchy tracking works
     - ADR-0029 response formatting works
     
@@ -90,6 +91,11 @@ def test_decorator_command(data: TestDecoratorData) -> Dict[str, Any]:
         }
     """
     motet = get_motet_context()
+
+    if data.delay_seconds > 0:
+        from motet.core.workers.concurrency_primitives import worker_sleep
+
+        worker_sleep(data.delay_seconds)
     
     # Build repeated message
     repeated_message = " ".join([data.message] * data.count)

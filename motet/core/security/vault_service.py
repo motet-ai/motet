@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-03
 
 Description:
     Vault Service for the Motet distributed framework.
@@ -48,6 +48,9 @@ Notes:
       Store and delete update that SET. Backfill leftovers with
       ``scripts/backfill_valkey_vault_index.py``.
     - Store and delete SCAN cache hashes for that credential id (not KEYS).
+    - Portal-aware Redis: single-key ops go through the
+      ``get_portal_redis_client`` facade (async client awaited on a command
+      portal, sync client off it); SCAN walks run via ``run_blocking_io``.
     - Retrieve updates metadata access fields and ``vault:audit`` lists.
 """
 
@@ -67,10 +70,12 @@ import base64
 import structlog
 
 from ..distributed.redis_manager import (
+    get_portal_redis_client,
     get_sync_redis_client,
     store_structured_data_sync, retrieve_structured_data_sync,
     create_distributed_lock, acquire_distributed_lock_sync,
 )
+from ..utils.async_helpers import run_blocking_io
 from ..distributed.tenant_keys import (
     VAULT_INDEX_LOGICAL,
     delete_candidate_keys,
@@ -122,10 +127,14 @@ def _register_lock_in_redis(lock_key: str) -> None:
         lock_key: The lock key to register (e.g., "lock:vault:store:credential_id")
     """
     try:
-        sync_client = get_sync_redis_client("vault_service")
-        sync_client.sadd(_ACTIVE_LOCKS_SET_KEY, lock_key)
+        client = get_portal_redis_client(
+            "vault_service", sync_client=get_sync_redis_client("vault_service")
+        )
+        pipe = client.pipeline()
+        pipe.sadd(_ACTIVE_LOCKS_SET_KEY, lock_key)
         # Set TTL on the set itself (refresh on each add)
-        sync_client.expire(_ACTIVE_LOCKS_SET_KEY, _ACTIVE_LOCKS_SET_TTL)
+        pipe.expire(_ACTIVE_LOCKS_SET_KEY, _ACTIVE_LOCKS_SET_TTL)
+        pipe.execute()
     except Exception as e:
         logger.warning("Failed to register lock in Redis",
                       lock_key=lock_key,
@@ -139,8 +148,10 @@ def _unregister_lock_from_redis(lock_key: str) -> None:
         lock_key: The lock key to unregister
     """
     try:
-        sync_client = get_sync_redis_client("vault_service")
-        sync_client.srem(_ACTIVE_LOCKS_SET_KEY, lock_key)
+        client = get_portal_redis_client(
+            "vault_service", sync_client=get_sync_redis_client("vault_service")
+        )
+        client.srem(_ACTIVE_LOCKS_SET_KEY, lock_key)
     except Exception as e:
         logger.warning("Failed to unregister lock from Redis",
                       lock_key=lock_key,
@@ -265,7 +276,7 @@ try:
     signal.signal(signal.SIGINT, _vault_signal_handler)
 except ValueError:
     # Signal handlers can only be registered in the main thread
-    # This is expected in Celery worker processes
+    # This is expected in Taskiq worker processes
     pass
 
 
@@ -421,6 +432,11 @@ class DistributedVaultService:
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
         self.sync_redis_client = get_sync_redis_client("vault_service")
+        # Portal-aware facade pinned to the local sync client: awaits the async
+        # client on a command portal, delegates to sync_redis_client off it.
+        self.redis = get_portal_redis_client(
+            "vault_service", sync_client=self.sync_redis_client
+        )
         self.encryption = VaultEncryption()
         self._cache_ttl = 300  # 5 minutes default cache TTL
         self._lock_ttl = 30    # 30 seconds for distributed locks
@@ -462,7 +478,7 @@ class DistributedVaultService:
         return logical
 
     def _locator_tenant(self, credential_id: str) -> Optional[str]:
-        raw = self.sync_redis_client.get(self._locate_key(credential_id))
+        raw = self.redis.get(self._locate_key(credential_id))
         if isinstance(raw, (bytes, bytearray)):
             text = raw.decode("utf-8")
         elif isinstance(raw, str):
@@ -477,19 +493,19 @@ class DistributedVaultService:
     def _write_locate(self, credential_id: str, tenant_id: Optional[str]) -> None:
         if not is_usable_tenant_id(tenant_id):
             return
-        self.sync_redis_client.set(self._locate_key(credential_id), str(tenant_id).strip())
+        self.redis.set(self._locate_key(credential_id), str(tenant_id).strip())
 
     def _index_add(self, credential_id: str, tenant_id: Optional[str]) -> None:
         cid = (credential_id or "").strip()
         if not cid:
             return
-        self.sync_redis_client.sadd(vault_index_key(tenant_id), cid)
+        self.redis.sadd(vault_index_key(tenant_id), cid)
 
     def _index_remove(self, credential_id: str, tenant_id: Optional[str]) -> None:
         cid = (credential_id or "").strip()
         if not cid:
             return
-        self.sync_redis_client.srem(vault_index_key(tenant_id), cid)
+        self.redis.srem(vault_index_key(tenant_id), cid)
 
     def _decode_member(self, raw: Any) -> str:
         if isinstance(raw, (bytes, bytearray)):
@@ -497,24 +513,32 @@ class DistributedVaultService:
         return str(raw)
 
     def _smembers_ids(self, index_key: str) -> List[str]:
-        raw = self.sync_redis_client.smembers(index_key) or []
+        raw = self.redis.smembers(index_key) or []
         return [m for m in (self._decode_member(item) for item in raw) if m]
 
     def _scan_index_keys(self) -> List[str]:
-        """Index SET keys only (one per tenant plus platform). SCAN, not KEYS."""
-        seen: set[str] = set()
-        out: List[str] = []
-        suffix = f":{VAULT_INDEX_LOGICAL}"
-        for pattern in (f"*:{VAULT_INDEX_LOGICAL}", VAULT_INDEX_LOGICAL):
-            for raw in self.sync_redis_client.scan_iter(match=pattern, count=100) or []:
-                key = self._decode_member(raw)
-                if key != VAULT_INDEX_LOGICAL and not key.endswith(suffix):
-                    continue
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(key)
-        return out
+        """Index SET keys only (one per tenant plus platform). SCAN, not KEYS.
+
+        The SCAN iterator holds the sync client across round trips, so the
+        whole walk runs via ``run_blocking_io`` (thread offload on a portal).
+        """
+
+        def _scan_blocking() -> List[str]:
+            seen: set[str] = set()
+            out: List[str] = []
+            suffix = f":{VAULT_INDEX_LOGICAL}"
+            for pattern in (f"*:{VAULT_INDEX_LOGICAL}", VAULT_INDEX_LOGICAL):
+                for raw in self.sync_redis_client.scan_iter(match=pattern, count=100) or []:
+                    key = self._decode_member(raw)
+                    if key != VAULT_INDEX_LOGICAL and not key.endswith(suffix):
+                        continue
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(key)
+            return out
+
+        return run_blocking_io(_scan_blocking)
 
     def _tenant_from_index_key(self, index_key: str) -> Optional[str]:
         if index_key in (VAULT_INDEX_LOGICAL, product_key(VAULT_INDEX_LOGICAL)):
@@ -556,7 +580,7 @@ class DistributedVaultService:
     def _resolve_vault_key(self, logical: str, tenant_id: Optional[str] = None) -> str:
         product = product_key(logical)
         if is_platform_vault_logical_key(logical) or is_platform_vault_logical_key(product):
-            found = first_existing_key(self.sync_redis_client, product)
+            found = first_existing_key(self.redis, product)
             return found or product
 
         ordered: List[str] = []
@@ -573,7 +597,7 @@ class DistributedVaultService:
                 continue
             seen.add(key)
             unique.append(key)
-        found = first_existing_key(self.sync_redis_client, unique)
+        found = first_existing_key(self.redis, unique)
         if found:
             return found
         if is_usable_tenant_id(located):
@@ -605,31 +629,39 @@ class DistributedVaultService:
         return self._scoped_vault_key(f"{self.audit_prefix}:{credential_id}", tenant_id)
 
     def _clear_credential_cache(self, credential_id: str) -> int:
-        """Delete cache hashes for *credential_id* (legacy and tenant-prefixed)."""
-        cache_keys: List[Any] = []
-        seen: set[str] = set()
-        prefixes = (
-            self.cache_prefix,
-            product_key(self.cache_prefix),
-        )
-        seen_patterns: set[str] = set()
-        for prefix in prefixes:
-            for pattern in (
-                f"{prefix}:*:{credential_id}*",
-                f"*:{prefix}:*:{credential_id}*",
-            ):
-                if pattern in seen_patterns:
-                    continue
-                seen_patterns.add(pattern)
-                for raw in self.sync_redis_client.scan_iter(match=pattern, count=100) or []:
-                    key = self._decode_member(raw)
-                    if not key or key in seen:
+        """Delete cache hashes for *credential_id* (legacy and tenant-prefixed).
+
+        SCAN iteration plus the delete run together via ``run_blocking_io``
+        (thread offload on a portal; inline off it).
+        """
+
+        def _clear_blocking() -> int:
+            cache_keys: List[Any] = []
+            seen: set[str] = set()
+            prefixes = (
+                self.cache_prefix,
+                product_key(self.cache_prefix),
+            )
+            seen_patterns: set[str] = set()
+            for prefix in prefixes:
+                for pattern in (
+                    f"{prefix}:*:{credential_id}*",
+                    f"*:{prefix}:*:{credential_id}*",
+                ):
+                    if pattern in seen_patterns:
                         continue
-                    seen.add(key)
-                    cache_keys.append(raw)
-        if cache_keys:
-            self.sync_redis_client.delete(*cache_keys)
-        return len(cache_keys)
+                    seen_patterns.add(pattern)
+                    for raw in self.sync_redis_client.scan_iter(match=pattern, count=100) or []:
+                        key = self._decode_member(raw)
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
+                        cache_keys.append(raw)
+            if cache_keys:
+                self.sync_redis_client.delete(*cache_keys)
+            return len(cache_keys)
+
+        return run_blocking_io(_clear_blocking)
 
     def _get_envelope_provider(self):
         """Lazily initialize the envelope encryption provider to avoid circular imports."""
@@ -678,7 +710,7 @@ class DistributedVaultService:
                 {"_envelope": envelope},
                 format_type="hash",
             )
-            self.sync_redis_client.expire(cache_key, self._cache_ttl)
+            self.redis.expire(cache_key, self._cache_ttl)
         except Exception as exc:
             logger.error(
                 "vault_cache_encryption_failed",
@@ -692,7 +724,7 @@ class DistributedVaultService:
         envelope = cache_data.get("_envelope")
         if not envelope:
             logger.warning("vault_cache_missing_envelope", cache_key=cache_key)
-            self.sync_redis_client.delete(cache_key)
+            self.redis.delete(cache_key)
             return None
 
         try:
@@ -713,7 +745,7 @@ class DistributedVaultService:
                 cache_key=cache_key,
                 error=str(exc),
             )
-            self.sync_redis_client.delete(cache_key)
+            self.redis.delete(cache_key)
             return None
     
     def store_credential(
@@ -826,8 +858,8 @@ class DistributedVaultService:
                 if expires_at:
                     ttl_seconds = int((expires_at - datetime.utcnow()).total_seconds())
                     if ttl_seconds > 0:
-                        self.sync_redis_client.expire(self._make_credential_key(credential_id, tenant_id), ttl_seconds)
-                        self.sync_redis_client.expire(self._make_metadata_key(credential_id, tenant_id), ttl_seconds)
+                        self.redis.expire(self._make_credential_key(credential_id, tenant_id), ttl_seconds)
+                        self.redis.expire(self._make_metadata_key(credential_id, tenant_id), ttl_seconds)
                 
                 logger.info("Credential stored successfully",
                            credential_id=credential_id,
@@ -893,7 +925,7 @@ class DistributedVaultService:
                         expires_at = datetime.fromisoformat(expires_at_str)
                     if expires_at and datetime.utcnow() > expires_at:
                         try:
-                            self.sync_redis_client.delete(cache_key)
+                            self.redis.delete(cache_key)
                         except Exception:
                             pass
                         # Fall through to storage so we return a proper "expired" response
@@ -1128,8 +1160,10 @@ class DistributedVaultService:
             }
             
             audit_key = self._make_audit_key(request.credential_key)
-            self.sync_redis_client.lpush(audit_key, json.dumps(audit_entry))
-            self.sync_redis_client.expire(audit_key, 86400 * 30)  # Keep audit logs for 30 days
+            pipe = self.redis.pipeline()
+            pipe.lpush(audit_key, json.dumps(audit_entry))
+            pipe.expire(audit_key, 86400 * 30)  # Keep audit logs for 30 days
+            pipe.execute()
             
         except Exception as e:
             logger.error("Failed to update access tracking",
@@ -1246,19 +1280,19 @@ class DistributedVaultService:
                 # Delete credential data and metadata
                 stored_tenant = str(metadata_data.get("tenant_id") or "") or None
                 delete_candidate_keys(
-                    self.sync_redis_client,
+                    self.redis,
                     tenant_key(stored_tenant, self._make_credential_logical(credential_id))
                     if stored_tenant
                     else self._make_credential_logical(credential_id),
                 )
                 delete_candidate_keys(
-                    self.sync_redis_client,
+                    self.redis,
                     tenant_key(stored_tenant, self._make_metadata_logical(credential_id))
                     if stored_tenant
                     else self._make_metadata_logical(credential_id),
                 )
                 delete_candidate_keys(
-                    self.sync_redis_client,
+                    self.redis,
                     self._locate_key(credential_id),
                 )
                 index_tenant = stored_tenant if is_usable_tenant_id(stored_tenant) else None

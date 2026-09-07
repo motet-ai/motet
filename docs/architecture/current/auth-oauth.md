@@ -18,7 +18,7 @@ Reserved system principals live in `system_principals.py`.
 
 ## Tenant isolation
 
-Memory operations take **no tenant argument**. Scope is implicit from `MotetContext`. Missing `tenant_id` / `motet_id` / `principal_id` raises rather than falling back to a process default.
+Memory and `motet.vault` operations take **no tenant argument**. Scope is implicit from `MotetContext`. Missing `tenant_id` / `motet_id` / `principal_id` raises rather than falling back to a process default. A caller-supplied context on `motet.vault.get_credential` is a `TypeError`.
 
 Keys are namespaced `{tenant_id}:…`. On managed Redis, RBAC globs (`~{tenant_id}:*`) enforce that at the datastore.
 

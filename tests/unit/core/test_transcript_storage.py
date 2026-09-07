@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-30
+Last Modified: 2026-09-04
 
 Description:
     Verifies deterministic transcript sequence behavior and finalize storage path.
     Ensures pre-reserved transcript_sequence is honored, first-turn system-message
-    inclusion remains correct, empty tool_summaries are stored, and in-thread
-    rows do not ingest another agent's tool invocations.
+    inclusion remains correct, empty tool_summaries are stored, in-thread
+    rows do not ingest another agent's tool invocations, and a journal
+    re-entry still issues memory.store so the recorded do() hydrates.
 
 Dependencies:
     - pytest: test framework
@@ -200,6 +201,38 @@ def test_store_turn_transcript_duplicate_replay_is_noop(monkeypatch: pytest.Monk
 
     rows = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)
     assert len(rows) == 1
+
+
+def test_store_turn_transcript_replaying_still_calls_memory_store() -> None:
+    """Journal re-entry must issue do(memory_store) even after a committed row.
+
+    Spawn briefs write a transcript before the join wait. A duplicate-commit
+    short-circuit that skipped store() made the next composition call
+    (join:core.gather) mismatch the recorded memory_store.
+    """
+    store_calls: List[Dict[str, Any]] = []
+
+    class _CountingMemory(FakeMemory):
+        def store(self, **kwargs: Any) -> Dict[str, Any]:
+            store_calls.append(kwargs)
+            return super().store(**kwargs)
+
+    mem = _CountingMemory()
+    motet = _fake_motet(mem)
+    motet.replaying = True
+    motet.redis = FakeRedis()
+
+    result = transcript_storage.store_turn_transcript(
+        motet,
+        messages=[Message(role="user", content="hello")],
+        assistant_response="world",
+        transcript_sequence=1,
+    )
+
+    assert result.get("duplicate_replay") is True
+    assert len(store_calls) == 1
+    assert store_calls[0]["type"] == "conversation_transcript"
+    assert motet.redis._store == {}
 
 
 def test_store_turn_transcript_sequence_conflict_reports_error(monkeypatch: pytest.MonkeyPatch) -> None:

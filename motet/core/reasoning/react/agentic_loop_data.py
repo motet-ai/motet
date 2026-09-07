@@ -9,7 +9,7 @@ Last Modified: 2026-08-29
 
 Description:
     In-process loop state for the `agentic_loop` executor. A single Pydantic
-    data class (`AgenticLoopData`) captures the state needed for tool chaining and unified reasoning execution. Not a Celery command
+    data class (`AgenticLoopData`) captures the state needed for tool chaining and unified reasoning execution. Not a queued worker command
     payload (the loop runs inside ``agent_loop``); still registered so
     checkpoint / debug codecs can resolve the type name.
     Includes optional ``enable_prompt_caching`` override for agentic defaults and

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-04
 
 Description:
     Response-level freshness for tool observations, shaped like HTTP
@@ -279,12 +279,19 @@ def take_fresh_cache_hit(
     *,
     now: Optional[float] = None,
     executed_signatures: Optional[List[str]] = None,
+    ignore_ttl: bool = False,
 ) -> Optional[ObservationCacheEntry]:
     """Return the entry when *signature* is still fresh, else None.
 
     ``executed_signatures`` is the resume-safe gate: a client that summarized
     the transcript drops the prior observation, and we must not 304 a body
     that is no longer above (same rule as signature derivation).
+
+    ``ignore_ttl`` skips the wall-clock freshness check: presence in the cache
+    plus the ``executed_signatures`` gate decide alone. Resumable turn bodies
+    use this because both ``stored_at`` and the check time re-derive on journal
+    replay — a TTL decided by live wall clock can flip between slices and
+    change which tools execute, which fails the journal closed.
     """
     if not signature:
         return None
@@ -301,9 +308,10 @@ def take_fresh_cache_hit(
         )
     except Exception:
         return None
-    clock = time.time() if now is None else now
-    if not entry.cache_control.is_fresh(entry.stored_at, clock):
-        return None
+    if not ignore_ttl:
+        clock = time.time() if now is None else now
+        if not entry.cache_control.is_fresh(entry.stored_at, clock):
+            return None
     return entry
 
 

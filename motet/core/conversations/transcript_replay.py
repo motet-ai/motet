@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-30
+Last Modified: 2026-09-02
 
 Description:
     Helpers for replaying canonical conversation_transcript memories into
@@ -17,7 +17,9 @@ Description:
     message metadata for GET. Rail steps come from that row's stored
     ``tool_summaries`` (empty means this agent ran no tools). prepare_context
     strips these so the next model turn does not see them as content or extra
-    tool messages.
+    tool messages. Parent conversation GET skips ``core.subagent`` transcript
+    rows (spawn-child briefs/replies). Isolated-child GET keeps those rows.
+    Parentage comes from the lineage index, not the conversation id string.
 
     Before rendering, offloaded tool-call arguments are hydrated from
     ArtifactStore so provider replay receives unmodified valid JSON.
@@ -345,6 +347,13 @@ def get_conversation_history_from_transcripts(
     provider_name = str(provider_name)
 
     artifact_store = getattr(motet, "artifact_store", None)
+    from motet.core.agents import CORE_SUBAGENT_ID
+    from motet.core.conversations.lineage import is_child_conversation_id
+
+    viewing_isolated_child = is_child_conversation_id(
+        conversation_id,
+        tenant_id=str(getattr(motet, "tenant_id", None) or "").strip() or None,
+    )
 
     def _fetch_tool_arguments(artifact_id: str) -> Any:
         if artifact_store is None or not hasattr(artifact_store, "get"):
@@ -361,6 +370,11 @@ def get_conversation_history_from_transcripts(
         md = getattr(m, "metadata", {}) or {}
         raw_items = md.get("items")
         if not raw_items:
+            continue
+        if (
+            not viewing_isolated_child
+            and str(md.get("agent_id") or "").strip() == CORE_SUBAGENT_ID
+        ):
             continue
         try:
             items = deserialize_transcript_items(raw_items)

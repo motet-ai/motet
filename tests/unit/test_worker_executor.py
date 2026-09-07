@@ -4,14 +4,14 @@ Unit tests for WorkerExecutor (ADR-0033).
 Tests the pool-aware concurrent executor across all worker types.
 """
 
-import pytest
-import sys
 import time
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import patch
+
+import pytest
 
 
 # Test across all pool types
-@pytest.fixture(params=["fork", "threads", "eventlet", "gevent"])
+@pytest.fixture(params=["fork", "threads", "asyncio"])
 def pool_type(request):
     """Parameterized fixture for testing all pool types."""
     return request.param
@@ -55,29 +55,15 @@ def test_worker_executor_context_manager_fork():
             assert isinstance(pool._pool, ThreadPoolExecutor)
 
 
-def test_worker_executor_context_manager_eventlet():
-    """When eventlet is reported, WorkerExecutor falls back to ThreadPoolExecutor (eventlet deprecated)."""
+def test_worker_executor_context_manager_asyncio():
+    """WorkerExecutor uses ThreadPoolExecutor on the asyncio worker."""
     from motet.core.workers.concurrency_primitives import WorkerExecutor
     from concurrent.futures import ThreadPoolExecutor
 
-    with patch("motet.core.workers.concurrency_primitives.get_current_pool_type", return_value="eventlet"):
+    with patch("motet.core.workers.concurrency_primitives.get_current_pool_type", return_value="asyncio"):
         with WorkerExecutor(max_workers=10) as pool:
             assert pool._pool is not None
             assert isinstance(pool._pool, ThreadPoolExecutor)
-
-
-def test_worker_executor_context_manager_gevent():
-    """Test WorkerExecutor context manager with gevent pool."""
-    from motet.core.workers.concurrency_primitives import WorkerExecutor
-    
-    with patch("motet.core.workers.concurrency_primitives.get_current_pool_type", return_value="gevent"):
-        # Mock gevent.pool.Pool
-        mock_pool_class = MagicMock()
-        mock_gevent_pool_module = MagicMock(Pool=mock_pool_class)
-        with patch.dict(sys.modules, {"gevent": MagicMock(), "gevent.pool": mock_gevent_pool_module}):
-            with WorkerExecutor(max_workers=10) as pool:
-                assert pool._pool is not None
-                mock_pool_class.assert_called_once_with(size=10)
 
 
 def test_worker_executor_submit_threads():
@@ -170,47 +156,6 @@ def test_worker_executor_default_max_workers():
             assert future.result() == 42
 
 
-def test_greenlet_future_wrapper():
-    """Test _GreenletFuture wrapper functionality."""
-    from motet.core.workers.concurrency_primitives import _GreenletFuture
-    
-    # Mock greenlet
-    mock_greenlet = MagicMock()
-    mock_greenlet.get.return_value = 42
-    mock_greenlet.dead = False
-    
-    future = _GreenletFuture(mock_greenlet)
-    
-    # Test result()
-    assert future.result() == 42
-    assert future.done()
-    assert future.exception() is None
-    
-    # Test cancel (should return False)
-    assert not future.cancel()
-    assert not future.cancelled()
-
-
-def test_greenlet_future_exception():
-    """Test _GreenletFuture handles exceptions correctly."""
-    from motet.core.workers.concurrency_primitives import _GreenletFuture
-    
-    # Mock greenlet that raises
-    mock_greenlet = MagicMock()
-    mock_greenlet.get.side_effect = ValueError("Test error")
-    mock_greenlet.dead = False
-    
-    future = _GreenletFuture(mock_greenlet)
-    
-    # Should raise when getting result
-    with pytest.raises(ValueError, match="Test error"):
-        future.result()
-    
-    # Should be done and have exception
-    assert future.done()
-    assert isinstance(future.exception(), ValueError)
-
-
 def test_worker_executor_submit_with_kwargs_threads():
     """Test WorkerExecutor.submit() with keyword arguments."""
     from motet.core.workers.concurrency_primitives import WorkerExecutor
@@ -254,33 +199,6 @@ def test_worker_executor_concurrent_load_threads():
             results = [f.result() for f in futures]
             expected = [i * 2 for i in range(20)]
             assert results == expected
-
-
-def test_worker_executor_fallback_when_eventlet_unavailable():
-    """Test WorkerExecutor falls back to ThreadPoolExecutor when eventlet unavailable."""
-    from motet.core.workers.concurrency_primitives import WorkerExecutor
-    
-    with patch("motet.core.workers.concurrency_primitives.get_current_pool_type", return_value="eventlet"):
-        # Simulate eventlet import failure
-        with patch.dict(sys.modules, {"eventlet": None}):
-            with pytest.raises(ModuleNotFoundError):
-                import eventlet  # noqa: F401
-            
-            # WorkerExecutor should fall back to ThreadPoolExecutor
-            with WorkerExecutor(max_workers=2) as pool:
-                future = pool.submit(lambda: 42)
-                assert future.result() == 42
-
-
-def test_worker_executor_fallback_when_gevent_unavailable():
-    """WorkerExecutor falls back to ThreadPoolExecutor when gevent unavailable; submit() uses .submit()."""
-    from motet.core.workers.concurrency_primitives import WorkerExecutor
-
-    with patch("motet.core.workers.concurrency_primitives.get_current_pool_type", return_value="gevent"):
-        with patch.dict(sys.modules, {"gevent": None, "gevent.pool": None}):
-            with WorkerExecutor(max_workers=2) as pool:
-                future = pool.submit(lambda: 42)
-                assert future.result() == 42
 
 
 def test_worker_executor_integration_with_workflow_pattern():

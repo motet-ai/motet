@@ -2,7 +2,7 @@
 Integration tests for concurrent commands on multiple pool types (ADR-0033 Phase 0).
 
 These tests verify that GatherCommand and MapCommand work correctly across
-all pool types: fork, threads, eventlet, gevent.
+pool types: asyncio, threads, and fork.
 
 Test Strategy:
 1. Test GatherCommand with multiple child commands
@@ -12,8 +12,8 @@ Test Strategy:
 5. Verify results are correct and complete
 
 Note:
-- These tests require a running Celery worker and Redis
-- Pool type can be set via MOTET_CELERY_POOL environment variable
+- These tests require a running Taskiq worker and Redis
+- Pool type can be set via MOTET_WORKER_POOL environment variable
 - Tests will skip if worker is not available
 """
 
@@ -64,7 +64,7 @@ def worker_check(redis_client):
         service = WorkerReadinessService()
         workers = service.get_ready_workers()
     if not workers:
-        pytest.skip("No Celery workers available")
+        pytest.skip("No Taskiq workers available")
     return workers
 
 
@@ -74,7 +74,7 @@ def worker_check(redis_client):
 
 def get_pool_type_from_env() -> str:
     """Get pool type from environment variable."""
-    return os.environ.get('MOTET_CELERY_POOL', 'fork')
+    return os.environ.get('MOTET_WORKER_POOL', 'asyncio')
 
 
 def create_simple_child_commands(count: int) -> List[DistributedCommand]:
@@ -244,7 +244,7 @@ class TestPoolTypeSpecific:
         from motet.core.workers.concurrency_primitives import get_current_pool_type
         
         pool_type = get_current_pool_type()
-        assert pool_type in ['fork', 'threads', 'eventlet', 'gevent']
+        assert pool_type in ['asyncio', 'fork', 'threads']
         print(f"✅ Detected pool type: {pool_type}")
     
     def test_primitives_work_on_current_pool(self):

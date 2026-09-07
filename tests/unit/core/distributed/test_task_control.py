@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Unit tests for ADR-0131 sticky task cancel + per-waiter BLPOP wakes + live
@@ -22,12 +22,33 @@ import pytest
 from motet.core.distributed import task_control as tc
 
 
+class _FakePipeline:
+    """Buffers ops and replays them against the fake client on execute()."""
+
+    def __init__(self, redis: "_FakeRedis") -> None:
+        self._redis = redis
+        self._ops: List[tuple] = []
+
+    def __getattr__(self, name: str) -> Any:
+        def _queue(*args: Any, **kwargs: Any) -> "_FakePipeline":
+            self._ops.append((name, args, kwargs))
+            return self
+
+        return _queue
+
+    def execute(self) -> List[Any]:
+        return [getattr(self._redis, n)(*a, **k) for n, a, k in self._ops]
+
+
 class _FakeRedis:
     def __init__(self) -> None:
         self.kv: Dict[str, Any] = {}
         self.sets: Dict[str, set] = {}
         self.lists: Dict[str, list] = {}
         self.streams: Dict[str, list] = {}
+
+    def pipeline(self) -> _FakePipeline:
+        return _FakePipeline(self)
 
     def exists(self, *keys: str) -> int:
         return sum(1 for key in keys if key in self.kv)
@@ -146,8 +167,8 @@ def test_request_task_cancel_wakes_registered_waiters(fake_redis: _FakeRedis) ->
         command_type="core.agent_turn",
         root_command_id="root-1",
     )
-    tc.register_command_waiter("task-abc", "celery-1", tenant_id="t1")
-    tc.register_command_waiter("task-abc", "celery-2", tenant_id="t1")
+    tc.register_command_waiter("task-abc", "transport-1", tenant_id="t1")
+    tc.register_command_waiter("task-abc", "transport-2", tenant_id="t1")
     payload = tc.request_task_cancel(
         "task-abc",
         reason="stop",
@@ -157,8 +178,8 @@ def test_request_task_cancel_wakes_registered_waiters(fake_redis: _FakeRedis) ->
     )
     assert payload["action"] == "cancel"
     assert tc.is_task_cancelled("task-abc", tenant_id="t1") is True
-    assert fake_redis.lists.get(tc.cancel_wake_key("celery-1"))
-    assert fake_redis.lists.get(tc.cancel_wake_key("celery-2"))
+    assert fake_redis.lists.get(tc.cancel_wake_key("transport-1"))
+    assert fake_redis.lists.get(tc.cancel_wake_key("transport-2"))
     assert fake_redis.streams.get("t1:task:task-abc:response")
 
 
@@ -166,17 +187,17 @@ def test_subscribe_after_publish_still_sees_sticky(fake_redis: _FakeRedis) -> No
     tc.request_task_cancel("task-race", reason="early", source="test")
     # Waiter starts after cancel — sticky EXISTS must still win.
     waited = tc.wait_for_command_outcome(
-        "task-race", "celery-race", timeout_seconds=0.05
+        "task-race", "transport-race", timeout_seconds=0.05
     )
     assert waited.outcome == "cancelled"
     assert waited.cancelled_scope == "task-race"
 
 
 def test_wait_for_command_outcome_completed(fake_redis: _FakeRedis) -> None:
-    tc.signal_command_result("celery-done")
+    tc.signal_command_result("transport-done")
     waited = tc.wait_for_command_outcome(
         "task-1",
-        "celery-done",
+        "transport-done",
         timeout_seconds=1.0,
     )
     assert waited.outcome == "completed"
@@ -184,11 +205,11 @@ def test_wait_for_command_outcome_completed(fake_redis: _FakeRedis) -> None:
 
 def test_wait_for_command_outcome_cancelled(fake_redis: _FakeRedis) -> None:
     # Pre-register so cancel LPUSHes this waiter's key, then wait.
-    tc.register_command_waiter("task-cancel", "celery-c")
+    tc.register_command_waiter("task-cancel", "transport-c")
     tc.request_task_cancel("task-cancel", reason="stop", source="test")
     waited = tc.wait_for_command_outcome(
         "task-cancel",
-        "celery-c",
+        "transport-c",
         timeout_seconds=1.0,
     )
     assert waited.outcome == "cancelled"
@@ -242,7 +263,7 @@ def test_build_task_cancelled_response() -> None:
 
 
 def test_dispatch_gate_refuses_cancelled_task(fake_redis: _FakeRedis) -> None:
-    """process_distributed_command gate returns a cancelled Celery payload."""
+    """process_distributed_command gate returns a cancelled worker payload."""
     from motet.core.workers.command_tasks import dispatch_cancel_gate_result
 
     tc.request_task_cancel("task-gate", reason="operator", source="test")
@@ -258,7 +279,7 @@ def test_dispatch_gate_refuses_cancelled_task(fake_redis: _FakeRedis) -> None:
         cmd,
         start_time=0.0,
         worker_id="w1",
-        celery_task_id="celery-1",
+        transport_task_id="transport-1",
         cancel_scopes=["task-gate", "root-1"],
         motet_task_id="task-gate",
     )
@@ -280,7 +301,7 @@ def test_dispatch_gate_refuses_cancelled_workflow(fake_redis: _FakeRedis) -> Non
         cmd,
         start_time=0.0,
         worker_id="w1",
-        celery_task_id="celery-wf",
+        transport_task_id="transport-wf",
         cancel_scopes=["task-other", "wfrun-gate"],
         motet_task_id="task-other",
     )
@@ -298,7 +319,7 @@ def test_dispatch_gate_allows_active_command(fake_redis: _FakeRedis) -> None:
         cmd,
         start_time=0.0,
         worker_id="w1",
-        celery_task_id="celery-ok",
+        transport_task_id="transport-ok",
         cancel_scopes=["task-ok"],
         motet_task_id="task-ok",
     )
@@ -353,14 +374,10 @@ def test_communicator_timeout_cancels_waiter_own_scope(
     )
     cmd.serialize_for_transport.return_value = "{}"
 
-    celery_result = MagicMock()
-    celery_result.id = "celery-to"
-    celery_app = MagicMock()
-    celery_app.send_task.return_value = celery_result
-
     comm = WorkerCommunicator()
     with patch(
-        "motet.core.workers.celery_app.get_celery_app", return_value=celery_app
+        "motet.core.workers.taskiq_app.enqueue_process_command",
+        return_value="transport-to",
     ), patch(
         "motet.core.distributed.task_control.wait_for_command_outcome",
         return_value="timeout",
@@ -377,7 +394,7 @@ def test_wait_for_command_outcome_scope_cancelled(fake_redis: _FakeRedis) -> Non
     tc.request_scope_cancel("wfrun-1", reason="ops", source="test")
     waited = tc.wait_for_command_outcome(
         "task-other",
-        "celery-wf",
+        "transport-wf",
         timeout_seconds=1.0,
         cancel_scopes=["task-other", "wfrun-1"],
     )
@@ -455,7 +472,7 @@ def test_wait_unknown_does_not_look_like_cancelled(
     monkeypatch.setattr(tc, "_cooperative_sleep", lambda s: sleeps.append(s))
 
     waited = tc.wait_for_command_outcome(
-        "task-x", "celery-x", timeout_seconds=0.15
+        "task-x", "transport-x", timeout_seconds=0.15
     )
     assert waited.outcome == "timeout"
     assert sleeps
@@ -468,49 +485,6 @@ def test_blpop_timeout_never_zero_and_caps_at_chunk() -> None:
     assert tc._blpop_timeout_seconds(0.4, next_ready_in=None, chunk=15) == 1
     assert tc._blpop_timeout_seconds(60.0, next_ready_in=None, chunk=15) == 15
     assert tc._blpop_timeout_seconds(60.0, next_ready_in=8.0, chunk=15) == 8
-
-
-def test_signal_command_result_wake_hook_uses_shared_task_name() -> None:
-    from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
-    from motet.core.workers.command_tasks import _signal_command_result_wake
-
-    sender = MagicMock()
-    sender.name = CELERY_PROCESS_COMMAND_TASK
-    args = [{"envelope": {"command_id": "cmd-1", "command_type": "core.gather"}}]
-    with patch(
-        "motet.core.workers.command_tasks._persist_missing_wait_outcome"
-    ) as persist:
-        _signal_command_result_wake(sender=sender, task_id="abc", args=args)
-        persist.assert_called_once()
-        assert persist.call_args.kwargs["waiter_id"] == "abc"
-        assert persist.call_args.kwargs["identity"]["command_id"] == "cmd-1"
-
-    sender.name = "imf.other.task"
-    with patch(
-        "motet.core.workers.command_tasks._persist_missing_wait_outcome"
-    ) as persist:
-        _signal_command_result_wake(sender=sender, task_id="abc", args=args)
-        persist.assert_not_called()
-
-    sender.name = CELERY_PROCESS_COMMAND_TASK
-    with patch(
-        "motet.core.workers.command_tasks._persist_missing_wait_outcome",
-        side_effect=RuntimeError("redis down"),
-    ):
-        _signal_command_result_wake(sender=sender, task_id="abc", args=args)
-
-
-def test_signal_command_result_wake_hook_skips_without_identity() -> None:
-    from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
-    from motet.core.workers.command_tasks import _signal_command_result_wake
-
-    sender = MagicMock()
-    sender.name = CELERY_PROCESS_COMMAND_TASK
-    with patch(
-        "motet.core.distributed.task_control.signal_command_result"
-    ) as sig:
-        _signal_command_result_wake(sender=sender, task_id="abc")
-        sig.assert_not_called()
 
 
 def test_persist_missing_wait_outcome_signals_when_envelope_exists() -> None:
@@ -526,10 +500,10 @@ def test_persist_missing_wait_outcome_signals_when_envelope_exists() -> None:
     ) as sig:
         _persist_missing_wait_outcome(
             identity={"command_id": "g1", "tenant_id": "t1"},
-            waiter_id="celery-1",
+            waiter_id="transport-1",
         )
     manager.store_command_wait_outcome.assert_not_called()
-    sig.assert_called_once_with("celery-1")
+    sig.assert_called_once_with("transport-1")
 
 
 def test_persist_missing_wait_outcome_writes_error_when_missing() -> None:
@@ -553,20 +527,19 @@ def test_persist_missing_wait_outcome_writes_error_when_missing() -> None:
                 "tenant_id": "t1",
                 "motet_id": "default",
             },
-            waiter_id="celery-1",
+            waiter_id="transport-1",
             state="FAILURE",
         )
     stored = manager.store_command_wait_outcome.call_args.kwargs
     assert stored["command_id"] == "g1"
     assert stored["envelope"]["status"] == "error"
     assert WAIT_OUTCOME_MISSING_ERROR in stored["envelope"]["error"]
-    sig.assert_called_once_with("celery-1")
+    sig.assert_called_once_with("transport-1")
 
 
 def test_communicator_send_task_uses_shared_task_name(
     fake_redis: _FakeRedis,
 ) -> None:
-    from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
     from motet.core.workers.routing.worker_communicator import WorkerCommunicator
 
     cmd = MagicMock()
@@ -584,18 +557,15 @@ def test_communicator_send_task_uses_shared_task_name(
     )
     cmd.serialize_for_transport.return_value = "{}"
 
-    celery_result = MagicMock()
-    celery_result.id = "celery-name"
-    celery_app = MagicMock()
-    celery_app.send_task.return_value = celery_result
     envelope = {"status": "completed", "result": {"data": {}}, "command_id": "cmd-1"}
     manager = MagicMock()
     manager.retrieve_command_wait_outcome.return_value = envelope
 
     comm = WorkerCommunicator()
     with patch(
-        "motet.core.workers.celery_app.get_celery_app", return_value=celery_app
-    ), patch(
+        "motet.core.workers.taskiq_app.enqueue_process_command",
+        return_value="transport-name",
+    ) as enqueue, patch(
         "motet.core.distributed.task_control.wait_for_command_outcome",
         return_value="completed",
     ), patch(
@@ -607,11 +577,9 @@ def test_communicator_send_task_uses_shared_task_name(
     ):
         comm.send_command({"worker_id": "w1"}, cmd)
 
-    assert celery_app.send_task.call_args[0][0] == CELERY_PROCESS_COMMAND_TASK
-    assert celery_app.send_task.call_args.kwargs.get("ignore_result") is True
+    enqueue.assert_called_once()
+    assert enqueue.call_args.kwargs.get("queue_name") == "worker.w1"
     manager.retrieve_command_wait_outcome.assert_called_once()
-    celery_result.ready.assert_not_called()
-    celery_result.successful.assert_not_called()
 
 
 def test_apply_command_cancel_scopes_root_pushes_command_id() -> None:
@@ -703,10 +671,10 @@ def test_is_cancelled_variadic_exists(fake_redis: _FakeRedis) -> None:
 
 
 def test_unregister_waiter_deletes_result_done_key(fake_redis: _FakeRedis) -> None:
-    tc.signal_command_result("celery-leak")
-    assert tc.result_done_key("celery-leak") in fake_redis.kv
-    tc.unregister_command_waiter("task-1", "celery-leak")
-    assert tc.result_done_key("celery-leak") not in fake_redis.kv
+    tc.signal_command_result("transport-leak")
+    assert tc.result_done_key("transport-leak") in fake_redis.kv
+    tc.unregister_command_waiter("task-1", "transport-leak")
+    assert tc.result_done_key("transport-leak") not in fake_redis.kv
 
 
 def test_live_unowned_row_visible_to_same_tenant(fake_redis: _FakeRedis) -> None:
@@ -805,7 +773,7 @@ def test_persist_command_wait_outcome_stores_then_signals() -> None:
         "motet.core.distributed.task_control.signal_command_result",
         side_effect=lambda _wid: order.append("signal"),
     ):
-        persist_command_wait_outcome(cmd, envelope, waiter_id="celery-1")
+        persist_command_wait_outcome(cmd, envelope, waiter_id="transport-1")
 
     assert order == ["store", "signal"]
     manager.store_command_wait_outcome.assert_called_once()
@@ -823,16 +791,23 @@ def test_persist_command_wait_outcome_does_not_signal_without_command_id() -> No
         "motet.core.distributed.task_control.signal_command_result"
     ) as sig:
         persist_command_wait_outcome(
-            None, {"status": "error", "command_id": "unknown"}, waiter_id="celery-1"
+            None, {"status": "error", "command_id": "unknown"}, waiter_id="transport-1"
         )
     manager.store_command_wait_outcome.assert_not_called()
     sig.assert_not_called()
 
 
-def test_process_distributed_command_ignores_celery_result() -> None:
+def test_process_distributed_command_is_taskiq_task() -> None:
+    import inspect
+
+    from motet.core.constants import PROCESS_COMMAND_TASK
     from motet.core.workers.command_tasks import process_distributed_command
 
-    assert process_distributed_command.ignore_result is True
+    assert process_distributed_command.task_name == PROCESS_COMMAND_TASK
+    wrapped = getattr(
+        process_distributed_command, "__wrapped__", process_distributed_command
+    )
+    assert inspect.iscoroutinefunction(wrapped)
 
 
 def test_communicator_raises_on_motet_error_envelope(
@@ -855,10 +830,6 @@ def test_communicator_raises_on_motet_error_envelope(
     )
     cmd.serialize_for_transport.return_value = "{}"
 
-    celery_result = MagicMock()
-    celery_result.id = "celery-err"
-    celery_app = MagicMock()
-    celery_app.send_task.return_value = celery_result
     manager = MagicMock()
     manager.retrieve_command_wait_outcome.return_value = {
         "status": "error",
@@ -868,7 +839,8 @@ def test_communicator_raises_on_motet_error_envelope(
 
     comm = WorkerCommunicator()
     with patch(
-        "motet.core.workers.celery_app.get_celery_app", return_value=celery_app
+        "motet.core.workers.taskiq_app.enqueue_process_command",
+        return_value="transport-err",
     ), patch(
         "motet.core.distributed.task_control.wait_for_command_outcome",
         return_value="completed",
@@ -880,22 +852,19 @@ def test_communicator_raises_on_motet_error_envelope(
 
     assert result.get("status") == "error"
     assert "boom" in str(result.get("error") or result)
-    celery_result.ready.assert_not_called()
-    celery_result.result = None
-    celery_result.successful.assert_not_called()
 
 
 def test_wait_for_command_outcomes_uses_sticky_then_unary(
     fake_redis: _FakeRedis,
 ) -> None:
-    tc.signal_command_result("celery-a")
+    tc.signal_command_result("transport-a")
     waited = tc.wait_for_command_outcomes(
         "task-1",
-        ["celery-a", "celery-b"],
+        ["transport-a", "transport-b"],
         timeout_seconds=0.05,
     )
-    assert waited["celery-a"].outcome == "completed"
-    assert waited["celery-b"].outcome == "timeout"
+    assert waited["transport-a"].outcome == "completed"
+    assert waited["transport-b"].outcome == "timeout"
 
 
 def test_wait_for_command_outcomes_cancel_aborts_remaining(
@@ -904,13 +873,13 @@ def test_wait_for_command_outcomes_cancel_aborts_remaining(
     tc.request_task_cancel("task-many", reason="stop", source="test")
     waited = tc.wait_for_command_outcomes(
         "task-many",
-        ["celery-x", "celery-y"],
+        ["transport-x", "transport-y"],
         timeout_seconds=1.0,
         cancel_scopes=["task-many"],
     )
-    assert waited["celery-x"].outcome == "cancelled"
-    assert waited["celery-y"].outcome == "cancelled"
-    assert waited["celery-x"].cancelled_scope == "task-many"
+    assert waited["transport-x"].outcome == "cancelled"
+    assert waited["transport-y"].outcome == "cancelled"
+    assert waited["transport-x"].cancelled_scope == "task-many"
 
 
 def test_wait_for_command_outcomes_empty() -> None:
@@ -937,11 +906,51 @@ def test_wait_for_command_outcomes_leftovers_wait_in_parallel(
     ):
         waited = tc.wait_for_command_outcomes(
             "task-1",
-            ["celery-slow-a", "celery-slow-b"],
+            ["transport-slow-a", "transport-slow-b"],
             timeout_seconds=2.0,
         )
     elapsed = time.time() - t0
-    assert waited["celery-slow-a"].outcome == "timeout"
-    assert waited["celery-slow-b"].outcome == "timeout"
+    assert waited["transport-slow-a"].outcome == "timeout"
+    assert waited["transport-slow-b"].outcome == "timeout"
     assert len(started) == 2
+    assert elapsed < 0.26
+
+
+def test_wait_for_command_outcomes_leftovers_gather_with_portal(
+    fake_redis: _FakeRedis,
+) -> None:
+    """Portal leftovers await concurrently on the loop, not a thread pool."""
+    import asyncio
+    import time
+
+    from motet.core.workers.sync_portal import (
+        portal_await,
+        run_sync_command_with_portal,
+    )
+
+    started: list[float] = []
+
+    def _slow_wait(*_args: Any, **_kwargs: Any) -> tc.CommandWaitResult:
+        started.append(time.time())
+        portal_await(asyncio.sleep(0.15))
+        return tc.CommandWaitResult("timeout")
+
+    def _run() -> Dict[str, tc.CommandWaitResult]:
+        return tc.wait_for_command_outcomes(
+            "task-1",
+            ["transport-slow-a", "transport-slow-b"],
+            timeout_seconds=2.0,
+        )
+
+    t0 = time.time()
+    with patch(
+        "motet.core.distributed.task_control.wait_for_command_outcome",
+        side_effect=_slow_wait,
+    ):
+        waited = asyncio.run(run_sync_command_with_portal(_run))
+    elapsed = time.time() - t0
+    assert waited["transport-slow-a"].outcome == "timeout"
+    assert waited["transport-slow-b"].outcome == "timeout"
+    assert len(started) == 2
+    assert abs(started[0] - started[1]) < 0.05
     assert elapsed < 0.26

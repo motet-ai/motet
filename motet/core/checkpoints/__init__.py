@@ -26,7 +26,7 @@ Description:
 
 Dependencies:
     - motet.core.distributed.redis_manager: Centralized Redis operations backing
-      the checkpoint store (sync variants, called from Celery workers)
+      the checkpoint store (sync variants, called from Taskiq workers)
     - pydantic: TurnCheckpoint model validation/serialization
 
 Usage:

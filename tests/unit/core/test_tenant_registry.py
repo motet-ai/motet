@@ -159,8 +159,6 @@ def test_reserved_product_prefix_tenant_id_rejected(registry: TenantRegistry) ->
     with pytest.raises(TenantValidationError, match="Reserved"):
         registry.create_tenant(tenant_id="IMF")
     with pytest.raises(TenantValidationError, match="Reserved"):
-        registry.create_tenant(tenant_id="celery")
-    with pytest.raises(TenantValidationError, match="Reserved"):
         registry.create_tenant(tenant_id="mcp")
     registry.create_tenant(tenant_id="acme")
     motet_env = registry.create_motet(tenant_id="acme", motet_id="motet")

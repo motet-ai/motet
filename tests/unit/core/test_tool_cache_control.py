@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-04
 
 Description:
     Unit tests for response-level tool freshness: parse/default directives,
@@ -172,6 +172,29 @@ def test_fresh_same_turn_hit_and_expired_max_age() -> None:
     )
     assert take_fresh_cache_hit(cache2, "http:bbbb", now=120.0) is not None
     assert take_fresh_cache_hit(cache2, "http:bbbb", now=140.0) is None
+
+
+def test_ignore_ttl_makes_expiry_deterministic() -> None:
+    """ADR-0150: a suspending turn skips the wall-clock TTL so the hit/miss
+    decision cannot flip between journal re-entries."""
+    cache: Dict[str, Any] = {}
+    remember_observation(
+        cache,
+        signature="http:cccc",
+        tool_name="core.http_get",
+        payload={"status": 200, "text": "x" * 200, "cache_control": "max-age=30"},
+        now=100.0,
+    )
+    # Expired on the wall clock, but a hit when the TTL is ignored.
+    assert take_fresh_cache_hit(cache, "http:cccc", now=999.0) is None
+    assert take_fresh_cache_hit(cache, "http:cccc", now=999.0, ignore_ttl=True) is not None
+    # The executed_signatures gate still applies with ignore_ttl.
+    assert (
+        take_fresh_cache_hit(
+            cache, "http:cccc", now=999.0, ignore_ttl=True, executed_signatures=[]
+        )
+        is None
+    )
 
 
 def test_hit_requires_signature_still_in_history() -> None:

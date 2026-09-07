@@ -5,18 +5,18 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Worker context initialization with pool-aware strategy.
-    Unified initialization module that works across all Celery pool types.
+    Unified initialization module for asyncio, threads, and fork workers.
     After a successful rebuild, rewrites Redis readiness capabilities so
     recovery from empty/fallback registration is visible to routing (#151).
 
 Dependencies:
     - structlog: Structured logging
     - typing: Type hints and annotations
-    - Celery worker pool management
+    - Taskiq worker pool management
     - parent_coordinator.publish_worker_readiness_from_context for Redis rewrite
 
 Usage:
@@ -26,31 +26,28 @@ Usage:
     context = initialize_worker_context("fork")
 
 Notes:
-    - Supports all Celery pool types (fork, threads, eventlet, gevent)
-    - Solves worker_process_init signal issues on non-fork pools
+    - Supports asyncio, threads, and fork
+    - Gevent and eventlet raise at init
     - Provides unified worker context initialization
     - Clears stale fallback context cache before official init
     - Rewrites Redis capabilities after successful context creation (#151)
     - Integrates with distributed architecture
-
-    See:
 """
 
-from typing import Dict, Any, Literal
+from typing import Any, Dict, Literal
+
 import structlog
-import asyncio
-import asyncio_gevent
 
 logger = structlog.get_logger(__name__)
 
 
-def initialize_worker_context(pool_type: Literal["fork", "threads", "eventlet", "gevent"]) -> Dict[str, Any]:
+def initialize_worker_context(pool_type: Literal["fork", "threads", "asyncio"]) -> Dict[str, Any]:
     """
-    Initialize worker context for all pool types (ADR-0033).
-    
+    Initialize worker context for asyncio, threads, and fork.
+
     This function works for:
-    - Fork pool: Called from worker_process_init in each child
-    - Threads/Eventlet/Gevent: Called from worker_ready in parent
+    - Fork pool: called in each child
+    - asyncio / threads: called once in the worker process
     
     Components initialized:
     1. EventObserverManager consumer (pool-aware spawning)
@@ -59,7 +56,7 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "eventlet", 
     4. Connection pools
     
     Args:
-        pool_type: One of 'fork', 'threads', 'eventlet', 'gevent'
+        pool_type: One of ``fork``, ``threads``, ``asyncio``
     
     Returns:
         Dict with initialization status and worker context:
@@ -72,7 +69,7 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "eventlet", 
         }
     
     Example:
-        >>> result = initialize_worker_context(pool_type="eventlet")
+        >>> result = initialize_worker_context(pool_type="asyncio")
         >>> if result['status'] == 'success':
         ...     print(f"Worker {result['worker_id']} initialized")
     """
@@ -89,45 +86,12 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "eventlet", 
         worker_id=worker_id
     )
     
-    # Fail fast for unsupported pool types
-    if pool_type == "eventlet":
-        logger.error(
-            "Eventlet pool is not supported at this time",
-            pool_type=pool_type,
-            worker_id=worker_id,
-            pid=pid
+    if pool_type in ("eventlet", "gevent"):
+        raise RuntimeError(
+            f"{pool_type} worker pool is not supported. Taskiq workers use "
+            "asyncio and threading primitives."
         )
-        raise RuntimeError("Eventlet pool is not supported at this time")
 
-    # Set up asyncio-gevent bridge if using gevent pool
-    # This must happen ONCE per worker process, AFTER gevent monkey patching
-    if pool_type == "gevent":
-        try:
-            # Set process-wide event loop policy to use gevent
-            # This allows asyncio coroutines to run on gevent's event loop
-            asyncio.set_event_loop_policy(asyncio_gevent.EventLoopPolicy())
-            
-            logger.info(
-                "Asyncio-gevent event loop policy configured",
-                worker_id=worker_id,
-                pid=pid
-            )
-        except ImportError as e:
-            logger.warning(
-                "asyncio-gevent not available, asyncio operations may fail",
-                worker_id=worker_id,
-                pid=pid,
-                error=str(e)
-            )
-        except Exception as e:
-            logger.error(
-                "Failed to set asyncio-gevent event loop policy",
-                worker_id=worker_id,
-                pid=pid,
-                error=str(e),
-                exc_info=True
-            )
-    
     try:
         # Step 1: Start EventObserverManager consumer with pool-appropriate method
         _start_event_observer_consumer(pool_type, pid)
@@ -244,120 +208,44 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "eventlet", 
 
 
 def _start_event_observer_consumer(pool_type: str, pid: int) -> None:
-    """
-    Start EventObserverManager consumer using pool-appropriate method (ADR-0033).
-    
-    Different pool types require different spawning strategies:
-    - Eventlet: Use eventlet.spawn() for green thread (cooperative)
-    - Gevent: Use gevent.spawn() for greenlet (cooperative)
-    - Fork/Threads: Use threading.Thread() for native thread
-    
-    Args:
-        pool_type: Worker pool type ('fork', 'threads', 'eventlet', 'gevent')
-        pid: Process ID for logging
-    
-    Raises:
-        ImportError: If eventlet/gevent not available when required
-        Exception: If consumer start fails
-    """
-    from .event_observer_manager import start_event_observers
+    """Start EventObserverManager consumer on a daemon thread."""
     import asyncio
-    
+    import threading
+
+    from .event_observer_manager import start_event_observers
+
     logger.info(
         "Starting EventObserver consumer",
         pool_type=pool_type,
-        pid=pid
+        pid=pid,
     )
-    
-    if pool_type == "eventlet":
-        # Eventlet: Use eventlet.spawn for green thread
+
+    def run_consumer_thread() -> None:
         try:
-            import eventlet
-        except ImportError as e:
-            raise ImportError(
-                "Eventlet pool requires 'eventlet' package. "
-                "Install with: pip install celery[eventlet]"
-            ) from e
-        
-        def run_consumer_eventlet():
-            """Run consumer in eventlet-compatible way"""
-            try:
-                logger.debug("EventObserver consumer starting (eventlet)", pid=pid)
-                # Use eventlet-patched asyncio
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(start_event_observers())
-                # Keep loop running for continuous event consumption
-                loop.run_forever()
-            except Exception as e:
-                logger.error(
-                    "EventObserver consumer error",
-                    pool_type="eventlet",
-                    error=str(e),
-                    exc_info=True
-                )
-        
-        eventlet.spawn(run_consumer_eventlet)
-        logger.info("EventObserver consumer started (eventlet greenlet)", pid=pid)
-        
-    elif pool_type == "gevent":
-        # Gevent: Use gevent.spawn for greenlet
-        try:
-            import gevent
-        except ImportError as e:
-            raise ImportError(
-                "Gevent pool requires 'gevent' package. "
-                "Install with: pip install celery[gevent]"
-            ) from e
-        
-        def run_consumer_gevent():
-            """Run consumer in gevent-compatible way"""
-            try:
-                logger.debug("EventObserver consumer starting (gevent)", pid=pid)
-                loop = asyncio_gevent.EventLoop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(start_event_observers())
-                # Keep loop running for continuous event consumption
-                loop.run_forever()
-            except Exception as e:
-                logger.error(
-                    "EventObserver consumer error",
-                    pool_type="gevent",
-                    error=str(e),
-                    exc_info=True
-                )
-        
-        gevent.spawn(run_consumer_gevent)
-        logger.info("EventObserver consumer started (gevent greenlet)", pid=pid)
-        
-    else:
-        # Fork/Threads: Use native thread
-        import threading
-        
-        def run_consumer_thread():
-            """Run consumer in native thread"""
-            try:
-                logger.debug("EventObserver consumer starting (thread)", pid=pid)
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(start_event_observers())
-                # Keep loop running for continuous event consumption
-                loop.run_forever()
-            except Exception as e:
-                logger.error(
-                    "EventObserver consumer error",
-                    pool_type=pool_type,
-                    error=str(e),
-                    exc_info=True
-                )
-        
-        consumer_thread = threading.Thread(
-            target=run_consumer_thread,
-            daemon=True,
-            name=f"EventConsumer-{pid}"
-        )
-        consumer_thread.start()
-        logger.info("EventObserver consumer started (native thread)", pid=pid, pool_type=pool_type)
+            logger.debug("EventObserver consumer starting (thread)", pid=pid)
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(start_event_observers())
+            loop.run_forever()
+        except Exception as e:
+            logger.error(
+                "EventObserver consumer error",
+                pool_type=pool_type,
+                error=str(e),
+                exc_info=True,
+            )
+
+    consumer_thread = threading.Thread(
+        target=run_consumer_thread,
+        daemon=True,
+        name=f"EventConsumer-{pid}",
+    )
+    consumer_thread.start()
+    logger.info(
+        "EventObserver consumer started (native thread)",
+        pid=pid,
+        pool_type=pool_type,
+    )
 
 
 __all__ = [

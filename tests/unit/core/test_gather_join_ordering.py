@@ -22,7 +22,7 @@ Usage:
     pytest -q tests/unit/core/test_gather_join_ordering.py
 
 Notes:
-    - Pure unit tests; no Redis/Celery required.
+    - Pure unit tests; no Redis/Taskiq required.
 """
 
 from __future__ import annotations

@@ -19,10 +19,10 @@ from __future__ import annotations
 import pytest
 
 
-def test_should_publish_gevent_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_should_publish_asyncio_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     from motet.core.workers import worker_utils
 
-    monkeypatch.setattr(worker_utils, "detect_worker_pool_type", lambda: "gevent")
+    monkeypatch.setattr(worker_utils, "detect_worker_pool_type", lambda: "asyncio")
 
     from motet.core.distributed.worker_mcp_startup import _should_publish_mcp_readiness_to_redis
 
@@ -34,7 +34,7 @@ def test_should_publish_fork_child(monkeypatch: pytest.MonkeyPatch) -> None:
     from motet.core.workers import worker_utils
 
     monkeypatch.setattr(worker_utils, "detect_worker_pool_type", lambda: "fork")
-    monkeypatch.setattr(parent_coordinator, "is_celery_parent_process", lambda: False)
+    monkeypatch.setattr(parent_coordinator, "is_worker_parent_process", lambda: False)
 
     from motet.core.distributed.worker_mcp_startup import _should_publish_mcp_readiness_to_redis
 
@@ -46,7 +46,7 @@ def test_should_not_publish_fork_parent(monkeypatch: pytest.MonkeyPatch) -> None
     from motet.core.workers import worker_utils
 
     monkeypatch.setattr(worker_utils, "detect_worker_pool_type", lambda: "fork")
-    monkeypatch.setattr(parent_coordinator, "is_celery_parent_process", lambda: True)
+    monkeypatch.setattr(parent_coordinator, "is_worker_parent_process", lambda: True)
 
     from motet.core.distributed.worker_mcp_startup import _should_publish_mcp_readiness_to_redis
 

@@ -5,16 +5,15 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-02
 
 Description:
     HTTP POST tool for the Motet distributed framework.
-    Provides synchronous HTTP POST capabilities with connection pooling,
-    timeout handling, and comprehensive error management. Includes
-    gevent/eventlet compatibility for distributed worker environments.
+    Provides a sync ``run`` that awaits ``httpx.AsyncClient`` on a Taskiq
+    command portal so the worker loop is not stuck on the request.
 
 Dependencies:
-    - httpx: HTTP client for web requests
+    - motet.core.tools.portal_http: portal-aware HTTP
     - pydantic: Data validation and model definitions
     - typing: Type hints and annotations
     - Tool registry and protocol system
@@ -30,13 +29,8 @@ Usage:
     })
 
 Notes:
-    - Provides synchronous HTTP POST capabilities
-    - Includes connection pooling and timeout handling
-    - Supports gevent/eventlet compatibility for distributed workers
-    - Includes comprehensive error handling and logging
-    - Supports custom headers and timeout configuration
+    - Tool ``run`` stays sync. The POST awaits on a command portal.
     - Integrates with tool registry and protocol system
-    - Includes comprehensive observability and monitoring
 """
 
 from __future__ import annotations
@@ -48,32 +42,12 @@ from pydantic import BaseModel, Field
 
 from ...config import Config
 from ...constants import HTTP_MAX_CONNECTIONS, HTTP_MAX_KEEPALIVE_CONNECTIONS
-from ...workers.concurrency_primitives import WorkerLocal
-from ..protocol import ok, err
+from ..protocol import err
 from ..registry import ToolRegistry
+from ..portal_http import portal_request
 
 
 HTTP_LIMITS = httpx.Limits(max_connections=HTTP_MAX_CONNECTIONS, max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS)
-_http_client_local = WorkerLocal()
-
-
-def _get_http_client() -> httpx.Client:
-    """
-    Get or create synchronous HTTP client per worker/greenlet (thread-safe).
-    
-    Uses WorkerLocal to ensure each worker/thread/greenlet has its own
-    isolated HTTP client, preventing race conditions in concurrent environments.
-    """
-    if not hasattr(_http_client_local, 'client') or _http_client_local.client is None:
-        _http_client_local.client = httpx.Client(limits=HTTP_LIMITS)
-    elif _http_client_local.client.is_closed:
-        # Recreate if closed
-        try:
-            _http_client_local.client.close()
-        except Exception:
-            pass  # best-effort cleanup before recreate
-        _http_client_local.client = httpx.Client(limits=HTTP_LIMITS)
-    return _http_client_local.client
 
 
 class Params(BaseModel):
@@ -88,7 +62,7 @@ def _parse(ln: str, trig: str) -> Dict[str, Any]:
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous HTTP POST (ADR-0033: gevent/eventlet compatible)."""
+    """HTTP POST. Awaits the Taskiq loop when a command portal is open."""
     url = params.get("url")
     data = params.get("data")
     json_body = params.get("json") or params.get("json_body")
@@ -111,9 +85,16 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         trace_id = None
     if trace_id:
         headers["X-Trace-Id"] = str(trace_id)
-    client = _get_http_client()
-    r = client.post(url, data=data, json=json_body, headers=headers, timeout=timeout)
-    return {"status": r.status_code, "headers": dict(r.headers), "text": r.text[:5000]}
+    r = portal_request(
+        "POST",
+        url,
+        headers=headers,
+        timeout=timeout,
+        limits=HTTP_LIMITS,
+        data=data,
+        json=json_body,
+    )
+    return {"status": r.status_code, "headers": r.headers, "text": r.text[:5000]}
 
 
 def register(registry: ToolRegistry) -> None:

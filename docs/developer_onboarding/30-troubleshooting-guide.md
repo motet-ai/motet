@@ -22,8 +22,8 @@ redis-cli -u redis://localhost:6379/0 ping
 # Check worker logs
 motet-cli local logs
 
-# Check task queue
-celery -A motet.core.workers.celery_app inspect active
+# Check worker readiness (Taskiq workers advertise here)
+motet-cli workers readiness
 ```
 
 **Solutions**:
@@ -46,7 +46,7 @@ celery -A motet.core.workers.celery_app inspect active
 curl http://localhost:8000/api/v1/workers/readiness
 
 # Check worker status
-celery -A motet.core.workers.celery_app inspect stats
+motet-cli workers readiness
 ```
 
 **Solutions**:

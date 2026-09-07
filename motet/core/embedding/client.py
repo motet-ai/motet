@@ -5,15 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     HTTP client backend for the sibling embedding server. It preserves
     the same synchronous text embedding API as the in-process backend while
-    sending requests to the server-local FastAPI process.
+    sending requests to the server-local FastAPI process. Production requests
+    use portal_request so a command portal awaits httpx.AsyncClient instead
+    of blocking the Taskiq loop.
 
 Dependencies:
-    - httpx for connection-pooled HTTP requests to the embedding server
+    - motet.core.tools.portal_http: portal_request (httpx.AsyncClient on a portal)
     - motet.core.resilience.retry for exponential retry backoff
     - time for fallback retry sleeps outside worker images
     - structlog for request failure logging
@@ -29,6 +31,7 @@ Notes:
     - The client fails loudly on transport and server errors. Callers that need
       degraded retrieval behavior should catch errors at the command/service
       boundary where fallback semantics are explicit.
+    - ``_client`` is a test injection. Production uses portal_request.
 """
 
 from __future__ import annotations
@@ -116,12 +119,42 @@ class HttpEmbeddingServiceClient:
             circuit_breaker_recovery_timeout_seconds=self.circuit_breaker_recovery_timeout_seconds,
         )
 
-    def _get_client(self) -> Any:
-        if self._client is None:
-            import httpx
+    def _http_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Optional[dict[str, Any]] = None,
+        params: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """GET/POST JSON. Injected ``_client`` is for tests; else portal_request."""
 
-            self._client = httpx.Client(base_url=self.endpoint, timeout=self.timeout_seconds)
-        return self._client
+        if self._client is not None:
+            request_kwargs: dict[str, Any] = {"params": params}
+            if json is not None:
+                request_kwargs["json"] = json
+            response = getattr(self._client, method)(path, **request_kwargs)
+            response.raise_for_status()
+            return response.json()
+
+        from motet.core.tools.portal_http import portal_request
+
+        http_kwargs: dict[str, Any] = {}
+        if json is not None:
+            http_kwargs["json"] = json
+        if params is not None:
+            http_kwargs["params"] = params
+        response = portal_request(
+            method.upper(),
+            f"{self.endpoint}{path}",
+            timeout=self.timeout_seconds,
+            **http_kwargs,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Embedding server {path} returned non-object JSON")
+        return data
 
     def embed(self, text: str, model: Optional[str] = None) -> List[float]:
         """Generate embedding for one text through the sibling server."""
@@ -182,12 +215,7 @@ class HttpEmbeddingServiceClient:
 
         for attempt in range(1, self.max_attempts + 1):
             try:
-                request_kwargs: dict[str, Any] = {"params": params}
-                if json is not None:
-                    request_kwargs["json"] = json
-                response = getattr(self._get_client(), method)(path, **request_kwargs)
-                response.raise_for_status()
-                data = response.json()
+                data = self._http_json(method, path, json=json, params=params)
                 self._record_success(operation=operation)
                 return data
             except Exception as e:

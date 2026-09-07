@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Redis-backed checkpoint store for paused workflow runs.
     When the workflow executor hits a step that needs an external party (client
     handback tool, elicitation, confirmation, or OAuth), it persists graph cursor,
     step results, and pending interactions here, sets WorkflowStatus.PAUSED, and
-    returns from the Celery task. resume_workflow later loads the checkpoint,
+    returns from the worker task. resume_workflow later loads the checkpoint,
     validates the resume payload against recorded interaction ids, and continues
     on (possibly) a different worker.
 
@@ -77,6 +77,11 @@ Notes:
       design: a bookkeeping write must not fail an otherwise healthy run.
     - Interaction index entries exist only while a run is paused; they are dropped
       on claim so an answered tool_call_id cannot resolve to a run again.
+    - Checkpoint saves, index reconciles, and cancel-control probes use the
+      portal-aware client facade (``get_portal_redis_client``): on a command
+      portal they await the async client; off-portal they use the sync
+      client. Operator listing (``list_paused_workflow_runs``) is API-side
+      and stays sync.
 """
 
 from __future__ import annotations
@@ -487,7 +492,7 @@ def store_workflow_checkpoint(checkpoint: WorkflowCheckpoint) -> str:
     terminal run is neither (an answered interaction id must not resolve to a run
     that already consumed it).
     """
-    from motet.core.distributed.redis_manager import get_sync_redis_client
+    from motet.core.distributed.redis_manager import get_portal_redis_client
 
     checkpoint.updated_at = time.time()
     is_paused = _status_value(checkpoint) == WorkflowRunStatus.PAUSED.value
@@ -503,7 +508,6 @@ def store_workflow_checkpoint(checkpoint: WorkflowCheckpoint) -> str:
         error_label="workflow_checkpoint",
     )
     try:
-        client = get_sync_redis_client(_SERVICE)
         if is_paused:
             for interaction_id in checkpoint.interaction_ids():
                 write_id_index(
@@ -515,12 +519,14 @@ def store_workflow_checkpoint(checkpoint: WorkflowCheckpoint) -> str:
                     target_id=checkpoint.workflow_run_id,
                     ttl_seconds=WORKFLOW_CHECKPOINT_TTL_SECONDS,
                 )
-            client.zadd(
+            get_portal_redis_client(_SERVICE).zadd(
                 paused_key, {checkpoint.workflow_run_id: checkpoint.updated_at}
             )
         else:
-            client.zrem(paused_key, checkpoint.workflow_run_id)
-        _reconcile_by_task_index(client, checkpoint)
+            get_portal_redis_client(_SERVICE).zrem(
+                paused_key, checkpoint.workflow_run_id
+            )
+        _reconcile_by_task_index(checkpoint)
     except Exception as e:
         logger.error(
             "workflow_checkpoint_index_reconcile_failed",
@@ -694,11 +700,14 @@ def release_workflow_run_to_paused(checkpoint: WorkflowCheckpoint) -> None:
         )
 
 
-def _reconcile_by_task_index(client: Any, checkpoint: WorkflowCheckpoint) -> None:
+def _reconcile_by_task_index(checkpoint: WorkflowCheckpoint) -> None:
     """Maintain ``workflow_runs:by_task:{task_id}`` for ADR-0131 task→workflow bridge."""
+    from motet.core.distributed.redis_manager import get_portal_redis_client
+
     task_id = (checkpoint.task_id or "").strip()
     if not task_id or not checkpoint.workflow_run_id:
         return
+    client = get_portal_redis_client(_SERVICE)
     key = _by_task_index_key(task_id)
     member = _encode_by_task_member(
         checkpoint.tenant_id, checkpoint.motet_id, checkpoint.workflow_run_id
@@ -707,8 +716,10 @@ def _reconcile_by_task_index(client: Any, checkpoint: WorkflowCheckpoint) -> Non
     if status in {s.value for s in TERMINAL_WORKFLOW_RUN_STATUSES}:
         client.srem(key, member)
         return
-    client.sadd(key, member)
-    client.expire(key, WORKFLOW_CHECKPOINT_TTL_SECONDS)
+    pipe = client.pipeline()
+    pipe.sadd(key, member)
+    pipe.expire(key, WORKFLOW_CHECKPOINT_TTL_SECONDS)
+    pipe.execute()
 
 
 def list_workflow_runs_for_task(task_id: Optional[str]) -> List[Dict[str, str]]:
@@ -814,11 +825,10 @@ def is_workflow_cancelled(
     if not run_id:
         return False
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
         key = _control_key(tenant_id, motet_id, run_id)
-        if not client.exists(key):
+        if not get_portal_redis_client(_SERVICE).exists(key):
             return False
         payload = peek_workflow_run_control(
             tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=run_id
@@ -862,10 +872,11 @@ def clear_workflow_run_control(
     if not workflow_run_id:
         return
     try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
+        from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        client = get_sync_redis_client(_SERVICE)
-        client.delete(_control_key(tenant_id, motet_id, workflow_run_id))
+        get_portal_redis_client(_SERVICE).delete(
+            _control_key(tenant_id, motet_id, workflow_run_id)
+        )
     except Exception as e:
         logger.warning(
             "workflow_control_clear_failed",

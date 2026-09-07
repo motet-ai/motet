@@ -10,7 +10,234 @@ At runtime the actual implementation is injected by the Motet runtime.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+
+
+@runtime_checkable
+class MemoryHelper(Protocol):
+    """Memory helper. store / recall / tag / forget.
+
+    Writes and recall raise CommandExecutionError on transport or
+    infrastructure failure. An empty recall list means no matching
+    memories, never that the store was unreachable.
+    """
+
+    def store(
+        self,
+        content: str,
+        type: str = "note",
+        tags: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]: ...
+
+    def recall(
+        self,
+        query: str = "",
+        limit: int = 10,
+        tags: Optional[List[str]] = None,
+        **kwargs: Any,
+    ) -> List[Dict[str, Any]]: ...
+
+    def tag(
+        self,
+        tags: Optional[List[str]] = None,
+        op: str = "add",
+        memory_ids: Optional[List[str]] = None,
+        conversation_id: Optional[str] = None,
+        filter_tag: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]: ...
+
+    def forget(
+        self,
+        memory_ids: Optional[List[str]] = None,
+        conversation_id: Optional[str] = None,
+        filter_tag: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]: ...
+
+
+@runtime_checkable
+class ToolsHelper(Protocol):
+    """Tools helper. get / list / execute. Use canonical tool names.
+
+    execute() returns a tool observation dict. Tool-level failure is
+    ``{"status": "error", "error": ...}``. Transport and other
+    infrastructure errors raise.
+    """
+
+    def get(self, name: str) -> Any: ...
+
+    def list(self) -> Dict[str, Any]: ...
+
+    def execute(
+        self,
+        name: str,
+        params: Dict[str, Any],
+        *,
+        allow: Optional[set] = None,
+        deny: Optional[set] = None,
+        timeout: Optional[float] = None,
+        role: Optional[str] = None,
+        persist_observation: bool = True,
+    ) -> Dict[str, Any]: ...
+
+
+@runtime_checkable
+class AgentsHelper(Protocol):
+    """Agents helper. list / get / turn.
+
+    get() returns None only when the agent is absent. list() may fall
+    back to local discovery after a command-transport failure.
+    """
+
+    def list(self, principal_roles: Optional[List[str]] = None) -> List[Dict[str, Any]]: ...
+
+    def get(self, agent_id: str) -> Optional[Any]: ...
+
+    def turn(self, agent_id: str, messages: List[Any], **kwargs: Any) -> Any: ...
+
+
+@runtime_checkable
+class ModelsHelper(Protocol):
+    """Models helper. list / get / infer / stream.
+
+    list() raises on infrastructure failure; an empty list means none
+    exist. get() returns None only when the spec is absent.
+    """
+
+    def list(self, provider: Optional[str] = None) -> List[Any]: ...
+
+    def get(self, provider: str, name: str) -> Optional[Any]: ...
+
+    def infer(self, provider: str, model_name: str, messages: List[Any], **kwargs: Any) -> Any: ...
+
+    def stream(self, provider: str, model_name: str, messages: List[Any], **kwargs: Any) -> Any: ...
+
+
+@runtime_checkable
+class WorkflowsHelper(Protocol):
+    """Workflows helper. list / get / run.
+
+    list() raises on infrastructure failure; an empty list means none
+    exist. get() returns None only when the workflow is absent.
+    """
+
+    def list(self) -> List[Any]: ...
+
+    def get(self, workflow_id: str) -> Optional[Any]: ...
+
+    def run(self, workflow_id: str, context: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Any: ...
+
+
+@runtime_checkable
+class SchedulesHelper(Protocol):
+    """Schedules helper. create / list. create raises on failure."""
+
+    def create(
+        self,
+        target_command_type: str,
+        target_command_data: Dict[str, Any],
+        schedule_type: str,
+        **kwargs: Any,
+    ) -> Any: ...
+
+    def list(self) -> List[Any]: ...
+
+
+@runtime_checkable
+class CommandsHelper(Protocol):
+    """Commands helper. list / get / run for discovery and run-by-type."""
+
+    def list(self, bundle_id: Optional[str] = None) -> List[str]: ...
+
+    def get(self, command_type: str) -> Optional[Any]: ...
+
+    def run(self, command_type: str, data: Any, **kwargs: Any) -> Any: ...
+
+
+@runtime_checkable
+class ConversationsHelper(Protocol):
+    """Conversations helper. list / get / clear / register / rename."""
+
+    def list(
+        self,
+        limit: int = 100,
+        agent_id: Optional[str] = None,
+        surface_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
+
+    def get(self, conversation_id: str) -> Dict[str, Any]: ...
+
+    def clear(self, conversation_id: str) -> Dict[str, Any]: ...
+
+    def register(
+        self,
+        conversation_id: str,
+        title: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        surface_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+
+    def rename(self, conversation_id: str, title: str) -> Dict[str, Any]: ...
+
+
+@runtime_checkable
+class VaultHelper(Protocol):
+    """Vault helper. Identity is the current MotetContext.
+
+    Do not pass tenant, principal, or a context object. None from
+    get_credential / get_api_key means the secret is absent.
+    """
+
+    def get_credential(
+        self, credential_key: str, **kwargs: Any
+    ) -> Optional[Dict[str, Any]]: ...
+
+    def store_credential(
+        self,
+        credential_key: str,
+        credential_data: Dict[str, Any],
+        **kwargs: Any,
+    ) -> bool: ...
+
+    def get_api_key(self, service_name: str, **kwargs: Any) -> Optional[str]: ...
+
+
+class RedisLike(Protocol):
+    """Portal-aware Redis client. Ordinary single-op redis-py calls plus
+    a buffered pipeline(); pubsub, scan_iter, and WATCH/MULTI are not
+    exposed.
+    """
+
+    def get(self, name: str) -> Any: ...
+
+    def set(self, name: str, value: Any, **kwargs: Any) -> Any: ...
+
+    def delete(self, *names: str) -> Any: ...
+
+    def exists(self, *names: str) -> Any: ...
+
+    def expire(self, name: str, time: Any) -> Any: ...
+
+    def incr(self, name: str, amount: int = 1) -> Any: ...
+
+    def hgetall(self, name: str) -> Any: ...
+
+    def hset(self, name: str, key: Any = None, value: Any = None, mapping: Any = None) -> Any: ...
+
+    def sadd(self, name: str, *values: Any) -> Any: ...
+
+    def smembers(self, name: str) -> Any: ...
+
+    def lrange(self, name: str, start: int, end: int) -> Any: ...
+
+    def xadd(self, name: str, fields: Any, **kwargs: Any) -> Any: ...
+
+    def zadd(self, name: str, mapping: Any, **kwargs: Any) -> Any: ...
+
+    def pipeline(self, transaction: bool = True) -> Any: ...
 
 
 class MotetContext(Protocol):
@@ -20,6 +247,11 @@ class MotetContext(Protocol):
     Use this type for the second parameter of your command function so that
     IDEs and type checkers understand motet.*. The real implementation
     is provided by the Motet runtime.
+
+    Resource helpers raise on infrastructure failure. Absence is data:
+    an empty list or None means the item does not exist. tools.execute
+    is the exception — tool-level failure is returned as an observation
+    dict. Soft error handling uses motet.maybe(...).
     """
 
     # --- Context identifiers ---
@@ -64,74 +296,79 @@ class MotetContext(Protocol):
         ...
 
     @property
-    def redis(self) -> Any:
-        """Redis connection (for state/streaming)."""
+    def redis(self) -> RedisLike:
+        """Portal-aware Redis client (redis-py-shaped; safe on the worker loop).
+
+        Ordinary redis-py calls work directly; pubsub, scan_iter iterators,
+        and WATCH/MULTI transactions are not exposed.
+        """
         ...
 
     # --- Resource access ---
     @property
-    def stack(self) -> Any:
-        """Core stack instance (advanced)."""
+    def memory(self) -> MemoryHelper:
+        """Memory helper. store()/recall()/tag()/forget()."""
         ...
 
     @property
-    def memory(self) -> Any:
-        """Memory helper. store()/recall()/tag()/forget(); delegates to memory commands when context exists."""
+    def tools(self) -> ToolsHelper:
+        """Tools helper. execute()/get()/list(); use canonical tool names."""
         ...
 
     @property
-    def tools(self) -> Any:
-        """Tools helper. execute()/get()/list(); execute delegates to tool_execution when context exists; use canonical tool names."""
+    def agents(self) -> AgentsHelper:
+        """Agents helper. list()/get()/turn()."""
         ...
 
     @property
-    def agents(self) -> Any:
-        """Agents helper. list()/get()/turn(); turn delegates to agent_turn command."""
+    def models(self) -> ModelsHelper:
+        """Models helper. list()/get()/infer()/stream()."""
         ...
 
     @property
-    def models(self) -> Any:
-        """Models helper. list()/get()/infer()/stream(); infer/stream delegate to model commands."""
+    def workflows(self) -> WorkflowsHelper:
+        """Workflows helper. list()/get()/run()."""
         ...
 
     @property
-    def workflows(self) -> Any:
-        """Workflows helper. list()/get()/run(); run delegates to workflow_execution command."""
+    def schedules(self) -> SchedulesHelper:
+        """Schedules helper. create()/list()."""
         ...
 
     @property
-    def schedules(self) -> Any:
-        """Schedules helper. create()/list(); create uses ScheduleCommand."""
+    def commands(self) -> CommandsHelper:
+        """Commands helper. list()/get()/run() for discovery and run-by-type."""
         ...
 
     @property
-    def commands(self) -> Any:
-        """Commands helper. list()/get()/run() for discovery and run-by-type (dynamic dispatch)."""
+    def conversations(self) -> ConversationsHelper:
+        """Conversations helper. list()/get()/clear()/register()/rename()."""
         ...
 
     @property
-    def conversations(self) -> Any:
-        """Conversations helper. list()/get()/clear()/register()/rename(); delegates to conversation commands when context exists."""
-        ...
-
-    @property
-    def vault(self) -> Any:
-        """Vault client for secure credentials."""
+    def vault(self) -> VaultHelper:
+        """Vault helper. get_credential / store_credential / get_api_key."""
         ...
 
     @property
     def event_bus(self) -> Any:
-        """Event bus for publishing custom events."""
+        """Event bus for publishing custom events (unstable surface)."""
         ...
 
     @property
     def artifact_store(self) -> Any:
-        """Artifact store with pre-bound isolation context."""
+        """Artifact store with pre-bound isolation context (unstable surface)."""
         ...
 
     @property
-    def distributed_context(self) -> Any:
-        """Full distributed context (advanced)."""
+    def replaying(self) -> bool:
+        """True while a resumable body is fast-forwarding its journal on re-entry.
+
+        The runtime already skips ``stream_event`` / ``publish_event`` during
+        replay; check this before any other side effect that must not repeat
+        (external writes not routed through commands). Always False in
+        non-resumable commands and on the first slice.
+        """
         ...
 
     # --- Helpers ---
@@ -196,9 +433,15 @@ class MotetContext(Protocol):
         command: Any,
         data: Any,
         *,
+        suspend: bool = False,
         command_template: Optional[Dict[str, Any]] = None,
     ) -> Any:
-        """Execute command and return unwrapped data, or raise on error."""
+        """Execute command and return unwrapped data, or raise on error.
+
+        ``suspend=True`` (commands declared ``resumable=True`` only) releases
+        the worker slot while the child runs; the body re-enters when the
+        child completes, with this call returning the recorded result.
+        """
         ...
 
     def join(
@@ -206,8 +449,13 @@ class MotetContext(Protocol):
         command_data_pairs: List[Tuple[Any, Any]],
         *,
         raise_on_first_error: bool = True,
+        suspend: bool = False,
     ) -> List[Any]:
-        """Execute multiple commands in parallel; return list of unwrapped results."""
+        """Execute multiple commands in parallel; return list of unwrapped results.
+
+        ``suspend=True`` (resumable commands only) releases the worker slot
+        for the whole barrier and re-enters once every child has completed.
+        """
         ...
 
     def apply(
@@ -217,8 +465,13 @@ class MotetContext(Protocol):
         *,
         command_template: Optional[Dict[str, Any]] = None,
         batch_size: Optional[int] = None,
+        suspend: bool = False,
     ) -> List[Any]:
-        """Apply the same command to multiple inputs in parallel; returns unwrapped list."""
+        """Apply the same command to multiple inputs in parallel; returns unwrapped list.
+
+        ``suspend=True`` (resumable commands only) releases the worker slot
+        while the batch runs; ``batch_size`` is not applied on that path.
+        """
         ...
 
     def maybe(
@@ -226,7 +479,12 @@ class MotetContext(Protocol):
         command: Any,
         data: Any,
         *,
+        suspend: bool = False,
         command_template: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
-        """Execute command; return (data, error) tuple. No exception on failure."""
+        """Execute command; return (data, error) tuple. No exception on failure.
+
+        ``suspend=True`` (resumable commands only) releases the worker slot
+        for the wait, exactly as it does for ``do``.
+        """
         ...

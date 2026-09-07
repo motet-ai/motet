@@ -11,7 +11,7 @@ Description:
     Command execution system for the Motet distributed framework.
     Provides distributed command execution with routing, monitoring, and error handling.
     all workers (cloud and local) share the Valkey broker and use
-    standard Celery routing. Local workers reach Valkey via WireGuard tunnel.
+    standard Taskiq routing. Local workers reach Valkey via WireGuard tunnel.
 
 Dependencies:
     - Worker router and communication

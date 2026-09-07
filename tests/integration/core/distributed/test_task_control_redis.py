@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-19
+Last Modified: 2026-09-02
 
 Description:
     Real-Redis integration tests for ADR-0131 task-level cooperative cancel
@@ -26,7 +26,7 @@ Usage:
 
 Notes:
     - Uses unique task/waiter ids and cleans keys in finally blocks.
-    - Does not require Celery workers; exercises the Redis control plane only.
+    - Does not require Taskiq workers; exercises the Redis control plane only.
 """
 
 from __future__ import annotations
@@ -218,7 +218,7 @@ def test_real_redis_cancel_fans_out_to_multiple_waiters() -> None:
 def test_real_redis_result_wake_completes_wait() -> None:
     """Result done + LPUSH unblocks wait_for_command_outcome as completed."""
     task_id = _unique_id("result")
-    waiter_id = _unique_id("celery")
+    waiter_id = _unique_id("transport")
     outcome_box: List[Any] = [None]
     started = threading.Event()
 

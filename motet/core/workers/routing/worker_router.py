@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-09-02
 
 Description:
     Central routing engine that consolidates all routing logic from the previous
@@ -792,7 +792,7 @@ class WorkerRouter:
         to pool type mismatch - they just perform better on preferred pools.
         
         Pool type mapping:
-        - "high_concurrency" matches: eventlet, gevent, threads
+        - "high_concurrency" matches: asyncio, threads
         - "process" matches: fork
         - None (no preference): no reordering
         
@@ -822,8 +822,7 @@ class WorkerRouter:
             matches = False
             
             if preferred_pool_type == "high_concurrency":
-                # High concurrency pools: eventlet, gevent, threads
-                matches = worker_pool_type in ['eventlet', 'gevent', 'threads']
+                matches = worker_pool_type in ("asyncio", "threads")
             elif preferred_pool_type == "process":
                 # Process isolation pool: fork
                 matches = worker_pool_type == 'fork'

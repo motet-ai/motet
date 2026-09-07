@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Stores and retrieves artifact text chunks in a tenant-scoped Valkey
@@ -18,7 +18,8 @@ Description:
 Dependencies:
     - array for FLOAT32 vector serialization
     - re for RediSearch TAG escaping
-    - motet.core.distributed.redis_manager for sync binary Redis clients
+    - motet.core.distributed.redis_manager for sync binary Redis clients and
+      portal_redis_call on retrieve (FT.SEARCH, SCAN, HGETALL)
     - motet.core.rag.types for chunk and search result models
 
 Usage:
@@ -212,6 +213,19 @@ class ArtifactChunkRepository:
 
             self._redis = get_redis_manager().get_sync_binary_client(redis_client_id)
 
+    def _portal_call(self, op: Any) -> Any:
+        from ..distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            op,
+            client_id=self._redis_client_id,
+            binary=True,
+            sync_client=self._redis,
+        )
+
+    def _portal_execute(self, *command: Any) -> Any:
+        return self._portal_call(lambda client, cmd=command: client.execute_command(*cmd))
+
     @staticmethod
     def index_name(tenant_id: str) -> str:
         """Return the per-tenant artifact chunk index name."""
@@ -265,7 +279,7 @@ class ArtifactChunkRepository:
         index_name = f"artifact_chunks_text_probe:{uuid.uuid4().hex}"
         prefix = f"artifact_chunk_text_probe:{uuid.uuid4().hex}:"
         try:
-            self._redis.execute_command(
+            self._portal_execute(
                 "FT.CREATE",
                 index_name,
                 "ON",
@@ -287,7 +301,7 @@ class ArtifactChunkRepository:
             )
         finally:
             try:
-                self._redis.execute_command("FT.DROPINDEX", index_name)
+                self._portal_execute("FT.DROPINDEX", index_name)
             except Exception:
                 pass
         return bool(self._native_text_supported)
@@ -365,7 +379,7 @@ class ArtifactChunkRepository:
 
         info: Any = None
         try:
-            info = self._redis.execute_command("FT.INFO", index_name)
+            info = self._portal_execute("FT.INFO", index_name)
         except Exception:
             info = None
 
@@ -378,7 +392,7 @@ class ArtifactChunkRepository:
                 return
             try:
                 # Keep documents (no DD) — only the search definition is stale.
-                self._redis.execute_command("FT.DROPINDEX", index_name)
+                self._portal_execute("FT.DROPINDEX", index_name)
                 logger.warning(
                     "artifact_rag_index_schema_migrated",
                     index=index_name,
@@ -495,7 +509,7 @@ class ArtifactChunkRepository:
                 "200",
             ]
         )
-        self._redis.execute_command(*schema)
+        self._portal_execute(*schema)
 
     def delete_source_chunks(self, *, tenant_id: str, source_artifact_id: str) -> int:
         """Delete all indexed chunks for a source artifact in one tenant."""
@@ -513,7 +527,7 @@ class ArtifactChunkRepository:
                 seen.add(decoded)
                 keys.append(key)
         if keys:
-            self._redis.delete(*keys)
+            self._portal_call(lambda c: c.delete(*keys))
         return len(keys)
 
     def count_source_chunks(self, *, tenant_id: str, source_artifact_id: str) -> int:
@@ -538,7 +552,7 @@ class ArtifactChunkRepository:
         for prefix in self.key_prefixes(tenant_id):
             pattern = f"{prefix}{source_artifact_id}:*"
             for key in self._scan_keys(pattern=pattern, count=500):
-                raw = self._redis.hgetall(key)
+                raw = self._portal_call(lambda c, k=key: c.hgetall(k))
                 if not isinstance(raw, dict):
                     continue
                 doc = {str(_decode(field)): _decode(value) for field, value in raw.items()}
@@ -560,7 +574,7 @@ class ArtifactChunkRepository:
             return 0
         index_name = self.index_name(tenant_id)
         try:
-            self._redis.execute_command("FT.INFO", index_name)
+            self._portal_execute("FT.INFO", index_name)
         except Exception:
             return 0
         query = (
@@ -569,7 +583,7 @@ class ArtifactChunkRepository:
             f"(@chunk_cache_key:{{{_escape_tag_query_value(chunk_cache_key)}}})"
         )
         try:
-            raw = self._redis.execute_command("FT.SEARCH", index_name, query, "LIMIT", "0", "0")
+            raw = self._portal_execute("FT.SEARCH", index_name, query, "LIMIT", "0", "0")
         except Exception as e:
             logger.warning(
                 "artifact_chunk_cache_key_search_failed",
@@ -592,7 +606,11 @@ class ArtifactChunkRepository:
         while True:
             scan_result = cast(
                 tuple[int, list[Any]],
-                self._redis.scan(cursor=cursor, match=pattern, count=count),
+                self._portal_call(
+                    lambda c, cur=cursor, pat=pattern, cnt=count: c.scan(
+                        cursor=cur, match=pat, count=cnt
+                    )
+                ),
             )
             cursor, batch = scan_result
             keys.extend(batch or [])
@@ -663,9 +681,11 @@ class ArtifactChunkRepository:
                 "content_hash": chunk.content_hash,
                 "embedding": self._to_float32_bytes(embedding),
             }
-            self._redis.hset(key, mapping=mapping)
+            self._portal_call(lambda c, k=key, mp=mapping: c.hset(k, mapping=mp))
             if chunk.expires_at:
-                self._redis.expireat(key, int(chunk.expires_at))
+                self._portal_call(
+                    lambda c, k=key, ts=int(chunk.expires_at): c.expireat(k, ts)
+                )
             written += 1
         return written
 
@@ -808,7 +828,7 @@ class ArtifactChunkRepository:
             artifact_tags=artifact_tags,
             top_k=top_k,
         )
-        response = self._redis.execute_command(*command)
+        response = self._portal_execute(*command)
         return self._parse_search_response(response)
 
     def _parse_search_response(self, response: Any) -> list[ArtifactChunkSearchResult]:
@@ -947,7 +967,7 @@ class ArtifactChunkRepository:
                 if key_str in seen_keys:
                     continue
                 seen_keys.add(key_str)
-                raw = self._redis.hgetall(key)
+                raw = self._portal_call(lambda c, k=key: c.hgetall(k))
                 chunk = self._parse_hash_mapping(raw)
                 if chunk is None:
                     continue

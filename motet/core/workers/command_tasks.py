@@ -5,10 +5,10 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-05
 
 Description:
-    Celery tasks for distributed command processing, execution, and coordination.
+    Taskiq tasks for distributed command processing, execution, and coordination.
     Handles core distributed command execution logic for the Motet system.
     Edge worker command scope fails closed when tenant/principal ids are unset
     unless ``MOTET_EDGE_SCOPE_FAIL_OPEN`` is enabled (local single-tenant stacks).
@@ -18,30 +18,40 @@ Description:
     opening personal/device edges to cross-principal bundle deploys.
     dispatch gate honors sticky cancel via inherited ``cancel_scopes``
     (one variadic EXISTS); root commands register the live task index;
-    ``task_postrun`` wakes parked parents only when ``cmd:outcome`` exists
-    (persist already stored it) or after writing a failure envelope for a
-    hard kill / revoke (issue #229). It must not LPUSH a result wake on an
-    empty GET — that is the false-complete that crashed gather joins.
+    transport post-execute wakes parked parents only when ``cmd:outcome``
+    exists (persist already stored it) or after writing a failure envelope
+    for a hard kill. It must not LPUSH a result wake on an empty GET — that
+    is the false-complete that crashed gather joins.
+    ``imf.commands.process``, ``imf.commands.batch_process``, and
+    ``imf.commands.retry`` are ``async def``. Taskiq process placement
+    uses a portal for ``core.*`` / ``on_loop`` and a dedicated thread
+    pool for other bundle commands. In-process callers without a portal
+    still open one so adapter streams stay on one loop. ``batch_process``
+    and ``retry`` stay portal'd. Bundle commands stay ``def``.
 
 Dependencies:
-    - Celery: Distributed task queue
+    - Taskiq: Command transport (``@broker.task``)
+    - motet.core.workers.sync_portal: portal so sync command bodies can await
     - datetime: Time and date handling
     - typing: Type hints and annotations
     - Command execution system
 
 Usage:
-    from motet.core.workers.command_tasks import process_distributed_command
-    
-    # Process command
-    result = process_distributed_command.delay(command_data)
+    from motet.core.workers.taskiq_app import enqueue_process_command
+
+    waiter_id = enqueue_process_command(command_data, queue_name="worker.cloud_worker1")
 
 Notes:
     - Provides distributed command execution
     - Includes command coordination and management
     - Supports task binding and error handling
     - Integrates with distributed architecture
+    - Readiness occupancy increments at slice start and decrements in the
+      same finally (including suspended slices). The Redis counter itself
+      is HINCRBY-only; heartbeat must not rewrite it.
 """
 
+import asyncio
 import json
 import os
 import time
@@ -49,17 +59,43 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import structlog
-from celery.signals import task_postrun
 
-from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
-
-from .celery_app import celery_app
+from motet.core.constants import PROCESS_COMMAND_TASK
+from .taskiq_app import broker, current_transport_task_id, enqueue_named_task
 
 logger = structlog.get_logger(__name__)
 
+def _run_process_command(command_data: str) -> Dict[str, Any]:
+    """Run ``imf.commands.process`` in-process (no nested Taskiq kick).
+
+    Opens a command portal when the caller has none so adapter streams stay
+    on one event loop.
+    """
+    from motet.core.workers.sync_portal import (
+        portal_await,
+        has_command_portal,
+        run_sync_command_with_portal,
+    )
+
+    if has_command_portal():
+        result = _process_distributed_command_sync(command_data)
+    else:
+        result = portal_await(
+            run_sync_command_with_portal(
+                _process_distributed_command_sync, command_data
+            )
+        )
+    if not isinstance(result, dict):
+        return {
+            "status": "error",
+            "error": f"unexpected process result: {type(result).__name__}",
+        }
+    return result
+
+
 WAIT_OUTCOME_MISSING_ERROR = (
     "Command hard-killed or lost before wait outcome was stored "
-    "(Celery time limit, revoke, or worker exit)"
+    "(time limit, revoke, or worker exit)"
 )
 
 
@@ -129,7 +165,7 @@ def _persist_missing_wait_outcome(
 
     detail = WAIT_OUTCOME_MISSING_ERROR
     if state:
-        detail = f"{detail} (celery_state={state})"
+        detail = f"{detail} (transport_state={state})"
     envelope = {
         "status": "error",
         "error": detail,
@@ -150,48 +186,10 @@ def _persist_missing_wait_outcome(
         "command_wait_outcome_synthesized_after_worker_exit",
         command_id=command_id,
         command_type=envelope["command_type"],
-        celery_task_id=waiter_id,
-        celery_state=state,
+        transport_task_id=waiter_id,
+        transport_state=state,
     )
     signal_command_result(waiter_id)
-
-
-@task_postrun.connect(sender=None)
-def _signal_command_result_wake(
-    sender: Any = None,
-    task_id: str | None = None,
-    args: Any = None,
-    state: Any = None,
-    **_kwargs: Any,
-) -> None:
-    """ADR-0131 / #229: wake only after a Motet ``cmd:outcome`` envelope exists."""
-    try:
-        name = getattr(sender, "name", None) if sender is not None else None
-        if name != CELERY_PROCESS_COMMAND_TASK:
-            return
-        if not task_id:
-            return
-        identity = _command_identity_from_process_args(args)
-        if identity is None:
-            logger.warning(
-                "command_result_wake_skipped_no_identity",
-                celery_task_id=task_id,
-                celery_state=state,
-            )
-            return
-        _persist_missing_wait_outcome(
-            identity=identity,
-            waiter_id=task_id,
-            state=str(state) if state else None,
-        )
-    except Exception as e:
-        logger.warning(
-            "command_result_wake_signal_failed",
-            celery_task_id=task_id,
-            error=str(e),
-            error_type=type(e).__name__,
-            exc_info=True,
-        )
 
 
 def _event_bus_for_worker(worker_id: str):
@@ -342,13 +340,13 @@ def dispatch_cancel_gate_result(
     *,
     start_time: float,
     worker_id: str,
-    celery_task_id: str,
+    transport_task_id: str,
     cancel_scopes: Optional[List[str]] = None,
     motet_task_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Refuse execution if any inherited cancel scope is sticky.
 
-    Returns the Celery-shaped payload ``process_distributed_command`` should
+    Returns the payload ``process_distributed_command`` should
     return, or ``None`` if the command may proceed.
     """
     from motet.core.distributed.task_control import (
@@ -421,7 +419,7 @@ def dispatch_cancel_gate_result(
         "command_id": command.command_id,
         "execution_time_ms": execution_time,
         "worker_id": worker_id,
-        "task_id": celery_task_id,
+        "task_id": transport_task_id,
         "cancelled": True,
     }
 
@@ -458,7 +456,7 @@ def persist_command_wait_outcome(
 ) -> None:
     """Write ``cmd:outcome:{command_id}`` then LPUSH the result wake (#229).
 
-    Parents read this envelope instead of Celery ``AsyncResult``. Store must
+    Parents read this envelope instead of a broker result backend. Store must
     succeed before the wake so BLPOP cannot race an empty GET. ``result``
     may be ``{_redis_result_key: ...}`` when the domain body was offloaded
     to ``cmd:result``; ``retrieve_command_wait_outcome`` hydrates it.
@@ -503,8 +501,69 @@ def persist_command_wait_outcome(
         signal_command_result(waiter_id)
 
 
-@celery_app.task(name=CELERY_PROCESS_COMMAND_TASK, bind=True, ignore_result=True)
-def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
+def _maybe_resume_continuation_parent(command: Any) -> None:
+    """Decrement a suspended parent's barrier; enqueue its resume at zero.
+
+    Called after the child's ``cmd:outcome`` is persisted (success or error)
+    so the resume slice can hydrate the journal from stored envelopes. The
+    barrier decrement is atomic; exactly one child observes zero and claims
+    the resume for the parent's current epoch.
+    """
+    try:
+        ctx = getattr(command, "distributed_context", None)
+        parent_id = getattr(ctx, "continuation_parent_id", None) if ctx else None
+        if not parent_id:
+            return
+        from motet.core.commands.continuation import (
+            enqueue_resume_slice,
+            on_child_complete,
+        )
+
+        job = on_child_complete(
+            parent_id,
+            command.command_id,
+            tenant_id=getattr(ctx, "tenant_id", None) if ctx else None,
+        )
+        if job:
+            enqueue_resume_slice(job)
+    except Exception as e:
+        logger.error(
+            "continuation_barrier_update_failed",
+            command_id=getattr(command, "command_id", None),
+            parent_command_id=getattr(
+                getattr(command, "distributed_context", None),
+                "continuation_parent_id",
+                None,
+            ),
+            error=str(e),
+            exc_info=True,
+        )
+
+
+@broker.task(task_name=PROCESS_COMMAND_TASK)
+async def process_distributed_command(command_data: str) -> Dict[str, Any]:
+    """Taskiq entry for ``imf.commands.process`` (async so the park can await)."""
+    from motet.core.workers.sync_portal import run_command_body
+
+    return await run_command_body(
+        _process_distributed_command_sync, command_data
+    )
+
+
+def _resume_epoch_for_meta(command: Any) -> Optional[int]:
+    """Positive resume_epoch from the slice context, or None (omit from cmd:meta)."""
+    ctx = getattr(command, "distributed_context", None)
+    raw = getattr(ctx, "resume_epoch", None) if ctx is not None else None
+    if raw is None or raw == "":
+        return None
+    try:
+        epoch = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return epoch if epoch > 0 else None
+
+
+def _process_distributed_command_sync(command_data: str) -> Dict[str, Any]:
     """
     Process a distributed command.
     
@@ -518,8 +577,9 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
         Dict containing command execution result
     """
     start_time = time.time()
-    celery_task_id = self.request.id
+    transport_task_id = current_transport_task_id()
     tenant_token = None
+    watchdog_token: Optional[int] = None
     
     # Get the proper worker ID using centralized logic to match registration
     try:
@@ -527,11 +587,11 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
         worker_id = get_worker_id()
     except Exception as e:
         logger.warning(
-            "worker_id_resolution_failed_using_celery_hostname",
+            "worker_id_resolution_failed",
             error=str(e),
             exc_info=True,
         )
-        worker_id = self.request.hostname
+        worker_id = "unknown"
     
     try:
         debug_mode = os.getenv("MOTET_DEBUG_MODE", "false").lower() == "true"
@@ -564,12 +624,26 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
             
             # Extract task_id from command's distributed context for event tracking
             # This ensures all commands in the same task flow use the same task_id
-            task_id = command.distributed_context.task_id if command.distributed_context else celery_task_id
+            task_id = command.distributed_context.task_id if command.distributed_context else transport_task_id
             from motet.core.distributed.task_control import bind_task_key_tenant
 
             tenant_token = bind_task_key_tenant(
                 getattr(command.distributed_context, "tenant_id", None)
             )
+            from motet.core.workers.sync_portal import has_command_portal
+            from motet.core.workers.loop_watchdog import (
+                is_watchdog_loop_thread,
+                push_running_command,
+            )
+
+            if has_command_portal() and is_watchdog_loop_thread():
+                watchdog_token = push_running_command(
+                    command_type=command.get_command_type(),
+                    command_id=command.command_id,
+                    preferred_pool_type=getattr(
+                        command.distributed_context, "preferred_pool_type", None
+                    ),
+                )
             
         except Exception as e:
             logger.error(
@@ -585,7 +659,7 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                 "error": f"Failed to deserialize command: {str(e)}",
                 "execution_time_ms": int((time.time() - start_time) * 1000),
                 "worker_id": worker_id,
-                "task_id": celery_task_id
+                "task_id": transport_task_id
             }
         
         # ADR-0095: edge worker command scope guard (defense-in-depth)
@@ -603,7 +677,7 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                 "error": rejection,
                 "execution_time_ms": int((time.time() - start_time) * 1000),
                 "worker_id": worker_id,
-                "task_id": locals().get("task_id", celery_task_id),
+                "task_id": locals().get("task_id", transport_task_id),
             }
 
         # ADR-0131: live-index registration is best-effort and must not skip
@@ -642,7 +716,7 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                 command,
                 start_time=start_time,
                 worker_id=worker_id,
-                celery_task_id=celery_task_id,
+                transport_task_id=transport_task_id,
                 cancel_scopes=cancel_scopes,
                 motet_task_id=motet_task_id,
             )
@@ -675,16 +749,20 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                 "command_id": command.command_id,
                 "execution_time_ms": execution_time,
                 "worker_id": worker_id,
-                "task_id": celery_task_id,
+                "task_id": transport_task_id,
                 "cancelled": True,
             }
 
-        # Increment active command count - READINESS SERVICE
+        # Increment active command count - READINESS SERVICE.
+        # Pair with decrement in the execute finally; skip decrement if
+        # increment never landed so we cannot steal a sibling's slot.
+        counted_active = False
         try:
             from ..distributed.worker_readiness import get_readiness_service
             
             readiness_service = get_readiness_service()
             readiness_service.increment_active_commands(worker_id)
+            counted_active = True
         except Exception as e:
             logger.warning(
                 "readiness_increment_active_commands_failed",
@@ -764,16 +842,16 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
         from .tasks import _create_worker_context
         from .invoker_context import set_worker_context, set_current_command_id, clear_current_command_id, get_current_command_id
 
-        # Get worker context for command execution (now sync)
-        worker_context = _create_worker_context()
-        
-        # Set the worker context for this execution thread
-        set_worker_context(worker_context)
-        
-        # Set the current command ID for parent tracking
-        set_current_command_id(command.command_id)
-        
         try:
+            # Get worker context for command execution (now sync)
+            worker_context = _create_worker_context()
+            
+            # Set the worker context for this execution thread
+            set_worker_context(worker_context)
+            
+            # Set the current command ID for parent tracking
+            set_current_command_id(command.command_id)
+            
             # Store command metadata for debugging and flow tracking
             try:
                 from ..distributed.redis_command_data_manager import get_redis_command_data_manager
@@ -784,6 +862,14 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                     agentic_loop_iteration_metadata_fields,
                 )
 
+                extra_meta: Dict[str, Any] = dict(
+                    agentic_loop_iteration_metadata_fields(
+                        getattr(command.distributed_context, "metadata", None)
+                    )
+                )
+                slice_epoch = _resume_epoch_for_meta(command)
+                if slice_epoch is not None:
+                    extra_meta["resume_epoch"] = slice_epoch
                 command_data_manager.store_command_metadata(
                     command_id=command.command_id,
                     command_type=command.get_command_type(),
@@ -796,9 +882,7 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                     worker_id=worker_id,
                     status="executing",
                     executed_at=datetime.utcnow().isoformat(),
-                    **agentic_loop_iteration_metadata_fields(
-                        getattr(command.distributed_context, "metadata", None)
-                    ),
+                    **extra_meta,
                 )
             except Exception as e:
                 logger.warning(
@@ -815,18 +899,35 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
             
             execution_time = int((time.time() - start_time) * 1000)
             
-            # Update command metadata with completion info
+            # Update command metadata: suspended waits write status=suspended
+            # plus resume_epoch; the finishing slice writes completed and
+            # keeps resume_epoch when this slice already resumed.
+            _slice_suspended = isinstance(result, dict) and result.get("status") == "suspended"
             try:
                 from ..distributed.redis_command_data_manager import get_redis_command_data_manager
                 command_data_manager = get_redis_command_data_manager()
                 
-                command_data_manager.update_command_metadata(
-                    command_id=command.command_id,
-                    tenant_id=command.distributed_context.tenant_id,
-                    status="completed",
-                    completed_at=datetime.utcnow().isoformat(),
-                    duration_ms=execution_time
-                )
+                if not _slice_suspended:
+                    _completed_meta = {
+                        "command_id": command.command_id,
+                        "tenant_id": command.distributed_context.tenant_id,
+                        "status": "completed",
+                        "completed_at": datetime.utcnow().isoformat(),
+                        "duration_ms": execution_time,
+                    }
+                    _done_epoch = _resume_epoch_for_meta(command)
+                    if _done_epoch is not None:
+                        _completed_meta["resume_epoch"] = _done_epoch
+                    command_data_manager.update_command_metadata(**_completed_meta)
+                else:
+                    _suspend_meta = {
+                        "command_id": command.command_id,
+                        "tenant_id": command.distributed_context.tenant_id,
+                        "status": "suspended",
+                    }
+                    if isinstance(result, dict) and result.get("resume_epoch") is not None:
+                        _suspend_meta["resume_epoch"] = result["resume_epoch"]
+                    command_data_manager.update_command_metadata(**_suspend_meta)
             except Exception as e:
                 logger.warning(
                     "command_metadata_update_failed",
@@ -841,19 +942,21 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
             # Always clear the command context when done
             clear_current_command_id()
             
-            # ALWAYS decrement active command count - even on exceptions
-            try:
-                from ..distributed.worker_readiness import get_readiness_service
-                
-                readiness_service = get_readiness_service()
-                readiness_service.decrement_active_commands(worker_id)
-            except Exception as e:
-                logger.warning(
-                    "readiness_decrement_active_commands_failed",
-                    worker_id=worker_id,
-                    error=str(e),
-                    exc_info=True,
-                )
+            # ALWAYS decrement when increment landed — even on exceptions
+            # or a suspended slice (the slot is free once this slice ends).
+            if counted_active:
+                try:
+                    from ..distributed.worker_readiness import get_readiness_service
+                    
+                    readiness_service = get_readiness_service()
+                    readiness_service.decrement_active_commands(worker_id)
+                except Exception as e:
+                    logger.warning(
+                        "readiness_decrement_active_commands_failed",
+                        worker_id=worker_id,
+                        error=str(e),
+                        exc_info=True,
+                    )
         
         execution_time = int((time.time() - start_time) * 1000)
         
@@ -864,6 +967,29 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
             command_type=command.get_command_type(),
             execution_time_ms=execution_time,
         )
+
+        # Continuation (journaled re-entry): a suspended slice ends without
+        # completing the command. No cmd:outcome persist, no waiter wake, no
+        # live-task unregister — the resume slice reuses this slice's waiter
+        # id, so whichever slice finally completes wakes the parked parent.
+        if isinstance(result, dict) and result.get("status") == "suspended":
+            logger.info(
+                "process_distributed_command_suspended",
+                worker_id=worker_id,
+                command_id=command.command_id,
+                command_type=command.get_command_type(),
+                resume_epoch=result.get("resume_epoch"),
+                execution_time_ms=execution_time,
+            )
+            return {
+                "status": "suspended",
+                "command_id": command.command_id,
+                "command_type": command.get_command_type(),
+                "resume_epoch": result.get("resume_epoch"),
+                "task_id": transport_task_id,
+                "worker_id": worker_id,
+                "execution_time_ms": execution_time,
+            }
         
         # Check if result was stored in Redis (indicated by _redis_result_key)
         result_stored_in_redis = isinstance(result, dict) and "_redis_result_key" in result
@@ -937,12 +1063,13 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
             "command_id": command.command_id,
             "execution_time_ms": execution_time,
             "worker_id": worker_id,
-            "task_id": celery_task_id,
+            "task_id": transport_task_id,
             "result_stored_in_redis": result_stored_in_redis,
             "tenant_id": getattr(ctx, "tenant_id", None) if ctx else None,
             "motet_id": getattr(ctx, "motet_id", None) if ctx else None,
         }
-        persist_command_wait_outcome(command, envelope, waiter_id=celery_task_id)
+        persist_command_wait_outcome(command, envelope, waiter_id=transport_task_id)
+        _maybe_resume_continuation_parent(command)
         return envelope
             
     except Exception as e:
@@ -1010,7 +1137,7 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
                         },
                         "execution_time_ms": execution_time,
                         "worker_id": worker_id,
-                        "task_id": locals().get("task_id", celery_task_id),
+                        "task_id": locals().get("task_id", transport_task_id),
                         # Add distributed context fields for consistency
                         "conversation_id": command_obj.distributed_context.conversation_id if command_obj.distributed_context else "",
                         "tenant_id": command_obj.distributed_context.tenant_id if command_obj.distributed_context else "",
@@ -1062,21 +1189,30 @@ def process_distributed_command(self, command_data: str) -> Dict[str, Any]:
             "command_id": getattr(command_obj, "command_id", "unknown"),
             "execution_time_ms": execution_time,
             "worker_id": worker_id,
-            "task_id": celery_task_id,
+            "task_id": transport_task_id,
             "tenant_id": getattr(ctx, "tenant_id", None) if ctx else None,
             "motet_id": getattr(ctx, "motet_id", None) if ctx else None,
         }
-        persist_command_wait_outcome(command_obj, envelope, waiter_id=celery_task_id)
+        persist_command_wait_outcome(command_obj, envelope, waiter_id=transport_task_id)
+        if command_obj is not None:
+            _maybe_resume_continuation_parent(command_obj)
         return envelope
     finally:
+        if watchdog_token is not None:
+            try:
+                from motet.core.workers.loop_watchdog import pop_running_command
+
+                pop_running_command(watchdog_token)
+            except Exception:
+                pass
         if tenant_token is not None:
             from motet.core.distributed.task_control import reset_task_key_tenant
 
             reset_task_key_tenant(tenant_token)
 
 
-@celery_app.task(name="imf.commands.batch_process", bind=True)
-def batch_process_commands(self, command_batch: List[str]) -> List[Dict[str, Any]]:
+@broker.task(task_name="imf.commands.batch_process")
+async def batch_process_commands(command_batch: List[str]) -> List[Dict[str, Any]]:
     """
     Process multiple commands in batch for efficiency.
     
@@ -1087,8 +1223,9 @@ def batch_process_commands(self, command_batch: List[str]) -> List[Dict[str, Any
         List of command execution results
     """
     start_time = time.time()
-    task_id = self.request.id
-    worker_id = self.request.hostname
+    task_id = current_transport_task_id()
+    from .worker_utils import get_worker_id
+    worker_id = get_worker_id()
     
     try:
         logger.info(
@@ -1101,10 +1238,13 @@ def batch_process_commands(self, command_batch: List[str]) -> List[Dict[str, Any
         successful_commands = 0
         failed_commands = 0
         
+        from motet.core.workers.sync_portal import run_sync_command_with_portal
+
         for i, command_data in enumerate(command_batch):
             try:
-                # Process individual command (use delay to avoid infinite loops)
-                result = process_distributed_command.delay(command_data).get(timeout=60)  # type: ignore[attr-defined]
+                result = await run_sync_command_with_portal(
+                    _run_process_command, command_data
+                )
                 results.append(result)
                 
                 if result.get("status") == "completed":
@@ -1166,8 +1306,8 @@ def batch_process_commands(self, command_batch: List[str]) -> List[Dict[str, Any
         }]
 
 
-@celery_app.task(name="imf.commands.retry", bind=True)
-def retry_failed_command(self, command_data: str, attempt: int, max_attempts: int = 3) -> Dict[str, Any]:
+@broker.task(task_name="imf.commands.retry")
+async def retry_failed_command(command_data: str, attempt: int, max_attempts: int = 3) -> Dict[str, Any]:
     """
     Retry a failed command with exponential backoff.
     
@@ -1180,8 +1320,9 @@ def retry_failed_command(self, command_data: str, attempt: int, max_attempts: in
         Dict containing retry execution result
     """
     start_time = time.time()
-    task_id = self.request.id
-    worker_id = self.request.hostname
+    task_id = current_transport_task_id()
+    from .worker_utils import get_worker_id
+    worker_id = get_worker_id()
     
     try:
         if attempt > max_attempts:
@@ -1210,11 +1351,13 @@ def retry_failed_command(self, command_data: str, attempt: int, max_attempts: in
                 attempt=attempt,
                 delay_seconds=delay_seconds,
             )
-            import time as time_module
-            time_module.sleep(delay_seconds)
-        
-        # Attempt to process the command (use delay to avoid infinite loops)
-        result = process_distributed_command.delay(command_data).get(timeout=60)  # type: ignore[attr-defined]
+            await asyncio.sleep(delay_seconds)
+
+        from motet.core.workers.sync_portal import run_sync_command_with_portal
+
+        result = await run_sync_command_with_portal(
+            _run_process_command, command_data
+        )
         
         if result.get("status") == "completed":
             retry_time = int((time.time() - start_time) * 1000)
@@ -1245,7 +1388,13 @@ def retry_failed_command(self, command_data: str, attempt: int, max_attempts: in
                 )
                 
                 # Schedule next retry
-                retry_failed_command.delay(command_data, attempt + 1, max_attempts)  # type: ignore[attr-defined]
+                enqueue_named_task(
+                    retry_failed_command,
+                    command_data,
+                    attempt + 1,
+                    max_attempts,
+                    queue_name="command_processing",
+                )
                 
                 return {
                     "status": "retry_scheduled",
@@ -1296,8 +1445,8 @@ def retry_failed_command(self, command_data: str, attempt: int, max_attempts: in
         }
 
 
-@celery_app.task(name="imf.commands.health_check", bind=True)
-def command_processor_health_check(self) -> Dict[str, Any]:
+@broker.task(task_name="imf.commands.health_check")
+def command_processor_health_check() -> Dict[str, Any]:
     """
     Health check for command processing capabilities.
     
@@ -1305,8 +1454,9 @@ def command_processor_health_check(self) -> Dict[str, Any]:
         Dict containing health status of command processing
     """
     start_time = time.time()
-    task_id = self.request.id
-    worker_id = self.request.hostname
+    task_id = current_transport_task_id()
+    from .worker_utils import get_worker_id
+    worker_id = get_worker_id()
     
     try:
         health_checks = {}

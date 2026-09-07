@@ -23,7 +23,6 @@ from motet.core.commands.command_data_registry import (
 )
 import motet.core.workers as workers_module
 import motet.core.workers.invoker_context as invoker_context
-import motet.core.workers.celery_app as celery_app_module
 import motet.core.security.oauth_token_refresher as oauth_token_refresher
 import motet.core.workers.event_observer_manager as observer_manager
 @pytest.fixture(autouse=True)
@@ -162,7 +161,7 @@ def test_hot_loaded_command_includes_identity_in_transport(monkeypatch: pytest.M
             json={"data": {"payload": 42}, "timeout_seconds": 10},
         )
 
-    # Command type not in registry or bundle catalog -> 404 (no Celery send in API tier)
+    # Command type not in registry or bundle catalog -> 404 (no worker enqueue in API tier)
     assert resp.status_code == 404
 
 

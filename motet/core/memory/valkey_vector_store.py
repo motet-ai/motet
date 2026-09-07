@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Valkey Search (RediSearch-compatible) implementation of VectorStoreBase for long-term
@@ -13,6 +13,8 @@ Description:
     TAG fields for tenant/principal/motet/conversation/agent isolation and tag filters. Shares
     operational patterns with function discovery but uses a separate index and
     key prefix so memory vectors never share namespace with tool/workflow discovery.
+    Index ensure compares FT.INFO prefixes to the live hash prefix and recreates
+    the index (hashes kept) when they diverge so KNN can see current keys.
 
     Embedding is decoupled: the store accepts an optional ``embedding_fn`` callable to delegate
     embedding to a centralized EmbeddingService (or any external provider). When not provided,
@@ -22,6 +24,9 @@ Description:
 Dependencies:
     - sentence_transformers: Embeddings fallback (only loaded when no embedding_fn provided)
     - UnifiedRedisManager: Sync binary Redis client for HASH + binary vector payloads
+    - portal_redis_call: All Valkey I/O (FT.SEARCH queries, HSET writes, index
+      admin, deletes) awaits the Taskiq loop on a command portal
+    - run_blocking_io: Local SentenceTransformer encode off the loop
     - structlog: Logging
 
 Usage:
@@ -54,6 +59,9 @@ Notes:
     - The ``agent_id`` TAG field enables direct agent isolation in FT.SEARCH queries.
       The ``agent:`` prefix tag is also written to ``user_tags`` for tag-based
       queries (e.g. ``--tag agent:core.default``).
+    - ``_ensure_index`` / ``_ensure_tenant_index`` drop and recreate an index when FT.INFO
+      prefixes do not match the live hash prefix (hashes are kept). Query calls ensure so
+      search self-heals without a write.
 """
 
 from __future__ import annotations
@@ -132,6 +140,54 @@ def _build_identity_filter(
     return " ".join(parts) if parts else ""
 
 
+def _decode_ft_info_token(value: Any) -> str:
+    """Decode a Valkey FT.INFO token to text."""
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _normalize_search_prefix(prefix: str) -> str:
+    """Normalize a HASH index prefix so trailing-colon variants compare equal."""
+    return str(prefix or "").strip().rstrip(":") + ":"
+
+
+def _extract_index_prefixes(info: Any) -> List[str]:
+    """Return HASH prefixes declared on an FT.INFO payload (nested key/value lists)."""
+    found: List[str] = []
+    if not info or not isinstance(info, (list, tuple)):
+        return found
+
+    def _walk(obj: Any) -> None:
+        if not isinstance(obj, (list, tuple)):
+            return
+        for i, item in enumerate(obj):
+            key = item
+            if isinstance(key, (bytes, bytearray)):
+                key = key.decode("utf-8", errors="replace")
+            if str(key).lower() == "prefixes" and i + 1 < len(obj):
+                raw = obj[i + 1]
+                if isinstance(raw, (list, tuple)):
+                    for part in raw:
+                        text = _decode_ft_info_token(part).strip()
+                        if text:
+                            found.append(text)
+                else:
+                    text = _decode_ft_info_token(raw).strip()
+                    if text:
+                        found.append(text)
+            _walk(item)
+
+    _walk(info)
+    return found
+
+
+def _index_prefix_matches(info: Any, expected: str) -> bool:
+    """True when FT.INFO lists the expected HASH prefix."""
+    want = _normalize_search_prefix(expected)
+    return any(_normalize_search_prefix(prefix) == want for prefix in _extract_index_prefixes(info))
+
+
 class ValkeyVectorStore(VectorStoreBase, CacheMixin):
     """Vector store for LTM memory using Valkey Search KNN + TAG filters (ADR-0092)."""
 
@@ -180,6 +236,27 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         self._ensure_index()
         self._validate_index_schema()
 
+    def _portal_execute(self, *command: Any) -> Any:
+        from ..distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            lambda client, cmd=command: client.execute_command(*cmd),
+            client_id=self._redis_client_id,
+            binary=True,
+            sync_client=self._redis,
+        )
+
+    def _portal_call(self, op: Any) -> Any:
+        """Run one client operation portal-aware (async client on a command portal)."""
+        from ..distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            op,
+            client_id=self._redis_client_id,
+            binary=True,
+            sync_client=self._redis,
+        )
+
     def _embed_text(self, text: str) -> List[float]:
         if self._embed_cache_enabled and text in self._embed_cache:
             return self._embed_cache[text]
@@ -187,10 +264,12 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
             emb = self._embedding_fn(text)
             emb = emb.tolist() if hasattr(emb, "tolist") else list(emb)
         else:
+            from ..utils.async_helpers import run_blocking_io
+
             embedder = self._embedder
             if embedder is None:
                 raise RuntimeError("ValkeyVectorStore requires embedding_fn or default SentenceTransformer")
-            emb = embedder.encode([text], convert_to_numpy=True)[0].tolist()
+            emb = run_blocking_io(embedder.encode, [text], convert_to_numpy=True)[0].tolist()
         if self._embed_cache_enabled:
             self._embed_cache[text] = emb
         return emb
@@ -199,75 +278,130 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         buf = array("f", [float(v) for v in values])
         return buf.tobytes()
 
-    def _ensure_index(self) -> None:
+    def _hash_index_create_args(self, index_name: str, prefix: str) -> List[Any]:
+        """FT.CREATE arguments for a memory HASH + HNSW index on ``prefix``."""
+        return [
+            "FT.CREATE",
+            index_name,
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            prefix,
+            "SCHEMA",
+            "memory_id",
+            "TAG",
+            "tenant_id",
+            "TAG",
+            "principal_id",
+            "TAG",
+            "motet_id",
+            "TAG",
+            "conversation_id",
+            "TAG",
+            "scope_type",
+            "TAG",
+            "memory_type",
+            "TAG",
+            "agent_id",
+            "TAG",
+            "user_tags",
+            "TAG",
+            "embedding",
+            "VECTOR",
+            "HNSW",
+            "10",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            str(self._dim),
+            "DISTANCE_METRIC",
+            "COSINE",
+            "M",
+            "16",
+            "EF_CONSTRUCTION",
+            "200",
+        ]
+
+    def _create_hash_index(self, index_name: str, prefix: str, *, created_event: str) -> None:
+        """Create a memory vector index. Ignore a race where another worker created it."""
         try:
-            self._redis.execute_command("FT.INFO", self._index_name)
-            return
-        except Exception:
-            pass
-        try:
-            self._redis.execute_command(
-                "FT.CREATE",
-                self._index_name,
-                "ON",
-                "HASH",
-                "PREFIX",
-                "1",
-                self._key_prefix,
-                "SCHEMA",
-                "memory_id",
-                "TAG",
-                "tenant_id",
-                "TAG",
-                "principal_id",
-                "TAG",
-                "motet_id",
-                "TAG",
-                "conversation_id",
-                "TAG",
-                "scope_type",
-                "TAG",
-                "memory_type",
-                "TAG",
-                "agent_id",
-                "TAG",
-                "user_tags",
-                "TAG",
-                "embedding",
-                "VECTOR",
-                "HNSW",
-                "10",
-                "TYPE",
-                "FLOAT32",
-                "DIM",
-                str(self._dim),
-                "DISTANCE_METRIC",
-                "COSINE",
-                "M",
-                "16",
-                "EF_CONSTRUCTION",
-                "200",
-            )
-            logger.info(
-                "valkey_memory_vector_index_created",
-                index=self._index_name,
-                prefix=self._key_prefix,
-                dim=self._dim,
-            )
+            self._portal_execute(*self._hash_index_create_args(index_name, prefix))
+            logger.info(created_event, index=index_name, prefix=prefix, dim=self._dim)
         except Exception as e:
+            message = str(e).lower()
+            if "already exists" in message or "index already exists" in message:
+                logger.info(
+                    "valkey_memory_vector_index_create_race",
+                    index=index_name,
+                    prefix=prefix,
+                    error=str(e),
+                )
+                return
             logger.error(
                 "valkey_memory_vector_index_create_failed",
-                index=self._index_name,
+                index=index_name,
+                prefix=prefix,
                 error=str(e),
                 error_type=type(e).__name__,
                 exc_info=True,
             )
             raise
 
+    def _ensure_hash_index(self, index_name: str, prefix: str, *, created_event: str) -> None:
+        """Create the index, or recreate it when FT.INFO prefixes do not match ``prefix``.
+
+        ``FT.DROPINDEX`` without ``DD`` keeps HASH documents so Valkey can backfill
+        the new prefix. Unparseable FT.INFO is left alone.
+        """
+        info: Any = None
+        try:
+            info = self._portal_execute("FT.INFO", index_name)
+        except Exception:
+            self._create_hash_index(index_name, prefix, created_event=created_event)
+            return
+
+        prefixes = _extract_index_prefixes(info)
+        if not prefixes:
+            logger.debug(
+                "valkey_memory_vector_index_prefix_unparsed",
+                index=index_name,
+                expected_prefix=prefix,
+            )
+            return
+        if _index_prefix_matches(info, prefix):
+            return
+
+        logger.warning(
+            "valkey_memory_vector_index_prefix_mismatch",
+            index=index_name,
+            expected_prefix=prefix,
+            actual_prefixes=prefixes,
+        )
+        try:
+            self._portal_execute("FT.DROPINDEX", index_name)
+        except Exception as e:
+            logger.error(
+                "valkey_memory_vector_index_drop_failed",
+                index=index_name,
+                error=str(e),
+                error_type=type(e).__name__,
+                exc_info=True,
+            )
+            raise
+        self._create_hash_index(index_name, prefix, created_event=created_event)
+
+    def _ensure_index(self) -> None:
+        self._ensure_hash_index(
+            self._index_name,
+            self._key_prefix,
+            created_event="valkey_memory_vector_index_created",
+        )
+
     def _validate_index_schema(self) -> None:
         """Validate index dimension matches embedder (catches embedding model changes)."""
         try:
-            info = self._redis.execute_command("FT.INFO", self._index_name)
+            info = self._portal_execute("FT.INFO", self._index_name)
             idx_dim = self._extract_vector_dim_from_ft_info(info)
             if idx_dim is not None and idx_dim != self._dim:
                 logger.warning(
@@ -330,77 +464,20 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
     def _tenant_index_name(self, tenant_id: str) -> str:
         return f"{self._index_name}:{tenant_id}"
 
-    def _ensure_tenant_index(self, tenant_id: str) -> None:
+    def _tenant_hash_prefix(self, tenant_id: str) -> str:
         from ..distributed.tenant_keys import tenant_key
 
+        return tenant_key(tenant_id, self._key_prefix.rstrip(":")) + ":"
+
+    def _ensure_tenant_index(self, tenant_id: str) -> None:
         tid = (tenant_id or "").strip()
         if not tid or tid == "none":
             return
-        index_name = self._tenant_index_name(tid)
-        prefix = tenant_key(tid, self._key_prefix.rstrip(":")) + ":"
-        try:
-            self._redis.execute_command("FT.INFO", index_name)
-            return
-        except Exception:
-            pass
-        try:
-            self._redis.execute_command(
-                "FT.CREATE",
-                index_name,
-                "ON",
-                "HASH",
-                "PREFIX",
-                "1",
-                prefix,
-                "SCHEMA",
-                "memory_id",
-                "TAG",
-                "tenant_id",
-                "TAG",
-                "principal_id",
-                "TAG",
-                "motet_id",
-                "TAG",
-                "conversation_id",
-                "TAG",
-                "scope_type",
-                "TAG",
-                "memory_type",
-                "TAG",
-                "agent_id",
-                "TAG",
-                "user_tags",
-                "TAG",
-                "embedding",
-                "VECTOR",
-                "HNSW",
-                "10",
-                "TYPE",
-                "FLOAT32",
-                "DIM",
-                str(self._dim),
-                "DISTANCE_METRIC",
-                "COSINE",
-                "M",
-                "16",
-                "EF_CONSTRUCTION",
-                "200",
-            )
-            logger.info(
-                "valkey_memory_vector_tenant_index_created",
-                index=index_name,
-                prefix=prefix,
-                dim=self._dim,
-            )
-        except Exception as e:
-            logger.error(
-                "valkey_memory_vector_tenant_index_create_failed",
-                index=index_name,
-                error=str(e),
-                error_type=type(e).__name__,
-                exc_info=True,
-            )
-            raise
+        self._ensure_hash_index(
+            self._tenant_index_name(tid),
+            self._tenant_hash_prefix(tid),
+            created_event="valkey_memory_vector_tenant_index_created",
+        )
 
     def _memory_item_to_mapping(self, item: MemoryItem, vector_bytes: bytes) -> dict:
         tags = list(item.tags or [])
@@ -516,7 +593,9 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
             mapping = self._memory_item_to_mapping(m, vec_bytes)
             if m.tenant_id:
                 self._ensure_tenant_index(m.tenant_id)
-            self._redis.hset(self._hash_key(m.id, m.tenant_id), mapping=mapping)
+            self._portal_call(
+                lambda c, k=self._hash_key(m.id, m.tenant_id), mp=mapping: c.hset(k, mapping=mp)
+            )
 
     def add_with_vectors(self, items: List[MemoryItem], vectors: List[List[float]]) -> None:
         """Write items with pre-computed embedding vectors (skips internal embedding)."""
@@ -527,7 +606,9 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
             mapping = self._memory_item_to_mapping(m, vec_bytes)
             if m.tenant_id:
                 self._ensure_tenant_index(m.tenant_id)
-            self._redis.hset(self._hash_key(m.id, m.tenant_id), mapping=mapping)
+            self._portal_call(
+                lambda c, k=self._hash_key(m.id, m.tenant_id), mp=mapping: c.hset(k, mapping=mp)
+            )
 
     def _build_knn_query(
         self,
@@ -626,7 +707,9 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         vec_bytes = self._to_float32_bytes(qvec)
         index_names = [self._index_name]
         tid = (tenant_id or "").strip()
+        self._ensure_index()
         if tid:
+            self._ensure_tenant_index(tid)
             index_names = [self._tenant_index_name(tid), self._index_name]
         resp = None
         for index_name in index_names:
@@ -642,7 +725,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
                 index_name=index_name,
             )
             try:
-                candidate = self._redis.execute_command(*cmd)
+                candidate = self._portal_execute(*cmd)
             except Exception:
                 continue
             if candidate and len(candidate) >= 2:
@@ -718,7 +801,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
             filter_parts.append(id_filter)
         q = " ".join(filter_parts)
         try:
-            resp = self._redis.execute_command(
+            resp = self._portal_execute(
                 "FT.SEARCH",
                 self._index_name,
                 q,
@@ -793,7 +876,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         n = 0
         for it in items:
             try:
-                self._redis.delete(*self._hash_keys(it.id, it.tenant_id))
+                self._portal_call(lambda c, ks=self._hash_keys(it.id, it.tenant_id): c.delete(*ks))
                 n += 1
             except Exception:
                 continue
@@ -819,7 +902,10 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
             raw: dict[Any, Any] = {}
             try:
                 for candidate in self._hash_keys(mid, tenant_id):
-                    found = cast(dict[Any, Any], self._redis.hgetall(candidate))
+                    found = cast(
+                        dict[Any, Any],
+                        self._portal_call(lambda c, k=candidate: c.hgetall(k)),
+                    )
                     if found:
                         key = candidate
                         raw = found
@@ -850,7 +936,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
                     current = set(tags)
                 new_tags = sorted(current)
                 new_field = _tag_field_value_from_list(new_tags)
-                self._redis.hset(key, "user_tags", new_field)
+                self._portal_call(lambda c, k=key, v=new_field: c.hset(k, "user_tags", v))
                 updated += 1
             except Exception as e:
                 logger.debug("valkey_update_tags_failed", memory_id=mid, error=str(e))
@@ -875,7 +961,10 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
                 key = None
                 raw: dict[Any, Any] = {}
                 for candidate in self._hash_keys(mid, tenant_id):
-                    found = cast(dict[Any, Any], self._redis.hgetall(candidate))
+                    found = cast(
+                        dict[Any, Any],
+                        self._portal_call(lambda c, k=candidate: c.hgetall(k)),
+                    )
                     if found:
                         key = candidate
                         raw = found
@@ -892,7 +981,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
                     continue
                 if motet_id and self._decode(field_map.get("motet_id")) not in (motet_id, "none", ""):
                     continue
-                self._redis.delete(*self._hash_keys(mid, tenant_id))
+                self._portal_call(lambda c, ks=self._hash_keys(mid, tenant_id): c.delete(*ks))
                 deleted += 1
             except Exception as e:
                 logger.debug("valkey_delete_ids_failed", memory_id=mid, error=str(e))
@@ -927,14 +1016,17 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         keys: List[str] = []
         pat = f"{self._key_prefix}*"
         while True:
-            cursor, batch = cast(tuple[int, list[Any]], self._redis.scan(cursor=cursor, match=pat, count=500))
+            cursor, batch = cast(
+                tuple[int, list[Any]],
+                self._portal_call(lambda c, cur=cursor: c.scan(cursor=cur, match=pat, count=500)),
+            )
             if batch:
                 for bk in batch:
                     keys.append(bk.decode() if isinstance(bk, (bytes, bytearray)) else str(bk))
             if cursor == 0:
                 break
         if keys:
-            self._redis.delete(*keys)
+            self._portal_call(lambda c: c.delete(*keys))
         return len(keys)
 
     def _clear_by_filter(self, filter_expr: str, limit: int = 10000) -> int:
@@ -943,7 +1035,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         page_size = min(limit, 1000)
         while n < limit:
             try:
-                resp = self._redis.execute_command(
+                resp = self._portal_execute(
                     "FT.SEARCH",
                     self._index_name,
                     filter_expr,
@@ -971,7 +1063,7 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
             deleted_this_round = 0
             for key in batch_keys:
                 try:
-                    self._redis.delete(key)
+                    self._portal_call(lambda c, k=key: c.delete(k))
                     n += 1
                     deleted_this_round += 1
                     if n >= limit:

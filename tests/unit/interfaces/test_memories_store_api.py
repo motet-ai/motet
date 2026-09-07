@@ -9,7 +9,7 @@ Last Modified: 2026-05-06
 
 Description:
     Unit tests for memory store API helpers and the store endpoint with a
-    stubbed distributed invoker (no Celery).
+    stubbed distributed invoker (no Taskiq).
 
 Dependencies:
     - pytest, httpx

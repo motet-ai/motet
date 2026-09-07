@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-12
+Last Modified: 2026-08-31
 
 Description:
     Unit tests for the ADR-0063 artifact RAG context provider. Validates disabled
@@ -35,6 +35,9 @@ from motet.core.types import Message, TextPart
 
 
 class _LoggerStub:
+    def info(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
     def warning(self, *args: Any, **kwargs: Any) -> None:
         return None
 
@@ -105,6 +108,87 @@ def test_rag_context_provider_injects_chunks_and_keeps_small_full_attachment_tex
     assert "artifact_rag_chunk_count" not in out.context_info
     assert any("<attachment " in text and "full document text" in text for text in texts)
     assert all(not text.startswith("<artifact_rag_context>") for text in texts)
+
+
+def _enabled_rag_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        artifact_rag_enabled=True,
+        artifact_rag_top_k=5,
+        artifact_rag_similarity_threshold=0.0,
+        artifact_rag_token_budget=4000,
+        artifact_rag_hybrid_enabled=True,
+        artifact_rag_vector_weight=0.7,
+        artifact_rag_lexical_weight=0.3,
+        artifact_rag_candidate_multiplier=4,
+    )
+
+
+def test_rag_context_provider_skips_conversation_scope_without_conversation_id() -> None:
+    state = ContextPipelineState(messages=[Message(role="user", content="Search my documents for the refund policy.")])
+    data = SimpleNamespace(
+        analysis_metadata={"rag": {"needs_rag": True, "confidence": 0.9}},
+        context={},
+    )
+
+    class _MotetStub:
+        conversation_id = None
+        stack = SimpleNamespace(config=_enabled_rag_config())
+
+        def do(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("must not dispatch rag_retrieve_context without conversation_id")
+
+    out = RagContextProvider().apply(state, data=data, motet=_MotetStub(), logger=_LoggerStub())
+
+    assert out.context_info["rag_context_enabled"] is True
+    assert out.context_info["rag_context_skipped"] == "conversation_id_missing"
+    assert out.context_info["artifact_rag_policy"]["should_retrieve"] is True
+    assert out.context_info["artifact_rag_policy"]["scope"] == "conversation"
+    assert "rag_context_error" not in out.context_info
+    assert "artifact_rag_chunk_count" not in out.context_info
+
+
+def test_rag_context_provider_skips_conversation_scope_when_conversation_id_blank() -> None:
+    state = ContextPipelineState(messages=[Message(role="user", content="Search my documents for the refund policy.")])
+    data = SimpleNamespace(
+        analysis_metadata={"rag": {"needs_rag": True, "confidence": 0.9}},
+        context={},
+    )
+
+    class _MotetStub:
+        conversation_id = "   "
+        stack = SimpleNamespace(config=_enabled_rag_config())
+
+        def do(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("must not dispatch rag_retrieve_context with a blank conversation_id")
+
+    out = RagContextProvider().apply(state, data=data, motet=_MotetStub(), logger=_LoggerStub())
+
+    assert out.context_info["rag_context_skipped"] == "conversation_id_missing"
+    assert "rag_context_error" not in out.context_info
+
+
+def test_rag_context_provider_retrieves_broader_scope_without_conversation_id() -> None:
+    state = ContextPipelineState(messages=[Message(role="user", content="Search my documents for the refund policy.")])
+    data = SimpleNamespace(
+        analysis_metadata={"rag": {"needs_rag": True, "confidence": 0.9}},
+        context={"artifact_rag_scope": "principal"},
+    )
+    captured_data: dict[str, Any] = {}
+
+    class _MotetStub:
+        conversation_id = ""
+        stack = SimpleNamespace(config=_enabled_rag_config())
+
+        def do(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            captured_data["data"] = kwargs["data"]
+            return {"chunks": [], "context_text": ""}
+
+    out = RagContextProvider().apply(state, data=data, motet=_MotetStub(), logger=_LoggerStub())
+
+    assert "rag_context_skipped" not in out.context_info
+    assert captured_data["data"].scope == "principal"
+    assert captured_data["data"].conversation_id is None
+    assert out.context_info["artifact_rag_chunk_count"] == 0
 
 
 def test_rag_context_provider_skips_when_turn_has_no_artifact_intent() -> None:

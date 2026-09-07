@@ -129,7 +129,7 @@ services:
 
 ## Running the local stack
 
-`motet-cli local` is the supported way to run Motet on your machine. Starting Redis, Postgres, Celery, and the API as host processes is unsupported — the stack is more than those four services, and that path is not kept current.
+`motet-cli local` is the supported way to run Motet on your machine. Starting Redis, Postgres, workers, and the API as host processes is unsupported — the stack is more than those four services, and that path is not kept current.
 
 ```bash
 # Start all services (writes tls/ when missing so redis-tls can start).

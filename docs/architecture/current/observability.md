@@ -25,7 +25,7 @@ OpenTelemetry export is not wired.
 
 ## Task flow and events
 
-- `/api/v1/debug` — command lookup, `task-flow/{task_id}`, `task-events/{task_id}`, command-flow analysis, routing and memory stats. The Manage app's traces view sits on these.
+- `/api/v1/debug` — command lookup, `task-flow/{task_id}`, `task-events/{task_id}`, command-flow analysis, routing and memory stats. The Manage app's traces view sits on these. Task-flow command rows include `resume_epoch` when a resumable command has suspended or completed after a resume. Manage colors nodes by command family (turn, analysis, model, tool, …). Live status is a chip plus border: blue dashed executing vs purple dashed suspended, same `command_id` node — not a node per Taskiq slice. Workers **Active** stays slot occupancy; a suspended parent holds zero.
 - `/api/v1/events` — real-time SSE stream of the caller tenant's EventBus events (Redis pub/sub), filterable by event kind, tenant/principal scoped.
 - Health: `/health` on the API; the MCP manager has its own health surface (see [mcp.md](./mcp.md)).
 

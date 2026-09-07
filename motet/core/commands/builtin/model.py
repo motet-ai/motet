@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-02
 
 Description:
     Distributed model inference command system for the Motet distributed framework.
@@ -30,6 +30,8 @@ Dependencies:
     - os: Environment variable management
     - time: Timestamp and performance tracking
     - typing: Type hints and annotations
+    - motet.core.tools.portal_http: provider image URL downloads await
+      httpx.AsyncClient on a command portal
     - Distributed command system
     - Model inference and streaming
 
@@ -101,6 +103,7 @@ from motet.core.commands.command_data_classes import ModelInferenceData, ModelSt
 from motet.core.types import Message, RequestContext, tool_schema_name
 from motet.core.workers.observers import EventPriority
 from motet.core.models.adapters.provider_builtin_tools import tool_canonical_to_wire
+from motet.core.tools.portal_http import portal_request
 
 if TYPE_CHECKING:
     from motet.core.types import CanonicalToolSchema, StopReason
@@ -1400,12 +1403,9 @@ def _fetch_image_bytes(image: Any) -> tuple[bytes, str]:
 
     url = getattr(image, "url", None)
     if url:
-        import urllib.request
-
-        with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310 (provider image URL)
-            payload = resp.read()
-            ctype = resp.headers.get("Content-Type") or mime_type
-        return payload, ctype
+        response = portal_request("GET", str(url), timeout=30.0, follow_redirects=True)
+        ctype = response.headers.get("content-type") or mime_type
+        return response.content, ctype
 
     raise ValueError("GeneratedImage has neither base64_data nor url")
 

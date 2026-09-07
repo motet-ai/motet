@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-09-04
 
 Description:
     Comprehensive tool command system for the Motet distributed framework.
@@ -67,7 +67,9 @@ Notes:
     - Includes tool result formatting and observation
     - Supports error handling and retries
     - Integrates with distributed worker routing and capability management
-    - Uses pool-agnostic concurrency primitives for Celery compatibility
+    - Uses pool-agnostic concurrency primitives for worker-pool compatibility
+    - Per-execution conversation/task/schedule fields stay on MotetContext;
+      tool_execution does not write them onto the process MotetStack
 """
 
 
@@ -455,7 +457,10 @@ def _extract_result_media(result_value: Any) -> Optional[List[Dict[str, Any]]]:
 @motet.command(
     description="Execute a registered tool by name with parameters (built-in, bundle, or MCP), returning the tool observation.",
     timeout_seconds=300,
-    capability_inference=_infer_tool_capabilities  # Dynamically infer capabilities during __init__
+    capability_inference=_infer_tool_capabilities,  # Dynamically infer capabilities during __init__
+    # Journal armed so long-wait tools (core.spawn_agents) can suspend=True
+    # on their child barrier. Tools that never pass suspend=True never suspend.
+    resumable=True,
 )
 def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
     """
@@ -530,7 +535,8 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
             max_args_bytes,
         )
         arguments_artifact_id: Optional[str] = None
-        if needs_artifact:
+        replaying = bool(getattr(motet, "replaying", False))
+        if needs_artifact and not replaying:
             arguments_artifact_id = _store_tool_arguments_artifact(
                 motet=motet,
                 full_arguments_json=full_arguments_json,
@@ -571,9 +577,11 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
             motet_id=motet.motet_id,
         )
         
-        # Persist ToolInvocation before execution (status=started) - ADR-0061
+        # Persist ToolInvocation before execution (status=started) - ADR-0061.
+        # Skip on journal replay: this line re-runs on every resume slice.
         try:
-            _persist_tool_invocation(stack=stack, motet=motet, invocation=invocation)
+            if not replaying:
+                _persist_tool_invocation(stack=stack, motet=motet, invocation=invocation)
             invocation_id = invocation.tool_call_id  # Track for update
         except Exception as e:
             logger.warning(
@@ -1000,7 +1008,7 @@ def _execute_mcp_tool_via_motet(data: ToolExecutionData, motet: MotetContext) ->
     motet_mcp_client = get_motet_mcp_client()
     
     try:
-        # Call tool through MotetMCPClient with context (synchronous for Celery)
+        # Call tool through MotetMCPClient with context (synchronous for workers)
         result = motet_mcp_client.call_tool(
             service_id=service_id,
             tool_name=tool_name,
@@ -1352,25 +1360,10 @@ def _execute_regular_tool(data: ToolExecutionData, motet: MotetContext, stack: A
             available_tools = list(tool_registry.list_items().keys())
             raise ValueError(f"Tool '{data.tool_name}' not found in registry. Available: {available_tools[:10]}...")
         
-        # MotetContext is automatically available via WorkerLocal (ADR-0033)
-        # Tools can access it using get_motet_context() from decorator module
-        # No need to manually set/clear - WorkerLocal handles isolation
-        
-        # Set runtime stack for built-in tools to access context
-        # Built-in tools access principal_id/tenant_id/motet_id/conversation_id via get_runtime_stack() (thread-safe via WorkerLocal)
+        # Per-execution identity stays on MotetContext (task-local).
+        # Do not setattr conversation/task/schedule fields onto this
+        # process-wide stack — concurrent tool_execution commands share it.
         from motet.core.tools.registry import set_runtime_stack
-        setattr(stack, "_conversation_id", motet.conversation_id or "")
-        setattr(stack, "_task_id", motet.task_id or "")
-        from motet.core.commands.command_data_classes import SCHEDULE_CONTEXT_KEYS
-        metadata = getattr(motet, "metadata", {}) or {}
-        for key in SCHEDULE_CONTEXT_KEYS:
-            val = metadata.get(key)
-            if key == "principal_roles":
-                setattr(stack, f"_{key}", val or [])
-            elif key == "enable_thinking":
-                setattr(stack, f"_{key}", val)
-            else:
-                setattr(stack, f"_{key}", val or "")
         set_runtime_stack(stack)
         
         # Execute the tool directly through the registry

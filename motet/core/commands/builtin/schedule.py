@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Distributed scheduling command system for the Motet distributed framework.
@@ -57,7 +57,6 @@ from datetime import datetime, timedelta, timezone
 import structlog
 
 from motet.core.commands.distributed import DistributedCommand, DistributedCommandContext
-from motet.core.constants import CELERY_PROCESS_COMMAND_TASK
 
 from motet.core.commands.capabilities import WorkerCapability
 from motet.core.commands.command_data_classes import ScheduleData
@@ -294,7 +293,7 @@ class ScheduleCommand(DistributedCommand):
         worker_id = selected_worker["worker_id"]
 
         # Same per-command time-limit handling as WorkerCommunicator.send_command:
-        # override Celery's global 300s limit so long targets (e.g. builder
+        # override the default wait so long targets (e.g. builder
         # workflows) are not hard-killed early.
         timeout = getattr(target_command.distributed_context, "timeout_seconds", None)
         try:
@@ -331,15 +330,12 @@ class ScheduleCommand(DistributedCommand):
             }
 
         try:
-            from motet.core.workers.celery_app import get_celery_app
+            from motet.core.workers.taskiq_app import enqueue_process_command
 
             queue_name = f"worker.{worker_id}"
-            celery_result = get_celery_app().send_task(
-                CELERY_PROCESS_COMMAND_TASK,
-                args=[target_command.serialize_for_transport()],
-                queue=queue_name,
-                time_limit=timeout,
-                soft_time_limit=soft_time_limit,
+            transport_task_id = enqueue_process_command(
+                target_command.serialize_for_transport(),
+                queue_name=queue_name,
             )
 
             self._mark_immediate_schedule_dispatched(schedule_id)
@@ -353,7 +349,7 @@ class ScheduleCommand(DistributedCommand):
             target_command_id=target_command.command_id,
             worker_id=worker_id,
             queue=queue_name,
-            celery_task_id=celery_result.id,
+            transport_task_id=transport_task_id,
             time_limit=timeout,
             soft_time_limit=soft_time_limit,
         )
@@ -363,7 +359,7 @@ class ScheduleCommand(DistributedCommand):
             "target_command_id": target_command.command_id,
             "worker_id": worker_id,
             "queue": queue_name,
-            "celery_task_id": celery_result.id,
+            "transport_task_id": transport_task_id,
             "time_limit": timeout,
             "note": "Target dispatched without waiting for completion (fire-and-forget)",
         }

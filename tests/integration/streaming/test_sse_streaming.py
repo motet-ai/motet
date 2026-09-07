@@ -8,13 +8,13 @@ Author: Matt Chisholm <matt@motet.dev>
 Last Modified: 2026-08-14
 
 Description:
-    Lane C coverage for POST /api/v1/chat?stream=true against real Celery
+    Lane C coverage for POST /api/v1/chat?stream=true against real Taskiq
     workers. Asserts Motet SSE event names and that mock-small echo text
     crosses the process boundary as decrypted stream frames.
 
 Dependencies:
     - tests.integration.conftest: native_chat_client, ready workers, Redis reset
-    - Celery workers from compose --profile workers
+    - Taskiq workers from compose --profile workers
 
 Usage:
     docker compose -f tests/docker-compose.test.yml --profile workers up -d worker-1
@@ -45,8 +45,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless a Celery worker is ready."""
+def _workers(ready_workers):
+    """Skip unless a Taskiq worker is ready."""
 
 
 async def test_sse_chat_emits_token_or_end(native_chat_client) -> None:

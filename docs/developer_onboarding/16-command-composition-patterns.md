@@ -237,6 +237,48 @@ def trigger_background_tasks(data: TriggerData, motet: MotetContext) -> Dict[str
 - **Performance**: Faster response times
 - **Reliability**: Tasks execute even if caller fails
 
+## Suspending Waits
+
+### Pattern: suspend=True (resumable commands)
+
+By default every wait above **parks**: your command's worker slot stays
+occupied while children run. Inside a command declared
+`@motet.command(resumable=True)`, pass `suspend=True` to `do`, `join`,
+`apply`, or `maybe` to release the slot instead — the body re-enters from
+the top when the children finish, replaying completed calls from a journal
+so no work is re-done. Suspended commands survive worker restarts and
+deploys.
+
+```python
+@motet.command(resumable=True)
+def enrich_batch(data: BatchData, motet: MotetContext) -> Dict[str, Any]:
+    """Fan out slow scrapes without holding a worker slot."""
+
+    # Fast call: default parked wait is cheaper than a resume.
+    config = motet.do(load_config, data=ConfigData(key=data.config_key))
+
+    # Minutes-long fan-out: release the slot while it runs.
+    pages = motet.apply(
+        scrape_page,
+        inputs=[{"url": u} for u in config["urls"]],
+        suspend=True,
+    )
+
+    return {"pages": pages}
+```
+
+### When to Use
+
+- **Long child work**: model calls, scrapes, anything seconds-to-minutes
+- **Wide fan-out**: `join`/`apply` over many slow children
+- **Skip it for fast children**: a resume slice costs more than a short park
+
+Resumable bodies must follow the authoring contract (side effects go
+through commands; control flow between waits is stable) — see
+[Distributed command system](./07-distributed-command-system.md) for the
+rules and the [SDK reference](./38-sdk-reference.md) for the
+`run_resume_check` test harness that verifies compliance.
+
 ## When to Use Composition vs Workflows
 
 ### Use Command Composition When:

@@ -26,7 +26,7 @@ Notes:
 import time
 from typing import Dict, Any
 
-from .celery_app import celery_app
+from .taskiq_app import broker, current_transport_task_id
 
 
 # NOTE: All background thread functions moved to parent_coordinator.py (ADR-0038)
@@ -42,7 +42,7 @@ def _perform_worker_shutdown(worker_id: str, task_id: str, graceful: bool = True
     Child processes only need to update their state and exit gracefully.
     
     This can be called from:
-    1. The Celery task (worker_shutdown)
+    1. The Taskiq task (worker_shutdown)
     2. Signal handlers (SIGTERM, SIGINT)
     3. Emergency shutdown procedures
     
@@ -117,8 +117,8 @@ def _perform_worker_shutdown(worker_id: str, task_id: str, graceful: bool = True
         }
 
 
-@celery_app.task(name="imf.worker.shutdown", bind=True)
-def worker_shutdown(self, graceful: bool = True, timeout_seconds: int = 30) -> Dict[str, Any]:
+@broker.task(task_name="imf.worker.shutdown")
+def worker_shutdown(graceful: bool = True, timeout_seconds: int = 30) -> Dict[str, Any]:
     """
     Initiate worker shutdown procedure.
     
@@ -132,19 +132,19 @@ def worker_shutdown(self, graceful: bool = True, timeout_seconds: int = 30) -> D
     Returns:
         Dict containing shutdown status and details
     """
-    # Get the actual worker ID from the worker context to match what was registered
+    from .worker_utils import get_worker_id
+
     try:
         from .tasks import _create_worker_context
         worker_context = _create_worker_context()
-        worker_id = worker_context.get("worker_id", self.request.hostname)
+        worker_id = worker_context.get("worker_id", get_worker_id())
     except Exception as e:
-        print(f"⚠️ Could not get worker context for shutdown, using Celery hostname: {e}")
-        worker_id = self.request.hostname
+        print(f"Could not get worker context for shutdown, using get_worker_id: {e}")
+        worker_id = get_worker_id()
     
-    # Delegate to the helper function
     return _perform_worker_shutdown(
         worker_id=worker_id,
-        task_id=self.request.id,
+        task_id=current_transport_task_id(),
         graceful=graceful,
         timeout_seconds=timeout_seconds
     )

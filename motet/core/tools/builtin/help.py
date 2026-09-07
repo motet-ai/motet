@@ -417,7 +417,7 @@ def _human_summary(*, query: str, internal_ops: bool, next_steps: List[Dict[str,
 
 
 def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
-    """Internal help router using semantic search (synchronous for Celery workers - ADR-0033)."""
+    """Internal help router using semantic search (synchronous for Taskiq workers)."""
     try:
         p = HelpParams(**(params or {}))
     except Exception as exc:

@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-08-31
 
 Description:
-    Resolves the motet-sdk package version from installed package
-    metadata, falling back to motet-sdk/pyproject.toml when the
-    distribution is not installed.
+    Resolves the motet-sdk package version from motet-sdk/pyproject.toml
+    when this file is loaded from a checkout, otherwise from installed
+    package metadata.
 
 Dependencies:
     - importlib.metadata: installed distribution version
@@ -27,6 +27,7 @@ Notes:
     - Canonical SDK version lives in motet-sdk/pyproject.toml
       [project].version. It stays lockstep with the motet runtime
       version until a compatibility matrix is published.
+    - A volume-mounted checkout wins over a stale wheel in site-packages.
     - motet-cli --version uses this value.
     - The SDK is Apache 2.0 and has no FSL conversion clock.
 """
@@ -43,20 +44,20 @@ _DISTRIBUTION = "motet-sdk"
 def get_version(distribution: str = _DISTRIBUTION) -> str:
     """Return the version string for ``distribution``.
 
-    Prefers ``importlib.metadata``. If the package is not installed,
-    walks parents of this file for a pyproject.toml whose
-    ``[project].name`` matches ``distribution``.
+    Prefers a matching pyproject.toml next to this checkout so a mounted
+    source tree wins over a stale installed wheel. Falls back to
+    ``importlib.metadata`` when no checkout file is found.
     """
+    resolved = _version_from_pyproject(distribution, Path(__file__).resolve().parent)
+    if resolved is not None:
+        return resolved
     try:
         return version(distribution)
     except PackageNotFoundError:
-        resolved = _version_from_pyproject(distribution, Path(__file__).resolve().parent)
-        if resolved is None:
-            raise RuntimeError(
-                f"Unable to resolve version for {distribution}: package is not "
-                "installed and no matching pyproject.toml was found"
-            ) from None
-        return resolved
+        raise RuntimeError(
+            f"Unable to resolve version for {distribution}: package is not "
+            "installed and no matching pyproject.toml was found"
+        ) from None
 
 
 def _version_from_pyproject(distribution: str, start: Path) -> str | None:

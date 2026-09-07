@@ -45,7 +45,7 @@ class EventObserverManager:
     This provides:
     - Reliable event delivery with persistence
     - FIFO ordering guarantees
-    - Better performance than Celery events
+    - Better performance than broker-native events
     - Simpler architecture
     
     ADR-0033 Phase 0: Uses WorkerLock for pool-agnostic thread safety.

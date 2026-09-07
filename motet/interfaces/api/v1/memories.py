@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-08-31
 
 Description:
     Memory management API for the Motet distributed framework.
@@ -13,7 +13,8 @@ Description:
     forgetting, inspecting, clearing, and consolidating memories. Store uses
     ``core.memory_store``. Find/tag/forget call MemoryManager. Browse decrypts
     the newest window; stats totals use the Redis index. Semantic search uses
-    ``core.memory_recall``.
+    ``core.memory_recall`` and stamps Manage tenant/motet selectors onto that
+    command (admin selectors omit principal_id).
 
 Dependencies:
     - fastapi: Web framework for REST API
@@ -27,7 +28,9 @@ Usage:
 
 Notes:
     - Provides memory CRUD and management operations
-    - Manage-app browse/stats/clear honor tenant_id and motet_id query params
+    - Manage-app browse/stats/clear/search honor tenant_id and motet_id query params
+    - Semantic search stamps that scope onto ``core.memory_recall``; admin selectors
+      omit principal_id so the tenant index is searched for every principal
     - Browse accepts an agent filter (qualified id, short name, or agent: tag)
     - Browse default and stats sample use COLLECT_DEFAULT_LIMIT; max browse is 5000
     - Index zsets supply totals
@@ -51,6 +54,7 @@ from ..shared import (
 )
 from ..shared.auth import (
     can_access_all_tenants,
+    is_admin_principal,
     require_motet_access,
     require_tenant_access,
 )
@@ -101,9 +105,15 @@ async def _memory_search_items(
     top_k: int,
     tags: Optional[List[str]],
     principal: Principal,
+    tenant_id: Optional[str] = None,
+    motet_id: Optional[str] = None,
+    principal_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Run ``core.memory_recall`` in semantic mode on workers (query embedding + KNN on the worker).
+
+    Identity defaults to the authenticated principal. Pass ``principal_id=""``
+    to search a tenant index without a principal TAG filter.
 
     Raises:
         RuntimeError: Command failed or returned an error payload.
@@ -113,15 +123,15 @@ async def _memory_search_items(
     from ....core.workers import global_invoker
 
     global_invoker.initialize()
-    motet_id, tenant_id, principal_id = get_principal_context(principal)
+    default_motet, default_tenant, default_principal = get_principal_context(principal)
     _factory = cast(Callable[..., Any], memory_recall_cmd)
     command = _factory(
         task_id=str(_uuid.uuid4()),
         conversation_id="",
         data=MemoryRecallData(query=query, limit=top_k, tags=tags, mode="semantic"),
-        motet_id=motet_id,
-        tenant_id=tenant_id,
-        principal_id=principal_id,
+        motet_id=default_motet if motet_id is None else motet_id,
+        tenant_id=default_tenant if tenant_id is None else tenant_id,
+        principal_id=default_principal if principal_id is None else principal_id,
     )
     result = await asyncio.to_thread(global_invoker.execute_command, command)
     payload = _unwrap_command_invoker_payload(result)
@@ -173,6 +183,29 @@ def _resolve_manage_memory_scope(
         motet_id = principal.motet_id or "default"
 
     return tenant_id, motet_id
+
+
+def _resolve_memory_search_identity(
+    principal: Principal,
+    scope: ManageAppScope,
+) -> tuple[str, str, str]:
+    """
+    Stamp semantic search with Manage tenant/motet selection.
+
+    Non-admin callers stay on their verified principal. Admin selectors that
+    set tenant or motet omit principal_id so KNN runs across every principal
+    in that tenant index.
+    """
+    principal_motet_id, principal_tenant_id, principal_id = get_principal_context(principal)
+    tenant_id, motet_id = _resolve_manage_memory_scope(principal, scope)
+    resolved_motet = motet_id or principal_motet_id
+    resolved_tenant = tenant_id or principal_tenant_id
+    omit_principal = bool(is_admin_principal(principal) and (scope.tenant_id or scope.motet_id))
+    return (
+        resolved_motet,
+        resolved_tenant,
+        "" if omit_principal else principal_id,
+    )
 
 
 class MemoryStoreRequest(BaseModel):
@@ -1156,8 +1189,17 @@ class RetrievalEvalResponse(BaseModel):
 @router.get(
     "/search",
     summary="Search memories by semantic query",
-    description="Perform semantic search on vector store to retrieve relevant memories",
-    response_description="List of retrieved memories"
+    description=(
+        "Perform semantic search on the long-term vector index. "
+        "Optional tenant_id and motet_id stamp Manage scope onto the recall command; "
+        "admin selectors search every principal in that tenant."
+    ),
+    response_description="List of retrieved memories",
+    responses={
+        200: {"description": "Semantic matches from the scoped vector index"},
+        403: {"description": "Caller cannot access the requested tenant or motet"},
+        503: {"description": "Memory search command failed"},
+    },
 )
 async def search_memories(
     request: Request,
@@ -1167,6 +1209,7 @@ async def search_memories(
     collection: Optional[str] = Query(None, description="Collection name to filter by", json_schema_extra={"example": "docs"}),
     entity: Optional[str] = Query(None, description="Entity ID to filter by", json_schema_extra={"example": "user123"}),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
     principal: Principal = Depends(get_current_principal)
 ) -> List[Dict[str, Any]]:
     """
@@ -1174,6 +1217,7 @@ async def search_memories(
     
     Performs semantic search on the vector store and returns the top-k most
     relevant memories. Supports filtering by tag, collection, or entity.
+    Manage ``tenant_id`` / ``motet_id`` query params stamp the recall command.
     
     Args:
         q: Query text for semantic search
@@ -1183,13 +1227,14 @@ async def search_memories(
         entity: Optional entity ID to filter by
         request: FastAPI request object for tenant extraction
         x_api_key: API key for authentication (optional, JWT/service account can be used instead)
+        scope: Optional Manage tenant/motet selector
         principal: Authenticated principal (from JWT, service account, or headers)
         
     Returns:
         List of retrieved memories with metadata
         
     Raises:
-        HTTPException: 500 if search fails
+        HTTPException: 403 if the caller cannot use the requested scope; 500/503 if search fails
     """
     try:
         from ....core.security import RateLimiter
@@ -1224,12 +1269,19 @@ async def search_memories(
         except Exception as e:
             logger.debug("Tenant filtering failed", error=str(e))
         
+        search_motet_id, search_tenant_id, search_principal_id = _resolve_memory_search_identity(
+            principal,
+            scope,
+        )
         try:
             return await _memory_search_items(
                 query=q,
                 top_k=top_k,
                 tags=tags,
                 principal=principal,
+                tenant_id=search_tenant_id,
+                motet_id=search_motet_id,
+                principal_id=search_principal_id,
             )
         except RuntimeError as exc:
             logger.error("Memory search failed", query=q, error=str(exc), exc_info=True)

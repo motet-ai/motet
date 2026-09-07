@@ -10,10 +10,10 @@ Additional learning resources and helpful links for Motet development.
 - **Command Development**: [Building Your First Command](./15-building-your-first-command.md), [Distributed Command System](./07-distributed-command-system.md), [Command Composition](./16-command-composition-patterns.md) - Command development and patterns
 - **Supported Models**: [Supported Models](./03a-supported-models.md) - Providers, flagship ids, and the live catalog
 
-### Quickstarts
+### Getting started
 
-- **Quickstart Script**: [Zero to Demo](../quickstarts/zero_to_demo.sh)
-- **JWT/JWKS Quickstart**: [JWT JWKS Quickstart](../quickstarts/jwt_jwks_quickstart.md)
+- **Local stack**: [Quick Start](./04-quick-start-guide.md) — `motet-cli local up`
+- **JWT / Keycloak**: [Security & Multi-Tenancy](./22-security-multi-tenancy.md)
 - **CLI Reference**: [Motet CLI Reference](./37-motet-cli-reference.md)
 
 ## External Resources

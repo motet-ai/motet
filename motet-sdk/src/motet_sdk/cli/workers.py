@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-06
+Last Modified: 2026-09-02
 
 Description:
     CLI for worker management — calls /api/v1/workers.
@@ -96,7 +96,7 @@ def skill_workspaces(tenant_id: Optional[str], api_url: str) -> None:
 @workers_group.command("terminate")
 @click.argument("worker_id")
 @click.option("--reason", default="manual_request", help="Termination reason")
-@click.option("--method", default="graceful_shutdown", type=click.Choice(["graceful_shutdown", "immediate", "revoke_tasks"]), help="Termination method")
+@click.option("--method", default="graceful_shutdown", type=click.Choice(["graceful_shutdown", "forced_kill", "docker_restart"]), help="Termination method")
 @click.option("--timeout-seconds", default=60, type=int, help="Timeout for graceful shutdown")
 @api_url_option()
 def terminate_worker(

@@ -8,15 +8,16 @@ The command framework, and the built-in command library written on top of it.
 |------|----------|
 | `base.py`, `capabilities.py`, `base_command_data.py`, `response_models.py` | The vocabulary: `Command`, `WorkerCapability`, `BaseCommandData`, command envelopes and typed errors |
 | `command_data_registry.py`, `command_type_registry.py` | Command type → payload class, and type registration |
-| `decorator.py` | `@distributed_command` / `@motet.command`; re-exports `MotetContext` |
-| `motet_context.py` | `MotetContext` and resource helpers (issue #158). `join` unwraps child envelopes on both the success path and `GatherExecutionError.partial_results`. |
+| `decorator.py` | `@distributed_command` / `@motet.command` (`on_loop` opts a bundle command onto the Taskiq portal; `resumable` opts into journaled re-entry — see `continuation.py`); re-exports `MotetContext` |
+| `motet_context.py` | Compatibility shim. Implementation is `context/` (`core`, `helpers`, `composition`, `streaming`, `observers`). `join` unwraps child envelopes on both the success path and `GatherExecutionError.partial_results`. Helpers raise on infrastructure failure; `tools.execute` returns the tool observation dict. `motet.vault` binds this command's identity — do not pass a context argument. |
 | `distributed.py` | `DistributedCommand` base, routing, registry, execute |
 | `distributed_types.py` | `DistributionStrategy`, `ScheduleType`, `WorkerAssignment`, `DistributedCommandContext` |
 | `distributed_serialization.py` | Redis / msgpack transport mixin |
 | `distributed_streaming.py` | Task/command stream helpers mixin |
 | `distributed_responses.py` | Success/error response mixin |
 | `command_data_classes.py` | Payload models for the built-in commands |
-| `concurrency.py` | Composition primitives: gather / dispatch / map. Gather/map fan-in loads Motet `cmd:outcome` first and BLPOP-waits only leftovers (#242); a missed result wake cannot hide a stored envelope. Join Celery limits inherit remaining parent time and cover child max + 30s. EventBus events are observability. Dispatch stays fire-and-forget. |
+| `concurrency.py` | Composition primitives: gather / dispatch / map. Gather/map fan-in loads Motet `cmd:outcome` first and BLPOP-waits only leftovers (#242); a missed result wake cannot hide a stored envelope. Join wait limits inherit remaining parent time and cover child max + 30s. EventBus events are observability. Dispatch stays fire-and-forget. |
+| `continuation.py` | Journaled re-entry for `@motet.command(resumable=True)`: `suspend=True` waits on `do`/`join`/`apply`/`maybe` release the worker slot; a Redis continuation node (barrier + resume metadata, tenant-prefixed) and a journal of composition results let the body re-enter from the top when children complete. Resume slices reuse the first slice's transport waiter id; an epoch guard drops stale duplicates; the sweeper (run from the parent-coordinator cleanup thread) fails expired nodes closed and re-enqueues resumes lost to worker death. `dispatch` is journaled in resumable bodies so replay does not re-fire it. |
 | `builtin/` | The built-in command library: memory, model, tool, rag, artifacts, conversation, derivation, schedule, reasoning, agent, workflow, transform, worker_lifecycle |
 
 ## Why this is one package
@@ -247,7 +248,7 @@ A second bit, `history_only_finalize`, distinguishes the two incomplete outcomes
 
 Gate and completion responses still carry `stop_reason` / `suspended` / `outcome` on the public command dict. In-process callers and the OpenAI facade resume mapper consume `TurnResult.kind`.
 
-Resume path: prefer `core.resume_agent_turn` (orchestration). It calls Turn Runtime `resume_turn` (checkpoint load, observation validation, loop re-entry; returns `TurnResult`; not a Celery command), then applies the same TurnOutcome gate + `finalize_turn` + `complete_agent_turn` as a normal completed turn. The transcript it finalizes is rebuilt from the checkpoint via the shared `build_resume_history`, so the resume response does not carry every message back across the worker boundary. The OpenAI-compat facade resume (agent mode and hosted_tools mixed/client handback) dispatches `resume_agent_turn` and maps `TurnResult.kind`.
+Resume path: prefer `core.resume_agent_turn` (orchestration). It calls Turn Runtime `resume_turn` (checkpoint load, observation validation, loop re-entry; returns `TurnResult`; in-process, not a queued worker command), then applies the same TurnOutcome gate + `finalize_turn` + `complete_agent_turn` as a normal completed turn. The transcript it finalizes is rebuilt from the checkpoint via the shared `build_resume_history`, so the resume response does not carry every message back across the worker boundary. The OpenAI-compat facade resume (agent mode and hosted_tools mixed/client handback) dispatches `resume_agent_turn` and maps `TurnResult.kind`.
 
 #### Prompt policy (`metadata.prompt_policy`)
 By default `agent_turn` prepends the agent’s configured `system_prompt` (motet_system_primary). Agents may set `metadata.prompt_policy: client_system_primary` so inbound client `role=system` messages stay first and the agent `system_prompt` is appended as a Motet capability appendix — used by the `cursor.backend` OpenAI-compat example bundle. Protected prefix messages survive context token-budget trimming (`motet.core.agents.prompt_policy`).
@@ -269,6 +270,7 @@ By default `agent_turn` prepends the agent’s configured `system_prompt` (motet
 - Error handling and retries
 - Memory storage of observations
 - Metrics collection (execution time, success/failure rates)
+- Resumable: long-wait tools such as `core.spawn_agents` may `join(..., suspend=True)` so the tool slot is released while child agents run
 
 #### `tool_list` (decorator-based)
 Lists all available tools from worker registries.

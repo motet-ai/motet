@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Worker-side MCP startup module: starts the MCP tool watcher
@@ -27,8 +27,8 @@ Usage:
     ensure_mcp_watcher_started(worker_id, tool_registry)
 
 Notes:
-    - The watcher is the only worker-side MCP component; it runs in every
-      Celery process (parent + children) and is PID-aware.
+    - The watcher is the only worker-side MCP component; it runs in the
+      Taskiq worker process and is PID-aware.
     - Manager process lifecycle is owned by the orchestrator (compose / k8s).
 """
 
@@ -543,20 +543,20 @@ def _should_publish_mcp_readiness_to_redis() -> bool:
     """
     Whether the MCP watcher should write tool counts to WorkerReadinessService.
 
-    ``is_celery_parent_process()`` alone is wrong for gevent/threads (Celery often
-    sets helper env vars so the real worker is classified as non-parent) and for
-    prefork children (they own the tool registry that receives MCP registrations).
+    ``is_worker_parent_process()`` is the Taskiq worker CLI. Fork children
+    own the tool registry that receives MCP registrations; asyncio /
+    threads publish from the single worker process.
     """
     try:
-        from motet.core.workers.parent_coordinator import is_celery_parent_process
+        from motet.core.workers.parent_coordinator import is_worker_parent_process
         from motet.core.workers.worker_utils import detect_worker_pool_type
 
         pool = detect_worker_pool_type()
-        if pool in ("gevent", "eventlet", "threads"):
+        if pool in ("asyncio", "threads"):
             return True
         if pool == "fork":
-            return not is_celery_parent_process()
-        return is_celery_parent_process()
+            return not is_worker_parent_process()
+        return is_worker_parent_process()
     except Exception:
         return True
 

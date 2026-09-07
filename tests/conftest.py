@@ -134,7 +134,7 @@ def pytest_runtest_setup(item):
     if item.get_closest_marker("distributed"):
         # Two Lane-C shapes share the marker:
         # 1) Full HTTP stack e2e — needs MOTET_DISTRIBUTED_STACK_HTTP_URL
-        # 2) ASGI + real Celery workers (e.g. openai_compat_distributed) — needs
+        # 2) ASGI + real Taskiq workers (e.g. openai_compat_distributed) — needs
         #    ready workers only; the distributed_stack fixture still gates (1).
         distributed_http = os.environ.get("MOTET_DISTRIBUTED_STACK_HTTP_URL", "").strip()
         if not distributed_http:

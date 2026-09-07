@@ -22,6 +22,7 @@ def _tool_noop(
     name: Optional[str] = None,
     *,
     category: str = "general",
+    on_loop: bool = False,
     **kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """No-op tool decorator for SDK (no registry when not in runtime)."""

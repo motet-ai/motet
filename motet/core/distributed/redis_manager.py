@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-03
 
 Description:
     Centralized Redis connection manager for all distributed services in the Motet.
@@ -15,7 +15,7 @@ Description:
 
 Dependencies:
     - redis.asyncio: Asynchronous Redis client (pubsub + fallback)
-    - redis: Synchronous Redis client (Celery-adjacent fallback)
+    - redis: Synchronous Redis client (sync fallback)
     - valkey-glide / valkey-glide-sync: optional application client
     - pydantic: Data validation and configuration models
     - asyncio: Asynchronous I/O operations
@@ -33,6 +33,13 @@ Usage:
     # Get distributed lock
     lock = await acquire_distributed_lock("service_name", "lock_key", ttl_seconds=90)
 
+    # Portal-aware client facade for sync command bodies
+    client = get_portal_redis_client("service_name")
+    client.hgetall("key")           # awaits the async client on a portal
+    pipe = client.pipeline()        # buffers; one round trip on execute()
+    pipe.sadd("s", "m").expire("s", 60)
+    pipe.execute()
+
 Notes:
     - Provides connection pooling for both sync and async operations
     - Includes event loop safe initialization and resource cleanup
@@ -42,10 +49,23 @@ Notes:
     - Supports automatic reconnection and comprehensive error handling
     - Integrates with distributed architecture for state management
     - Application get/set/hash/zset/BLPOP use redis-py unless
-      MOTET_VALKEY_CLIENT=glide. Pub/Sub objects, pipelines, and Celery
-      broker/backend stay on redis-py.
+      MOTET_VALKEY_CLIENT=glide. Pub/Sub objects and pipelines stay on
+      redis-py.
     - Sync GLIDE is one process-wide client. Adapter close / health-check
       eviction must not close it; a closed client is recreated on next use.
+    - ``*_sync`` store/retrieve and lock helpers await the async client
+      when a command portal is open. ``get_sync_client()`` stays redis-py
+      for threads, boot, and tests.
+    - ``get_portal_redis_client(client_id)`` returns a redis-py-shaped facade
+      whose every op is portal-aware — the preferred way to write command-path
+      Redis in sync code. Its ``pipeline()`` buffers commands and replays them
+      as one round trip on ``execute()``. Pubsub, ``*scan_iter`` iterators,
+      and WATCH/MULTI are not supported on the facade (use the async client
+      directly or ``run_blocking_io``).
+    - ``portal_redis_call(op, ...)`` is the one-op dual-path primitive the
+      facade is built on: the operation runs as ``lambda client: ...`` on the
+      async client (awaited on the Taskiq loop) under a portal and on the
+      sync client otherwise.
 """
 
 
@@ -57,9 +77,10 @@ import base64
 from motet.core.constants import (
     DEFAULT_REDIS_URL,
     REDIS_MAX_CONNECTIONS,
+    REDIS_PARK_HEADROOM,
     REDIS_PUBSUB_MAX_CONNECTIONS,
 )
-from typing import Optional, Dict, Any, Union, List
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import redis.asyncio as async_redis
 import redis
 import redis as sync_redis
@@ -73,7 +94,7 @@ from pydantic import BaseModel, Field
 class RedisConfig(BaseModel):
     """Redis connection configuration."""
     url: str
-    max_connections: int = REDIS_MAX_CONNECTIONS  # ≥ Celery concurrency + short-op headroom (ADR-0131)
+    max_connections: int = REDIS_MAX_CONNECTIONS  # ≥ worker concurrency + short-op headroom
     pubsub_max_connections: int = REDIS_PUBSUB_MAX_CONNECTIONS
     retry_on_timeout: bool = True
     decode_responses: bool = True  # Fixed: Default to True to avoid bytes serialization issues
@@ -610,24 +631,30 @@ def warn_if_redis_pool_below_concurrency(
     max_connections: int,
     concurrency: int,
 ) -> bool:
-    """Warn when the sync Redis pool cannot cover parked BLPOP waiters (ADR-0131).
+    """Warn when the Redis pool cannot cover parked BLPOP plus short ops.
 
-    Parked waiters hold one pool connection each and cannot exceed Celery
-    concurrency, so ``max_connections <= concurrency`` means short ops (cancel
-    EXISTS, result-done, sticky writes) have no headroom. Returns True when
-    undersized. Does not raise — sizing is a deploy concern.
+    Each parked waiter holds one connection from the shared async pool
+    (command portal) or the sync pool (off-portal) for up to 15s BLPOP
+    chunks. Those waiters can fill ``--max-async-tasks`` slots, so the
+    pool must be ``concurrency + REDIS_PARK_HEADROOM`` (cancel EXISTS,
+    result-done, sticky writes, hydrates). Returns True when undersized.
+    Does not raise — sizing is a deploy concern.
     """
     if concurrency <= 0:
         return False
-    if max_connections > concurrency:
+    needed = concurrency + REDIS_PARK_HEADROOM
+    if max_connections >= needed:
         return False
     logger.warning(
-        "redis_pool_undersized_for_celery_concurrency",
+        "redis_pool_undersized_for_worker_concurrency",
         max_connections=max_connections,
-        celery_concurrency=concurrency,
+        worker_concurrency=concurrency,
+        park_headroom=REDIS_PARK_HEADROOM,
+        needed=needed,
         hint=(
-            "Set MOTET_REDIS_MAX_CONNECTIONS greater than Celery --concurrency "
-            "so BLPOP waiters do not starve cancel/result probes (ADR-0131)"
+            "Set MOTET_REDIS_MAX_CONNECTIONS to at least "
+            f"--max-async-tasks + {REDIS_PARK_HEADROOM} so parked BLPOP "
+            "waiters on the async pool do not starve cancel/result probes"
         ),
     )
     return True
@@ -684,7 +711,7 @@ def get_sync_redis_client(client_id: str = "default") -> sync_redis.Redis:
     """
     Get a synchronous Redis client instance.
     
-    This is the main function that Celery tasks should use for sync Redis access.
+    This is the main function that worker tasks should use for sync Redis access.
     
     Args:
         client_id: Unique identifier for this client (e.g., "worker_readiness", "state_registry")
@@ -718,7 +745,7 @@ def get_sync_binary_redis_client(client_id: str = "binary_default") -> sync_redi
     Get a synchronous Redis client instance configured for binary data.
     
     This client has decode_responses=False to handle binary data like MsgPack.
-    Use this for Celery tasks that need to store/retrieve binary data in Redis.
+    Use this for worker tasks that need to store/retrieve binary data in Redis.
     
     Args:
         client_id: Unique identifier for this client (e.g., "command_data_manager", "binary_storage")
@@ -728,6 +755,182 @@ def get_sync_binary_redis_client(client_id: str = "binary_default") -> sync_redi
     """
     manager = get_redis_manager()
     return manager.get_sync_binary_client(client_id)
+
+
+def portal_redis_call(
+    op: Callable[[Any], Any],
+    *,
+    client_id: str = "default",
+    binary: bool = False,
+    sync_client: Optional[Any] = None,
+) -> Any:
+    """Run one Redis operation, portal-aware.
+
+    ``op`` receives a client and returns the operation result — a coroutine
+    on the async client (including ``pipeline().execute()``), a plain value
+    on the sync client. On a command portal ``op`` runs against the shared
+    async client and is awaited on the Taskiq loop; otherwise it runs
+    against ``sync_client`` (when given) or the registry sync client on
+    this thread.
+
+    Usage:
+        portal_redis_call(lambda c: c.xadd(stream, fields), client_id="local_inference")
+    """
+    from motet.core.workers.sync_portal import portal_call
+
+    async def _async() -> Any:
+        client = (
+            get_binary_redis_client(client_id)
+            if binary
+            else get_redis_client(client_id)
+        )
+        return await op(client)
+
+    def _sync() -> Any:
+        client = sync_client
+        if client is None:
+            client = (
+                get_sync_binary_redis_client(client_id)
+                if binary
+                else get_sync_redis_client(client_id)
+            )
+        return op(client)
+
+    return portal_call(_async, _sync)
+
+
+#: Client surfaces the portal facade cannot make portal-aware: pubsub and
+#: blocking iterators hold the client across yields, and WATCH/MULTI
+#: optimistic concurrency has no single-op shape (use ``run_blocking_io``).
+_PORTAL_CLIENT_UNSUPPORTED = frozenset(
+    {
+        "pubsub",
+        "scan_iter",
+        "sscan_iter",
+        "hscan_iter",
+        "zscan_iter",
+        "watch",
+        "multi",
+        "transaction",
+        "monitor",
+        "client",
+        "connection_pool",
+    }
+)
+
+
+class PortalPipeline:
+    """Buffering pipeline for :class:`PortalRedisClient`.
+
+    Commands queue locally and return ``self`` (chainable, like redis-py).
+    ``execute()`` replays the queue as one portal-aware round trip: a real
+    pipeline on the async client awaited on the Taskiq loop when a command
+    portal is open, a sync pipeline otherwise.
+    """
+
+    def __init__(self, client: "PortalRedisClient") -> None:
+        self._client = client
+        self._ops: List[Tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or name in _PORTAL_CLIENT_UNSUPPORTED:
+            raise AttributeError(
+                f"PortalPipeline does not support '{name}'"
+            )
+
+        def _queue(*args: Any, **kwargs: Any) -> "PortalPipeline":
+            self._ops.append((name, args, kwargs))
+            return self
+
+        return _queue
+
+    def __len__(self) -> int:
+        return len(self._ops)
+
+    def execute(self) -> List[Any]:
+        ops, self._ops = self._ops, []
+        if not ops:
+            return []
+
+        def _op(c: Any) -> Any:
+            pipe = c.pipeline()
+            for name, args, kwargs in ops:
+                getattr(pipe, name)(*args, **kwargs)
+            return pipe.execute()
+
+        return self._client.call(_op)
+
+
+class PortalRedisClient:
+    """redis-py-shaped facade whose every operation is portal-aware.
+
+    Each method call runs through :func:`portal_redis_call`: on a Taskiq
+    command portal it awaits the shared async client on the worker loop; off
+    the portal it uses ``sync_client`` (when given) or the registry sync
+    client for ``client_id``. Callers write ordinary redis-py code — no
+    lambdas or dual-path plumbing — and helpers that accept a client
+    (``hgetall_first``, ``smembers_union``, ``first_existing_key``) become
+    portal-aware by being handed this client.
+
+    ``pipeline()`` returns a :class:`PortalPipeline` that buffers commands
+    and replays them as one round trip on ``execute()``.
+
+    Not supported (raises ``AttributeError``): pubsub, ``*scan_iter``
+    blocking iterators, and WATCH/MULTI transactions — those hold the client
+    across control flow and must use the async client directly or
+    ``run_blocking_io``.
+    """
+
+    def __init__(
+        self,
+        client_id: str = "default",
+        *,
+        binary: bool = False,
+        sync_client: Optional[Any] = None,
+    ) -> None:
+        self._client_id = client_id
+        self._binary = binary
+        self._sync_client = sync_client
+
+    def call(self, op: Callable[[Any], Any]) -> Any:
+        """Run an arbitrary single-op callable portal-aware (escape hatch)."""
+        return portal_redis_call(
+            op,
+            client_id=self._client_id,
+            binary=self._binary,
+            sync_client=self._sync_client,
+        )
+
+    def pipeline(self) -> PortalPipeline:
+        return PortalPipeline(self)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or name in _PORTAL_CLIENT_UNSUPPORTED:
+            raise AttributeError(
+                f"PortalRedisClient does not support '{name}'"
+            )
+
+        def _method(*args: Any, **kwargs: Any) -> Any:
+            return self.call(lambda c: getattr(c, name)(*args, **kwargs))
+
+        _method.__name__ = name
+        return _method
+
+
+def get_portal_redis_client(
+    client_id: str = "default",
+    *,
+    binary: bool = False,
+    sync_client: Optional[Any] = None,
+) -> PortalRedisClient:
+    """Return a portal-aware Redis client facade for ``client_id``.
+
+    Use this for command-path Redis in sync code: operations await the async
+    client when a command portal is open and fall back to the sync client
+    otherwise. ``sync_client`` pins the off-portal client (useful when a
+    module holds its own client, e.g. for tests that patch it).
+    """
+    return PortalRedisClient(client_id, binary=binary, sync_client=sync_client)
 
 
 async def redis_health_check(client_id: str = "default") -> bool:
@@ -874,12 +1077,26 @@ async def retrieve_structured_data(client_id: str, key: str,
 def store_structured_data_sync(client_id: str, key: str, data: Dict[str, Any], 
                               format_type: str = "hash") -> None:
     """
-    Synchronous version of store_structured_data for Celery tasks.
+    Synchronous version of store_structured_data for worker tasks.
     Uses UnifiedRedisManager for consistent connection management.
+    On a command portal this awaits the async client.
     """
+    from motet.core.workers.sync_portal import portal_call
+
+    def _blocking() -> None:
+        _store_structured_data_blocking(client_id, key, data, format_type)
+
+    portal_call(
+        lambda: store_structured_data(client_id, key, data, format_type),
+        _blocking,
+    )
+
+
+def _store_structured_data_blocking(
+    client_id: str, key: str, data: Dict[str, Any], format_type: str
+) -> None:
     import json
-    
-    # Use UnifiedRedisManager for consistent connection management
+
     sync_client = get_sync_redis_client(client_id)
     
     if format_type == "hash":
@@ -908,12 +1125,23 @@ def store_structured_data_sync(client_id: str, key: str, data: Dict[str, Any],
 def retrieve_structured_data_sync(client_id: str, key: str, 
                                 format_type: str = "hash") -> Optional[Dict[str, Any]]:
     """
-    Synchronous version of retrieve_structured_data for Celery tasks.
+    Synchronous version of retrieve_structured_data for worker tasks.
     Uses UnifiedRedisManager for consistent connection management.
+    On a command portal this awaits the async client.
     """
+    from motet.core.workers.sync_portal import portal_call
+
+    return portal_call(
+        lambda: retrieve_structured_data(client_id, key, format_type),
+        lambda: _retrieve_structured_data_blocking(client_id, key, format_type),
+    )
+
+
+def _retrieve_structured_data_blocking(
+    client_id: str, key: str, format_type: str
+) -> Optional[Dict[str, Any]]:
     import json
-    
-    # Use UnifiedRedisManager for consistent connection management
+
     sync_client = get_sync_redis_client(client_id)
     
     if format_type == "hash":
@@ -1009,8 +1237,17 @@ class DistributedLock:
     
     def acquire_sync(self, lock_value: Optional[str] = None) -> bool:
         """
-        Synchronous version of acquire for Celery tasks.
+        Synchronous version of acquire for worker tasks.
+        On a command portal this awaits the async client.
         """
+        from motet.core.workers.sync_portal import portal_call
+
+        return portal_call(
+            lambda: self.acquire(lock_value),
+            lambda: self._acquire_blocking(lock_value),
+        )
+
+    def _acquire_blocking(self, lock_value: Optional[str] = None) -> bool:
         import os
         
         if lock_value is None:
@@ -1078,8 +1315,14 @@ class DistributedLock:
     
     def renew_sync(self) -> bool:
         """
-        Synchronous version of renew for Celery tasks.
+        Synchronous version of renew for worker tasks.
+        On a command portal this awaits the async client.
         """
+        from motet.core.workers.sync_portal import portal_call
+
+        return portal_call(self.renew, self._renew_blocking)
+
+    def _renew_blocking(self) -> bool:
         if not self._acquired or not self.lock_value:
             return False
         
@@ -1147,8 +1390,14 @@ class DistributedLock:
     
     def release_sync(self) -> bool:
         """
-        Synchronous version of release for Celery tasks.
+        Synchronous version of release for worker tasks.
+        On a command portal this awaits the async client.
         """
+        from motet.core.workers.sync_portal import portal_call
+
+        return portal_call(self.release, self._release_blocking)
+
+    def _release_blocking(self) -> bool:
         if not self._acquired or not self.lock_value:
             return False
         
@@ -1246,6 +1495,9 @@ __all__ = [
     'get_redis_client',
     'get_pubsub_redis_client',
     'get_sync_redis_client',
+    'get_portal_redis_client',
+    'PortalRedisClient',
+    'PortalPipeline',
     'create_redis_client_for_service',
     'redis_health_check',
     'close_redis_client',

@@ -1,4 +1,4 @@
-# Motet scheduler (Celery beat) — deps + thin runtime (Phase B).
+# Motet scheduler (Taskiq) — deps + thin runtime (Phase B).
 
 ARG DEPS_IMAGE=deps
 
@@ -31,4 +31,4 @@ COPY external /app/external
 COPY scripts /app/scripts
 COPY pyproject.toml /app/
 
-CMD ["celery", "-A", "motet.core.workers.tasks", "beat", "--loglevel=info"]
+CMD ["taskiq", "scheduler", "motet.core.workers.taskiq_app:scheduler"]

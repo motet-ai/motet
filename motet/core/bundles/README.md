@@ -97,7 +97,7 @@ from the process registry, not this catalog path.
 
 ### Adding bundle commands (recommended)
 
-1. Use the **`@motet.command`** or **`@distributed_command`** decorator in your bundle’s `commands/*.py`; prefer `from motet_sdk import motet` then `@motet.command(...)`.
+1. Use the **`@motet.command`** or **`@distributed_command`** decorator in your bundle’s `commands/*.py`; prefer `from motet_sdk import motet` then `@motet.command(...)`. Bundle commands run on a dedicated thread pool. Pass `on_loop=True` only when the body never blocks, and verify with `run_on_loop_check` from `motet.core.bundles.on_loop_gate`.
 2. Define a Pydantic data class for input; use `motet` for tools, memory, etc.
 3. Deploy the bundle via **POST /api/v1/deploy** (git or upload) or **`motet-cli deploy git-deploy`** / **`motet-cli deploy dir-deploy`**.
 4. Commands are registered under **`bundle_id.command_type`** (e.g. `calculator.calculate`).

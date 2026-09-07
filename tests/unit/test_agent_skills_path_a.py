@@ -4,10 +4,18 @@ Unit tests for ADR-0073 Path A: bundle skills, catalog, registry, assembly, LLMR
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
+
+
+def _clear_image_stack_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop operator/test-runner image-stack pins so capability lint uses builtins."""
+    for key in list(os.environ):
+        if key.startswith("MOTET_IMAGE_STACK_"):
+            monkeypatch.delenv(key, raising=False)
 
 SKILL_MD = """---
 name: demo-skill
@@ -421,9 +429,10 @@ def test_collect_lint_errors_validates_script_usage_paths() -> None:
     assert any(err.severity == "error" for err in errors)
 
 
-def test_collect_lint_errors_validates_runtime_capabilities() -> None:
+def test_collect_lint_errors_validates_runtime_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
     from motet.core.bundles.deploy import _collect_lint_errors
 
+    _clear_image_stack_env(monkeypatch)
     files = {
         "config/exec.yaml": (
             "runtime_capabilities:\n"
@@ -517,6 +526,8 @@ def test_workspace_shell_exec_resolves_image_stack_from_runtime_capabilities(mon
 def test_workspace_shell_exec_fails_when_runtime_capabilities_unresolved(monkeypatch) -> None:
     from motet.core.skills.registry import RegisteredSkill, get_skill_registry
     from motet.core.tools.builtin import workspace_shell_exec
+
+    _clear_image_stack_env(monkeypatch)
 
     class _Store:
         pass

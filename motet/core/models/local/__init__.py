@@ -36,7 +36,7 @@ Usage:
 
 Notes:
     - Manager runs in parent process, manages inference workers
-    - Client is lightweight, works on any Celery pool type
+    - Client is lightweight, works on any worker pool type
     - Pure I/O operation for workers (via Redis Streams)
     - Automatic hardware detection and engine selection
     - Graceful fallback to API inference if local fails

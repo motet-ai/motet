@@ -391,7 +391,7 @@ async def chat(
 
         # Keep API as thin dispatcher: root command resolves agent config/tools/auth.
         # Map to canonical Message so optional per-message agent_id survives into
-        # prepare_context merge / Celery command payloads (issue #138).
+        # prepare_context merge / worker command payloads (issue #138).
         msgs = _to_core_messages(req.messages)
         if req.continue_after_budget:
             # Issue #188: structured Continue = new turn + fresh budget (not resume).

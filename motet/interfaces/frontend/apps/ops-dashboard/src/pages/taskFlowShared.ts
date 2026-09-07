@@ -5,11 +5,13 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-09-05
  *
  * Description:
  *     Shared types, API fetch, and color/label helpers for task flow visualization.
  *     Used by TaskFlowPage (popup route) and TaskFlowGraph (React Flow diagram).
+ *     Command nodes color by family (turn, analysis, model, …), not one
+ *     hue per type. Live status is a chip + border: executing vs suspended.
  */
 
 import { getAuthHeaders } from "../api/http";
@@ -27,6 +29,7 @@ export interface TaskFlowCommand {
   duration_ms?: number;
   conversation_id?: string;
   agentic_loop_iteration?: number;
+  resume_epoch?: number;
   inputs?: Record<string, unknown>;
   results?: Record<string, unknown>;
 }
@@ -121,63 +124,137 @@ export async function fetchCommandDebugData(
   }
 }
 
+export function commandStatusKey(status: string | undefined | null): string {
+  return String(status || "").toLowerCase();
+}
+
+export function isCommandRunning(status: string | undefined | null): boolean {
+  return ["running", "executing", "pending"].includes(commandStatusKey(status));
+}
+
+export function isCommandSuspended(status: string | undefined | null): boolean {
+  return commandStatusKey(status) === "suspended";
+}
+
+/** Live work: an executing slice or a suspended wait (not complete, not failed). */
+export function isCommandInProgressStatus(status: string | undefined | null): boolean {
+  return isCommandRunning(status) || isCommandSuspended(status);
+}
+
 export function getStatusColor(status: string): string {
-  switch (status?.toLowerCase()) {
+  switch (commandStatusKey(status)) {
     case "completed":
     case "success":
       return "success";
     case "running":
+    case "executing":
     case "pending":
       return "processing";
+    case "suspended":
+      return "purple";
     case "failed":
     case "error":
       return "error";
+    case "cancelled":
+      return "warning";
     default:
       return "default";
   }
 }
 
-// Command type color mapping - light mode (matching task_flow_popup.html + additional types)
-export const COMMAND_TYPE_COLORS_LIGHT: Record<string, { fill: string; stroke: string; color: string }> = {
-  conversation_analysis: { fill: "#007bff", stroke: "#0056b3", color: "#fff" },
-  agent_turn: { fill: "#007bff", stroke: "#0056b3", color: "#fff" },
-  agent: { fill: "#0d6efd", stroke: "#0a58ca", color: "#fff" },
-  agentic_loop: { fill: "#0d6efd", stroke: "#0a58ca", color: "#fff" },
-  model_inference: { fill: "#28a745", stroke: "#1e7e34", color: "#fff" },
-  model_stream: { fill: "#20c997", stroke: "#1a9f7a", color: "#fff" },
-  prepare_context: { fill: "#17a2b8", stroke: "#117a8b", color: "#fff" },
-  memory_reset: { fill: "#6c757d", stroke: "#545b62", color: "#fff" },
-  memory_store: { fill: "#495057", stroke: "#343a40", color: "#fff" },
-  memory_recall: { fill: "#5c636a", stroke: "#495057", color: "#fff" },
-  tool_execution: { fill: "#e83e8c", stroke: "#c82333", color: "#fff" },
-  workflow_execution: { fill: "#ffc107", stroke: "#d39e00", color: "#000" },
-  dispatch: { fill: "#6610f2", stroke: "#520dc2", color: "#fff" },
-  gather: { fill: "#20c997", stroke: "#1a9f7a", color: "#fff" },
-  map: { fill: "#0dcaf0", stroke: "#0aa2c0", color: "#000" },
-  distributed_command: { fill: "#dc3545", stroke: "#bd2130", color: "#fff" },
-  finalize_turn: { fill: "#6f42c1", stroke: "#5a2d91", color: "#fff" },
-  complexity_analysis: { fill: "#198754", stroke: "#146c43", color: "#fff" },
+export function getResumeEpoch(
+  cmd: TaskFlowCommand | null | undefined
+): number | undefined {
+  const raw = cmd?.resume_epoch;
+  const n =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string"
+        ? Number.parseInt(raw, 10)
+        : NaN;
+  if (!Number.isInteger(n) || n < 0) return undefined;
+  return n;
+}
+
+/** Compact label when cmd:meta recorded a resume epoch (e.g. "epoch 2"). */
+export function getResumeEpochLabel(
+  cmd: TaskFlowCommand | null | undefined
+): string {
+  const n = getResumeEpoch(cmd);
+  return n == null ? "" : `epoch ${n}`;
+}
+
+export type CommandFamily =
+  | "turn"
+  | "analysis"
+  | "model"
+  | "context"
+  | "memory"
+  | "tool"
+  | "workflow"
+  | "finalize"
+  | "compose"
+  | "unknown";
+
+export interface CommandSwatch {
+  fill: string;
+  stroke: string;
+  color: string;
+}
+
+export type CommandLiveStatus = "executing" | "suspended";
+
+export interface CommandLiveStatusStyle {
+  border: string;
+  chipBg: string;
+  chipFg: string;
+  label: string;
+}
+
+/** Live wait vs live work — not a command-type color. */
+export const COMMAND_LIVE_STATUS: Record<CommandLiveStatus, CommandLiveStatusStyle> = {
+  executing: {
+    border: "#2563eb",
+    chipBg: "#2563eb",
+    chipFg: "#fff",
+    label: "executing",
+  },
+  suspended: {
+    border: "#7c3aed",
+    chipBg: "#7c3aed",
+    chipFg: "#fff",
+    label: "suspended",
+  },
 };
 
-export const COMMAND_TYPE_COLORS_DARK: Record<string, { fill: string; stroke: string; color: string }> = {
-  conversation_analysis: { fill: "#4dabf7", stroke: "#74c0fc", color: "#000" },
-  agent_turn: { fill: "#4dabf7", stroke: "#74c0fc", color: "#000" },
-  agent: { fill: "#339af0", stroke: "#4dabf7", color: "#000" },
-  agentic_loop: { fill: "#339af0", stroke: "#4dabf7", color: "#000" },
-  model_inference: { fill: "#51cf66", stroke: "#8ce99a", color: "#000" },
-  model_stream: { fill: "#38d9a9", stroke: "#63e6be", color: "#000" },
-  prepare_context: { fill: "#3bc9db", stroke: "#66d9e8", color: "#000" },
-  memory_reset: { fill: "#868e96", stroke: "#adb5bd", color: "#000" },
-  memory_store: { fill: "#adb5bd", stroke: "#ced4da", color: "#000" },
-  memory_recall: { fill: "#9ba4ad", stroke: "#b8c0c8", color: "#000" },
-  tool_execution: { fill: "#f06595", stroke: "#f783ac", color: "#000" },
-  workflow_execution: { fill: "#ffd43b", stroke: "#ffe066", color: "#000" },
-  dispatch: { fill: "#9775fa", stroke: "#b197fc", color: "#000" },
-  gather: { fill: "#38d9a9", stroke: "#63e6be", color: "#000" },
-  map: { fill: "#22b8cf", stroke: "#3bc9db", color: "#000" },
-  distributed_command: { fill: "#ff6b6b", stroke: "#ff8787", color: "#000" },
-  finalize_turn: { fill: "#9775fa", stroke: "#b197fc", color: "#000" },
-  complexity_analysis: { fill: "#40c057", stroke: "#51cf66", color: "#000" },
+export function commandLiveStatus(
+  cmd: TaskFlowCommand | null | undefined
+): CommandLiveStatus | null {
+  if (isCommandSuspended(cmd?.status)) return "suspended";
+  if (isCommandRunning(cmd?.status)) return "executing";
+  return null;
+}
+
+const COMMAND_FAMILY_BY_TYPE: Record<string, CommandFamily> = {
+  agent_turn: "turn",
+  agent_loop: "turn",
+  agentic_loop: "turn",
+  agent: "turn",
+  conversation_analysis: "analysis",
+  complexity_analysis: "analysis",
+  intent_analysis: "analysis",
+  tone_analysis: "analysis",
+  context_analysis: "analysis",
+  user_profile_analysis: "analysis",
+  model_inference: "model",
+  model_stream: "model",
+  prepare_context: "context",
+  tool_execution: "tool",
+  workflow_execution: "workflow",
+  finalize_turn: "finalize",
+  gather: "compose",
+  map: "compose",
+  dispatch: "compose",
 };
 
 export function baseCommandType(typeStr: string | undefined): string {
@@ -185,8 +262,66 @@ export function baseCommandType(typeStr: string | undefined): string {
   return typeStr.replace(/^core\./, "") || typeStr;
 }
 
-export function getCommandTypeColors(isDarkMode: boolean) {
-  return isDarkMode ? COMMAND_TYPE_COLORS_DARK : COMMAND_TYPE_COLORS_LIGHT;
+export function resolveCommandFamily(typeStr: string | undefined): CommandFamily {
+  const base = baseCommandType(typeStr);
+  const exact = COMMAND_FAMILY_BY_TYPE[base];
+  if (exact) return exact;
+  if (base.startsWith("memory_")) return "memory";
+  if (base.startsWith("model_")) return "model";
+  if (base.startsWith("http_")) return "tool";
+  if (base.endsWith("_analysis")) return "analysis";
+  if (base.startsWith("workflow_")) return "workflow";
+  return "unknown";
+}
+
+const COMMAND_FAMILY_COLORS_LIGHT: Record<CommandFamily, CommandSwatch> = {
+  turn: { fill: "#1d4ed8", stroke: "#1e3a8a", color: "#fff" },
+  analysis: { fill: "#c2410c", stroke: "#9a3412", color: "#fff" },
+  model: { fill: "#16a34a", stroke: "#15803d", color: "#fff" },
+  context: { fill: "#0891b2", stroke: "#0e7490", color: "#fff" },
+  memory: { fill: "#64748b", stroke: "#475569", color: "#fff" },
+  tool: { fill: "#db2777", stroke: "#be185d", color: "#fff" },
+  workflow: { fill: "#ca8a04", stroke: "#a16207", color: "#fff" },
+  finalize: { fill: "#7c3aed", stroke: "#6d28d9", color: "#fff" },
+  compose: { fill: "#57534e", stroke: "#44403c", color: "#fff" },
+  unknown: { fill: "#9ca3af", stroke: "#6b7280", color: "#fff" },
+};
+
+const COMMAND_FAMILY_COLORS_DARK: Record<CommandFamily, CommandSwatch> = {
+  turn: { fill: "#60a5fa", stroke: "#93c5fd", color: "#000" },
+  analysis: { fill: "#fb923c", stroke: "#fdba74", color: "#000" },
+  model: { fill: "#4ade80", stroke: "#86efac", color: "#000" },
+  context: { fill: "#22d3ee", stroke: "#67e8f9", color: "#000" },
+  memory: { fill: "#94a3b8", stroke: "#cbd5e1", color: "#000" },
+  tool: { fill: "#f472b6", stroke: "#f9a8d4", color: "#000" },
+  workflow: { fill: "#facc15", stroke: "#fde047", color: "#000" },
+  finalize: { fill: "#a78bfa", stroke: "#c4b5fd", color: "#000" },
+  compose: { fill: "#a8a29e", stroke: "#d6d3d1", color: "#000" },
+  unknown: { fill: "#9ca3af", stroke: "#d1d5db", color: "#000" },
+};
+
+export const COMMAND_FAMILY_LEGEND: { family: CommandFamily; label: string }[] = [
+  { family: "turn", label: "turn (agent_turn / agent_loop)" },
+  { family: "analysis", label: "analysis" },
+  { family: "context", label: "prepare_context" },
+  { family: "model", label: "model" },
+  { family: "memory", label: "memory" },
+  { family: "tool", label: "tool / http" },
+  { family: "workflow", label: "workflow" },
+  { family: "finalize", label: "finalize_turn" },
+  { family: "compose", label: "gather / map / dispatch" },
+];
+
+export function getCommandFamilyColors(isDarkMode: boolean): Record<CommandFamily, CommandSwatch> {
+  return isDarkMode ? COMMAND_FAMILY_COLORS_DARK : COMMAND_FAMILY_COLORS_LIGHT;
+}
+
+export function getCommandTypeColors(
+  typeStr: string | undefined,
+  isDarkMode: boolean
+): CommandSwatch {
+  const families = getCommandFamilyColors(isDarkMode);
+  return families[resolveCommandFamily(typeStr)];
 }
 
 function isValidString(val: unknown): val is string {
@@ -226,11 +361,11 @@ export function getCommandNodeLabelLines(
   cmd: TaskFlowCommand | null | undefined
 ): string[] {
   const baseType = baseCommandType(nodeType);
-  const inProgress =
-    !!cmd?.status &&
-    ["running", "executing", "pending"].includes(String(cmd.status).toLowerCase());
-  const duration =
-    inProgress && (cmd?.duration_ms === undefined || cmd?.duration_ms === null)
+  const suspended = isCommandSuspended(cmd?.status);
+  const running = isCommandRunning(cmd?.status);
+  const duration = suspended
+    ? "waiting"
+    : running && (cmd?.duration_ms === undefined || cmd?.duration_ms === null)
       ? "TBD"
       : cmd?.duration_ms !== undefined && cmd.duration_ms !== null
         ? `${cmd.duration_ms}ms`

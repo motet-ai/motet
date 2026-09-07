@@ -36,7 +36,7 @@ Notes:
     - `_FakeSharedRedis` implements only GET/SET plus the WATCH/MULTI/EXEC
       subset the publisher uses, and raises on a concurrent write to a watched
       key so the optimistic retry path is exercised for real.
-    - No Valkey, embedding service, or Celery worker is required.
+    - No Valkey, embedding service, or Taskiq worker is required.
 """
 
 from __future__ import annotations

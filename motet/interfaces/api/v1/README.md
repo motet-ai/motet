@@ -23,7 +23,9 @@
 
 **`debug`**: developer tools including **`GET /api/v1/debug/commands`** and **`/memory/{stats,search,clear}`**. Optional **`tenant_id`** / **`motet_id`** query params filter the manage-app Tasks view; omitted means all tenants/motets. Memory SCAN helpers are shared with **`memories`**.
 
-**`memories`**: list/find/tag/store plus manage-app **`GET /browse`**, **`GET /stats`**, and **`POST /forget`**. The ops Memory page uses these product routes (not debug). Optional **`tenant_id`** / **`motet_id`** query params filter browse/stats/clear. Browse also accepts **`agent`** (qualified id, short name, or `agent:` tag). Browse decrypts a caller-chosen newest window (up to 5000); stats totals come from the Redis index.
+**`memories`**: list/find/tag/store plus manage-app **`GET /browse`**, **`GET /stats`**, **`GET /search`**, and **`POST /forget`**. The ops Memory page uses these product routes (not debug). Optional **`tenant_id`** / **`motet_id`** query params filter browse/stats/clear/search. Admin search omits the principal filter so the tenant index is searched for every principal. Browse also accepts **`agent`** (qualified id, short name, or `agent:` tag). Browse decrypts a caller-chosen newest window (up to 5000); stats totals come from the Redis index.
+
+**`artifacts`**: list/upload/download plus manage-app contains (`GET /?q=`) and semantic (`GET /search`) over indexed chunks. Optional `tenant_id` / `motet_id` query params filter the Manage Artifacts page. Contains scans the newest 500 metadata rows; semantic search uses `core.rag_retrieve_context`. `/search` is registered before `/{artifact_id}`.
 
 **`schedules`** / **`agents`** / **`workspace-containers`**: the same optional scope query params filter the manage-app lists (workspace containers are tenant-only).
 

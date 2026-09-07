@@ -2,7 +2,7 @@
 #
 # Mirrors docker/images/mcp-manager/Dockerfile and docker/images/embedding-server/Dockerfile:
 # a small, dedicated image for one hoisted sibling service rather than reusing the heavy
-# worker image (browser/Playwright/celery stack). This image carries only the GGUF inference
+# worker image (browser/Playwright/Taskiq stack). This image carries only the GGUF inference
 # runtime (llama.cpp) plus the motet core needed to run the manager and talk to Redis Streams.
 #
 # GGUF model weights are NOT baked into the image; they are mounted at runtime

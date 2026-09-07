@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-14
+Last Modified: 2026-09-02
 
 Description:
-    Fixtures for integration tests that dispatch /api/v1/chat to real Celery
+    Fixtures for integration tests that dispatch /api/v1/chat to real Taskiq
     workers (compose ``--profile workers``). Mirrors the OpenAI-compat
     distributed suite: reset async Redis so connections bind to this test's
     loop, and skip when no worker has registered ready.
@@ -64,14 +64,14 @@ def isolated_async_redis():
 
 
 @pytest.fixture
-def ready_celery_workers() -> List[str]:
-    """Skip unless compose ``--profile workers`` has a ready Celery worker."""
+def ready_workers() -> List[str]:
+    """Skip unless compose ``--profile workers`` has a ready Taskiq worker."""
     from motet.core.distributed.worker_readiness import WorkerReadinessService
 
     workers = WorkerReadinessService().get_ready_workers()
     if not workers:
         pytest.skip(
-            "No ready Celery workers; start them with "
+            "No ready Taskiq workers; start them with "
             "`docker compose -f tests/docker-compose.test.yml "
             "--profile workers up -d worker-1`"
         )

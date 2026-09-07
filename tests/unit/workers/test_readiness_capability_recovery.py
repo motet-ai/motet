@@ -81,7 +81,7 @@ class TestPublishWorkerReadinessFromContext:
             "motet.core.distributed.worker_readiness.get_readiness_service",
             return_value=readiness,
         ), patch(
-            "motet.core.workers.parent_coordinator.get_celery_concurrency_from_args",
+            "motet.core.workers.parent_coordinator.get_worker_concurrency_from_args",
             return_value=4,
         ):
             result = publish_worker_readiness_from_context(
@@ -105,7 +105,7 @@ class TestPublishWorkerReadinessFromContext:
             "motet.core.distributed.worker_readiness.get_readiness_service",
             return_value=readiness,
         ), patch(
-            "motet.core.workers.parent_coordinator.get_celery_concurrency_from_args",
+            "motet.core.workers.parent_coordinator.get_worker_concurrency_from_args",
             return_value=4,
         ):
             result = publish_worker_readiness_from_context("cloud_worker1", context)
@@ -126,7 +126,7 @@ class TestInitializeParentCoordinationReadyGuard:
         readiness = MagicMock()
 
         with patch.object(
-            parent_coordinator, "is_celery_parent_process", return_value=True
+            parent_coordinator, "is_worker_parent_process", return_value=True
         ), patch(
             "motet.core.workers.tasks._create_worker_context",
             return_value=_fallback_context(),
@@ -142,7 +142,7 @@ class TestInitializeParentCoordinationReadyGuard:
         ), patch.object(
             parent_coordinator, "_start_thread_health_monitor"
         ), patch.object(
-            parent_coordinator, "get_celery_concurrency_from_args", return_value=4
+            parent_coordinator, "get_worker_concurrency_from_args", return_value=4
         ):
             result = parent_coordinator.initialize_parent_coordination("cloud_worker1")
 
@@ -234,7 +234,7 @@ class TestReRegisterWorkerReadyGuard:
             "motet.core.distributed.worker_readiness.get_readiness_service",
             return_value=readiness,
         ), patch.object(
-            parent_coordinator, "get_celery_concurrency_from_args", return_value=4
+            parent_coordinator, "get_worker_concurrency_from_args", return_value=4
         ):
             ok = parent_coordinator._re_register_worker("cloud_worker1")
 

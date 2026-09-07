@@ -9,7 +9,7 @@ Last Modified: 2026-08-14
 
 Description:
     Lane C-workers coverage for a reasoning-style native chat turn dispatched
-    to Celery. Asserts the mock echo, not live-model arithmetic. Live-provider
+    to Taskiq. Asserts the mock echo, not live-model arithmetic. Live-provider
     CoT/tool checks live in ``test_reasoning_live.py``.
 
 Dependencies:
@@ -43,8 +43,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless a Celery worker is ready."""
+def _workers(ready_workers):
+    """Skip unless a Taskiq worker is ready."""
 
 
 async def test_reasoning_style_chat_runs_on_worker(native_chat_client) -> None:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-02
 
 Description:
     Decorator-based memory commands for the Motet distributed framework.
@@ -105,6 +105,29 @@ def _log_memory_context(motet: MotetContext, operation: str, extra: Optional[Dic
     if extra:
         fields.update(extra)
     logger.info("memory_command_context", **fields)
+
+
+def _trusted_store_conversation_id(motet: MotetContext, requested: Optional[str]) -> Optional[str]:
+    """Allow a store override for the current conversation or a recorded child."""
+    cid = str(requested or "").strip()
+    if not cid:
+        return None
+    current = str(getattr(motet, "conversation_id", None) or "").strip()
+    if cid == current:
+        return cid
+    tenant_id = str(getattr(motet, "tenant_id", None) or "").strip() or None
+    from motet.core.conversations.lineage import parent_conversation_id_of
+
+    parent = parent_conversation_id_of(cid, tenant_id=tenant_id)
+    if parent and parent == current:
+        return cid
+    logger.warning(
+        "memory_store_conversation_id_override_rejected",
+        requested=cid,
+        current=current or None,
+        tenant_id=tenant_id,
+    )
+    return None
 
 
 def _hydrate_semantic_results_from_kv(motet: MotetContext, items: List[Any]) -> List[Any]:
@@ -398,10 +421,17 @@ def memory_store(data: MemoryStoreData) -> Dict[str, Any]:
     
     # Store memory with intelligent scoping
     # Note: motet_context automatically retrieved by MemoryManager from WorkerLocal
-    # metadata["conversation_id"] overrides where the manager files the row;
-    # that override is for trusted internal writers, not API-supplied metadata.
+    # metadata["conversation_id"] is ignored (callers must not retarget via
+    # free-form metadata). MemoryStoreData.conversation_id is the trusted
+    # override and is re-applied only for the current conversation or a
+    # recorded child of it.
     caller_metadata = dict(data.metadata or {})
     caller_metadata.pop("conversation_id", None)
+    override_cid = _trusted_store_conversation_id(
+        motet, getattr(data, "conversation_id", None)
+    )
+    if override_cid:
+        caller_metadata["conversation_id"] = override_cid
     result = motet.memory.store(
         content=data.content,
         type=data.type,

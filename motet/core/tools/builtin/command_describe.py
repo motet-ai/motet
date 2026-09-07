@@ -289,7 +289,7 @@ def _extract_field_info(data_class: Any) -> Dict[str, Dict[str, Any]]:
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Describe a specific command type (synchronous for Celery workers - ADR-0033).
+    Describe a specific command type (synchronous for Taskiq workers).
     
     Retrieves comprehensive information about a command type including
     its registration, data class schema, metadata, and example usage.

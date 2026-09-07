@@ -1,12 +1,12 @@
 ## Package: workers
 
-**Distributed worker coordination system** for executing AI operations across Celery workers with intelligent routing and multi-pool support.
+**Distributed worker coordination system** for executing AI operations across Taskiq workers with intelligent routing.
 
 ### Purpose
 - **Distributed Command Execution**: Core system for executing commands across workers
 - **Worker-to-Worker Communication**: Seamless command routing and execution
-- **Multi-Pool Support**: Works with fork, threads, eventlet, and gevent worker pools
-- **Concurrency Primitives**: Pool-agnostic concurrency abstractions for safe cross-pool development
+- **Worker placement**: asyncio (default Taskiq loop), fork for CPU work, threads when a command must not share the loop
+- **Concurrency Primitives**: Stable names (`WorkerLock`, `worker_sleep`, …). Locks are threading; `WorkerLocal` is contextvars. `worker_sleep` / `run_async_safe` await when a command portal is open
 - **Event Streaming**: Real-time event emission for UI integration
 - **State Management**: Distributed state tracking and coordination
 - **Parent Process Coordination**: MCP server management in parent process
@@ -29,16 +29,56 @@ Pluggable routing algorithms:
 - **Geographic**: Proximity-based routing for latency optimization
 
 #### Concurrency Primitives (`concurrency_primitives.py`)
-Pool-agnostic concurrency abstractions:
-- **WorkerLock/WorkerRLock**: Mutual exclusion across all pool types
-- **WorkerEvent**: Cross-thread/greenlet signaling
+Stable names; threading locks and contextvars `WorkerLocal`:
+- **WorkerLock/WorkerRLock**: Mutual exclusion
+- **WorkerEvent**: Cross-thread signaling
 - **WorkerSemaphore**: Resource pooling with bounded concurrency
-- **worker_sleep**: Cooperative yielding for green threads
-- **WorkerExecutor**: Pool-aware concurrent execution
+- **WorkerLocal**: Per-task storage (`contextvars`) so nested portal children stay isolated
+- **worker_sleep**: Delay; awaits the Taskiq loop when a command portal is open
+- **WorkerExecutor**: `ThreadPoolExecutor`
 
-#### Celery Tasks (`tasks.py` / `command_tasks.py`)
+#### Command transport (`taskiq_app.py` / `command_tasks.py` / `sync_portal.py`)
 Distributed task execution infrastructure:
-- **process_distributed_command**: Core task for executing distributed commands. Writes Motet `cmd:outcome:{command_id}` then wakes the parent (`ignore_result=True`; unary `motet.do` and gather/map `join` / `apply` load that key after the wake, issues #229 / #242). Large results stay in `cmd:result`; retrieve hydrates `{_redis_result_key}` pointers. Gather leftover waits and hydrates run concurrently.
+- **process_distributed_command**: `async def` Taskiq task. `core.*` and `on_loop=True` bundle commands open a sync portal so sync `motet.do` can await BLPOP on the Taskiq loop. Other bundle commands run on a dedicated thread pool (`MOTET_BUNDLE_THREAD_POOL`). `batch_process` and `retry` stay portal'd. In-process `_run_process_command` opens a portal when the caller has none so adapter streams stay on one loop. A loop-lag watchdog logs `command_blocked_loop` when the portal stalls. Writes Motet `cmd:outcome:{command_id}` then wakes the parent. Unary `motet.do` and gather/map `join` / `apply` load that key after the wake. Large results stay in `cmd:result`; retrieve hydrates `{_redis_result_key}` pointers. Leftover gather waits, outcome hydrates, and independent workflow levels use `portal_run_many` (portal gather, `WorkerExecutor` otherwise). Provider adapters await official async SDKs on that portal (`await_sdk`). Sibling embedding-server calls use `portal_request`. Command-path Redis (`*_sync` store/retrieve/locks, stream `XADD`, local inference `XREAD`, MCP `XREADGROUP`, `cmd:result` GET, EventBus `PUBLISH`, vector-store queries **and** writes/index admin) awaits the async client. Official SDK clients are cached per credentials on a command portal (one Taskiq loop). `run_blocking_io` (`asyncio.to_thread`) is only for sync libraries with no async client (host bridges; artifact store operations; memory `RedisStore` envelope encrypt/decrypt; discovery manifest WATCH/MULTI; `subprocess.run` waits; Docker Engine socket calls).
+- **Enqueue**: `enqueue_process_command` kicks onto `worker.{worker_id}` (Valkey streams). On a command portal the kick wait yields via `asyncio.wrap_future`; `enqueue_process_commands` issues N `kiq`s in one kick-loop gather.
+
+#### Sync command portal (`sync_portal.py`)
+
+Command bodies are plain `def` functions, but they execute on the Taskiq
+asyncio loop thread. The portal (greenback) is the bridge between the two:
+`imf.commands.process` opens a portal around each command body, and any
+wait inside that body can then suspend the whole sync call stack and
+`await` on the loop instead of blocking it. From the author's view the
+call blocks and returns; from the loop's view the command is a normal
+async task that yields while waiting. The same helpers all fall back to
+real blocking calls when no portal exists (API threads, unit tests, fork
+workers), so call sites stay single-source.
+
+Which helper to use:
+
+| Helper | Module | Reach for it when |
+|---|---|---|
+| `has_command_portal()` | `sync_portal` | Branching by hand: "can this stack await the Taskiq loop?" Prefer the wrappers below over open-coding the branch. |
+| `portal_await(awaitable)` | `sync_portal` | You have one awaitable and want its result from sync code. Portal: `greenback.await_` on the loop. Off-portal: this thread's reused loop (or a shared off-portal loop if one is already running). |
+| `portal_call(async_fn, sync_fn)` | `sync_portal` | Dual-path call sites where the async and sync branches genuinely differ (`store_structured_data_sync`, locks). For a plain Redis op, prefer `portal_redis_call`. |
+| `portal_redis_call(op, client_id=..., binary=..., sync_client=...)` | `distributed/redis_manager` | One Redis op from sync command code, written once as `lambda client: ...` — async client awaited on the portal, sync client otherwise (stream `XADD`/`XREADGROUP`, BLPOP wakes, lineage, `cmd:result` GET). |
+| `get_portal_redis_client(client_id, sync_client=...)` | `distributed/redis_manager` | Preferred for command-path Redis: a redis-py-shaped facade whose every method is portal-aware, so call sites write ordinary client code (no lambdas). `pipeline()` buffers and replays as one round trip on `execute()`. Helpers that take a client (`hgetall_first`, `smembers_union`, `first_existing_key`) become portal-aware when handed this facade. `MotetContext` wraps its injected client in this facade, so `motet.redis` is portal-aware for command authors. Not for pubsub, `*scan_iter`, or WATCH/MULTI. |
+| `run_command_body(fn, command_data)` | `sync_portal` | Taskiq `imf.commands.process` placement: portal for `core.*` / `on_loop`, dedicated bundle pool otherwise. |
+| `run_sync_command_with_portal(fn, ...)` | `sync_portal` | You are an `async def` entry point that must run a sync body on the portal (`batch_process`, `retry`, in-process `_run_process_command`). |
+| `portal_run_many(fn, arg_rows)` | `sync_portal` | Run one sync function over many rows concurrently. Portal: nested portal per row + `asyncio.gather`. Off-portal: `WorkerExecutor`. Used by gather leftover waits, outcome hydrates, and parallel workflow levels. |
+| `worker_sleep(seconds)` | `concurrency_primitives` | Any delay in worker code. Portal: `asyncio.sleep`. Off-portal: `time.sleep`. |
+| `run_async_safe(coro)` | `utils/async_helpers` | Run an arbitrary coroutine from sync code (SDK bundles see the same name via `motet_sdk.concurrency`). |
+| `run_blocking_io(fn, ...)` | `utils/async_helpers` | A sync library with no async client must be called from a command body. Portal: `asyncio.to_thread` so the loop keeps running. Off-portal: direct call. |
+| `await_sdk` / `iter_sdk_stream` / `sdk_stream_scope` | `models/adapters/async_sdk` | Provider adapters calling official async SDKs (`AsyncOpenAI`, `AsyncAnthropic`, Gemini `client.aio`) from sync `complete` / `stream` bodies. |
+| `portal_request(...)` | `tools/portal_http` | HTTP from a sync tool `run` body (`core.http_get`, `core.http_post`, Instant Answers, image downloads). |
+
+The rule these helpers enforce: **every wait inside a portal-side command
+body must go through the portal.** `core.*` and `@motet.command(on_loop=True)`
+run there. Other bundle commands run on the dedicated pool — a raw blocking
+call costs that thread, not the worker loop. On the portal, `requests.get`,
+sync redis-py, `time.sleep`, or a `WorkerLock` held across a park stalls
+every in-flight command on that worker. Author-facing guidance lives in
+[Concurrency Primitives](../../docs/developer_onboarding/19-concurrency-primitives.md).
 - **Worker Initialization**: Automatic MCP server discovery and setup
 - **State Registration**: Worker capability and state management
 - **Function discovery index**: On worker context creation, calls
@@ -90,18 +130,15 @@ command = tool_execution(data=ToolExecutionData(tool_name="web_search", paramete
 result = global_invoker.execute_command(command)
 ```
 
-#### Pool-Agnostic Concurrency
+#### Concurrency
 ```python
 from motet.core.workers.concurrency_primitives import WorkerLock, worker_sleep
 
-# Works on ALL pool types (fork, threads, eventlet, gevent)
-lock = WorkerLock
+lock = WorkerLock()
 with lock:
- # Critical section
- shared_resource.update(data)
+    shared_resource.update(data)
 
-# Cooperative yielding
-worker_sleep(0.1) # Yields cooperatively on eventlet/gevent
+worker_sleep(0.1)
 ```
 
 #### Worker Routing
@@ -115,8 +152,8 @@ worker = await router.route_command(command)
 
 ### Key Features
 - **Distributed-First**: All operations designed for multi-worker execution
-- **Multi-Pool Support**: Fork, threads, eventlet, gevent worker pools
-- **Pool-Agnostic**: Write once, run on any pool type
+- **Worker placement**: asyncio, threads, and fork
+- **Stable concurrency names**: threading locks; contextvars `WorkerLocal`; portal-aware sleep and async helpers
 - **Fault Tolerant**: Circuit breakers, retries, and graceful degradation
 - **Event-Driven**: Real-time event streaming and coordination
 - **State-Aware**: Dynamic routing based on worker capabilities

@@ -73,7 +73,7 @@ class ScheduledCommandsListParams(BaseModel):
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """
-    List scheduled commands with optional filtering (synchronous for Celery workers - ADR-0033).
+    List scheduled commands with optional filtering (synchronous for Taskiq workers).
     
     Queries ScheduledCommandManager to retrieve schedules, automatically filtering
     by tenant/principal context from runtime stack.

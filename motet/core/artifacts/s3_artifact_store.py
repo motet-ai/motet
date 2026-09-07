@@ -5,20 +5,23 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-07
 
 Description:
     Implements the ArtifactStoreProtocol using S3-compatible object storage
     for encrypted artifact payloads and Redis/Valkey for lightweight metadata
     indexes. This keeps large payload bytes out of Redis while preserving the
-    existing list and derived-artifact lookup behavior used by and
-    artifact flows.
+    existing list and derived-artifact lookup behavior used by
+    artifact flows. Object I/O is portal-safe in the transport (obstore
+    ``*_async``). Redis indexes use the portal facade. Envelope
+    encrypt/decrypt CPU uses run_blocking_io only.
 
 Dependencies:
-    - boto3: S3-compatible client for AWS S3, SeaweedFS, and other compatible stores
-    - motet.core.distributed.redis_manager: Metadata index storage
+    - motet.core.artifacts.s3_transport: obstore object I/O
+    - motet.core.distributed.redis_manager: Portal Redis facade for indexes
     - motet.core.security.encrypted_payload_store: Envelope encryption logic
     - motet.core.config: Backend configuration and retention policy
+    - motet.core.utils.async_helpers: run_blocking_io for envelope CPU
 
 Usage:
     Configure MOTET_ARTIFACT_STORE_BACKEND=s3 and set
@@ -34,13 +37,17 @@ Notes:
       (artifact_store_s3_sse / artifact_store_s3_sse_kms_key_id).
     - Metadata sidecar objects let the backend rehydrate Redis metadata/indexes
       when Redis expires or is flushed before the matching S3 payload expires.
+      Recovery probes the envelope sidecar (``{id}.metadata.json``) then the
+      raw-video sidecar (``{id}.bin.metadata.json``).
+    - Store methods are not wrapped as a whole. Envelope prepare_put /
+      process_get use run_blocking_io; object waits and Redis stay off
+      the default to_thread pool.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import importlib
 import json
 import time
 import uuid
@@ -49,20 +56,28 @@ from typing import Any, Dict, List, Optional, Union, cast
 import structlog
 
 from .protocol import ArtifactStoreProtocol
+from .s3_transport import S3ObjectTransport, make_s3_transport
 from .types import ArtifactKind, ArtifactMetadata
 from ..config import Config
-from ..distributed.redis_manager import get_sync_redis_client
+from ..distributed.redis_manager import PortalRedisClient, get_portal_redis_client, get_sync_redis_client
 from ..distributed.tenant_keys import (
     delete_candidate_keys,
-    first_existing_key,
     hgetall_first,
     tenant_key,
     zrevrange_ids_with_fallback,
 )
 from ..security.encrypted_payload_store import IsolationContext, _EncryptedPayloadLogic
 from ..security.encryption_contexts import EncryptionContext
+from ..utils.async_helpers import run_blocking_io
 
 logger = structlog.get_logger(__name__)
+
+
+def _portal_artifact_redis(redis_client: Any, service_name: str) -> Any:
+    """Wrap an injected sync client in the portal facade; reuse if already wrapped."""
+    if isinstance(redis_client, PortalRedisClient):
+        return redis_client
+    return get_portal_redis_client(service_name, sync_client=redis_client)
 
 
 class S3ArtifactStore(ArtifactStoreProtocol):
@@ -93,8 +108,13 @@ class S3ArtifactStore(ArtifactStoreProtocol):
         self._prefix = raw_prefix.strip("/")
         self._meta_prefix = "meta:art:"
         self._index_prefix = "idx:art:"
-        self._s3 = s3_client or self._make_s3_client()
-        self._redis = redis_client or get_sync_redis_client(service_name)
+        self._transport: S3ObjectTransport = make_s3_transport(
+            self._cfg, bucket=self._bucket, s3_client=s3_client
+        )
+        self._redis = _portal_artifact_redis(
+            redis_client or get_sync_redis_client(service_name),
+            service_name,
+        )
 
         if encryption_service is None:
             from ..security.encryption_service import get_encryption_service
@@ -138,18 +158,17 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 # object (encryption via S3 SSE) so HTTP Range maps to native
                 # ranged GetObject without full-payload decryption.
                 object_key = self._raw_object_key(tenant_id, artifact_id)
-                self._s3.put_object(
-                    Bucket=self._bucket,
-                    Key=object_key,
-                    Body=bytes(raw_bytes),
-                    ContentType=content_type,
-                    Metadata={
+                self._put_object(
+                    object_key,
+                    bytes(raw_bytes),
+                    content_type=content_type,
+                    metadata={
                         "artifact-id": artifact_id,
                         "tenant-id": tenant_id,
                         "kind": kind_str,
                         "checksum-sha256": checksum_sha256,
                     },
-                    **self._sse_put_kwargs(),
+                    apply_sse=True,
                 )
                 metadata_mapping = self._metadata_mapping(
                     artifact_id=artifact_id,
@@ -200,7 +219,8 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 principal_id=principal_id,
                 motet_id=motet_id,
             )
-            encrypted_mapping, _ = self._encryption.prepare_put(
+            encrypted_mapping, _ = run_blocking_io(
+                self._encryption.prepare_put,
                 key=object_key,
                 payload=json.dumps(wrapper, ensure_ascii=False, separators=(",", ":"), default=str).encode(
                     "utf-8", errors="ignore"
@@ -218,12 +238,11 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 },
             )
 
-            self._s3.put_object(
-                Bucket=self._bucket,
-                Key=object_key,
-                Body=json.dumps(encrypted_mapping, separators=(",", ":"), default=str).encode("utf-8"),
-                ContentType="application/json",
-                Metadata={
+            self._put_object(
+                object_key,
+                json.dumps(encrypted_mapping, separators=(",", ":"), default=str).encode("utf-8"),
+                content_type="application/json",
+                metadata={
                     "artifact-id": artifact_id,
                     "tenant-id": tenant_id,
                     "kind": kind_str,
@@ -265,8 +284,7 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 object_key = str(raw_meta.get("object_key") or "")
                 if not object_key:
                     return None
-                response = self._s3.get_object(Bucket=self._bucket, Key=object_key)
-                return response["Body"].read()
+                return self._transport.get(object_key)
 
             wrapper = self._get_wrapper(artifact_id, tenant_id, principal_id, motet_id)
             if not wrapper:
@@ -303,12 +321,7 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 if total:
                     end = min(end, total - 1)
                 # Native ranged GetObject — no full-object fetch (ADR-0118).
-                response = self._s3.get_object(
-                    Bucket=self._bucket,
-                    Key=object_key,
-                    Range=f"bytes={start}-{end}",
-                )
-                return response["Body"].read()
+                return self._transport.get_range(object_key, start, end)
 
             payload = self.get(
                 artifact_id,
@@ -356,7 +369,6 @@ class S3ArtifactStore(ArtifactStoreProtocol):
         motet_id: Optional[str] = None,
     ) -> Optional[ArtifactMetadata]:
         """Merge metadata_patch into Redis/S3 metadata and the encrypted wrapper."""
-
         try:
             if not isinstance(metadata_patch, dict):
                 raise ValueError("metadata_patch must be a dict")
@@ -399,7 +411,8 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 principal_id=str(meta.get("principal_id") or principal_id or "") or None,
                 motet_id=str(meta.get("motet_id") or motet_id or "") or None,
             )
-            encrypted_mapping, _ = self._encryption.prepare_put(
+            encrypted_mapping, _ = run_blocking_io(
+                self._encryption.prepare_put,
                 key=object_key,
                 payload=json.dumps(wrapper, ensure_ascii=False, separators=(",", ":"), default=str).encode(
                     "utf-8", errors="ignore"
@@ -416,12 +429,11 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                     "source_artifact_id": wrapper.get("source_artifact_id"),
                 },
             )
-            self._s3.put_object(
-                Bucket=self._bucket,
-                Key=object_key,
-                Body=json.dumps(encrypted_mapping, separators=(",", ":"), default=str).encode("utf-8"),
-                ContentType="application/json",
-                Metadata={
+            self._put_object(
+                object_key,
+                json.dumps(encrypted_mapping, separators=(",", ":"), default=str).encode("utf-8"),
+                content_type="application/json",
+                metadata={
                     "artifact-id": artifact_id,
                     "tenant-id": str(meta.get("tenant_id") or ""),
                     "kind": str(meta.get("kind") or ""),
@@ -496,8 +508,8 @@ class S3ArtifactStore(ArtifactStoreProtocol):
                 return False
             object_key = str(meta.get("object_key") or "")
             if object_key:
-                self._s3.delete_object(Bucket=self._bucket, Key=object_key)
-                self._s3.delete_object(Bucket=self._bucket, Key=self._metadata_object_key(object_key))
+                self._transport.delete(object_key)
+                self._transport.delete(self._metadata_object_key(object_key))
             stored_tenant = str(meta.get("tenant_id") or tenant_id or "")
             if stored_tenant:
                 delete_candidate_keys(self._redis, self._meta_keys(artifact_id, stored_tenant))
@@ -509,31 +521,24 @@ class S3ArtifactStore(ArtifactStoreProtocol):
             logger.error("s3_artifact_store_delete_failed", artifact_id=artifact_id, error=str(e))
             return False
 
-    def _make_s3_client(self) -> Any:
-        try:
-            boto3 = importlib.import_module("boto3")
-            botocore_config = importlib.import_module("botocore.config")
-        except ImportError as e:
-            raise RuntimeError("boto3 is required for artifact_store_backend=s3") from e
-
-        kwargs: Dict[str, Any] = {
-            "service_name": "s3",
-            "region_name": getattr(self._cfg, "artifact_store_s3_region", None),
-            "endpoint_url": getattr(self._cfg, "artifact_store_s3_endpoint_url", None),
-            "use_ssl": bool(getattr(self._cfg, "artifact_store_s3_use_ssl", True)),
-        }
-        access_key = getattr(self._cfg, "artifact_store_s3_access_key_id", None)
-        secret_key = getattr(self._cfg, "artifact_store_s3_secret_access_key", None)
-        session_token = getattr(self._cfg, "artifact_store_s3_session_token", None)
-        if access_key:
-            kwargs["aws_access_key_id"] = access_key
-        if secret_key:
-            kwargs["aws_secret_access_key"] = secret_key
-        if session_token:
-            kwargs["aws_session_token"] = session_token
-        if bool(getattr(self._cfg, "artifact_store_s3_force_path_style", False)):
-            kwargs["config"] = botocore_config.Config(s3={"addressing_style": "path"})
-        return boto3.client(**{k: v for k, v in kwargs.items() if v is not None})
+    def _put_object(
+        self,
+        key: str,
+        body: bytes,
+        *,
+        content_type: str,
+        metadata: Optional[Dict[str, str]] = None,
+        apply_sse: bool = False,
+    ) -> None:
+        sse_kwargs = self._sse_put_kwargs() if apply_sse else {}
+        self._transport.put(
+            key,
+            body,
+            content_type=content_type,
+            metadata=metadata,
+            sse=sse_kwargs.get("ServerSideEncryption"),
+            sse_kms_key_id=sse_kwargs.get("SSEKMSKeyId"),
+        )
 
     def _object_key(self, tenant_id: str, artifact_id: str) -> str:
         tenant_part = str(tenant_id).strip("/") or "unknown-tenant"
@@ -647,12 +652,11 @@ class S3ArtifactStore(ArtifactStoreProtocol):
         metadata_object_key = str(mapping.get("metadata_object_key") or "")
         if not metadata_object_key:
             raise ValueError("metadata object key is required")
-        self._s3.put_object(
-            Bucket=self._bucket,
-            Key=metadata_object_key,
-            Body=json.dumps(mapping, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"),
-            ContentType="application/json",
-            Metadata={
+        self._put_object(
+            metadata_object_key,
+            json.dumps(mapping, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"),
+            content_type="application/json",
+            metadata={
                 "artifact-id": str(mapping.get("id") or ""),
                 "tenant-id": str(mapping.get("tenant_id") or ""),
                 "kind": str(mapping.get("kind") or ""),
@@ -731,11 +735,18 @@ class S3ArtifactStore(ArtifactStoreProtocol):
     def _load_metadata_sidecar(self, artifact_id: str, tenant_id: Optional[str]) -> Optional[Dict[str, Any]]:
         if not tenant_id:
             return None
-        object_key = self._object_key(tenant_id, artifact_id)
-        metadata_object_key = self._metadata_object_key(object_key)
+        for object_key in (
+            self._object_key(tenant_id, artifact_id),
+            self._raw_object_key(tenant_id, artifact_id),
+        ):
+            meta = self._read_metadata_sidecar(self._metadata_object_key(object_key))
+            if meta is not None:
+                return meta
+        return None
+
+    def _read_metadata_sidecar(self, metadata_object_key: str) -> Optional[Dict[str, Any]]:
         try:
-            response = self._s3.get_object(Bucket=self._bucket, Key=metadata_object_key)
-            body = response["Body"].read()
+            body = self._transport.get(metadata_object_key)
             data = json.loads(body.decode("utf-8", errors="ignore"))
             if not isinstance(data, dict):
                 return None
@@ -818,10 +829,10 @@ class S3ArtifactStore(ArtifactStoreProtocol):
         if not meta or not self._metadata_matches_context(meta, tenant_id, principal_id, motet_id):
             return None
         object_key = str(meta.get("object_key") or self._object_key(tenant_id, artifact_id))
-        response = self._s3.get_object(Bucket=self._bucket, Key=object_key)
-        body = response["Body"].read()
+        body = self._transport.get(object_key)
         encrypted_mapping = json.loads(body.decode("utf-8", errors="ignore"))
-        decrypt_result = self._encryption.process_get(
+        decrypt_result = run_blocking_io(
+            self._encryption.process_get,
             key=object_key,
             data=encrypted_mapping,
             isolation=IsolationContext(tenant_id=tenant_id, principal_id=principal_id, motet_id=motet_id),

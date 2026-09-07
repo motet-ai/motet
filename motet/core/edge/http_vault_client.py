@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Vault client for edge workers that resolves credentials via the cloud
@@ -16,7 +16,8 @@ Description:
     resolution requests authenticated with their device token.
 
 Dependencies:
-    - requests: HTTP client for vault API calls
+    - motet.core.tools.portal_http: portal_request — the resolve call awaits
+      httpx on a command portal instead of blocking the worker loop
     - os: Environment variable configuration
     - motet.core.security.vault_service: Credential enum types
 
@@ -33,10 +34,11 @@ Notes:
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any, Dict, List, Optional
 
-import requests
+import httpx
 import structlog
 
 from motet.core.security.vault_service import (
@@ -90,8 +92,11 @@ class HttpVaultClient:
         motet_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Call POST /api/v1/vault/resolve and return credential_data or None."""
+        from motet.core.tools.portal_http import portal_request
+
         try:
-            resp = requests.post(
+            resp = portal_request(
+                "POST",
                 self.resolve_url,
                 json={"credential_key": credential_key, "motet_id": motet_id},
                 headers={
@@ -107,8 +112,9 @@ class HttpVaultClient:
                     status_code=resp.status_code,
                 )
                 return None
-            resp.raise_for_status()
-            body = resp.json()
+            if resp.status_code >= 400:
+                raise RuntimeError(f"vault resolve failed with HTTP {resp.status_code}")
+            body = json.loads(resp.text)
             if not body.get("ok"):
                 logger.warning(
                     "http_vault_resolve_not_ok",
@@ -120,7 +126,7 @@ class HttpVaultClient:
             if not body.get("found"):
                 return None
             return body.get("credential_data")
-        except requests.exceptions.Timeout:
+        except httpx.TimeoutException:
             logger.warning(
                 "http_vault_timeout",
                 credential_key=credential_key,
@@ -180,8 +186,9 @@ class HttpVaultClient:
     def clear_cache(self, principal_id: Optional[str] = None) -> None:
         _ = principal_id
 
-    def clear_cached_credential(self, principal_id: str, credential_key: str) -> None:
+    def clear_cached_credential(self, principal_id: str, credential_key: str) -> int:
         _ = principal_id, credential_key
+        return 0
 
 
 __all__ = ["HttpVaultClient"]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-02
 
 Description:
     Step and level execution for WorkflowExecutor: parallel/sequential levels,
@@ -13,7 +13,8 @@ Description:
     workflow_step events, and model-metadata stamping for nested tools.
 
 Dependencies:
-    - motet.core.workers.concurrency_primitives: WorkerExecutor, worker_sleep
+    - motet.core.workers.sync_portal: portal_run_many for independent levels
+    - motet.core.workers.concurrency_primitives: worker_sleep
     - motet.core.conversations.lineage: isolated conversation minting
     - motet.core.workflow.utils: substitute_parameters
     - structlog via self.logger on WorkflowExecutor
@@ -27,6 +28,8 @@ Notes:
       loudly instead of marking a step failed and continuing (#189).
     - Foreach iterations are fail-fast; continue_on_failure applies to the
       whole step after retries.
+    - Independent levels use ``portal_run_many`` so step I/O stays on the
+      command portal (nested portals + gather; ``WorkerExecutor`` off-loop).
 """
 
 from __future__ import annotations
@@ -176,18 +179,20 @@ class WorkflowStepsMixin:
         workflow.context[step_id] = result
 
     def _execute_level_parallel(self, workflow, level, motet):
-        from ..workers.concurrency_primitives import WorkerExecutor
+        from motet.core.workers.sync_portal import portal_run_many
 
+        parts = portal_run_many(
+            self._execute_step,
+            [(workflow.steps[sid], workflow, motet) for sid in level],
+        )
         results = {}
-        with WorkerExecutor(max_workers=len(level)) as executor:
-            futures = {executor.submit(self._execute_step, workflow.steps[sid], workflow, motet): sid for sid in level}
-            for future, sid in futures.items():
-                try:
-                    results[sid] = future.result()
-                except Exception as e:
-                    if "nesting depth" in str(e).lower():
-                        raise
-                    results[sid] = {"status": "failed", "error": str(e)}
+        for sid, part in zip(level, parts):
+            if isinstance(part, BaseException):
+                if "nesting depth" in str(part).lower():
+                    raise part
+                results[sid] = {"status": "failed", "error": str(part)}
+            else:
+                results[sid] = part
         return results
 
     def _execute_level_sequential(self, workflow, level, motet):

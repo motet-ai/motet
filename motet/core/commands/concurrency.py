@@ -5,24 +5,23 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-02
 
 Description:
     Distributed concurrency command system for the Motet distributed framework.
     Provides unified distributed commands for concurrent execution including gather,
     dispatch, and map operations, plus Motet ``cmd:outcome`` fan-in.
     Gather/join results are returned in submission order (not completion order).
-    ``celery.group().apply_async()`` is fan-out only. Fan-in waits Motet
-    result wakes and loads hydrated ``cmd:outcome`` (issue #242).
+    Fan-out enqueues process-command jobs on Taskiq. Fan-in waits Motet
+    result wakes and loads hydrated ``cmd:outcome``.
     ``retrieve_command_wait_outcome`` resolves ``_redis_result_key``.
     Fan-in hydrates ``cmd:outcome`` first and only BLPOP-waits leftovers, so a
     missed result wake (Redis socket timeout on BLPOP) cannot hang a join whose
     children already stored envelopes. Leftover waits and outcome hydrates run
-    concurrently. Composition does not subscribe to completion events. Command
-    members use ``ignore_result=True``.
+    concurrently via ``portal_run_many``. Composition does not subscribe to
+    completion events.
 
 Dependencies:
-    - celery: Distributed task execution and coordination
     - time: Timestamp and performance tracking
     - typing: Type hints and annotations
     - Distributed command system
@@ -49,7 +48,8 @@ Notes:
     - Includes dispatch operations for distributing commands to workers
     - Provides map operations for parallel execution of similar commands
     - Gather/map fan-in waits Motet result wakes and loads hydrated ``cmd:outcome``
-    - Leftover child waits and outcome hydrates run concurrently (``WorkerExecutor``)
+    - Leftover child waits and outcome hydrates run concurrently
+      (``portal_run_many``: portal gather, ``WorkerExecutor`` otherwise).
     - EventBus completion events are observability, not the composition join
     - Integrates with distributed worker routing and coordination
     - Supports comprehensive distributed concurrency management
@@ -64,7 +64,7 @@ from typing import Any, Dict, List, Optional, Sequence, Type
 
 import structlog
 
-from celery import group as celery_group
+from motet.core.workers.taskiq_app import enqueue_process_commands
 
 from motet.core.commands.distributed import DistributedCommand
 from motet.core.commands.response_models import child_command_envelope
@@ -90,13 +90,13 @@ def _safe_timeout_seconds(raw: Any, default: int = 0) -> int:
     return value if value > 0 else default
 
 
-def join_celery_timeout_seconds(
+def join_timeout_seconds(
     *,
     requested: Optional[int],
     child_timeouts: Sequence[int],
     default: int = DEFAULT_JOIN_TIMEOUT_SECONDS,
 ) -> int:
-    """Celery/communicator limit for a gather/map parent.
+    """Communicator limit for a gather/map parent.
 
     Must cover the longest child plus overhead, or the caller's requested
     budget, whichever is larger. Falls back to ``default`` when neither is set.
@@ -136,7 +136,7 @@ def _get_strict_routing_reason(cmd: DistributedCommand) -> Optional[str]:
     """
     Determine whether a command requires strict worker routing.
 
-    Strict routing means we must not fall back to generic Celery routing because
+    Strict routing means we must not fall back to generic queue routing because
     doing so could violate hard placement constraints.
     """
     context = getattr(cmd, "distributed_context", None)
@@ -155,23 +155,25 @@ def _get_strict_routing_reason(cmd: DistributedCommand) -> Optional[str]:
     return None
 
 
-def _celery_waiter_ids_from_group(group_result: Any) -> List[str]:
-    """Celery task ids from ``group().apply_async()`` — ids only, never ``.get()``."""
-    results = getattr(group_result, "results", None) or []
-    waiter_ids: List[str] = []
-    for item in results:
-        wid = getattr(item, "id", None)
-        if wid:
-            waiter_ids.append(str(wid))
-    return waiter_ids
-
-
 def _dispatch_signatures(signatures: Sequence[Any]) -> List[str]:
-    """Fan-out a Celery group and return waiter ids aligned with ``signatures``."""
+    """Fan-out process-command jobs and return waiter ids aligned with ``signatures``."""
     if not signatures:
         return []
-    group_result = celery_group(list(signatures)).apply_async()
-    waiter_ids = _celery_waiter_ids_from_group(group_result)
+    jobs: List[Dict[str, str]] = []
+    for item in signatures:
+        if isinstance(item, dict):
+            jobs.append(
+                {
+                    "command_data": item["command_data"],
+                    "queue_name": item.get("queue_name") or "command_processing",
+                }
+            )
+        else:
+            logger.warning(
+                "gather_map_unknown_signature_type",
+                signature_type=type(item).__name__,
+            )
+    waiter_ids = enqueue_process_commands(jobs)
     if len(waiter_ids) != len(signatures):
         logger.warning(
             "gather_map_waiter_id_count_mismatch",
@@ -415,31 +417,24 @@ def _retrieve_wait_envelopes(
             )
         }
 
-    from motet.core.workers.concurrency_primitives import WorkerExecutor
+    from motet.core.workers.sync_portal import portal_run_many
 
+    parts = portal_run_many(
+        _retrieve_one_wait_envelope,
+        [(manager, command_id, tenant_id, motet_id) for command_id in unique_ids],
+    )
     envelopes: Dict[str, Any] = {}
-    with WorkerExecutor(max_workers=len(unique_ids)) as executor:
-        futures = {
-            command_id: executor.submit(
-                _retrieve_one_wait_envelope,
-                manager,
-                command_id,
-                tenant_id,
-                motet_id,
+    for command_id, part in zip(unique_ids, parts):
+        if isinstance(part, BaseException):
+            logger.warning(
+                "gather_map_wait_outcome_retrieve_failed",
+                command_id=command_id,
+                error=str(part),
+                error_type=type(part).__name__,
             )
-            for command_id in unique_ids
-        }
-        for command_id, future in futures.items():
-            try:
-                envelopes[command_id] = future.result()
-            except Exception as retrieve_error:
-                logger.warning(
-                    "gather_map_wait_outcome_retrieve_failed",
-                    command_id=command_id,
-                    error=str(retrieve_error),
-                    error_type=type(retrieve_error).__name__,
-                )
-                envelopes[command_id] = None
+            envelopes[command_id] = None
+        else:
+            envelopes[command_id] = part
     return envelopes
 
 
@@ -481,7 +476,7 @@ class GatherCommand(DistributedCommand):
     
     def _do_execute(self, worker_context: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Execute child commands in parallel using Celery group().
+        Execute child commands in parallel using Taskiq enqueue.
         
         Args:
             worker_context: Worker execution context
@@ -527,7 +522,7 @@ class GatherCommand(DistributedCommand):
                     "gather_command_no_worker_router_fallback_basic_routing",
                     command_id=self.command_id,
                 )
-                # Fallback to basic Celery routing
+                # Fallback to default Taskiq routing
                 worker_router = None
             
             # Route each child command through WorkerRouter for capability-based routing
@@ -708,21 +703,19 @@ class GatherCommand(DistributedCommand):
         worker_router: Optional[Any]
     ) -> List[Any]:
         """
-        Create Celery task signatures with intelligent routing.
+        Create routed Taskiq payloads with intelligent routing.
         
         Routes each child command through WorkerRouter to select the optimal
         worker based on capabilities, load, and routing strategy. Then creates
-        Celery task signatures with explicit queue assignment for targeted execution.
+        Taskiq payloads with explicit queue assignment for targeted execution.
         
         Args:
             child_commands: List of child commands to route
             worker_router: WorkerRouter instance for intelligent routing
             
         Returns:
-            List of Celery task signatures with queue assignment
+            List of Taskiq payloads with queue assignment
         """
-        from motet.core.workers.command_tasks import process_distributed_command
-        
         routed_tasks = []
         
         for cmd in child_commands:
@@ -748,11 +741,9 @@ class GatherCommand(DistributedCommand):
                                 strategy_used=routing_decision.strategy_used,
                             )
                         
-                        # Create task signature with explicit queue for per-worker routing
-                        task_sig = process_distributed_command.s(command_data).set(  # type: ignore[attr-defined]
-                            queue=queue_name
+                        routed_tasks.append(
+                            {"command_data": command_data, "queue_name": queue_name}
                         )
-                        routed_tasks.append(task_sig)
                     else:
                         strict_reason = _get_strict_routing_reason(cmd)
                         if strict_reason:
@@ -775,7 +766,12 @@ class GatherCommand(DistributedCommand):
                             child_command_type=cmd.get_command_type(),
                             error=routing_decision.error,
                         )
-                        routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                        routed_tasks.append(
+                            {
+                                "command_data": command_data,
+                                "queue_name": "command_processing",
+                            }
+                        )
                 
                 except Exception as e:
                     strict_reason = _get_strict_routing_reason(cmd)
@@ -791,7 +787,12 @@ class GatherCommand(DistributedCommand):
                             error=str(e),
                         exc_info=True,
                     )
-                    routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                    routed_tasks.append(
+                        {
+                            "command_data": command_data,
+                            "queue_name": "command_processing",
+                        }
+                    )
             else:
                 strict_reason = _get_strict_routing_reason(cmd)
                 if strict_reason:
@@ -799,8 +800,9 @@ class GatherCommand(DistributedCommand):
                         "Strict routing required but WorkerRouter is unavailable "
                         f"(reason={strict_reason})"
                     )
-                # No worker_router available, use default Celery routing
-                routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                routed_tasks.append(
+                    {"command_data": command_data, "queue_name": "command_processing"}
+                )
         
         return routed_tasks
     
@@ -1075,7 +1077,7 @@ class GatherCommand(DistributedCommand):
             import uuid
             kwargs['task_id'] = str(uuid.uuid4())
 
-        kwargs["timeout_seconds"] = join_celery_timeout_seconds(
+        kwargs["timeout_seconds"] = join_timeout_seconds(
             requested=kwargs.get("timeout_seconds"),
             child_timeouts=[
                 _safe_timeout_seconds(
@@ -1219,8 +1221,14 @@ class DispatchCommand(DistributedCommand):
             routed_tasks = self._create_routed_tasks(child_commands, worker_router)
             
             # Dispatch all tasks without waiting (fire-and-forget)
-            from celery import group as celery_group
-            celery_group(routed_tasks).apply_async()
+            enqueue_process_commands(
+                [
+                    job
+                    if isinstance(job, dict)
+                    else {"command_data": str(job), "queue_name": "command_processing"}
+                    for job in routed_tasks
+                ]
+            )
             
             execution_time_ms = (time.time() - start_time) * 1000
             
@@ -1298,17 +1306,15 @@ class DispatchCommand(DistributedCommand):
         worker_router: Optional[Any]
     ) -> List[Any]:
         """
-        Create routed Celery tasks for child commands.
+        Create routed Taskiq payloads for child commands.
         
         Args:
             child_commands: List of commands to route
             worker_router: WorkerRouter instance for capability-based routing
             
         Returns:
-            List of Celery signature objects
+            List of routed Taskiq payloads
         """
-        from motet.core.workers.command_tasks import process_distributed_command
-        
         routed_tasks = []
         for cmd in child_commands:
             # Serialize command for transport
@@ -1321,7 +1327,7 @@ class DispatchCommand(DistributedCommand):
                     worker_id = target_worker['worker_id']
                     queue_name = f"worker.{worker_id}"
                     routed_tasks.append(
-                        process_distributed_command.s(command_data).set(queue=queue_name)  # type: ignore[attr-defined]
+                        {"command_data": command_data, "queue_name": queue_name}
                     )
                 else:
                     strict_reason = _get_strict_routing_reason(cmd)
@@ -1331,7 +1337,9 @@ class DispatchCommand(DistributedCommand):
                             f"(reason={strict_reason})"
                         )
                     # No suitable worker, use default routing
-                    routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                    routed_tasks.append(
+                    {"command_data": command_data, "queue_name": "command_processing"}
+                )
             else:
                 strict_reason = _get_strict_routing_reason(cmd)
                 if strict_reason:
@@ -1339,8 +1347,10 @@ class DispatchCommand(DistributedCommand):
                         "Strict routing required but WorkerRouter is unavailable "
                         f"(reason={strict_reason})"
                     )
-                # No worker_router available, use default Celery routing
-                routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                # No worker_router available, use default Taskiq routing
+                routed_tasks.append(
+                    {"command_data": command_data, "queue_name": "command_processing"}
+                )
         
         return routed_tasks
     
@@ -1724,17 +1734,15 @@ class MapCommand(DistributedCommand):
         worker_router: Optional[Any]
     ) -> List[Any]:
         """
-        Create routed Celery tasks for command instances.
+        Create routed Taskiq payloads for command instances.
         
         Args:
             command_instances: List of commands to route
             worker_router: WorkerRouter instance for capability-based routing
             
         Returns:
-            List of Celery signature objects
+            List of routed Taskiq payloads
         """
-        from motet.core.workers.command_tasks import process_distributed_command
-        
         routed_tasks = []
         for cmd in command_instances:
             # Serialize command for transport
@@ -1747,7 +1755,7 @@ class MapCommand(DistributedCommand):
                     worker_id = target_worker['worker_id']
                     queue_name = f"worker.{worker_id}"
                     routed_tasks.append(
-                        process_distributed_command.s(command_data).set(queue=queue_name)  # type: ignore[attr-defined]
+                        {"command_data": command_data, "queue_name": queue_name}
                     )
                 else:
                     # For explicit per-command targeting, never fall back to generic routing.
@@ -1761,7 +1769,7 @@ class MapCommand(DistributedCommand):
                             target_worker_id=target_worker_id,
                         )
                         routed_tasks.append(
-                            process_distributed_command.s(command_data).set(queue=queue_name)  # type: ignore[attr-defined]
+                            {"command_data": command_data, "queue_name": queue_name}
                         )
                     else:
                         strict_reason = _get_strict_routing_reason(cmd)
@@ -1771,7 +1779,9 @@ class MapCommand(DistributedCommand):
                                 f"(reason={strict_reason})"
                             )
                         # No suitable worker, use default routing
-                        routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                        routed_tasks.append(
+                    {"command_data": command_data, "queue_name": "command_processing"}
+                )
             else:
                 strict_reason = _get_strict_routing_reason(cmd)
                 if strict_reason:
@@ -1779,8 +1789,10 @@ class MapCommand(DistributedCommand):
                         "Strict routing required but WorkerRouter is unavailable "
                         f"(reason={strict_reason})"
                     )
-                # No worker_router available, use default Celery routing
-                routed_tasks.append(process_distributed_command.s(command_data))  # type: ignore[attr-defined]
+                # No worker_router available, use default Taskiq routing
+                routed_tasks.append(
+                    {"command_data": command_data, "queue_name": "command_processing"}
+                )
         
         return routed_tasks
     
@@ -1963,7 +1975,7 @@ __all__ = [
     "DispatchCommand",
     "MapCommand",
     "DEFAULT_JOIN_TIMEOUT_SECONDS",
-    "join_celery_timeout_seconds",
+    "join_timeout_seconds",
     "join_wait_timeout_seconds",
 ]
 

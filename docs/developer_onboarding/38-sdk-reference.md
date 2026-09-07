@@ -8,9 +8,10 @@ This page lists the public API you use when writing bundles. Install the SDK wit
 
 ## Decorator
 
-- **`@motet.command(...)`** — Preferred decorator for bundle commands. Use on functions with signature `(data: YourData, motet: MotetContext) -> ...`. In the SDK this is a no-op so you can call the function directly; in the runtime it registers the command and injects context. Optional `description=` sets the help/discovery summary; if omitted, the runtime uses the first line of the function docstring.
+- **`@motet.command(...)`** — Preferred decorator for bundle commands. Use on functions with signature `(data: YourData, motet: MotetContext) -> ...`. In the SDK this is a no-op so you can call the function directly; in the runtime it registers the command and injects context. Optional `description=` sets the help/discovery summary; if omitted, the runtime uses the first line of the function docstring. Bundle commands default to a dedicated thread pool. Pass `on_loop=True` only when the body never blocks (no sync HTTP, no `WorkerLock` across `motet.do`). Pass `resumable=True` to allow `suspend=True` waits in the body (see Composition below); the body must route side effects through child commands and keep composition-call order stable across re-entry — verify with `run_resume_check`.
 - **`@distributed_command(...)`** — Alias for `@motet.command(...)`.
-- **`@motet.tool(description, name=None, ...)`** — Register a bundle tool function. The tool receives `params: Dict[str, Any]` and is registered as `{bundle_id}.{name}` when loaded by the bundle loader. Use `resolve_current_identity()` inside the function if you need identity — see [Identity in bundle tools](#identity-in-bundle-tools).
+- **`@motet.tool(description, name=None, ...)`** — Register a bundle tool function. The tool receives `params: Dict[str, Any]` and is registered as `{bundle_id}.{name}` when loaded by the bundle loader. Use `resolve_current_identity()` inside the function if you need identity — see [Identity in bundle tools](#identity-in-bundle-tools). Default execution wraps the tool in `run_blocking_io`. Pass `on_loop=True` only when the tool never blocks.
+- **`run_on_loop_check(fn)`** — Test-harness helper provided by the runtime (`from motet.core.bundles.on_loop_gate import run_on_loop_check`), not part of `motet_sdk`. Use it in bundle tests — where the runtime is installed — to run an `on_loop=True` command or tool body under BlockBuster so a blocking stdlib call fails the test at the offending line.
 - **`get_motet_context()`** — Returns the current `MotetContext` when running in the runtime; returns `None` in SDK-only mode. Prefer passing `motet` as the second argument to your command instead.
 - **`resolve_current_identity(*, system_defaults=None)`** — Resolve the current principal identity from the ambient execution context. Returns an `IdentityContext` (frozen dataclass with `tenant_id`, `motet_id`, `principal_id`). Raises `ValueError` when no identity is available (unless `system_defaults` is provided). Use this in `@motet.tool` functions that need to know who is calling them — see [Identity in bundle tools](#identity-in-bundle-tools) below.
 
@@ -19,8 +20,10 @@ This page lists the public API you use when writing bundles. Install the SDK wit
 - **`MotetContext`** — Protocol (type) for the second parameter of your command. The runtime supplies a real implementation. Use it for:
   - **Identifiers:** `task_id`, `conversation_id`, `command_id`, `tenant_id`, `principal_id`, `motet_id`, `metadata`, `stream_key`
   - **Resource helpers:** `memory` (store/recall/tag/forget), `tools` (execute/get/list with canonical names), `agents` (list/get/turn), `models` (list/get/infer/stream), `workflows` (list/get/run), `schedules` (create/list), `commands` (list/get/run by type), `conversations` (list/get/clear/register/rename). These delegate to the corresponding distributed commands when context exists.
-  - **Other resources:** `vault`, `event_bus`, `artifact_store`, `redis`, `stack`
-  - **Composition:** `do()`, `join()`, `apply()`, `maybe()`, `dispatch()`
+  - **Other resources:** `vault` (`get_credential` / `store_credential` / `get_api_key` — identity is this MotetContext; do not pass tenant or a context object), `event_bus`, `artifact_store`, `redis` (portal-aware redis-py-shaped client — plain calls are safe on the worker loop; pubsub/`scan_iter`/WATCH are not exposed)
+  - **Errors:** helpers raise on infrastructure failure. An empty list or `None` means the item is absent, not that something broke. `tools.execute` is the exception — tool-level failure is `{"status": "error", "error": ...}` so the model can see it. Use `motet.maybe(...)` when you want a soft `(data, error)` tuple.
+  - **Composition:** `do()`, `join()`, `apply()`, `maybe()`, `dispatch()`. In a `resumable=True` command, `do` / `join` / `apply` / `maybe` accept `suspend=True`: the children are enqueued, the worker slot is released for the duration of the wait, and the body re-enters from a journal when they complete. Suspended commands survive worker restarts and deploys. Keep sub-second children on the default parked wait; suspend waits measured in seconds-to-minutes. `dispatch` never takes `suspend` (it already returns immediately) but is journaled in resumable bodies so replay does not re-fire it.
+  - **Replay awareness:** `replaying` (bool) — True while a resumable body is fast-forwarding its journal on re-entry. The runtime already skips `stream_event` / `stream_token` / `publish_event` during replay; gate any other repeat-unsafe side effect on `if not motet.replaying:`. Always False in non-resumable commands and on the first slice.
   - **Streaming:** `ensure_stream()`, `stream_event()`, `stream_token()`, `publish_event()`
   - **Helpers:** `add_warning()`, `last_metadata`, `resolve_conversation_id()`, `log_fields()`, `observe_events()`
 
@@ -39,24 +42,28 @@ Import the commands and data types from the runtime: `from motet.core.commands.b
 
 ## Concurrency
 
-Use **pool-agnostic concurrency primitives** from the SDK so your code works on all worker pool types (fork, threads, gevent). When the bundle runs in the Motet runtime, this module is replaced by the runtime’s implementation; when you run or test outside the runtime, the SDK provides a threading-only fallback.
+Use **concurrency primitives** from the SDK (`WorkerLock`, `worker_sleep`, `WorkerExecutor`, …) so command and bundle code does not branch on pool type. When the bundle runs in the Motet runtime, this module is replaced by the runtime implementations (threading locks; `WorkerLocal` is contextvars); when you run or test outside the runtime, the SDK provides the same stdlib fallbacks.
 
 Import from the package or the submodule:
 
 - **`from motet_sdk import WorkerLock, worker_sleep, WorkerExecutor`**
-- **`from motet_sdk.concurrency import WorkerLock, WorkerRLock, WorkerEvent, WorkerSemaphore, WorkerLocal, WorkerThread, WorkerExecutor, worker_sleep, run_async_safe`**
+- **`from motet_sdk.concurrency import WorkerLock, WorkerRLock, WorkerEvent, WorkerSemaphore, WorkerLocal, WorkerThread, WorkerExecutor, worker_sleep, run_async_safe, run_blocking_io`**
 
-Use these instead of `threading.Lock`, `time.sleep`, or `ThreadPoolExecutor` in bundle code so that on gevent workers you get cooperative locking and yielding. Use **`run_async_safe(coro)`** to run async code from sync command code (e.g. `httpx.AsyncClient`, Playwright) in a pool-aware way; in the runtime it uses the correct strategy for gevent/fork/threads.
+Use these instead of `threading.Lock`, `time.sleep`, or `ThreadPoolExecutor` in bundle code. Use **`run_async_safe(coro)`** to run async code from sync command code (e.g. `httpx.AsyncClient`, Playwright). Use **`run_blocking_io(fn, ...)`** only for sync libraries with no async client.
+
+Do not hold `WorkerLock` across `motet.do`, `worker_sleep`, `run_async_safe`, or an SDK call — it is `threading.Lock` and will deadlock the worker if another command blocks on the same lock. Unconverted blocking I/O on a command portal freezes every in-flight task; prefer `run_async_safe`.
 
 Example (lock + async HTTP):
 
 ```python
 from motet_sdk.concurrency import WorkerLock, worker_sleep, run_async_safe
 
-# Sync: lock and cooperative sleep
+# Sync: lock only around in-memory work, then sleep after release
+shared = {}
 lock = WorkerLock()
 with lock:
-    worker_sleep(0.1)
+    shared["n"] = shared.get("n", 0) + 1
+worker_sleep(0.1)
 
 # Async from sync command (e.g. inside a @motet.command)
 async def fetch(url: str):
@@ -66,7 +73,7 @@ async def fetch(url: str):
 data = run_async_safe(fetch("https://api.example.com/data"))
 ```
 
-For in-process fan-out, prefer **`WorkerExecutor`** over `ThreadPoolExecutor` so gevent workers use cooperative greenlets instead of spawning many OS threads. See [Concurrency Primitives](./19-concurrency-primitives.md#workerexecutor---pool-aware-concurrent-execution).
+For in-process fan-out, prefer **`WorkerExecutor`** over importing `ThreadPoolExecutor` directly. See [Concurrency Primitives](./19-concurrency-primitives.md#workerexecutor---pool-aware-concurrent-execution).
 
 ```python
 from motet_sdk.concurrency import WorkerExecutor
@@ -111,6 +118,21 @@ result = my_command(MyData(query="x"), motet)
 ```
 
 A worked example lives in `tests/unit/examples/test_deep_research_bundle.py`, which tests the `deep-research` example bundle's commands with mocked LLM, tool, and memory resources.
+
+- **`run_resume_check(command, data, *, child_results=None, child_executor=None, base_context=None, max_resumes=50)`** — Harness for `resumable=True` commands: forces every `suspend=True` composition call through an in-memory suspend/resume cycle, re-entering the body from the top against a recorded journal — the same discipline the runtime applies. Fails with **`ResumeCheckError`** when re-entry diverges from the recording (unstable call order) or a child would execute twice; returns a **`ResumeCheckReport`** (`resume_count`, `journal_entries`, `child_executions`, `result`). The harness context implements `motet.replaying`, so a body that gates side effects on it can assert they fire exactly once across all simulated slices. The command function must accept the context as its second parameter. Children execute via `child_results` (canned results keyed by child command label), a `child_executor` callable, or by calling the child function directly. Run it in the bundle's unit tests so a contract violation fails in CI instead of stranding a suspended command.
+
+<!-- docs-validate: skip -->
+```python
+from motet_sdk import run_resume_check
+
+def test_my_command_is_resume_safe():
+    report = run_resume_check(
+        my_command,
+        MyData(query="x"),
+        child_results={"fetch_page": {"content": "..."}},
+    )
+    assert report.resume_count >= 1
+```
 
 ## Example
 

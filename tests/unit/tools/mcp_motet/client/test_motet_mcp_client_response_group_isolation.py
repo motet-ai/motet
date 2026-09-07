@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for MotetMCPClient response waiting behavior to ensure
@@ -30,12 +30,14 @@ class _FakeRedis:
     def __init__(self) -> None:
         self.xgroup_create_calls = []
         self.xgroup_destroy_calls = []
+        self.xreadgroup_calls = 0
 
     def xgroup_create(self, stream, group_name, id, mkstream):
         self.xgroup_create_calls.append((stream, group_name, id, mkstream))
         return True
 
     def xreadgroup(self, group_name, consumer_name, streams, count, block):
+        self.xreadgroup_calls += 1
         return []
 
     def xgroup_destroy(self, stream, group_name):
@@ -84,3 +86,47 @@ def test_prepare_response_group_creates_group_before_publish():
             True,
         )
     ]
+
+
+def test_xreadgroup_uses_sync_client_without_portal() -> None:
+    client = MotetMCPClient(manager_id="mgr-test")
+    redis_client = _FakeRedis()
+    assert client._xreadgroup(
+        redis_client,
+        "g",
+        "c",
+        {"s": ">"},
+        count=10,
+        block=1000,
+    ) == []
+    assert redis_client.xreadgroup_calls == 1
+
+
+def test_xreadgroup_awaits_async_client_with_portal(monkeypatch) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from motet.core.workers.sync_portal import run_sync_command_with_portal
+
+    seen: list[str] = []
+
+    class _AsyncRedis:
+        async def xreadgroup(self, *_a, **_k):
+            seen.append("async")
+            return []
+
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_redis_client",
+        lambda *_a, **_k: _AsyncRedis(),
+    )
+    client = MotetMCPClient(manager_id="mgr-test")
+    redis_client = MagicMock()
+    redis_client.xreadgroup.side_effect = AssertionError("sync xreadgroup on portal")
+
+    def _cmd():
+        return client._xreadgroup(
+            redis_client, "g", "c", {"s": ">"}, count=10, block=1000
+        )
+
+    assert asyncio.run(run_sync_command_with_portal(_cmd)) == []
+    assert seen == ["async"]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-13
+Last Modified: 2026-09-02
 
 Description:
     Comprehensive tool registry system for the Motet distributed framework.
@@ -40,6 +40,10 @@ Notes:
     - Supports distributed tool execution
     - Integrates with observability and tracing systems
     - Includes performance monitoring and latency tracking
+    - Per-execution conversation/task/schedule fields come from
+      ``get_tool_execution_context()`` (MotetContext), not MotetStack attrs
+    - ``set_runtime_stack(None)`` is cosmetic; the getter falls through to
+      the process MotetStack
 """
 
 from __future__ import annotations
@@ -64,34 +68,78 @@ from ..workers.concurrency_primitives import worker_sleep, WorkerLocal, WorkerLo
 ToolFunc = Callable[[Dict[str, Any]], Dict[str, Any]]  # ADR-0033: Synchronous tools
 
 
-# Worker-local storage for runtime stack (pool-agnostic - ADR-0033)
-# Uses WorkerLocal instead of global variable for thread-safety in threads/gevent pools
-_runtime_stack_local = WorkerLocal()
+# One MotetStack per process (set at worker boot). A task-local pointer
+# lets a command temporarily publish the same stack without hiding it
+# from sibling tasks whose ContextVar was never set on the boot task.
+_runtime_stack: Optional[Any] = None
+_runtime_stack_task = WorkerLocal()
 
 
 def set_runtime_stack(stack: Any) -> None:
     """
-    Set the runtime stack for the current worker/thread/greenlet.
-    
-    Uses WorkerLocal for thread-safety across all Celery pool types:
-    - Fork pool: Process-isolated (each process has its own)
-    - Threads pool: Thread-local (each thread has its own)
-    - Gevent pool: Greenlet-local (each greenlet has its own)
-    
+    Publish the process MotetStack and store the pointer for this task.
+
+    A non-None stack becomes the process default so later Taskiq tasks
+    can still resolve it. This task also stores the pointer. Storing
+    None is cosmetic: ``get_runtime_stack`` ignores a task-local None
+    and returns the process default, so one command's ``finally`` cannot
+    hide the stack from siblings.
+
     Args:
         stack: MotetStack instance with memory, tools, etc.
     """
-    _runtime_stack_local.stack = stack
+    global _runtime_stack
+    if stack is not None:
+        _runtime_stack = stack
+    _runtime_stack_task.stack = stack
 
 
 def get_runtime_stack() -> Optional[Any]:
     """
-    Get the runtime stack for the current worker/thread/greenlet.
-    
+    Return this task's stack pointer when it is a real stack, else the
+    process MotetStack.
+
+    A task-local None is ignored. ``set_runtime_stack(None)`` after a
+    tool run does not hide the process default.
+
     Returns:
         MotetStack instance if set, None otherwise
     """
-    return getattr(_runtime_stack_local, 'stack', None)
+    if _runtime_stack_task.has("stack"):
+        local = _runtime_stack_task.stack
+        if local is not None:
+            return local
+    return _runtime_stack
+
+
+def get_tool_execution_context() -> Dict[str, Any]:
+    """Conversation, task, and schedule fields for this command.
+
+    Reads MotetContext (task-local). Do not stamp these onto the process
+    MotetStack — concurrent tool_execution commands share that object.
+    """
+    try:
+        from motet.core.commands.motet_context import get_motet_context
+
+        motet = get_motet_context()
+    except RuntimeError:
+        return {}
+    from motet.core.commands.command_data_classes import SCHEDULE_CONTEXT_KEYS
+
+    metadata = getattr(motet, "metadata", None) or {}
+    out: Dict[str, Any] = {
+        "conversation_id": motet.conversation_id or "",
+        "task_id": motet.task_id or "",
+    }
+    for key in SCHEDULE_CONTEXT_KEYS:
+        val = metadata.get(key)
+        if key == "principal_roles":
+            out[key] = val or []
+        elif key == "enable_thinking":
+            out[key] = val
+        else:
+            out[key] = val or ""
+    return out
 
 
 def _coerce_boolean_null_params(
@@ -123,6 +171,16 @@ def _coerce_boolean_null_params(
         coerced[field_name] = None
         changed.append(field_name)
     return (coerced if coerced is not None else params), changed
+
+
+def _should_offload_bundle_tool(reg: "RegisteredTool") -> bool:
+    """True when a bundle-origin tool should run via run_blocking_io."""
+    name = getattr(reg, "name", "") or ""
+    if bool(getattr(reg, "on_loop", False)):
+        return False
+    if name.startswith("core.") or name.startswith("mcp."):
+        return False
+    return "." in name
 
 
 class RegisteredTool(BaseModel):
@@ -177,6 +235,7 @@ class RegisteredTool(BaseModel):
     # available to the preparation selector/planner surface.
     prep_manifest: Optional[Any] = None
     expose_to_agents: bool = True
+    on_loop: bool = False
     
     # Context management
     context_requirement: Optional[Any] = None  # ContextRequirement for this tool
@@ -282,6 +341,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         required_capabilities: Optional[List[str]] = None,
         prep_manifest: Optional[Any] = None,
         expose_to_agents: Optional[bool] = None,
+        on_loop: bool = False,
     ) -> None:
         if tool_schema is None and schema is not None:
             tool_schema = schema
@@ -322,6 +382,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                 presentation=presentation,
                 prep_manifest=prep_manifest,
                 expose_to_agents=resolved_expose_to_agents,
+                on_loop=on_loop,
             )
         else:
             trigger_list = list(item.triggers or [])
@@ -731,7 +792,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                     or reg.category in {"http", "mcp", "external"}
                 )
 
-                def _call_once():
+                def _invoke() -> Any:
                     out = reg.func(params)
                     if asyncio.iscoroutine(out):
                         from ..utils.async_helpers import run_async_safe
@@ -744,6 +805,14 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
 
                         return run_async_safe(_await_any())
                     return out
+
+                def _call_once() -> Any:
+                    if _should_offload_bundle_tool(reg):
+                        from motet.core.utils.async_helpers import run_blocking_io
+
+                        self._log.debug("tool_offload_thread", tool=reg.name)
+                        return run_blocking_io(_invoke)
+                    return _invoke()
 
                 if use_breaker:
                     cfg = self._cfg or Config()
@@ -850,6 +919,7 @@ __all__ = [
     "RegisteredTool",
     "set_runtime_stack",
     "get_runtime_stack",
+    "get_tool_execution_context",
 ]
 
 

@@ -135,6 +135,7 @@ def test_payload_aad_key_candidates_include_stable_and_historical() -> None:
 
 def test_shared_key_families() -> None:
     assert is_shared_key("celery-task-meta-abc")
+    assert is_shared_key("_kombu.binding.default")
     assert is_shared_key("motet:mcp:signals:mgr-1")
     assert is_shared_key("motet:events:channel")
     assert is_shared_key("worker:registration:w1")

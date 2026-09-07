@@ -1,14 +1,14 @@
 name: motet_dev
 
 # Motet-bearing services pin
-#   ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/<name>:${MOTET_IMAGE_TAG:-v0.1.2}
+#   ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/<name>:${MOTET_IMAGE_TAG:-v0.2.0}
 # `motet-cli local up` pulls when the tag is not local (`pull_policy: missing`).
 # `motet-cli local up --build` rebuilds from this tree. vite-dev, vite-admin,
 # and local-inference stay build-only. Valkey, Postgres, and SeaweedFS stay
 # upstream images.
 #
 # Application Valkey client defaults to redis-py. Set MOTET_VALKEY_CLIENT=glide
-# to opt in. Celery and Pub/Sub stay on redis-py either way.
+# to opt in. Taskiq and Pub/Sub stay on redis-py either way.
 #
 # Cap json-file container logs so they cannot fill the Docker VM / host disk.
 # Without rotation, chatty services (workers especially) accumulate gigabytes of
@@ -57,7 +57,7 @@ services:
 
   redis-tls:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/redis-tls:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/redis-tls:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: ./docker/redis/tls-proxy
@@ -158,7 +158,7 @@ services:
   # Database Migrator - Initialize pgvector tables
   migrator:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/migrator:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/migrator:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -177,7 +177,7 @@ services:
   # Keycloak Identity Provider (JWT Authentication)
   keycloak:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: ./docker/keycloak
@@ -219,7 +219,7 @@ services:
 
   keycloak-bootstrap:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak-bootstrap:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak-bootstrap:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -251,7 +251,7 @@ services:
   # Vault Initializer - Initialize distributed vault service
   vault-init:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/vault-init:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/vault-init:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -318,7 +318,7 @@ services:
   # socket, so this image does not include the worker browser/ML runtime.
   mcp-manager:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/mcp-manager:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/mcp-manager:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -451,7 +451,6 @@ services:
       - MOTET_VALKEY_CLIENT=${MOTET_VALKEY_CLIENT:-redis}
       - MOTET_REDIS_CA_CERT=/tls/ca.crt
       - MOTET_REDIS_SSL_CERT_REQS=none
-      - MOTET_EVENTS_BACKEND=celery
       - HF_HOME=/opt/imf_hf_cache
       - HF_TOKEN=${HF_TOKEN:-}
     depends_on:
@@ -483,7 +482,7 @@ services:
   # SentenceTransformer model in each worker process.
   embedding-server:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/embedding-server:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/embedding-server:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -518,7 +517,7 @@ services:
   # Main HTTP Interface (image includes built Vite apps; dev volume .:/app overrides them so use vite-dev/vite-admin for frontend)
   motet-api:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/motet-api:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/motet-api:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -560,6 +559,7 @@ services:
       - MOTET_ARTIFACT_RAG_SIMILARITY_THRESHOLD=0.0
       - MOTET_ARTIFACT_RAG_TOKEN_BUDGET=4000
       # Artifact payload store: SeaweedFS S3 (local). Redis keeps metadata/indexes.
+      # Object client is obstore.
       # Set MOTET_ARTIFACT_STORE_BACKEND=redis to revert to Redis-only payloads.
       - MOTET_ARTIFACT_STORE_BACKEND=${MOTET_ARTIFACT_STORE_BACKEND:-s3}
       - MOTET_ARTIFACT_STORE_S3_BUCKET=${MOTET_ARTIFACT_STORE_S3_BUCKET:-motet-artifacts}
@@ -600,15 +600,12 @@ services:
       # MCP auto-discovery: configure MCP servers via mcp_instance_manager.yaml (single source of truth)
       - MOTET_MCP_ENABLED=true
       # ADR-0105 §R2: MCP manager runs as the sibling ``mcp-manager``
-      # service. The API process doesn't run the watcher (that's celery-only),
+      # service. The API process doesn't run the watcher (that's worker-only),
       # but any in-API MotetMCPClient call routes on the manager-keyed prefix.
       - MOTET_MCP_MANAGER_ENDPOINT=mcp-manager
       - MOTET_MCP_MANAGER_ID=mcp-local-default
       - DISPLAY=:99
       - MOTET_METRICS_ENABLED=true
-      - MOTET_EVENTS_BACKEND=celery
-      - CELERY_BROKER_URL=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
-      - CELERY_RESULT_BACKEND=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
       # Pure Distributed Command Invoker Configuration
       # State-Aware Routing Configuration
       - MOTET_ROUTING_STRATEGY=hybrid
@@ -657,8 +654,7 @@ services:
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - MOTET_DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       # Google Workspace OAuth: credentials stored in Vault (ADR-0057)
-      # Monitoring and Admin URLs (MOTET_FLOWER_URL optional; leave unset if not running Flower)
-      - MOTET_FLOWER_URL=
+      # Admin URLs
       - MOTET_PGADMIN_URL=http://localhost:5050/
       # Debug Mode Configuration for Task Flow Visualization
       - MOTET_DEBUG_MODE=true
@@ -766,7 +762,9 @@ services:
     build:
       context: .
       dockerfile: docker/images/vite-admin/Dockerfile
-    command: sh -c "npm install && rm -rf node_modules/.vite && npm run dev -- --host --port 5174"
+    # Same as vite-dev: install into the named volume (bind mount hides image node_modules).
+    # --no-audit/--no-fund: npm install can hang after "audit bulk request failed".
+    command: sh -c "npm ci --no-audit --no-fund && rm -rf node_modules/.vite && npm run dev -- --host --port 5174"
     ports:
       - "5174:5174"
     volumes:
@@ -784,7 +782,7 @@ services:
       - motet_dev
     restart: unless-stopped
     healthcheck:
-      # start_period allows time for npm install + dev server to start (can take 1–2 min)
+      # start_period allows time for npm ci + dev server to start (can take 1–2 min)
       test: ["CMD", "node", "-e", "require('http').get('http://localhost:5174/manage/', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
       interval: 10s
       timeout: 5s
@@ -794,7 +792,7 @@ services:
   # Worker 1 for Distributed Processing (with embedded MCPInstanceManager)
   worker-1:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -805,8 +803,8 @@ services:
         - INSTALL_WHISPER=${MOTET_WORKER_INSTALL_WHISPER:-1}
     command: >
       bash -c "
-        echo 'Starting Celery Worker 1 with 1000 concurrent operations and embedded MCPInstanceManager...';
-        exec celery -A motet.core.workers.tasks worker --loglevel=info --pool=gevent --concurrency=1000  --hostname=worker1@%h --queues=default,worker_management,event_delivery,command_processing,worker.cloud_worker1
+        echo 'Starting Taskiq Worker 1 with 1000 async tasks...';
+        exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 1000 --log-level INFO
       "
     ports:
       - "9100:9090"  # Worker 1 metrics endpoint (host 9100 -> container 9090)
@@ -816,7 +814,6 @@ services:
       - MOTET_VALKEY_CLIENT=${MOTET_VALKEY_CLIENT:-redis}
       - MOTET_REDIS_CA_CERT=/tls/ca.crt
       - MOTET_REDIS_SSL_CERT_REQS=none
-      - MOTET_EVENTS_BACKEND=celery
       - MOTET_POSTGRES_URL=postgresql://motet:motet_dev_password@postgres:5432/motet_distributed
       # Memory Configuration
       - MOTET_ENABLE_MEMORY=true
@@ -837,6 +834,7 @@ services:
       - MOTET_ARTIFACT_RAG_SIMILARITY_THRESHOLD=0.0
       - MOTET_ARTIFACT_RAG_TOKEN_BUDGET=4000
       # Artifact payload store: SeaweedFS S3 (local). Redis keeps metadata/indexes.
+      # Object client is obstore.
       - MOTET_ARTIFACT_STORE_BACKEND=${MOTET_ARTIFACT_STORE_BACKEND:-s3}
       - MOTET_ARTIFACT_STORE_S3_BUCKET=${MOTET_ARTIFACT_STORE_S3_BUCKET:-motet-artifacts}
       - MOTET_ARTIFACT_STORE_S3_PREFIX=${MOTET_ARTIFACT_STORE_S3_PREFIX:-artifacts}
@@ -869,6 +867,9 @@ services:
       - MOTET_TOOL_OBSERVATION_MAX_BYTES=2048
       - MOTET_MODEL_PROVIDER=openai
       - MOTET_MODEL_NAME=gpt-4o-mini
+      # Long waits (model, tool batch, spawn join) suspend the turn slice.
+      # Default on; set 0 or off to park instead.
+      - MOTET_TURN_SUSPEND_WAITS=${MOTET_TURN_SUSPEND_WAITS:-1}
       # Model profiles (ADR-0064) - seed from config file at startup
       - MOTET_ENABLE_MODEL_PROFILES=true
       - MOTET_MODEL_PROFILE_NAME=default
@@ -921,8 +922,6 @@ services:
       # Google Workspace OAuth: credentials stored in Vault (ADR-0057)
       # - User tokens: obtained via /api/v1/oauth/google_workspace/initiate flow
       # - Client credentials: stored in vault as google_workspace:oauth:client_credentials
-      - CELERY_BROKER_URL=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
-      - CELERY_RESULT_BACKEND=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
       # Pure Distributed Command Invoker Configuration
       # State-Aware Routing Configuration
       - MOTET_ROUTING_STRATEGY=hybrid
@@ -933,6 +932,8 @@ services:
       - MOTET_DISTRIBUTED_INVOKER_HEARTBEAT_INTERVAL=60
       # Worker identification
       - MOTET_WORKER_ID=worker1
+      - MOTET_WORKER_POOL=asyncio
+      - MOTET_WORKER_CONCURRENCY=1000
       # core.worker_exec: allowed cwd prefixes inside this container (0700 dir in image)
       - MOTET_WORKER_EXEC_CWD_ALLOWLIST=/var/motet/worker-exec
       - MOTET_WORKER_EXEC_DOCKER_HOST_CWD_ROOT=${MOTET_WORKER_EXEC_HOST_ROOT:-${PWD}/.motet/worker-exec}
@@ -1000,7 +1001,7 @@ services:
   # Worker 2 for Distributed Processing (with embedded MCPInstanceManager and optional local inference - ADR-0042)
   worker-2:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -1010,12 +1011,12 @@ services:
         - INSTALL_WHISPER=${MOTET_WORKER_INSTALL_WHISPER:-1}
     command: >
       bash -c '
-        echo "Starting Celery Worker 2 with 1000 concurrent operations and embedded MCPInstanceManager...";
+        echo "Starting Taskiq Worker 2 with 1000 async tasks...";
         if [ "$$MOTET_LOCAL_INFERENCE_ENABLED" = "true" ] || [ "$$MOTET_GPU_ENABLED" = "true" ]; then
           echo "🎮 Local inference enabled - checking hardware availability...";
           nvidia-smi || echo "⚠️  nvidia-smi not available (will use CPU/Apple Silicon if available)";
         fi;
-        exec celery -A motet.core.workers.tasks worker --loglevel=info --pool=gevent --concurrency=1000 --hostname=worker2@%h --queues=default,worker_management,event_delivery,command_processing,worker.cloud_worker2
+        exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 1000 --log-level INFO
       '
     ports:
       - "9102:9092"  # Worker 2 metrics endpoint (host 9102 -> container 9092)
@@ -1036,7 +1037,6 @@ services:
       - MOTET_VALKEY_CLIENT=${MOTET_VALKEY_CLIENT:-redis}
       - MOTET_REDIS_CA_CERT=/tls/ca.crt
       - MOTET_REDIS_SSL_CERT_REQS=none
-      - MOTET_EVENTS_BACKEND=celery
       - MOTET_POSTGRES_URL=postgresql://motet:motet_dev_password@postgres:5432/motet_distributed
       # Memory Configuration
       - MOTET_ENABLE_MEMORY=true
@@ -1057,6 +1057,7 @@ services:
       - MOTET_ARTIFACT_RAG_SIMILARITY_THRESHOLD=0.0
       - MOTET_ARTIFACT_RAG_TOKEN_BUDGET=4000
       # Artifact payload store: SeaweedFS S3 (local). Redis keeps metadata/indexes.
+      # Object client is obstore.
       - MOTET_ARTIFACT_STORE_BACKEND=${MOTET_ARTIFACT_STORE_BACKEND:-s3}
       - MOTET_ARTIFACT_STORE_S3_BUCKET=${MOTET_ARTIFACT_STORE_S3_BUCKET:-motet-artifacts}
       - MOTET_ARTIFACT_STORE_S3_PREFIX=${MOTET_ARTIFACT_STORE_S3_PREFIX:-artifacts}
@@ -1089,6 +1090,9 @@ services:
       - MOTET_TOOL_OBSERVATION_MAX_BYTES=2048
       - MOTET_MODEL_PROVIDER=openai
       - MOTET_MODEL_NAME=gpt-4o-mini
+      # Long waits (model, tool batch, spawn join) suspend the turn slice.
+      # Default on; set 0 or off to park instead.
+      - MOTET_TURN_SUSPEND_WAITS=${MOTET_TURN_SUSPEND_WAITS:-1}
       # Model profiles (ADR-0064) - seed from config file at startup
       - MOTET_ENABLE_MODEL_PROFILES=true
       - MOTET_MODEL_PROFILE_NAME=default
@@ -1133,8 +1137,6 @@ services:
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - MOTET_DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       # Google Workspace OAuth: credentials stored in Vault (ADR-0057)
-      - CELERY_BROKER_URL=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
-      - CELERY_RESULT_BACKEND=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
       # Pure Distributed Command Invoker Configuration
       # State-Aware Routing Configuration
       - MOTET_ROUTING_STRATEGY=hybrid
@@ -1145,6 +1147,8 @@ services:
       - MOTET_DISTRIBUTED_INVOKER_HEARTBEAT_INTERVAL=60
       # Worker identification
       - MOTET_WORKER_ID=worker2
+      - MOTET_WORKER_POOL=asyncio
+      - MOTET_WORKER_CONCURRENCY=1000
       # core.worker_exec: allowed cwd prefixes inside this container (0700 dir in image)
       - MOTET_WORKER_EXEC_CWD_ALLOWLIST=/var/motet/worker-exec
       - MOTET_WORKER_EXEC_DOCKER_HOST_CWD_ROOT=${MOTET_WORKER_EXEC_HOST_ROOT:-${PWD}/.motet/worker-exec}
@@ -1232,7 +1236,7 @@ services:
   # Worker Lifecycle Management - Dedicated service for worker start/stop/restart (uses worker_lifecycle image)
   worker-lcm:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-lifecycle:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-lifecycle:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
@@ -1240,14 +1244,13 @@ services:
     command: >
       bash -c "
         echo 'Starting Worker Lifecycle Management service...';
-        exec celery -A motet.core.workers.tasks worker --loglevel=info --pool=gevent --concurrency=4 --hostname=worker-lifecycle@%h --queues=worker_management,worker.cloud_lifecycle_management
+        exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 4 --log-level INFO
       "
     environment:
       - MOTET_REDIS_URL=rediss://redis-tls:6380/0
       - MOTET_VALKEY_CLIENT=${MOTET_VALKEY_CLIENT:-redis}
       - MOTET_REDIS_CA_CERT=/tls/ca.crt
       - MOTET_REDIS_SSL_CERT_REQS=none
-      - MOTET_EVENTS_BACKEND=celery
       - MOTET_POSTGRES_URL=postgresql://motet:motet_dev_password@postgres:5432/motet_distributed
       - MOTET_MODEL_PROVIDER=openai
       - MOTET_MODEL_NAME=gpt-4o-mini
@@ -1262,14 +1265,14 @@ services:
       - MOTET_IMAGE_MODEL_NAME=gpt-image-1
       - MOTET_MCP_ENABLED=false
       - MOTET_MCP_WORKER_STARTUP=false
-      - CELERY_BROKER_URL=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
-      - CELERY_RESULT_BACKEND=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
       - MOTET_ROUTING_STRATEGY=hybrid
       - MOTET_EXECUTION_TRACKING_ENABLED=true
       - MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
       - MOTET_DISTRIBUTED_INVOKER_NODE_TTL=300
       - MOTET_DISTRIBUTED_INVOKER_HEARTBEAT_INTERVAL=60
       - MOTET_WORKER_ID=lifecycle_management
+      - MOTET_WORKER_POOL=asyncio
+      - MOTET_WORKER_CONCURRENCY=4
       - MOTET_WORKER_LIFECYCLE_WORKER_ID=lifecycle_management
       # Bundle deploy capability (ADR-0071): redis artifact store
       - MOTET_BUNDLE_STORE=redis
@@ -1309,23 +1312,21 @@ services:
       - motet_dev
     restart: unless-stopped
 
-  # Scheduler - Periodic Task Scheduler (Celery beat)
+  # Scheduler - Periodic Task Scheduler (Taskiq)
   scheduler:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/scheduler:${MOTET_IMAGE_TAG:-v0.1.2}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/scheduler:${MOTET_IMAGE_TAG:-v0.2.0}
     pull_policy: missing
     build:
       context: .
       dockerfile: docker/images/scheduler/Dockerfile
-    command: celery -A motet.core.workers.tasks beat --loglevel=info
+    command: taskiq scheduler motet.core.workers.taskiq_app:scheduler
     environment:
       - MOTET_REDIS_URL=rediss://redis-tls:6380/0
       - MOTET_VALKEY_CLIENT=${MOTET_VALKEY_CLIENT:-redis}
       - MOTET_REDIS_CA_CERT=/tls/ca.crt
       - MOTET_REDIS_SSL_CERT_REQS=none
       - MOTET_VAULT_MASTER_KEY=docker-dev-master-key-change-in-production
-      - CELERY_BROKER_URL=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
-      - CELERY_RESULT_BACKEND=rediss://redis-tls:6380/0?ssl_cert_reqs=CERT_NONE
     depends_on:
       redis:
         condition: service_healthy

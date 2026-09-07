@@ -61,7 +61,7 @@ class DistributedInvokerNode:
     This completely replaces the legacy routing system with:
     - WorkerRouter for intelligent routing decisions
     - CommandExecutor for clean command lifecycle management
-    - WorkerCommunicator for Celery integration
+    - WorkerCommunicator for Taskiq integration
     - No monkey patching or legacy fallbacks
     """
     
@@ -494,11 +494,11 @@ class DistributedInvokerNode:
             
             # Handle different schedule types
             if command.distributed_context.schedule_type == ScheduleType.DELAYED:
-                # Schedule with Celery using eta parameter
+                # Schedule delayed execution via Taskiq
                 self._schedule_delayed_execution(command, schedule_id)
                 
             elif command.distributed_context.schedule_type == ScheduleType.RECURRING:
-                # Schedule with Celery Beat for recurring execution
+                # Schedule recurring execution via the Taskiq scheduler
                 self._schedule_recurring_execution(command, schedule_id)
                 
             elif command.distributed_context.schedule_type == ScheduleType.CONDITIONAL:
@@ -513,28 +513,25 @@ class DistributedInvokerNode:
             raise RuntimeError(f"Failed to schedule command: {e}") from e
     
     def _schedule_delayed_execution(self, command: DistributedCommand, schedule_id: str) -> None:
-        """Schedule a command for delayed execution using Celery eta"""
+        """Schedule a command for delayed execution via Taskiq."""
         try:
-            from .celery_app import get_celery_app
-            from .schedule_tasks import schedule_distributed_command
-            
-            celery_app = get_celery_app()
-            
             # Prepare schedule data
             schedule_data = {
                 "schedule_id": schedule_id,
                 "command_data": command.serialize_for_transport()
             }
             
-            # Schedule with Celery using eta
             eta = command.distributed_context.scheduled_at
             if not eta:
                 raise ValueError("scheduled_at is required for DELAYED execution")
             
-            celery_app.send_task(
-                'imf.commands.schedule',
-                args=[json.dumps(schedule_data)],
-                eta=eta
+            from motet.core.workers.taskiq_app import enqueue_named_task
+            from .schedule_tasks import schedule_distributed_command as _sched_task
+
+            enqueue_named_task(
+                _sched_task,
+                json.dumps(schedule_data),
+                queue_name="command_processing",
             )
             
             print(f"📅 DistributedInvokerNode: Delayed execution scheduled for {eta}")
@@ -544,19 +541,15 @@ class DistributedInvokerNode:
             raise
     
     def _schedule_recurring_execution(self, command: DistributedCommand, schedule_id: str) -> None:
-        """Schedule a command for recurring execution using Celery Beat"""
+        """Schedule a command for recurring execution via the Taskiq scheduler."""
         try:
-            from .celery_app import get_celery_app
-            
-            celery_app = get_celery_app()
-            
             # Prepare schedule data
             schedule_data = {
                 "schedule_id": schedule_id,
                 "command_data": command.serialize_for_transport()
             }
             
-            # Add to Celery Beat schedule
+            # Add to the Taskiq scheduler
             # Note: This is a simplified implementation
             # Full cron support will be implemented in Phase 3
             cron_expr = command.distributed_context.cron_expression

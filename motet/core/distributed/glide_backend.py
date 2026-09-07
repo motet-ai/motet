@@ -10,7 +10,7 @@ Last Modified: 2026-08-24
 Description:
     Optional Valkey GLIDE client for UnifiedRedisManager. GLIDE is the official
     Rust-core Valkey client (reconnect, cluster routing, OTel). It is not a
-    drop-in for redis-py: Celery broker/backend, redis-py Pub/Sub objects, and
+    drop-in for redis-py: Taskiq broker, redis-py Pub/Sub objects, and
     pipelines stay on redis-py. Application get/set/hash/zset/BLPOP/FT.* go
     through a redis-py-shaped adapter over GLIDE when MOTET_VALKEY_CLIENT=glide.
 

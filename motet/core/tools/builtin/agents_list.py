@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-02
 
 Description:
     Built-in tool that lists configured agents visible to the current runtime
@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from ..protocol import ok, err
-from ..registry import ToolRegistry, get_runtime_stack
+from ..registry import ToolRegistry, get_runtime_stack, get_tool_execution_context
 
 
 class AgentsListParams(BaseModel):
@@ -58,18 +58,23 @@ class AgentsListParams(BaseModel):
 
 
 def _resolve_principal_roles(parsed: AgentsListParams) -> List[str]:
-    """Resolve roles from params and runtime stack context."""
+    """Resolve roles from params, MotetContext, and API principal on the stack."""
     roles: List[str] = []
     if parsed.principal_roles:
         roles.extend([r for r in parsed.principal_roles if r])
     if parsed.role:
         roles.append(parsed.role)
 
+    ctx = get_tool_execution_context()
+    ctx_role = ctx.get("role")
+    if isinstance(ctx_role, str) and ctx_role:
+        roles.append(ctx_role)
+    for role in ctx.get("principal_roles") or []:
+        if isinstance(role, str) and role:
+            roles.append(role)
+
     stack = get_runtime_stack()
     if stack is not None:
-        stack_role = getattr(stack, "_role", None)
-        if isinstance(stack_role, str) and stack_role:
-            roles.append(stack_role)
         principal = getattr(stack, "_principal", None)
         principal_roles = getattr(principal, "roles", None)
         if isinstance(principal_roles, list):

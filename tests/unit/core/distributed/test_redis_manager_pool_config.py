@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for Redis connection pool sizing, pub/sub pool separation, and
     GLIDE health-check eviction that must not close the shared sync client.
 """
 
-from motet.core.constants import REDIS_MAX_CONNECTIONS
+from motet.core.constants import REDIS_MAX_CONNECTIONS, REDIS_PARK_HEADROOM
 from motet.core.distributed.glide_backend import SyncGlideRedisAdapter
 from motet.core.distributed.redis_manager import (
     UnifiedRedisManager,
@@ -45,12 +45,30 @@ def test_pubsub_client_uses_dedicated_pool(monkeypatch) -> None:
     assert command_pool is not pubsub_pool
 
 
+def test_default_pool_covers_compose_asyncio_ceiling() -> None:
+    """Shared async pool must fit 1000 parked BLPOP slots plus short-op headroom."""
+    compose_max_async_tasks = 1000
+    assert REDIS_MAX_CONNECTIONS >= compose_max_async_tasks + REDIS_PARK_HEADROOM
+
+
 def test_warn_if_redis_pool_below_concurrency() -> None:
     assert (
         warn_if_redis_pool_below_concurrency(
             max_connections=1250, concurrency=1000
         )
         is False
+    )
+    assert (
+        warn_if_redis_pool_below_concurrency(
+            max_connections=1000 + REDIS_PARK_HEADROOM, concurrency=1000
+        )
+        is False
+    )
+    assert (
+        warn_if_redis_pool_below_concurrency(
+            max_connections=1000 + REDIS_PARK_HEADROOM - 1, concurrency=1000
+        )
+        is True
     )
     assert (
         warn_if_redis_pool_below_concurrency(

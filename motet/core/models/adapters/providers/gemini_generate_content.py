@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Native Gemini adapter targeting the **generateContent** / **streamGenerateContent** API
-    via the `google-genai` client. Translates canonical LLMRequest/LLMResponse and stream
-    events to Gemini `Content`/`Part` models (systemInstruction, tools.functionDeclarations).
+    via the `google-genai` async client (`client.aio`). Translates canonical
+    LLMRequest/LLMResponse and stream events to Gemini `Content`/`Part` models
+    (systemInstruction, tools.functionDeclarations).
 
 Notes:
     - Gemini has no native tool call IDs; we emit synthetic `gemini_fc_<part_index>` IDs
@@ -49,6 +50,7 @@ from ....types import (
     ToolCallRequest,
     UsageEvent,
 )
+from ..async_sdk import await_sdk, build_gemini_client, iter_sdk_stream
 from ..base import CapabilityDescriptor
 from ...registry import get_model_spec
 from ...specs import (
@@ -525,8 +527,8 @@ class GeminiGenerateContentAdapter:
             output_contract=request.output_contract,
         )
 
-        client = genai.Client(api_key=self._api_key())
-        resp = client.models.generate_content(model=model_name, contents=contents, config=config)
+        client = build_gemini_client(api_key=self._api_key())
+        resp = await_sdk(client.aio.models.generate_content(model=model_name, contents=contents, config=config))
         raw = _as_dict(resp)
 
         text, tool_calls, stop, usage = _parse_response(raw)
@@ -578,11 +580,13 @@ class GeminiGenerateContentAdapter:
                 output_contract=request.output_contract,
             )
 
-            client = genai.Client(api_key=self._api_key())
+            client = build_gemini_client(api_key=self._api_key())
             accumulated = ""
             last_raw: Dict[str, Any] = {}
 
-            for chunk in client.models.generate_content_stream(model=model_name, contents=contents, config=config):
+            for chunk in iter_sdk_stream(
+                client.aio.models.generate_content_stream(model=model_name, contents=contents, config=config)
+            ):
                 last_raw = _as_dict(chunk)
                 cands = last_raw.get("candidates") or []
                 cand = _as_dict(cands[0] if cands else {})

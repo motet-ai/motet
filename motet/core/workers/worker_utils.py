@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-02
 
 Description:
     Worker utils for the Motet distributed framework.
@@ -23,10 +23,11 @@ Notes:
 """
 
 
+import importlib
 import os
-import sys
 import socket
-from typing import Optional, Literal
+import sys
+from typing import Literal, Optional
 
 
 def get_worker_id() -> str:
@@ -37,7 +38,7 @@ def get_worker_id() -> str:
     - Worker registration (tasks.py)
     - Command processing (command_tasks.py)
     - Readiness service interactions
-    - Celery routing and monitoring
+    - Taskiq routing and monitoring
     
     The default worker ID format is: cloud_{hostname}.
     For edge-device workers, preserve canonical edge IDs (`edge_{device}`).
@@ -132,13 +133,13 @@ def extract_hostname_from_worker_id(worker_id: str) -> Optional[str]:
 
 def get_worker_routing_key(worker_id: Optional[str] = None) -> str:
     """
-    Generate a Celery routing key for a specific worker.
+    Generate a Taskiq queue name for a specific worker.
     
     Args:
         worker_id: Optional worker ID. If None, uses current worker ID.
         
     Returns:
-        str: Celery routing key for the worker
+        str: Taskiq queue name for the worker
     """
     if worker_id is None:
         worker_id = get_worker_id()
@@ -146,65 +147,86 @@ def get_worker_routing_key(worker_id: Optional[str] = None) -> str:
     return f"worker.{worker_id}"
 
 
-def detect_worker_pool_type() -> Literal["eventlet", "gevent", "threads", "fork"]:
+def _raise_if_unsupported_greenlet_pool(name: str) -> None:
+    if name in ("eventlet", "gevent"):
+        raise RuntimeError(
+            f"{name} worker pool is not supported. Taskiq workers use asyncio "
+            "and threading primitives. Set MOTET_WORKER_POOL=asyncio, threads, or fork."
+        )
+
+
+def _raise_if_greenlet_monkeypatch() -> None:
+    if "eventlet.patcher" in sys.modules:
+        try:
+            eventlet_patcher = importlib.import_module("eventlet.patcher")
+            if eventlet_patcher.is_monkey_patched("socket"):
+                raise RuntimeError(
+                    "Eventlet monkeypatch is not supported. Taskiq workers use "
+                    "asyncio and threading primitives."
+                )
+        except ImportError:
+            pass
+    if "gevent.monkey" in sys.modules:
+        try:
+            gevent_monkey = importlib.import_module("gevent.monkey")
+            if gevent_monkey.is_module_patched("socket"):
+                raise RuntimeError(
+                    "Gevent monkeypatch is not supported. Taskiq workers use "
+                    "asyncio and threading primitives. Do not pass --pool=gevent."
+                )
+        except ImportError:
+            pass
+
+
+def detect_worker_pool_type() -> Literal["threads", "fork", "asyncio"]:
     """
-    Detect which Celery worker pool type is being used (ADR-0033).
+    Detect which worker pool type is being used.
 
-    Detection order (most reliable to least reliable):
-    1. MOTET_CELERY_POOL / CELERY_POOL env vars set explicitly by the operator
-    2. --pool CLI argument in sys.argv (set by Celery startup command)
-    3. Monkey-patched modules (eventlet/gevent load at import time)
-    4. os.fork capability (Unix default when nothing above matches)
-
-    The pool type determines the worker's concurrency characteristics:
-    - eventlet/gevent: High concurrency (1000s of I/O operations), shared memory
-    - threads: Medium concurrency (10-100s of I/O operations), shared memory
-    - fork: Process isolation, separate memory, best for CPU-heavy work
+    Detection order:
+    1. MOTET_WORKER_POOL env var
+    2. --pool CLI argument in sys.argv
+    3. Taskiq worker CLI (asyncio)
+    4. Gevent / eventlet monkeypatch (raises)
+    5. os.fork capability (Unix default when nothing above matches)
 
     Returns:
-        str: Pool type - "eventlet", "gevent", "threads", or "fork"
+        ``asyncio``, ``threads``, or ``fork``
 
-    Example:
-        >>> pool_type = detect_worker_pool_type()
-        >>> print(f"Worker using {pool_type} pool")
+    Raises:
+        RuntimeError: If gevent or eventlet is requested or monkeypatched.
     """
-    _VALID = {"eventlet", "gevent", "threads", "prefork", "fork", "solo"}
-    _MAP: dict[str, Literal["eventlet", "gevent", "threads", "fork"]] = {
-        "eventlet": "eventlet",
-        "gevent": "gevent",
+    _MAP: dict[str, Literal["threads", "fork", "asyncio"]] = {
         "threads": "threads",
         "thread": "threads",
         "prefork": "fork",
         "fork": "fork",
-        "solo": "threads",  # solo runs in the main thread; treat as threads
+        "solo": "threads",
+        "asyncio": "asyncio",
+        "taskiq": "asyncio",
     }
 
-    # 1. Environment variable (highest priority — operator explicitly set this)
-    for env_var in ("MOTET_CELERY_POOL", "CELERY_POOL"):
-        env_val = os.environ.get(env_var, "").strip().lower()
+    env_val = os.environ.get("MOTET_WORKER_POOL", "").strip().lower()
+    if env_val:
+        _raise_if_unsupported_greenlet_pool(env_val)
         if env_val in _MAP:
             return _MAP[env_val]
 
-    # 2. CLI argument — Celery passes --pool=<type> when starting the worker
     for i, arg in enumerate(sys.argv):
+        val = ""
         if arg.startswith("--pool="):
             val = arg.split("=", 1)[1].strip().lower()
-            if val in _MAP:
-                return _MAP[val]
         elif arg == "--pool" and i + 1 < len(sys.argv):
             val = sys.argv[i + 1].strip().lower()
+        if val:
+            _raise_if_unsupported_greenlet_pool(val)
             if val in _MAP:
                 return _MAP[val]
 
-    # 3. Monkey-patched modules (eventlet/gevent patch at import; reliable signal)
-    if "eventlet" in sys.modules:
-        return "eventlet"
-    if "gevent" in sys.modules:
-        return "gevent"
+    if any("taskiq" in arg for arg in sys.argv):
+        return "asyncio"
 
-    # 4. os.fork presence — only fall back to 'fork' when no explicit pool is set.
-    #    Previously this check ran too early and always returned 'fork' on Linux
-    #    even when --pool=threads was specified.
+    _raise_if_greenlet_monkeypatch()
+
     if hasattr(os, "fork"):
         return "fork"
 

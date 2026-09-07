@@ -27,8 +27,8 @@ Central memory coordination with distributed command integration:
 
 #### Storage Backends
 - **`inmemory.py`**: `InMemoryStore` - Fast in-memory storage with TTL support
-- **`redis_store.py`**: `RedisStore` - Durable Redis-based storage for session data. `conversation_index_count` returns the conversation zset size without decrypting payloads.
-- **`valkey_vector_store.py`**: `ValkeyVectorStore` - Valkey Search `FT.SEARCH` KNN + TAG filters for LTM vectors (only supported backend)
+- **`redis_store.py`**: `RedisStore` - Durable Redis-based storage for session data. Hash and index Redis I/O uses the portal-aware client facade; envelope encrypt/decrypt runs via `run_blocking_io` (one hop per write or single get; list/clear decrypt a fetched batch in one hop). `conversation_index_count` returns the conversation zset size without decrypting payloads.
+- **`valkey_vector_store.py`**: `ValkeyVectorStore` - Valkey Search `FT.SEARCH` KNN + TAG filters for LTM vectors (only supported backend). All Valkey I/O (queries, `HSET` writes, index admin, deletes) uses `portal_redis_call`.
 
 #### Infrastructure
 - **`base.py`**: Abstract base classes and interfaces for all storage backends
@@ -37,7 +37,8 @@ Central memory coordination with distributed command integration:
 ### Notes
 - Use `store_registry.register/build/get/list/supports` for a consistent API across backends.
 - Registries conform to `BaseRegistry[T]` (see `motet.core.types`).
-- `GET /api/v1/memories/search` delegates to the `core.memory_recall` distributed command (`mode="semantic"`) so query embedding and KNN run on workers, not in the HTTP process.
+- `GET /api/v1/memories/search` delegates to the `core.memory_recall` distributed command (`mode="semantic"`) so query embedding and KNN run on workers, not in the HTTP process. Optional `tenant_id` / `motet_id` stamp that command; an admin selector searches the tenant index without a principal filter.
+- Valkey Search indexes are recreated (hashes kept) when FT.INFO prefixes do not match the live `memvec:` / `{tenant}:memvec:` hash prefix.
 
 ### Implemented
 - InMemory/Redis KV stores with `upsert/get/delete/search_by_tag/recent` helpers.

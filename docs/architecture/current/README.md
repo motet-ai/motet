@@ -15,7 +15,7 @@ graph TB
     Client["Chat Explorer / Manage / API clients"] --> API["motet-api (FastAPI)"]
     API --> IdP["Identity provider (JWT)"]
     API --> R[("Redis / Valkey<br/>broker · state · memory · vectors")]
-    R --> W["Celery workers (datacenter)"]
+    R --> W["Taskiq workers (datacenter)"]
     R --> DW["Device / edge workers"]
     Sched["Scheduler"] --> R
     W -->|Redis streams| Mgr["MCP manager"] --> MCP["MCP servers"]

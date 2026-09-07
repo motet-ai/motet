@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Local adapter that uses LocalInferenceClient via Redis Streams.
@@ -14,6 +14,7 @@ Description:
 Dependencies:
     - motet.core.models.local: LocalInferenceClient
     - motet.core.distributed.redis_manager: UnifiedRedisManager
+    - motet.core.models.local: LocalInferenceClient awaits Redis Streams on a command portal
     - motet.core.models.local.reasoning: pure parsing helpers (think split, usage /
       finish-reason mapping, tool-call parsing)
     - motet.core.types: Canonical protocol models

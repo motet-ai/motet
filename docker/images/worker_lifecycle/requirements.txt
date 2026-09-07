@@ -4,7 +4,9 @@ httpx
 structlog
 prometheus-client
 redis
-celery
+taskiq>=0.12.0
+taskiq-redis>=1.2.0
+greenback>=1.2.0
 asgiref
 psycopg
 pydantic-settings
@@ -67,12 +69,8 @@ toml>=0.10.0
 # Monitoring
 psutil>=5.9.0
 
-# Concurrency backends for Celery (ADR-0033); eventlet removed (ADR-0080)
-gevent>=23.9.0
-asyncio-gevent  # Bridge between asyncio and gevent event loops (import as asyncio_gevent)
-
 # MCP (official SDK)
 mcp>=1.13,<2
 
-# Async/sync bridge for Celery tasks
+# Async/sync bridge
 asgiref>=3.7.0

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-07
 
 Description:
     Derives poster frames, keyframe images, and optional transcripts from
@@ -28,7 +28,8 @@ Dependencies:
     - ffmpeg/ffprobe CLI (WorkerCapability.MEDIA_PROCESSING)
     - motet.core.artifacts for storage and lineage
     - motet.core.config for transcription backend selection
-    - requests (openai_api backend only)
+    - motet.core.tools.portal_http: openai_api POST awaits on the command portal
+    - httpx: timeout / transport errors from that POST
 
 Usage:
     visuals = derive_video_visual_artifacts(
@@ -41,6 +42,11 @@ Usage:
         source_artifact_id="...",
         tenant_id="tenant",
     )
+
+Notes:
+    - ffmpeg/ffprobe/whisper CLI waits go through run_blocking_io (to_thread
+      on a command portal). The openai_api POST uses portal_request so the
+      hosted transcription wait yields the Taskiq loop.
 """
 
 from __future__ import annotations
@@ -55,11 +61,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+import httpx
 import structlog
 
 from ..artifacts import get_artifact_store
 from ..artifacts.types import ArtifactKind
 from ..config import Config
+from ..tools.portal_http import portal_request
 from .exceptions import DerivationError
 
 logger = structlog.get_logger(__name__)
@@ -133,7 +141,12 @@ def _require_ffmpeg() -> None:
 
 def _run_subprocess(cmd: List[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
+        from ..utils.async_helpers import run_blocking_io
+
+        # Offload the ffmpeg/ffprobe wait (to_thread on a command portal) so
+        # the worker loop keeps running during media derivation.
+        return run_blocking_io(
+            subprocess.run,
             cmd,
             capture_output=True,
             text=True,
@@ -433,8 +446,6 @@ def _transcribe_openai_api(wav_path: str, config: Config) -> List[TranscriptSegm
     to an empty transcript with a structured log, never a derivation failure.
     """
 
-    import requests
-
     api_key = str(getattr(config, "openai_api_key", "") or "") or os.getenv("OPENAI_API_KEY", "")
     if not api_key:
         logger.warning("video_transcription_skipped", reason="openai_api_key_missing")
@@ -479,14 +490,15 @@ def _transcribe_openai_api(wav_path: str, config: Config) -> List[TranscriptSegm
                 form["response_format"] = "verbose_json" if verbose else "json"
             try:
                 with open(chunk_path, "rb") as handle:
-                    response = requests.post(
+                    response = portal_request(
+                        "POST",
                         f"{base_url}/audio/transcriptions",
                         headers={"Authorization": f"Bearer {api_key}"},
                         data=form,
                         files={"file": (os.path.basename(chunk_path), handle, "audio/wav")},
                         timeout=_OPENAI_API_TIMEOUT_SECONDS,
                     )
-            except requests.RequestException as exc:
+            except httpx.HTTPError as exc:
                 logger.warning(
                     "video_transcription_failed",
                     backend="openai_api",

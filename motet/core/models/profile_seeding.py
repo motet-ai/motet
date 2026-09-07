@@ -23,7 +23,7 @@ Usage:
     # API process (async)
     await seed_model_profiles_if_configured(cfg)
 
-    # Celery worker process (sync)
+    # Taskiq worker process (sync)
     seed_model_profiles_if_configured_sync(cfg)
 
 Notes:
@@ -144,7 +144,7 @@ async def seed_model_profiles_if_configured(cfg: Config) -> Dict[str, Any]:
 
 def seed_model_profiles_if_configured_sync(cfg: Config) -> Dict[str, Any]:
     """
-    Synchronous version for Celery workers.
+    Synchronous version for Taskiq workers.
     """
     if not bool(getattr(cfg, "seed_model_profiles_on_startup", False)):
         return {"status": "skipped", "reason": "seed_model_profiles_on_startup=false"}

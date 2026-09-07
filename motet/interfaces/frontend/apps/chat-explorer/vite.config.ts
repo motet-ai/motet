@@ -38,7 +38,10 @@ export default defineConfig({
       'vite-dev',
       'vite-builder-chat',
     ],
-    hmr: false, // Disable HMR to prevent refresh loop when proxy WebSocket fails
+    // Browser talks to the published vite-dev port, not the FastAPI WS proxy.
+    hmr: {
+      clientPort: 5173,
+    },
     proxy: {
       "/api": {
         target: process.env.VITE_API_TARGET || "http://localhost:8000",

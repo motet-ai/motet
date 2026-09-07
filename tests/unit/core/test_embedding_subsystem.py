@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-03
 
 Description:
     Unit tests for the ADR-0107 embedding subsystem package layout, topology
@@ -188,6 +188,38 @@ def test_http_embedding_client_get_requests_do_not_send_json_body() -> None:
     assert fake_http.calls == [
         ("get", "/model_info", {"params": {"model": "test-model"}})
     ]
+
+
+def test_http_embedding_client_uses_portal_request_without_injected_client(monkeypatch) -> None:
+    """Production embed path awaits via portal_request, not a pooled httpx.Client."""
+
+    from motet.core.tools.portal_http import PortalResponse
+
+    seen: dict[str, object] = {}
+
+    def _fake_portal(method: str, url: str, **kwargs: object) -> PortalResponse:
+        seen["method"] = method
+        seen["url"] = url
+        seen["json"] = kwargs.get("json")
+        return PortalResponse(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            text='{"embedding": [0.5, 1.5], "model": "test-model", "dimension": 2}',
+        )
+
+    monkeypatch.setattr(
+        "motet.core.tools.portal_http.portal_request",
+        _fake_portal,
+    )
+    client = HttpEmbeddingServiceClient(
+        endpoint="http://embedding-server:8091",
+        default_model="test-model",
+    )
+
+    assert client.embed("hello") == [0.5, 1.5]
+    assert seen["method"] == "POST"
+    assert seen["url"] == "http://embedding-server:8091/embed/text"
+    assert seen["json"] == {"text": "hello", "model": "test-model"}
 
 
 def test_http_embedding_client_opens_circuit_after_failures(monkeypatch) -> None:

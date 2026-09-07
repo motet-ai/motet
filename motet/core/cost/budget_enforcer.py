@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Budget enforcement for tenant-level cost control.
@@ -49,7 +49,9 @@ Notes:
     - Budget configs are stored in Redis with configurable limits
     - Daily/monthly limits are enforced independently
     - Alert thresholds trigger warnings before blocking
-    - Uses get_sync_redis_client() for all Redis operations (AGENTS.md)
+    - Redis reads/writes on the inference path go through the portal-aware
+      client facade (get_portal_redis_client): async client on a command
+      portal, sync client off-portal
 """
 
 from __future__ import annotations
@@ -60,7 +62,11 @@ from typing import Any, Dict, Optional, cast
 import structlog
 
 from ..types import LLMUsage
-from ..distributed.redis_manager import get_sync_redis_client
+from ..distributed.redis_manager import (
+    PortalRedisClient,
+    get_portal_redis_client,
+    get_sync_redis_client,
+)
 from ..distributed.tenant_keys import hgetall_first, tenant_key, write_key
 from .cost_calculator import get_cost_calculator
 
@@ -114,7 +120,13 @@ class BudgetEnforcer:
         """
         self.client_id = client_id
         self.cost_calculator = get_cost_calculator()
-    
+
+    def _portal_client(self) -> PortalRedisClient:
+        """Portal-aware Redis client pinned to this service's sync client."""
+        return get_portal_redis_client(
+            self.client_id, sync_client=get_sync_redis_client(self.client_id)
+        )
+
     def check_budget(
         self,
         tenant_id: str,
@@ -264,40 +276,43 @@ class BudgetEnforcer:
             date_key = now.strftime("%Y-%m-%d")
             month_key = now.strftime("%Y-%m")
             
-            redis = get_sync_redis_client(self.client_id)
+            redis = self._portal_client()
             # Sanitize principal_id for Redis hash field (no colons)
             principal_field = (principal_id or "anonymous").replace(":", "_") or "anonymous"
             
-            pipe = redis.pipeline()
-            
-            # Update daily usage in Redis (tenant-level)
             daily_key = write_key(redis, tenant_id, f"budget:usage:daily:{tenant_id}:{date_key}")
+            daily_by_principal_key = write_key(
+                redis, tenant_id, f"budget:usage:daily:{tenant_id}:{date_key}:by_principal"
+            )
+            monthly_key = write_key(redis, tenant_id, f"budget:usage:monthly:{tenant_id}:{month_key}")
+            monthly_by_principal_key = write_key(
+                redis, tenant_id, f"budget:usage:monthly:{tenant_id}:{month_key}:by_principal"
+            )
+
+            # One pipeline, portal-aware so the post-inference rollup never
+            # blocks the Taskiq loop.
+            pipe = redis.pipeline()
+
+            # Update daily usage in Redis (tenant-level)
             pipe.hincrbyfloat(daily_key, "cost_usd", cost_usd)
             pipe.hincrby(daily_key, "requests", 1)
             pipe.hincrby(daily_key, "tokens", usage.total_tokens or 0)
             pipe.expire(daily_key, 86400 * 7)  # Keep 7 days
-            
+
             # Per-principal daily usage (cost by principal who called the model)
-            daily_by_principal_key = write_key(
-                redis, tenant_id, f"budget:usage:daily:{tenant_id}:{date_key}:by_principal"
-            )
             pipe.hincrbyfloat(daily_by_principal_key, principal_field, cost_usd)
             pipe.expire(daily_by_principal_key, 86400 * 7)
-            
+
             # Update monthly usage (tenant-level)
-            monthly_key = write_key(redis, tenant_id, f"budget:usage:monthly:{tenant_id}:{month_key}")
             pipe.hincrbyfloat(monthly_key, "cost_usd", cost_usd)
             pipe.hincrby(monthly_key, "requests", 1)
             pipe.hincrby(monthly_key, "tokens", usage.total_tokens or 0)
             pipe.expire(monthly_key, 86400 * 90)  # Keep 90 days
-            
+
             # Per-principal monthly usage
-            monthly_by_principal_key = write_key(
-                redis, tenant_id, f"budget:usage:monthly:{tenant_id}:{month_key}:by_principal"
-            )
             pipe.hincrbyfloat(monthly_by_principal_key, principal_field, cost_usd)
             pipe.expire(monthly_by_principal_key, 86400 * 90)
-            
+
             pipe.execute()
             
             logger.debug(
@@ -347,15 +362,19 @@ class BudgetEnforcer:
             
             month_key = date_key[:7]  # YYYY-MM
             
-            redis = get_sync_redis_client(self.client_id)
-            
+            redis = self._portal_client()
+
             # Get daily usage
             daily_key = f"budget:usage:daily:{tenant_id}:{date_key}"
-            daily_data = cast(Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, daily_key)))
+            daily_data = cast(
+                Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, daily_key))
+            )
             
             # Get monthly usage
             monthly_key = f"budget:usage:monthly:{tenant_id}:{month_key}"
-            monthly_data = cast(Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, monthly_key)))
+            monthly_data = cast(
+                Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, monthly_key))
+            )
             
             # Get budget config
             budget_config = self._get_budget_config(tenant_id)
@@ -441,9 +460,11 @@ class BudgetEnforcer:
     def _get_budget_config(self, tenant_id: str) -> Optional[Dict[str, Any]]:
         """Get budget configuration for a tenant."""
         try:
-            redis = get_sync_redis_client(self.client_id)
             key = f"budget:config:{tenant_id}"
-            data = cast(Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, key)))
+            data = cast(
+                Dict[str, str],
+                hgetall_first(self._portal_client(), tenant_key(tenant_id, key)),
+            )
             
             if not data:
                 return None
@@ -473,8 +494,8 @@ class BudgetEnforcer:
             date_key = now.strftime("%Y-%m-%d")
             month_key = now.strftime("%Y-%m")
             
-            redis = get_sync_redis_client(self.client_id)
-            
+            redis = self._portal_client()
+
             # Get daily and monthly usage
             daily_key = f"budget:usage:daily:{tenant_id}:{date_key}"
             monthly_key = f"budget:usage:monthly:{tenant_id}:{month_key}"

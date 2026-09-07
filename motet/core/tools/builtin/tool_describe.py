@@ -55,7 +55,7 @@ class ToolDescribeParams(BaseModel):
 
 
 def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
-    """Describe a specific tool (synchronous for Celery workers - ADR-0033)."""
+    """Describe a specific tool (synchronous for Taskiq workers)."""
     try:
         p = ToolDescribeParams(**(params or {}))
     except Exception as exc:

@@ -3,7 +3,7 @@ Unit tests for the decorator-based command pattern (ADR-0030).
 
 Tests cover:
 - @distributed_command decorator functionality
-- MotetContext API (call, gather, dispatch, map)
+- MotetContext API (_call / _gather / _map transport; do / join / apply / dispatch)
 - Command registration and discovery
 - Error handling and validation
 - Context propagation
@@ -20,6 +20,7 @@ from motet.core.commands.decorator import (
     MotetMemoryHelper,
     DecoratedCommandConfig
 )
+from motet.core.commands.motet_context import MotetVaultHelper
 from motet.core.commands.base_command_data import BaseCommandData
 from motet.core.commands.distributed import DistributedCommand
 from motet.core.commands.command_type_registry import (
@@ -220,7 +221,7 @@ class TestMotetContextCall:
             assert result["data"]["result"] == "Processed: direct"
     
     def test_call_propagates_context(self):
-        """Test that call() propagates task_id and parent_command_id."""
+        """Test that _call() propagates task_id and parent_command_id."""
         motet = MotetContext(
             task_id="test-task-789",
             command_id="test-cmd-parent",
@@ -248,7 +249,7 @@ class TestMotetContextCall:
             assert cmd.distributed_context.conversation_id == "test-conv-123"
     
     def test_call_with_class_based_command(self):
-        """Test that call() works with regular DistributedCommand classes (e.g. ScheduleCommand)."""
+        """Test that _call() works with regular DistributedCommand classes (e.g. ScheduleCommand)."""
         from motet.core.commands.builtin.schedule import ScheduleCommand
         from motet.core.commands.command_data_classes import ScheduleData
         
@@ -294,7 +295,7 @@ class TestMotetContextCall:
             assert cmd.data.target_command_type == "simple_command"
     
     def test_call_with_invalid_input(self):
-        """Test that call() raises error for invalid input."""
+        """Test that _call() raises error for invalid input."""
         motet = MotetContext(
             task_id="test-123",
             command_id="cmd-456",
@@ -309,7 +310,7 @@ class TestMotetContextCall:
             motet._call(regular_function, data={})
     
     def test_call_propagates_context_for_class_based_command(self):
-        """Test that call() propagates context correctly for class-based commands."""
+        """Test that _call() propagates context correctly for class-based commands."""
         motet = MotetContext(
             task_id="test-task-123",
             command_id="parent-cmd-456",
@@ -337,7 +338,7 @@ class TestMotetContextCall:
             assert command.distributed_context.conversation_id == "conv-789"
     
     def test_call_raises_on_invalid_command(self):
-        """Test that call() raises error for non-decorated function."""
+        """Test that _call() raises error for non-decorated function."""
         motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
         
         def not_decorated():
@@ -347,7 +348,7 @@ class TestMotetContextCall:
             motet._call(not_decorated, data={})
     
     def test_call_raises_on_execution_failure(self):
-        """Test that call() propagates execution failures as exceptions."""
+        """Test that _call() propagates execution failures as exceptions."""
         motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
         
         with patch('motet.core.workers.invoker_context.get_distributed_invoker') as mock_get_invoker:
@@ -361,7 +362,7 @@ class TestMotetContextCall:
                 motet._call(simple_command, data={"value": "test"})
     
     def test_call_returns_error_response(self):
-        """Test that call() returns error responses (not raises)."""
+        """Test that _call() returns error responses (not raises)."""
         motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
         
         with patch('motet.core.workers.invoker_context.get_distributed_invoker') as mock_get_invoker:
@@ -389,7 +390,7 @@ class TestMotetContextCall:
 
 
 class TestMotetContextGather:
-    """Test MotetContext.gather() method."""
+    """Test MotetContext._gather() transport method."""
     
     def test_gather_with_command_instances(self):
         """Test gather with pre-created command instances."""
@@ -747,7 +748,7 @@ class TestMotetContextDispatch:
 
 
 class TestMotetContextMap:
-    """Test MotetContext.map() method."""
+    """Test MotetContext._map() transport method."""
     
     def test_map_applies_command_to_multiple_inputs(self):
         """Test that map applies the same command to multiple inputs."""
@@ -1066,7 +1067,7 @@ class TestMotetContextResourceAccess:
         assert motet.tools.count == 5
     
     def test_vault_property(self):
-        """Test that vault property returns vault from command."""
+        """Test that vault property wraps the command vault client."""
         mock_command = Mock()
         mock_vault = Mock()
         mock_vault.name = "test_vault"
@@ -1079,8 +1080,9 @@ class TestMotetContextResourceAccess:
         )
         
         vault = motet.vault
-        assert vault == mock_vault
-        assert vault.name == "test_vault"
+        assert isinstance(vault, MotetVaultHelper)
+        assert vault._client is mock_vault
+        assert vault._client.name == "test_vault"
         assert mock_command.get_vault_client.call_count >= 1
     
     def test_vault_property_no_command(self):
@@ -1292,7 +1294,10 @@ class TestMotetContextIntegration:
         assert motet.tenant_id == "tenant-abc"
         assert motet.principal_id == "user-xyz"
         assert motet.metadata == {"key": "value"}
-        assert motet.redis == mock_redis
+        # redis is wrapped in the portal-aware facade pinned to the injected client
+        from motet.core.distributed.redis_manager import PortalRedisClient
+        assert isinstance(motet.redis, PortalRedisClient)
+        assert motet.redis._sync_client is mock_redis
         assert isinstance(motet.memory, MotetMemoryHelper) and motet._worker_context.get("memory_manager") is mock_memory
         assert isinstance(motet.tools, MotetToolsHelper) and motet.tools._registry is mock_tools
         assert motet.event_bus == mock_event_bus

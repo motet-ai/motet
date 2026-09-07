@@ -464,7 +464,7 @@ def sensitive_operation(data: SensitiveData, motet: MotetContext):
 api_key = "sk-abc123"
 
 # ✅ Tenant and principal come from the command context
-api_key = motet.vault.get_api_key("openai", motet.distributed_context)
+api_key = motet.vault.get_api_key("openai")
 ```
 
 ## Encryption at Rest
@@ -768,22 +768,19 @@ from motet.core.security.vault_service import CredentialType
 
 @motet.command()
 def use_provider_key(data: MyData, motet: MotetContext) -> Dict[str, Any]:
-    context = motet.distributed_context
-
     # Store credential (encrypted at rest, scoped to this tenant/principal)
     motet.vault.store_credential(
         credential_key="openai_api_key",
         credential_data={"api_key": "sk-secret-xyz"},
-        context=context,
         credential_type=CredentialType.API_KEY,
     )
 
     # Retrieve credential (decrypted on read); returns None when absent
-    credential = motet.vault.get_credential("openai_api_key", context)
+    credential = motet.vault.get_credential("openai_api_key")
     api_key = (credential or {}).get("api_key")
 
     # Convenience for the common provider-key case
-    api_key = motet.vault.get_api_key("openai", context)
+    api_key = motet.vault.get_api_key("openai")
 
     return {"has_key": bool(api_key)}
 ```
@@ -824,7 +821,7 @@ environment variable at deploy time.
 # ✅ CORRECT: Use environment variables or the vault
 api_key = os.getenv("OPENAI_API_KEY")
 # OR, inside a command, via the context helper
-api_key = motet.vault.get_api_key("openai", motet.distributed_context)
+api_key = motet.vault.get_api_key("openai")
 
 # ❌ WRONG: Hardcoded secret
 api_key = "sk-secret-xyz"  # NEVER DO THIS!

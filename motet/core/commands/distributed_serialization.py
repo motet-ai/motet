@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-19
+Last Modified: 2026-09-04
 
 Description:
     Serialization / Redis transport mixin for DistributedCommand (issue #158).
@@ -81,7 +81,7 @@ class DistributedCommandSerializationMixin:
 
     def serialize_for_transport(self) -> str:
         """
-        Serialize command for transport via Celery (synchronous version).
+        Serialize command for transport via Taskiq (synchronous version).
         
         Returns:
             JSON string representation of the command
@@ -123,6 +123,10 @@ class DistributedCommandSerializationMixin:
             "required_capabilities": [
                 cap.value for cap in getattr(self.distributed_context, "required_capabilities", set())
             ],
+            "on_loop": bool(getattr(self.distributed_context, "on_loop", False)),
+            "resumable": bool(getattr(self.distributed_context, "resumable", False)),
+            "resume_epoch": int(getattr(self.distributed_context, "resume_epoch", 0) or 0),
+            "continuation_parent_id": getattr(self.distributed_context, "continuation_parent_id", None),
             "created_at": getattr(self.distributed_context, "created_at", None),
             "status": self.status.value if hasattr(self.status, "value") else str(self.status),
         }
@@ -526,6 +530,10 @@ class DistributedCommandSerializationMixin:
                 "required_capabilities": [
                     cap.value for cap in getattr(self.distributed_context, "required_capabilities", set())
                 ],
+                "on_loop": bool(getattr(self.distributed_context, "on_loop", False)),
+                "resumable": bool(getattr(self.distributed_context, "resumable", False)),
+                "resume_epoch": int(getattr(self.distributed_context, "resume_epoch", 0) or 0),
+                "continuation_parent_id": getattr(self.distributed_context, "continuation_parent_id", None),
                 "created_at": getattr(self.distributed_context, "created_at", None),
                 "status": self.status.value if hasattr(self.status, "value") else str(self.status),
             },
@@ -658,7 +666,7 @@ class DistributedCommandSerializationMixin:
             # Get Redis command data manager
             redis_manager = get_redis_command_data_manager()
             
-            # Use the sync version for Celery workers
+            # Use the sync version for Taskiq workers
             # tenant_id will be extracted from encrypted blob if not provided (handled in retrieve_command_data)
             command_data = redis_manager.retrieve_command_data(redis_key, tenant_id=tenant_id, motet_id=motet_id)
             
@@ -777,6 +785,10 @@ class DistributedCommandSerializationMixin:
             "avoid_worker_ids": data.get("avoid_worker_ids", []) or [],
             "schedule_name": data.get("schedule_name"),
             "required_capabilities": data.get("required_capabilities", []) or [],
+            "on_loop": bool(data.get("on_loop", False)),
+            "resumable": bool(data.get("resumable", False)),
+            "resume_epoch": int(data.get("resume_epoch", 0) or 0),
+            "continuation_parent_id": data.get("continuation_parent_id"),
         }
 
 
@@ -973,7 +985,7 @@ class DistributedCommandSerializationMixin:
         it's stored inline or in Redis.
         
         Args:
-            task_result: The task result dictionary from Celery
+            task_result: The task result dictionary from the worker
             
         Returns:
             The full command result
@@ -1131,12 +1143,12 @@ class DistributedCommandSerializationMixin:
         to automatically retrieve the full result from Redis if needed.
         
         Args:
-            task_result: The task result dictionary from Celery
+            task_result: The task result dictionary from the worker
             
         Returns:
             The task result with the full result data (rehydrated from Redis if needed)
         """
-        # ADR-0029: Accept both "success" (event format) and "completed" (legacy Celery format)
+        # Accept both "success" (event format) and "completed" (command envelope format)
         status = task_result.get("status") if task_result else None
         if not task_result or status not in ("completed", "success"):
             return task_result

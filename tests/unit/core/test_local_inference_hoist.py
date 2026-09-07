@@ -5,10 +5,10 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-04
+Last Modified: 2026-09-02
 
 Description:
-    Unit tests pinning the ADR-0105 hoist of LocalInferenceManager out of the Celery
+    Unit tests pinning the hoist of LocalInferenceManager out of the Taskiq
     worker lifecycle. The architectural contract under test:
 
       1. Client and manager address Redis Streams by a shared ``manager_id`` (the
@@ -17,7 +17,7 @@ Description:
       2. ``worker_id`` is observability-only: it rides in the request body but is not part
          of the bus address.
       3. The per-worker subprocess spawn path is deleted — there is no
-         ``worker_local_inference_startup`` module and no celery worker_ready handler that
+         ``worker_local_inference_startup`` module and no worker-ready handler that
          spawns the manager.
 
 Dependencies:
@@ -65,7 +65,7 @@ class _FakeRedis:
 @pytest.fixture
 def client_module(monkeypatch):
     monkeypatch.setenv("MOTET_LOCAL_INFERENCE_MANAGER_ID", "mgr-test-7")
-    monkeypatch.setenv("CELERY_WORKER_ID", "worker-xyz")
+    monkeypatch.setenv("MOTET_WORKER_ID", "worker-xyz")
     # Reimport not required (env read at __init__), but be explicit about isolation.
     from motet.core.models.local import inference_client
     return inference_client
@@ -118,13 +118,13 @@ def test_manager_listens_on_same_manager_id_as_client(monkeypatch):
 
 def test_manager_id_defaults_independently_of_worker_id(monkeypatch):
     monkeypatch.delenv("MOTET_LOCAL_INFERENCE_MANAGER_ID", raising=False)
-    monkeypatch.setenv("CELERY_WORKER_ID", "celery-1")
+    monkeypatch.setenv("MOTET_WORKER_ID", "worker-1")
     from motet.core.models.local.inference_manager import LocalInferenceManager
 
     manager = LocalInferenceManager()
     assert manager.manager_id == "local-inference-default"
-    # worker_id falls back to CELERY_WORKER_ID for status attribution only.
-    assert manager.worker_id == "celery-1"
+    # worker_id falls back to MOTET_WORKER_ID for status attribution only.
+    assert manager.worker_id == "worker-1"
 
 
 def test_in_worker_spawn_path_is_deleted():
@@ -133,10 +133,16 @@ def test_in_worker_spawn_path_is_deleted():
         importlib.import_module("motet.core.distributed.worker_local_inference_startup")
 
 
-def test_celery_app_has_no_local_inference_spawn_handler():
-    """The worker_ready handler that spawned the manager subprocess is removed."""
-    celery_app = importlib.import_module("motet.core.workers.celery_app")
-    assert not hasattr(celery_app, "start_local_inference_manager_in_parent_process")
+def test_celery_app_module_is_removed():
+    """Command transport no longer ships a Celery app module."""
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("motet.core.workers.celery_app")
+
+
+def test_worker_boot_has_no_local_inference_spawn_handler():
+    """Worker boot does not spawn a per-worker local-inference manager."""
+    boot = importlib.import_module("motet.core.workers.worker_boot")
+    assert not hasattr(boot, "start_local_inference_manager_in_parent_process")
 
 
 def test_reasoning_submodule_import_does_not_eager_load_manager():

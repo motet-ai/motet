@@ -5,16 +5,19 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-25
+ * Last Modified: 2026-09-05
  *
  * Description:
  *     Calls POST /api/v1/tasks/{task_id}/cancel from the Manage Tasks views.
+ *     Suspended resumable commands are still live and stay cancellable.
  */
 
 import { getAuthHeaders } from "../api/http";
 
 export function taskStatusIsCancellable(status: string | undefined): boolean {
-  return ["running", "executing", "pending"].includes(String(status || "").toLowerCase());
+  return ["running", "executing", "pending", "suspended"].includes(
+    String(status || "").toLowerCase()
+  );
 }
 
 export async function cancelLiveTask(taskId: string, reason?: string): Promise<void> {

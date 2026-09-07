@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-02
 
 Description:
     Comprehensive command data classes for the Motet distributed framework.
@@ -98,7 +98,7 @@ SCHEDULE_CONTEXT_KEYS: tuple = (
 # Artifact RAG authorization keys from chat / workflow agent_turn context.
 # Must live in distributed_context.metadata so core.search_artifacts
 # (_authorized_scope) and RagContextProvider can honor broader scopes
-# (ADR-0122 Phase 7). Not needed on the runtime stack attrs used by
+# (ADR-0122 Phase 7). Not needed in get_tool_execution_context() used by
 # schedule_command — keep separate from SCHEDULE_CONTEXT_KEYS.
 ARTIFACT_RAG_CONTEXT_KEYS: tuple = (
     "allow_broader_artifact_rag_scope",
@@ -504,6 +504,15 @@ class MemoryStoreData(BaseCommandData):
             "semantic recall. If None, determined by memory-type "
             "heuristics (e.g. 'summary' always indexes, 'assistant_response' "
             "checks config)."
+        ),
+    )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional conversation to file this item under. Use when a parent "
+            "command writes a spawn-child transcript. Metadata conversation_id "
+            "is ignored; this field is the trusted override and is honored "
+            "only for the current conversation or a recorded child of it."
         ),
     )
 
@@ -1434,12 +1443,10 @@ class ScheduleData(BaseModel):
 # Concurrency Commands (ADR-0023)
 class GatherCommandData(BaseCommandData):
     """
-    Data payload for parallel command execution using Celery group.
-    
-    GatherCommand (formerly GroupCommand) executes multiple commands in parallel across 
+    Data payload for parallel command execution.
+
+    GatherCommand executes multiple commands in parallel across
     distributed workers, aggregating results based on the specified strategy.
-    
-    Celery Concurrency Command Wrappers
     """
     commands: List[str] = Field(
         default_factory=list,
@@ -1466,7 +1473,6 @@ class DispatchCommandData(BaseCommandData):
     DispatchCommand dispatches multiple commands to workers without waiting for results.
     Useful for background tasks, bulk operations, or when results aren't needed.
     
-    Celery Concurrency Command Wrappers
     """
     commands: List[str] = Field(
         default_factory=list,
@@ -1484,8 +1490,6 @@ class MapCommandData(BaseCommandData):
     
     MapCommand applies the same command template to multiple input sets,
     similar to Python's map function but distributed across workers.
-    
-    Celery Concurrency Command Wrappers
     """
     command_type: str = Field(
         ...,

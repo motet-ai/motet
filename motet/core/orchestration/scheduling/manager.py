@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-03
 
 Description:
     Comprehensive scheduled command manager for the Motet distributed framework.
@@ -344,11 +344,18 @@ class ScheduledCommandManager:
             return None
     
     def get_schedules_ready_for_execution(self) -> List[ScheduleMetadata]:
-        """Get schedules that are ready for execution"""
+        """Get schedules that are ready for execution.
+
+        The scan reads schedules without decrypting their sensitive envelope
+        (readiness only needs plaintext status and timestamp fields), then
+        re-fetches the few schedules that are actually due with full
+        decryption so callers get complete objects safe to execute and
+        persist. This keeps the recurring beat cheap when nothing is due.
+        """
         try:
-            # Get all active schedules
+            # Get all active schedules without per-schedule envelope decryption
             filters = ScheduleFilter(status=ScheduleStatus.ACTIVE)
-            schedules = self.storage.list_schedules(filters)
+            schedules = self.storage.list_schedules(filters, decrypt_sensitive=False)
             
             # Filter for schedules ready to execute
             ready_schedules = []
@@ -362,8 +369,14 @@ class ScheduledCommandManager:
                 if next_exec and next_exec.tzinfo is None:
                     next_exec = next_exec.replace(tzinfo=timezone.utc)
                 
-                if schedule.should_execute() and next_exec and next_exec <= now:
-                    ready_schedules.append(schedule)
+                if not (schedule.should_execute() and next_exec and next_exec <= now):
+                    continue
+                
+                # Due: re-fetch with decryption so metadata/condition_expression
+                # are populated for execution and safe re-persistence.
+                full_schedule = self.storage.retrieve_schedule(schedule.schedule_id)
+                if full_schedule and full_schedule.should_execute():
+                    ready_schedules.append(full_schedule)
             
             return ready_schedules
             

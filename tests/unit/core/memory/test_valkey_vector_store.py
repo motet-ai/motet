@@ -11,6 +11,9 @@ from motet.core.memory.valkey_vector_store import (
     ValkeyVectorStore,
     _build_identity_filter,
     _escape_tag_query_value,
+    _extract_index_prefixes,
+    _index_prefix_matches,
+    _normalize_search_prefix,
     _tag_field_value_from_list,
     _tags_list_from_field,
 )
@@ -436,3 +439,107 @@ def test_query_handles_none_values_in_identity_fields(valkey_store_minimal: Valk
     assert item.principal_id is None
     assert item.motet_id is None
     assert item.conversation_id is None
+
+
+def test_extract_index_prefixes_nested_and_bytes() -> None:
+    assert _extract_index_prefixes(None) == []
+    assert _extract_index_prefixes(["prefixes", "memvec:"]) == ["memvec:"]
+    info = [
+        "index_definition",
+        ["key_type", "HASH", "prefixes", ["motet-global:imf:memvec:"]],
+    ]
+    assert _extract_index_prefixes(info) == ["motet-global:imf:memvec:"]
+    assert _extract_index_prefixes([b"prefixes", [b"memvec:"]]) == ["memvec:"]
+    assert _normalize_search_prefix("memvec") == "memvec:"
+    assert _index_prefix_matches(["prefixes", "memvec:"], "memvec")
+    assert not _index_prefix_matches(["prefixes", "imf:memvec:"], "memvec:")
+
+
+def test_ensure_tenant_index_recreates_stale_prefix(
+    valkey_store_minimal: ValkeyVectorStore,
+) -> None:
+    store = valkey_store_minimal
+    expected = store._tenant_hash_prefix("motet-global")
+    stale = "motet-global:imf:memvec:"
+    calls: list[tuple[object, ...]] = []
+
+    def _execute(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        if args and args[0] in ("FT.INFO", b"FT.INFO"):
+            return ["index_definition", ["key_type", "HASH", "prefixes", [stale]]]
+        return b"OK"
+
+    store._redis.execute_command.side_effect = _execute
+    store._ensure_tenant_index("motet-global")
+
+    cmds = [args[0] for args in calls]
+    assert "FT.DROPINDEX" in cmds
+    assert "FT.CREATE" in cmds
+    create = next(args for args in calls if args[0] == "FT.CREATE")
+    assert expected in create
+
+
+def test_ensure_tenant_index_keeps_matching_prefix(
+    valkey_store_minimal: ValkeyVectorStore,
+) -> None:
+    store = valkey_store_minimal
+    expected = store._tenant_hash_prefix("demo-org")
+    calls: list[tuple[object, ...]] = []
+
+    def _execute(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        if args and args[0] in ("FT.INFO", b"FT.INFO"):
+            return ["index_definition", ["prefixes", [expected.rstrip(":")]]]
+        return b"OK"
+
+    store._redis.execute_command.side_effect = _execute
+    store._ensure_tenant_index("demo-org")
+
+    cmds = [args[0] for args in calls]
+    assert cmds == ["FT.INFO"]
+
+
+def test_ensure_index_recreates_stale_global_prefix(
+    valkey_store_minimal: ValkeyVectorStore,
+) -> None:
+    store = valkey_store_minimal
+    calls: list[tuple[object, ...]] = []
+
+    def _execute(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        if args and args[0] in ("FT.INFO", b"FT.INFO"):
+            return ["prefixes", "imf:memvec:"]
+        return b"OK"
+
+    store._redis.execute_command.side_effect = _execute
+    store._ensure_index()
+
+    cmds = [args[0] for args in calls]
+    assert "FT.DROPINDEX" in cmds
+    assert "FT.CREATE" in cmds
+    create = next(args for args in calls if args[0] == "FT.CREATE")
+    assert store._key_prefix in create
+
+
+def test_query_repairs_stale_tenant_prefix_before_search(
+    valkey_store_minimal: ValkeyVectorStore,
+) -> None:
+    store = valkey_store_minimal
+    store._embed_text = lambda _text: [0.0] * 384  # type: ignore[assignment]
+    calls: list[str] = []
+
+    def _execute(*args: object, **kwargs: object) -> object:
+        calls.append(str(args[0]))
+        if args and args[0] in ("FT.INFO", b"FT.INFO"):
+            index_name = str(args[1])
+            if "motet-global" in index_name:
+                return ["prefixes", ["motet-global:imf:memvec:"]]
+            return ["prefixes", [store._key_prefix]]
+        if args and args[0] in ("FT.SEARCH", b"FT.SEARCH"):
+            return []
+        return b"OK"
+
+    store._redis.execute_command.side_effect = _execute
+    assert store.query("hello", top_k=1, tenant_id="motet-global") == []
+    assert "FT.DROPINDEX" in calls
+    assert "FT.SEARCH" in calls

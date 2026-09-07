@@ -4,22 +4,26 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-08-31
  *
  * Description:
  *     Tenant-scoped artifact listing with derived-text chunk indexing status and reindex.
- *     Supports multi-select checkboxes with bulk delete and bulk reindex of selected artifacts.
+ *     Supports contains search, semantic chunk search, multi-select checkboxes,
+ *     bulk delete, and bulk reindex of selected artifacts.
  */
 import { useEffect, useState, type Key } from "react";
-import { Typography, Card, Table, Tag, Space, Alert, Descriptions, Statistic, Button, Popconfirm, Tooltip, theme, Switch, Checkbox } from "antd";
+import { Typography, Card, Table, Tag, Space, Alert, Descriptions, Statistic, Button, Popconfirm, Tooltip, theme, Switch, Checkbox, Input, Radio } from "antd";
 import { message } from "../antdApp";
-import { FileOutlined, DownloadOutlined, EyeOutlined, DeleteOutlined, PictureOutlined, FileTextOutlined, FileUnknownOutlined, ReloadOutlined } from "@ant-design/icons";
+import { FileOutlined, DownloadOutlined, EyeOutlined, DeleteOutlined, PictureOutlined, FileTextOutlined, FileUnknownOutlined, ReloadOutlined, SearchOutlined, InfoCircleOutlined } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
 import { applyScopeParams, scopedUrl } from "../api/scope";
 import type { Scope } from "../hooks/useScope";
 
 const { Title, Text } = Typography;
+const { Search } = Input;
+
+type SearchMode = "contains" | "semantic";
 
 interface ArtifactsPageProps {
   scope: Scope;
@@ -38,6 +42,39 @@ interface ArtifactMetadata {
   principal_id?: string;
   motet_id?: string;
   metadata?: Record<string, any>;
+  search_score?: number;
+  search_snippet?: string;
+}
+
+interface ArtifactSearchChunk {
+  source_artifact_id: string;
+  derived_artifact_id?: string;
+  filename?: string;
+  content_text: string;
+  similarity: number;
+  hybrid_score: number;
+  lexical_score?: number;
+  chunk_index?: number;
+}
+
+interface ArtifactSearchHit {
+  artifact_id: string;
+  artifact?: ArtifactMetadata;
+  filename?: string;
+  score: number;
+  snippet: string;
+  chunk_count: number;
+  chunks: ArtifactSearchChunk[];
+}
+
+interface ArtifactSearchResponse {
+  items: ArtifactSearchHit[];
+  query: string;
+  scope: string;
+  skipped: boolean;
+  reason?: string;
+  chunk_count: number;
+  hybrid_enabled?: boolean;
 }
 
 interface ArtifactsResponse {
@@ -67,13 +104,77 @@ interface ArtifactReindexResponse {
   error?: string;
 }
 
-async function fetchArtifacts(scope: Scope, kind?: string): Promise<ArtifactsResponse> {
+async function parseApiError(response: Response): Promise<string> {
+  try {
+    const body = await response.json();
+    if (typeof body?.detail === "string") return body.detail;
+    if (typeof body?.error === "string") return body.error;
+    return JSON.stringify(body?.detail ?? body);
+  } catch {
+    return `${response.status} ${response.statusText}`;
+  }
+}
+
+async function fetchArtifacts(
+  scope: Scope,
+  filters: { kind?: string; q?: string; conversation_id?: string } = {},
+): Promise<ArtifactsResponse> {
   const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl("/api/v1/artifacts", scope, { limit: 100, kind }), { headers });
+  const response = await fetch(
+    scopedUrl("/api/v1/artifacts", scope, {
+      limit: 100,
+      kind: filters.kind,
+      q: filters.q,
+      conversation_id: filters.conversation_id,
+    }),
+    { headers },
+  );
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    throw new Error(await parseApiError(response));
   }
   return response.json();
+}
+
+function hitToRow(hit: ArtifactSearchHit): ArtifactMetadata {
+  const base = hit.artifact ?? {
+    id: hit.artifact_id,
+    kind: "unknown",
+    content_type: "application/octet-stream",
+    bytes: 0,
+    checksum_sha256: "",
+    created_at: 0,
+    metadata: hit.filename ? { filename: hit.filename } : {},
+  };
+  return {
+    ...base,
+    search_score: hit.score,
+    search_snippet: hit.snippet,
+  };
+}
+
+async function searchArtifactsSemantic(
+  scope: Scope,
+  query: string,
+  conversationId?: string,
+): Promise<ArtifactSearchResponse> {
+  const headers = getAuthHeaders();
+  const response = await fetch(
+    scopedUrl("/api/v1/artifacts/search", scope, {
+      q: query,
+      top_k: 20,
+      conversation_id: conversationId,
+    }),
+    { headers },
+  );
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+  return response.json();
+}
+
+function artifactFilename(record: ArtifactMetadata): string {
+  const name = record.metadata?.filename ?? record.metadata?.original_filename;
+  return typeof name === "string" && name.trim() ? name.trim() : "";
 }
 
 const INDEXING_STATUS_MAX_IDS_PER_REQUEST = 80;
@@ -304,18 +405,35 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
   const [expandedRows, setExpandedRows] = useState<string[]>([]);
   const [kindFilter, setKindFilter] = useState<string | undefined>(undefined);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [committedQuery, setCommittedQuery] = useState("");
+  const [searchMode, setSearchMode] = useState<SearchMode>("contains");
+  const [conversationFilter, setConversationFilter] = useState<string | undefined>();
+  const [semanticItems, setSemanticItems] = useState<ArtifactMetadata[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [semanticSkippedReason, setSemanticSkippedReason] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const { token: themeToken } = theme.useToken();
 
   // Clear selection when scope or kind filter changes.
   useEffect(() => {
     setSelectedRowKeys([]);
+    setSemanticItems(null);
+    setSearchError(null);
+    setSemanticSkippedReason(null);
+    setExpandedRows([]);
   }, [scope.tenantId, scope.motetId, kindFilter]);
   
   const { data, isLoading, error, dataUpdatedAt } = useQuery({
-    queryKey: ["artifacts", scope.tenantId, scope.motetId, kindFilter],
-    queryFn: () => fetchArtifacts(scope, kindFilter),
-    refetchInterval: 2000,
+    queryKey: ["artifacts", scope.tenantId, scope.motetId, kindFilter, searchMode, committedQuery, conversationFilter],
+    queryFn: () =>
+      fetchArtifacts(scope, {
+        kind: kindFilter,
+        q: searchMode === "contains" ? committedQuery.trim() || undefined : undefined,
+        conversation_id: conversationFilter,
+      }),
+    refetchInterval: searchMode === "semantic" && semanticItems ? false : 2000,
   });
 
   const deleteMutation = useMutation({
@@ -351,8 +469,48 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
     },
   });
 
-  const artifacts = data?.items || [];
+  const browseItems = data?.items || [];
+  const showingSemantic = searchMode === "semantic" && semanticItems !== null;
+  const artifacts = showingSemantic
+    ? semanticItems.filter((item) => {
+        if (kindFilter && item.kind !== kindFilter) return false;
+        if (conversationFilter && item.metadata?.conversation_id !== conversationFilter) return false;
+        return true;
+      })
+    : browseItems;
   const artifactIds = artifacts.map((a) => a.id);
+
+  const handleSearch = async (query: string) => {
+    const trimmed = query.trim();
+    setSearchQuery(query);
+    setCommittedQuery(trimmed);
+    setSearchError(null);
+    setSemanticSkippedReason(null);
+    setSelectedRowKeys([]);
+    if (searchMode === "contains") {
+      setSemanticItems(null);
+      return;
+    }
+    if (!trimmed) {
+      setSemanticItems(null);
+      return;
+    }
+    setSearching(true);
+    try {
+      const result = await searchArtifactsSemantic(scope, trimmed, conversationFilter);
+      if (result.skipped) {
+        setSemanticItems([]);
+        setSemanticSkippedReason(result.reason || "artifact RAG is off");
+      } else {
+        setSemanticItems(result.items.map(hitToRow));
+      }
+    } catch (err) {
+      setSemanticItems([]);
+      setSearchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSearching(false);
+    }
+  };
 
   const { data: indexingStatusMap, isPending: indexingStatusPending } = useQuery({
     queryKey: ["artifacts-indexing-status", scope.tenantId, scope.motetId, artifactIds.join("|")],
@@ -501,6 +659,21 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
       ),
     },
     {
+      title: "Filename",
+      key: "filename",
+      width: 160,
+      render: (_: unknown, record: ArtifactMetadata) => {
+        const filename = artifactFilename(record);
+        return filename ? (
+          <Tooltip title={filename}>
+            <Text style={{ fontSize: 11 }}>{filename}</Text>
+          </Tooltip>
+        ) : (
+          <Text type="secondary">—</Text>
+        );
+      },
+    },
+    {
       title: "Kind",
       dataIndex: "kind",
       key: "kind",
@@ -594,6 +767,30 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
         );
       },
     },
+    ...(showingSemantic
+      ? [
+          {
+            title: "Score",
+            key: "search_score",
+            width: 80,
+            render: (_: unknown, record: ArtifactMetadata) =>
+              typeof record.search_score === "number" ? record.search_score.toFixed(3) : "—",
+          },
+          {
+            title: "Match",
+            key: "search_snippet",
+            width: 220,
+            render: (_: unknown, record: ArtifactMetadata) =>
+              record.search_snippet ? (
+                <Tooltip title={record.search_snippet}>
+                  <Text style={{ fontSize: 11 }}>{record.search_snippet}</Text>
+                </Tooltip>
+              ) : (
+                <Text type="secondary">—</Text>
+              ),
+          },
+        ]
+      : []),
     {
       title: (
         <Space size={8}>
@@ -722,6 +919,11 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
             </Text>
           </Descriptions.Item>
         )}
+        {record.search_snippet && (
+          <Descriptions.Item label="Search match" span={2}>
+            <Text style={{ fontSize: 11 }}>{record.search_snippet}</Text>
+          </Descriptions.Item>
+        )}
         {record.metadata && Object.keys(record.metadata).length > 0 && (
           <Descriptions.Item label="Metadata" span={2}>
             <pre style={{ 
@@ -787,7 +989,7 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
             <FileOutlined style={{ marginRight: 12 }} />
             Artifacts
           </Title>
-          <Text type="secondary">Uploaded files, derived artifacts, and derived-text chunk indexing</Text>
+          <Text type="secondary">Uploaded files, derived artifacts, contains search, and semantic chunk search</Text>
         </div>
         {dataUpdatedAt && (
           <Text type="secondary" style={{ fontSize: 11 }}>
@@ -843,9 +1045,59 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
           showIcon
           style={{ marginBottom: 16 }}
           title="Derived-text chunk indexing is off on this server"
-          description="Set MOTET_ARTIFACT_RAG_ENABLED=true and ensure workers expose embeddings. Status columns still show derivation readiness."
+          description="Set MOTET_ARTIFACT_RAG_ENABLED=true and ensure workers expose embeddings. Status columns still show derivation readiness. Semantic search needs the same flag."
         />
       )}
+
+      <Card size="small" style={{ marginBottom: 16 }}>
+        <Space orientation="vertical" style={{ width: "100%" }} size={12}>
+          <Space wrap>
+            <Text strong>
+              <SearchOutlined /> Search
+            </Text>
+            <Radio.Group
+              value={searchMode}
+              onChange={(event) => {
+                setSearchMode(event.target.value);
+                setSemanticItems(null);
+                setSearchError(null);
+                setSemanticSkippedReason(null);
+              }}
+              options={[
+                { value: "contains", label: "Contains" },
+                { value: "semantic", label: "Semantic" },
+              ]}
+            />
+          </Space>
+          <Search
+            placeholder={
+              searchMode === "contains"
+                ? "Filter by filename, id, kind, tags, or conversation"
+                : "Ask a question against indexed artifact chunks"
+            }
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            onSearch={handleSearch}
+            enterButton="Search"
+            loading={searching}
+            allowClear
+            style={{ maxWidth: 640 }}
+          />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            <InfoCircleOutlined />{" "}
+            {searchMode === "contains"
+              ? "Substring match on filename, id, kind, content type, tags, and conversation id in the newest 500 artifacts in this scope."
+              : "Hybrid vector search via artifact RAG. Admin tenant/motet scope searches the whole environment; add a conversation id to narrow to one thread."}
+          </Text>
+          <Input
+            allowClear
+            placeholder="Conversation id"
+            value={conversationFilter}
+            onChange={(event) => setConversationFilter(event.target.value || undefined)}
+            style={{ maxWidth: 320 }}
+          />
+        </Space>
+      </Card>
 
       {error && (
         <Alert
@@ -855,8 +1107,31 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
           style={{ marginBottom: 16 }}
         />
       )}
+      {searchError && (
+        <Alert title="Search failed" description={searchError} type="error" style={{ marginBottom: 16 }} />
+      )}
+      {semanticSkippedReason && (
+        <Alert
+          title="Semantic search skipped"
+          description={
+            semanticSkippedReason === "artifact_rag_disabled"
+              ? "MOTET_ARTIFACT_RAG_ENABLED is off, so there is no chunk index to search. Contains search still works."
+              : semanticSkippedReason
+          }
+          type="warning"
+          style={{ marginBottom: 16 }}
+        />
+      )}
 
-      <Card>
+      <Card
+        title={
+          showingSemantic
+            ? `Semantic results for "${committedQuery}" (${artifacts.length})`
+            : committedQuery && searchMode === "contains"
+              ? `Contains matches for "${committedQuery}" (${data?.total ?? artifacts.length})`
+              : undefined
+        }
+      >
         {selectedCount > 0 && (
           <Alert
             type="info"
@@ -905,14 +1180,20 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
           dataSource={artifacts}
           columns={columns}
           rowKey="id"
-          loading={isLoading}
+          loading={isLoading || searching}
           pagination={{ pageSize: 20 }}
           expandable={{
             expandedRowRender,
             expandedRowKeys: expandedRows,
             onExpandedRowsChange: (keys) => setExpandedRows(keys as string[]),
           }}
-          locale={{ emptyText: "No artifacts found" }}
+          locale={{
+            emptyText: showingSemantic
+              ? "No indexed chunks matched this query"
+              : committedQuery
+                ? "No artifacts matched this contains search"
+                : "No artifacts found",
+          }}
         />
       </Card>
     </div>

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-02
 
 Description:
     Worker process health monitor for the Motet distributed framework.
@@ -231,25 +231,22 @@ class WorkerUtilizationSummary(BaseModel):
 
 class ProcessHealthMonitor:
     """
-    Enhanced process-level health monitor for Celery workers.
-    
+    Enhanced process-level health monitor for Taskiq workers.
+
     This class implements the core functionality of ADR-0008 Phase 2:
-    - Discovers and monitors all processes in a Celery worker
+    - Discovers and monitors worker processes
     - Performs individual health checks with configurable thresholds
     - Terminates stuck or unhealthy processes
     - Aggregates utilization data for routing decisions
     - Integrates with circuit breakers for failure handling
     """
     
-    def __init__(self, worker_id: str, pool_type: str = "fork", celery_concurrency: Optional[int] = None):
+    def __init__(self, worker_id: str, pool_type: str = "fork", worker_concurrency: Optional[int] = None):
         self.worker_id = worker_id
-        self.pool_type = pool_type  # ADR-0033: fork, gevent, eventlet, threads
-        
-        # ADR-0033: Get actual Celery concurrency for capacity calculation
-        # For fork pool: this equals number of processes
-        # For gevent/eventlet/threads: this is greenlets/threads count (e.g., 1000)
-        # Must be passed in from command line detection (no env var fallback to avoid inconsistencies)
-        self.celery_concurrency = celery_concurrency if celery_concurrency is not None else 20
+        self.pool_type = pool_type
+
+        # Fork: process count. Asyncio / threads: max concurrent tasks.
+        self.worker_concurrency = worker_concurrency if worker_concurrency is not None else 20
         
         # Health check thresholds (configurable)
         self.cpu_warning_threshold = 80.0  # 80% CPU
@@ -266,78 +263,52 @@ class ProcessHealthMonitor:
         logger.info("ProcessHealthMonitor initialized", 
                    worker_id=worker_id,
                    pool_type=pool_type,
-                   celery_concurrency=self.celery_concurrency,
+                   worker_concurrency=self.worker_concurrency,
                    cpu_warning=self.cpu_warning_threshold,
                    memory_warning=self.memory_warning_threshold)
     
     def discover_worker_processes(self) -> List[int]:
-        """
-        Discover all processes belonging to this Celery worker.
-        
-        Returns:
-            List of process IDs (PIDs) for this worker
+        """PIDs this health check should watch.
+
+        Asyncio / threads: this process only. Fork: running
+        direct children, or this process when none exist.
         """
         try:
             current_pid = os.getpid()
+            if self.pool_type in ("asyncio", "threads"):
+                self._worker_processes = [current_pid]
+                return self._worker_processes
+
             current_process = psutil.Process(current_pid)
-            
-            # Get parent process (should be the main Celery worker process)
-            parent = current_process.parent()
-            if not parent:
-                # We are the parent process
-                parent = current_process
-            
-            # Find all child processes of the parent (don't include parent itself)
-            worker_pids = []
-            
+            worker_pids: List[int] = []
             try:
-                children = parent.children(recursive=False)  # Only direct children, not recursive
-                for child in children:
-                    # Only include processes that are still running
+                for child in current_process.children(recursive=False):
                     if child.is_running():
                         worker_pids.append(child.pid)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
-                # Parent process may have died or we don't have access
                 pass
-            
-            # Filter to only include actual worker pool processes (exclude parent, monitors, etc.)
-            celery_worker_pids = []
-            for pid in worker_pids:
-                try:
-                    proc = psutil.Process(pid)
-                    cmdline = ' '.join(proc.cmdline())
-                    
-                    # Only count actual Celery worker pool processes
-                    # These typically have patterns like: "celeryd" or "celery worker" in cmdline
-                    # and are direct children of the main process
-                    # Exclude:
-                    # - Processes with "beat" (celery beat scheduler)
-                    # - Processes that are just generic python/bash processes
-                    # - Monitor/management processes
-                    if 'celery' in cmdline.lower() and 'worker' in cmdline.lower():
-                        # Exclude beat scheduler
-                        if 'beat' not in cmdline.lower():
-                            celery_worker_pids.append(pid)
-                        
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-            
-            self._worker_processes = celery_worker_pids
-            
-            logger.info("Discovered worker processes", 
-                       worker_id=self.worker_id,
-                       process_count=len(celery_worker_pids),
-                       pids=celery_worker_pids,
-                       parent_pid=parent.pid)
-            
-            return celery_worker_pids
-            
+
+            if not worker_pids:
+                worker_pids = [current_pid]
+
+            self._worker_processes = worker_pids
+            logger.info(
+                "Discovered worker processes",
+                worker_id=self.worker_id,
+                process_count=len(worker_pids),
+                pids=worker_pids,
+                pool_type=self.pool_type,
+            )
+            return worker_pids
+
         except Exception as e:
-            logger.error("Failed to discover worker processes", 
-                        worker_id=self.worker_id,
-                        error=str(e),
-                        exc_info=True)
-            return []
+            logger.error(
+                "Failed to discover worker processes",
+                worker_id=self.worker_id,
+                error=str(e),
+                exc_info=True,
+            )
+            return [os.getpid()]
     
     def check_individual_process_health(self, pid: int) -> ProcessHealthMetrics:
         """
@@ -375,7 +346,7 @@ class ProcessHealthMonitor:
             failed_tasks = existing_metrics.failed_tasks if existing_metrics else 0
             consecutive_failures = existing_metrics.consecutive_failures if existing_metrics else 0
             
-            # TODO: Implement task counting via Celery inspection
+            # TODO: Implement task counting via worker registration / readiness
             # For now, we'll use placeholder values
             
             # Determine health status based on thresholds
@@ -587,7 +558,7 @@ class ProcessHealthMonitor:
         # Discover current processes
         current_pids = self.discover_worker_processes()
         
-        # ADR-0033: For single-process pools (gevent/eventlet/threads), monitor parent process
+        # Single-process pools (asyncio / threads): monitor this process.
         if len(current_pids) == 0:
             logger.info("No child processes found - monitoring parent process (single-process pool)", 
                        worker_id=self.worker_id, 
@@ -739,14 +710,10 @@ class ProcessHealthMonitor:
         return all_metrics
     
     def calculate_worker_utilization(self, process_metrics: List[ProcessHealthMetrics]) -> WorkerUtilizationSummary:
-        """
-        Calculate aggregated worker utilization from individual process metrics.
-        
-        Args:
-            process_metrics: List of ProcessHealthMetrics for all processes
-            
-        Returns:
-            WorkerUtilizationSummary with aggregated data
+        """Aggregate process metrics and the advertised slot ceiling.
+
+        ``total_processes`` is the routing/Manage denominator: slot
+        ceiling on asyncio/threads pools, process count on fork.
         """
         if not process_metrics:
             return WorkerUtilizationSummary(
@@ -788,19 +755,17 @@ class ProcessHealthMonitor:
         total_completed_tasks = sum(m.completed_tasks for m in process_metrics)
         total_failed_tasks = sum(m.failed_tasks for m in process_metrics)
         
-        # ADR-0033: Determine effective concurrency based on pool type
-        # Fork pool: concurrency = process count (each process runs 1 task)
-        # Gevent/eventlet/threads: concurrency = greenlets/threads (from --concurrency flag)
-        if self.pool_type in ["gevent", "eventlet", "threads"]:
-            # Single-process pools: use Celery concurrency (greenlets/threads)
-            effective_concurrency = self.celery_concurrency
-            logger.debug("Using Celery concurrency for single-process pool", 
+        # Slot pools share one OS process; advertised capacity is the
+        # --max-async-tasks / MOTET_WORKER_CONCURRENCY ceiling. Fork
+        # capacity is the discovered process count.
+        if self.pool_type in ("asyncio", "threads"):
+            effective_concurrency = self.worker_concurrency
+            logger.debug("Using worker concurrency for single-process pool", 
                         worker_id=self.worker_id,
                         pool_type=self.pool_type,
                         effective_concurrency=effective_concurrency,
                         actual_processes=actual_process_count)
         else:
-            # Fork pool: process count = concurrency
             effective_concurrency = actual_process_count
             logger.debug("Using process count for fork pool", 
                         worker_id=self.worker_id,
@@ -823,7 +788,7 @@ class ProcessHealthMonitor:
         
         return WorkerUtilizationSummary(
             worker_id=self.worker_id,
-            total_processes=effective_concurrency,  # ADR-0033: Use effective concurrency (greenlets/threads or processes)
+            total_processes=effective_concurrency,
             healthy_processes=healthy_count,
             warning_processes=warning_count,
             critical_processes=critical_count,
@@ -894,19 +859,19 @@ class ProcessHealthMonitor:
 
 
 # Convenience functions for easy access
-def create_process_health_monitor(worker_id: str, pool_type: str = "fork", celery_concurrency: Optional[int] = None) -> ProcessHealthMonitor:
+def create_process_health_monitor(worker_id: str, pool_type: str = "fork", worker_concurrency: Optional[int] = None) -> ProcessHealthMonitor:
     """
     Create a ProcessHealthMonitor instance for the given worker.
-    
+
     Args:
         worker_id: Worker ID
-        pool_type: Celery pool type (fork, gevent, eventlet, threads) - ADR-0033
-        celery_concurrency: Celery --concurrency value (for single-process pools) - ADR-0033
-    
+        pool_type: Worker pool type (asyncio, fork, threads)
+        worker_concurrency: Max concurrent tasks (or processes on fork)
+
     Returns:
         ProcessHealthMonitor instance
     """
-    return ProcessHealthMonitor(worker_id, pool_type=pool_type, celery_concurrency=celery_concurrency)
+    return ProcessHealthMonitor(worker_id, pool_type=pool_type, worker_concurrency=worker_concurrency)
 
 
 def perform_worker_health_check_sync(worker_id: str) -> WorkerUtilizationSummary:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-02
 
 Description:
     Worker management API for the Motet distributed framework.
@@ -92,7 +92,7 @@ class WorkerTerminateRequest(BaseModel):
     )
     method: str = Field(
         default="graceful_shutdown",
-        description="Termination method (graceful_shutdown, immediate, revoke_tasks)",
+        description="Termination method (graceful_shutdown, forced_kill, docker_restart)",
         json_schema_extra={"example": "graceful_shutdown"}
     )
     timeout_seconds: int = Field(
@@ -134,7 +134,7 @@ class WorkerDetailResponse(BaseModel):
     )
     warmup_completed: bool = Field(..., description="Whether warmup is completed", json_schema_extra={"example": True})
     warmup_duration_ms: float = Field(..., description="Warmup duration in milliseconds", json_schema_extra={"example": 1234.5})
-    pool_type: str = Field(..., description="Worker pool type (fork, threads, eventlet, gevent)", json_schema_extra={"example": "fork"})
+    pool_type: str = Field(..., description="Worker pool type (asyncio, threads, or fork)", json_schema_extra={"example": "asyncio"})
     last_heartbeat: float = Field(..., description="Timestamp of last heartbeat", json_schema_extra={"example": 1700000000.0})
     heartbeat_age_seconds: Optional[float] = Field(None, description="Age of last heartbeat in seconds", json_schema_extra={"example": 5.2})
     memory_usage_mb: float = Field(..., description="Memory usage in MB", json_schema_extra={"example": 512.5})
@@ -243,9 +243,9 @@ async def terminate_worker(
     Terminate a specific worker.
     
     Allows manual termination of a worker with configurable method:
-    - `graceful_shutdown`: Gracefully shutdown worker (wait for tasks to complete)
-    - `immediate`: Immediately terminate worker (kill process)
-    - `revoke_tasks`: Revoke active tasks and shutdown
+    - `graceful_shutdown`: SIGTERM and wait for the process to exit
+    - `forced_kill`: SIGKILL
+    - `docker_restart`: restart the worker container via the lifecycle backend
     
     Requires authentication (destructive operation).
     

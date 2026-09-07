@@ -26,7 +26,7 @@ class TestPoolTypeDetection:
         """Pool type detection returns valid pool type"""
         pool_type = detect_worker_pool_type()
         
-        assert pool_type in ['eventlet', 'gevent', 'threads', 'fork']
+        assert pool_type in ['asyncio', 'threads', 'fork']
         print(f"✅ Detected pool type: {pool_type}")
     
     def test_pool_type_is_fork_by_default(self):
@@ -258,8 +258,8 @@ class TestWorkerRouterPoolTypePreference:
         # Create test workers with different pool types
         workers = [
             {'worker_id': 'worker1', 'pool_type': 'fork'},
-            {'worker_id': 'worker2', 'pool_type': 'eventlet'},
-            {'worker_id': 'worker3', 'pool_type': 'gevent'},
+            {'worker_id': 'worker2', 'pool_type': 'asyncio'},
+            {'worker_id': 'worker3', 'pool_type': 'asyncio'},
             {'worker_id': 'worker4', 'pool_type': 'threads'},
         ]
         
@@ -283,8 +283,9 @@ class TestWorkerRouterPoolTypePreference:
         # Should still have all workers
         assert len(result) == len(workers)
         
-        # High-concurrency pools (eventlet, gevent, threads) should be first
-        high_concurrency_count = sum(1 for w in result[:3] if w['pool_type'] in ['eventlet', 'gevent', 'threads'])
+        high_concurrency_count = sum(
+            1 for w in result[:3] if w["pool_type"] in ("asyncio", "threads")
+        )
         assert high_concurrency_count == 3
         
         # Fork should be last
@@ -353,7 +354,7 @@ def test_pool_type_end_to_end():
     """End-to-end test of pool type detection and routing"""
     # 1. Detect current pool type
     pool_type = detect_worker_pool_type()
-    assert pool_type in ['eventlet', 'gevent', 'threads', 'fork']
+    assert pool_type in ['asyncio', 'threads', 'fork']
     
     # 2. Create worker info with pool type
     worker_info = WorkerInfo(

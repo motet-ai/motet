@@ -201,34 +201,31 @@ def my_command(data: MyData, motet: MotetContext) -> dict:
     vault = motet.vault
 
     # Get OAuth tokens for google_workspace
-    tokens = vault.get_oauth_tokens("google_workspace", motet._command.distributed_context)
+    tokens = vault.get_oauth_tokens("google_workspace")
     if tokens:
         access_token = tokens.get("access_token")
 
     # Get an API key (e.g. for OpenAI)
-    api_key = vault.get_api_key("openai", motet._command.distributed_context)
+    api_key = vault.get_api_key("openai")
 
     # Get a bearer token
-    token = vault.get_bearer_token("google_workspace", motet._command.distributed_context)
+    token = vault.get_bearer_token("google_workspace")
 
     # Retrieve an arbitrary credential by key
-    cred = vault.get_credential(
-        credential_key="oauth:client_credentials:google_workspace",
-        context=motet._command.distributed_context
-    )
+    cred = vault.get_credential("oauth:client_credentials:google_workspace")
 
     return {"ok": True}
 ```
 
-Available `VaultClient` methods:
+Available `motet.vault` methods (identity is the current MotetContext):
 
 | Method | Returns | Use for |
 |--------|---------|---------|
-| `get_oauth_tokens(service, ctx)` | `dict \| None` | Full token dict (`access_token`, `refresh_token`, etc.) |
-| `get_api_key(service, ctx)` | `str \| None` | Raw API key string |
-| `get_bearer_token(service, ctx)` | `str \| None` | Raw bearer token string |
-| `get_credential(key, ctx)` | `dict \| None` | Any credential by exact vault key |
-| `store_credential(key, data, ctx)` | `bool` | Write a credential to the vault |
+| `get_oauth_tokens(service)` | `dict \| None` | Full token dict (`access_token`, `refresh_token`, etc.) |
+| `get_api_key(service)` | `str \| None` | Raw API key string |
+| `get_bearer_token(service)` | `str \| None` | Raw bearer token string |
+| `get_credential(key)` | `dict \| None` | Any credential by exact vault key |
+| `store_credential(key, data)` | `bool` | Write a credential to the vault |
 
 ## Verifying vault state
 

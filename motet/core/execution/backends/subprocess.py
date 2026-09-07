@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-04-05
+Last Modified: 2026-09-03
 
 Description:
     Runs ExecutionRequest via subprocess.run(shell=False) in the current worker
@@ -65,7 +65,12 @@ def run_subprocess(request: ExecutionRequest) -> ExecutionResult:
     )
 
     try:
-        proc = subprocess.run(
+        from ...utils.async_helpers import run_blocking_io
+
+        # Offload the subprocess wait (to_thread on a command portal) so the
+        # worker loop keeps running while the child executes.
+        proc = run_blocking_io(
+            subprocess.run,
             request.argv,
             cwd=cwd_abs,
             capture_output=True,

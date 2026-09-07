@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-09-02
 
 Description:
     Metrics collection system for the Motet distributed framework.
@@ -105,7 +105,7 @@ def observe_tool_latency(tool_name: str, seconds: float) -> None:
         import os
         from .distributed_metrics import push_tool_latency_metric
         
-        worker_id = os.getenv('CELERY_WORKER_ID', f'worker_{os.getpid()}')
+        worker_id = os.getenv("MOTET_WORKER_ID", f"worker_{os.getpid()}")
         push_tool_latency_metric(worker_id, tool_name, seconds)
     except Exception:
         pass  # distributed push optional; local metrics sufficient
@@ -120,7 +120,7 @@ def increment_tool_requests(tool_name: str) -> None:
         import os
         from .distributed_metrics import push_tool_request_metric
         
-        worker_id = os.getenv('CELERY_WORKER_ID', f'worker_{os.getpid()}')
+        worker_id = os.getenv("MOTET_WORKER_ID", f"worker_{os.getpid()}")
         push_tool_request_metric(worker_id, tool_name)
     except Exception:
         pass  # distributed push optional; local metrics sufficient
@@ -142,7 +142,7 @@ def observe_model_latency(provider: str, model: str, seconds: float) -> None:
         import os
         from .distributed_metrics import push_model_latency_metric
         
-        worker_id = os.getenv('CELERY_WORKER_ID', f'worker_{os.getpid()}')
+        worker_id = os.getenv("MOTET_WORKER_ID", f"worker_{os.getpid()}")
         push_model_latency_metric(worker_id, provider, model, seconds)
     except Exception:
         pass  # distributed push optional; local metrics sufficient

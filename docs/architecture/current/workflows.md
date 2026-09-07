@@ -23,7 +23,7 @@ workflow = Workflow(
 )
 ```
 
-Independent steps run in parallel. Context flows between steps. Workflows can nest.
+Independent steps run in parallel via `portal_run_many` (nested portals on a command portal so step I/O awaits the Taskiq loop). Context flows between steps. Workflows can nest.
 
 `skip_condition` is `operator:path:literal` only — no numeric comparison. Emit a boolean on the previous step and branch on that.
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-08-31
 
 Description:
     Provides artifact RAG retrieval for the context preparation
@@ -23,6 +23,10 @@ Usage:
 
 Notes:
     - The provider remains no-op unless `artifact_rag_enabled` is set.
+    - Conversation-scoped retrieve requires a non-empty conversation id; the
+      provider skips before dispatching ``core.rag_retrieve_context`` when the
+      turn has none (stateless chat). The retrieve command still fail-closes if
+      conversation scope is invoked without an id.
     - Retrieval command failures are captured in context metadata so ordinary
       full-document artifact injection remains available as fallback.
 """
@@ -386,6 +390,17 @@ class RagContextProvider:
                 state.context_info["rag_context_skipped"] = plan["reason"]
                 return state
 
+            conversation_id = str(getattr(motet, "conversation_id", None) or "").strip()
+            if plan["scope"] == "conversation" and not conversation_id:
+                state.context_info["rag_context_skipped"] = "conversation_id_missing"
+                logger.info(
+                    "prepare_context_no_conversation_id",
+                    reason="conversation_id_missing",
+                    provider="rag_context",
+                    motet_conversation_id=getattr(motet, "conversation_id", None),
+                )
+                return state
+
             from motet.core.commands.command_data_classes import RagRetrieveContextData
             from motet.core.commands.builtin.rag import rag_retrieve_context
 
@@ -395,7 +410,7 @@ class RagContextProvider:
                 data=RagRetrieveContextData(
                     query_text=query_text,
                     scope=plan["scope"],
-                    conversation_id=motet.conversation_id,
+                    conversation_id=conversation_id or None,
                     role="user",
                     artifact_ids=plan["artifact_ids"],
                     artifact_tags=plan["artifact_tags"],

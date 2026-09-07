@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Device lifecycle CLI for edge worker runtime.
 
     registration saves WireGuard tunnel config alongside device
-    profile. Start/stop orchestrate WireGuard sidecar + Celery worker via
+    profile. Start/stop orchestrate WireGuard sidecar + Taskiq worker via
     docker-compose.edge-worker.yml.
 
     (Phase D): ``device register --worker-id edge_app_builder_<app>``
@@ -905,7 +905,7 @@ def _resolve_local_worker_cleanup_candidates(
 
     Includes:
     - Profile id (`edge_*`)
-    - Legacy Celery-prefixed id (`cloud_edge_*`)
+    - Leftover hostname-prefixed id (`cloud_edge_*`)
     - Hostname-based id from a still-running edge worker container (`cloud_<hostname>`)
     """
     base_worker_id = str(profile_payload.get("worker_id") or "").strip()
@@ -1234,7 +1234,7 @@ def start_device_runtime(
     no_shell_exec_bridge: bool,
     no_process_control_bridge: bool,
 ) -> None:
-    """Start local edge runtime (WireGuard tunnel + Celery worker, ADR-0095)."""
+    """Start local edge runtime (WireGuard tunnel + Taskiq worker)."""
     compose_file = _get_local_compose_file()
     if not mcp_from_config:
         raise click.ClickException(
@@ -1490,6 +1490,7 @@ def device_logs(service: Optional[str], follow: bool, tail: int, profile: str) -
     """Show logs for local edge runtime services."""
     compose_file = _get_local_compose_file()
     service_aliases = {
+        "local-worker": "worker",
         "local-celery-worker": "worker",
         "tunnel": "wireguard",
     }

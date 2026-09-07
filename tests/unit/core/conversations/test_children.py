@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-04
 
 Description:
     Unit tests for motet.core.conversations.children — the reusable
@@ -24,6 +24,8 @@ Notes:
       ChildConversation still carries a usable isolated id.
     - complete_child_conversation returns None on a failed reply write so a
       fan-out can degrade to pointer-only.
+    - owner_id reuse still writes the brief so the journaled memory_store
+      stays in the spawn tool's composition sequence.
 """
 
 from __future__ import annotations
@@ -42,6 +44,17 @@ from motet.core.conversations.children import (
 )
 
 
+class _FakeRedis:
+    def __init__(self) -> None:
+        self._store: Dict[str, str] = {}
+
+    def get(self, key: str) -> Optional[str]:
+        return self._store.get(key)
+
+    def set(self, key: str, value: str, ex: Optional[int] = None) -> None:
+        self._store[key] = value
+
+
 class _FakeMotet:
     def __init__(self, metadata: Optional[Dict[str, Any]] = None):
         self.metadata = metadata if metadata is not None else {}
@@ -50,6 +63,7 @@ class _FakeMotet:
         self.principal_id = "p1"
         self.motet_id = "default"
         self.memory = object()
+        self.redis = _FakeRedis()
 
 
 def test_parent_registry_scope_prefers_configured_agent_and_surface():
@@ -158,6 +172,65 @@ def test_create_child_conversation_mints_registers_and_briefs():
         "title": "research pricing",
         "turn_agent_id": "core.subagent",
     }
+
+
+def test_create_child_conversation_owner_id_reuses_isolated_id():
+    motet = _FakeMotet(metadata={"root_conversation_id": "root-1"})
+    minted: List[str] = []
+
+    def _mint(parent_cid: str, **kw: Any) -> Any:
+        from motet.core.conversations.lineage import IsolatedConversation
+
+        cid = f"iso-{len(minted) + 1}"
+        minted.append(cid)
+        return IsolatedConversation(
+            conversation_id=cid,
+            parent_conversation_id=parent_cid,
+            root_conversation_id=kw.get("root_conversation_id") or parent_cid,
+        )
+
+    with (
+        patch(
+            "motet.core.conversations.lineage.mint_isolated_conversation",
+            side_effect=_mint,
+        ),
+        patch(
+            "motet.core.conversations.lineage.record_conversation_lineage_sync",
+            return_value="root-1",
+        ),
+        patch(
+            "motet.core.conversations.transcript_storage.store_turn_transcript",
+            return_value={},
+        ) as brief_store,
+        patch(
+            "motet.core.conversations.registry.register_or_touch_conversation_sync",
+        ),
+        patch(
+            "motet.core.conversations.ownership.authorize_conversation_access_sync",
+            return_value=True,
+        ),
+    ):
+        first = create_child_conversation(
+            motet,
+            instruction="research pricing",
+            registry_agent_id="core.default",
+            pointer_agent_id="core.default.spawn-0",
+            owner_id="cmd-spawn:0",
+        )
+        second = create_child_conversation(
+            motet,
+            instruction="research pricing again",
+            registry_agent_id="core.default",
+            pointer_agent_id="core.default.spawn-0",
+            owner_id="cmd-spawn:0",
+        )
+
+    assert first.conversation_id == second.conversation_id == "iso-1"
+    assert minted == ["iso-1"]
+    # Owner reuse must still write the brief: that is do(memory_store) in
+    # the spawn tool journal. Skipping it makes re-entry hit join first.
+    assert brief_store.call_count == 2
+    assert brief_store.call_args_list[1].kwargs["conversation_id"] == "iso-1"
 
 
 def test_create_child_conversation_is_fail_soft_on_register_and_brief():

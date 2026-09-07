@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-08-31
 
 Description:
     Verifies that runtime, SDK, HTTP, and CLI product version strings
@@ -21,7 +21,8 @@ Usage:
     pytest tests/unit/test_product_version.py -q
 
 Notes:
-    - Does not hardcode 0.1.0; it compares live metadata to pyproject.
+    - Does not hardcode 0.1.0; it compares live helpers to pyproject.
+    - Helpers prefer the checkout pyproject over a stale installed wheel.
     - Command-registration and artifact strategy versions are out of scope.
 """
 

@@ -16,7 +16,7 @@ Description:
 
 Dependencies:
     - agentic_loop: In-process iteration body (not a distributed command)
-    - agent_loop: In-process builder plus Celery wrapper for spawn_agents children and hosted_tools
+    - agent_loop: In-process builder plus worker-command wrapper for spawn_agents children and hosted_tools
     - LoopStateSnapshot: loop-state ↔ checkpoint codec
     - motet.core.checkpoints: TurnCheckpoint store (turn-lifecycle state, imported
       directly from `core.checkpoints` rather than re-exported here)
@@ -54,7 +54,7 @@ __all__ = [
     "AgenticLoopData",  # Recursive tool chaining data
     "agentic_loop",  # one in-process iteration; use run_agentic_loop for a turn
     "AgentData",  # input for agent_loop / run_agent
-    "agent_loop",  # Celery entry for parallel sub-agents
+    "agent_loop",  # Worker-command entry for parallel sub-agents
     "run_agent",  # in-process turn path
     "build_agent_loop_data",
     "run_agentic_loop",  # in-process loop driver

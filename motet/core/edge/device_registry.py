@@ -71,7 +71,7 @@ def expected_worker_id(principal_id: str, device_id: str) -> str:
 
 
 # Explicit worker ids (ADR-0123 Phase D): must look like an edge worker id
-# and stay within Celery queue-name-friendly characters. 64 chars total.
+# and stay within Taskiq queue-name-friendly characters. 64 chars total.
 WORKER_ID_PATTERN = re.compile(r"^edge_[a-z0-9][a-z0-9_.-]{0,58}$")
 
 

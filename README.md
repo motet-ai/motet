@@ -12,7 +12,7 @@ Motet is built to coordinate agents working together. **Multi-agent orchestratio
 
 A library will beat Motet to a demo — the first `local up` pulls the published snapshot images. What Motet saves is the second week. From a clean clone, two decisions stand between you and an agent that calls a tool and remembers the answer: supply a model credential, and log in.
 
-These were already made for you: where memory lives (Valkey, with vector search), which embedding model runs and where (baked into a sibling image at build time), how responses stream (SSE and WebSocket), how tools are defined (`@motet.tool`, MCP, 47 built-ins registered), how spend is measured (automatic, with pricing for 54 cloud models), who the caller is (Keycloak realm and JWT), where credentials live (an encrypted vault), what runs work outliving a request (Celery workers), where it runs in production (install scripts for EC2 and Fargate), and how portable you are across providers (eight adapters — six cloud vendors plus local and mock — switched by environment variable).
+These were already made for you: where memory lives (Valkey, with vector search), which embedding model runs and where (baked into a sibling image at build time), how responses stream (SSE and WebSocket), how tools are defined (`@motet.tool`, MCP, 47 built-ins registered), how spend is measured (automatic, with pricing for 54 cloud models), who the caller is (Keycloak realm and JWT), where credentials live (an encrypted vault), what runs work outliving a request (Taskiq workers), where it runs in production (install scripts for EC2 and Fargate), and how portable you are across providers (eight adapters — six cloud vendors plus local and mock — switched by environment variable).
 
 These are stack defaults rather than library defaults, and tenancy is scoping rather than a hardened boundary. [Why Motet](docs/developer_onboarding/02-why-motet.md) has the full table and where it stops.
 
@@ -61,9 +61,10 @@ Convenience images live at `ghcr.io/motet-ai` and use the product version tag. A
 - **Details:** [Agent Loop](docs/developer_onboarding/07a-agent-loop.md), [Conversations](docs/developer_onboarding/07b-conversations.md)
 
 ### Commands and workers
-- **Commands** are the unit of work. Authors write `@motet.command` functions; the runtime routes them to Celery workers with task, conversation, and principal context.
+- **Commands** are the unit of work. Authors write `@motet.command` functions; the runtime routes them to Taskiq workers with task, conversation, and principal context.
 - **Routing** uses worker capabilities and load. The agentic loop stays on one worker; children are dispatched as commands.
-- **Details:** [Distributed command system](docs/developer_onboarding/07-distributed-command-system.md)
+- **Resumable commands**: `@motet.command(resumable=True)` bodies can pass `suspend=True` to `do`/`join`/`apply`/`maybe` — the worker slot is released while children run, and the command resumes and survives worker restarts and deploys.
+- **Details:** [Distributed command system](docs/developer_onboarding/07-distributed-command-system.md), [Composition patterns](docs/developer_onboarding/16-command-composition-patterns.md)
 
 ### Tools and MCP
 - **MCP** servers run in a dedicated manager process. Workers talk to them over a Redis stream proxy, so each worker stays thin.

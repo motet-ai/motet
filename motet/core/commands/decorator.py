@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-04
 
 Description:
     Decorator-based command system for the Motet distributed framework.
@@ -66,6 +66,8 @@ Notes:
     - Includes temporary observer management for event capture
     - Integrates with distributed command system and worker routing
     - Supports both sync and async command implementations
+    - Bundle commands without ``on_loop`` run on a dedicated thread pool;
+      ``on_loop=True`` opts the body into the Taskiq portal
 """
 
 
@@ -159,6 +161,13 @@ def _get_bundle_tool_namespace() -> Optional[str]:
     """Internal: Return active bundle ID for tool registration (ADR-0089)."""
     return getattr(_bundle_tool_namespace, "current", None)
 
+
+def _continuation_suspended_type() -> type:
+    """Lazy CommandSuspended lookup (avoids a decorator↔continuation cycle)."""
+    from motet.core.commands.continuation import CommandSuspended
+
+    return CommandSuspended
+
 class DecoratedCommandConfig(BaseModel):
     """Configuration for decorated command behavior."""
     timeout_seconds: Optional[int] = None
@@ -169,6 +178,8 @@ class DecoratedCommandConfig(BaseModel):
     stream_key: Optional[str] = None  # Stream key pattern: None=unified task stream, "auto"=command-specific, or custom pattern
     can_undo: bool = False
     preferred_pool_type: Optional[PoolType] = None  # ADR-0033: PoolType.HIGH_CONCURRENCY or PoolType.PROCESS
+    on_loop: bool = False
+    resumable: bool = False  # May suspend at suspend=True composition calls
     
     model_config = ConfigDict(arbitrary_types_allowed=True)  # Allow Callable type
 
@@ -200,6 +211,8 @@ def distributed_command(
     stream_key: Optional[str] = None,
     can_undo: bool = False,
     preferred_pool_type: Optional[PoolType] = None,
+    on_loop: bool = False,
+    resumable: bool = False,
     description: Optional[str] = None,
     namespace: Optional[str] = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., DistributedCommand]]:
@@ -230,6 +243,14 @@ def distributed_command(
         can_undo: Whether command supports undo
         preferred_pool_type: Preferred worker pool type (ADR-0033): PoolType.HIGH_CONCURRENCY for I/O-heavy,
                            PoolType.PROCESS for CPU-heavy, or None for no preference (default)
+        on_loop: Bundle opt-in to run on the Taskiq portal. Default False
+                 (dedicated thread pool). Core commands ignore this; they
+                 already run on the portal. Requires no blocking I/O.
+        resumable: Opt-in to journaled re-entry. The body may suspend at
+                 composition calls with suspend=True (slot released, resumed
+                 when children complete). The body must route side effects
+                 through child commands and keep composition-call order
+                 stable across re-entry.
         description: Discovery prose for help/search (#194). Defaults to the first
                    non-empty line of the function docstring (then data-class docstring).
         namespace: Explicit namespace prefix (e.g. "core" → "core.func_name"). When None (default),
@@ -356,7 +377,9 @@ def distributed_command(
             streaming_enabled=streaming_enabled,
             stream_key=stream_key,
             can_undo=can_undo,
-            preferred_pool_type=preferred_pool_type
+            preferred_pool_type=preferred_pool_type,
+            on_loop=on_loop,
+            resumable=resumable,
         )
         
         # Create a DistributedCommand class dynamically
@@ -475,6 +498,86 @@ def distributed_command(
             def _get_preferred_pool_type(self) -> Optional[str]:
                 """Return preferred worker pool type for optimal execution (ADR-0033)."""
                 return config.preferred_pool_type.value if config.preferred_pool_type else None
+
+            def _get_on_loop(self) -> bool:
+                """Return whether this bundle command opted into the Taskiq portal."""
+                return bool(config.on_loop)
+
+            def _get_resumable(self) -> bool:
+                """Return whether this command opted into journaled re-entry."""
+                return bool(config.resumable)
+
+            def _handle_command_suspended(self, motet, journal, start_time) -> Dict[str, Any]:
+                """Persist continuation state and end the slice as suspended.
+
+                Flushes the journal, stores the resume transport on the node,
+                and — when every awaited child already finished during the
+                suspend — enqueues the resume slice itself (barrier raced to
+                zero before the node was finalized).
+                """
+                import time as _time
+
+                from motet.core.commands import continuation as cont
+
+                ctx = self.distributed_context
+                tenant_id = getattr(ctx, "tenant_id", None)
+                resume_epoch = int(getattr(ctx, "resume_epoch", 0) or 0)
+                node_before = cont.load_node(self.command_id, tenant_id)
+                deadline_at = None
+                if node_before:
+                    try:
+                        deadline_at = float(node_before.get("deadline_at") or 0) or None
+                    except (TypeError, ValueError):
+                        deadline_at = None
+                if journal is not None:
+                    journal.flush(deadline_at=deadline_at)
+
+                try:
+                    from motet.core.workers.taskiq_app import current_transport_task_id
+
+                    waiter_id = current_transport_task_id()
+                except Exception:
+                    waiter_id = ""
+
+                transport_json = self.serialize_for_transport()
+                must_enqueue = cont.finalize_suspension(
+                    self.command_id,
+                    transport_json=transport_json,
+                    waiter_id=waiter_id,
+                    resume_epoch=resume_epoch,
+                    tenant_id=tenant_id,
+                )
+                if must_enqueue:
+                    node = cont.load_node(self.command_id, tenant_id)
+                    if node:
+                        job = cont.claim_resume(self.command_id, node, tenant_id=tenant_id)
+                        if job:
+                            cont.enqueue_resume_slice(job)
+
+                try:
+                    motet.stream_event(
+                        "command_suspended",
+                        command_type=command_type,
+                        resume_epoch=resume_epoch,
+                    )
+                except Exception as stream_error:
+                    logger.debug("command_suspended_event_failed",
+                                 command_id=self.command_id,
+                                 error=str(stream_error))
+
+                logger.info(
+                    "command_suspended",
+                    command_id=self.command_id,
+                    command_type=command_type,
+                    resume_epoch=resume_epoch,
+                )
+                return {
+                    "status": "suspended",
+                    "command_id": self.command_id,
+                    "command_type": command_type,
+                    "resume_epoch": resume_epoch,
+                    "execution_time_ms": (_time.time() - start_time) * 1000,
+                }
             
             def can_undo(self) -> bool:
                 """Return whether command supports undo."""
@@ -523,6 +626,53 @@ def distributed_command(
                 except RuntimeError:
                     previous_motet = None
                 _set_motet_context(motet)
+
+                # Journaled re-entry (resumable commands): load the journal on
+                # a resume slice, start empty on the first slice. Composition
+                # helpers consume it by call index.
+                continuation_journal = None
+                if config.resumable:
+                    from motet.core.commands.continuation import (
+                        ContinuationJournal,
+                        claim_resume_slice_start,
+                    )
+
+                    ctx = self.distributed_context
+                    resume_epoch = int(getattr(ctx, "resume_epoch", 0) or 0)
+                    if resume_epoch > 0:
+                        # Epoch guard: only the slice named by the node's
+                        # resume_epoch may run. A duplicate delivery (sweeper
+                        # re-enqueue racing a late original) drops here
+                        # without executing the body — the task layer treats
+                        # "suspended" as no-persist / no-wake.
+                        if not claim_resume_slice_start(
+                            self.command_id, resume_epoch,
+                            getattr(ctx, "tenant_id", None),
+                        ):
+                            if previous_motet is None:
+                                _clear_motet_context()
+                            else:
+                                _set_motet_context(previous_motet)
+                            return {
+                                "status": "suspended",
+                                "stale": True,
+                                "command_id": self.command_id,
+                                "command_type": command_type,
+                                "resume_epoch": resume_epoch,
+                                "execution_time_ms": (time.time() - start_time) * 1000,
+                            }
+                        continuation_journal = ContinuationJournal.load(
+                            self.command_id,
+                            tenant_id=getattr(ctx, "tenant_id", None),
+                            motet_id=getattr(ctx, "motet_id", None),
+                        )
+                    else:
+                        continuation_journal = ContinuationJournal(
+                            self.command_id, [],
+                            tenant_id=getattr(ctx, "tenant_id", None),
+                            motet_id=getattr(ctx, "motet_id", None),
+                        )
+                    motet._continuation_journal = continuation_journal
                 
                 # Emit command_start event (ADR-0050)
                 try:
@@ -577,12 +727,22 @@ def distributed_command(
                     # (workflow `completed`, HTTP 200, tool `ok`); that is data,
                     # not an ADR-0029 envelope. Do not sniff `'status' in result`.
                     warnings = list(getattr(motet, "_warnings", None) or [])
+                    if continuation_journal is not None:
+                        continuation_journal.clear()
                     return self._create_success_response(
                         data=result,
                         execution_time_ms=execution_time_ms,
                         warnings=warnings or None,
                     )
-                    
+
+                except _continuation_suspended_type() as suspend_exc:
+                    # Suspend, not failure: persist journal + node, end the
+                    # slice without completing the command. The task layer
+                    # sees status "suspended" and skips outcome persist/wake.
+                    return self._handle_command_suspended(
+                        motet, continuation_journal, start_time
+                    )
+
                 except Exception as e:
                     execution_time_ms = (time.time() - start_time) * 1000
 
@@ -752,6 +912,7 @@ def motet_tool(
     *,
     category: str = "general",
     schema: Optional[Type[BaseModel]] = None,
+    on_loop: bool = False,
     **kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """
@@ -766,6 +927,8 @@ def motet_tool(
         name: Tool name; defaults to the decorated function's __name__.
         category: Tool category (e.g. "general", "http", "memory").
         schema: Optional Pydantic model for tool parameters.
+        on_loop: Bundle opt-in to run inline on the Taskiq portal. Default
+                 False wraps the tool in run_blocking_io when executed.
         **kwargs: Passed through to ToolRegistry.register (priority, triggers, etc.).
 
     Returns:
@@ -785,6 +948,7 @@ def motet_tool(
                     func=func,
                     tool_schema=schema,
                     category=category,
+                    on_loop=on_loop,
                     **kwargs,
                 )
                 logger.debug("motet_tool_registered", name=full_name, bundle_id=bundle_id)

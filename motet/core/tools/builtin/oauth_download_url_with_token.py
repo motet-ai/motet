@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Built-in tool for downloading a URL that requires authentication, using the
@@ -17,7 +17,7 @@ Description:
     runtime context.
 
 Dependencies:
-    - httpx: HTTP client for downloading content
+    - motet.core.tools.portal_http: portal-aware HTTP download
     - pydantic: Parameter validation
     - motet.core.security.oauth_manager: OAuth token retrieval from Vault
     - motet.core.tools.registry: Runtime context (principal/tenant/motet)
@@ -35,6 +35,7 @@ Notes:
     - Does NOT accept raw tokens as parameters (reduces leakage risk).
     - Returns either decoded text or base64-encoded bytes (configurable).
     - Intended for relatively small payloads; use max_bytes to cap downloads.
+    - The GET awaits on a command portal via portal_request.
 """
 
 from __future__ import annotations
@@ -49,27 +50,13 @@ from pydantic import BaseModel, Field
 
 from ...config import Config
 from ...constants import HTTP_MAX_CONNECTIONS, HTTP_MAX_KEEPALIVE_CONNECTIONS
-from ...workers.concurrency_primitives import WorkerLocal
 from ..protocol import err
 from ..registry import ToolRegistry, get_runtime_stack
+from ..portal_http import portal_request
 
 logger = structlog.get_logger(__name__)
 
 HTTP_LIMITS = httpx.Limits(max_connections=HTTP_MAX_CONNECTIONS, max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS)
-_http_client_local = WorkerLocal()
-
-
-def _get_http_client() -> httpx.Client:
-    """Get or create a sync httpx client per worker/greenlet."""
-    if not hasattr(_http_client_local, "client") or _http_client_local.client is None:
-        _http_client_local.client = httpx.Client(limits=HTTP_LIMITS, follow_redirects=True, timeout=60.0)
-    elif _http_client_local.client.is_closed:
-        try:
-            _http_client_local.client.close()
-        except Exception:
-            pass  # best-effort cleanup before recreate
-        _http_client_local.client = httpx.Client(limits=HTTP_LIMITS, follow_redirects=True, timeout=60.0)
-    return _http_client_local.client
 
 
 class Params(BaseModel):
@@ -287,55 +274,52 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         # Fall back safely
         headers["Authorization"] = f"Bearer {access_token}"
 
-    client = _get_http_client()
     try:
-        with client.stream("GET", url, headers=headers, timeout=timeout_seconds) as resp:
-            content_type = resp.headers.get("content-type", "") or ""
-            effective_content_type = mime_type_override or content_type or "application/octet-stream"
+        resp = portal_request(
+            "GET",
+            url,
+            timeout=timeout_seconds,
+            headers=headers,
+            limits=HTTP_LIMITS,
+            follow_redirects=True,
+        )
+        content_type = resp.headers.get("content-type", "") or ""
+        effective_content_type = mime_type_override or content_type or "application/octet-stream"
+        body = resp.content or b""
+        if len(body) > max_bytes:
+            return err(f"download too large: {len(body)} bytes > {max_bytes}")
 
-            chunks = []
-            total = 0
-            for chunk in resp.iter_bytes():
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
-                    return err(f"download too large: {total} bytes > {max_bytes}")
-                chunks.append(chunk)
-
-            body = b"".join(chunks)
-
-            if resp.status_code >= 400:
-                # Return a small snippet for debugging; do not return full payload.
-                snippet = ""
-                filename_from_url = filename_hint or _safe_filename_from_url(url)
-                if _is_textual_content_type(effective_content_type, filename_from_url):
-                    try:
-                        snippet = body[:512].decode("utf-8", errors="replace")
-                    except Exception:
-                        snippet = ""
-                return err(f"HTTP {resp.status_code} {snippet}".strip())
-
-            # Some providers return an HTML page (HTTP 200) when a download URL is accessed
-            # without valid authorization (or when the wrong token placement is used).
-            # Flag this as an auth_required-style response when the caller asked for OAuth-backed
-            # download (service_id provided), so the UI can prompt re-authorization.
-            if service_id and "text/html" in (effective_content_type or "").lower():
+        if resp.status_code >= 400:
+            # Return a small snippet for debugging; do not return full payload.
+            snippet = ""
+            filename_from_url = filename_hint or _safe_filename_from_url(url)
+            if _is_textual_content_type(effective_content_type, filename_from_url):
                 try:
-                    html_text = body[:200_000].decode("utf-8", errors="replace")
-                    if _looks_like_html_document(html_text):
-                        return {
-                            "auth_required": True,
-                            "service_id": service_id,
-                            "message": (
-                                f"Unexpected HTML response when downloading a file. "
-                                f"Please re-authorize {service_id} and retry."
-                            ),
-                            "authorization_endpoint": f"/api/v1/oauth/{service_id}/initiate",
-                        }
+                    snippet = body[:512].decode("utf-8", errors="replace")
                 except Exception:
-                    # If decoding fails, fall through and return the raw payload representation.
-                    pass
+                    snippet = ""
+            return err(f"HTTP {resp.status_code} {snippet}".strip())
+
+        # Some providers return an HTML page (HTTP 200) when a download URL is accessed
+        # without valid authorization (or when the wrong token placement is used).
+        # Flag this as an auth_required-style response when the caller asked for OAuth-backed
+        # download (service_id provided), so the UI can prompt re-authorization.
+        if service_id and "text/html" in (effective_content_type or "").lower():
+            try:
+                html_text = body[:200_000].decode("utf-8", errors="replace")
+                if _looks_like_html_document(html_text):
+                    return {
+                        "auth_required": True,
+                        "service_id": service_id,
+                        "message": (
+                            f"Unexpected HTML response when downloading a file. "
+                            f"Please re-authorize {service_id} and retry."
+                        ),
+                        "authorization_endpoint": f"/api/v1/oauth/{service_id}/initiate",
+                    }
+            except Exception:
+                # If decoding fails, fall through and return the raw payload representation.
+                pass
 
         # Determine filename for text detection
         filename_from_url = filename_hint or _safe_filename_from_url(url)

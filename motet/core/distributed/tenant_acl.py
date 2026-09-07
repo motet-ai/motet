@@ -10,7 +10,7 @@ Last Modified: 2026-08-24
 Description:
     Apply per-tenant Valkey ACL users so ``~{tenant_id}:*`` / ``&{tenant_id}:*``
     are enforced for tenant-scoped application clients. The default user stays
-    unrestricted so Celery, MCP, and the event bus keep working (Phase 3).
+    unrestricted so Taskiq, MCP, and the event bus keep working (Phase 3).
 
     Local/dev uses ``ACL SETUSER``. ElastiCache uses the AWS RBAC API
     (``create_tenant_valkey_user``); Redis ``ACL SETUSER`` is not the AWS path.
@@ -32,7 +32,7 @@ Usage:
 
 Notes:
     - Best-effort from tenant create: missing ACL support must not fail catalog writes.
-    - Do not attach a tenant user as the only login on Celery-using workers.
+    - Do not attach a tenant user as the only login on Taskiq-using workers.
     - FT.SEARCH still uses TAG filters; search bypasses key-pattern ACL.
 """
 

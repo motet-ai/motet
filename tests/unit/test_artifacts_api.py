@@ -5,11 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-08-31
 
 Description:
-    HTTP-level tests for artifacts API routes (uploads/listing and ADR-0110
-    preparation-aware indexing status/reindex) using TestClient and mocked store/config.
+    HTTP-level tests for artifacts API routes (uploads, listing, contains
+    filter, semantic search, and preparation-aware indexing status/reindex)
+    using TestClient and mocked store/config.
 
 Dependencies:
     - pytest, fastapi.testclient
@@ -1118,3 +1119,146 @@ def test_indexing_status_reports_disabled_policy(art_client, mock_store):
     assert item["indexing_enabled"] is False
     assert item["summary"] == "indexing_disabled"
     assert item["total_chunks_indexed"] == 2
+
+
+def test_list_artifacts_contains_query(art_client, mock_store):
+    mock_store.list.return_value = [
+        _artifact_meta(id_="art-1", kind=ArtifactKind.USER_UPLOAD, metadata={"filename": "refunds.pdf"}),
+        _artifact_meta(id_="art-2", kind=ArtifactKind.USER_UPLOAD, metadata={"filename": "notes.txt"}),
+        _artifact_meta(
+            id_="art-3",
+            kind=ArtifactKind.TOOL_ARTIFACT,
+            metadata={"filename": "refund-report.json", "artifact_tags": ["billing"]},
+        ),
+    ]
+
+    response = art_client.get(
+        "/api/v1/artifacts",
+        headers=MOCK_PRINCIPAL_HEADERS,
+        params={"q": "refund"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["id"] for item in body["items"]] == ["art-1", "art-3"]
+    assert body["total"] == 2
+    assert mock_store.list.call_args.kwargs["limit"] == 500
+    assert mock_store.list.call_args.kwargs["offset"] == 0
+
+
+def test_search_artifacts_disabled(art_client, mock_store):
+    with _patch_artifact_rag_config(False):
+        response = art_client.get(
+            "/api/v1/artifacts/search",
+            headers=MOCK_PRINCIPAL_HEADERS,
+            params={"q": "refunds"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["skipped"] is True
+    assert body["reason"] == "artifact_rag_disabled"
+    assert body["items"] == []
+
+
+def test_search_artifacts_semantic(art_client, mock_store):
+    src = _artifact_meta(
+        id_="src-1",
+        kind=ArtifactKind.USER_UPLOAD,
+        metadata={"filename": "refunds.pdf"},
+    )
+    mock_store.get_metadata.return_value = src
+
+    with _patch_artifact_rag_config(True), patch("motet.core.workers.global_invoker") as mock_invoker:
+        mock_invoker.execute_command.return_value = {
+            "status": "completed",
+            "result": {
+                "status": "success",
+                "data": {
+                    "chunks": [
+                        {
+                            "source_artifact_id": "src-1",
+                            "filename": "refunds.pdf",
+                            "content_text": "Refunds are issued within 14 days.",
+                            "similarity": 0.91,
+                            "hybrid_score": 0.88,
+                            "lexical_score": 0.4,
+                            "chunk_index": 0,
+                        },
+                        {
+                            "source_artifact_id": "src-1",
+                            "filename": "refunds.pdf",
+                            "content_text": "Contact support for refund status.",
+                            "similarity": 0.7,
+                            "hybrid_score": 0.6,
+                            "chunk_index": 1,
+                        },
+                    ],
+                    "chunk_count": 2,
+                    "hybrid_enabled": True,
+                },
+            },
+        }
+        response = art_client.get(
+            "/api/v1/artifacts/search",
+            headers=MOCK_PRINCIPAL_HEADERS,
+            params={"q": "refund policy"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["skipped"] is False
+    assert body["scope"] == "principal"
+    assert body["chunk_count"] == 2
+    assert len(body["items"]) == 1
+    hit = body["items"][0]
+    assert hit["artifact_id"] == "src-1"
+    assert hit["score"] == 0.88
+    assert hit["chunk_count"] == 2
+    assert "Refunds are issued" in hit["snippet"]
+    assert hit["artifact"]["id"] == "src-1"
+    assert hit["filename"] == "refunds.pdf"
+
+
+def test_search_artifacts_admin_scope_uses_motet(art_client, mock_store):
+    mock_store.get_metadata.return_value = None
+
+    with _patch_artifact_rag_config(True), patch("motet.core.workers.global_invoker") as mock_invoker:
+        mock_invoker.execute_command.return_value = {
+            "status": "completed",
+            "result": {
+                "status": "success",
+                "data": {"chunks": [], "chunk_count": 0, "hybrid_enabled": True},
+            },
+        }
+        response = art_client.get(
+            "/api/v1/artifacts/search",
+            headers=MOCK_ADMIN_HEADERS,
+            params={"q": "policy", "tenant_id": "selected-tenant", "motet_id": "selected-motet"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["scope"] == "motet"
+    mock_invoker.execute_command.assert_called_once()
+
+
+def test_search_artifacts_scope_override_requires_admin(art_client, mock_store):
+    with _patch_artifact_rag_config(True):
+        response = art_client.get(
+            "/api/v1/artifacts/search",
+            headers=MOCK_PRINCIPAL_HEADERS,
+            params={"q": "policy", "tenant_id": "selected-tenant"},
+        )
+
+    assert response.status_code == 403
+
+
+def test_search_artifacts_conversation_scope_requires_id(art_client, mock_store):
+    with _patch_artifact_rag_config(True):
+        response = art_client.get(
+            "/api/v1/artifacts/search",
+            headers=MOCK_PRINCIPAL_HEADERS,
+            params={"q": "policy", "scope": "conversation"},
+        )
+
+    assert response.status_code == 400

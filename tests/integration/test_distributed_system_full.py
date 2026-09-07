@@ -8,7 +8,7 @@ Author: Matt Chisholm <matt@motet.dev>
 Last Modified: 2026-08-14
 
 Description:
-    Lane C coverage for POST /api/v1/chat against real Celery workers.
+    Lane C coverage for POST /api/v1/chat against real Taskiq workers.
     Replaces the older in-process suite that expected live-model essays and
     exact ``text/event-stream`` Content-Type strings.
 
@@ -18,7 +18,7 @@ Description:
 
 Dependencies:
     - tests.integration.conftest: native_chat_client, ready workers, Redis reset
-    - Celery workers from compose --profile workers
+    - Taskiq workers from compose --profile workers
 
 Usage:
     docker compose -f tests/docker-compose.test.yml --profile workers up -d worker-1
@@ -49,8 +49,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless a Celery worker is ready."""
+def _workers(ready_workers):
+    """Skip unless a Taskiq worker is ready."""
 
 
 async def test_basic_chat_distributed(native_chat_client) -> None:

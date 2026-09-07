@@ -78,13 +78,23 @@ MOTET_ENABLE_RESULT_CACHE=false             # Enable result cache
 MOTET_RETRIEVAL_VECTOR_WEIGHT=0.7           # Vector weight
 ```
 
+### Artifact Store
+
+```bash
+MOTET_ARTIFACT_STORE_BACKEND=redis           # redis|s3
+MOTET_ARTIFACT_STORE_S3_BUCKET=              # Required when backend=s3
+MOTET_ARTIFACT_STORE_S3_PREFIX=artifacts
+MOTET_ARTIFACT_STORE_S3_SSE=                 # empty|AES256|aws:kms (raw video objects)
+MOTET_ARTIFACT_STORE_S3_SSE_KMS_KEY_ID=      # KMS key id or alias when SSE is aws:kms
+```
+
 ### Distributed System Configuration
 
 ```bash
 # Redis
 MOTET_REDIS_URL=redis://localhost:6379/0
 MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL=redis://localhost:6379/1
-MOTET_VALKEY_CLIENT=redis                    # Application client (redis-py). Set glide to opt in; Celery stays on redis-py
+MOTET_VALKEY_CLIENT=redis                    # Application client (redis-py). Set glide to opt in; Taskiq and Pub/Sub stay on redis-py
 # MOTET_VALKEY_GLIDE_TIMEOUT_MS=30000        # GLIDE per-command timeout (ms)
 # MOTET_VALKEY_GLIDE_INFLIGHT=128            # Concurrent GLIDE commands per process
 
@@ -95,6 +105,10 @@ MOTET_REDIS_COMMAND_COMPLEX_OBJECT_THRESHOLD=5000
 # Scheduler/Events
 MOTET_SCHEDULER_MAX_CONCURRENT_TASKS=10
 MOTET_EVENTS_ENABLED=true
+
+# Bundle command placement / loop watchdog
+MOTET_BUNDLE_THREAD_POOL=0                   # Dedicated threads for bundle commands without on_loop; 0 = match --max-async-tasks
+MOTET_LOOP_WATCHDOG_THRESHOLD_MS=400         # Missed heartbeat before command_blocked_loop
 ```
 
 ### Authentication & Security
@@ -247,7 +261,7 @@ MOTET_MCP_HTTP_CLIENT_HOST=host.docker.internal # Reach sidecar from worker cont
 # MCP Docker containers get labels motet.mcp=1, motet.worker_id=<manager id>, and
 # motet.mcp.service_id=<service>. Startup sweep matches the raw manager id and the cloud_
 # form. HTTP start also reclaims leftovers for the same service_id or published host port.
-# The manager is a sibling process (not a child of Celery workers); worker restart does not
+# The manager is a sibling process (not a child of Taskiq workers); worker restart does not
 # stop MCP sidecars. Leftovers without labels: stop manually.
 MOTET_MCP_MANAGER_ID=                        # Stream / status prefix (local compose: mcp-local-default)
 MOTET_MCP_RESTART_MAX_PER_HOUR=3             # Per-service restart budget
@@ -272,6 +286,7 @@ skip tools on greetings:
 
 ```bash
 MOTET_TURN_GATE_SKIP_SIMPLE=true             # Greetings and acks skip the tool loop
+MOTET_TURN_SUSPEND_WAITS=1                   # Suspend long turn waits (model, tools, spawn). Default on for local compose and EC2. Set 0 or off to park.
 ```
 
 Per-request behavior is set on the request rather than the environment: see
@@ -330,7 +345,7 @@ MOTET_DEBUG_MODE=false                      # Enable debug mode
 
 # Convenience images (compose / motet-cli local up)
 MOTET_IMAGE_REGISTRY=ghcr.io/motet-ai       # Registry prefix for Motet-bearing images
-MOTET_IMAGE_TAG=v0.1.2                      # Product version tag; `local up` pulls, `--build` rebuilds
+MOTET_IMAGE_TAG=v0.2.0                      # Product version tag; `local up` pulls, `--build` rebuilds
 ```
 
 ### Circuit Breakers

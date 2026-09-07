@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
     Moonshot/Kimi provider adapter that extends the OpenAI Chat Completions adapter
@@ -33,7 +33,8 @@ Description:
     Moonshot-specific behavior, keeping the base adapter clean.
 
 Dependencies:
-    - openai: OpenAI Python SDK (sync)
+    - openai: official AsyncOpenAI client; await_sdk bridges to sync adapter methods
+    - motet.core.models.adapters.async_sdk: await official async SDK calls on the Taskiq loop
     - motet.core.models.adapters.providers.openai_chat_completions: Base adapter
 
 Usage:
@@ -87,6 +88,7 @@ from ....observability.tracing import get_tracer
 from ....config import Config
 from ....resilience import get_breaker_configured
 from ....workers.concurrency_primitives import worker_sleep
+from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
 from ..base import CapabilityDescriptor
 from ..prompt_caching import apply_prompt_cache_key
 from ...registry import get_model_spec
@@ -504,15 +506,11 @@ def _ensure_reasoning_content(messages: List[Dict[str, Any]]) -> None:
 
 def _build_moonshot_client(credentials: Optional[Dict[str, Any]]) -> Any:
     """Build OpenAI client configured for Moonshot API."""
-    try:
-        from openai import OpenAI
-    except Exception as exc:
-        raise RuntimeError("openai package not available") from exc
-
     creds = credentials or {}
-    api_key = creds.get("moonshot_api_key") or creds.get("api_key")
-    base_url = creds.get("base_url") or "https://api.moonshot.ai/v1"
-    return OpenAI(api_key=api_key, base_url=base_url)
+    return build_async_openai(
+        api_key=creds.get("moonshot_api_key") or creds.get("api_key"),
+        base_url=creds.get("base_url") or "https://api.moonshot.ai/v1",
+    )
 
 
 def _finish_reason_to_stop_reason(finish_reason: str, *, has_tool_calls: bool) -> StopReason:
@@ -637,7 +635,7 @@ class MoonshotChatCompletionsAdapter:
                         )
                         # ADR-0124: prompt_cache_key when enabled + capable.
                         apply_prompt_cache_key(params, request, provider=self.provider)
-                        return client.chat.completions.create(**params)
+                        return await_sdk(client.chat.completions.create(**params))
 
                     result = br.call(_call)
 
@@ -873,12 +871,12 @@ class MoonshotChatCompletionsAdapter:
                             tool_calls_format=repr(msg.get("tool_calls", [])[:1])[:200] if msg.get("tool_calls") else None,
                         )
 
-                stream = client.chat.completions.create(**stream_params)
+                stream = await_sdk(client.chat.completions.create(**stream_params))
 
                 final_usage: Optional[LLMUsage] = None
                 reasoning_chunks: List[str] = []
 
-                for event in stream:
+                for event in iter_sdk_stream(stream):
                     choice = None
                     if getattr(event, "choices", None) and len(event.choices) > 0:
                         choice = event.choices[0]

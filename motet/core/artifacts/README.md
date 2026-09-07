@@ -28,7 +28,7 @@ flowchart LR
 #### Backends
 
 - **`redis_artifact_store.py`** / **`get_artifact_store`**: Redis-backed payloads (default when `MOTET_ARTIFACT_STORE_BACKEND=redis`).
-- **`s3_artifact_store.py`**: S3-compatible payload store (Redis still holds metadata/indexes). Local distributed compose uses **SeaweedFS** (`weed mini`) via `MOTET_ARTIFACT_STORE_BACKEND=s3`; EC2 uses AWS S3. The **app-builder** edge worker (`motet-sdk/examples/bundles/app-builder/deploy/docker-compose.yml`) shares that same SeaweedFS endpoint over the external `motet_dev` network — do not run a second object store there or derivation on `edge_app_builder` will miss cloud-worker uploads. Inspect with `motet-cli artifacts` (or SeaweedFS Admin UI on `:23646` locally).
+- **`s3_artifact_store.py`**: S3-compatible payload store (Redis still holds metadata/indexes). Local distributed compose uses **SeaweedFS** (`weed mini`) via `MOTET_ARTIFACT_STORE_BACKEND=s3`; EC2 uses AWS S3. Object I/O uses **obstore**. **`s3_transport.py`** is the put/get/range/delete adapter. The **app-builder** edge worker (`motet-sdk/examples/bundles/app-builder/deploy/docker-compose.yml`) shares that same SeaweedFS endpoint over the external `motet_dev` network — do not run a second object store there or derivation on `edge_app_builder` will miss cloud-worker uploads. Inspect with `motet-cli artifacts` (or SeaweedFS Admin UI on `:23646` locally).
 - **`scoped_store.py`**: Namespaced wrapper enforcing scope on top of another store.
 
 #### Delivery helpers
@@ -42,6 +42,7 @@ flowchart LR
 
 ### Notes
 
+- **Portal I/O**: the Redis artifact store wraps whole `put` / `get` / `get_range` / `get_metadata` / `update_metadata` / `list` / `delete` methods in `run_blocking_io`. The S3 store keeps Redis indexes on the portal facade, awaits obstore `*_async` via `run_async_safe`, and uses `run_blocking_io` only for envelope encrypt/decrypt. The API download/stream path is off-portal and stays inline.
 - **Retention**: artifacts are durable by default. Callers may pass `ttl_seconds`
  for explicitly transient artifacts; the store does not apply a global default
  expiration.

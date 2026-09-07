@@ -9,7 +9,7 @@ Last Modified: 2026-08-26
 
 Description:
     Lane C checks that chat, streaming, memory list, and a cheap builtin
-    tool stay healthy on a small Celery fleet (mock-small). These are
+    tool stay healthy on a small Taskiq fleet (mock-small). These are
     smoke bars, not published benchmarks: no fictional local baselines
     and no required RPS scaling on two workers.
 
@@ -43,7 +43,7 @@ from tests.integration.conftest import (
     isolated_async_redis,
     native_chat_app,
     native_chat_client,
-    ready_celery_workers,
+    ready_workers,
     sse_assembled_text,
     sse_event_names,
 )
@@ -65,8 +65,8 @@ def _async_redis(isolated_async_redis):
 
 
 @pytest.fixture(autouse=True)
-def _workers(ready_celery_workers):
-    """Skip unless compose --profile workers has a ready Celery worker."""
+def _workers(ready_workers):
+    """Skip unless compose --profile workers has a ready Taskiq worker."""
 
 
 async def _chat(client, prompt: str, *, stream: bool = False):

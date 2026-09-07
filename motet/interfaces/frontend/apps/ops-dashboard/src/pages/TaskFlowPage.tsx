@@ -5,14 +5,14 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-09-05
  *
  * Description:
  *     In-app task flow view for a single task (main dashboard layout, not a popup).
  *     Opened from the Tasks table via "Flow", or from Cost events with
  *     ?taskId=&commandId= to jump to a specific command detail.
  *     Keeps the Tasks page header for continuity.
- *     Cancel on a still-running task calls POST /api/v1/tasks/{task_id}/cancel.
+ *     Cancel on a still-running or suspended task calls POST /api/v1/tasks/{task_id}/cancel.
  *
  * Notes:
  *     Dark mode comes from ThemeContext (not hard-coded Ant token hex sniffing).
@@ -44,9 +44,15 @@ import { cancelLiveTask, taskStatusIsCancellable } from "./taskCancel";
 import {
   fetchTaskFlow,
   fetchCommandDebugData,
-  getCommandTypeColors,
+  COMMAND_FAMILY_LEGEND,
+  COMMAND_LIVE_STATUS,
+  getCommandFamilyColors,
   baseCommandType,
   getAgenticLoopIterationLabel,
+  getResumeEpochLabel,
+  isCommandInProgressStatus,
+  isCommandRunning,
+  isCommandSuspended,
   type TaskFlowData,
   type TaskFlowCommand,
   type TaskFlowEvent,
@@ -68,6 +74,8 @@ function getStatusIconEmoji(status: string): string {
     case "running":
     case "executing":
       return "🔄";
+    case "suspended":
+      return "⏸";
     default:
       return "⏳";
   }
@@ -84,6 +92,8 @@ function getStatusColorHex(status: string): string {
     case "running":
     case "executing":
       return "#ffc107";
+    case "suspended":
+      return "#722ed1";
     default:
       return "#6c757d";
   }
@@ -168,12 +178,22 @@ function getModelNameDisplay(cmd: TaskFlowCommand): string {
 }
 
 function isCommandInProgress(cmd: TaskFlowCommand): boolean {
-  const s = (cmd.status ?? "").toLowerCase();
-  return ["running", "executing", "pending"].includes(s);
+  return isCommandInProgressStatus(cmd.status);
 }
 
 function getDurationDisplay(cmd: TaskFlowCommand): string {
-  if (isCommandInProgress(cmd) && cmd.duration_ms == null) return "TBD";
+  if (isCommandSuspended(cmd.status)) {
+    if (cmd.executed_at) {
+      const elapsed = Date.now() - new Date(cmd.executed_at).getTime();
+      if (!Number.isNaN(elapsed) && elapsed >= 0) {
+        if (elapsed < 1000) return "waiting";
+        if (elapsed < 60_000) return `waiting ${Math.round(elapsed / 1000)}s`;
+        return `waiting ${Math.round(elapsed / 60000)}m`;
+      }
+    }
+    return "waiting";
+  }
+  if (isCommandRunning(cmd.status) && cmd.duration_ms == null) return "TBD";
   if (cmd.duration_ms != null) return `${cmd.duration_ms}ms`;
   return "N/A";
 }
@@ -393,21 +413,7 @@ export function TaskFlowPage() {
   }
 
   const { commands = [], events = [] } = taskFlow ?? {};
-  const colorPalette = getCommandTypeColors(isDarkMode);
-
-  // Fixed legend order and labels matching task_flow_popup.html
-  const LEGEND_ITEMS: { key: string; label: string }[] = [
-    { key: "conversation_analysis", label: "conversation_analysis" },
-    { key: "agent", label: "agent / agentic_loop" },
-    { key: "model_inference", label: "model_inference" },
-    { key: "memory_reset", label: "memory_reset" },
-    { key: "prepare_context", label: "prepare_context" },
-    { key: "model_stream", label: "model_stream" },
-    { key: "finalize_turn", label: "finalize_turn" },
-    { key: "tool_execution", label: "tool_execution" },
-    { key: "workflow_execution", label: "workflow_execution" },
-    { key: "distributed_command", label: "distributed_command" },
-  ];
+  const familyColors = getCommandFamilyColors(isDarkMode);
 
   const tabItems = [
     {
@@ -438,19 +444,14 @@ export function TaskFlowPage() {
                     color: isDarkMode ? "#adb5bd" : "#495057",
                   }}
                 >
-                  Command Type Colors:
+                  Command families
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
-                  {LEGEND_ITEMS.map(({ key, label }) => {
-                    const colors =
-                      colorPalette[key] ?? {
-                        fill: "#868e96",
-                        stroke: "#adb5bd",
-                        color: "#000",
-                      };
+                  {COMMAND_FAMILY_LEGEND.map(({ family, label }) => {
+                    const colors = familyColors[family];
                     return (
                       <span
-                        key={key}
+                        key={family}
                         style={{ display: "flex", alignItems: "center", gap: 4 }}
                       >
                         <div
@@ -465,6 +466,40 @@ export function TaskFlowPage() {
                       </span>
                     );
                   })}
+                </div>
+                <div
+                  style={{
+                    marginTop: 8,
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 12,
+                    fontSize: 12,
+                    color: isDarkMode ? "#adb5bd" : "#495057",
+                  }}
+                >
+                  <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span
+                      style={{
+                        width: 16,
+                        height: 10,
+                        border: `2px dashed ${COMMAND_LIVE_STATUS.executing.border}`,
+                        borderRadius: 2,
+                      }}
+                    />
+                    executing (slot held)
+                  </span>
+                  <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span
+                      style={{
+                        width: 16,
+                        height: 10,
+                        border: `2px dashed ${COMMAND_LIVE_STATUS.suspended.border}`,
+                        borderRadius: 2,
+                        background: COMMAND_LIVE_STATUS.suspended.chipBg,
+                      }}
+                    />
+                    suspended (waiting, slot free)
+                  </span>
                 </div>
               </div>
               <TaskFlowGraph
@@ -548,13 +583,20 @@ export function TaskFlowPage() {
                     {commands.map((cmd) => {
                       const additionalInfo = getAdditionalInfo(cmd);
                       const iterationLabel = getAgenticLoopIterationLabel(cmd);
+                      const epochLabel = getResumeEpochLabel(cmd);
                       const statusColor = getStatusColorHex(cmd.status);
                       const inProgress = isCommandInProgress(cmd);
                       return (
                         <a
                           key={cmd.command_id}
                           href={`#cmd-${cmd.command_id}`}
-                          className={inProgress ? "task-flow-command-in-progress" : undefined}
+                          className={
+                            isCommandSuspended(cmd.status)
+                              ? "task-flow-command-suspended"
+                              : inProgress
+                                ? "task-flow-command-in-progress"
+                                : undefined
+                          }
                           style={{
                             display: "flex",
                             alignItems: "center",
@@ -582,6 +624,7 @@ export function TaskFlowPage() {
                               {cmd.command_type}
                               {additionalInfo ? ` • ${additionalInfo}` : ""}
                               {iterationLabel ? ` • ${iterationLabel}` : ""}
+                              {epochLabel ? ` • ${epochLabel}` : ""}
                             </div>
                             <div
                               style={{
@@ -606,6 +649,7 @@ export function TaskFlowPage() {
                   const toolName = getToolNameDisplay(cmd);
                   const modelName = getModelNameDisplay(cmd);
                   const iterationLabel = getAgenticLoopIterationLabel(cmd);
+                  const epochLabel = getResumeEpochLabel(cmd);
                   const childIds = childMap[cmd.command_id] ?? [];
                   const inProgress = isCommandInProgress(cmd);
                   const full = fullCommandData[cmd.command_id];
@@ -619,7 +663,13 @@ export function TaskFlowPage() {
                     <div
                       key={cmd.command_id}
                       id={`cmd-${cmd.command_id}`}
-                      className={inProgress ? "task-flow-command-in-progress" : undefined}
+                      className={
+                        isCommandSuspended(cmd.status)
+                          ? "task-flow-command-suspended"
+                          : inProgress
+                            ? "task-flow-command-in-progress"
+                            : undefined
+                      }
                       style={{
                         ...commandItemStyle,
                         scrollMarginTop: 20,
@@ -641,6 +691,7 @@ export function TaskFlowPage() {
                         {toolName ? <> | <strong>Tool:</strong> {toolName}</> : null}
                         {modelName ? <> | <strong>Model:</strong> {modelName}</> : null}
                         {iterationLabel ? <> | <strong>Loop:</strong> {iterationLabel}</> : null}
+                        {epochLabel ? <> | <strong>Resume:</strong> {epochLabel}</> : null}
                       </p>
                       <div style={{ marginBottom: 8, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {full ? (
@@ -963,9 +1014,8 @@ export function TaskFlowPage() {
             const completed = commands.filter((c) =>
               ["completed", "success"].includes((c.status || "").toLowerCase())
             ).length;
-            const running = commands.filter((c) =>
-              ["running", "executing", "pending"].includes((c.status || "").toLowerCase())
-            ).length;
+            const running = commands.filter((c) => isCommandRunning(c.status)).length;
+            const suspended = commands.filter((c) => isCommandSuspended(c.status)).length;
             const failed = commands.filter((c) =>
               ["failed", "error"].includes((c.status || "").toLowerCase())
             ).length;
@@ -980,6 +1030,11 @@ export function TaskFlowPage() {
                 {running > 0 && (
                   <div style={{ marginBottom: 4, fontSize: 12, color: token.colorText }}>
                     🟡 Running: {running}
+                  </div>
+                )}
+                {suspended > 0 && (
+                  <div style={{ marginBottom: 4, fontSize: 12, color: token.colorText }}>
+                    ⏸ Suspended: {suspended}
                   </div>
                 )}
                 {failed > 0 && (

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-30
+Last Modified: 2026-09-04
 
 Description:
     Persist one turn's canonical transcript to conversation-scoped memory.
@@ -20,7 +20,9 @@ Description:
     ``conversation_id`` overrides ``motet.conversation_id`` so a spawn child
     turn can be written on its isolated conversation. Optional ``spawn_children``
     is display-only card-pointer metadata on the parent row when the caller
-    passes it.
+    passes it. While ``motet.replaying``, the writer re-issues ``memory.store``
+    so a resumable journal hydrates and skips sequence allocation and the
+    commit lock.
 
 Dependencies:
     - motet.core.types: MemoryScopeType
@@ -232,6 +234,32 @@ def allocate_transcript_sequence(
     return seq
 
 
+def allocate_transcript_sequence_once(
+    conversation_id: str,
+    redis_client: Any,
+    *,
+    owner_id: str,
+    tenant_id: Optional[str] = None,
+) -> int:
+    """Allocate at most one sequence number per owner (replay-safe).
+
+    A resumable turn body re-runs on every journal re-entry; a bare INCR there
+    would allocate a fresh number per slice and could order the parent after
+    sub-agents it spawned. The first allocation is cached under the owner id
+    (the turn's command_id) and returned unchanged on every re-entry. Slices
+    of one command never run concurrently, so read-then-set is race-free.
+    """
+    logical = f"conversation:{conversation_id}:transcript_seq_owner:{owner_id}"
+    owner_key = _transcript_redis_key(logical, tenant_id)
+    existing = redis_client.get(owner_key)
+    if existing is not None:
+        raw = existing.decode() if isinstance(existing, bytes) else existing
+        return int(raw)
+    seq = allocate_transcript_sequence(conversation_id, redis_client, tenant_id)
+    redis_client.set(owner_key, str(seq), ex=_TRANSCRIPT_SEQ_TTL_SECONDS)
+    return seq
+
+
 def _memory_item_agent_id(memory: Any) -> str:
     """Qualified agent id stamped on a tool_invocation memory, or empty."""
     meta = getattr(memory, "metadata", None) or {}
@@ -347,6 +375,27 @@ def store_turn_transcript(
         from ..memory.constants import CONVERSATION_SCOPE_TAG_PREFIX
         cid = str(conversation_id or getattr(motet, "conversation_id", None) or "").strip() or None
         conversation_tags = [f"{CONVERSATION_SCOPE_TAG_PREFIX}{cid}"] if cid else []
+        if getattr(motet, "replaying", False):
+            # First slice already reserved the sequence and wrote the row.
+            # Re-issue memory.store so a resumable journal hydrates; skip
+            # INCR / commit / lock (those would diverge or skip the do()).
+            motet.memory.store(
+                content="Canonical transcript for replay.",
+                type="conversation_transcript",
+                tags=conversation_tags,
+                metadata={
+                    "schema_version": "1.0",
+                    "conversation_id": cid,
+                    "task_id": motet.task_id,
+                },
+                item_id=str(uuid4()),
+                working=False,
+                scope=MemoryScopeType.CONVERSATION,
+            )
+            result["canonical_transcript_stored"] = True
+            result["conversation_stored"] = True
+            result["duplicate_replay"] = True
+            return result
         resolved_author = resolve_transcript_agent_id(motet, explicit=agent_id)
         invs: List[Any] = []
         if include_tool_invocations:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     Local inference manager that runs inference operations in dedicated process pool.
@@ -13,7 +13,7 @@ Description:
     inference workers, automatic request batching, and model caching. Supports
     CPU, NVIDIA GPU, and Apple Silicon inference.
 
-    Per this manager is hoisted out of the Celery worker lifecycle and runs as an
+    Per this manager is hoisted out of the Taskiq worker lifecycle and runs as an
     independent supervised sibling service (compose service / k8s Deployment). Request and
     response Redis Streams are keyed on a shared ``manager_id`` so one manager serves all
     workers in an orchestrated unit and survives worker restarts while staying warm.
@@ -30,7 +30,7 @@ Usage:
     python -m motet.core.models.local.inference_manager --manager-id local-inference-default
 
 Notes:
-    - Runs independently of Celery workers (like MCPInstanceManager)
+    - Runs independently of Taskiq workers (like MCPInstanceManager)
     - Manages multiple inference workers across multiple devices (CPU/GPU/Apple Silicon)
     - Automatic request batching for 10-50x throughput improvement
     - Centralized model caching and memory management
@@ -152,7 +152,7 @@ class LocalInferenceManager:
     4. Workers process requests and publish to local-inference:{manager_id}:responses:{request_id}
     5. Automatic model loading and caching per device (CPU/GPU/Metal)
 
-    Hoisting (ADR-0105): this manager is a sibling service, decoupled from any single Celery
+    Hoisting: this manager is a sibling service, decoupled from any single Taskiq
     worker's lifecycle. Streams are keyed on the shared ``manager_id`` (not per-``worker_id``)
     so one long-lived manager serves all workers in an orchestrated unit and stays warm across
     worker restarts.
@@ -207,7 +207,7 @@ class LocalInferenceManager:
             "start_time": time.time()
         }
         # worker_id: bootstrap/observability attribution (who started this manager).
-        self.worker_id = worker_id or os.getenv('CELERY_WORKER_ID', 'default')
+        self.worker_id = worker_id or os.getenv("MOTET_WORKER_ID", "default")
         # manager_id: the canonical bus-routing prefix (ADR-0105 §R2/§R3). Every client that
         # this manager serves publishes to ``local-inference:{manager_id}:...`` streams.
         self.manager_id = manager_id or os.getenv('MOTET_LOCAL_INFERENCE_MANAGER_ID', 'local-inference-default')
@@ -250,7 +250,7 @@ class LocalInferenceManager:
             
             logger.info(
                 "Started Inference worker process",
-                celery_worker_id=self.worker_id,
+                worker_id=self.worker_id,
                 subprocess_id=i,
                 device_id=device_id,
                 pid=process.pid
@@ -513,7 +513,7 @@ class LocalInferenceManager:
         
         logger.info(
             "Inference worker process started",
-            celery_worker_id=self.worker_id,
+            worker_id=self.worker_id,
             subprocess_id=subprocess_id,
             device_id=device_id,
             pid=os.getpid()
@@ -536,7 +536,7 @@ class LocalInferenceManager:
             
             logger.info(
                 "Inference worker initialized",
-                celery_worker_id=self.worker_id,
+                worker_id=self.worker_id,
                 subprocess_id=subprocess_id,
                 device_id=device_id,
                 engine=model_cache.engine
@@ -592,13 +592,13 @@ class LocalInferenceManager:
                         pass
                 
                 except KeyboardInterrupt:
-                    logger.info("Inference worker interrupted", subprocess_id=subprocess_id, celery_worker_id=self.worker_id)
+                    logger.info("Inference worker interrupted", subprocess_id=subprocess_id, worker_id=self.worker_id)
                     break
                 except Exception as e:
                     logger.error(
                         "Error in Inference worker",
                         subprocess_id=subprocess_id,
-                        celery_worker_id=self.worker_id,
+                        worker_id=self.worker_id,
                         error=str(e),
                         exc_info=True
                     )
@@ -608,12 +608,12 @@ class LocalInferenceManager:
             logger.error(
                 "Fatal error in Inference worker",
                 subprocess_id=subprocess_id,
-                celery_worker_id=self.worker_id,
+                worker_id=self.worker_id,
                 error=str(e),
                 exc_info=True
             )
         finally:
-            logger.info("Inference worker process exiting", subprocess_id=subprocess_id, celery_worker_id=self.worker_id)
+            logger.info("Inference worker process exiting", subprocess_id=subprocess_id, worker_id=self.worker_id)
     
     def _process_batch_sync(
         self,
@@ -1376,7 +1376,7 @@ class LocalInferenceManager:
 # Entry point for standalone / sibling-service process (ADR-0042 Option 2; hoisted per ADR-0105).
 #
 # This module is launched as an independent supervised service (a sibling docker-compose
-# service or k8s Deployment), NOT spawned by a Celery worker. Its lifecycle is owned by the
+# service or k8s Deployment), NOT spawned by a Taskiq worker. Its lifecycle is owned by the
 # orchestrator, so it survives worker restarts while keeping models warm. Workers reach it via
 # the shared --manager-id (== MOTET_LOCAL_INFERENCE_MANAGER_ID) Redis Streams routing prefix.
 if __name__ == '__main__':

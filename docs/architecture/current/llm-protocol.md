@@ -37,9 +37,14 @@ Precedence: request override → ModelProfile → ModelSpec defaults → environ
 
 `OutputContract` is the provider-independent constraint. Agents may declare it on `AgentConfig` / turn data. Local models use grammar-constrained decoding where the spec requires it.
 
+## Adapter I/O
+
+Adapters stay `def complete` / `def stream`. Cloud providers use official async SDKs (`AsyncOpenAI`, `AsyncAnthropic`, Gemini `client.aio`) and await the Taskiq loop via `await_sdk`.
+
 ## Paths
 
 - Types: `motet/core/types`, `motet/core/models`
 - Adapters: `motet/core/models/adapters/providers/`
+- Async SDK bridge: `motet/core/models/adapters/async_sdk.py`
 - Renderers: `motet/core/models/rendering/`
 - Facade: `motet/interfaces/api/openai_compat/` (`MOTET_OPENAI_COMPAT_ENABLED`, default off)

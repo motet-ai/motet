@@ -24,7 +24,7 @@ From a clean clone, two decisions stand between you and an agent that calls a to
 | How spend is measured | Automatically, with per-model pricing shipped for registered cloud chat and reasoning models |
 | Who the caller is | A Keycloak realm, JWT, and principal and tenant context on every hop |
 | Where credentials are kept | An encrypted vault |
-| What runs work that outlives a request | Celery workers behind one command API |
+| What runs work that outlives a request | Taskiq workers behind one command API |
 | Where it runs in production | Install scripts for EC2 and Fargate |
 | How locked in you are to one provider | Seven cloud vendors (OpenAI, Anthropic, Gemini, xAI, Meta, DeepSeek, Moonshot) plus local llama.cpp and mock — [Supported models](./03a-supported-models.md) |
 
@@ -73,7 +73,7 @@ Agent kits that call an LLM and tools in one process are enough for many apps. M
 - **Worker specialization** (GPU for models, CPU for tools) behind one command API
 - **An OpenAI-shaped door** so existing clients can talk to the same stack
 
-The stack is Celery commands, Redis/Valkey, Postgres, a canonical LLM protocol, and an MCP manager process.
+The stack is Taskiq-backed commands, Redis/Valkey, Postgres, a canonical LLM protocol, and an MCP manager process.
 
 ## What you get
 

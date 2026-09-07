@@ -1,4 +1,6 @@
-celery
+taskiq>=0.12.0
+taskiq-redis>=1.2.0
+greenback>=1.2.0
 redis>=4.5.0
 valkey-glide>=2.5.0
 valkey-glide-sync>=2.5.0

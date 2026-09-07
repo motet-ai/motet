@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     High-performance vault client for distributed workers in the Motet
@@ -36,7 +36,9 @@ Usage:
 
 Notes:
     - Provides high-performance vault client for distributed workers
-    - Includes local caching for frequently accessed credentials
+    - Includes local caching for frequently accessed credentials, keyed by
+      (principal, tenant, motet, credential_key) so cross-tenant principals
+      never hit another tenant's entry; eviction drops all tenant variants
     - Supports automatic retry with exponential backoff
     - Integrates with command context and principal system
     - Includes metrics collection and monitoring
@@ -48,9 +50,12 @@ Notes:
 import asyncio
 import os
 import time
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 from pydantic import BaseModel
 import structlog
+
+# Local cache key: (principal_id, tenant_id, motet_id, credential_key).
+CacheKey = Tuple[str, str, str, str]
 
 from .vault_service import (
     DistributedVaultService,
@@ -93,15 +98,51 @@ class VaultClient:
     def __init__(self, config: Optional[VaultClientConfig] = None):
         self.config = config or VaultClientConfig()
         self.vault_service = DistributedVaultService()
-        self._local_cache: Dict[str, Dict[str, Any]] = {}
-        self._cache_timestamps: Dict[str, float] = {}
+        self._local_cache: Dict[CacheKey, Dict[str, Any]] = {}
+        self._cache_timestamps: Dict[CacheKey, float] = {}
         self._access_metrics: Dict[str, int] = {}
         
-    def _make_cache_key(self, principal_id: str, credential_key: str) -> str:
-        """Generate cache key for local caching."""
-        return f"{principal_id}:{credential_key}"
-    
-    def _is_cache_valid(self, cache_key: str) -> bool:
+    def _make_cache_key(
+        self,
+        principal_id: str,
+        credential_key: str,
+        *,
+        tenant_id: Optional[str] = None,
+        motet_id: Optional[str] = None,
+    ) -> "CacheKey":
+        """Local cache key: (principal, tenant, motet, credential_key).
+
+        Scoped by tenant and motet like the Redis-level vault cache, so a
+        principal acting across tenants (platform admin, cross-tenant service
+        account) can never be served another tenant's credential on a local
+        cache hit. Eviction helpers remove all tenant/motet variants because
+        invalidators often lack tenant context (over-evict, never under-evict).
+        """
+        return (principal_id, tenant_id or "", motet_id or "", credential_key)
+
+    def _evict_credential_entries(
+        self,
+        credential_key: str,
+        principal_ids: Optional[List[str]] = None,
+    ) -> int:
+        """Remove cached entries for ``credential_key`` across all tenants/motets.
+
+        When ``principal_ids`` is given, only entries for those principals are
+        removed; otherwise every principal's entry for the key is dropped.
+        Returns the number of cache entries removed.
+        """
+        keys_to_remove = [
+            key
+            for key in list(self._local_cache.keys())
+            if key[3] == credential_key
+            and (principal_ids is None or key[0] in principal_ids)
+        ]
+        for key in keys_to_remove:
+            self._local_cache.pop(key, None)
+            self._cache_timestamps.pop(key, None)
+        return len(keys_to_remove)
+
+    def _is_cache_valid(self, cache_key: "CacheKey") -> bool:
         """Check if cached credential is still valid."""
         if not self.config.enable_caching:
             return False
@@ -112,7 +153,7 @@ class VaultClient:
         cache_age = time.time() - self._cache_timestamps[cache_key]
         return cache_age < self.config.cache_ttl_seconds
     
-    def _get_from_cache(self, cache_key: str) -> Optional[Dict[str, Any]]:
+    def _get_from_cache(self, cache_key: "CacheKey") -> Optional[Dict[str, Any]]:
         """Get credential from local cache if valid."""
         if self._is_cache_valid(cache_key):
             if self.config.enable_metrics:
@@ -127,7 +168,7 @@ class VaultClient:
         
         return None
     
-    def _store_in_cache(self, cache_key: str, credential_data: Dict[str, Any]) -> None:
+    def _store_in_cache(self, cache_key: "CacheKey", credential_data: Dict[str, Any]) -> None:
         """Store credential in local cache."""
         if self.config.enable_caching:
             self._local_cache[cache_key] = credential_data
@@ -153,8 +194,13 @@ class VaultClient:
             Credential data dictionary or None if not found/unauthorized
         """
         try:
-            # Check local cache first
-            cache_key = self._make_cache_key(context.principal_id, credential_key)
+            # Check local cache first (scoped by tenant/motet from the context)
+            cache_key = self._make_cache_key(
+                context.principal_id,
+                credential_key,
+                tenant_id=context.tenant_id,
+                motet_id=getattr(context, "motet_id", None),
+            )
             cached_credential = self._get_from_cache(cache_key)
             
             if cached_credential:
@@ -347,12 +393,10 @@ class VaultClient:
             )
             
             if success:
-                # Clear local cache for this credential
-                cache_key = self._make_cache_key(context.principal_id, credential_key)
-                if cache_key in self._local_cache:
-                    del self._local_cache[cache_key]
-                if cache_key in self._cache_timestamps:
-                    del self._cache_timestamps[cache_key]
+                # Clear local cache for this credential (all tenant/motet variants)
+                self._evict_credential_entries(
+                    credential_key, principal_ids=[context.principal_id]
+                )
                 
                 logger.info("Credential stored successfully",
                            credential_key=credential_key,
@@ -394,16 +438,11 @@ class VaultClient:
                 tenant_id=context.tenant_id,
             )
             
-            # Clear from local cache (try both with and without principal)
-            cache_keys_to_clear = [
-                self._make_cache_key(principal_id, credential_key),
-                self._make_cache_key("", credential_key),
-            ]
-            for cache_key in cache_keys_to_clear:
-                if cache_key in self._local_cache:
-                    del self._local_cache[cache_key]
-                if cache_key in self._cache_timestamps:
-                    del self._cache_timestamps[cache_key]
+            # Clear from local cache (both with and without principal, all
+            # tenant/motet variants)
+            self._evict_credential_entries(
+                credential_key, principal_ids=[principal_id, ""]
+            )
             
             logger.info("Credential deleted",
                        credential_key=credential_key,
@@ -427,12 +466,13 @@ class VaultClient:
             principal_id: Optional principal ID to clear cache for specific principal only
         """
         if principal_id:
-            # Clear cache for specific principal
-            keys_to_remove = [key for key in self._local_cache.keys() if key.startswith(f"{principal_id}:")]
+            # Clear cache for specific principal (all tenants/motets/keys)
+            keys_to_remove = [
+                key for key in list(self._local_cache.keys()) if key[0] == principal_id
+            ]
             for key in keys_to_remove:
-                del self._local_cache[key]
-                if key in self._cache_timestamps:
-                    del self._cache_timestamps[key]
+                self._local_cache.pop(key, None)
+                self._cache_timestamps.pop(key, None)
         else:
             # Clear entire cache
             self._local_cache.clear()
@@ -440,27 +480,24 @@ class VaultClient:
         
         logger.info("Cache cleared", principal_id=principal_id)
 
-    def clear_cached_credential(self, principal_id: str, credential_key: str) -> None:
+    def clear_cached_credential(self, principal_id: str, credential_key: str) -> int:
         """
-        Clear a specific cached credential entry.
+        Clear a specific cached credential entry (all tenant/motet variants).
 
         This is safer than `clear_cache(principal_id)` when we only want to evict
         a single credential_key (e.g. oauth token keys) without wiping every
-        cached credential for the principal.
+        cached credential for the principal. Returns the number of entries
+        removed.
 
         Notes:
-        - VaultClient caches by "{principal_id}:{credential_key}" (see _make_cache_key).
+        - VaultClient caches by (principal, tenant, motet, credential_key)
+          (see _make_cache_key); eviction drops every tenant/motet variant.
         - Passing credential_key into clear_cache() is a common bug; clear_cache()
           expects a principal_id, not a credential_key.
         """
-        cache_key = self._make_cache_key(principal_id, credential_key)
-        removed = False
-        if cache_key in self._local_cache:
-            del self._local_cache[cache_key]
-            removed = True
-        if cache_key in self._cache_timestamps:
-            del self._cache_timestamps[cache_key]
-            removed = True or removed
+        removed = self._evict_credential_entries(
+            credential_key, principal_ids=[principal_id]
+        )
 
         logger.info(
             "Cached credential cleared",
@@ -468,6 +505,7 @@ class VaultClient:
             credential_key=credential_key,
             removed=removed,
         )
+        return removed
     
     def get_metrics(self) -> Dict[str, Any]:
         """Get client performance metrics."""

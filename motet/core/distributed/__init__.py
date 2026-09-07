@@ -12,7 +12,7 @@ Description:
 
     IMPORTANT:
         Keep this module lightweight. Importing heavy submodules here can easily create circular
-        imports during Celery worker startup. Prefer importing implementation modules directly
+        imports during Taskiq worker startup. Prefer importing implementation modules directly
         at the call site when needed.
 
 Dependencies:

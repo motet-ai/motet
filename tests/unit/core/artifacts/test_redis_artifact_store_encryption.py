@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-17
+Last Modified: 2026-09-03
 
 Description:
     Unit tests for ADR-0061 ToolArtifact storage when backed by Redis and protected by
@@ -200,5 +200,49 @@ def test_update_metadata_merges_without_changing_payload():
     assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == {
         "hello": "world"
     }
+
+
+def test_redis_payload_methods_use_run_blocking_io():
+    redis = FakeRedis()
+    store = _make_store(redis)
+    called: list[str] = []
+
+    def _passthrough(fn, *args, **kwargs):
+        called.append(getattr(fn, "__name__", ""))
+        return fn(*args, **kwargs)
+
+    with patch(
+        "motet.core.artifacts.redis_artifact_store.run_blocking_io",
+        side_effect=_passthrough,
+    ):
+        artifact_id = store.put(
+            payload=b"loop-offload",
+            content_type="application/octet-stream",
+            tenant_id="tenant-a",
+            principal_id="principal-1",
+            motet_id="default",
+        )
+        assert (
+            store.get(
+                artifact_id,
+                tenant_id="tenant-a",
+                principal_id="principal-1",
+                motet_id="default",
+            )
+            == b"loop-offload"
+        )
+        assert (
+            store.get_range(
+                artifact_id,
+                start=0,
+                end=3,
+                tenant_id="tenant-a",
+                principal_id="principal-1",
+                motet_id="default",
+            )
+            == b"loop"
+        )
+
+    assert called == ["_put_blocking", "_get_blocking", "_get_range_blocking"]
 
 

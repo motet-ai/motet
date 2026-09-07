@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     File read tool for the Motet distributed framework.
@@ -48,6 +48,7 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel
 
+from ...utils.async_helpers import run_blocking_io
 from ..protocol import err
 from ..registry import ToolRegistry
 from .path_policy import allowed_roots_from_csv, resolve_allowlisted_path
@@ -71,7 +72,7 @@ def _fmt(res: Dict[str, Any]) -> str:
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous file reading (ADR-0033: gevent/eventlet compatible)."""
+    """Read a file; blocking FS work offloads via ``run_blocking_io``."""
     path = params.get("path")
     allowlist = params.get("allowlist") or os.getenv("MOTET_FILE_READ_ALLOWLIST")
     max_bytes = int(params.get("max_bytes") or os.getenv("MOTET_FILE_READ_MAX_BYTES") or 65536)
@@ -83,16 +84,20 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         if deny:
             return err(deny)
         assert abs_path is not None
-        size = os.path.getsize(abs_path)
-        if size > max_bytes:
-            return err(f"file too large: {size} bytes > {max_bytes}")
-        with open(abs_path, "rb") as f:
-            data = f.read(max_bytes)
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = data[:128].hex()
-        return {"path": abs_path, "bytes": len(data), "text": text}
+
+        def _read_blocking() -> Dict[str, Any]:
+            size = os.path.getsize(abs_path)
+            if size > max_bytes:
+                return err(f"file too large: {size} bytes > {max_bytes}")
+            with open(abs_path, "rb") as f:
+                data = f.read(max_bytes)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = data[:128].hex()
+            return {"path": abs_path, "bytes": len(data), "text": text}
+
+        return run_blocking_io(_read_blocking)
     except FileNotFoundError:
         return err("file not found")
     except Exception as exc:

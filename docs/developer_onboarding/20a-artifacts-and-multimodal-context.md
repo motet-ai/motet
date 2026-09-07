@@ -14,7 +14,7 @@ Artifacts are **large, raw, or binary payloads** stored outside the hot conversa
    Conversation memory stores **references** (e.g. `artifact_id`, filename, content type, size), not raw payloads. Used for UI display, context assembly, and policy (e.g. which artifacts to include in the next turn).
 
 2. **Raw payloads in the Artifact Store**  
-   The **Artifact Store** holds the actual bytes (or structured payloads). Access is gated by tenant/principal and optional encryption-at-rest. Implementations include `RedisArtifactStore` (still supported) and `S3ArtifactStore` for S3-compatible backends — **SeaweedFS** in local distributed compose, **AWS S3** on EC2.
+   The **Artifact Store** holds the actual bytes (or structured payloads). Access is gated by tenant/principal and optional encryption-at-rest. Implementations include `RedisArtifactStore` (still supported) and `S3ArtifactStore` for S3-compatible backends — **SeaweedFS** in local distributed compose, **AWS S3** on EC2. S3 object I/O uses obstore.
 
 ## Artifact Kinds
 
@@ -52,7 +52,8 @@ REST API for listing, uploading, and downloading artifacts (see `interfaces/api/
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/v1/artifacts` | List artifacts (optional filters: `kind`, `conversation_id`; pagination: `limit`, `offset`) |
+| GET | `/api/v1/artifacts` | List artifacts (optional filters: `kind`, `conversation_id`, `q` contains match; pagination: `limit`, `offset`) |
+| GET | `/api/v1/artifacts/search` | Semantic search over indexed chunks (`q`, optional `conversation_id`, `artifact_tags`, `scope`, `top_k`); groups hits by source artifact |
 | POST | `/api/v1/artifacts` | Upload a file; returns `artifact_id`, `filename`, `content_type`, `bytes`, `kind` |
 | GET | `/api/v1/artifacts/indexing-status` | Bulk derived-text chunk indexing status: repeat query param `artifact_id` (max 80); includes chunk counts, derivation state, index health, and per-artifact eligibility |
 | GET | `/api/v1/artifacts/{id}/metadata` | Get artifact metadata |
@@ -66,7 +67,7 @@ REST API for listing, uploading, and downloading artifacts (see `interfaces/api/
 | POST | `/api/v1/artifacts/preparation/plan` | Dry-run preparation strategy selection |
 | DELETE | `/api/v1/artifacts/{id}` | Delete artifact |
 
-All endpoints require authentication (`get_current_principal`). Artifacts are scoped by tenant/principal/motet.
+All endpoints require authentication (`get_current_principal`). Artifacts are scoped by tenant/principal/motet. The Manage Artifacts page uses `q` for contains search and `GET /search` for semantic chunk search.
 
 Example metadata patch request:
 
@@ -111,7 +112,7 @@ Orchestration and derivation use the same store; see `motet.core.commands.builti
 ## Key Files and Modules
 
 - **Types and protocol**: `motet.core.artifacts.types` (ArtifactKind, ArtifactMetadata), `motet.core.artifacts.protocol` (ArtifactStoreProtocol)
-- **Store implementation**: `motet.core.artifacts.redis_artifact_store`, `motet.core.artifacts.scoped_store`
+- **Store implementation**: `motet.core.artifacts.redis_artifact_store`, `motet.core.artifacts.s3_artifact_store`, `motet.core.artifacts.scoped_store`. Redis artifact store operations (`put` / `get` / `get_range` / `get_metadata` / `update_metadata` / `list` / `delete`) use `run_blocking_io` on a command portal. The S3 store uses `run_blocking_io` only for envelope encrypt/decrypt; Redis indexes use the portal facade and obstore uses `*_async` via `run_async_safe`.
 - **API**: `motet.interfaces.api.v1.artifacts`
 - **Orchestration/commands**: `motet.core.commands.builtin.artifacts`, `motet.core.commands.builtin.derivation`
 - **Media/derivation**: `motet.core.media.derivation_service`, `motet.core.media.text_extraction`

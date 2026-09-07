@@ -437,7 +437,7 @@ motet-cli workflows runs cancel <workflow_run_id>
 ```
 
 In-flight steps finish before the boundary check; this is cooperative, not a
-hard Celery revoke.
+hard transport revoke.
 
 ### 7. Call another workflow (or yourself)
 

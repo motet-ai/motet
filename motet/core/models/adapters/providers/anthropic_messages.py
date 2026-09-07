@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     Anthropic provider adapter that targets the Anthropic **Messages API** and translates
@@ -28,7 +28,8 @@ Description:
     - Supports Anthropic's native web search via `server_tool_use` blocks.
 
 Dependencies:
-    - anthropic: Anthropic Python SDK (sync)
+    - anthropic: official AsyncAnthropic client; await_sdk bridges to sync adapter methods
+    - motet.core.models.adapters.async_sdk: await official async SDK calls on the Taskiq loop
     - motet.core.types: canonical protocol models (LLMRequest/LLMResponse, tool calls, usage, stop reasons)
     - motet.core.models.specs: model capability constants + registry lookup
 
@@ -101,6 +102,7 @@ from ....types import (
     UsageEvent,
     normalize_reasoning_effort,
 )
+from ..async_sdk import await_sdk, build_async_anthropic, iter_sdk_stream, sdk_stream_scope
 from ..base import CapabilityDescriptor
 from ..prompt_caching import prompt_caching_enabled
 from ...registry import get_model_spec
@@ -1130,11 +1132,6 @@ class AnthropicMessagesAdapter:
         temperature_raw = settings.get("temperature", 0.2)
         temperature = float(0.2 if temperature_raw is None else temperature_raw)
 
-        try:
-            from anthropic import Anthropic
-        except Exception as exc:
-            raise RuntimeError("anthropic package not available") from exc
-
         # Build extra headers for beta features
         beta_features: List[str] = []
         if enable_prompt_caching:
@@ -1144,7 +1141,7 @@ class AnthropicMessagesAdapter:
         if beta_features:
             extra_headers = {"anthropic-beta": ",".join(beta_features)}
 
-        client = Anthropic(api_key=api_key, default_headers=extra_headers)
+        client = build_async_anthropic(api_key=api_key, default_headers=extra_headers)
         params: Dict[str, Any] = {
             "model": model_name,
             "max_tokens": max_tokens,
@@ -1174,7 +1171,7 @@ class AnthropicMessagesAdapter:
             # Add beta header for extended thinking
             beta_features.append("interleaved-thinking-2025-05-14")
             extra_headers = {"anthropic-beta": ",".join(beta_features)}
-            client = Anthropic(api_key=api_key, default_headers=extra_headers)
+            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers)
             _log_anthropic_thinking_request(
                 operation=operation,
                 model_name=str(model_name),
@@ -1197,7 +1194,7 @@ class AnthropicMessagesAdapter:
         enable_thinking = prepared.enable_thinking
         apply_structured = prepared.apply_structured
 
-        result = prepared.client.messages.create(**prepared.params)
+        result = await_sdk(prepared.client.messages.create(**prepared.params))
         raw = _as_dict(result)
 
         output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw)
@@ -1268,13 +1265,13 @@ class AnthropicMessagesAdapter:
         # - emit text deltas via text_stream when available
         # - emit tool calls on completion by parsing the final message
         try:
-            with client.messages.stream(**params) as stream:
+            with sdk_stream_scope(client.messages.stream(**params)) as stream:
                 # ADR-0114: forced structured-output tool. Anthropic streams the tool
                 # input as `input_json_delta` chunks; surface them as text deltas so the
                 # consumer receives the (schema-shaped) JSON incrementally.
                 if apply_structured:
                     emitted_any = False
-                    for event in stream:
+                    for event in iter_sdk_stream(stream):
                         event_dict = _as_dict(event)
                         if event_dict.get("type") != "content_block_delta":
                             continue
@@ -1288,7 +1285,7 @@ class AnthropicMessagesAdapter:
                     final_msg = None
                     getter = getattr(stream, "get_final_message", None)
                     if callable(getter):
-                        final_msg = getter()
+                        final_msg = await_sdk(getter())
                     raw_final = _as_dict(final_msg) if final_msg is not None else {}
                     if not emitted_any:
                         # Fallback: no deltas captured; emit the final tool input once.
@@ -1308,7 +1305,7 @@ class AnthropicMessagesAdapter:
 
                 # Use event-based iteration for thinking support
                 if enable_thinking:
-                    for event in stream:
+                    for event in iter_sdk_stream(stream):
                         event_dict = _as_dict(event)
                         event_type = event_dict.get("type")
                         block = event_dict.get("content_block", {})
@@ -1355,14 +1352,14 @@ class AnthropicMessagesAdapter:
                     # Standard text streaming without thinking
                     text_stream = getattr(stream, "text_stream", None)
                     if text_stream is not None:
-                        for chunk in text_stream:
+                        for chunk in iter_sdk_stream(text_stream):
                             if chunk:
                                 yield TextDeltaEvent(text=str(chunk))
 
                 final_msg = None
                 getter = getattr(stream, "get_final_message", None)
                 if callable(getter):
-                    final_msg = getter()
+                    final_msg = await_sdk(getter())
 
                 raw_final = _as_dict(final_msg) if final_msg is not None else {}
                 output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw_final)

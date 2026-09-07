@@ -13,7 +13,7 @@ A schedule is a command executed later. There is no separate job system: when a 
 
 ## Who ticks the clock
 
-The **scheduler** service is a sibling container running Celery beat (`celery -A motet.core.workers.tasks beat`). Beat periodically triggers the recurring-schedule check and an hourly cleanup of expired schedules; workers execute the fired commands.
+The **scheduler** service is a sibling container running the Taskiq scheduler (`taskiq scheduler motet.core.workers.taskiq_app:scheduler`). It periodically triggers delayed/immediate checks, the recurring-schedule check, and an hourly cleanup of expired schedules; workers execute the fired commands.
 
 Duplicate-fire protection is a **per-schedule** distributed lock (`lock:schedule:{schedule_id}`), not a global lock. Rapid beat intervals or concurrent checks cannot double-run one schedule.
 
@@ -32,6 +32,6 @@ Suspend keeps the schedule and stops firing; resume recomputes the next executio
 
 - Manager: `motet/core/orchestration/scheduling/manager.py`, `cron_utils.py`
 - Command: `motet/core/commands/builtin/schedule.py`
-- Beat tasks: `motet/core/workers/schedule_tasks.py` (beat config in `celery_app.py`)
+- Scheduler tasks: `motet/core/workers/schedule_tasks.py` (labels on the Taskiq broker in `taskiq_app.py`)
 - API: `motet/interfaces/api/v1/schedules.py`
 - Onboarding: `docs/developer_onboarding/12-scheduled-commands.md`

@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-07
 
 Description:
     Unit tests for the S3-compatible artifact store backend. These tests verify
-    encrypted payload round-tripping, Redis-backed metadata indexes, and backend
-    factory selection without requiring a live S3 or SeaweedFS service.
+    encrypted payload round-tripping, Redis-backed metadata indexes, portal
+    Redis wrapping, envelope-only run_blocking_io, and backend factory
+    selection without requiring a live S3 or SeaweedFS service.
 
 Dependencies:
     - pytest: test runner
@@ -270,6 +271,43 @@ def test_s3_store_recovers_metadata_from_sidecar_and_rehydrates_indexes() -> Non
     assert artifact_id in redis.zsets["tenant-a:idx:art:tenant:tenant-a:source:source-a:kind:derived_text"]
 
 
+def test_s3_store_recovers_raw_video_metadata_from_sidecar() -> None:
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+
+    payload = b"\x00\x01" * 64
+    artifact_id = store.put(
+        payload=payload,
+        content_type="video/mp4",
+        tenant_id="tenant-a",
+        principal_id="principal-1",
+        motet_id="default",
+    )
+    object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"]
+    sidecar_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["metadata_object_key"]
+    assert object_key.endswith(f"{artifact_id}.bin")
+    assert sidecar_key.endswith(f"{artifact_id}.bin.metadata.json")
+    assert ("motet-artifacts", sidecar_key) in s3.objects
+
+    redis.hashes.clear()
+    redis.zsets.clear()
+
+    meta = store.get_metadata(
+        artifact_id,
+        tenant_id="tenant-a",
+        principal_id="principal-1",
+        motet_id="default",
+    )
+
+    assert meta is not None
+    assert meta.id == artifact_id
+    assert meta.payload_format == "raw"
+    assert redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"] == object_key
+    assert artifact_id in redis.zsets["tenant-a:idx:art:tenant:tenant-a"]
+    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == payload
+
+
 def test_s3_store_video_payload_stored_raw_with_sse() -> None:
     redis = FakeRedis()
     s3 = FakeS3Client()
@@ -407,6 +445,114 @@ def test_s3_store_raw_disabled_falls_back_to_envelope() -> None:
         store.get_range(artifact_id, start=0, end=4, tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
         == payload[:5]
     )
+
+
+def test_s3_envelope_methods_use_run_blocking_io_for_encrypt_only() -> None:
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    called: list[str] = []
+
+    def _passthrough(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        called.append(getattr(fn, "__name__", ""))
+        return fn(*args, **kwargs)
+
+    with patch(
+        "motet.core.artifacts.s3_artifact_store.run_blocking_io",
+        side_effect=_passthrough,
+    ):
+        artifact_id = store.put(
+            payload=b"loop-offload",
+            content_type="application/octet-stream",
+            tenant_id="tenant-a",
+            principal_id="principal-1",
+            motet_id="default",
+        )
+        assert (
+            store.get(
+                artifact_id,
+                tenant_id="tenant-a",
+                principal_id="principal-1",
+                motet_id="default",
+            )
+            == b"loop-offload"
+        )
+        assert (
+            store.get_range(
+                artifact_id,
+                start=0,
+                end=3,
+                tenant_id="tenant-a",
+                principal_id="principal-1",
+                motet_id="default",
+            )
+            == b"loop"
+        )
+
+    assert called == ["prepare_put", "process_get", "process_get"]
+
+
+def test_s3_raw_video_put_skips_store_encrypt_offload() -> None:
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    called: list[str] = []
+
+    def _passthrough(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        called.append(getattr(fn, "__name__", ""))
+        return fn(*args, **kwargs)
+
+    with patch(
+        "motet.core.artifacts.s3_artifact_store.run_blocking_io",
+        side_effect=_passthrough,
+    ):
+        artifact_id = store.put(
+            payload=b"0123456789",
+            content_type="video/mp4",
+            tenant_id="tenant-a",
+            principal_id="principal-1",
+            motet_id="default",
+        )
+        assert (
+            store.get(
+                artifact_id,
+                tenant_id="tenant-a",
+                principal_id="principal-1",
+                motet_id="default",
+            )
+            == b"0123456789"
+        )
+        assert (
+            store.get_range(
+                artifact_id,
+                start=0,
+                end=3,
+                tenant_id="tenant-a",
+                principal_id="principal-1",
+                motet_id="default",
+            )
+            == b"0123"
+        )
+
+    assert called == []
+
+
+def test_s3_store_wraps_injected_redis_in_portal_facade() -> None:
+    from motet.core.artifacts.s3_artifact_store import S3ArtifactStore
+    from motet.core.distributed.redis_manager import PortalRedisClient
+
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    assert isinstance(store._redis, PortalRedisClient)
+    scoped = S3ArtifactStore(
+        service_name="artifact_store_test",
+        s3_client=s3,
+        redis_client=store._redis,
+        config=DummyS3Config(),
+        encryption_service=DummyEncryptionService(),
+    )
+    assert scoped._redis is store._redis
 
 
 def test_get_artifact_store_selects_s3_backend() -> None:

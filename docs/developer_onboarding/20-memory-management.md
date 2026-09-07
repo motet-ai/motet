@@ -668,7 +668,7 @@ graph TD
 | `GET` | `/api/v1/memories/inspect` | Memory system state and statistics |
 | `POST` | `/api/v1/memories/clear` | Clear memories by type, tag, scope, or all |
 | `POST` | `/api/v1/memories/consolidate` | Consolidate STM → LTM |
-| `GET` | `/api/v1/memories/search` | Semantic search (vector KNN) |
+| `GET` | `/api/v1/memories/search` | Semantic search (vector KNN; optional `tenant_id` / `motet_id`) |
 | `POST` | `/api/v1/memories/search/eval` | Retrieval precision evaluation |
 | `GET` | `/api/v1/memories/vector/list` | List vector store entries by tag |
 
@@ -683,6 +683,8 @@ graph TD
 | `tag` | string | no | Tag to filter by (e.g. `agent:core.default`, `ltm`) |
 | `collection` | string | no | Collection name filter |
 | `entity` | string | no | Entity ID filter |
+| `tenant_id` | string | no | Manage tenant scope. Admin selection searches every principal in that tenant |
+| `motet_id` | string | no | Manage motet scope, combined with tenant when both are set |
 
 ### Distributed Commands
 

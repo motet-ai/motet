@@ -46,7 +46,7 @@ class TestDistributedCommandInvokerIntegration:
         
         # Mock all dependencies
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness, \
-             patch('motet.core.workers.celery_app.get_celery_app') as mock_celery, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
@@ -82,16 +82,6 @@ class TestDistributedCommandInvokerIntegration:
             })
             mock_readiness.return_value = mock_readiness_service
             
-            # Setup Celery mock
-            mock_celery_app = Mock()
-            mock_task_result = Mock()
-            mock_task_result.id = 'test-task-123'
-            mock_task_result.ready = Mock(return_value=True)
-            mock_task_result.successful = Mock(return_value=True)
-            mock_task_result.result = {'content': 'Test response'}
-            mock_celery_app.send_task = Mock(return_value=mock_task_result)
-            mock_celery.return_value = mock_celery_app
-            
             invoker.initialize()
             
             # Create a test command
@@ -117,10 +107,8 @@ class TestDistributedCommandInvokerIntegration:
             assert result is not None
             assert result == {'content': 'Test response'}
             
-            # Verify Celery was called
-            mock_celery_app.send_task.assert_called_once()
-            call_args = mock_celery_app.send_task.call_args
-            assert call_args[0][0] == 'imf.commands.process'  # Task name
+            mock_enqueue.assert_called_once()
+            assert mock_enqueue.call_args.kwargs.get("queue_name") == "worker.worker-1"
     
     @pytest.mark.asyncio
     @pytest.mark.requires_vault
@@ -129,7 +117,7 @@ class TestDistributedCommandInvokerIntegration:
         invoker = DistributedCommandInvoker()
         
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness, \
-             patch('motet.core.workers.celery_app.get_celery_app') as mock_celery, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
@@ -165,15 +153,6 @@ class TestDistributedCommandInvokerIntegration:
             })
             mock_readiness.return_value = mock_readiness_service
             
-            mock_celery_app = Mock()
-            mock_task_result = Mock()
-            mock_task_result.id = 'tenant-task-123'
-            mock_task_result.ready = Mock(return_value=True)
-            mock_task_result.successful = Mock(return_value=True)
-            mock_task_result.result = {'content': 'Tenant response'}
-            mock_celery_app.send_task = Mock(return_value=mock_task_result)
-            mock_celery.return_value = mock_celery_app
-            
             invoker.initialize()
             
             # Create command with tenant context
@@ -205,7 +184,7 @@ class TestDistributedCommandInvokerIntegration:
         invoker = DistributedCommandInvoker()
         
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness, \
-             patch('motet.core.workers.celery_app.get_celery_app') as mock_celery, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
@@ -236,15 +215,6 @@ class TestDistributedCommandInvokerIntegration:
                 last_heartbeat=1234567890
             ))
             mock_readiness.return_value = mock_readiness_service
-            
-            mock_celery_app = Mock()
-            mock_task_result = Mock()
-            mock_task_result.id = 'specific-task-123'
-            mock_task_result.ready = Mock(return_value=True)
-            mock_task_result.successful = Mock(return_value=True)
-            mock_task_result.result = {'content': 'Specific worker response'}
-            mock_celery_app.send_task = Mock(return_value=mock_task_result)
-            mock_celery.return_value = mock_celery_app
             
             invoker.initialize()
             
@@ -525,7 +495,7 @@ class TestPerformance:
         invoker = DistributedCommandInvoker()
         
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness, \
-             patch('motet.core.workers.celery_app.get_celery_app') as mock_celery, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
@@ -560,15 +530,6 @@ class TestPerformance:
                 'ready_workers': 1
             })
             mock_readiness.return_value = mock_readiness_service
-            
-            mock_celery_app = Mock()
-            mock_task_result = Mock()
-            mock_task_result.id = 'perf-task'
-            mock_task_result.ready = Mock(return_value=True)
-            mock_task_result.successful = Mock(return_value=True)
-            mock_task_result.result = {'content': 'Performance test response'}
-            mock_celery_app.send_task = Mock(return_value=mock_task_result)
-            mock_celery.return_value = mock_celery_app
             
             invoker.initialize()
             
@@ -609,8 +570,7 @@ class TestPerformance:
             # Should complete reasonably quickly (mocked, so very fast)
             assert execution_time < 1.0  # Should be much faster with mocks
             
-            # Verify Celery was called for each command
-            assert mock_celery_app.send_task.call_count == 5
+            assert mock_enqueue.call_count == 5
 
 
 if __name__ == "__main__":

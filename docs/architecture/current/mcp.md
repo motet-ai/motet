@@ -1,6 +1,6 @@
 # MCP
 
-A sibling **MCP manager** process owns MCP server children. Workers do not spawn or recycle those processes. Tool calls are worker commands; workers talk to the manager over Redis streams; the manager’s transports call the server (stdio or HTTP).
+A sibling **MCP manager** process owns MCP server children. Workers do not spawn or recycle those processes. Tool calls are worker commands; workers talk to the manager over Redis streams; the manager’s transports call the server (stdio or HTTP). On a command portal the worker awaits stream `XADD` / `XREADGROUP` / `XACK` on the Taskiq loop.
 
 Worker restart does not recycle MCP servers. One server failing must not take every MCP tool offline.
 

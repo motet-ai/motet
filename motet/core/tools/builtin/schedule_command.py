@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-02
 
 Description:
     Schedule command tool for the Motet distributed framework.
@@ -77,7 +77,8 @@ Notes:
       schedule is created; unknown fields are rejected rather than silently dropped,
       so a recurring schedule can never be created against a payload that fails on
       every firing
-    - Automatically extracts tenant/principal context from runtime stack
+    - Automatically extracts tenant/principal from identity and schedule
+      fields from MotetContext (task-local)
     - Executes ScheduleCommand via distributed invoker
     - Returns schedule_id for later management
     - Integrates with distributed command system
@@ -92,7 +93,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from ..registry import ToolRegistry, get_runtime_stack
+from ..registry import ToolRegistry, get_runtime_stack, get_tool_execution_context
 
 
 class ScheduleCommandParams(BaseModel):
@@ -153,7 +154,7 @@ class ScheduleCommandParams(BaseModel):
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Schedule a command for future execution (synchronous for Celery workers - ADR-0033).
+    Schedule a command for future execution (synchronous for Taskiq workers).
     
     Creates a ScheduleCommand and executes it via the distributed invoker to register
     the schedule with ScheduledCommandManager.
@@ -174,9 +175,11 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     if not stack:
         return err("runtime stack not available")
     
-    # Extract context from runtime stack
-    task_id = getattr(stack, "_task_id", None) or str(uuid4())
-    conversation_id = getattr(stack, "_conversation_id", None) or ""
+    # Conversation/task/schedule fields come from MotetContext (task-local),
+    # not attributes on the shared process stack.
+    ctx = get_tool_execution_context()
+    task_id = ctx.get("task_id") or str(uuid4())
+    conversation_id = ctx.get("conversation_id") or ""
     from ...workers.invoker_context import resolve_current_identity
     identity = resolve_current_identity()
     tenant_id = identity.tenant_id
@@ -192,13 +195,13 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
                 principal_id=principal_id,
                 principal_id_empty=not principal_id)
 
-    # Build schedule_context: stack-inherited values → explicit parsed.context → LLM model params.
+    # Build schedule_context: MotetContext → explicit parsed.context → LLM model params.
     # Each layer overrides the previous, so LLM-explicit model params always win.
     from motet.core.commands.command_data_classes import SCHEDULE_CONTEXT_KEYS
     inherited_schedule_context: Dict[str, Any] = {}
     for key in SCHEDULE_CONTEXT_KEYS:
         default = [] if key == "principal_roles" else (None if key == "enable_thinking" else "")
-        val = getattr(stack, f"_{key}", default)
+        val = ctx.get(key, default)
         if val is not None and val != "" and val != []:
             inherited_schedule_context[key] = val
 

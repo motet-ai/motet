@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-02
 
 Description:
     Unit tests for issue #242: gather/map fan-in via Motet cmd:outcome waits
@@ -110,8 +110,8 @@ def test_collect_child_wait_results_does_not_need_events() -> None:
         lambda command_id, **_kwargs: envelopes[command_id]
     )
     waited = {
-        "celery-a": CommandWaitResult("completed"),
-        "celery-b": CommandWaitResult("completed"),
+        "transport-a": CommandWaitResult("completed"),
+        "transport-b": CommandWaitResult("completed"),
     }
     with patch(
         "motet.core.distributed.task_control.wait_for_command_outcomes",
@@ -125,7 +125,7 @@ def test_collect_child_wait_results_does_not_need_events() -> None:
         collected = collect_child_wait_results(
             task_id="task-1",
             child_commands=children,  # type: ignore[arg-type]
-            waiter_ids=["celery-a", "celery-b"],
+            waiter_ids=["transport-a", "transport-b"],
             timeout_seconds=5.0,
             tenant_id="acme",
             motet_id="default",
@@ -167,7 +167,7 @@ def test_collect_skips_wait_when_outcomes_already_stored() -> None:
         collected = collect_child_wait_results(
             task_id="task-1",
             child_commands=children,  # type: ignore[arg-type]
-            waiter_ids=["celery-a", "celery-b"],
+            waiter_ids=["transport-a", "transport-b"],
             timeout_seconds=5.0,
         )
 
@@ -196,7 +196,7 @@ def test_collect_hydrates_envelope_when_wake_times_out() -> None:
     manager.retrieve_command_wait_outcome.side_effect = _retrieve
     with patch(
         "motet.core.distributed.task_control.wait_for_command_outcomes",
-        return_value={"celery-a": CommandWaitResult("timeout")},
+        return_value={"transport-a": CommandWaitResult("timeout")},
     ) as wait, patch(
         "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
         return_value=manager,
@@ -204,12 +204,12 @@ def test_collect_hydrates_envelope_when_wake_times_out() -> None:
         collected = collect_child_wait_results(
             task_id="task-1",
             child_commands=children,  # type: ignore[arg-type]
-            waiter_ids=["celery-a", "celery-b"],
+            waiter_ids=["transport-a", "transport-b"],
             timeout_seconds=5.0,
         )
 
     wait.assert_called_once()
-    assert wait.call_args[0][1] == ["celery-a"]
+    assert wait.call_args[0][1] == ["transport-a"]
     assert collected[0]["status"] == "timeout"
     assert collected[1]["status"] == "success"
     assert collected[1]["result"]["data"]["v"] == "b"
@@ -244,8 +244,8 @@ def test_collect_hydrates_completed_outcomes_in_parallel() -> None:
     with patch(
         "motet.core.distributed.task_control.wait_for_command_outcomes",
         return_value={
-            "celery-a": CommandWaitResult("completed"),
-            "celery-b": CommandWaitResult("completed"),
+            "transport-a": CommandWaitResult("completed"),
+            "transport-b": CommandWaitResult("completed"),
         },
     ), patch(
         "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
@@ -254,7 +254,7 @@ def test_collect_hydrates_completed_outcomes_in_parallel() -> None:
         collected = collect_child_wait_results(
             task_id="task-1",
             child_commands=children,  # type: ignore[arg-type]
-            waiter_ids=["celery-a", "celery-b"],
+            waiter_ids=["transport-a", "transport-b"],
             timeout_seconds=5.0,
         )
     elapsed = time.time() - t0
@@ -348,7 +348,7 @@ def test_gather_execute_does_not_register_event_observer() -> None:
         GatherCommand, "_create_routed_tasks", return_value=["sig-a"]
     ), patch(
         "motet.core.commands.concurrency._dispatch_signatures",
-        return_value=["celery-a"],
+        return_value=["transport-a"],
     ) as dispatch, patch(
         "motet.core.commands.concurrency.collect_child_wait_results",
         return_value=mapped,

@@ -4,20 +4,23 @@
 
 ### Purpose
 
-- **Async bridging in sync workers**: Run coroutines safely from synchronous Celery-compatible code paths without assuming a particular pool type.
+- **Async bridging in sync workers**: Run coroutines safely from synchronous command bodies without assuming a particular pool type.
 
 ### Core components
 
 #### `async_helpers.py`
 
-**`run_async_safe`** executes coroutines on an appropriate loop or thread offload depending on **`gevent` / `eventlet` / threaded** contexts (companion).
+**`run_async_safe`** awaits a coroutine on the Taskiq command portal, or on this thread's reused loop when there is no portal.
+
+**`run_blocking_io`** runs a sync callable on `asyncio.to_thread` when a portal is open, and inline otherwise. Portal helpers load on first portal use so slim siblings (embedding-server) can import this module without Redis.
 
 ### Usage
 
 ```python
-from motet.core.utils.async_helpers import run_async_safe
+from motet.core.utils.async_helpers import run_async_safe, run_blocking_io
 
-result = run_async_safe(some_async_function, timeout=30.0)
+result = run_async_safe(some_async_function())
+payload = run_blocking_io(open, path, "rb").read()
 ```
 
 ### Notes

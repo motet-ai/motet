@@ -171,6 +171,7 @@ class TestWorkerReadinessService:
                 assert stored_data["state"] == "starting"
                 assert stored_data["capabilities"] == capabilities
                 assert stored_data["warmup_completed"] is False
+                assert stored_data["active_commands"] == 0
                 mock_redis.sadd.assert_called_with("worker:registered", worker_id)
     
     def test_update_worker_state(self, readiness_service, mock_redis):
@@ -203,6 +204,7 @@ class TestWorkerReadinessService:
                 assert stored_data["state"] == "ready"
                 assert stored_data["tool_count"] == 15
                 assert stored_data["warmup_completed"] is True
+                assert "active_commands" not in stored_data
                 mock_redis.sadd.assert_called_with("worker:ready", worker_id)
     
     def test_mark_worker_ready(self, readiness_service, mock_redis):
@@ -237,6 +239,7 @@ class TestWorkerReadinessService:
                 assert stored_data["tool_count"] == 15
                 assert stored_data["mcp_tool_count"] == 8
                 assert stored_data["warmup_duration_ms"] == 2000
+                assert "active_commands" not in stored_data
                 mock_redis.sadd.assert_called_with("worker:ready", worker_id)
 
     def test_get_ready_workers(self, readiness_service, mock_redis):
@@ -409,6 +412,83 @@ class TestWorkerReadinessService:
         readiness_service.increment_active_commands("worker-1")
         mock_redis.hincrby.assert_called_with("worker:registration:worker-1", "active_commands", 1)
         mock_redis.sadd.assert_called_with("worker:registered", "worker-1")
+
+    def test_worker_heartbeat_does_not_overwrite_active_commands(
+        self, readiness_service, mock_redis
+    ):
+        """Heartbeat must not HSET a stale occupancy snapshot.
+
+        Slice increment/decrement is HINCRBY. A 30s heartbeat that rewrote
+        the hash from a prior GET stuck Manage Active at 1 after every
+        command finished.
+        """
+        worker_id = "test-worker-1"
+        worker_key = f"worker:registration:{worker_id}"
+        worker_data = {
+            "worker_id": worker_id,
+            "state": "ready",
+            "capabilities": ["model_inference"],
+            "last_heartbeat": "1234567890.0",
+            "warmup_completed": True,
+            "active_commands": 0,
+            "max_concurrency": 6,
+        }
+        mock_redis.hget.return_value = "0"
+        mock_health = MagicMock()
+        mock_health.health_check_sync.return_value = True
+        with patch(
+            "motet.core.distributed.redis_manager.get_redis_manager",
+            return_value=mock_health,
+        ), patch(
+            "motet.core.distributed.redis_manager.get_sync_redis_client",
+            return_value=mock_redis,
+        ), patch(
+            "motet.core.distributed.redis_manager.retrieve_structured_data_sync",
+            return_value=dict(worker_data),
+        ), patch(
+            "motet.core.distributed.redis_manager.store_structured_data_sync",
+        ) as mock_store:
+            assert readiness_service.worker_heartbeat(
+                worker_id, active_commands=1
+            ) is True
+        stored = mock_store.call_args[0][2]
+        assert "active_commands" not in stored
+        assert stored["state"] == "ready"
+        mock_redis.hget.assert_called_with(worker_key, "active_commands")
+
+    def test_worker_heartbeat_state_uses_live_hget(
+        self, readiness_service, mock_redis
+    ):
+        """Load state follows the live HINCRBY value, not the caller snapshot."""
+        worker_id = "test-worker-1"
+        worker_data = {
+            "worker_id": worker_id,
+            "state": "ready",
+            "capabilities": ["model_inference"],
+            "last_heartbeat": "1234567890.0",
+            "warmup_completed": True,
+            "active_commands": 0,
+            "max_concurrency": 6,
+        }
+        mock_redis.hget.return_value = b"2"
+        mock_health = MagicMock()
+        mock_health.health_check_sync.return_value = True
+        with patch(
+            "motet.core.distributed.redis_manager.get_redis_manager",
+            return_value=mock_health,
+        ), patch(
+            "motet.core.distributed.redis_manager.get_sync_redis_client",
+            return_value=mock_redis,
+        ), patch(
+            "motet.core.distributed.redis_manager.retrieve_structured_data_sync",
+            return_value=dict(worker_data),
+        ), patch(
+            "motet.core.distributed.redis_manager.store_structured_data_sync",
+        ) as mock_store:
+            readiness_service.worker_heartbeat(worker_id, active_commands=0)
+        stored = mock_store.call_args[0][2]
+        assert "active_commands" not in stored
+        assert stored["state"] == "accepting"
 
 
 class TestWorkerLifecycle:

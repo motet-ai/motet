@@ -68,7 +68,7 @@ Notes:
       ``worker_attribution`` field on a binding is observability only.
     - **Best-effort reaping.** ``reap_idle()`` is a sweep that walks the
       registry, kills containers idle for longer than the configured TTL,
-      and unbinds them. It is safe to call from a Celery beat task or a
+      and unbinds them. It is safe to call from a scheduler task or a
       background loop. Slice C wires it into a beat schedule.
 """
 
@@ -497,7 +497,7 @@ class WorkspaceContainerManager:
     def reap_idle(self) -> Dict[str, int]:
         """Sweep all bindings; remove containers whose idle age exceeds TTL.
 
-        Designed to be called from a Celery beat task (Slice C wires this
+        Designed to be called from a scheduler task (Slice C wires this
         in; Slice A leaves it callable). Returns a small report:
 
             { "scanned": int, "reaped_idle": int, "reaped_dead": int }

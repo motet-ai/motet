@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-03
 
 Description:
     Exact string-replacement editor for allowlisted files. Reads UTF-8 text,
@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 
+from ...utils.async_helpers import run_blocking_io
 from ..protocol import err
 from ..registry import ToolRegistry
 from .path_policy import allowed_roots_from_csv, resolve_allowlisted_path
@@ -62,7 +63,7 @@ class Params(BaseModel):
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous exact string replacement (gevent/eventlet compatible)."""
+    """Exact string replacement; blocking FS work offloads via ``run_blocking_io``."""
     path = params.get("path")
     old_string = params.get("old_string")
     new_string = params.get("new_string")
@@ -89,39 +90,42 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         if deny:
             return err(deny)
         assert abs_path is not None
-        if not os.path.exists(abs_path):
-            return err("file does not exist")
-        if not os.path.isfile(abs_path):
-            return err("path is not a file")
+        def _edit_blocking() -> Dict[str, Any]:
+            if not os.path.exists(abs_path):
+                return err("file does not exist")
+            if not os.path.isfile(abs_path):
+                return err("path is not a file")
 
-        with open(abs_path, "r", encoding="utf-8") as f:
-            content = f.read()
+            with open(abs_path, "r", encoding="utf-8") as f:
+                content = f.read()
 
-        count = content.count(old_string)
-        if count == 0:
-            return err("old_string not found")
-        if count > 1 and not replace_all:
-            return err(
-                f"old_string is not unique ({count} matches); "
-                "provide more context or set replace_all"
-            )
+            count = content.count(old_string)
+            if count == 0:
+                return err("old_string not found")
+            if count > 1 and not replace_all:
+                return err(
+                    f"old_string is not unique ({count} matches); "
+                    "provide more context or set replace_all"
+                )
 
-        if replace_all:
-            updated = content.replace(old_string, new_string)
-            replacements = count
-        else:
-            updated = content.replace(old_string, new_string, 1)
-            replacements = 1
+            if replace_all:
+                updated = content.replace(old_string, new_string)
+                replacements = count
+            else:
+                updated = content.replace(old_string, new_string, 1)
+                replacements = 1
 
-        data = updated.encode("utf-8")
-        with open(abs_path, "wb") as f:
-            bytes_written = f.write(data)
+            data = updated.encode("utf-8")
+            with open(abs_path, "wb") as f:
+                bytes_written = f.write(data)
 
-        return {
-            "path": abs_path,
-            "replacements": replacements,
-            "bytes_written": bytes_written,
-        }
+            return {
+                "path": abs_path,
+                "replacements": replacements,
+                "bytes_written": bytes_written,
+            }
+
+        return run_blocking_io(_edit_blocking)
     except UnicodeDecodeError:
         return err("file is not valid UTF-8")
     except PermissionError as e:

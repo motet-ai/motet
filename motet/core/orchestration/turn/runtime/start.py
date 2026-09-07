@@ -14,7 +14,7 @@ Description:
     slot for the whole turn. ``continue_after_budget`` rehydrates a
     ``budget_continue`` checkpoint with a fresh budget, then calls ``start``.
 
-    Resume stays in ``resume.py``. The Celery ``agent_loop`` command remains
+    Resume stays in ``resume.py``. The ``agent_loop`` worker command remains
     for ``core.spawn_agents`` children that need overlapping slots, and for
     the OpenAI-compat ``hosted_tools`` hop.
 

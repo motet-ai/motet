@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-09-05
 
 Description:
     Comprehensive worker readiness service for the Motet distributed framework.
@@ -39,7 +39,9 @@ Notes:
     - Integrates with Redis for distributed state management
     - Lists the fleet with ``SMEMBERS worker:registered`` then a pipelined ``HGETALL`` per id
     - ``worker:ready`` remains the ready-only set; do not use it as the full roster
-    - Active-command counters update only when the registration hash already exists
+    - Active-command counters move only by HINCRBY when the registration hash
+      already exists. Heartbeat and other hash rewrites omit the field so a
+      stale snapshot cannot stick Manage Active after a slice ends.
     - Supports tool discovery and MCP tool integration
 """
 
@@ -230,7 +232,7 @@ class WorkerReadinessService:
             motet_version=get_version(),
         )
         
-        self._store_worker_info(worker_info)
+        self._store_worker_info(worker_info, preserve_active_commands=False)
         pool_info = f" (pool: {pool_type})" if pool_type else ""
         logger.info(
             "worker_registered",
@@ -392,14 +394,15 @@ class WorkerReadinessService:
                                 worker_id: str,
                                 max_concurrency: int) -> None:
         """
-        Update worker's max_concurrency based on actual discovered processes.
-        
-        This method bridges the gap between ProcessHealthMonitor's dynamic process
-        discovery and WorkerReadinessService's capacity tracking for routing decisions.
-        
+        Update the advertised slot ceiling used by routing and Manage.
+
+        Asyncio / threads / greenlet pools publish
+        ``MOTET_WORKER_CONCURRENCY`` / ``--max-async-tasks``. Fork
+        publishes discovered process count.
+
         Args:
             worker_id: Worker ID to update
-            max_concurrency: Actual number of worker processes discovered
+            max_concurrency: Slot ceiling (or fork process count)
         """
         worker_info = self.get_worker_info(worker_id)
         if not worker_info:
@@ -438,7 +441,9 @@ class WorkerReadinessService:
         
         Args:
             worker_id: Worker identifier
-            active_commands: Current number of active commands
+            active_commands: Ignored. Slot occupancy is HINCRBY-only; a
+                caller snapshot here used to overwrite the live counter and
+                stick Manage Active at 1 after a slice ended.
             current_state: Optional explicit state override
             re_register_on_missing: If True, attempt to re-register worker if key is missing
             
@@ -467,22 +472,25 @@ class WorkerReadinessService:
             worker_data = retrieve_structured_data_sync("worker_readiness", worker_key, format_type="hash")
             
             if worker_data:
-                # Update heartbeat and status
+                # Update heartbeat and status. Never write active_commands:
+                # HINCRBY is the only mutator after register.
                 worker_data['last_heartbeat'] = str(time.time())
-                worker_data['active_commands'] = str(active_commands)
+                worker_data.pop('active_commands', None)
+                live_active = self._read_active_commands(sync_redis, worker_key)
                 
                 # Update state if provided
                 if current_state:
                     worker_data['state'] = current_state.value
                 else:
-                    # Auto-determine state based on load
+                    # Auto-determine state based on the live counter, not the
+                    # caller snapshot (that snapshot races with slice end).
                     current_state_value = worker_data.get('state', WorkerState.READY.value)
                     max_concurrency = int(worker_data.get('max_concurrency', 6))
                     
                     if current_state_value in [WorkerState.READY.value, WorkerState.ACCEPTING.value, WorkerState.BUSY.value]:
-                        if active_commands >= max_concurrency:
+                        if live_active >= max_concurrency:
                             worker_data['state'] = WorkerState.BUSY.value
-                        elif active_commands > 0:
+                        elif live_active > 0:
                             worker_data['state'] = WorkerState.ACCEPTING.value
                         else:
                             worker_data['state'] = WorkerState.READY.value
@@ -497,13 +505,13 @@ class WorkerReadinessService:
                 self._mark_registered(sync_redis, worker_id)
                 
                 # Real-time logging for immediate updates
-                if active_commands > 0:
+                if live_active > 0:
                     if DEBUG_MODE:
                         logger.debug(
                             "worker_heartbeat_state_updated",
                             worker_id=worker_id,
                             state=worker_data.get("state"),
-                            active_commands=active_commands,
+                            active_commands=live_active,
                         )
                 
                 # Get the current state for ready workers set management
@@ -788,12 +796,33 @@ class WorkerReadinessService:
     
     # Private methods
     
-    def _store_worker_info(self, worker_info: WorkerInfo) -> None:
-        """Store worker information in Redis with enhanced TTL using UnifiedRedisManager"""
+    def _read_active_commands(self, redis_client: Any, worker_key: str) -> int:
+        """Live slot count from the registration hash (HINCRBY source of truth)."""
+        raw = redis_client.hget(worker_key, "active_commands")
+        if raw is None:
+            return 0
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+
+    def _store_worker_info(
+        self, worker_info: WorkerInfo, *, preserve_active_commands: bool = True
+    ) -> None:
+        """Store worker information in Redis with enhanced TTL using UnifiedRedisManager.
+
+        ``preserve_active_commands`` (default True) omits the field so a
+        read-modify-write cannot clobber HINCRBY occupancy. Register is the
+        only caller that writes the counter (initializes to 0).
+        """
         from .redis_manager import store_structured_data_sync
         
         key = f"{self.WORKERS_KEY_PREFIX}{worker_info.worker_id}"
         data = worker_info.to_dict()
+        if preserve_active_commands:
+            data.pop("active_commands", None)
         if DEBUG_MODE:
             logger.debug(
                 "worker_info_store_start",

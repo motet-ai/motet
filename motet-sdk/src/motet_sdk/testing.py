@@ -12,6 +12,19 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from motet_sdk.context import (
+    AgentsHelper,
+    CommandsHelper,
+    ConversationsHelper,
+    MemoryHelper,
+    ModelsHelper,
+    RedisLike,
+    SchedulesHelper,
+    ToolsHelper,
+    VaultHelper,
+    WorkflowsHelper,
+)
+
 
 class MockMotetContext:
     """
@@ -40,19 +53,19 @@ class MockMotetContext:
         motet_id: str = "test-motet",
         metadata: Optional[Dict[str, Any]] = None,
         stream_key: str = "task:test-task:response",
-        redis: Any = None,
-        stack: Any = None,
-        memory: Any = None,
-        tools: Any = None,
-        models: Any = None,
-        agents: Any = None,
-        workflows: Any = None,
-        schedules: Any = None,
-        commands: Any = None,
-        conversations: Any = None,
-        vault: Any = None,
+        redis: Optional[RedisLike] = None,
+        memory: Optional[MemoryHelper] = None,
+        tools: Optional[ToolsHelper] = None,
+        models: Optional[ModelsHelper] = None,
+        agents: Optional[AgentsHelper] = None,
+        workflows: Optional[WorkflowsHelper] = None,
+        schedules: Optional[SchedulesHelper] = None,
+        commands: Optional[CommandsHelper] = None,
+        conversations: Optional[ConversationsHelper] = None,
+        vault: Optional[VaultHelper] = None,
         event_bus: Any = None,
         artifact_store: Any = None,
+        stack: Any = None,
         distributed_context: Any = None,
     ):
         self._task_id = task_id
@@ -64,7 +77,6 @@ class MockMotetContext:
         self._metadata = metadata or {}
         self._stream_key = stream_key
         self._redis = redis
-        self._stack = stack
         self._memory = memory
         self._tools = tools
         self._models = models
@@ -76,7 +88,8 @@ class MockMotetContext:
         self._vault = vault
         self._event_bus = event_bus
         self._artifact_store = artifact_store
-        self._distributed_context = distributed_context
+        self.stack = stack
+        self.distributed_context = distributed_context
 
     @property
     def task_id(self) -> str:
@@ -111,47 +124,43 @@ class MockMotetContext:
         return self._stream_key
 
     @property
-    def redis(self) -> Any:
+    def redis(self) -> Optional[RedisLike]:
         return self._redis
 
     @property
-    def stack(self) -> Any:
-        return self._stack
-
-    @property
-    def memory(self) -> Any:
+    def memory(self) -> Optional[MemoryHelper]:
         return self._memory
 
     @property
-    def tools(self) -> Any:
+    def tools(self) -> Optional[ToolsHelper]:
         return self._tools
 
     @property
-    def models(self) -> Any:
+    def models(self) -> Optional[ModelsHelper]:
         return self._models
 
     @property
-    def agents(self) -> Any:
+    def agents(self) -> Optional[AgentsHelper]:
         return self._agents
 
     @property
-    def workflows(self) -> Any:
+    def workflows(self) -> Optional[WorkflowsHelper]:
         return self._workflows
 
     @property
-    def schedules(self) -> Any:
+    def schedules(self) -> Optional[SchedulesHelper]:
         return self._schedules
 
     @property
-    def commands(self) -> Any:
+    def commands(self) -> Optional[CommandsHelper]:
         return self._commands
 
     @property
-    def conversations(self) -> Any:
+    def conversations(self) -> Optional[ConversationsHelper]:
         return self._conversations
 
     @property
-    def vault(self) -> Any:
+    def vault(self) -> Optional[VaultHelper]:
         return self._vault
 
     @property
@@ -163,8 +172,9 @@ class MockMotetContext:
         return self._artifact_store
 
     @property
-    def distributed_context(self) -> Any:
-        return self._distributed_context
+    def replaying(self) -> bool:
+        """Always False in the mock; run_resume_check exercises replay."""
+        return False
 
     def resolve_conversation_id(self, explicit_id: Optional[str] = None) -> str:
         return explicit_id or self._conversation_id or ""
@@ -216,6 +226,7 @@ class MockMotetContext:
         command: Any,
         data: Any,
         *,
+        suspend: bool = False,
         command_template: Optional[Dict[str, Any]] = None,
     ) -> Any:
         raise NotImplementedError("MockMotetContext.do() — stub in tests")
@@ -225,6 +236,7 @@ class MockMotetContext:
         command_data_pairs: List[Tuple[Any, Any]],
         *,
         raise_on_first_error: bool = True,
+        suspend: bool = False,
     ) -> List[Any]:
         raise NotImplementedError("MockMotetContext.join() — stub in tests")
 
@@ -235,6 +247,7 @@ class MockMotetContext:
         *,
         command_template: Optional[Dict[str, Any]] = None,
         batch_size: Optional[int] = None,
+        suspend: bool = False,
     ) -> List[Any]:
         raise NotImplementedError("MockMotetContext.apply() — stub in tests")
 
@@ -243,6 +256,7 @@ class MockMotetContext:
         command: Any,
         data: Any,
         *,
+        suspend: bool = False,
         command_template: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
         return None, {"message": "MockMotetContext.maybe() — stub in tests"}

@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-08-31
 
 Description:
-    Unit tests for manage-app memory browse/stats/forget endpoints with a
-    stubbed collector and memory manager (no Redis or Celery).
+    Unit tests for manage-app memory browse/stats/forget/search endpoints with a
+    stubbed collector, memory manager, and recall invoker (no Redis or Taskiq).
 
 Dependencies:
     - pytest, httpx
@@ -212,5 +212,109 @@ def test_forget_memories_calls_manager(monkeypatch: pytest.MonkeyPatch) -> None:
         assert data["deleted"] == 1
         assert data["ids"] == ["mem-note"]
         assert captured["memory_ids"] == ["mem-note"]
+
+    asyncio.run(_run())
+
+
+def _admin_headers() -> dict[str, str]:
+    return {
+        "X-Principal-Id": "p-admin",
+        "X-Tenant-Id": "admin-tenant",
+        "X-Motet-Id": "production",
+        "X-Roles": "motet-admin",
+    }
+
+
+def _patch_memory_search(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+    cfg = Config()
+    cfg.enable_vector_memory = True
+    monkeypatch.setattr(
+        "motet.interfaces.api.v1.memories._config_for_principal",
+        lambda _principal: cfg,
+    )
+    monkeypatch.setattr(
+        "motet.core.security.RateLimiter.rate_limit",
+        lambda self, key: None,
+    )
+
+    class _Invoker:
+        def initialize(self) -> None:
+            return None
+
+        def execute_command(self, command: object) -> dict[str, object]:
+            captured["command"] = command
+            return {
+                "status": "completed",
+                "result": {"status": "success", "data": {"items": []}},
+            }
+
+    monkeypatch.setattr("motet.core.workers.global_invoker", _Invoker())
+    return captured
+
+
+def test_search_memories_keeps_caller_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    _client_env(monkeypatch)
+    captured = _patch_memory_search(monkeypatch)
+
+    async def _run() -> None:
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=30) as client:
+            response = await client.get(
+                "/api/v1/memories/search",
+                params={"q": "quarterly goals", "tenant_id": "t-browse"},
+                headers=_headers(),
+            )
+        assert response.status_code == 200, response.text
+        command = captured["command"]
+        ctx = command.distributed_context
+        assert ctx.tenant_id == "t-browse"
+        assert ctx.principal_id == "p-browse"
+
+    asyncio.run(_run())
+
+
+def test_search_memories_admin_scope_omits_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    _client_env(monkeypatch)
+    captured = _patch_memory_search(monkeypatch)
+
+    async def _run() -> None:
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=30) as client:
+            response = await client.get(
+                "/api/v1/memories/search",
+                params={
+                    "q": "certification service",
+                    "tenant_id": "motet-global",
+                    "motet_id": "selected-motet",
+                },
+                headers=_admin_headers(),
+            )
+        assert response.status_code == 200, response.text
+        command = captured["command"]
+        ctx = command.distributed_context
+        assert ctx.tenant_id == "motet-global"
+        assert ctx.motet_id == "selected-motet"
+        assert not ctx.principal_id
+
+    asyncio.run(_run())
+
+
+def test_search_memories_scope_override_requires_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    _client_env(monkeypatch)
+    _patch_memory_search(monkeypatch)
+
+    async def _run() -> None:
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=30) as client:
+            response = await client.get(
+                "/api/v1/memories/search",
+                params={"q": "goals", "tenant_id": "other-tenant"},
+                headers=_headers(),
+            )
+        assert response.status_code == 403
 
     asyncio.run(_run())

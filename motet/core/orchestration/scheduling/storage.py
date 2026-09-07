@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-03
 
 Description:
     Redis-based storage system for schedule metadata and execution tracking in the Motet
@@ -40,6 +40,9 @@ Notes:
     - Supports schedule execution tracking and results
     - Integrates with distributed Redis manager
     - Includes comprehensive error handling and logging
+    - metadata / condition_expression / last_error are envelope-encrypted at
+      rest; retrieve_schedule and list_schedules accept decrypt_sensitive=False
+      for scans that only read plaintext fields (never persist such objects)
 """
 
 
@@ -127,8 +130,17 @@ class ScheduleStorage:
             return False
     
     
-    def retrieve_schedule(self, schedule_id: str) -> Optional[ScheduleMetadata]:
-        """Retrieve a schedule from Redis"""
+    def retrieve_schedule(
+        self, schedule_id: str, *, decrypt_sensitive: bool = True
+    ) -> Optional[ScheduleMetadata]:
+        """Retrieve a schedule from Redis.
+
+        With ``decrypt_sensitive=False`` the encrypted envelope is dropped and
+        ``metadata`` / ``condition_expression`` / ``last_error`` come back
+        empty. Use this for scans that only read plaintext fields (status,
+        timestamps); never persist such an object with ``update_schedule`` or
+        the sensitive payload would be overwritten with empty values.
+        """
         try:
             key = f"schedules:active:{schedule_id}"
             data = retrieve_structured_data_sync(
@@ -138,7 +150,13 @@ class ScheduleStorage:
             if not data:
                 return None
             
-            data = self._decrypt_sensitive_fields(data, schedule_id)
+            if decrypt_sensitive:
+                data = self._decrypt_sensitive_fields(data, schedule_id)
+            else:
+                data.pop("_sensitive_envelope", None)
+                data["metadata"] = {}
+                data["condition_expression"] = None
+                data["last_error"] = None
             # Convert ISO format strings back to datetime objects and handle enum conversions
             for field_name, field_value in data.items():
                 # Handle None string values
@@ -237,8 +255,18 @@ class ScheduleStorage:
                         error=str(e), exc_info=True)
             return False
     
-    def list_schedules(self, filters: Optional[ScheduleFilter] = None) -> List[ScheduleMetadata]:
-        """List schedules with optional filtering"""
+    def list_schedules(
+        self,
+        filters: Optional[ScheduleFilter] = None,
+        *,
+        decrypt_sensitive: bool = True,
+    ) -> List[ScheduleMetadata]:
+        """List schedules with optional filtering.
+
+        ``decrypt_sensitive=False`` skips envelope decryption per schedule
+        (see ``retrieve_schedule``); filters only read plaintext fields, so
+        matching is unaffected.
+        """
         try:
             if not filters:
                 filters = ScheduleFilter()
@@ -249,7 +277,9 @@ class ScheduleStorage:
             
             schedules = []
             for schedule_id in schedule_ids:
-                schedule = self.retrieve_schedule(schedule_id)
+                schedule = self.retrieve_schedule(
+                    schedule_id, decrypt_sensitive=decrypt_sensitive
+                )
                 if schedule and self._matches_filters(schedule, filters):
                     schedules.append(schedule)
             

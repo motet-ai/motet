@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-10
+Last Modified: 2026-09-03
 
 Description:
     Unit tests for workflow step ownership and suspension (issue #149):
@@ -87,6 +87,24 @@ def _memory_redis(stored: Dict[str, Any]) -> MagicMock:
     return client
 
 
+class _WakePipeline:
+    """Buffers ops and replays them against the fake client on execute()."""
+
+    def __init__(self, redis: "_WakeRedis") -> None:
+        self._redis = redis
+        self._ops: List[Any] = []
+
+    def __getattr__(self, name: str) -> Any:
+        def _queue(*args: Any, **kwargs: Any) -> "_WakePipeline":
+            self._ops.append((name, args, kwargs))
+            return self
+
+        return _queue
+
+    def execute(self) -> List[Any]:
+        return [getattr(self._redis, n)(*a, **k) for n, a, k in self._ops]
+
+
 class _WakeRedis:
     """Minimal Redis stand-in for workflow waiter registry + LPUSH wakes."""
 
@@ -94,6 +112,9 @@ class _WakeRedis:
         self.sets: Dict[str, set] = {}
         self.lists: Dict[str, list] = {}
         self.kv: Dict[str, Any] = {}
+
+    def pipeline(self) -> _WakePipeline:
+        return _WakePipeline(self)
 
     def exists(self, *keys: str) -> int:
         return sum(1 for key in keys if key in self.kv)
@@ -1362,7 +1383,7 @@ class TestOperatorPauseCancel:
                 tenant_id="tenant-a",
                 motet_id="default",
                 workflow_run_id=cp.workflow_run_id,
-                waiter_id="celery-wf-1",
+                waiter_id="transport-wf-1",
             )
             result = request_workflow_run_control(
                 tenant_id="tenant-a",
@@ -1376,7 +1397,7 @@ class TestOperatorPauseCancel:
                 motet_id="default",
                 workflow_run_id=cp.workflow_run_id,
             )
-            assert wake.lists.get(cancel_wake_key("celery-wf-1"))
+            assert wake.lists.get(cancel_wake_key("transport-wf-1"))
 
     def test_by_task_index_lists_active_run(self) -> None:
         stored: Dict[str, Any] = {}

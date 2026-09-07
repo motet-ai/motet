@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-02
 
 Description:
     REST API for registering and managing edge worker devices: issue device tokens,
@@ -108,7 +108,7 @@ async def _get_device_or_user_principal(request: Request) -> Principal:
 def _normalize_edge_worker_id(worker_id: str) -> str:
     """Normalize path worker id to canonical ``edge_*`` form."""
     wid = (worker_id or "").strip()
-    # Legacy Celery hostname prefix sometimes appeared as cloud_edge_*.
+    # Leftover hostname prefix sometimes appeared as cloud_edge_*.
     if wid.startswith("cloud_edge_"):
         wid = wid[len("cloud_") :]
     try:
@@ -340,7 +340,7 @@ class DeviceRegistrationResponse(BaseModel):
     device_id: str = Field(..., description="Stable device identifier", json_schema_extra={"example": "uuid"})
     worker_id: str = Field(
         ...,
-        description="Logical Celery worker id for this device",
+        description="Logical Taskiq worker id for this device",
         json_schema_extra={"example": "edge_5a0aaf4d"},
     )
     principal_id: str = Field(..., description="Principal (user) id that owns this device")

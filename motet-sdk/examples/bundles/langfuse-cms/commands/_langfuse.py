@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-05
+Last Modified: 2026-09-04
 
 Description:
 HTTP helpers for Langfuse Cloud prompt management and optional generation
@@ -158,12 +158,9 @@ def resolve_credentials(
     """
     if motet is not None:
         vault = getattr(motet, "vault", None)
-        context = getattr(motet, "distributed_context", None) or getattr(motet, "context", None)
-        if vault is not None and context is not None and hasattr(vault, "get_credential"):
+        if vault is not None and hasattr(vault, "get_credential"):
             try:
-                raw = vault.get_credential(credential_key=vault_key, context=context)
-            except TypeError:
-                raw = vault.get_credential(vault_key, context)
+                raw = vault.get_credential(vault_key)
             except Exception:
                 raw = None
             if isinstance(raw, dict) and raw:

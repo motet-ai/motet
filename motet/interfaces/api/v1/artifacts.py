@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-08-31
 
 Description:
     API endpoints for managing artifacts (uploads, downloads, listing).
     Implements (Tool Artifacts) and (User Uploads).
     preparation-aware chunk indexing status (GET /indexing-status)
     and reindex (POST /{id}/reindex).
+    Contains list filter (GET /?q=) and semantic chunk search
+    (GET /search) for the Manage Artifacts page.
     HTTP Range delivery, playback tokens (POST /{id}/playback-token),
     and token-authenticated inline streaming (GET /{id}/stream).
 
@@ -19,10 +21,11 @@ Dependencies:
     - fastapi: Web framework
     - motet.core.artifacts: Artifact store and types
     - motet.interfaces.api.shared.auth: Authentication
-    - motet.core.rag: Valkey chunk counts for status
+    - motet.core.rag: Valkey chunk counts for status and retrieve command
 
 Usage:
-    GET /api/v1/artifacts?kind=...&source_artifact_id=...
+    GET /api/v1/artifacts?kind=...&source_artifact_id=...&q=...
+    GET /api/v1/artifacts/search?q=...
     POST /api/v1/artifacts
     GET /api/v1/artifacts/indexing-status
     GET /api/v1/artifacts/{id}/metadata
@@ -76,6 +79,124 @@ class ArtifactListResponse(BaseModel):
     total: Optional[int] = Field(default=None, description="Total number of matching artifacts (if known)")
     limit: int = Field(..., description="Maximum number of items returned")
     offset: int = Field(..., description="Number of items skipped")
+
+
+class ArtifactSearchChunk(BaseModel):
+    """One retrieved chunk inside a semantic artifact search hit."""
+
+    source_artifact_id: str = Field(
+        ...,
+        description="Source artifact that produced this chunk",
+        json_schema_extra={"example": "art_01"},
+    )
+    derived_artifact_id: Optional[str] = Field(
+        default=None,
+        description="Derived artifact that contributed the chunk text, when present",
+        json_schema_extra={"example": "art_01_text"},
+    )
+    filename: Optional[str] = Field(
+        default=None,
+        description="Original filename when indexed",
+        json_schema_extra={"example": "refunds.pdf"},
+    )
+    content_text: str = Field(
+        ...,
+        description="Chunk text used for retrieval and display",
+        json_schema_extra={"example": "Refunds are issued within 14 days."},
+    )
+    similarity: float = Field(
+        ...,
+        description="Normalized vector similarity where higher is better",
+        json_schema_extra={"example": 0.91},
+    )
+    hybrid_score: float = Field(
+        ...,
+        description="Combined vector and lexical score where higher is better",
+        json_schema_extra={"example": 0.88},
+    )
+    lexical_score: float = Field(
+        default=0.0,
+        description="Keyword/phrase match score where higher is better",
+        json_schema_extra={"example": 0.4},
+    )
+    chunk_index: Optional[int] = Field(
+        default=None,
+        description="Zero-based chunk index for this source",
+        json_schema_extra={"example": 0},
+    )
+
+
+class ArtifactSearchHit(BaseModel):
+    """One source artifact grouped from semantic chunk hits."""
+
+    artifact_id: str = Field(
+        ...,
+        description="Source artifact ID",
+        json_schema_extra={"example": "art_01"},
+    )
+    artifact: Optional[ArtifactMetadata] = Field(
+        default=None,
+        description="Hydrated source artifact metadata when the store still has the object",
+    )
+    filename: Optional[str] = Field(
+        default=None,
+        description="Best filename from chunks or artifact metadata",
+        json_schema_extra={"example": "refunds.pdf"},
+    )
+    score: float = Field(
+        ...,
+        description="Best hybrid or similarity score among matched chunks",
+        json_schema_extra={"example": 0.88},
+    )
+    snippet: str = Field(
+        ...,
+        description="Short excerpt from the best-scoring chunk",
+        json_schema_extra={"example": "Refunds are issued within 14 days."},
+    )
+    chunk_count: int = Field(
+        ...,
+        ge=0,
+        description="Number of matching chunks for this source",
+        json_schema_extra={"example": 2},
+    )
+    chunks: List[ArtifactSearchChunk] = Field(default_factory=list, description="Matched chunks for this source")
+
+
+class ArtifactSearchResponse(BaseModel):
+    """Response for GET /api/v1/artifacts/search."""
+
+    items: List[ArtifactSearchHit] = Field(default_factory=list, description="Source artifacts ranked by retrieval score")
+    query: str = Field(
+        ...,
+        description="Search query that produced these hits",
+        json_schema_extra={"example": "refund policy"},
+    )
+    scope: str = Field(
+        ...,
+        description="Resolved retrieval scope: conversation, principal, or motet",
+        json_schema_extra={"example": "motet"},
+    )
+    skipped: bool = Field(
+        default=False,
+        description="True when artifact RAG is off or retrieval was skipped",
+        json_schema_extra={"example": False},
+    )
+    reason: Optional[str] = Field(
+        default=None,
+        description="Skip or empty-result reason when applicable",
+        json_schema_extra={"example": "artifact_rag_disabled"},
+    )
+    chunk_count: int = Field(
+        default=0,
+        ge=0,
+        description="Total matching chunks before grouping",
+        json_schema_extra={"example": 2},
+    )
+    hybrid_enabled: Optional[bool] = Field(
+        default=None,
+        description="Whether hybrid vector/keyword scoring ran for this query",
+        json_schema_extra={"example": True},
+    )
 
 
 class ArtifactBulkDeleteResponse(BaseModel):
@@ -674,6 +795,147 @@ def _normalize_artifact_tags(values: Any) -> List[str]:
     return list(dict.fromkeys(str(value).strip() for value in values or [] if str(value).strip()))
 
 
+_CONTAINS_SCAN_LIMIT = 500
+_SEARCH_SNIPPET_CHARS = 280
+
+
+def _unwrap_command_invoker_payload(result: Any) -> Dict[str, Any]:
+    """Normalize ``global_invoker.execute_command`` return value to a payload dict."""
+    if not isinstance(result, dict):
+        return {}
+    payload = result.get("result") if result.get("status") == "completed" else result
+    return payload if isinstance(payload, dict) else {}
+
+
+def _artifact_filename(item: Optional[ArtifactMetadata]) -> str:
+    """Return the stored filename from artifact metadata, if any."""
+    if item is None:
+        return ""
+    md = item.metadata or {}
+    return str(md.get("filename") or md.get("original_filename") or "").strip()
+
+
+def _artifact_matches_query(item: ArtifactMetadata, query: str) -> bool:
+    """Return True when artifact id, kind, type, filename, tags, or conversation contain query."""
+    needle = (query or "").strip().lower()
+    if not needle:
+        return True
+    md = item.metadata or {}
+    tags = md.get("artifact_tags") or []
+    if isinstance(tags, str):
+        tag_text = tags
+    elif isinstance(tags, list):
+        tag_text = " ".join(str(tag) for tag in tags)
+    else:
+        tag_text = ""
+    kind_value = item.kind.value if isinstance(item.kind, ArtifactKind) else str(item.kind)
+    haystack = " ".join(
+        part
+        for part in (
+            item.id,
+            kind_value,
+            item.content_type,
+            item.source_artifact_id or "",
+            item.principal_id or "",
+            _artifact_filename(item),
+            str(md.get("conversation_id") or ""),
+            tag_text,
+        )
+        if part
+    ).lower()
+    return needle in haystack
+
+
+def _snippet_from_text(text: str, *, limit: int = _SEARCH_SNIPPET_CHARS) -> str:
+    """Return a short display excerpt from retrieved chunk text."""
+    compact = " ".join((text or "").split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _resolve_artifact_search_scope(
+    *,
+    requested: Optional[str],
+    conversation_id: Optional[str],
+    has_admin_scope_override: bool,
+) -> Literal["conversation", "principal", "motet"]:
+    """Resolve RAG retrieval scope for Manage / HTTP artifact search."""
+    allowed = {"conversation", "principal", "motet"}
+    if requested and requested in allowed:
+        if requested == "conversation" and not (conversation_id or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="conversation_id is required when scope is conversation",
+            )
+        return cast(Literal["conversation", "principal", "motet"], requested)
+    if (conversation_id or "").strip():
+        return "conversation"
+    if has_admin_scope_override:
+        return "motet"
+    return "principal"
+
+
+def _group_search_hits(
+    chunks: List[Dict[str, Any]],
+    *,
+    store: ArtifactStoreProtocol,
+    tenant_id: Optional[str],
+    principal_id: Optional[str],
+    motet_id: Optional[str],
+) -> List[ArtifactSearchHit]:
+    """Group retrieved chunks by source artifact and hydrate store metadata."""
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        source_id = str(chunk.get("source_artifact_id") or "").strip()
+        if not source_id:
+            continue
+        grouped.setdefault(source_id, []).append(chunk)
+
+    hits: List[ArtifactSearchHit] = []
+    for source_id, group in grouped.items():
+        best = max(
+            group,
+            key=lambda row: float(row.get("hybrid_score") or row.get("similarity") or 0.0),
+        )
+        score = float(best.get("hybrid_score") or best.get("similarity") or 0.0)
+        meta = store.get_metadata(
+            source_id,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            motet_id=motet_id,
+        )
+        filename = str(best.get("filename") or "").strip() or _artifact_filename(meta) or None
+        mapped_chunks = [
+            ArtifactSearchChunk(
+                source_artifact_id=source_id,
+                derived_artifact_id=str(row.get("derived_artifact_id") or "") or None,
+                filename=str(row.get("filename") or "") or None,
+                content_text=str(row.get("content_text") or ""),
+                similarity=float(row.get("similarity") or 0.0),
+                hybrid_score=float(row.get("hybrid_score") or 0.0),
+                lexical_score=float(row.get("lexical_score") or 0.0),
+                chunk_index=int(row["chunk_index"]) if row.get("chunk_index") is not None else None,
+            )
+            for row in group
+        ]
+        hits.append(
+            ArtifactSearchHit(
+                artifact_id=source_id,
+                artifact=meta,
+                filename=filename,
+                score=score,
+                snippet=_snippet_from_text(str(best.get("content_text") or "")),
+                chunk_count=len(group),
+                chunks=mapped_chunks,
+            )
+        )
+    hits.sort(key=lambda hit: hit.score, reverse=True)
+    return hits
+
+
 @router.get("", response_model=ArtifactListResponse)
 async def list_artifacts(
     kind: Optional[ArtifactKind] = Query(None, description="Filter by artifact kind"),
@@ -681,6 +943,11 @@ async def list_artifacts(
     source_artifact_id: Optional[str] = Query(
         None,
         description="Filter to derived artifacts for a given source artifact ID",
+    ),
+    q: Optional[str] = Query(
+        None,
+        description="Substring match on id, filename, kind, content type, tags, and conversation id",
+        json_schema_extra={"example": "refunds.pdf"},
     ),
     tenant_id: Optional[str] = Query(None, description="Admin-only tenant scope override"),
     motet_id: Optional[str] = Query(None, description="Admin-only motet/environment scope override"),
@@ -693,6 +960,7 @@ async def list_artifacts(
 
     Combine ``kind`` and ``source_artifact_id`` to discover derived artifacts
     (for example ``kind=derived_video_poster`` for a video upload's poster frame).
+    Pass ``q`` for a contains match over the newest artifacts in scope.
     """
     effective_motet_id, effective_tenant_id, effective_principal_id = _resolve_artifact_scope(
         principal,
@@ -700,12 +968,15 @@ async def list_artifacts(
         motet_id=motet_id,
     )
     store = get_artifact_store()
+    query = (q or "").strip()
+    list_limit = _CONTAINS_SCAN_LIMIT if query else limit
+    list_offset = 0 if query else offset
     items = store.list(
         kind=kind,
         conversation_id=conversation_id,
         source_artifact_id=source_artifact_id,
-        limit=limit,
-        offset=offset,
+        limit=list_limit,
+        offset=list_offset,
         tenant_id=effective_tenant_id,
         principal_id=effective_principal_id,
         motet_id=effective_motet_id,
@@ -713,11 +984,151 @@ async def list_artifacts(
     if source_artifact_id:
         expected = source_artifact_id.strip()
         items = [item for item in items if (item.source_artifact_id or "").strip() == expected]
-    
+    total: Optional[int] = None
+    if query:
+        items = [item for item in items if _artifact_matches_query(item, query)]
+        total = len(items)
+        items = items[offset : offset + limit]
+
     return ArtifactListResponse(
         items=items,
+        total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get(
+    "/search",
+    response_model=ArtifactSearchResponse,
+    summary="Search indexed artifact chunks",
+    description=(
+        "Semantic (hybrid) search over indexed artifact chunks. "
+        "Uses the same retrieval path as agent artifact RAG. "
+        "Conversation scope requires conversation_id; admin tenant/motet overrides use motet scope."
+    ),
+    response_description="Source artifacts grouped from matching chunks",
+    responses={
+        200: {"description": "Search completed or skipped because artifact RAG is off"},
+        400: {"description": "Conversation scope requested without conversation_id"},
+        403: {"description": "Admin role required for artifact scope override"},
+        503: {"description": "Retrieval command failed or embeddings are unavailable"},
+    },
+)
+async def search_artifacts(
+    q: str = Query(..., min_length=1, description="Natural-language query for indexed artifact chunks"),
+    top_k: int = Query(20, ge=1, le=50, description="Maximum chunks to retrieve before grouping"),
+    conversation_id: Optional[str] = Query(None, description="Required when scope is conversation"),
+    artifact_tags: Optional[List[str]] = Query(
+        None,
+        description="Optional artifact tags that narrow retrieval within the resolved scope",
+    ),
+    scope: Optional[Literal["conversation", "principal", "motet"]] = Query(
+        None,
+        description="Optional explicit retrieval scope. Defaults from conversation_id or admin override.",
+    ),
+    tenant_id: Optional[str] = Query(None, description="Admin-only tenant scope override"),
+    motet_id: Optional[str] = Query(None, description="Admin-only motet/environment scope override"),
+    principal: Principal = Depends(get_current_principal),
+) -> ArtifactSearchResponse:
+    """Search indexed artifact chunks and return source artifacts ranked by score."""
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="q is required")
+
+    has_admin_scope_override = bool(tenant_id or motet_id)
+    resolved_scope = _resolve_artifact_search_scope(
+        requested=scope,
+        conversation_id=conversation_id,
+        has_admin_scope_override=has_admin_scope_override and is_admin_principal(principal),
+    )
+    effective_motet_id, effective_tenant_id, effective_principal_id = _resolve_artifact_scope(
+        principal,
+        tenant_id=tenant_id,
+        motet_id=motet_id,
+    )
+    _, _, caller_principal_id = get_principal_context(principal)
+    command_principal_id = effective_principal_id or caller_principal_id
+
+    from ....core.config import Config
+
+    cfg = Config()
+    if not bool(getattr(cfg, "artifact_rag_enabled", False)):
+        return ArtifactSearchResponse(
+            items=[],
+            query=query,
+            scope=resolved_scope,
+            skipped=True,
+            reason="artifact_rag_disabled",
+            chunk_count=0,
+        )
+
+    from motet.core.commands.builtin.rag import rag_retrieve_context
+    from motet.core.commands.command_data_classes import RagRetrieveContextData
+    from ....core.workers import global_invoker
+
+    global_invoker.initialize()
+    command = rag_retrieve_context(
+        task_id=str(uuid.uuid4()),
+        conversation_id=(conversation_id or "").strip(),
+        tenant_id=effective_tenant_id,
+        principal_id=command_principal_id,
+        motet_id=effective_motet_id,
+        data=RagRetrieveContextData(
+            query_text=query,
+            scope=resolved_scope,
+            conversation_id=(conversation_id or "").strip() or None,
+            artifact_tags=_normalize_artifact_tags(artifact_tags) or None,
+            top_k=top_k,
+            token_budget=8000,
+        ),
+    )
+    try:
+        result = await asyncio.to_thread(global_invoker.execute_command, command)
+    except Exception as exc:
+        logger.error("Artifact search failed", query=query, error=str(exc), exc_info=True)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    payload = _unwrap_command_invoker_payload(result)
+    if payload.get("status") == "error" or (
+        isinstance(result, dict) and result.get("status") == "error"
+    ):
+        err = payload.get("error") or (result.get("error") if isinstance(result, dict) else {}) or {}
+        msg = err.get("message", "Artifact search failed") if isinstance(err, dict) else str(err)
+        logger.error("Artifact search command error", query=query, error=msg)
+        raise HTTPException(status_code=503, detail=msg)
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        data = {}
+    if data.get("skipped"):
+        return ArtifactSearchResponse(
+            items=[],
+            query=query,
+            scope=resolved_scope,
+            skipped=True,
+            reason=str(data.get("reason") or "skipped"),
+            chunk_count=0,
+            hybrid_enabled=data.get("hybrid_enabled"),
+        )
+
+    raw_chunks = data.get("chunks") or []
+    chunks = [chunk for chunk in raw_chunks if isinstance(chunk, dict)]
+    store = get_artifact_store()
+    hits = _group_search_hits(
+        chunks,
+        store=store,
+        tenant_id=effective_tenant_id,
+        principal_id=effective_principal_id,
+        motet_id=effective_motet_id,
+    )
+    return ArtifactSearchResponse(
+        items=hits,
+        query=query,
+        scope=resolved_scope,
+        skipped=False,
+        chunk_count=int(data.get("chunk_count") or len(chunks)),
+        hybrid_enabled=data.get("hybrid_enabled"),
     )
 
 

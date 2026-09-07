@@ -5,7 +5,7 @@
 ### Purpose
 
 - **Consistent tenancy / role visibility**: Entries carry explicit grants checked by filters instead of ad hoc string prefixes everywhere.
-- **Pool-safe mutations**: Registry methods synchronize with concurrency primitives suited to Celery pool types (companions).
+- **Pool-safe mutations**: Registry methods synchronize with concurrency primitives suited to worker pool types (companions).
 - **Qualified IDs**: Parsing and normalization helpers keep `{namespace}.{resource}` semantics aligned across registrars.
 
 ### Core components

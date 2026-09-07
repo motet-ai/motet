@@ -5,10 +5,10 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-02
 
 Description:
-    Lightweight local inference client for Celery workers. Uses Redis Streams
+    Lightweight local inference client for Taskiq workers. Uses Redis Streams
     for request/response communication with local inference process pool. Pure I/O
     operation that works with ANY worker pool type (fork, threads, eventlet, gevent).
     Supports CPU, NVIDIA GPU, and Apple Silicon inference.
@@ -20,6 +20,8 @@ Description:
 
 Dependencies:
     - redis: Redis Streams for communication
+    - motet.core.distributed.redis_manager: portal_redis_call so XADD/XREAD/DEL
+      await on a command portal
     - structlog: Structured logging
 
 Usage:
@@ -38,7 +40,7 @@ Usage:
 
 Notes:
     - Pure I/O operation - no device-specific code in workers
-    - Works with ANY Celery pool type (fork, threads, eventlet, gevent)
+    - Works with ANY worker pool type (asyncio, threads, fork)
     - Automatically batched by LocalInferenceManager
     - Follows MCP parent process pattern
 """
@@ -47,7 +49,7 @@ import os
 import json
 import time
 from uuid import uuid4
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -55,7 +57,7 @@ logger = structlog.get_logger(__name__)
 
 class LocalInferenceClient:
     """
-    Lightweight client for local inference from Celery workers.
+    Lightweight client for local inference from Taskiq workers.
     
     This client makes local inference a pure I/O operation that works on
     ANY worker pool type. The actual inference processing happens in a separate
@@ -74,7 +76,7 @@ class LocalInferenceClient:
         # worker_id is observability-only: it rides in the request body so the manager
         # can attribute a call to its originating worker. It is NO LONGER part of the
         # bus address (ADR-0105 §R2).
-        self.worker_id = os.getenv('CELERY_WORKER_ID', 'unknown')
+        self.worker_id = os.getenv("MOTET_WORKER_ID", "unknown")
         # manager_id is the Redis Streams routing prefix shared with the sibling
         # LocalInferenceManager (ADR-0105 §R2/§R3). All workers in an orchestrated unit
         # publish to the same manager_id-keyed streams so one hoisted manager serves them
@@ -85,6 +87,26 @@ class LocalInferenceClient:
             worker_id=self.worker_id,
             manager_id=self.manager_id,
         )
+
+    def _xadd(self, stream: str, fields: Dict[str, str]) -> Any:
+        from motet.core.distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            lambda c: c.xadd(stream, fields), sync_client=self.redis
+        )
+
+    def _xread(self, streams: Dict[str, str], *, count: int = 1, block: int = 100) -> Any:
+        from motet.core.distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(
+            lambda c: c.xread(streams, count=count, block=block),
+            sync_client=self.redis,
+        )
+
+    def _delete(self, key: str) -> Any:
+        from motet.core.distributed.redis_manager import portal_redis_call
+
+        return portal_redis_call(lambda c: c.delete(key), sync_client=self.redis)
     
     def infer(
         self,
@@ -158,7 +180,7 @@ class LocalInferenceClient:
                        manager_id=self.manager_id,
                        model_id=model_id)
             
-            self.redis.xadd(
+            self._xadd(
                 request_stream,
                 {'data': json.dumps(request)}
             )
@@ -173,10 +195,10 @@ class LocalInferenceClient:
             
             while time.time() - start_time < timeout:
                 # Non-blocking read with 100ms timeout (yields to event loop)
-                result = self.redis.xread(
+                result = self._xread(
                     {response_stream: '0'},
                     count=1,
-                    block=100  # 100ms - cooperatively yields
+                    block=100,
                 )
                 
                 if result and len(result) > 0:
@@ -191,7 +213,7 @@ class LocalInferenceClient:
                     
                     # Cleanup response stream
                     try:
-                        self.redis.delete(response_stream)
+                        self._delete(response_stream)
                     except Exception as e:
                         logger.warning("Failed to cleanup response stream", error=str(e))
                     
@@ -227,7 +249,7 @@ class LocalInferenceClient:
             
             # Cleanup on timeout
             try:
-                self.redis.delete(response_stream)
+                self._delete(response_stream)
             except Exception:
                 pass  # best-effort cleanup; proceed with timeout error
             
@@ -249,7 +271,7 @@ class LocalInferenceClient:
     def infer_sync(self, *args, **kwargs) -> Dict[str, Any]:
         """
         Synchronous version of infer() for non-async contexts.
-        Simply calls infer() since Redis operations are already sync.
+        Same as infer(); Redis waits await the Taskiq loop on a command portal.
         
         This is an alias for infer() to maintain API consistency.
         """
@@ -322,7 +344,7 @@ class LocalInferenceClient:
         
         # Publish request to the manager-keyed stream (ADR-0105 §R2)
         request_stream = f'local-inference:{self.manager_id}:requests'
-        self.redis.xadd(
+        self._xadd(
             request_stream,
             {'data': json.dumps(request)}
         )
@@ -338,10 +360,10 @@ class LocalInferenceClient:
         try:
             while time.time() - last_event_time < timeout:
                 # Non-blocking read with 100ms timeout (yields to event loop)
-                result = self.redis.xread(
+                result = self._xread(
                     {response_stream: last_id},
                     count=1,
-                    block=100  # 100ms - cooperatively yields
+                    block=100,
                 )
                 
                 if result and len(result) > 0:
@@ -392,7 +414,7 @@ class LocalInferenceClient:
 
                         # Cleanup response stream
                         try:
-                            self.redis.delete(response_stream)
+                            self._delete(response_stream)
                         except Exception as e:
                             logger.warning("Failed to cleanup response stream", error=str(e))
                         
@@ -420,7 +442,7 @@ class LocalInferenceClient:
             
             # Cleanup on timeout
             try:
-                self.redis.delete(response_stream)
+                self._delete(response_stream)
             except Exception:
                 pass  # best-effort cleanup; proceed with timeout error
             
@@ -436,7 +458,7 @@ class LocalInferenceClient:
                 request_id=request_id
             )
             try:
-                self.redis.delete(response_stream)
+                self._delete(response_stream)
             except Exception:
                 pass  # best-effort cleanup on client cancel
             raise
@@ -454,7 +476,7 @@ class LocalInferenceClient:
         Async version of infer() for async contexts.
         
         Note: This requires an async Redis client to be passed during initialization.
-        For most Celery workers, use infer() or infer_sync() instead.
+        For most Taskiq workers, use infer() or infer_sync() instead.
         """
         import asyncio
         
