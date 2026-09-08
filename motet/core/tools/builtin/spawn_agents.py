@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Parallel sub-agent fan-out as an ordinary tool.
@@ -768,7 +768,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
                     },
                     # Replay-stable mint: the same tool_execution command_id
                     # plus task index is reused on every journal re-entry.
-                    owner_id=f"{command_id}:{index}" if command_id else None,
+                    once_id=f"{command_id}:{index}" if command_id else None,
                 )
             )
     else:

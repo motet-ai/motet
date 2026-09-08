@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-29
+ * Last Modified: 2026-09-07
  *
  * Description:
  *     One-time migration of Demo Chat X localStorage keys (demo_chat_x_*) to
@@ -37,6 +37,7 @@ const SIMPLE_SUFFIXES = [
   "agent_id",
   "surface_id",
   "overrides",
+  "overrides_by_conversation",
   "dark_mode",
   "debug_stream",
   "cost_display",

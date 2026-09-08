@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-09-07
  *
  * Description:
  *     Framework-agnostic conversation list management. Encapsulates CRUD
@@ -386,11 +386,12 @@ export function useConversationManager(
   // CRUD CALLBACKS
   // ─────────────────────────────────────────────────────────────────────────────
 
-  const handleNewConversation = useCallback(() => {
+  const handleNewConversation = useCallback((): string => {
     const newConvId = randomId();
     setConversationId(newConvId);
     addConversation({ key: newConvId, label: "New Chat", timestamp: Date.now() }, "prepend");
     setActiveConversationKey(newConvId);
+    return newConvId;
   }, [addConversation, setActiveConversationKey]);
 
   const handleConversationChange = useCallback((key: string) => {
@@ -478,8 +479,8 @@ export function useConversationManager(
     removeConversation(convKey);
   }, [conversations, activeConversationKey, removeConversation, setActiveConversationKey, auth, loadConversationList]);
 
-  const handleDeleteAllConversations = useCallback(async () => {
-    if (conversations.length === 0) return;
+  const handleDeleteAllConversations = useCallback(async (): Promise<string | undefined> => {
+    if (conversations.length === 0) return undefined;
     const toDelete = [...conversations];
     const newId = randomId();
     setConversations([{ key: newId, label: "New Chat", timestamp: Date.now() }]);
@@ -496,6 +497,7 @@ export function useConversationManager(
       }
     }
     if (headers) loadConversationList({ replace: true });
+    return newId;
   }, [conversations, setConversations, setActiveConversationKey, auth, loadConversationList]);
 
   return {

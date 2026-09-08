@@ -137,7 +137,6 @@ deploy targets live in [hosting/](hosting/README.md):
 | Target | Notes |
 |--------|-------|
 | **AWS EC2** | EC2 + Docker Compose with ElastiCache and RDS. `./hosting/aws/ec2/py/install.sh` |
-| **AWS Fargate** | ECS Fargate + ECR, same data layer. `./hosting/aws/fargate/install.sh` |
 
 For AWS specifically, **`motet-host`** is a separate CLI that manages installs
 across multiple AWS accounts — environment switching, per-account DNS, and

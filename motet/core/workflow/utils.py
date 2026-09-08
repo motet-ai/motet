@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Utility functions for workflow command discovery, validation, and parameter
@@ -18,6 +18,7 @@ Dependencies:
     - typing: Type hints
     - re/json: Parameter placeholder substitution
     - command_type_registry: Distributed command discovery
+      (unprefixed names resolve to ``core.<name>``)
 
 Usage:
     from motet.core.workflow.utils import substitute_parameters
@@ -64,6 +65,16 @@ def parse_condition_type(condition: str) -> str | None:
     return parts[0]
 
 
+def lookup_command_registration(name: str) -> Any:
+    """Return the registry entry for ``name``, or ``core.name`` if unprefixed."""
+    from motet.core.commands.command_type_registry import command_type_registry
+
+    registration = command_type_registry.get(name)
+    if registration is not None:
+        return registration
+    return command_type_registry.get(qualify_with_default_namespace(name))
+
+
 def get_command_by_name(name: str) -> Callable:
     """
     Get command function by name using unified CommandTypeRegistry.
@@ -73,12 +84,7 @@ def get_command_by_name(name: str) -> Callable:
     """
     from motet.core.commands.command_type_registry import command_type_registry
 
-    registration = command_type_registry.get(name)
-    if not registration:
-        # Backward-compat: accept unprefixed command names in legacy workflows/tests.
-        prefixed = qualify_with_default_namespace(name)
-        registration = command_type_registry.get(prefixed)
-
+    registration = lookup_command_registration(name)
     if not registration:
         available_types = command_type_registry.get_command_types()
         available = ", ".join(sorted(available_types))
@@ -104,8 +110,6 @@ def list_registered_commands() -> List[str]:
 def validate_workflow(workflow: Workflow) -> None:
     """Validate workflow structure, command references, and foreach step fields."""
     import re
-
-    from motet.core.commands.command_type_registry import command_type_registry
 
     for step in workflow.steps.values():
         ownership = getattr(step, "ownership", "motet") or "motet"
@@ -175,11 +179,8 @@ def validate_workflow(workflow: Workflow) -> None:
         if step_type == "elicitation":
             continue
 
-        if step.command_type and command_type_registry.get(step.command_type) is None:
-            # Backward-compat: allow unprefixed command types if core.<name> exists.
-            prefixed = qualify_with_default_namespace(step.command_type)
-            if command_type_registry.get(prefixed) is None:
-                raise ValueError(f"Unknown command type: {step.command_type}")
+        if step.command_type and lookup_command_registration(step.command_type) is None:
+            raise ValueError(f"Unknown command type: {step.command_type}")
 
 
 def validate_execution_context(execution_context: Dict[str, Any]) -> None:

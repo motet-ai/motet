@@ -23,7 +23,7 @@ workflow = Workflow(
 )
 ```
 
-Independent steps run in parallel via `portal_run_many` (nested portals on a command portal so step I/O awaits the Taskiq loop). Context flows between steps. Workflows can nest.
+Independent steps run in parallel via `portal_run_many` when step waits park (nested portals on a command portal so step I/O awaits the Taskiq loop). `workflow_execution` and `resume_workflow` are `resumable=True`. Local compose and EC2 default `MOTET_WORKFLOW_SUSPEND_WAITS` on, so step `do` and parallel-level `join` run `suspend=True` — the worker slot is released for the child instead of parking. Set `0` or `off` to park. Domain suspend (`PAUSED` for handback, elicitation, confirmation, OAuth, operator) is unchanged and still completes the command; the continuation journal is cleared on that return. Context flows between steps. Workflows can nest. Isolated step conversations are allocated once so journal re-entry reuses the same ids.
 
 `skip_condition` is `operator:path:literal` only — no numeric comparison. Emit a boolean on the previous step and branch on that.
 

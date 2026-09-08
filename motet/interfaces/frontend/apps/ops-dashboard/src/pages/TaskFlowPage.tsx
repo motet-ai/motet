@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-05
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     In-app task flow view for a single task (main dashboard layout, not a popup).
@@ -45,7 +45,6 @@ import {
   fetchTaskFlow,
   fetchCommandDebugData,
   COMMAND_FAMILY_LEGEND,
-  COMMAND_LIVE_STATUS,
   getCommandFamilyColors,
   baseCommandType,
   getAgenticLoopIterationLabel,
@@ -466,40 +465,6 @@ export function TaskFlowPage() {
                       </span>
                     );
                   })}
-                </div>
-                <div
-                  style={{
-                    marginTop: 8,
-                    display: "flex",
-                    flexWrap: "wrap",
-                    gap: 12,
-                    fontSize: 12,
-                    color: isDarkMode ? "#adb5bd" : "#495057",
-                  }}
-                >
-                  <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    <span
-                      style={{
-                        width: 16,
-                        height: 10,
-                        border: `2px dashed ${COMMAND_LIVE_STATUS.executing.border}`,
-                        borderRadius: 2,
-                      }}
-                    />
-                    executing (slot held)
-                  </span>
-                  <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    <span
-                      style={{
-                        width: 16,
-                        height: 10,
-                        border: `2px dashed ${COMMAND_LIVE_STATUS.suspended.border}`,
-                        borderRadius: 2,
-                        background: COMMAND_LIVE_STATUS.suspended.chipBg,
-                      }}
-                    />
-                    suspended (waiting, slot free)
-                  </span>
                 </div>
               </div>
               <TaskFlowGraph

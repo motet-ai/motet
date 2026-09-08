@@ -69,7 +69,7 @@ Reference multi-surface chat UI at `/chat-explorer/`. Default channel
 - Real-time streaming chat with AI
 - Conversation list scoped by agent and surface
 - Agent and surface pickers in the header
-- Model picker on the composer (`provider : model`, or Auto); key icon when the provider has an API key, unselectable when it does not
+- Model picker on the composer (`provider : model`, or Auto); key icon when the provider has an API key, unselectable when it does not. Model and thinking restore per conversation.
 - File attachments
 - Retrieval popover (This chat / My files / Workspace) on the composer
 - Mermaid diagram rendering

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-09-08
 
 Description:
     Unit coverage for journaled re-entry: the resumable flag on decorated
@@ -788,6 +788,29 @@ def test_sweeper_ignores_claim_keys(fake_redis) -> None:
     fake_redis.set("cmd:continuation:x:resume:0", "1")
     stats = cont.sweep_continuations()
     assert stats["scanned"] == 0
+
+
+def test_enqueue_marks_node_resuming_before_queue(fake_redis, monkeypatch) -> None:
+    """A waiting worker must not see the prior epoch's suspended node."""
+    _suspended_node(fake_redis, "ord-1", epoch=0, status="suspended")
+    node = cont.load_node("ord-1")
+    job = cont.claim_resume("ord-1", node)
+    assert job is not None
+
+    seen_at_enqueue: dict = {}
+
+    def _enqueue(*_a, **_k):
+        seen_at_enqueue.update(cont.load_node("ord-1") or {})
+        return None
+
+    monkeypatch.setattr(cont, "_select_resume_queue", lambda *a: ("worker.q", "w1"))
+    monkeypatch.setattr(
+        "motet.core.workers.taskiq_app.enqueue_process_command",
+        _enqueue,
+    )
+    assert cont.enqueue_resume_slice(job) == "w"
+    assert seen_at_enqueue.get("status") == "resuming"
+    assert int(seen_at_enqueue.get("resume_epoch")) == 1
 
 
 def test_failed_enqueue_releases_claim_for_retry(fake_redis, monkeypatch) -> None:

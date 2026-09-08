@@ -289,7 +289,10 @@ tool runs, scrape fan-outs). Keep sub-second children on the default
 parked wait; a resume slice costs a task prologue. The agent turn, spawn
 children (`agent_loop`), and the `core.spawn_agents` barrier pass
 `suspend=True` on those long waits when `MOTET_TURN_SUSPEND_WAITS` is on
-(local compose and EC2 default on; set `0` or `off` to park). `dispatch` never takes
+(local compose and EC2 default on; set `0` or `off` to park). Workflow
+step waits (`workflow_execution` / `resume_workflow`) use the same pattern
+behind `MOTET_WORKFLOW_SUSPEND_WAITS`. Domain `PAUSED` (handback /
+elicitation / operator) still completes the command. `dispatch` never takes
 `suspend` — it already returns without waiting (and in a resumable body it
 is journaled, so a replay does not re-fire it).
 

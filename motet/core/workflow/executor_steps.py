@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Step and level execution for WorkflowExecutor: parallel/sequential levels,
@@ -16,7 +16,7 @@ Dependencies:
     - motet.core.workers.sync_portal: portal_run_many for independent levels
     - motet.core.workers.concurrency_primitives: worker_sleep
     - motet.core.conversations.lineage: isolated conversation minting
-    - motet.core.workflow.utils: substitute_parameters
+    - motet.core.workflow.utils: substitute_parameters, command lookup
     - structlog via self.logger on WorkflowExecutor
 
 Usage:
@@ -28,16 +28,21 @@ Notes:
       loudly instead of marking a step failed and continuing (#189).
     - Foreach iterations are fail-fast; continue_on_failure applies to the
       whole step after retries.
-    - Independent levels use ``portal_run_many`` so step I/O stays on the
-      command portal (nested portals + gather; ``WorkerExecutor`` off-loop).
+    - Independent levels use ``portal_run_many`` when step waits park.
+      When MOTET_WORKFLOW_SUSPEND_WAITS is on and the parent is resumable,
+      a parallel level uses ``motet.join(..., suspend=True)`` so the
+      worker slot is released for the barrier (no GatherCommand slice).
+    - Isolated conversation mint is allocated once so journal re-entry
+      reuses the same child ids.
 """
 
 from __future__ import annotations
 
 import copy
 import time
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
 from ..conversations.lineage import IsolatedConversation, mint_isolated_conversation
 from ..workers.concurrency_primitives import worker_sleep
@@ -54,6 +59,29 @@ def _root_hint(motet: Any) -> Optional[str]:
         return None
     root = str(meta.get("root_conversation_id") or "").strip()
     return root or None
+
+
+def _isolate_once_id(motet: Any, step_id: str, iteration: Optional[int] = None) -> Optional[str]:
+    """Once-cache key for isolate mint so journal re-entry reuses the same id."""
+    command_id = getattr(motet, "command_id", None)
+    if not isinstance(command_id, str) or not command_id.strip():
+        return None
+    command_id = command_id.strip()
+    if iteration is None:
+        return f"{command_id}:{step_id}"
+    return f"{command_id}:{step_id}:{iteration}"
+
+
+@dataclass
+class _PreparedStep:
+    """Resolved step command ready for ``motet.do`` or ``motet.join``."""
+
+    implementation: Any
+    data: Any
+    execution_kwargs: Dict[str, Any]
+    isolated: Optional[IsolatedConversation]
+    emit_id: str
+    emit_name: str
 
 
 class WorkflowStepsMixin:
@@ -179,6 +207,11 @@ class WorkflowStepsMixin:
         workflow.context[step_id] = result
 
     def _execute_level_parallel(self, workflow, level, motet):
+        from motet.core.workflow.suspend_policy import suspend_workflow_waits
+
+        if suspend_workflow_waits(motet):
+            return self._execute_level_joined(workflow, level, motet)
+
         from motet.core.workers.sync_portal import portal_run_many
 
         parts = portal_run_many(
@@ -193,6 +226,125 @@ class WorkflowStepsMixin:
                 results[sid] = {"status": "failed", "error": str(part)}
             else:
                 results[sid] = part
+        return results
+
+    def _execute_level_joined(self, workflow, level, motet) -> Dict[str, Any]:
+        """Run an independent level via ``motet.join(..., suspend=True)``.
+
+        Foreach / until steps stay sequential (they are already a loop).
+        Simple siblings join as one barrier so the parent holds zero slots
+        while they run. Steps with ``step_retry_attempts`` stay on ``do``
+        so the existing retry loop still applies.
+        """
+        results: Dict[str, Any] = {}
+        joinable: List[str] = []
+        sequential: List[str] = []
+        for sid in level:
+            step = workflow.steps[sid]
+            should_skip, skip_reason = self._should_skip_step(step, workflow)
+            if should_skip:
+                self.logger.info(
+                    "Skipping step",
+                    step_id=step.step_id,
+                    reason=skip_reason,
+                    workflow_id=workflow.workflow_id,
+                )
+                results[sid] = {"status": "skipped", "reason": skip_reason}
+                continue
+            if step.foreach or step.until or int(getattr(step, "step_retry_attempts", 0) or 0) > 0:
+                sequential.append(sid)
+            else:
+                joinable.append(sid)
+
+        if len(joinable) == 1 and not sequential:
+            sid = joinable[0]
+            results[sid] = self._execute_step_once(
+                workflow.steps[sid], workflow, motet, context=workflow.context
+            )
+        elif len(joinable) > 1:
+            results.update(self._join_simple_steps(workflow, joinable, motet))
+        elif len(joinable) == 1:
+            sequential = joinable + sequential
+
+        for sid in sequential:
+            try:
+                results[sid] = self._execute_step(workflow.steps[sid], workflow, motet)
+            except Exception as e:
+                if "nesting depth" in str(e).lower():
+                    raise
+                results[sid] = {"status": "failed", "error": str(e)}
+        return results
+
+    def _join_simple_steps(self, workflow, step_ids: List[str], motet) -> Dict[str, Any]:
+        """Prepare independent single-command steps and join them suspended."""
+        from motet.core.commands.response_models import GatherExecutionError
+        from motet.core.workflow.suspend_policy import suspend_workflow_waits
+
+        prepared: List[Tuple[str, _PreparedStep]] = []
+        stream_key = getattr(motet, "stream_key", None)
+        for sid in step_ids:
+            step = workflow.steps[sid]
+            item = self._prepare_step_call(
+                step, workflow, motet, context=workflow.context
+            )
+            self._emit_workflow_step_event(
+                motet=motet,
+                workflow_id=workflow.workflow_id,
+                workflow_name=workflow.name,
+                step_id=item.emit_id,
+                step_name=item.emit_name,
+                command_type=step.command_type,
+                status="started",
+                stream_key=stream_key,
+            )
+            prepared.append((sid, item))
+
+        calls = [
+            item.implementation(data=item.data, **item.execution_kwargs)
+            for _sid, item in prepared
+        ]
+        step_start = time.time()
+        try:
+            joined = motet.join(
+                calls,
+                fail_fast=False,
+                suspend=suspend_workflow_waits(motet),
+            )
+        except GatherExecutionError as exc:
+            joined = list(exc.partial_results)
+        duration_ms = int((time.time() - step_start) * 1000)
+
+        results: Dict[str, Any] = {}
+        for (sid, item), part in zip(prepared, joined):
+            step = workflow.steps[sid]
+            if isinstance(part, dict) and part.get("_error"):
+                error = str(part.get("message") or part.get("error") or part)
+                self._emit_workflow_step_event(
+                    motet=motet,
+                    workflow_id=workflow.workflow_id,
+                    workflow_name=workflow.name,
+                    step_id=item.emit_id,
+                    step_name=item.emit_name,
+                    command_type=step.command_type,
+                    status="failed",
+                    stream_key=stream_key,
+                    duration_ms=duration_ms,
+                    error=error,
+                )
+                results[sid] = {"status": "failed", "error": error}
+                continue
+            self._emit_workflow_step_event(
+                motet=motet,
+                workflow_id=workflow.workflow_id,
+                workflow_name=workflow.name,
+                step_id=item.emit_id,
+                step_name=item.emit_name,
+                command_type=step.command_type,
+                status="completed",
+                stream_key=stream_key,
+                duration_ms=duration_ms,
+            )
+            results[sid] = part
         return results
 
     def _execute_level_sequential(self, workflow, level, motet):
@@ -273,6 +425,8 @@ class WorkflowStepsMixin:
                         tenant_id=getattr(motet, "tenant_id", None),
                         kind="workflow_isolate",
                         root_conversation_id=_root_hint(motet),
+                        once_id=_isolate_once_id(motet, step.step_id, i),
+                        redis_client=getattr(motet, "redis", None),
                     )
                     iter_conversation_id = iso.conversation_id
                     overlay["isolated_conversation_id"] = iso.conversation_id
@@ -434,7 +588,7 @@ class WorkflowStepsMixin:
                 return result["result"]
         return result
 
-    def _execute_step_once(
+    def _prepare_step_call(
         self,
         step,
         workflow,
@@ -444,9 +598,8 @@ class WorkflowStepsMixin:
         event_step_id: Optional[str] = None,
         event_step_name: Optional[str] = None,
         conversation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        step_start_time = time.time()
-        stream_key = getattr(motet, "stream_key", None)
+    ) -> _PreparedStep:
+        """Resolve command, data, and kwargs for one step (no wait)."""
         emit_id = event_step_id or step.step_id
         emit_name = event_step_name or step.name
 
@@ -463,23 +616,15 @@ class WorkflowStepsMixin:
                 tenant_id=getattr(motet, "tenant_id", None),
                 kind="workflow_isolate",
                 root_conversation_id=_root_hint(motet),
+                once_id=_isolate_once_id(motet, step.step_id),
+                redis_client=getattr(motet, "redis", None),
             )
             effective_conversation_id = isolated.conversation_id
 
-        self._emit_workflow_step_event(
-            motet=motet,
-            workflow_id=workflow.workflow_id,
-            workflow_name=workflow.name,
-            step_id=emit_id,
-            step_name=emit_name,
-            command_type=step.command_type,
-            status="started",
-            stream_key=stream_key,
-        )
-
         from motet.core.commands.command_type_registry import command_type_registry
+        from motet.core.workflow.utils import lookup_command_registration
 
-        registration = command_type_registry.get(step.command_type)
+        registration = lookup_command_registration(step.command_type)
         if not registration:
             available = ", ".join(sorted(command_type_registry.get_command_types()))
             raise ValueError(f"Unknown command '{step.command_type}'. Available: {available}")
@@ -579,9 +724,61 @@ class WorkflowStepsMixin:
                 merged_meta["parent_workflow_run_id"] = parent_run
             execution_kwargs = {**execution_kwargs, "metadata": merged_meta}
 
+        return _PreparedStep(
+            implementation=registration.implementation,
+            data=data,
+            execution_kwargs=execution_kwargs,
+            isolated=isolated,
+            emit_id=emit_id,
+            emit_name=emit_name,
+        )
+
+    def _execute_step_once(
+        self,
+        step,
+        workflow,
+        motet,
+        *,
+        context: Dict[str, Any],
+        event_step_id: Optional[str] = None,
+        event_step_name: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from motet.core.workflow.suspend_policy import suspend_workflow_waits
+
+        step_start_time = time.time()
+        stream_key = getattr(motet, "stream_key", None)
+        prepared = self._prepare_step_call(
+            step,
+            workflow,
+            motet,
+            context=context,
+            event_step_id=event_step_id,
+            event_step_name=event_step_name,
+            conversation_id=conversation_id,
+        )
+        emit_id = prepared.emit_id
+        emit_name = prepared.emit_name
+
+        self._emit_workflow_step_event(
+            motet=motet,
+            workflow_id=workflow.workflow_id,
+            workflow_name=workflow.name,
+            step_id=emit_id,
+            step_name=emit_name,
+            command_type=step.command_type,
+            status="started",
+            stream_key=stream_key,
+        )
+
         for attempt in range(step.step_retry_attempts + 1):
             try:
-                result = motet.do(registration.implementation, data=data, **execution_kwargs)
+                result = motet.do(
+                    prepared.implementation,
+                    data=prepared.data,
+                    suspend=suspend_workflow_waits(motet),
+                    **prepared.execution_kwargs,
+                )
                 duration_ms = int((time.time() - step_start_time) * 1000)
                 self._emit_workflow_step_event(
                     motet=motet,

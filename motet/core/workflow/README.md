@@ -135,7 +135,12 @@ ship:
  dependencies: [fix]
 ```
 
-Because the enclosing `workflow_execution` task holds its worker for the whole loop and has no mid-loop checkpoint, size its timeout as per-iteration budget × `max_loop_iterations`.
+When `MOTET_WORKFLOW_SUSPEND_WAITS` is on, each foreach / until iteration
+is a `suspend=True` child wait — the parent releases its slot between
+iterations. The command timeout (`7200s`) is still the wall-clock deadline
+for the whole run, not a per-iteration budget. Domain `PAUSED` (handback /
+elicitation / operator) is a different wait: the command completes and
+`resume_workflow` continues from the checkpoint.
 
 ### Template substitution semantics
 

@@ -5,48 +5,81 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-09-07
  *
  * Description:
- *     Manages model overrides (provider, name, thinking mode) with automatic
- *     localStorage persistence.
- *
- *     This hook encapsulates the request-level configuration that any Motet
- *     chat UI needs: model selection, thinking mode, and reasoning effort.
- *     The state is persisted to localStorage so selections survive page refreshes.
+ *     Manages model overrides (provider, name, thinking mode, reasoning effort)
+ *     with localStorage persistence. When conversationId is set, each chat has
+ *     its own override blob; switching conversations restores that chat's
+ *     picker. Without conversationId the hook still stores one global object.
  *
  * Dependencies:
- *     - React: useState, useEffect, useCallback
+ *     - React: useState, useCallback
+ *     - requestContextStorage: map load/write and legacy single-object seed
  *
  * Usage:
  *     import { useRequestContext } from "@motet/ui-common";
- *     const { overrides, setOverrides } = useRequestContext();
+ *     const { overrides, setOverrides } = useRequestContext({
+ *       storageKey: "chat_explorer_overrides_by_conversation",
+ *       legacyStorageKey: "chat_explorer_overrides",
+ *       conversationId,
+ *     });
+ *
+ * Notes:
+ *     - Persist runs in setters only so a conversation switch cannot write
+ *       the previous chat's picker into the new chat's map entry.
+ *     - New conversations copy the last saved model and thinking.
+ *     - Existing conversations with no map entry stay Auto.
+ *     - forgetConversations removes map entries when chats are deleted.
  */
-import { useState, useEffect, useCallback } from "react";
+
+import { useCallback, useMemo, useState } from "react";
 import type { Overrides, ReasoningEffort } from "../types/overrides";
+import {
+  DEFAULT_REQUEST_OVERRIDES,
+  loadOverridesForConversation,
+  persistOverrides,
+  readSingleOverrides,
+  removeOverridesMapEntries,
+  seedConversationFromLastUsed,
+} from "./requestContextStorage";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // TYPES
 // ─────────────────────────────────────────────────────────────────────────────
 
 export type UseRequestContextOptions = {
-  /** localStorage key for overrides (defaults to "motet_overrides"). */
+  /** localStorage key. Map when conversationId is set; single object otherwise. */
   storageKey?: string;
   /** Custom default overrides (merged with built-in defaults). */
   defaults?: Partial<Overrides>;
+  /** When set, persist and restore overrides for this conversation only. */
+  conversationId?: string;
+  /** Single-object key used once to seed the open conversation when the map is empty. */
+  legacyStorageKey?: string;
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DEFAULTS
-// ─────────────────────────────────────────────────────────────────────────────
-
-const DEFAULT_OVERRIDES: Overrides = {
-  model_provider: "",
-  model_name: "",
-  model_profile_name: "default",
-  enable_thinking: false,
-  reasoning_effort: "medium",
+type RequestContextState = {
+  conversationId: string;
+  overrides: Overrides;
 };
+
+function initialOverrides(
+  storageKey: string,
+  conversationId: string,
+  defaults: Overrides,
+  legacyStorageKey?: string,
+): Overrides {
+  if (conversationId) {
+    return loadOverridesForConversation(
+      storageKey,
+      conversationId,
+      defaults,
+      legacyStorageKey,
+    );
+  }
+  return readSingleOverrides(storageKey, defaults) ?? defaults;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HOOK
@@ -57,56 +90,92 @@ const DEFAULT_OVERRIDES: Overrides = {
  */
 export function useRequestContext(options?: UseRequestContextOptions) {
   const storageKey = options?.storageKey || "motet_overrides";
-  const baseDefaults: Overrides = { ...DEFAULT_OVERRIDES, ...options?.defaults };
+  const conversationId = String(options?.conversationId || "").trim();
+  const legacyStorageKey = options?.legacyStorageKey;
+  const optionDefaults = options?.defaults;
+  const defaults = useMemo<Overrides>(
+    () => ({ ...DEFAULT_REQUEST_OVERRIDES, ...optionDefaults }),
+    [optionDefaults],
+  );
 
-  const [overrides, setOverridesRaw] = useState<Overrides>(() => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (raw) return { ...baseDefaults, ...(JSON.parse(raw) as Overrides) };
-    } catch { /* ignore */ }
-    return baseDefaults;
-  });
+  const [state, setState] = useState<RequestContextState>(() => ({
+    conversationId,
+    overrides: initialOverrides(storageKey, conversationId, defaults, legacyStorageKey),
+  }));
 
-  // Persist overrides
-  useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(overrides));
-    } catch { /* ignore */ }
-  }, [overrides, storageKey]);
+  if (conversationId !== state.conversationId) {
+    setState({
+      conversationId,
+      overrides: initialOverrides(storageKey, conversationId, defaults, legacyStorageKey),
+    });
+  }
 
-  // ─────────────────────────────────────────────────────────────────────────────
-  // TYPED SETTERS
-  // ─────────────────────────────────────────────────────────────────────────────
+  const overrides =
+    conversationId === state.conversationId
+      ? state.overrides
+      : initialOverrides(storageKey, conversationId, defaults, legacyStorageKey);
 
   const setOverrides = useCallback((
     updater: Overrides | ((prev: Overrides) => Overrides),
   ) => {
-    setOverridesRaw(updater);
-  }, []);
+    setState((prev) => {
+      const current =
+        prev.conversationId === conversationId
+          ? prev.overrides
+          : initialOverrides(storageKey, conversationId, defaults, legacyStorageKey);
+      const next = typeof updater === "function" ? updater(current) : updater;
+      persistOverrides(storageKey, conversationId, next);
+      return { conversationId, overrides: next };
+    });
+  }, [conversationId, defaults, legacyStorageKey, storageKey]);
 
   const setModelProvider = useCallback((provider: string) => {
-    setOverridesRaw((prev) => ({ ...prev, model_provider: provider }));
-  }, []);
+    setOverrides((prev) => ({ ...prev, model_provider: provider }));
+  }, [setOverrides]);
 
   const setModelName = useCallback((name: string) => {
-    setOverridesRaw((prev) => ({ ...prev, model_name: name }));
-  }, []);
+    setOverrides((prev) => ({ ...prev, model_name: name }));
+  }, [setOverrides]);
 
   const setModelProfileName = useCallback((name: string) => {
-    setOverridesRaw((prev) => ({ ...prev, model_profile_name: name }));
-  }, []);
+    setOverrides((prev) => ({ ...prev, model_profile_name: name }));
+  }, [setOverrides]);
 
   const setEnableThinking = useCallback((enabled: boolean) => {
-    setOverridesRaw((prev) => ({ ...prev, enable_thinking: enabled }));
-  }, []);
+    setOverrides((prev) => ({ ...prev, enable_thinking: enabled }));
+  }, [setOverrides]);
 
   const setReasoningEffort = useCallback((effort: ReasoningEffort) => {
-    setOverridesRaw((prev) => ({ ...prev, reasoning_effort: effort }));
-  }, []);
+    setOverrides((prev) => ({ ...prev, reasoning_effort: effort }));
+  }, [setOverrides]);
+
+  const forgetConversations = useCallback((conversationIds: string[]) => {
+    removeOverridesMapEntries(storageKey, conversationIds);
+    setState((prev) => {
+      if (!conversationIds.some((id) => String(id || "").trim() === prev.conversationId)) {
+        return prev;
+      }
+      return { conversationId: prev.conversationId, overrides: defaults };
+    });
+  }, [defaults, storageKey]);
+
+  const seedNewConversation = useCallback((newConversationId: string) => {
+    const seeded = seedConversationFromLastUsed(
+      storageKey,
+      newConversationId,
+      defaults,
+      conversationId === state.conversationId ? state.overrides : overrides,
+    );
+    if (String(newConversationId || "").trim() === conversationId) {
+      setState({ conversationId, overrides: seeded });
+    }
+  }, [conversationId, defaults, overrides, state.conversationId, state.overrides, storageKey]);
 
   return {
     overrides,
     setOverrides,
+    forgetConversations,
+    seedNewConversation,
 
     // Typed convenience setters
     setModelProvider,

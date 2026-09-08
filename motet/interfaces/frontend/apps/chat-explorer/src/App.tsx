@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-09-07
  *
  * Description:
  *     Top-level React application for the Chat Explorer UI. This file is the main
@@ -44,7 +44,10 @@
  *     - Model override is a single ``provider : model`` select below the composer,
  *       with a key icon when the provider has an API key. Models without a key
  *       stay in the list but cannot be selected. Enable thinking and reasoning
- *       effort sit to the right of the select.
+ *       effort sit to the right of the select. Provider, model, thinking, and
+ *       effort persist per conversation in localStorage; switching chats
+ *       restores that chat. New chats copy the last saved model and thinking.
+ *       Unavailable saved models show Auto without wiping the stored choice.
  *     - Motet Settings persist cost-line visibility (`chat_explorer_cost_display`).
  *     - Retrieval is a composer popover (This chat / My files / Workspace) with a
  *       closed-state chip; Advanced holds optional file IDs and tags.
@@ -83,6 +86,7 @@ import {
   defaultRagControlsValue,
   resolveAgentDisplayName,
   sumKnownCostUsd,
+  effectiveOverridesForRequest,
   treatsThinkingAsAlwaysOn,
   useRequestContext,
   SignedOutPage,
@@ -146,7 +150,7 @@ type SurfacesListResponse = {
   total: number;
 };
 
-// defaultOverrides and overrides state are now managed by useRequestContext from @motet/ui-common
+// Composer overrides (model + thinking) persist per conversation via useRequestContext.
 
 /**
  * Checks if the user is authenticated.
@@ -273,14 +277,34 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   const {
     overrides,
     setOverrides,
+    forgetConversations,
+    seedNewConversation,
   } = useRequestContext({
-    storageKey: storageKey("overrides"),
+    storageKey: storageKey("overrides_by_conversation"),
+    legacyStorageKey: storageKey("overrides"),
+    conversationId,
   });
+
+  const [inputValue, setInputValue] = useState<string>("");
+  const [watchEvents, setWatchEvents] = useState(false);
+  const [showErrors, setShowErrors] = useState<boolean>(false);
+  const [costDisplay, setCostDisplay] = useState<CostDisplayPrefs>(readCostDisplayPrefs);
+  const [showRagControls, setShowRagControls] = useState<boolean>(false);
+  const [siderCollapsed, setSiderCollapsed] = useState<boolean>(false);       // Left sidebar collapse state
+  const [rightSiderCollapsed, setRightSiderCollapsed] = useState<boolean>(false); // Right sidebar collapse state
+  const [ragControls, setRagControls] = useState<RagControlsValue>(defaultRagControlsValue);
+  const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
+  // Auto in the picker/request when the saved model is gone or uncredentialed.
+  // Stored overrides stay intact so the choice returns when the catalog can use it.
+  const requestOverrides = useMemo(
+    () => effectiveOverridesForRequest(overrides, availableModels),
+    [overrides, availableModels],
+  );
 
   // Attachments hook: manages file uploads, blob URL caching, and server cleanup.
   // Requires `auth` for authenticated API calls to /api/v1/artifacts.
   // Passes conversationId to associate uploads with the current conversation.
-  // IMPORTANT: Pass overrides so upload-triggered derivations (e.g., OCR) can align with selected model.
+  // IMPORTANT: Pass requestOverrides so upload-triggered derivations (e.g., OCR) align with the usable model.
   const {
     attachmentList,
     setAttachmentList,
@@ -296,16 +320,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     deleteArtifactBestEffort,
     removeBlobUrl,
     fileCardList
-  } = useAttachments(auth, conversationId, overrides);
-  const [inputValue, setInputValue] = useState<string>("");
-  const [watchEvents, setWatchEvents] = useState(false);
-  const [showErrors, setShowErrors] = useState<boolean>(false);
-  const [costDisplay, setCostDisplay] = useState<CostDisplayPrefs>(readCostDisplayPrefs);
-  const [showRagControls, setShowRagControls] = useState<boolean>(false);
-  const [siderCollapsed, setSiderCollapsed] = useState<boolean>(false);       // Left sidebar collapse state
-  const [rightSiderCollapsed, setRightSiderCollapsed] = useState<boolean>(false); // Right sidebar collapse state
-  const [ragControls, setRagControls] = useState<RagControlsValue>(defaultRagControlsValue);
-  const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
+  } = useAttachments(auth, conversationId, requestOverrides);
   const [availableAgents, setAvailableAgents] = useState<AgentInfo[]>([]);
   const [availableSurfaces, setAvailableSurfaces] = useState<SurfaceInfo[]>([]);
   const selectedAgentQualifiedId = selectedAgentId || "core.default";
@@ -314,7 +329,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     [availableAgents, selectedAgentQualifiedId]
   );
 
-  // Overrides are persisted automatically by useRequestContext
+  // Overrides persist per conversation via useRequestContext
 
   // Keep overrides aligned when an always-on model (e.g. Kimi K3) is selected.
   useEffect(() => {
@@ -387,26 +402,6 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
       cancelled = true;
     };
   }, [authenticated]);
-
-  // Drop a persisted override if that provider has no API key.
-  useEffect(() => {
-    const provider = String(overrides?.model_provider || "").trim();
-    const name = String(overrides?.model_name || "").trim();
-    if (!provider || !name || availableModels.length === 0) return;
-    const match = availableModels.find((m) => m.provider === provider && m.name === name);
-    if (
-      match &&
-      typeof match.has_api_key === "boolean" &&
-      match.requires_api_key &&
-      !match.has_api_key
-    ) {
-      setOverrides((prev) => ({
-        ...(prev || {}),
-        model_provider: "",
-        model_name: "",
-      }));
-    }
-  }, [availableModels, overrides?.model_provider, overrides?.model_name, setOverrides]);
 
   // Fetch role-filtered agents for the selector.
   useEffect(() => {
@@ -535,9 +530,25 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   );
 
   const handleNewConversationWithAgent = useCallback(() => {
-    handleNewConversation();
+    const newId = handleNewConversation();
+    seedNewConversation(newId);
     setSelectedAgentId(listAgentId);
-  }, [handleNewConversation, listAgentId]);
+  }, [handleNewConversation, listAgentId, seedNewConversation]);
+
+  const handleDeleteConversationWithOverrides = useCallback(
+    async (key: string) => {
+      await handleDeleteConversation(key);
+      forgetConversations([key]);
+    },
+    [forgetConversations, handleDeleteConversation],
+  );
+
+  const handleDeleteAllConversationsWithOverrides = useCallback(async () => {
+    const ids = conversations.map((c) => String(c.key || "").trim()).filter(Boolean);
+    const newId = await handleDeleteAllConversations();
+    forgetConversations(ids);
+    if (newId) seedNewConversation(newId);
+  }, [conversations, forgetConversations, handleDeleteAllConversations, seedNewConversation]);
 
   const handleSelectHeaderAgent = useCallback(
     (id: string) => {
@@ -573,7 +584,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     videoStreamUrls,
     ensureVideoSource,
     darkMode,
-    overrides,
+    requestOverrides,
     ragControls,
     // Always send a concrete agent id (empty selector → core.default) so chat
     // requests and agent_turn Inputs never omit / null agent_id.
@@ -811,8 +822,8 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
             onNewConversation={handleNewConversationWithAgent}
             onSelectConversation={handleSelectConversation}
             onRenameConversation={handleRenameConversation}
-            onDeleteConversation={handleDeleteConversation}
-            onDeleteAllConversations={handleDeleteAllConversations}
+            onDeleteConversation={handleDeleteConversationWithOverrides}
+            onDeleteAllConversations={handleDeleteAllConversationsWithOverrides}
             onRefreshConversationList={refreshConversationList}
           />
 
@@ -871,8 +882,8 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
                   ragControls={ragControls}
                   setRagControls={setRagControls}
                   availableModels={availableModels}
-                  selectedModelProvider={String(overrides?.model_provider || "")}
-                  selectedModelName={String(overrides?.model_name || "")}
+                  selectedModelProvider={String(requestOverrides?.model_provider || "")}
+                  selectedModelName={String(requestOverrides?.model_name || "")}
                   onSelectModel={(provider, modelName) => {
                     setOverrides((prev) => {
                       const next = {

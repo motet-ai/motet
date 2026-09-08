@@ -56,7 +56,6 @@ input_parameters:
 
 steps:
   analyze_optimist:
-    step_id: analyze_optimist
     command_type: core.agent_turn
     description: "Run the optimist agent to analyze the topic."
     command_data:
@@ -71,7 +70,6 @@ steps:
     dependencies: []
 
   analyze_skeptic:
-    step_id: analyze_skeptic
     command_type: core.agent_turn
     description: "Run the skeptic agent to analyze the topic."
     command_data:
@@ -86,7 +84,6 @@ steps:
     dependencies: []
 
   synthesize:
-    step_id: synthesize
     command_type: core.agent_turn
     description: "Run the synthesizer agent to produce a balanced assessment."
     command_data:

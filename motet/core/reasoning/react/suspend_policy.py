@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-09-08
 
 Description:
     Wait policy for the agent turn's long waits. When MOTET_TURN_SUSPEND_WAITS
@@ -22,6 +22,7 @@ Description:
     journal-active.
 
 Dependencies:
+    - motet.core.commands.suspend_policy: shared flag + journal check
     - os: MOTET_TURN_SUSPEND_WAITS environment flag
 
 Usage:
@@ -41,16 +42,16 @@ Notes:
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
+from motet.core.commands.suspend_policy import env_flag_enabled, suspend_waits_if
+
 _FLAG = "MOTET_TURN_SUSPEND_WAITS"
-_TRUTHY = {"1", "true", "yes", "on"}
 
 
 def turn_suspend_waits_enabled() -> bool:
     """MOTET_TURN_SUSPEND_WAITS is set to a truthy value."""
-    return (os.getenv(_FLAG, "") or "").strip().lower() in _TRUTHY
+    return env_flag_enabled(_FLAG)
 
 
 def suspend_turn_waits(motet: Any) -> bool:
@@ -59,6 +60,4 @@ def suspend_turn_waits(motet: Any) -> bool:
     Requires both the env flag and an active continuation journal on the
     context (the executing command is resumable and this slice may suspend).
     """
-    if not turn_suspend_waits_enabled():
-        return False
-    return getattr(motet, "_continuation_journal", None) is not None
+    return suspend_waits_if(motet, _FLAG)

@@ -25,7 +25,7 @@ Chat Explorer is a React application (Ant Design + Ant Design X) that provides:
 - **Chat**: Send messages and get streamed AI responses (Agent command, reasoning strategies, tools).
 - **Conversations**: List, switch, rename, and delete conversations (backed by the Conversations API), scoped by agent and surface. Deleting a chat also deletes its spawned child conversations.
 - **Agent and surface pickers**: In the header. Surface options come from `GET /api/v1/surfaces`, filtered by the selected agent’s `allowed_surface_ids` (null/empty = all catalog surfaces). Agents with `selectable: false` (for example `core.subagent`) are omitted from the new-chat picker; opening a spawn-child conversation still selects that agent for follow-up while the sidebar stays on the parent chat agent.
-- **Model picker**: One searchable select below the composer. Each option is `provider : model`; Auto leaves routing to the backend. A key icon marks providers with an API key configured (environment or vault). Models that need a key and do not have one stay in the list but cannot be selected. Enable thinking sits to the right; when it is on, reasoning effort appears to the right of the switch. When Motet Settings has turn or conversation cost on, priced estimates align to the right of that row. The turn total updates on each priced `usage` frame during the turn, then again on `end`.
+- **Model picker**: One searchable select below the composer. Each option is `provider : model`; Auto leaves routing to the backend. A key icon marks providers with an API key configured (environment or vault). Models that need a key and do not have one stay in the list but cannot be selected. Enable thinking sits to the right; when it is on, reasoning effort appears to the right of the switch. Provider, model, thinking, and effort persist per conversation in `chat_explorer_overrides_by_conversation` so switching chats restores that chat’s composer. New chats copy the last saved model and thinking. A saved model that is missing or uncredentialed shows Auto without clearing the stored choice. When Motet Settings has turn or conversation cost on, priced estimates align to the right of that row. The turn total updates on each priced `usage` frame during the turn, then again on `end`.
 - **Motet Settings**: Sliders icon or the user menu. Watch events and Show errors control the right-rail debug panels. Show agent cost, Show turn cost, and Show conversation cost hide or show each priced USD line independently. Cost prefs persist in `chat_explorer_cost_display` (all three default on).
 - **Attachments**: Upload files (images, PDFs, documents) as artifacts; attach them to messages and preview in the thread.
 - **Retrieval**: Search-icon popover on the composer — This chat, My files, or Workspace. Advanced file IDs and tags stay collapsed. A chip next to the icon shows the current scope; clearing it returns to This chat.
@@ -106,7 +106,7 @@ import { parseSseBuffer } from "@motet/ui-common/utils";
 
 **`useAttachments`** — Manages the full attachment lifecycle: file selection, upload to the Artifacts API (`/api/v1/artifacts`), progress tracking, preview URLs, and cleanup on send or discard. Handles image, PDF, and document types with content-type detection and preset icon inference.
 
-**`useRequestContext`** — Manages model and behavior overrides (model provider/name, reasoning effort, and related chat override keys) that are sent alongside chat messages. Persists user preferences to localStorage.
+**`useRequestContext`** — Manages model and behavior overrides (model provider/name, thinking, reasoning effort) that are sent alongside chat messages. When `conversationId` is set, each chat has its own localStorage map entry; switching conversations restores that chat. New chats copy the last saved model and thinking. Existing chats with no entry stay Auto. A legacy single-object key can seed the conversation that is open on first load after upgrade.
 
 **`useAuth`** — Auth state management supporting JWT, API key, service account, and dev-mode header authentication. Builds the correct `Authorization` or `X-*` headers for API requests based on the active auth method.
 
@@ -193,7 +193,7 @@ The `streamAgentKeyFromData` utility extracts the agent key from an SSE event pa
 - **Multi-agent chat**: `chat-explorer/src/hooks/useMotetChat.tsx` — Renders one assistant bubble per turn, with spawn-child cards that open the child conversation and in-thread speaker blocks for peer agents.
 - **Conversations**: `chat-explorer/src/hooks/useConversation.ts` — Wraps `useConversationManager` from `@motet/ui-common` with app-specific defaults.
 - **Right sidebar**: `chat-explorer/src/components/RightSidebar.tsx` — Per-agent collapsible reasoning panels.
-- **Storage**: localStorage keys use the `chat_explorer_*` prefix.
+- **Storage**: localStorage keys use the `chat_explorer_*` prefix. Composer model and thinking live in `chat_explorer_overrides_by_conversation` (map keyed by conversation id, plus a last-used entry copied onto new chats).
 
 ### Ops dashboard
 

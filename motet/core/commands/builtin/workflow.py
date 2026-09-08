@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-07
 
 Description:
     Distributed workflow execution command system for the Motet distributed framework.
@@ -107,7 +107,8 @@ logger = structlog.get_logger(__name__)
     # Parent workflow can run for a long time (e.g. app-builder implement_cycle
     # with foreach agent_turn chunks). The default worker time limit is overridden
     # per send_task from this value (see WorkerCommunicator).
-    timeout_seconds=7200
+    timeout_seconds=7200,
+    resumable=True,
     # No required_capabilities - can run on ANY worker (ADR-0049)
     # Steps route individually via motet.do() based on their capabilities
 )
@@ -254,6 +255,7 @@ def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
     description="Resume a paused workflow from its checkpoint after elicitation, approval, or operator continue.",
     # Resume may run remaining Motet steps for a long time.
     timeout_seconds=7200,
+    resumable=True,
 )
 def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
     """

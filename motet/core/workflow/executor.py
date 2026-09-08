@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Workflow execution facade. The executor instance holds no
@@ -39,7 +39,6 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from uuid import uuid4
 
 from ..workers.concurrency_primitives import worker_sleep  # noqa: F401 — test patch target
 from .executor_resume import WorkflowResumeMixin
@@ -111,22 +110,29 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
         # checkpoint exists) or the workflow opted into durability. Untracked runs
         # write nothing, because a progress record carries the whole context and
         # step_results — paying that on every short workflow is not worth it.
+        from .checkpoint import allocate_workflow_run_id_once
+
         run_id = workflow_run_id
-        if run_id is None and bool(getattr(workflow, "durable", False)):
-            run_id = f"wfrun-{uuid4().hex}"
-        # Nesting (#189): ensure a run id exists before any nested workflow_execution
-        # so a child suspend can pause the parent with a durable pointer.
-        if run_id is None and any(
-            (getattr(s, "command_type", "") or "").strip()
-            in (
-                "workflow_execution",
-                "core.workflow_execution",
-                "full_workflow_execution",
-                "core.full_workflow_execution",
+        needs_run_id = run_id is None and (
+            bool(getattr(workflow, "durable", False))
+            or any(
+                (getattr(s, "command_type", "") or "").strip()
+                in (
+                    "workflow_execution",
+                    "core.workflow_execution",
+                    "full_workflow_execution",
+                    "core.full_workflow_execution",
+                )
+                for s in workflow.steps.values()
             )
-            for s in workflow.steps.values()
-        ):
-            run_id = f"wfrun-{uuid4().hex}"
+        )
+        if needs_run_id:
+            # Allocate-once so a journal re-entry does not mint a second run.
+            command_id = getattr(motet, "command_id", None)
+            run_id = allocate_workflow_run_id_once(
+                motet,
+                once_id=command_id if isinstance(command_id, str) else None,
+            )
         parent_run_id = None
         if isinstance(getattr(motet, "metadata", None), dict):
             parent_run_id = motet.metadata.get("parent_workflow_run_id")
@@ -137,8 +143,14 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                     motet.push_cancel_scope(run_id)
 
         # Publish a running record as soon as we have a run id so operators can
-        # pause/cancel before the first level completes.
-        if run_id and not (completed_step_ids or step_results):
+        # pause/cancel before the first level completes. Skip while the
+        # resumable body is fast-forwarding the journal — that write already
+        # landed on an earlier slice.
+        if (
+            run_id
+            and not (completed_step_ids or step_results)
+            and getattr(motet, "replaying", False) is not True
+        ):
             self._persist_run_state(
                 workflow,
                 motet,
@@ -240,7 +252,7 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
 
                 # Progress checkpoint: a crash or retry after this point resumes
                 # from here instead of re-running steps that already landed.
-                if run_id:
+                if run_id and getattr(motet, "replaying", False) is not True:
                     self._persist_run_state(
                         workflow,
                         motet,

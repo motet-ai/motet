@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-09-08
+
+The snapshot after 0.2.0: workflow step waits use the same journaled re-entry
+as turn waits, and Chat Explorer remembers model and thinking per conversation.
+HTTP `/api/v1` is unchanged.
+
+### Added
+- `MOTET_WORKFLOW_SUSPEND_WAITS` (default on for local compose and EC2):
+  `workflow_execution` / `resume_workflow` are `resumable=True` and suspend
+  step `do` / parallel-level `join` instead of parking. Set `0` or `off` to
+  park. Domain `PAUSED` (handback / elicitation / operator) is unchanged.
+- Isolate, workflow-run, and spawn-child ids are allocated once per command
+  (or step) so journal re-entry reuses the same conversations.
+
+### Changed
+- Chat Explorer persists model and thinking per conversation. Switching chats
+  restores that thread; a new chat copies the last saved setting.
+- Bundle YAML steps use the map key as the graph id. `step_id` is optional
+  in YAML (the loader copies the key) and still required on the command list.
+- Manage task-flow keeps executing / suspended on the graph key only.
+
+### Fixed
+- A fast child resume no longer drops the slice: the continuation node is
+  marked `resuming` before the Taskiq message is queued.
+- Unprefixed workflow `command_type` values resolve the same way validation
+  does (`test_decorator_command` → `core.test_decorator_command`).
+
 ## [0.2.0] - 2026-09-07
 
 The snapshot after 0.1.2: Taskiq command transport, resumable commands, and

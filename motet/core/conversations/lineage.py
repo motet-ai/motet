@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Isolated conversations use an opaque id plus stored parent and root
@@ -40,6 +40,7 @@ Usage:
     # iso.conversation_id == "iso-…"
     # iso.parent_conversation_id == "api-exec-123"
     # iso.root_conversation_id == "api-exec-123"
+    # once_id + redis_client: same IsolatedConversation on journal re-entry
     root_conversation_id_of(iso.conversation_id, tenant_id="motet-global")
 
     list_child_conversations_sync(tenant_id="motet-global", conversation_id="api-exec-123")
@@ -47,7 +48,8 @@ Usage:
 
 Notes:
     - Child ids do not encode the parent. Re-running an isolated step mints
-      a new conversation (no suffix collision).
+      a new conversation (no suffix collision) unless ``once_id`` is set,
+      in which case the first mint is reused on journal re-entry.
     - Root is denormalized on mint so cost events do not walk Redis.
     - Nested isolation uses the parent's stored root when present.
     - The lineage index is best-effort (30-day TTL, refreshed on write).
@@ -57,7 +59,7 @@ Notes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -77,7 +79,6 @@ _LINEAGE_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 
 #: Cap when walking descendants for cascade delete (cycle / corrupt index).
 _MAX_DESCENDANT_DEPTH = 16
-
 
 @dataclass(frozen=True)
 class IsolatedConversation:
@@ -171,12 +172,56 @@ def resolve_root_conversation_id(
     return parent
 
 
+def _load_once_isolate(
+    redis_client: Any, once_id: str, tenant_id: Optional[str]
+) -> Optional[IsolatedConversation]:
+    from motet.core.commands.once import load_once_json
+
+    if redis_client is None or not once_id:
+        return None
+    payload = load_once_json(
+        redis_client,
+        f"cmd:wf_isolate:{once_id}",
+        tenant_id,
+        error_label="workflow_isolate_once",
+    )
+    if not payload or not payload.get("conversation_id"):
+        return None
+    return IsolatedConversation(
+        conversation_id=str(payload["conversation_id"]),
+        parent_conversation_id=str(payload.get("parent_conversation_id") or ""),
+        root_conversation_id=str(payload.get("root_conversation_id") or ""),
+    )
+
+
+def _store_once_isolate(
+    redis_client: Any,
+    once_id: str,
+    tenant_id: Optional[str],
+    iso: IsolatedConversation,
+) -> None:
+    from motet.core.commands.once import store_once_json
+
+    if redis_client is None or not once_id:
+        return
+    store_once_json(
+        redis_client,
+        f"cmd:wf_isolate:{once_id}",
+        asdict(iso),
+        tenant_id,
+        error_label="workflow_isolate_once",
+        conversation_id=iso.conversation_id,
+    )
+
+
 def mint_isolated_conversation(
     parent_conversation_id: Optional[str],
     *,
     tenant_id: Optional[str] = None,
     kind: Optional[str] = None,
     root_conversation_id: Optional[str] = None,
+    once_id: Optional[str] = None,
+    redis_client: Optional[Any] = None,
 ) -> IsolatedConversation:
     """
     Mint a unique isolated conversation under ``parent``.
@@ -184,7 +229,19 @@ def mint_isolated_conversation(
     When ``tenant_id`` is set, writes parentage and the children index
     (best-effort). Empty parents get a generated ``workflow-*`` root so the
     child is still attributable.
+
+    ``once_id`` + ``redis_client`` make mint replay-safe: a resumable
+    workflow body re-runs this helper on every journal re-entry and must
+    get the same isolated id back. Slices of one command never run
+    concurrently, so read-then-set is race-free. Omit them when the
+    caller is not resumable.
     """
+    tid = (tenant_id or "").strip() or None
+    if once_id and redis_client is not None:
+        existing = _load_once_isolate(redis_client, once_id, tid)
+        if existing is not None:
+            return existing
+
     parent = (parent_conversation_id or "").strip() or f"workflow-{uuid4().hex[:12]}"
     root = resolve_root_conversation_id(
         parent,
@@ -197,7 +254,6 @@ def mint_isolated_conversation(
         parent_conversation_id=parent,
         root_conversation_id=root,
     )
-    tid = (tenant_id or "").strip()
     if tid:
         record_conversation_lineage_sync(
             tenant_id=tid,
@@ -206,6 +262,8 @@ def mint_isolated_conversation(
             root_conversation_id=root,
             kind=kind,
         )
+    if once_id and redis_client is not None:
+        _store_once_isolate(redis_client, once_id, tid, iso)
     return iso
 
 

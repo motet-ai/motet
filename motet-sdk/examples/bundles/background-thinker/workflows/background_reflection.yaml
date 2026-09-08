@@ -37,7 +37,6 @@ input_parameters:
 
 steps:
   reflect:
-    step_id: reflect
     command_type: background-thinker.reflect
     description: "Generate a new insight by building on prior thinking."
     parameters:
@@ -47,7 +46,6 @@ steps:
     dependencies: []
 
   check_insights:
-    step_id: check_insights
     command_type: background-thinker.check_insights
     description: "Synthesize all accumulated insights into a structured summary."
     parameters:

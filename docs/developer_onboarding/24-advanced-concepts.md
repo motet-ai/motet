@@ -69,7 +69,6 @@ Each step is a `core.agent_turn`, so every agent gets the full lifecycle — sys
 
 ```yaml
   synthesize:
-    step_id: synthesize
     command_type: core.agent_turn
     command_data:
       agent_id: "expert-panel.synthesizer"

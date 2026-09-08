@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     The lifecycle for a child conversation created by a fan-out: mint an
@@ -79,9 +79,9 @@ Notes:
     - Transcript writes pass an explicit ``conversation_id``; the memory
       manager files the row under that id even though the caller's command
       context still points at the parent conversation.
-    - ``owner_id`` on create caches the minted id so a resumable spawn
+    - ``once_id`` on create caches the minted id so a resumable spawn
       tool re-entry reuses the same isolated conversation. The brief is
-      still written on an owner hit so the journaled ``memory_store``
+      still written on a once-cache hit so the journaled ``memory_store``
       stays in call order.
 """
 
@@ -89,49 +89,24 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
-import json
 
 import structlog
 
 logger = structlog.get_logger(__name__)
 
-# Replay-stable child mint: a resumable spawn tool re-runs create on every
-# journal re-entry and must get the same isolated id back (ADR-0150).
-_SPAWN_CHILD_OWNER_TTL_SECONDS = 7 * 24 * 3600
+def _load_once_child(motet: Any, once_id: str) -> Optional[ChildConversation]:
+    from motet.core.commands.once import load_once_json
 
-
-def _spawn_child_owner_key(owner_id: str, tenant_id: Optional[str]) -> str:
-    from motet.core.distributed.tenant_keys import tenant_key
-
-    logical = f"cmd:spawn_child:{owner_id}"
-    tid = (tenant_id or "").strip()
-    return tenant_key(tid, logical) if tid else logical
-
-
-def _load_owned_child(motet: Any, owner_id: str) -> Optional[ChildConversation]:
     redis_client = getattr(motet, "redis", None)
-    if redis_client is None or not owner_id:
+    if redis_client is None or not once_id:
         return None
-    key = _spawn_child_owner_key(owner_id, getattr(motet, "tenant_id", None))
-    try:
-        raw = redis_client.get(key)
-    except Exception as exc:
-        logger.warning(
-            "spawn_child_owner_load_failed",
-            owner_id=owner_id,
-            error=str(exc),
-            error_type=type(exc).__name__,
-            exc_info=True,
-        )
-        return None
-    if raw is None:
-        return None
-    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-    try:
-        payload = json.loads(text)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict) or not payload.get("conversation_id"):
+    payload = load_once_json(
+        redis_client,
+        f"cmd:spawn_child:{once_id}",
+        getattr(motet, "tenant_id", None),
+        error_label="spawn_child_once",
+    )
+    if not payload or not payload.get("conversation_id"):
         return None
     return ChildConversation(
         conversation_id=str(payload["conversation_id"]),
@@ -146,26 +121,20 @@ def _load_owned_child(motet: Any, owner_id: str) -> Optional[ChildConversation]:
     )
 
 
-def _store_owned_child(motet: Any, owner_id: str, child: ChildConversation) -> None:
+def _store_once_child(motet: Any, once_id: str, child: ChildConversation) -> None:
+    from motet.core.commands.once import store_once_json
+
     redis_client = getattr(motet, "redis", None)
-    if redis_client is None or not owner_id:
+    if redis_client is None or not once_id:
         return
-    key = _spawn_child_owner_key(owner_id, getattr(motet, "tenant_id", None))
-    try:
-        redis_client.set(
-            key,
-            json.dumps(asdict(child), ensure_ascii=True),
-            ex=_SPAWN_CHILD_OWNER_TTL_SECONDS,
-        )
-    except Exception as exc:
-        logger.warning(
-            "spawn_child_owner_store_failed",
-            owner_id=owner_id,
-            conversation_id=child.conversation_id,
-            error=str(exc),
-            error_type=type(exc).__name__,
-            exc_info=True,
-        )
+    store_once_json(
+        redis_client,
+        f"cmd:spawn_child:{once_id}",
+        asdict(child),
+        getattr(motet, "tenant_id", None),
+        error_label="spawn_child_once",
+        conversation_id=child.conversation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -529,7 +498,7 @@ def create_child_conversation(
     kind: str = "spawn",
     turn_agent_id: Optional[str] = None,
     spawn_contract: Optional[Dict[str, Any]] = None,
-    owner_id: Optional[str] = None,
+    once_id: Optional[str] = None,
 ) -> ChildConversation:
     """Mint, claim, register, and brief one child conversation before it runs.
 
@@ -537,17 +506,17 @@ def create_child_conversation(
     and the brief are fail-soft; the returned ``ChildConversation`` always
     carries a usable isolated id.
 
-    ``owner_id`` (typically ``{tool_command_id}:{task_index}``) makes mint
+    ``once_id`` (typically ``{tool_command_id}:{task_index}``) makes mint
     replay-safe: a resumable spawn body re-runs this helper on every journal
     re-entry and must get the same isolated id back. Slices of one command
     never run concurrently, so read-then-set is race-free. Omit it when the
-    caller is not resumable. An owner hit still writes the brief — that
+    caller is not resumable. A once-cache hit still writes the brief — that
     path is ``motet.memory.store`` → ``do(memory_store)`` and must stay in
     the composition sequence so journal re-entry hydrates instead of
     jumping to the spawn ``join``.
     """
-    if owner_id:
-        existing = _load_owned_child(motet, owner_id)
+    if once_id:
+        existing = _load_once_child(motet, once_id)
         if existing is not None:
             persist_child_brief(
                 motet,
@@ -600,8 +569,8 @@ def create_child_conversation(
         surface_id=surface_id,
         brief_written=brief_written,
     )
-    if owner_id:
-        _store_owned_child(motet, owner_id, child)
+    if once_id:
+        _store_once_child(motet, once_id, child)
     return child
 
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Continuation store for resumable commands. A command decorated with
@@ -54,6 +54,10 @@ Notes:
       fast child cannot race the suspend; ``finalize_suspension`` reports
       whether the barrier already reached zero, in which case the
       suspending slice enqueues the resume itself.
+    - Resume enqueue marks the node ``resuming`` (and bumps
+      ``resume_epoch``) before the Taskiq message is queued, so a waiting
+      worker cannot pick up the slice while the node is still
+      ``suspended`` at the prior epoch and drop it as stale.
     - Keys are tenant-prefixed (``{tenant}:cmd:continuation:{id}`` /
       ``{tenant}:cmd:journal:{id}``) when a tenant is known, matching
       ``cmd:outcome`` placement; without a tenant the bare logical key is
@@ -659,13 +663,16 @@ def enqueue_resume_slice(job: Dict[str, Any]) -> Optional[str]:
         from motet.core.workers.taskiq_app import enqueue_process_command
 
         waiter_id = job.get("waiter_id") or str(uuid.uuid4())
-        enqueue_process_command(command_data, queue_name=queue_name, task_id=waiter_id)
+        # Mark the node before the queue write. A waiting worker can
+        # otherwise pick the slice up while status is still ``suspended``
+        # at the prior epoch and drop it as stale (fast-child live race).
         _client().hset(node_key(job["command_id"], job.get("tenant_id")), mapping={
             "status": "resuming",
             "resume_epoch": int(job["resume_epoch"]),
             "resume_worker_id": worker_id or "",
             "resume_enqueued_at": time.time(),
         })
+        enqueue_process_command(command_data, queue_name=queue_name, task_id=waiter_id)
         logger.info(
             "continuation_resume_enqueued",
             command_id=job["command_id"],

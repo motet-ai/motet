@@ -320,13 +320,13 @@ Top-level fields:
 | `use_for` | No | List of use cases: `tool` (discoverable as tool, indexed for semantic search), `facilitation` (for facilitator-only orchestration). Default when omitted or empty is `["tool"]`. Use `["facilitation"]` for workflows that should not appear in the tool list or search index. |
 | `keywords` | No | Extra discovery terms (e.g. `browser`, `playwright`, `url`). Combined with tokens from the workflow id, name, and step tool names when agents search the catalog. Use this when the composed workflow should rank for words that live on the nested tools. |
 | `output_field` | No | Name of the field in the final step's output that contains the primary presentable content (e.g. `digest_markdown`, `summary`, `report`). When set, the agentic loop surfaces this field in full so the LLM can present it directly rather than synthesizing from partial context. Omit if the final step's `result` key is the intended output. |
-| `steps` | Yes | Map of step_id → step definition (see below). |
+| `steps` | Yes | Map of step id → step definition. The map key is the graph id (dependencies, `{{step_id.field}}`). |
 
 Each step under `steps` supports:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `step_id` | Yes | Unique step id (often matches the map key). |
+| `step_id` | No | Same id as the map key. Omit it in YAML; the loader copies the key. Still accepted if you set it, and always present on the command / checkpoint list. |
 | `name` or `description` | Recommended | Step name. |
 | `command_type` | Yes | Command type (e.g. `core.tool_execution`, or a bundle command like `my-bundle.calculate`). |
 | `command_data` | Yes* | Command payload. Use `parameters` as a synonym; it is mapped to `command_data` when loading. |
@@ -396,7 +396,6 @@ Use `foreach` when a step should run once per item in a previous step’s list �
 
 ```yaml
 implement:
-  step_id: implement
   command_type: core.agent_turn
   foreach: parse_plan.chunks
   loop_var: chunk
@@ -424,7 +423,6 @@ The loop reports how it ended in `stopped_reason`: `until_met`, `items_exhausted
 
 ```yaml
 fix:
-  step_id: fix
   command_type: core.agent_turn
   until: "if_equals:result.tests_passed:True"
   max_loop_iterations: 3
@@ -438,13 +436,15 @@ fix:
           Report tests_passed in your result.
 
 ship:
-  step_id: ship
   command_type: my-bundle.open_pr
   skip_condition: "if_equals:fix.stopped_reason:max_iterations"
   dependencies: [fix]
 ```
 
-A loop holds its worker for its entire duration, so set the workflow’s timeout to roughly the per-iteration budget times `max_loop_iterations`.
+When `MOTET_WORKFLOW_SUSPEND_WAITS` is on (local compose and EC2 default),
+each iteration is a suspended child wait and the parent releases its slot
+between iterations. The workflow command timeout is still the wall-clock
+deadline for the whole run.
 
 #### Example: tool-visible workflow
 
@@ -470,7 +470,6 @@ input_parameters:
 
 steps:
   navigate:
-    step_id: navigate
     name: Navigate to URL
     command_type: core.tool_execution
     command_data:
@@ -483,7 +482,6 @@ steps:
     dependencies: []
 
   screenshot:
-    step_id: screenshot
     name: Take Screenshot
     command_type: core.tool_execution
     command_data:
@@ -508,7 +506,6 @@ use_for: [facilitation]
 
 steps:
   fan_out:
-    step_id: fan_out
     name: Fan out to participants
     command_type: core.agent_turn
     command_data:

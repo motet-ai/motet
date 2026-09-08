@@ -287,6 +287,7 @@ skip tools on greetings:
 ```bash
 MOTET_TURN_GATE_SKIP_SIMPLE=true             # Greetings and acks skip the tool loop
 MOTET_TURN_SUSPEND_WAITS=1                   # Suspend long turn waits (model, tools, spawn). Default on for local compose and EC2. Set 0 or off to park.
+MOTET_WORKFLOW_SUSPEND_WAITS=1               # Suspend workflow step waits (do / level join). Default on for local compose and EC2. Set 0 or off to park. Domain PAUSED (handback / elicitation / operator) is unchanged.
 ```
 
 Per-request behavior is set on the request rather than the environment: see
@@ -345,7 +346,7 @@ MOTET_DEBUG_MODE=false                      # Enable debug mode
 
 # Convenience images (compose / motet-cli local up)
 MOTET_IMAGE_REGISTRY=ghcr.io/motet-ai       # Registry prefix for Motet-bearing images
-MOTET_IMAGE_TAG=v0.2.0                      # Product version tag; `local up` pulls, `--build` rebuilds
+MOTET_IMAGE_TAG=v0.2.1                      # Product version tag; `local up` pulls, `--build` rebuilds
 ```
 
 ### Circuit Breakers

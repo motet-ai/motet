@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-07
 
 Description:
     Unified workflow management system.
@@ -965,6 +965,7 @@ from .checkpoint import (
     WorkflowRunStatus,
     WorkflowSuspendNotConsumable,
     WorkflowSuspendReason,
+    allocate_workflow_run_id_once,
     claim_workflow_run_for_resume,
     find_workflow_run_id_by_interaction,
     list_paused_workflow_runs,
@@ -1001,6 +1002,7 @@ __all__ = [
     "WorkflowRunStatus",
     "WorkflowSuspendNotConsumable",
     "WorkflowSuspendReason",
+    "allocate_workflow_run_id_once",
     "claim_workflow_run_for_resume",
     "find_workflow_run_id_by_interaction",
     "list_paused_workflow_runs",

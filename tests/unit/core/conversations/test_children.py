@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Unit tests for motet.core.conversations.children — the reusable
@@ -24,7 +24,7 @@ Notes:
       ChildConversation still carries a usable isolated id.
     - complete_child_conversation returns None on a failed reply write so a
       fan-out can degrade to pointer-only.
-    - owner_id reuse still writes the brief so the journaled memory_store
+    - once_id reuse still writes the brief so the journaled memory_store
       stays in the spawn tool's composition sequence.
 """
 
@@ -174,7 +174,7 @@ def test_create_child_conversation_mints_registers_and_briefs():
     }
 
 
-def test_create_child_conversation_owner_id_reuses_isolated_id():
+def test_create_child_conversation_once_id_reuses_isolated_id():
     motet = _FakeMotet(metadata={"root_conversation_id": "root-1"})
     minted: List[str] = []
 
@@ -215,14 +215,14 @@ def test_create_child_conversation_owner_id_reuses_isolated_id():
             instruction="research pricing",
             registry_agent_id="core.default",
             pointer_agent_id="core.default.spawn-0",
-            owner_id="cmd-spawn:0",
+            once_id="cmd-spawn:0",
         )
         second = create_child_conversation(
             motet,
             instruction="research pricing again",
             registry_agent_id="core.default",
             pointer_agent_id="core.default.spawn-0",
-            owner_id="cmd-spawn:0",
+            once_id="cmd-spawn:0",
         )
 
     assert first.conversation_id == second.conversation_id == "iso-1"

@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-09-07
  *
  * Description:
  *     Shared UI components, hooks, types, and utilities for Motet applications.
@@ -56,6 +56,12 @@ export type {
 } from "./hooks";
 export { useRequestContext } from "./hooks";
 export type { UseRequestContextOptions } from "./hooks";
+export {
+  defaultRequestOverrides,
+  effectiveOverridesForRequest,
+  isSavedOverrideModelUsable,
+} from "./hooks";
+export type { OverrideCatalogModel, OverridesByConversation } from "./hooks";
 export { useLiveTurns } from "./hooks";
 
 // Components

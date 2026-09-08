@@ -48,7 +48,6 @@ steps:
   # These four steps have no dependencies between them — the workflow
   # engine runs them in parallel automatically.
   review_grammar:
-    step_id: review_grammar
     command_type: content-review.review_grammar
     description: "Check grammar, spelling, and punctuation."
     parameters:
@@ -58,7 +57,6 @@ steps:
     dependencies: []
 
   review_tone:
-    step_id: review_tone
     command_type: content-review.review_tone
     description: "Evaluate tone and audience appropriateness."
     parameters:
@@ -69,7 +67,6 @@ steps:
     dependencies: []
 
   review_accuracy:
-    step_id: review_accuracy
     command_type: content-review.review_accuracy
     description: "Fact-check claims and flag unsupported assertions."
     parameters:
@@ -79,7 +76,6 @@ steps:
     dependencies: []
 
   review_seo:
-    step_id: review_seo
     command_type: content-review.review_seo
     description: "Analyze SEO: keywords, headings, readability for search."
     parameters:
@@ -90,7 +86,6 @@ steps:
     dependencies: []
 
   synthesize_feedback:
-    step_id: synthesize_feedback
     command_type: content-review.synthesize_feedback
     description: "Combine all review perspectives into a unified feedback report."
     parameters:
@@ -108,7 +103,6 @@ steps:
       - review_seo
 
   revise_content:
-    step_id: revise_content
     command_type: content-review.revise_content
     description: "Revise the content based on synthesized feedback."
     parameters:

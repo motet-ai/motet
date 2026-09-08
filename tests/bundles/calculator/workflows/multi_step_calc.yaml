@@ -19,7 +19,6 @@ description: >
 
 steps:
   add_step:
-    step_id: add_step
     command_type: calculator.calculate
     description: "Add 'a' and 'b' to produce the intermediate sum."
     parameters:
@@ -29,7 +28,6 @@ steps:
     dependencies: []
 
   multiply_step:
-    step_id: multiply_step
     command_type: calculator.calculate
     description: "Multiply the sum from add_step by 'c'."
     parameters:

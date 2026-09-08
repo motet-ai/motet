@@ -18,6 +18,8 @@ The command framework, and the built-in command library written on top of it.
 | `command_data_classes.py` | Payload models for the built-in commands |
 | `concurrency.py` | Composition primitives: gather / dispatch / map. Gather/map fan-in loads Motet `cmd:outcome` first and BLPOP-waits only leftovers (#242); a missed result wake cannot hide a stored envelope. Join wait limits inherit remaining parent time and cover child max + 30s. EventBus events are observability. Dispatch stays fire-and-forget. |
 | `continuation.py` | Journaled re-entry for `@motet.command(resumable=True)`: `suspend=True` waits on `do`/`join`/`apply`/`maybe` release the worker slot; a Redis continuation node (barrier + resume metadata, tenant-prefixed) and a journal of composition results let the body re-enter from the top when children complete. Resume slices reuse the first slice's transport waiter id; an epoch guard drops stale duplicates; the sweeper (run from the parent-coordinator cleanup thread) fails expired nodes closed and re-enqueues resumes lost to worker death. `dispatch` is journaled in resumable bodies so replay does not re-fire it. |
+| `suspend_policy.py` | Shared wait policy: env flag AND an active continuation journal. Turn and workflow wrappers keep their own flag names. |
+| `once.py` | Allocate-once string cache (`cmd:wf_run:`, isolate mint, spawn child ids) so journal re-entry reuses the same identities. |
 | `builtin/` | The built-in command library: memory, model, tool, rag, artifacts, conversation, derivation, schedule, reasoning, agent, workflow, transform, worker_lifecycle |
 
 ## Why this is one package
@@ -296,12 +298,14 @@ Distributed commands for the Conversations API: list, get, clear, register, rena
 
 #### `workflow_execution` (decorator-based)
 Executes multi-step tool workflows with dependency management.
+Resumable: step waits suspend when `MOTET_WORKFLOW_SUSPEND_WAITS` is on.
 
 **Features:**
 - Sequential step execution
 - Dependency resolution
 - Error recovery and rollback
 - Progress tracking
+- Suspended step waits (journaled re-entry) when the wait flag is on
 
 **Example Workflows:**
 - Navigate → Screenshot sequences

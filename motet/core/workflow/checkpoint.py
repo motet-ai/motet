@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-09-08
 
 Description:
     Redis-backed checkpoint store for paused workflow runs.
@@ -168,6 +168,35 @@ WORKFLOW_RESUME_LOCK_TTL_SECONDS = int(
 )
 
 WORKFLOW_MAX_NESTING_DEPTH = int(os.getenv("MOTET_WORKFLOW_MAX_NESTING_DEPTH", "5"))
+
+def allocate_workflow_run_id_once(
+    motet: Any,
+    *,
+    once_id: Optional[str] = None,
+) -> str:
+    """Return a stable ``wfrun-*`` id for this command across resume slices.
+
+    A resumable ``workflow_execution`` body re-enters from the top; a bare
+    ``uuid4`` there would mint a second run and double-write progress. The
+    first allocation is cached under the command id and returned
+    unchanged on every re-entry. Omit ``once_id`` or ``motet.redis``
+    to mint a fresh id (unit tests / non-resumable callers).
+    """
+    from motet.core.commands.once import get_or_set_once_text
+
+    if not isinstance(once_id, str) or not once_id.strip():
+        return f"wfrun-{uuid4().hex}"
+    redis_client = getattr(motet, "redis", None)
+    if not callable(getattr(redis_client, "get", None)):
+        return f"wfrun-{uuid4().hex}"
+    tid = str(getattr(motet, "tenant_id", None) or "").strip() or None
+    return get_or_set_once_text(
+        redis_client,
+        f"cmd:wf_run:{once_id.strip()}",
+        lambda: f"wfrun-{uuid4().hex}",
+        tid,
+        error_label="workflow_run_id_once",
+    )
 
 
 class WorkflowSuspendReason(str, Enum):

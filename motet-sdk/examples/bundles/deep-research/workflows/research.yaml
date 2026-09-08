@@ -62,7 +62,6 @@ input_parameters:
 
 steps:
   plan_queries:
-    step_id: plan_queries
     command_type: deep-research.plan_queries
     description: "Decompose the topic into targeted search queries using an LLM."
     parameters:
@@ -73,7 +72,6 @@ steps:
     dependencies: []
 
   gather_sources:
-    step_id: gather_sources
     command_type: deep-research.gather_sources
     description: "Fan out web searches in parallel and deduplicate results."
     parameters:
@@ -86,7 +84,6 @@ steps:
       - plan_queries
 
   analyze_sources:
-    step_id: analyze_sources
     command_type: deep-research.analyze_sources
     description: "Fetch pages and extract findings in parallel using the browser and LLM."
     parameters:
@@ -101,7 +98,6 @@ steps:
       - gather_sources
 
   synthesize:
-    step_id: synthesize
     command_type: deep-research.synthesize
     description: "Synthesize all findings into a research report and store in memory."
     parameters:

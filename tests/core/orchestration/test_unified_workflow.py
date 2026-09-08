@@ -72,7 +72,11 @@ class TestCommandRegistry:
     def test_get_command_by_name(self):
         """Test retrieving registered commands (legacy + core-qualified names)."""
         self._ensure_core_commands_registered()
+        from motet.core.workflow.utils import lookup_command_registration
+
         retrieved = get_command_by_name("tool_execution")
+        assert lookup_command_registration("tool_execution") is not None
+        assert lookup_command_registration("core.tool_execution") is not None
         assert retrieved is not None
         assert callable(retrieved)
         # Qualified form is the registry key; legacy name resolves via namespace fallback.

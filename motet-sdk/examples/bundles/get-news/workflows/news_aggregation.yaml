@@ -55,7 +55,6 @@ input_parameters:
 
 steps:
   discover_sources:
-    step_id: discover_sources
     command_type: get-news.discover_sources
     description: "Select source URLs for the requested topic."
     parameters:
@@ -64,7 +63,6 @@ steps:
     dependencies: []
 
   fetch_articles:
-    step_id: fetch_articles
     command_type: get-news.fetch_articles
     description: "Fetch article text/metadata from discovered source URLs."
     parameters:
@@ -77,7 +75,6 @@ steps:
       - discover_sources
 
   cluster_articles:
-    step_id: cluster_articles
     command_type: get-news.cluster_articles
     description: "Cluster similar stories across outlets."
     parameters:
@@ -88,7 +85,6 @@ steps:
       - fetch_articles
 
   build_digest:
-    step_id: build_digest
     command_type: get-news.build_digest
     description: "Build a readable digest from clustered stories."
     parameters:

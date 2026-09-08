@@ -192,6 +192,7 @@ services:
       # unset here so the default suite stays parked; set 1 for suspend.
       # Local and EC2 stacks default on.
       MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
+      MOTET_WORKFLOW_SUSPEND_WAITS: "${MOTET_WORKFLOW_SUSPEND_WAITS:-}"
       # The runner is a pytest driver, not the worker image. Vector behavior is
       # validated by worker-profile services wired to embedding-server.
       MOTET_ENABLE_VECTOR_MEMORY: "false"
@@ -242,6 +243,7 @@ services:
       # unset here so the default suite stays parked; set 1 for suspend.
       # Local and EC2 stacks default on.
       MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
+      MOTET_WORKFLOW_SUSPEND_WAITS: "${MOTET_WORKFLOW_SUSPEND_WAITS:-}"
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       MOTET_ENABLE_VECTOR_MEMORY: "true"
@@ -298,6 +300,7 @@ services:
       # unset here so the default suite stays parked; set 1 for suspend.
       # Local and EC2 stacks default on.
       MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
+      MOTET_WORKFLOW_SUSPEND_WAITS: "${MOTET_WORKFLOW_SUSPEND_WAITS:-}"
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       MOTET_ENABLE_VECTOR_MEMORY: "true"
@@ -353,6 +356,7 @@ services:
       # unset here so the default suite stays parked; set 1 for suspend.
       # Local and EC2 stacks default on.
       MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
+      MOTET_WORKFLOW_SUSPEND_WAITS: "${MOTET_WORKFLOW_SUSPEND_WAITS:-}"
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       # Must match test-runner: the invoker coordinates dispatch through this DB,
