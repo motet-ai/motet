@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Comprehensive tool registry system for the Motet distributed framework.
@@ -210,14 +210,18 @@ class RegisteredTool(BaseModel):
     cost_class: Optional[str] = None  # "low"|"medium"|"high" or custom
 
     # Presentation hints (used by higher-level reasoning to decide if an additional
-    # post-processing LLM call is required, and how to render outputs deterministically).
-    # Kept intentionally unopinionated (dict) so MCP services can supply metadata.
+    # post-processing LLM call is required, how to clip the live observation, and
+    # how to render outputs deterministically). Kept as a dict so MCP YAML and
+    # bundle @motet.tool can supply the same keys.
     #
     # Example:
     # {
     #   "user_facing": true,
     #   "requires_llm": false,
-    #   "content_kind": "list"
+    #   "content_kind": "list",
+    #   "observation_clip": "head",  # or "tail" (default)
+    #   "observation_media": "image",  # attach artifact-backed vision sidecar
+    #   "drop_arguments": ["filename"],  # hide and strip last-mile
     # }
     presentation: Optional[Dict[str, Any]] = None
     
@@ -678,6 +682,21 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                 # best-effort schema extraction; fallback to None for describe output
                 self._log.debug("schema_extraction_failed", tool=rt.name, error=str(e))
                 schema_json = None
+            if schema_json is not None and rt.presentation:
+                try:
+                    from motet.core.tools.presentation import (
+                        apply_drop_arguments_to_schema,
+                        drop_arguments_from_presentation,
+                    )
+
+                    schema_json = apply_drop_arguments_to_schema(
+                        schema_json,
+                        drop_arguments_from_presentation(rt.presentation),
+                    )
+                except Exception as e:
+                    self._log.debug(
+                        "schema_drop_arguments_failed", tool=rt.name, error=str(e)
+                    )
             item = {
                 "name": rt.name,
                 "description": rt.description,

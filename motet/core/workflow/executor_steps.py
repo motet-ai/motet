@@ -33,7 +33,8 @@ Notes:
       a parallel level uses ``motet.join(..., suspend=True)`` so the
       worker slot is released for the barrier (no GatherCommand slice).
     - Isolated conversation mint is allocated once so journal re-entry
-      reuses the same child ids.
+      reuses the same child ids. ``conversation_scope=run`` mints one
+      child for the whole run; step ``conversation_scope=step`` still wins.
 """
 
 from __future__ import annotations
@@ -61,6 +62,10 @@ def _root_hint(motet: Any) -> Optional[str]:
     return root or None
 
 
+#: Runtime metadata: IsolatedConversation pointers for conversation_scope=run.
+_RUN_ISOLATE_META_KEY = "_run_isolated_conversation"
+
+
 def _isolate_once_id(motet: Any, step_id: str, iteration: Optional[int] = None) -> Optional[str]:
     """Once-cache key for isolate mint so journal re-entry reuses the same id."""
     command_id = getattr(motet, "command_id", None)
@@ -70,6 +75,26 @@ def _isolate_once_id(motet: Any, step_id: str, iteration: Optional[int] = None) 
     if iteration is None:
         return f"{command_id}:{step_id}"
     return f"{command_id}:{step_id}:{iteration}"
+
+
+def _step_owns_conversation(step: Any) -> bool:
+    """True when the step mints its own child (conversation_scope=step)."""
+    return getattr(step, "conversation_scope", "inherit") == "step"
+
+
+def _run_isolated_conversation(workflow: Any) -> Optional[IsolatedConversation]:
+    """Child conversation minted for conversation_scope=run, or None."""
+    raw = (getattr(workflow, "metadata", None) or {}).get(_RUN_ISOLATE_META_KEY)
+    if not isinstance(raw, dict):
+        return None
+    cid = str(raw.get("conversation_id") or "").strip()
+    if not cid:
+        return None
+    return IsolatedConversation(
+        conversation_id=cid,
+        parent_conversation_id=str(raw.get("parent_conversation_id") or ""),
+        root_conversation_id=str(raw.get("root_conversation_id") or ""),
+    )
 
 
 @dataclass
@@ -89,6 +114,32 @@ class WorkflowStepsMixin:
 
     # Provided by WorkflowExecutor.__init__ (pyright mixin surface).
     logger: "structlog.stdlib.BoundLogger"
+
+    def _ensure_run_isolated_conversation(self, workflow: Any, motet: Any) -> None:
+        """Mint one child conversation for conversation_scope=run (replay-safe)."""
+        if getattr(workflow, "conversation_scope", "inherit") != "run":
+            return
+        iso = mint_isolated_conversation(
+            getattr(motet, "conversation_id", None),
+            tenant_id=getattr(motet, "tenant_id", None),
+            kind="workflow_run_isolate",
+            root_conversation_id=_root_hint(motet),
+            once_id=_isolate_once_id(motet, "run"),
+            redis_client=getattr(motet, "redis", None),
+        )
+        meta = dict(getattr(workflow, "metadata", None) or {})
+        meta[_RUN_ISOLATE_META_KEY] = {
+            "conversation_id": iso.conversation_id,
+            "parent_conversation_id": iso.parent_conversation_id,
+            "root_conversation_id": iso.root_conversation_id,
+        }
+        workflow.metadata = meta
+        self.logger.info(
+            "workflow_run_conversation_isolated",
+            workflow_id=getattr(workflow, "workflow_id", None),
+            conversation_id=iso.conversation_id,
+            parent_conversation_id=iso.parent_conversation_id,
+        )
 
     def _emit_workflow_step_event(
         self,
@@ -419,7 +470,7 @@ class WorkflowStepsMixin:
                 }
                 iter_step_id = f"{step.step_id}[{i}]"
                 iter_conversation_id: Optional[str] = None
-                if getattr(step, "isolate_conversation", False):
+                if _step_owns_conversation(step):
                     iso = mint_isolated_conversation(
                         parent_cid,
                         tenant_id=getattr(motet, "tenant_id", None),
@@ -438,7 +489,7 @@ class WorkflowStepsMixin:
                     iteration=i,
                     total=len(items),
                     workflow_id=workflow.workflow_id,
-                    isolate_conversation=bool(getattr(step, "isolate_conversation", False)),
+                    conversation_scope=getattr(step, "conversation_scope", "inherit"),
                     conversation_id=iter_conversation_id or parent_cid,
                 )
                 iter_result = self._execute_step_once(
@@ -604,11 +655,12 @@ class WorkflowStepsMixin:
         emit_name = event_step_name or step.name
 
         # Non-foreach steps may also request isolation (e.g. soft reviewer).
+        # Step conversation_scope=step wins over conversation_scope=run.
         effective_conversation_id = conversation_id
         isolated: Optional[IsolatedConversation] = None
         if (
             effective_conversation_id is None
-            and getattr(step, "isolate_conversation", False)
+            and _step_owns_conversation(step)
             and not getattr(step, "foreach", None)
         ):
             isolated = mint_isolated_conversation(
@@ -620,6 +672,10 @@ class WorkflowStepsMixin:
                 redis_client=getattr(motet, "redis", None),
             )
             effective_conversation_id = isolated.conversation_id
+        elif effective_conversation_id is None:
+            isolated = _run_isolated_conversation(workflow)
+            if isolated is not None:
+                effective_conversation_id = isolated.conversation_id
 
         from motet.core.commands.command_type_registry import command_type_registry
         from motet.core.workflow.utils import lookup_command_registration

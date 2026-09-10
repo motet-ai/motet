@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Tool execution, dedup, prefilled-tool-call, and fast-path helpers for the
@@ -45,10 +45,15 @@ Notes:
     - Mechanically extracted from agentic_loop.py (issue #147 Priority 1 step 2).
     - Observation clip / MCP / workflow formatters live in loop_observations;
       this module imports them from there and is their only production caller.
-      Artifact sidecars live in loop_skills; build_loop_result / accumulate_usage
-      live in loop_results. All are module-scope imports: nothing here imports
-      from agentic_loop, so react/ is an acyclic graph and this module can be
-      imported and tested without pulling in the conductor.
+      After unwrapping core.tool_call, clip side is read from the target
+      tool's presentation.observation_clip (head or tail; default tail).
+      Image tools read presentation.observation_media (or a result ``media``
+      list) and append a vision sidecar from loop_skills when the model
+      advertises vision. Artifact sidecars live in loop_skills;
+      build_loop_result / accumulate_usage live in loop_results. All are
+      module-scope imports: nothing here imports from agentic_loop, so
+      react/ is an acyclic graph and this module can be imported and tested
+      without pulling in the conductor.
     - Stall control (MAX_STALLED_ITERATIONS / _maybe_stop_for_stall) stays in
       agentic_loop as loop-control, not execution.
     - This module is the home of these symbols: import and patch them here.
@@ -80,14 +85,22 @@ from ...tools.cache_control import (
     remember_observation,
     take_fresh_cache_hit,
 )
+from motet.core.tools.observation_media import (
+    collect_observation_media_refs,
+    should_attach_observation_media,
+)
 from ...types import Message, ToolCallRequest, tool_schema_name
 from ..reasoning_events import emit_reasoning_event
 from .agentic_loop_data import AgenticLoopData, PrefilledToolCall
 from .loop_discovery import normalize_exec_and_catalog_parameters
+
 from .loop_observations import (
     clip_observation,
     extract_text_from_mcp_result,
     format_workflow_steps,
+    observation_clip_from_presentation,
+    observation_media_from_presentation,
+    resolve_clip_tool_name,
 )
 from .loop_results import (
     accumulate_usage,
@@ -96,7 +109,11 @@ from .loop_results import (
     extend_spawn_children,
     join_thinking_text,
 )
-from .loop_skills import ARTIFACT_VIEW_TOOL_NAMES, build_artifact_view_sidecar
+from .loop_skills import (
+    ARTIFACT_VIEW_TOOL_NAMES,
+    build_artifact_view_sidecar,
+    build_observation_media_sidecar,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -161,6 +178,59 @@ def _get_presentation_for_tool(motet: Any, tool_name: str) -> Dict[str, Any]:
     if (tool_name or "").startswith("workflow_"):
         return _get_workflow_presentation(tool_name) or {}
     return _get_tool_presentation(motet, tool_name) or {}
+
+
+def _model_supports_vision(data: AgenticLoopData) -> bool:
+    """True when the turn model advertises vision (CAP_VISION)."""
+    from motet.core.models.registry import get_model_spec
+    from motet.core.models.specs import CAP_VISION
+
+    spec = get_model_spec(data.model_provider, data.model_name)
+    if spec is None:
+        logger.debug(
+            "model_spec_missing_skip_vision_sidecar",
+            model_provider=data.model_provider,
+            model_name=data.model_name,
+        )
+        return False
+    return CAP_VISION in (spec.capabilities or set())
+
+
+def _maybe_append_observation_media_sidecar(
+    data: AgenticLoopData,
+    motet: Any,
+    tool_call: Dict[str, Any],
+    tool_name: str,
+    raw_result: Any,
+    *,
+    clip_subject: str,
+    current_iteration: int,
+) -> None:
+    """Append a vision sidecar when the tool produced image artifacts."""
+    result = raw_result if isinstance(raw_result, dict) else {}
+    presentation = _get_presentation_for_tool(motet, clip_subject)
+    if not should_attach_observation_media(
+        result,
+        observation_media=observation_media_from_presentation(presentation),
+        supports_vision=_model_supports_vision(data),
+    ):
+        return
+    sidecar_name = clip_subject or tool_name
+    if sidecar_name in ARTIFACT_VIEW_TOOL_NAMES:
+        sidecar = build_artifact_view_sidecar(
+            tool_call,
+            result,
+            current_iteration=current_iteration,
+        )
+    else:
+        sidecar = build_observation_media_sidecar(
+            {**tool_call, "tool_name": sidecar_name},
+            collect_observation_media_refs(result),
+            current_iteration=current_iteration,
+            source_artifact_id=str(result.get("artifact_id") or ""),
+        )
+    if sidecar is not None:
+        data.conversation_history.append(sidecar)
 
 
 _DISPATCH_TOOL_NAME = "core.tool_call"
@@ -1224,12 +1294,21 @@ def execute_tools_and_append_results(
                     raw_aid = tool_result_data.get("artifact_id")
                     if isinstance(raw_aid, str) and raw_aid.strip():
                         artifact_id = raw_aid.strip()
+                clip_subject = resolve_clip_tool_name(
+                    tool_name,
+                    tool_call=tool_call,
+                    result=tool_result_data,
+                )
                 data.conversation_history.append(Message(
                     role="tool",
                     tool_call_id=tool_call["tool_call_id"],
                     name=tool_name,
                     content=clip_observation(
-                        result_content, artifact_id=artifact_id
+                        result_content,
+                        artifact_id=artifact_id,
+                        observation_clip=observation_clip_from_presentation(
+                            _get_presentation_for_tool(motet, clip_subject)
+                        ),
                     ),
                 ))
                 signature = str(tool_call.get("signature") or "")
@@ -1243,14 +1322,15 @@ def execute_tools_and_append_results(
                 if tool_name == "core.spawn_agents":
                     _inherit_spawn_snapshot_cache(data, tool_result_data)
                     _inherit_spawn_children(data, tool_result_data)
-                if tool_name in ARTIFACT_VIEW_TOOL_NAMES and isinstance(raw_result, dict):
-                    sidecar = build_artifact_view_sidecar(
-                        tool_call,
-                        raw_result,
-                        current_iteration=current_iteration,
-                    )
-                    if sidecar is not None:
-                        data.conversation_history.append(sidecar)
+                _maybe_append_observation_media_sidecar(
+                    data,
+                    motet,
+                    tool_call,
+                    tool_name,
+                    raw_result,
+                    clip_subject=clip_subject,
+                    current_iteration=current_iteration,
+                )
 
         logger.info("agentic_loop_tools_executed",
                    success_count=sum(1 for r in tool_results if r["status"] == "success"),

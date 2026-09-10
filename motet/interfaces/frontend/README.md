@@ -87,7 +87,7 @@ Features:
 - Three-column layout (nav, content, AI chat)
 - Tenant/Motet scope selector (`src/api/scope.ts` `scopedUrl` / `applyScopeParams`)
 - Shared auth header helper (`src/api/http.ts` `getAuthHeaders` / `setLiveAuth`; uses live `useAuth` state, storage fallback)
-- Pages: Workers, Instance Managers, MCP Servers, Tasks (Flow/JSON plus Cancel on running or suspended rows; graph colors command families; live nodes show an executing or suspended chip), Schedules, Memory (newest-window browse, contains/semantic search, tag, forget, scoped clear), Artifacts (list, contains/semantic search, preview, reindex, delete), Vault, Workflows, Models, Cost, API (ReDoc), Documentation (grouped onboarding nav with lexical search)
+- Pages: Workers, Instance Managers, MCP Servers, Tasks (Flow/JSON plus Cancel on running or suspended rows; graph colors command families; live nodes show an executing or suspended chip), Schedules, Memory (newest-window browse, contains/semantic search, tag, forget, scoped clear), Artifacts (list, contains/semantic search, preview, reindex, delete), Vault, Workflows (YAML download for loaded definitions; unregister `user.*`), Models, Cost, API (ReDoc), Documentation (grouped onboarding nav with lexical search)
 - Dark/light mode support
 - Signed-out landing while unauthenticated (dashboard shell is not shown)
 

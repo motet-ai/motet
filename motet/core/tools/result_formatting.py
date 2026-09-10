@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Shared helpers for formatting tool results into small, human-readable previews
@@ -48,6 +48,8 @@ Notes:
       we emit metadata only.
     - MCP unwrap does not parse Playwright markdown reports; that is ``playwright_result``
       on ``core.transform``.
+    - Image content parts are never dumped as base64. After offload they
+      appear as ``[image artifact_id=…]``; in-band pixels are redacted.
 """
 
 from __future__ import annotations
@@ -70,6 +72,7 @@ def _extract_text_from_mcp_content(result: Dict[str, Any]) -> Optional[str]:
     """
     Extract text from MCP-style responses:
       {"content": [{"type": "text", "text": "..."}]}
+    Image parts become an artifact pointer, never the pixel payload.
     """
     content_items = result.get("content")
     if not isinstance(content_items, list):
@@ -77,7 +80,14 @@ def _extract_text_from_mcp_content(result: Dict[str, Any]) -> Optional[str]:
     parts: list[str] = []
     for item in content_items:
         if isinstance(item, dict):
-            if item.get("type") == "text" and "text" in item:
+            if str(item.get("type") or "").lower() == "image":
+                artifact_id = str(item.get("artifact_id") or "").strip()
+                mime = str(item.get("mimeType") or item.get("mime_type") or "image").strip()
+                if artifact_id:
+                    parts.append(f"[image artifact_id={artifact_id} mime={mime}]")
+                else:
+                    parts.append("[image omitted]")
+            elif item.get("type") == "text" and "text" in item:
                 parts.append(str(item.get("text") or ""))
             elif "text" in item:
                 parts.append(str(item.get("text") or ""))
@@ -132,7 +142,9 @@ def extract_text_from_mcp_result(result: Any) -> str:
         if isinstance(result_value, str):
             return result_value
 
-        return json.dumps(result, indent=2)
+        from motet.core.tools.observation_media import redact_inband_image_payloads
+
+        return json.dumps(redact_inband_image_payloads(result), indent=2)
 
     if isinstance(result, str):
         return result

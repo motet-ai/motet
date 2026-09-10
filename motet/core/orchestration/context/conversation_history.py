@@ -79,12 +79,14 @@ class ConversationHistoryProvider:
                         if isinstance(meta, dict) and (
                             "thinking_text" in meta
                             or "tool_summaries" in meta
+                            or "media" in meta
                             or "cost_usd" in meta
                             or "spawn_children" in meta
                         ):
                             cleaned = dict(meta)
                             cleaned.pop("thinking_text", None)
                             cleaned.pop("tool_summaries", None)
+                            cleaned.pop("media", None)
                             cleaned.pop("cost_usd", None)
                             cleaned.pop("spawn_children", None)
                             hist_msg.metadata = cleaned

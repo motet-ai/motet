@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-08
 
 Description:
     Distributed orchestrator entrypoint used by the stack and chat API. It builds
@@ -396,6 +396,18 @@ class DistributedOrchestrator:
                             yield _with_stream_agent_id({"event": "error", "error": error}, fields)
                             stream_ended = True
                             break
+
+                        elif event == "agentic_loop_error":
+                            # Loop failure (e.g. provider 400 on a huge screenshot).
+                            # Surface as SSE ``error`` so Chat Explorer paints it
+                            # immediately; keep consuming so ``end`` still arrives
+                            # and the turn can persist (do not cancel).
+                            error = ""
+                            if payload:
+                                error = str(payload.get("error") or payload.get("message") or "")
+                            if not error:
+                                error = _field_str(fields, "error")
+                            yield _with_stream_agent_id({"event": "error", "error": error}, fields)
 
                         else:
                             event_data: Dict[str, Any] = dict(payload or {})

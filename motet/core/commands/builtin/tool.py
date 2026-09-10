@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Comprehensive tool command system for the Motet distributed framework.
@@ -70,6 +70,10 @@ Notes:
     - Uses pool-agnostic concurrency primitives for worker-pool compatibility
     - Per-execution conversation/task/schedule fields stay on MotetContext;
       tool_execution does not write them onto the process MotetStack
+    - In-band MCP image parts and screenshot fields are offloaded to a tool
+      artifact before the JSON observation is stored or clipped
+    - presentation.drop_arguments is stripped after injection and before
+      the tool runs (schema export hides the same names from the model)
 """
 
 
@@ -644,9 +648,49 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
         
         # Update parameters with injected values
         data.parameters = injected_parameters
-        logger.info("tool_execution_parameters_injected",
-                   tool_name=data.tool_name,
-                   final_parameters=data.parameters)
+
+        try:
+            from motet.core.tools.presentation import (
+                apply_drop_arguments,
+                drop_arguments_from_presentation,
+            )
+
+            drop_tool = None
+            try:
+                tool_registry = getattr(stack, "tool_registry", None)
+                drop_tool = tool_registry.get(data.tool_name) if tool_registry is not None else None
+            except Exception:
+                drop_tool = None
+            drop_names = drop_arguments_from_presentation(
+                getattr(drop_tool, "presentation", None)
+            )
+            if drop_names:
+                stripped = apply_drop_arguments(data.parameters, drop_names)
+                dropped = [
+                    name
+                    for name in drop_names
+                    if isinstance(data.parameters, dict) and name in data.parameters
+                ]
+                if dropped:
+                    logger.info(
+                        "tool_execution_drop_arguments",
+                        tool_name=data.tool_name,
+                        dropped=dropped,
+                    )
+                data.parameters = stripped
+        except Exception as drop_err:
+            logger.warning(
+                "tool_execution_drop_arguments_failed",
+                tool_name=data.tool_name,
+                error=str(drop_err),
+                error_type=type(drop_err).__name__,
+            )
+
+        logger.info(
+            "tool_execution_parameters_injected",
+            tool_name=data.tool_name,
+            final_parameters=data.parameters,
+        )
         
         # Execute tool
         exec_error = None
@@ -697,6 +741,16 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
                         raw_result = nested_result
                     else:
                         raw_result = exec_result
+
+                if isinstance(raw_result, dict):
+                    from motet.core.tools.observation_media import (
+                        offload_inband_observation_images,
+                    )
+
+                    offload_inband_observation_images(
+                        raw_result,
+                        tool_name=data.tool_name,
+                    )
                 
                 # Store artifact if allowlisted or oversized (history stays clipped).
                 # Serialize once and reuse for both the size check and the payload.

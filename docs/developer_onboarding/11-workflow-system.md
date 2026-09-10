@@ -61,6 +61,7 @@ Each step defines:
 - **command_data**: Command parameters
 - **dependencies**: Step ids that must finish first (optional)
 - **skip_condition**, **continue_on_failure**, **fallback_step_id**, **step_retry_attempts**: Execution control (optional)
+- **conversation_scope**: `inherit` (default, use the caller) or `step` (mint a child conversation per invocation, or per foreach item)
 
 ## Workflow Execution
 
@@ -320,6 +321,7 @@ Top-level fields:
 | `use_for` | No | List of use cases: `tool` (discoverable as tool, indexed for semantic search), `facilitation` (for facilitator-only orchestration). Default when omitted or empty is `["tool"]`. Use `["facilitation"]` for workflows that should not appear in the tool list or search index. |
 | `keywords` | No | Extra discovery terms (e.g. `browser`, `playwright`, `url`). Combined with tokens from the workflow id, name, and step tool names when agents search the catalog. Use this when the composed workflow should rank for words that live on the nested tools. |
 | `output_field` | No | Name of the field in the final step's output that contains the primary presentable content (e.g. `digest_markdown`, `summary`, `report`). When set, the agentic loop surfaces this field in full so the LLM can present it directly rather than synthesizing from partial context. Omit if the final step's `result` key is the intended output. |
+| `conversation_scope` | No | `inherit` (default) uses the caller's conversation. `run` mints one child for the whole execution so every step shares it — use this when conversation-scoped MCP (Playwright) must not share the parent chat's browser. Parallel runs get different children. |
 | `steps` | Yes | Map of step id → step definition. The map key is the graph id (dependencies, `{{step_id.field}}`). |
 
 Each step under `steps` supports:
@@ -341,6 +343,7 @@ Each step under `steps` supports:
 | `loop_var` | No | Name bound to the current foreach item in templates (default `item`). |
 | `max_loop_iterations` | No | Hard cap on loop iterations (default `20`); a longer `foreach` list fails the step. |
 | `until` | No | Break condition checked after each iteration (see below). Without `foreach`, the step repeats until it holds. |
+| `conversation_scope` | No | `inherit` (default) uses the caller, or the run child when the workflow is `run`. `step` mints a child conversation per invocation (or foreach item). Wins over a workflow `run` child. |
 
 \* If `command_data` is omitted, `parameters` is used as the step’s command payload.
 
@@ -400,6 +403,7 @@ implement:
   foreach: parse_plan.chunks
   loop_var: chunk
   max_loop_iterations: 8
+  conversation_scope: step  # child conversation per chunk
   command_data:
     agent_id: "my-bundle.engineer"
     messages:
@@ -454,6 +458,7 @@ workflow_id: navigate_and_capture
 name: Navigate and Capture
 description: Navigate to a URL and take a screenshot.
 keywords: [browser, playwright, url, screenshot]
+conversation_scope: run  # own browser; two parallel captures do not share a tab
 output_field: screenshot_url  # The final step returns { screenshot_url: "...", ... }
 
 required_inputs:
@@ -534,6 +539,7 @@ Besides Python registration and bundle YAML, Motet can **validate and register**
 **Surfaces (same pipeline)**
 - **HTTP**: `POST /api/v1/workflows/validate`, `POST /api/v1/workflows/register`, `DELETE /api/v1/workflows/{workflow_id}`, `GET /api/v1/workflows/{workflow_id}/export`
 - **CLI**: `motet-cli workflows validate|register|unregister|export`
+- **Manage**: Workflows page downloads bundle-shaped YAML for loaded definitions. Catalog-only stubs cannot export. Unregister remains `user.*` only.
 - **Agent tool**: `core.workflow_builder` with modes `validate`, `execute`, `register`, `unregister`, `export`. For the YAML contract and placeholders, call `core.docs_read` with `doc_id=11-workflow-system` and `section` `YAML structure` (do not treat the tool description as the full manual).
 
 **Durability**
@@ -672,4 +678,4 @@ Now that you understand workflows:
 
 ---
 
-**Last Updated**: 2026-08-13
+**Last Updated**: 2026-09-08

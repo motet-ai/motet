@@ -232,6 +232,8 @@ MOTET_TOOL_ARTIFACT_ALLOWLIST=oauth_download_url_with_token  # Comma-separated t
 MOTET_TOOL_ARTIFACT_DENYLIST=                # Comma-separated denylist
 MOTET_TOOL_RESULT_ARTIFACT_MIN_BYTES=8192    # Auto-offload large results (respects denylist)
 MOTET_TOOL_RESULT_ARTIFACT_TTL_SECONDS=604800  # TTL for non-allowlisted result offloads
+MOTET_AGENTIC_TOOL_OBSERVATION_MAX_CHARS=8000 # observation_clip=tail budget
+MOTET_AGENTIC_SNAPSHOT_OBSERVATION_MAX_CHARS=48000  # observation_clip=head budget
 ```
 
 ### MCP Configuration
@@ -346,7 +348,7 @@ MOTET_DEBUG_MODE=false                      # Enable debug mode
 
 # Convenience images (compose / motet-cli local up)
 MOTET_IMAGE_REGISTRY=ghcr.io/motet-ai       # Registry prefix for Motet-bearing images
-MOTET_IMAGE_TAG=v0.2.1                      # Product version tag; `local up` pulls, `--build` rebuilds
+MOTET_IMAGE_TAG=v0.2.2                      # Product version tag; `local up` pulls, `--build` rebuilds
 ```
 
 ### Circuit Breakers

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Persist one turn's canonical transcript to conversation-scoped memory.
@@ -13,6 +13,8 @@ Description:
     Single place for: recall this agent's tool invocations, build transcript
     items, serialize, store. ``tool_summaries`` is always written (empty when
     this agent ran no tools) so conversation GET does not invent rail steps.
+    Optional ``media`` is display-only artifact-backed image parts for chat
+    reload (same list the live ``end`` event already carries).
 
     Turn ordering is deterministic via a per-conversation monotonic ``sequence``
     reserved at turn start and passed into finalize_turn. Storage writes a single
@@ -76,6 +78,11 @@ def coerce_cost_usd(value: Any) -> Optional[float]:
 def coerce_tool_summaries(value: Any) -> List[Dict[str, Any]]:
     """Sanitize display tool summaries. Empty input → []."""
     return list(_display_tool_summaries(value) or [])
+
+
+def coerce_display_media(value: Any) -> List[Dict[str, Any]]:
+    """Sanitize display MediaPart dicts. Empty input → []."""
+    return list(_display_media(value) or [])
 
 
 _SPAWN_PREVIEW_MAX = 160
@@ -144,6 +151,34 @@ def _display_spawn_children(value: Any) -> Optional[List[Dict[str, Any]]]:
         summaries = _display_tool_summaries(raw.get("tool_summaries"))
         if summaries:
             row["tool_summaries"] = summaries
+        out.append(row)
+    return out or None
+
+
+def _display_media(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """Artifact-backed image parts for conversation reload, or None."""
+    if not isinstance(value, list) or not value:
+        return None
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, dict):
+            continue
+        artifact_id = str(raw.get("artifact_id") or "").strip()
+        if not artifact_id or artifact_id in seen:
+            continue
+        seen.add(artifact_id)
+        mime = str(raw.get("mime_type") or raw.get("mimeType") or "").strip() or "image/png"
+        media_type = str(raw.get("media_type") or "image").strip() or "image"
+        row: Dict[str, Any] = {
+            "type": "media",
+            "media_type": media_type,
+            "mime_type": mime,
+            "artifact_id": artifact_id,
+        }
+        alt = raw.get("alt")
+        if isinstance(alt, str) and alt.strip():
+            row["alt"] = alt.strip()
         out.append(row)
     return out or None
 
@@ -332,6 +367,7 @@ def store_turn_transcript(
     include_tool_invocations: bool = True,
     thinking_text: Optional[str] = None,
     tool_summaries: Optional[List[Dict[str, Any]]] = None,
+    media: Optional[List[Dict[str, Any]]] = None,
     cost_usd: Optional[float] = None,
     conversation_id: Optional[str] = None,
     spawn_children: Optional[List[Dict[str, Any]]] = None,
@@ -343,7 +379,8 @@ def store_turn_transcript(
     serializes, and stores. Caller must ensure motet.memory has store
     and recall_conversation. ``conversation_id`` overrides ``motet.conversation_id``
     when writing an isolated spawn-child turn. ``spawn_children`` is stored
-    as display-only card pointers when the caller passes them.
+    as display-only card pointers when the caller passes them. ``media`` is
+    stored as display-only artifact-backed image parts for chat reload.
 
     ADR-0121 Phase 1 writer: when the assistant response ends with a question
     (tail-question heuristic), a heuristic ``pending_action`` marker carrying
@@ -498,6 +535,7 @@ def store_turn_transcript(
         transcript_payload = serialize_transcript_items(items)
         display_thinking = _display_thinking_text(thinking_text)
         display_summaries = _display_tool_summaries(tool_summaries) or []
+        display_media = _display_media(media)
         display_cost = coerce_cost_usd(cost_usd)
         display_spawn_children = _display_spawn_children(spawn_children)
 
@@ -521,6 +559,8 @@ def store_turn_transcript(
         }
         if display_thinking:
             hash_body["thinking_text"] = display_thinking
+        if display_media:
+            hash_body["media"] = display_media
         if display_cost is not None:
             hash_body["cost_usd"] = display_cost
         if display_spawn_children:
@@ -605,6 +645,8 @@ def store_turn_transcript(
         if display_thinking:
             meta_body["thinking_text"] = display_thinking
         meta_body["tool_summaries"] = display_summaries
+        if display_media:
+            meta_body["media"] = display_media
         if display_cost is not None:
             meta_body["cost_usd"] = display_cost
         if display_spawn_children:
@@ -651,6 +693,7 @@ __all__ = [
     "coerce_cost_usd",
     "coerce_spawn_children",
     "overlay_spawn_child_pointer",
+    "coerce_display_media",
     "coerce_tool_summaries",
     "conversation_title_from_text",
     "store_turn_transcript",

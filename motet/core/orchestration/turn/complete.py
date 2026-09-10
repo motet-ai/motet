@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-30
+Last Modified: 2026-09-08
 
 Description:
     Complete-phase helpers for `agent_turn` (GitHub issue #147 factorization).
@@ -25,6 +25,7 @@ Usage:
         extract_response_text,
         extract_thinking_text,
         extract_tool_summaries,
+        extract_generated_media,
         extract_spawn_children,
         extract_turn_usage,
         _collect_generated_media,
@@ -246,6 +247,16 @@ def extract_thinking_text(payload: Any) -> Optional[str]:
             if isinstance(value, str) and value.strip():
                 return value.strip()
     return None
+
+
+def extract_generated_media(
+    payload: Any,
+    text: str = "",
+    artifact_store: Any = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Display-only artifact-backed image parts from a loop payload, or None."""
+    media = _collect_generated_media(payload, text, artifact_store=artifact_store)
+    return media or None
 
 
 def extract_tool_summaries(payload: Any) -> Optional[List[Dict[str, Any]]]:
@@ -495,6 +506,7 @@ __all__ = [
     "extract_response_text",
     "extract_thinking_text",
     "extract_tool_summaries",
+    "extract_generated_media",
     "extract_spawn_children",
     "extract_turn_cost",
     "extract_turn_usage",

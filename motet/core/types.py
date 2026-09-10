@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-09-10
 
 Description:
     Core type definitions for the Motet distributed framework.
@@ -270,7 +270,7 @@ class FallbackPolicy(str, Enum):
 # onto provider values rather than passing the canonical value through blindly.
 # Verified against live APIs / provider docs (2026-07-27):
 #   anthropic  low|medium|high|xhigh|max   (Opus 5 caps at high when thinking is disabled)
-#   openai     low|medium|high|xhigh       (+ max on gpt-5.6 Responses only; else clamp to xhigh)
+#   openai     low|medium|high|xhigh       (+ max on gpt-5.6 / gpt-6 Responses; else clamp to xhigh)
 #   xai        low|medium|high|xhigh       (no max)
 #   meta       minimal|low|medium|high|xhigh  (no none/max; thinking-off → minimal)
 #   deepseek   high|max                    (low/medium collapse up to high)

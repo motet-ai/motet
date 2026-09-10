@@ -5,14 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-09-08
 
 Description:
-    Utilities for processing images (resizing, dimension detection) for derivations.
-    Used by the Derivation Pipeline to create optimized image versions
-    for LLM vision models. AVIF decode uses Pillow's built-in libavif/dav1d
-    support (Pillow 11.3+ wheels). HEIC/HEIF decode is off unless an operator
-    sets MOTET_ENABLE_HEIC_HEIF_CONVERSION and installs pillow-heif themselves.
+    Utilities for processing images (resizing, dimension detection) for derivations
+    and for the model-rendering boundary. Used by the Derivation Pipeline to
+    create optimized image versions for LLM vision models. The same fit is
+    applied when materializing MediaPart bytes so a tall screenshot cannot
+    exceed the vision max side (providers reject images over 8000px).
+    AVIF decode uses Pillow's built-in libavif/dav1d support (Pillow 11.3+
+    wheels). HEIC/HEIF decode is off unless an operator sets
+    MOTET_ENABLE_HEIC_HEIF_CONVERSION and installs pillow-heif themselves.
 
 Dependencies:
     - Pillow (PIL): Image processing, including native AVIF when the wheel
@@ -21,10 +24,15 @@ Dependencies:
     - os: Feature flag checks for optional AVIF and HEIC/HEIF conversion
 
 Usage:
-    from motet.core.media.image_processing import resize_image_bytes, detect_image_dimensions
-    
+    from motet.core.media.image_processing import (
+        resize_image_bytes,
+        detect_image_dimensions,
+        normalize_model_image_bytes,
+    )
+
     dimensions = detect_image_dimensions(image_bytes)
     resized = resize_image_bytes(image_bytes, max_side=1600, quality=85)
+    model_bytes, mime = normalize_model_image_bytes(image_bytes, "image/png")
 """
 
 import io
@@ -144,6 +152,9 @@ def _open_pil_image(image_bytes: bytes, content_type: Optional[str] = None):
 DEFAULT_THUMB_MAX_SIDE = 512
 DEFAULT_BASE_MAX_SIDE = 1600
 DEFAULT_DETAIL_MAX_SIDE = 2048
+# Vision APIs reject a side longer than 8000px. 4096 is DCI 4K width
+# (consumer 4K is 3840); long-edge 4K without hitting the reject.
+MODEL_VISION_MAX_SIDE = 4096
 DEFAULT_JPEG_QUALITY = 85
 DEFAULT_PNG_OPTIMIZE = True
 MODEL_INPUT_CONTENT_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
@@ -307,13 +318,60 @@ def resize_image_bytes(
         raise ValueError(f"Failed to resize image: {e}")
 
 
+def _format_override_for_content_type(content_type: str) -> Optional[str]:
+    """Pillow format name for a model-safe MIME type, or None to keep source."""
+    mapping = {
+        "image/jpeg": "JPEG",
+        "image/png": "PNG",
+        "image/webp": "WEBP",
+    }
+    return mapping.get((content_type or "").strip().lower())
+
+
+def fit_model_image_bytes(
+    image_bytes: bytes,
+    content_type: str,
+    *,
+    max_side: int = MODEL_VISION_MAX_SIDE,
+    quality: int = DEFAULT_JPEG_QUALITY,
+) -> Tuple[bytes, str]:
+    """Downscale image bytes when either side exceeds the vision max.
+
+    The artifact store keeps the original. This is the last-mile fit before
+    a provider request so a tall Playwright capture cannot 400 the turn.
+    """
+    try:
+        width, height = detect_image_dimensions(image_bytes)
+    except Exception:
+        return image_bytes, content_type
+    if width <= max_side and height <= max_side:
+        return image_bytes, content_type
+    resized = resize_image_bytes(
+        image_bytes,
+        max_side=max_side,
+        quality=quality,
+        format_override=_format_override_for_content_type(content_type),
+    )
+    logger.info(
+        "model_image_fitted",
+        source_width=width,
+        source_height=height,
+        max_side=max_side,
+        source_bytes=len(image_bytes),
+        target_bytes=len(resized),
+        content_type=content_type,
+    )
+    return resized, content_type
+
+
 def normalize_model_image_bytes(
     image_bytes: bytes,
     content_type: str,
     quality: int = DEFAULT_JPEG_QUALITY,
 ) -> Tuple[bytes, str]:
     """
-    Convert image bytes to a model-supported MIME type when required.
+    Convert image bytes to a model-supported MIME type when required, then
+    fit either side to ``MODEL_VISION_MAX_SIDE``.
 
     Most hosted vision model APIs accept JPEG, PNG, GIF, and WebP, but not AVIF
     or HEIC/HEIF. Motet stores originals unchanged, then normalizes unsupported
@@ -324,7 +382,7 @@ def normalize_model_image_bytes(
     """
     normalized_content_type = _effective_image_content_type(image_bytes, content_type)
     if normalized_content_type in MODEL_INPUT_CONTENT_TYPES:
-        return image_bytes, normalized_content_type
+        return fit_model_image_bytes(image_bytes, normalized_content_type, quality=quality)
     if not normalized_content_type.startswith("image/"):
         return image_bytes, normalized_content_type
 
@@ -353,7 +411,7 @@ def normalize_model_image_bytes(
             source_bytes=len(image_bytes),
             target_bytes=len(converted),
         )
-        return converted, "image/jpeg"
+        return fit_model_image_bytes(converted, "image/jpeg", quality=quality)
     except ValueError:
         raise
     except Exception as e:

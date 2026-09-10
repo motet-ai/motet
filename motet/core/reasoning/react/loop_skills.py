@@ -5,14 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-03
+Last Modified: 2026-09-08
 
 Description:
-    Skills activation and artifact-view sidecar helpers for the agentic loop
-    (issue #147). Pure extraction from agentic_loop.py with no behavior change:
-    attachment-tool pin names, artifact_view staged-media sidecar construction
-    and eviction, and progressive exposure of runner tools advertised by
-    ``core.activate_skill`` results.
+    Skills activation and observation-media sidecar helpers for the agentic loop
+    (issue #147). Attachment-tool pin names, artifact_view staged-media sidecar
+    construction, image-tool MediaPart sidecars
+    (presentation.observation_media=image or a result ``media`` list), eviction
+    of stale sidecar images, and progressive exposure of runner tools
+    advertised by ``core.activate_skill`` results.
 
 Dependencies:
     - structlog: Structured logging for distributed tracing
@@ -24,6 +25,7 @@ Dependencies:
 Usage:
     from motet.core.reasoning.react.loop_skills import (
         build_artifact_view_sidecar,
+        build_observation_media_sidecar,
         expose_activated_skill_runner_tools,
         evict_stale_artifact_view_sidecars,
     )
@@ -41,9 +43,11 @@ Notes:
       max-age constants stay module-private. A leading underscore on a
       cross-module name makes Pyright report the definition as unaccessed and
       the importer as reportPrivateUsage.
-    - Artifact_view sidecars inject staged frame MediaParts as synthetic user
-      messages with content_kind metadata; stale image parts are evicted after
-      ``_SIDECAR_MAX_AGE_ITERATIONS`` while text breadcrumbs remain.
+    - Observation-media sidecars inject artifact-backed MediaParts as synthetic
+      user messages. artifact_view uses content_kind artifact_view_sidecar;
+      screenshot / generate / clipboard image tools use observation_media_sidecar.
+      Stale image parts are evicted after ``_SIDECAR_MAX_AGE_ITERATIONS``
+      while text breadcrumbs remain.
 """
 
 from __future__ import annotations
@@ -98,6 +102,8 @@ ATTACHMENT_TOOL_NAMES = (
 )
 ARTIFACT_VIEW_TOOL_NAMES = {"core.artifact_view", "core__artifact_view"}
 _ARTIFACT_VIEW_SIDECAR_KIND = "artifact_view_sidecar"
+_OBSERVATION_MEDIA_SIDECAR_KIND = "observation_media_sidecar"
+_SIDECAR_KINDS = frozenset({_ARTIFACT_VIEW_SIDECAR_KIND, _OBSERVATION_MEDIA_SIDECAR_KIND})
 _SIDECAR_MAX_AGE_ITERATIONS = 2
 
 
@@ -121,7 +127,7 @@ def evict_stale_artifact_view_sidecars(
 
     for msg in history:
         metadata = getattr(msg, "metadata", None) or {}
-        if metadata.get("content_kind") != _ARTIFACT_VIEW_SIDECAR_KIND:
+        if metadata.get("content_kind") not in _SIDECAR_KINDS:
             continue
         created_iteration = int(metadata.get("iteration") or 0)
         if current_iteration - created_iteration < max_age_iterations:
@@ -183,6 +189,61 @@ def build_artifact_view_sidecar(
             "content_kind": _ARTIFACT_VIEW_SIDECAR_KIND,
             "tool_call_id": tool_call_id,
             "artifact_id": artifact_id,
+            "iteration": current_iteration,
+        },
+    )
+
+
+def build_observation_media_sidecar(
+    tool_call: Dict[str, Any],
+    media_items: List[Dict[str, Any]],
+    *,
+    current_iteration: int,
+    source_artifact_id: str = "",
+) -> Optional[Message]:
+    """Build a synthetic user sidecar for tool-produced image artifacts."""
+
+    if not media_items:
+        return None
+    tool_call_id = str(tool_call.get("tool_call_id") or "")
+    tool_name = str(tool_call.get("tool_name") or "tool")
+    first_id = str(source_artifact_id or "").strip()
+    if not first_id:
+        for item in media_items:
+            if isinstance(item, dict) and item.get("artifact_id"):
+                first_id = str(item["artifact_id"])
+                break
+    text = (
+        f"Image from {tool_name} (artifact {first_id or 'unknown'}) "
+        f"— evidence for tool call {tool_call_id}, not a new user message."
+    )
+    content_parts: List[Any] = [TextPart(text=text)]
+    for item in media_items:
+        if not isinstance(item, dict):
+            continue
+        frame_id = str(item.get("artifact_id") or "").strip()
+        if not frame_id:
+            continue
+        content_parts.append(
+            MediaPart(
+                media_type="image",
+                mime_type=str(item.get("mime_type") or item.get("mimeType") or "image/png"),
+                artifact_id=frame_id,
+                detail="auto",
+            )
+        )
+
+    if len(content_parts) == 1:
+        return None
+
+    return Message(
+        role="user",
+        content=text,
+        content_parts=content_parts,
+        metadata={
+            "content_kind": _OBSERVATION_MEDIA_SIDECAR_KIND,
+            "tool_call_id": tool_call_id,
+            "artifact_id": first_id,
             "iteration": current_iteration,
         },
     )

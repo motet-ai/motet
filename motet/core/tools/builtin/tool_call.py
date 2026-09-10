@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Permanently-resident meta-tool that executes any authorized registry tool
@@ -153,12 +153,28 @@ def _schema_for(registry: ToolRegistry, name: str) -> Optional[Dict[str, Any]]:
     schema = reg.tool_schema
     try:
         if isinstance(schema, type) and issubclass(schema, BaseModel):
-            return schema.model_json_schema()
-        if isinstance(schema, dict):
-            return dict(schema)
+            extracted: Optional[Dict[str, Any]] = schema.model_json_schema()
+        elif isinstance(schema, dict):
+            extracted = dict(schema)
+        else:
+            extracted = None
     except Exception:
         return None
-    return None
+    if extracted is None:
+        return None
+    try:
+        from motet.core.tools.presentation import (
+            apply_drop_arguments_to_schema,
+            drop_arguments_from_presentation,
+        )
+
+        applied = apply_drop_arguments_to_schema(
+            extracted,
+            drop_arguments_from_presentation(getattr(reg, "presentation", None)),
+        )
+        return applied if isinstance(applied, dict) else extracted
+    except Exception:
+        return extracted
 
 
 def _workflow_schema_for(name: str) -> Optional[Dict[str, Any]]:

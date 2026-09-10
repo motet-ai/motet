@@ -529,6 +529,7 @@ def persist_history_only(
     pending_action_carry: Any,
     thinking_text: Optional[str] = None,
     tool_summaries: Optional[List[Any]] = None,
+    media: Optional[List[Any]] = None,
     cost_usd: Optional[float] = None,
     spawn_children: Optional[List[Any]] = None,
 ) -> None:
@@ -553,6 +554,7 @@ def persist_history_only(
         pending_action_carry=pending_action_carry,
         thinking_text=thinking_text,
         tool_summaries=tool_summaries,
+        media=media,
         cost_usd=cost_usd,
         spawn_children=spawn_children,
     )
@@ -593,6 +595,7 @@ def run_finalize_hook(
     pending_action_carry: Any,
     thinking_text: Optional[str] = None,
     tool_summaries: Optional[List[Any]] = None,
+    media: Optional[List[Any]] = None,
     cost_usd: Optional[float] = None,
     spawn_children: Optional[List[Any]] = None,
 ) -> None:
@@ -613,6 +616,7 @@ def run_finalize_hook(
         pending_action_carry=pending_action_carry,
         thinking_text=thinking_text,
         tool_summaries=tool_summaries,
+        media=media,
         cost_usd=cost_usd,
         spawn_children=spawn_children,
     )

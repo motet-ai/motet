@@ -5,14 +5,15 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-06-10
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     Framework-shared, presentational renderer for canonical media parts
  *     (ADR-0064 / ADR-0113 / ADR-0118). Given a list of `MediaPart`s (e.g.
  *     assistant-generated images surfaced on the chat turn `end`), it renders
  *     each part by media type:
- *       - image: <img> from a resolved blob/URL; shows a placeholder while loading
+ *       - image: Ant Design X FileCard (thumbnail + lightbox), same as user
+ *         uploads; shows a placeholder while the preview blob is loading
  *       - video: <video controls> from a resolved playback/stream URL (ADR-0118
  *         Phase A.2); shows a placeholder while the playback URL is minted
  *       - other: a compact label (download requires auth, handled by the host app)
@@ -25,6 +26,7 @@
  *
  * Dependencies:
  *     - react
+ *     - @ant-design/x FileCard for image thumbnails and lightbox
  *     - MediaPart type (../api/chat)
  *
  * Usage:
@@ -36,6 +38,7 @@
  *     />
  */
 import React, { useEffect } from "react";
+import { FileCard } from "@ant-design/x";
 import type { MediaPart } from "../api/chat";
 
 /** Props for {@link MediaRenderer}. */
@@ -116,53 +119,56 @@ export function MediaRenderer({
   const borderColor = darkMode ? "#303030" : "#d9d9d9";
   const placeholderBg = darkMode ? "#1f1f1f" : "#fafafa";
   const placeholderFg = darkMode ? "#8c8c8c" : "#8c8c8c";
+  const imageItems = parts.flatMap((part, idx) => {
+    if (!isImagePart(part)) return [];
+    const src = part.url || (part.artifact_id ? resolveImageUrl?.(part.artifact_id) : undefined);
+    if (!src) return [];
+    const name = part.alt || part.filename || "generated image";
+    return [
+      {
+        uid: part.artifact_id || part.url || `media-${idx}`,
+        name,
+        type: "image" as const,
+        src,
+        icon: "image" as const,
+      },
+    ];
+  });
+  const pendingImages = parts.filter((part) => {
+    if (!isImagePart(part)) return false;
+    const src = part.url || (part.artifact_id ? resolveImageUrl?.(part.artifact_id) : undefined);
+    return !src;
+  });
 
   return (
     <div
       className="motet-media-renderer"
       style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}
     >
+      {imageItems.length > 0 ? <FileCard.List items={imageItems as any} /> : null}
+      {pendingImages.map((part, idx) => (
+        <div
+          key={part.artifact_id || part.url || `pending-${idx}`}
+          style={{
+            width: 192,
+            height: 144,
+            borderRadius: 8,
+            border: `1px dashed ${borderColor}`,
+            background: placeholderBg,
+            color: placeholderFg,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            fontSize: 12,
+          }}
+        >
+          Loading image…
+        </div>
+      ))}
       {parts.map((part, idx) => {
         const key = part.artifact_id || part.url || `media-${idx}`;
         if (isImagePart(part)) {
-          const src = part.url || (part.artifact_id ? resolveImageUrl?.(part.artifact_id) : undefined);
-          const alt = part.alt || part.filename || "generated image";
-          if (src) {
-            return (
-              <img
-                key={key}
-                src={src}
-                alt={alt}
-                style={{
-                  maxWidth: "100%",
-                  maxHeight: maxImageHeight,
-                  borderRadius: 8,
-                  border: `1px solid ${borderColor}`,
-                  objectFit: "contain",
-                  display: "block",
-                }}
-              />
-            );
-          }
-          return (
-            <div
-              key={key}
-              style={{
-                width: 192,
-                height: 144,
-                borderRadius: 8,
-                border: `1px dashed ${borderColor}`,
-                background: placeholderBg,
-                color: placeholderFg,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: 12,
-              }}
-            >
-              Loading image…
-            </div>
-          );
+          return null;
         }
         if (isVideoPart(part)) {
           const src = part.url || (part.artifact_id ? resolveVideoUrl?.(part.artifact_id) : undefined);

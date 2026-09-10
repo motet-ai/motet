@@ -22,10 +22,11 @@ sequenceDiagram
 
 Services live in `config/mcp_instance_manager.yaml`.
 
-- Transport: `stdio`, `http`, or `streamable-http`
+- Transport: `stdio`, `http`, or `streamable-http`. Stdio JSON-RPC is one object per line. The manager reads stdout in chunks and splits on newline so a multi-megabyte screenshot line is not dropped by asyncio `readline()`'s 1 MiB cap. Handshake and the live loop share one reader per pipe so leftover bytes after `initialize` are not dropped.
 - Lifecycle: Motet-managed (`command`/`args`, or HTTP `start_server: true`) vs external HTTP (`start_server: false`, `base_url`)
-- Isolation fields: `state_model`, `credential_scope`, `visibility`, `lifecycle_duration`
+- Isolation fields: `state_model`, `credential_scope`, `visibility`, `lifecycle_duration`. Playwright is conversation-scoped (one browser per chat). A workflow with `conversation_scope: run` (`navigate_screenshot`) runs under a child conversation so parallel captures do not share that browser.
 - `instances`: `0` = discovery-only; omit or `1` = one identity-keyed instance. Values `> 1` are ignored (not a replica pool)
+- Optional `presentation`: service `default` merged with per-tool `tools.<name>` overrides onto each `RegisteredTool`. Use this for `observation_clip` (`head` | `tail`), `observation_media` (`image`), and `drop_arguments` (parameter names hidden from the model schema and stripped at execution) — set per tool, not as one flag on the whole service. See [tools.md](./tools.md).
 
 OAuth token keys (vault):
 

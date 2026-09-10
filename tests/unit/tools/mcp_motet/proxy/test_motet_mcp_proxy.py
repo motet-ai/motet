@@ -554,6 +554,56 @@ class TestMotetMCPProxy:
         )
         assert health_ran.is_set()
 
+    async def test_stdout_publishes_line_over_streamreader_readline_limit(self, proxy):
+        """A screenshot-sized NDJSON line must publish, not hit readline's 1 MiB cap."""
+        limit = 1024 * 1024
+        payload = b'{"jsonrpc":"2.0","id":"shot","result":{"data":"' + (
+            b"a" * (limit + 64)
+        ) + b'"}}'
+        stdout = asyncio.StreamReader(limit=limit)
+        stdout.feed_data(payload + b"\n")
+        stdout.feed_eof()
+        proc = MagicMock()
+        proc.returncode = None
+        proc.stdout = stdout
+        proxy.mcp_process = proc
+        proxy._running = True
+        proxy.stream_bridge = AsyncMock()
+
+        await asyncio.wait_for(proxy._process_stdout(), timeout=2.0)
+
+        proxy.stream_bridge.publish_message.assert_called()
+        published = proxy.stream_bridge.publish_message.call_args[0][1]
+        assert published.jsonrpc_response["id"] == "shot"
+        assert len(published.jsonrpc_response["result"]["data"]) == limit + 64
+
+    async def test_stdout_publishes_handshake_leftover_line(self, proxy):
+        """Initialize leftover NDJSON must still publish after handshake."""
+        init = b'{"jsonrpc":"2.0","id":"init-ok","result":{"capabilities":{}}}\n'
+        leftover = b'{"jsonrpc":"2.0","id":"after-init","result":{"ok":true}}\n'
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(init + leftover)
+        stdout.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        proc = MagicMock()
+        proc.returncode = None
+        proc.stdin = MagicMock()
+        proc.stdin.write = MagicMock()
+        proc.stdin.drain = AsyncMock()
+        proc.stdout = stdout
+        proc.stderr = stderr
+        proxy.mcp_process = proc
+        proxy._running = True
+        proxy.stream_bridge = AsyncMock()
+
+        await proxy._send_mcp_initialization()
+        await asyncio.wait_for(proxy._process_stdout(), timeout=2.0)
+
+        proxy.stream_bridge.publish_message.assert_called()
+        published = proxy.stream_bridge.publish_message.call_args[0][1]
+        assert published.jsonrpc_response["id"] == "after-init"
+
     async def test_stderr_eof_without_returncode_does_not_starve_loop(self, proxy):
         """Child attach EOF must exit the stderr task, not busy-loop the manager."""
         stderr = asyncio.StreamReader()

@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     Typed client for /api/v1/conversations (list, get, rename, delete).
@@ -17,6 +17,7 @@
  */
 
 import type { SpawnChildCard, ToolSummaryRow } from "../types";
+import type { MediaPart } from "./chat";
 import { groupTranscriptAssistantTurns } from "../utils/assistantTurn";
 import { knownCostUsd } from "../utils/formatting";
 
@@ -69,6 +70,8 @@ export type ConversationHistoryItem = {
   spawn_children?: SpawnChildCard[];
   /** Artifact references for media (e.g. images) so UI can display them */
   attachments?: ConversationHistoryAttachment[];
+  /** Artifact-backed images produced this assistant turn (same as live end.media) */
+  media?: MediaPart[];
 };
 
 export type ConversationDetailResponse = {
@@ -189,8 +192,8 @@ export async function deleteConversation(
  * Excludes tool/system messages so only user-facing transcript is returned.
  * Consecutive attributed assistant rows from one user turn are folded into a
  * single message with reconstructed agentStreams (selected agent, else last row).
- * thinking_text, tool_summaries, cost_usd, and spawn_children on a history item
- * are copied onto that agent's stream / the parent message.
+ * thinking_text, tool_summaries, media, cost_usd, and spawn_children on a
+ * history item are copied onto that agent's stream / the parent message.
  */
 export function mapHistoryToMessages(
   history: ConversationHistoryItem[],
@@ -206,6 +209,7 @@ export function mapHistoryToMessages(
     bytes?: number;
     status: "ready";
   }>;
+  media?: MediaPart[];
 }> {
   const mapped = (history || [])
     .filter((m) => {
@@ -213,9 +217,10 @@ export function mapHistoryToMessages(
       if (role === "tool" || role === "system") return false;
       const thinking = (m.thinking_text || "").trim();
       const summaries = Array.isArray(m.tool_summaries) ? m.tool_summaries : [];
+      const media = Array.isArray(m.media) ? m.media : [];
       const cost = knownCostUsd(m.cost_usd);
       const spawnChildren = Array.isArray(m.spawn_children) ? m.spawn_children : [];
-      if (role === "assistant" && !(m.content ?? m.text ?? "").trim() && !thinking && summaries.length === 0 && cost == null && spawnChildren.length === 0) return false;
+      if (role === "assistant" && !(m.content ?? m.text ?? "").trim() && !thinking && summaries.length === 0 && media.length === 0 && cost == null && spawnChildren.length === 0) return false;
       return true;
     })
     .map((m) => {
@@ -228,6 +233,7 @@ export function mapHistoryToMessages(
       }));
       const thinking = (m.thinking_text || "").trim();
       const summaries = Array.isArray(m.tool_summaries) ? m.tool_summaries : [];
+      const media = Array.isArray(m.media) ? m.media.filter((part) => part && (part.artifact_id || part.url)) : [];
       const cost = knownCostUsd(m.cost_usd);
       const spawnChildren = Array.isArray(m.spawn_children) ? m.spawn_children : [];
       return {
@@ -246,6 +252,7 @@ export function mapHistoryToMessages(
             }
           : {}),
         ...(attachments?.length ? { attachments } : {}),
+        ...(media.length ? { media } : {}),
       };
     });
   return groupTranscriptAssistantTurns(mapped, selectedAgentId);

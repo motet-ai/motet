@@ -78,6 +78,7 @@ from motet.core.orchestration.turn.complete import (
     extract_response_text,
     extract_thinking_text,
     extract_tool_summaries,
+    extract_generated_media,
     extract_spawn_children,
     extract_turn_cost,
     extract_turn_usage,
@@ -625,6 +626,7 @@ def agent_turn(data: AgentTurnData) -> Dict[str, Any]:
             pending_action_carry=pending.carry,
             thinking_text=extract_thinking_text(turn_result),
             tool_summaries=extract_tool_summaries(turn_result),
+            media=extract_generated_media(turn_result, assistant_response),
             cost_usd=extract_turn_cost(turn_result),
             spawn_children=extract_spawn_children(turn_result),
         )
@@ -909,6 +911,7 @@ def agent_turn(data: AgentTurnData) -> Dict[str, Any]:
             pending_action_carry=pending.carry,
             thinking_text=extract_thinking_text(turn_result),
             tool_summaries=extract_tool_summaries(turn_result),
+            media=extract_generated_media(turn_result, final_response),
             cost_usd=extract_turn_cost(turn_result),
             spawn_children=extract_spawn_children(turn_result),
         )

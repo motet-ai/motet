@@ -6,7 +6,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 # Preinstall the MCP server so worker startup does not rely on runtime npx/npm.
 # Binary: playwright-mcp (cli.js). Browsers come from the base image.
-RUN npm install -g --omit=dev @playwright/mcp@0.0.78 \
+RUN npm install -g --omit=dev @playwright/mcp@0.0.80 \
     && npm cache clean --force
 
 # Default context config: desktop Chrome UA + viewport (see config.json).

@@ -33,7 +33,7 @@ A **template** is the workflow. A **run** (`workflow_run_id`) is one execution. 
 
 From a command: `motet.workflows.list()`, `get(id)`, `run(id, context=...)`. Those delegate to `workflow_execution`.
 
-A workflow step that needs a loop over a prompt uses `command_type="core.agent_loop"` (no registry agent, no turn hooks). Use `core.agent_turn` on a step only for a full chat turn. `isolate_conversation` on a step gives the child its own opaque conversation id, parent/root pointers, and separately attributable cost. Deleting the parent conversation deletes those isolated children.
+A workflow step that needs a loop over a prompt uses `command_type="core.agent_loop"` (no registry agent, no turn hooks). Use `core.agent_turn` on a step only for a full chat turn. `conversation_scope` chooses the conversation commands run under: workflow `run` mints one child for the execution (every step shares it — `navigate_screenshot` so two parallel captures get two Playwright browsers while navigate then screenshot still share a tab); step `step` mints a child per invocation (or foreach item). Default `inherit` is the caller. A run payload that omits `conversation_scope` (`motet.workflows.run`, HTTP run) uses the registered workflow's value; `inherit` or `run` on the payload overrides. Parent/root pointers and cost rollup apply to those children. Deleting the parent conversation deletes them. A step with `conversation_scope: step` still mints its own child when the run is `run`.
 
 ## Model-visible name
 

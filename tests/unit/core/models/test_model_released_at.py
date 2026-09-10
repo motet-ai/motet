@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-18
+Last Modified: 2026-09-10
 
 Description:
     Verifies ModelSpec.released_at backfill and live-matrix canary selection
@@ -42,6 +42,7 @@ def test_hosted_live_providers_have_released_at_on_chat_models() -> None:
 
 
 def test_openai_and_anthropic_flagship_released_at() -> None:
+    assert MODEL_REGISTRY["openai"]["gpt-6-astra"].released_at == date(2026, 9, 3)
     assert MODEL_REGISTRY["openai"]["gpt-5.5"].released_at == date(2026, 4, 23)
     assert MODEL_REGISTRY["anthropic"]["claude-opus-5"].released_at == date(2026, 7, 24)
     assert MODEL_REGISTRY["xai"]["grok-4.6"].released_at == date(2026, 8, 12)
@@ -49,12 +50,12 @@ def test_openai_and_anthropic_flagship_released_at() -> None:
 
 def test_default_live_cases_prefer_newest_month_then_cheapest() -> None:
     """
-    OpenAI newest month is July 2026 (gpt-5.6 tiers) → cheapest luna.
+    OpenAI newest month is September 2026 (gpt-6-astra).
     Anthropic newest month is July 2026 (opus-5) → opus-5.
     Gemini newest month includes flash-lite → cheapest flash-lite preview.
     """
     cases = dict(default_live_cases())
-    assert cases["openai"] == "gpt-5.6-luna"  # same month as sol/terra, cheapest
+    assert cases["openai"] == "gpt-6-astra"
     assert cases["anthropic"] == "claude-opus-5"  # newest month (July 2026)
     assert cases["gemini"] == "gemini-3.1-flash-lite-preview"
     assert cases["moonshot"] == "kimi-k3"

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-08
 
 Description:
     Conversations API for the Motet. Provides REST endpoints
@@ -202,6 +202,38 @@ class ConversationHistoryAttachment(BaseModel):
     )
 
 
+class ConversationHistoryMedia(BaseModel):
+    """Artifact-backed image produced this turn (same shape as the live end event)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    type: str = Field(
+        default="media",
+        description="Canonical part type",
+        json_schema_extra={"example": "media"},
+    )
+    media_type: str = Field(
+        default="image",
+        description="Kind of media part",
+        json_schema_extra={"example": "image"},
+    )
+    mime_type: str = Field(
+        default="image/png",
+        description="MIME type of the artifact",
+        json_schema_extra={"example": "image/png"},
+    )
+    artifact_id: str = Field(
+        ...,
+        description="Stored tool artifact identifier",
+        json_schema_extra={"example": "art-uuid-1"},
+    )
+    alt: Optional[str] = Field(
+        default=None,
+        description="Optional short label for the image",
+        json_schema_extra={"example": "browser screenshot"},
+    )
+
+
 class ConversationToolSummary(BaseModel):
     """Short tool invocation for chat reload. No arguments or result body."""
 
@@ -328,6 +360,14 @@ class ConversationHistoryMessage(BaseModel):
             "Used by chat UIs after reload; not full tool payloads."
         ),
     )
+    media: Optional[List[ConversationHistoryMedia]] = Field(
+        default=None,
+        description=(
+            "Artifact-backed images produced this assistant turn. "
+            "Same list the live end event carries. Used by chat UIs after "
+            "reload; not next-turn model content."
+        ),
+    )
     cost_usd: Optional[float] = Field(
         default=None,
         description=(
@@ -419,7 +459,7 @@ class ConversationDetailResponse(ConversationParentage):
         None,
         description=(
             "Estimated USD for this conversation when priced model calls were recorded. "
-            "Includes isolate_conversation children. Omitted when unknown."
+            "Includes workflow conversation_scope and spawn children. Omitted when unknown."
         ),
         json_schema_extra={"example": 0.0412},
     )
@@ -445,7 +485,7 @@ class ConversationClearResponse(BaseModel):
         default_factory=list,
         description=(
             "Isolated descendant conversation ids cleared with this conversation "
-            "(spawn children and isolate_conversation steps)."
+            "(spawn children and workflow conversation_scope children)."
         ),
         json_schema_extra={"example": ["iso-ab12cd34ef56"]},
     )
@@ -548,7 +588,7 @@ async def list_conversations(
     "/{conversation_id}",
     summary="Get conversation details",
     description=(
-        'Get conversation history and counts for a specific conversation. Each history message may include **agent_id** (qualified registry id) for the authoring agent, **parent_agent_id** when the author is a nested loop, **thinking_text** when provider reasoning was stored, **tool_summaries** (name, status, preview) when tools ran, **cost_usd** when that agent loop recorded a priced estimate, and **spawn_children** when this turn created isolated spawn conversations. The conversation may include **cost_usd** for the priced conversation rollup, **turn_agent_id** when follow-up uses a different agent than the list scope, and **parent_conversation_id** (null for root chats).'
+        'Get conversation history and counts for a specific conversation. Each history message may include **agent_id** (qualified registry id) for the authoring agent, **parent_agent_id** when the author is a nested loop, **thinking_text** when provider reasoning was stored, **tool_summaries** (name, status, preview) when tools ran, **media** (artifact-backed images from this turn), **cost_usd** when that agent loop recorded a priced estimate, and **spawn_children** when this turn created isolated spawn conversations. The conversation may include **cost_usd** for the priced conversation rollup, **turn_agent_id** when follow-up uses a different agent than the list scope, and **parent_conversation_id** (null for root chats).'
     ),
     response_model=ConversationDetailResponse,
     response_description="Conversation details with typed history messages and counts",
@@ -566,7 +606,8 @@ async def get_conversation(
     History items are typed in OpenAPI: each message may include **agent_id** when the canonical
     transcript recorded the authoring agent, **parent_agent_id** when the author
     is a nested loop, **thinking_text** when provider reasoning was stored,
-    **tool_summaries** (name, status, preview) when tools ran, and
+    **tool_summaries** (name, status, preview) when tools ran, **media**
+    (artifact-backed images from this turn), and
     **spawn_children** when this turn created isolated spawn conversations.
     The conversation includes **parent_conversation_id** (null for root chats).
     """

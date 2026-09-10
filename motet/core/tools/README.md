@@ -16,7 +16,7 @@
 - **`mcp_motet/`**: Motet Streams MCP integration
  - **`mcp_motet/manager/`**: Sibling MCP process owner (lifecycle, supervisor, Redis control plane;). Public import remains `proxy.mcp_instance_manager`. ``GET /health`` includes ``motet_version`` for ``GET /api/v1/version``. HTTP `start_server` sidecars reclaim leftover containers for the same `service_id` / host port after manager restart so bind failure cannot leave the service `failed` forever. Attach-to-singleton HTTP instances (second tenant/motet key, same fixed port) reuse the owner’s rewritten Docker `base_url` instead of probing `127.0.0.1` inside the manager container.
  - **`mcp_motet/client/motet_mcp_client.py`**: Lightweight Redis Streams client for workers. I/O stream keys are `[{tenant_id}:]mcp:[{manager_id}:]mcp-…` (issue #235 /). `motet:mcp:` signals stay shared.
- - **`mcp_motet/proxy/motet_mcp_proxy.py`**: MCP server proxy with Motet Streams bridge
+ - **`mcp_motet/proxy/motet_mcp_proxy.py`**: MCP server proxy with Motet Streams bridge. Stdio stdout is NDJSON read in chunks (`ndjson_stdout.py`) so a Playwright screenshot line can exceed the 1 MiB `StreamReader.readline` cap. Handshake and the live loop share one reader per pipe so leftover bytes are not dropped.
  - **`mcp_motet/protocol.py`**, **`mcp_motet/stream_encryption.py`**: Stream envelope and at-rest encryption for the control plane
  - **`mcp_motet/transports/`**: Stdio and HTTP transport implementations
 
@@ -44,7 +44,8 @@
 
 #### Infrastructure
 - **`registry.py`**: Central tool registry with validation and execution
-- **`schema_exporter.py`**: Registry → `CanonicalToolSchema` only. Provider JSON and name sanitizing are adapter-owned (`motet/core/commands/builtin/model.py` outbound + `inbound_tool_call_request`). Dispatch does not convert leftover `mcp__` / `core__` names (issue #225).
+- **`schema_exporter.py`**: Registry → `CanonicalToolSchema` only. Provider JSON and name sanitizing are adapter-owned (`motet/core/commands/builtin/model.py` outbound + `inbound_tool_call_request`). Dispatch does not convert leftover `mcp__` / `core__` names (issue #225). `presentation.drop_arguments` is removed from exported properties.
+- **`presentation.py`**: `drop_arguments_from_presentation` / `apply_drop_arguments` / `apply_drop_arguments_to_schema` — shared by schema export, `describe()`, and `tool_execution`.
 - **`tool_calls_parser.py`**: Extracts `tool_calls_canonical` from model_inference payloads (no leftover `tool_calls` fallback; issue #225).
 - **`context_manager.py`**: Priority-based content processing and truncation
 - **`protocol.py`**: Consistent result formatting and error handling. `ok(..., cache_control=...)` stamps a freshness directive (`no-store` / `same-turn` / `max-age=N`).
@@ -81,7 +82,7 @@
  - Full browser automation via Playwright, SPA support, iframe access
  - Dynamic content loading, framework detection, screenshot capability
  - Custom JavaScript execution, wait conditions, headless/visible modes
- - `main_content` keeps up to 80k chars (was a silent 10k slice). `content_length` is the pre-clip extract; `truncated` is set when the rail hits. Observation clipping / artifact offload still decide what the model sees.
+ - `main_content` keeps up to 80k chars. `content_length` is the pre-clip extract; `truncated` is set when the rail hits. The loop then clips from `RegisteredTool.presentation.observation_clip` (`head` or `tail`, default `tail`): a 48k **head** for tools that set it (built-in `http_get` / `http_get_browser` / `web_search`; Playwright MCP page reads via YAML), and an 8k **tail** for CLI / exec / click / console. `artifact_read` is invited only when a head clip discarded a large remainder. Tools whose product is an image set `presentation.observation_media=image` (`core.image_generation`, `core.clipboard_read`, Playwright `browser_take_screenshot`). The loop offloads in-band pixels through `create_artifact` as a `tool_artifact` (filename, conversation scope, image derivations) and attaches a `MediaPart` sidecar when the model has vision. A text `http_get_browser` fetch does not attach an image; `screenshot=true` does, via the result `media` list. `presentation.drop_arguments` hides named parameters from the model schema and strips them in `tool_execution` (Playwright screenshot drops `filename` so the MCP result keeps in-band image content).
  - `http_post`: HTTP POST with allow/deny domain checks, per-tool breaker
  - All HTTP tools: context management and priority-based content processing
 - **Search Tools** (category: `search`)

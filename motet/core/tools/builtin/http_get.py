@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Builtin HTTP GET tool for the Motet distributed framework.
@@ -153,6 +153,7 @@ def register(registry: ToolRegistry) -> None:
         data_types=["api", "web", "github", "rest", "json", "xml", "html"],
         keywords=["api", "github", "user", "profile", "repository", "http", "url", "fetch", "get", "request"],
         context_requirement=context_req,
+        presentation={"observation_clip": "head"},
     )
 
 

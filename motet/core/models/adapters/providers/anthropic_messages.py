@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-10
 
 Description:
     Anthropic provider adapter that targets the Anthropic **Messages API** and translates
@@ -15,6 +15,8 @@ Description:
 
     ``enable_prompt_caching`` is capability-gated (CAP_PROMPT_CACHING). When enabled,
     marks the stable system prompt and the last tool schema with ``cache_control`` breakpoints.
+    ``anthropic_cache_diagnostics`` (optional ``anthropic_previous_message_id``) opts into
+    Anthropic cache diagnostics so a miss returns ``cache_miss_reason``.
     Volatile per-turn system injections (pending action, memory recall, hook output — flagged
     ``cache_volatile`` in message metadata) are emitted as separate uncached blocks after the
     stable block so they cannot invalidate the cached prefix between turns.
@@ -67,6 +69,10 @@ Notes:
       assistant prefill, which models from Opus 4.5 onward refuse; the canonical protocol has
       no prefill concept, so this always means the turn was assembled without user input.
       Failing locally names that cause instead of an opaque provider 400.
+    - Cache diagnostics: ``model_settings.anthropic_cache_diagnostics=True`` sends the
+      ``cache-diagnosis-2026-04-07`` beta and ``diagnostics.previous_message_id``
+      (None on the first turn). The response ``id`` and ``diagnostics`` are copied onto
+      ``raw_provider_metadata`` for the live cache probe.
 """
 
 from __future__ import annotations
@@ -125,6 +131,12 @@ from ..tool_call_codec import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# Anthropic prompt-cache divergence reporting (beta). Opt in via
+# model_settings.anthropic_cache_diagnostics; thread the prior response id as
+# anthropic_previous_message_id. Uses client.beta.messages because the GA
+# messages.create path does not accept ``diagnostics``.
+_ANTHROPIC_CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 
 
 def _as_dict(obj: Any) -> Dict[str, Any]:
@@ -196,24 +208,30 @@ def _image_parts_to_blocks(*, m: Message, request_context: Any) -> List[Dict[str
         if not isinstance(content_type, str) or not content_type.startswith("image/"):
             continue
 
+        raw: Optional[bytes] = None
         # ADR-0064: prefer base64_data when present (e.g. after canonical renderer)
         b64_data = getattr(part, "base64_data", None) if not isinstance(part, dict) else part.get("base64_data")
         if isinstance(b64_data, str) and b64_data:
-            out.append({"type": "image", "source": {"type": "base64", "media_type": content_type, "data": b64_data}})
-            continue
+            try:
+                raw = base64.b64decode(b64_data)
+            except Exception:
+                raw = None
+        if raw is None:
+            artifact_id = getattr(part, "artifact_id", None) if not isinstance(part, dict) else part.get("artifact_id")
+            if not artifact_id:
+                continue
+            from ....artifacts import get_artifact_store
 
-        # Resolve artifact_id via store (tenant/principal scoped)
-        artifact_id = getattr(part, "artifact_id", None) if not isinstance(part, dict) else part.get("artifact_id")
-        if not artifact_id:
-            continue
-        from ....artifacts import get_artifact_store
+            store = get_artifact_store()
+            payload = store.get(str(artifact_id), tenant_id=str(tenant_id), principal_id=str(principal_id), motet_id=str(motet_id) if motet_id else None)
+            if not isinstance(payload, (bytes, bytearray)):
+                continue
+            raw = bytes(payload)
+        from motet.core.media.image_processing import normalize_model_image_bytes
 
-        store = get_artifact_store()
-        payload = store.get(str(artifact_id), tenant_id=str(tenant_id), principal_id=str(principal_id), motet_id=str(motet_id) if motet_id else None)
-        if not isinstance(payload, (bytes, bytearray)):
-            continue
-        b64 = base64.b64encode(bytes(payload)).decode("utf-8")
-        out.append({"type": "image", "source": {"type": "base64", "media_type": content_type, "data": b64}})
+        fitted, fitted_type = normalize_model_image_bytes(raw, content_type)
+        b64 = base64.b64encode(fitted).decode("utf-8")
+        out.append({"type": "image", "source": {"type": "base64", "media_type": fitted_type, "data": b64}})
 
     return out
 
@@ -525,6 +543,66 @@ def _parse_usage(raw: Dict[str, Any]) -> Optional[LLMUsage]:
         cache_creation_tokens=cache_creation if isinstance(cache_creation, int) else None,
         provider_metadata=usage,
     )
+
+
+def _truthy_model_setting(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    return False
+
+
+def _anthropic_cache_diagnostics_param(settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the ``diagnostics`` body when cache diagnosis is opted in, else None."""
+    enabled = _truthy_model_setting(settings.get("anthropic_cache_diagnostics"))
+    if "anthropic_previous_message_id" in settings:
+        enabled = True
+    if not enabled:
+        return None
+    prev = settings.get("anthropic_previous_message_id")
+    if prev is None:
+        return {"previous_message_id": None}
+    prev_s = str(prev).strip()
+    return {"previous_message_id": prev_s or None}
+
+
+def _normalize_anthropic_cache_miss_reason(diag: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a diagnostics object into ``{cache_miss_reason: ...}`` or None."""
+    if diag is None:
+        return None
+    dumped = diag if isinstance(diag, dict) else _as_dict(diag)
+    reason = dumped.get("cache_miss_reason") if isinstance(dumped, dict) else None
+    if reason is not None and not isinstance(reason, dict):
+        reason = _as_dict(reason)
+    return {"cache_miss_reason": reason}
+
+
+def _diagnostics_from_sdk_result(result: Any, raw: Dict[str, Any]) -> tuple[bool, Optional[Any]]:
+    """
+    Return ``(field_present, normalized_diagnostics)``.
+
+    Anthropic uses an explicit null for “first turn / prefixes matched”.
+    That is different from the field being absent (beta not applied).
+    """
+    if result is not None and hasattr(result, "diagnostics"):
+        return True, _normalize_anthropic_cache_miss_reason(getattr(result, "diagnostics"))
+    if isinstance(raw, dict) and "diagnostics" in raw:
+        return True, _normalize_anthropic_cache_miss_reason(raw.get("diagnostics"))
+    return False, None
+
+
+def _attach_anthropic_cache_diagnostics_metadata(
+    raw_metadata: Dict[str, Any],
+    raw: Dict[str, Any],
+    result: Any = None,
+) -> None:
+    msg_id = raw.get("id")
+    if isinstance(msg_id, str) and msg_id:
+        raw_metadata["anthropic_message_id"] = msg_id
+    present, diag = _diagnostics_from_sdk_result(result, raw)
+    raw_metadata["anthropic_cache_diagnostics_present"] = present
+    raw_metadata["anthropic_cache_diagnostics"] = diag
 
 
 def _parse_content_blocks(raw: Dict[str, Any]) -> Tuple[str, List[ToolCallRequest], List[ToolCallRequest], Optional[str]]:
@@ -1029,6 +1107,8 @@ class _PreparedCall:
     enable_thinking: bool
     apply_structured: bool
     builtin_tool_names: List[str]
+    use_beta_messages: bool = False
+    beta_features: Optional[List[str]] = None
 
 
 @dataclass
@@ -1168,16 +1248,24 @@ class AnthropicMessagesAdapter:
         # Extended/adaptive thinking support. Enable via model_settings.enable_thinking = True.
         enable_thinking = _apply_anthropic_thinking_params(params=params, settings=settings, model_name=str(model_name))
         if enable_thinking:
-            # Add beta header for extended thinking
             beta_features.append("interleaved-thinking-2025-05-14")
-            extra_headers = {"anthropic-beta": ",".join(beta_features)}
-            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers)
             _log_anthropic_thinking_request(
                 operation=operation,
                 model_name=str(model_name),
                 params=params,
                 beta_features=beta_features,
             )
+
+        diagnostics = _anthropic_cache_diagnostics_param(settings)
+        use_beta_messages = diagnostics is not None
+        if diagnostics is not None:
+            params["diagnostics"] = diagnostics
+            if _ANTHROPIC_CACHE_DIAGNOSIS_BETA not in beta_features:
+                beta_features.append(_ANTHROPIC_CACHE_DIAGNOSIS_BETA)
+
+        if beta_features:
+            extra_headers = {"anthropic-beta": ",".join(beta_features)}
+            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers)
 
         return _PreparedCall(
             client=client,
@@ -1186,6 +1274,8 @@ class AnthropicMessagesAdapter:
             enable_thinking=enable_thinking,
             apply_structured=apply_structured,
             builtin_tool_names=builtin_tool_names,
+            use_beta_messages=use_beta_messages,
+            beta_features=list(beta_features) if beta_features else None,
         )
 
     def complete(self, request: LLMRequest) -> LLMResponse:
@@ -1194,7 +1284,13 @@ class AnthropicMessagesAdapter:
         enable_thinking = prepared.enable_thinking
         apply_structured = prepared.apply_structured
 
-        result = await_sdk(prepared.client.messages.create(**prepared.params))
+        if prepared.use_beta_messages:
+            create_kwargs: Dict[str, Any] = dict(prepared.params)
+            if prepared.beta_features:
+                create_kwargs["betas"] = prepared.beta_features
+            result = await_sdk(prepared.client.beta.messages.create(**create_kwargs))
+        else:
+            result = await_sdk(prepared.client.messages.create(**prepared.params))
         raw = _as_dict(result)
 
         output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw)
@@ -1211,6 +1307,7 @@ class AnthropicMessagesAdapter:
 
         # Include thinking and server tool calls in raw metadata for observability
         raw_metadata: Dict[str, Any] = {"raw": raw}
+        _attach_anthropic_cache_diagnostics_metadata(raw_metadata, raw, result=result)
         if thinking_text:
             raw_metadata["thinking_text"] = thinking_text
         if server_tool_calls:
@@ -1265,7 +1362,14 @@ class AnthropicMessagesAdapter:
         # - emit text deltas via text_stream when available
         # - emit tool calls on completion by parsing the final message
         try:
-            with sdk_stream_scope(client.messages.stream(**params)) as stream:
+            stream_kwargs: Dict[str, Any] = dict(params)
+            if prepared.use_beta_messages:
+                if prepared.beta_features:
+                    stream_kwargs["betas"] = prepared.beta_features
+                stream_cm = client.beta.messages.stream(**stream_kwargs)
+            else:
+                stream_cm = client.messages.stream(**stream_kwargs)
+            with sdk_stream_scope(stream_cm) as stream:
                 # ADR-0114: forced structured-output tool. Anthropic streams the tool
                 # input as `input_json_delta` chunks; surface them as text deltas so the
                 # consumer receives the (schema-shaped) JSON incrementally.

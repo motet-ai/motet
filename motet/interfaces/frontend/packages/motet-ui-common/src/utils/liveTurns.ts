@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     Framework-agnostic map of in-flight chat turns keyed by conversation
@@ -42,6 +42,7 @@ export type LiveTurn = {
 /** True when a live message has something to show besides a loading bubble. */
 export function isRenderableLiveMessage(message: ChatMessage | null | undefined): boolean {
   if (!message) return false;
+  if (message.status === "error") return true;
   if (String(message.content || "").trim()) return true;
   const meta = message.meta;
   if (!meta || typeof meta !== "object") return false;
@@ -147,7 +148,11 @@ export class LiveTurnRegistry {
     if (!id) return result;
     const eventName =
       chunk && typeof chunk.event === "string" ? chunk.event.trim() : "";
-    const active = !!chunk && eventName !== "end" && eventName !== "error";
+    const active =
+      !!chunk &&
+      eventName !== "end" &&
+      eventName !== "error" &&
+      eventName !== "agentic_loop_error";
     this.turns.set(id, {
       conversationId: id,
       message: result.message,

@@ -82,6 +82,44 @@ test("usage: spawn child cost stays on that agent", () => {
   assert.equal(message.meta?.agentStreams["core.default"], undefined);
 });
 
+test("error: paints the failure on the bubble", () => {
+  const { message } = reduceChatEvent(
+    { role: "assistant", content: "", status: "updating" },
+    { event: "error", data: { error: "LLM inference failed: image too large" } },
+  );
+  assert.equal(message.status, "error");
+  assert.equal(message.content, "LLM inference failed: image too large");
+});
+
+test("end: stop_reason error replaces earlier tokens with the failure", () => {
+  const streamed = reduceChatEvent(
+    { role: "assistant", content: "", status: "updating" },
+    { event: "token", data: { t: "Looking at the page…" } },
+  );
+  const { message } = reduceChatEvent(streamed.message, {
+    event: "end",
+    data: {
+      content: "LLM inference failed: Anthropic stream error",
+      stop_reason: "error",
+    },
+  });
+  assert.equal(message.status, "error");
+  assert.equal(message.content, "LLM inference failed: Anthropic stream error");
+});
+
+test("end: after a live error keeps the failure text", () => {
+  const failed = reduceChatEvent(
+    { role: "assistant", content: "", status: "updating" },
+    { event: "error", data: { error: "provider 400" } },
+  );
+  const { message } = reduceChatEvent(failed.message, {
+    event: "end",
+    data: { content: "provider 400", stop_reason: "error" },
+  });
+  assert.equal(message.status, "error");
+  assert.equal(message.content, "provider 400");
+});
+
 test("reasoning_step: stamps child_conversation_id onto the spawn stream", () => {
   const { message } = reduceChatEvent(
     { role: "assistant", content: "", status: "updating" },

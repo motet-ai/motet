@@ -41,6 +41,10 @@ Precedence: request override → ModelProfile → ModelSpec defaults → environ
 
 Adapters stay `def complete` / `def stream`. Cloud providers use official async SDKs (`AsyncOpenAI`, `AsyncAnthropic`, Gemini `client.aio`) and await the Taskiq loop via `await_sdk`.
 
+Image `MediaPart`s are materialized at the renderer / adapter boundary. Motet stores the original artifact bytes. Before a provider request, `normalize_model_image_bytes` converts unsupported containers and fits either side to 4096px (`MODEL_VISION_MAX_SIDE`, DCI 4K width) so a full-page screenshot cannot exceed provider dimension limits (Anthropic rejects a side over 8000px).
+
+Loop inference failures emit `agentic_loop_error` on the task stream. The orchestrator forwards that as SSE `error` (and still emits `end` with `stop_reason=error` and the failure text) so Chat Explorer can paint the error on the live bubble.
+
 ## Paths
 
 - Types: `motet/core/types`, `motet/core/models`

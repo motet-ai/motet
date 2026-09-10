@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-08
 
 Description:
     REST API endpoints for cost tracking, budget management, and usage analytics.
@@ -280,7 +280,7 @@ class CostEvent(BaseModel):
 
 
 class ConversationCostResponse(BaseModel):
-    """Priced rollup for one conversation (and isolate_conversation children)."""
+    """Priced rollup for one conversation (and isolated child conversations)."""
 
     conversation_id: str = Field(
         ...,
@@ -302,7 +302,7 @@ class ConversationCostResponse(BaseModel):
     )
     include_children: bool = Field(
         True,
-        description="Whether isolate_conversation child ids are included in the rollup",
+        description="Whether isolated child conversation ids are included in the rollup",
     )
 
 
@@ -803,8 +803,8 @@ async def get_cost_events(
     response_model=ConversationCostResponse,
     summary="Get conversation cost summary",
     description=(
-        "Estimated USD for one conversation. Includes isolate_conversation "
-        "children. cost_usd is omitted when unknown (not free)."
+        "Estimated USD for one conversation. Includes isolated child "
+        "conversations. cost_usd is omitted when unknown (not free)."
     ),
     responses={
         200: {"description": "Conversation cost returned"},
@@ -816,7 +816,7 @@ async def get_conversation_cost(
     conversation_id: str,
     include_children: bool = Query(
         True,
-        description="Include isolate_conversation child conversation ids in the rollup",
+        description="Include isolated child conversation ids in the rollup",
     ),
     tenant_id: Optional[str] = Query(
         None,

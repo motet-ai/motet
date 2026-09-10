@@ -4,15 +4,15 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     Tenant-scoped artifact listing with derived-text chunk indexing status and reindex.
  *     Supports contains search, semantic chunk search, multi-select checkboxes,
- *     bulk delete, and bulk reindex of selected artifacts.
+ *     bulk delete, bulk reindex, and in-page preview for images and text.
  */
-import { useEffect, useState, type Key } from "react";
-import { Typography, Card, Table, Tag, Space, Alert, Descriptions, Statistic, Button, Popconfirm, Tooltip, theme, Switch, Checkbox, Input, Radio } from "antd";
+import { useEffect, useRef, useState, type Key } from "react";
+import { Typography, Card, Table, Tag, Space, Alert, Descriptions, Statistic, Button, Popconfirm, Tooltip, theme, Switch, Checkbox, Input, Radio, Modal, Spin } from "antd";
 import { message } from "../antdApp";
 import { FileOutlined, DownloadOutlined, EyeOutlined, DeleteOutlined, PictureOutlined, FileTextOutlined, FileUnknownOutlined, ReloadOutlined, SearchOutlined, InfoCircleOutlined } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -334,17 +334,86 @@ function parseFilenameFromContentDisposition(header: string | null, fallback: st
   return plainMatch?.[1] || fallback;
 }
 
-async function openPreviewWithAuth(artifactId: string, scope: Scope): Promise<void> {
+type PreviewKind = "image" | "text";
+
+interface ArtifactPreview {
+  kind: PreviewKind;
+  title: string;
+  artifactId: string;
+  url: string;
+  text?: string;
+  loading?: boolean;
+}
+
+function revokePreviewUrl(preview: ArtifactPreview | null | undefined): void {
+  if (preview?.url) {
+    URL.revokeObjectURL(preview.url);
+  }
+}
+
+const _TEXT_PREVIEW_MAX_BYTES = 512_000;
+
+function previewKindFor(contentType: string): PreviewKind | null {
+  const ct = (contentType || "").toLowerCase();
+  if (ct.startsWith("image/")) {
+    return "image";
+  }
+  if (
+    ct.startsWith("text/") ||
+    ct.includes("json") ||
+    ct.includes("xml") ||
+    ct === "application/javascript"
+  ) {
+    return "text";
+  }
+  return null;
+}
+
+function previewTitle(artifact: ArtifactMetadata): string {
+  const meta = artifact.metadata || {};
+  const named = meta.filename || meta.tool_name;
+  return typeof named === "string" && named.trim() ? named : artifact.id;
+}
+
+function prettyPrintPreviewText(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) {
+    return text;
+  }
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return text;
+  }
+}
+
+async function loadPreview(artifact: ArtifactMetadata, scope: Scope): Promise<ArtifactPreview | "tab"> {
   const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl(`/api/v1/artifacts/${artifactId}/preview`, scope), { headers });
+  const response = await fetch(scopedUrl(`/api/v1/artifacts/${artifact.id}/preview`, scope), { headers });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   }
   const blob = await response.blob();
-  const blobUrl = URL.createObjectURL(blob);
-  window.open(blobUrl, "_blank", "noopener,noreferrer");
-  // Give the new tab time to load the blob URL, then revoke.
-  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  const contentType = (blob.type || artifact.content_type || "application/octet-stream").toLowerCase();
+  const url = URL.createObjectURL(blob);
+  const kind = previewKindFor(contentType);
+  const base = { title: previewTitle(artifact), artifactId: artifact.id, url };
+  if (kind === "image") {
+    return { ...base, kind };
+  }
+  if (kind === "text") {
+    const raw = blob.size <= _TEXT_PREVIEW_MAX_BYTES ? await blob.text() : undefined;
+    const text = raw != null ? prettyPrintPreviewText(raw) : undefined;
+    return { ...base, kind, text };
+  }
+  // Blob URLs are document-scoped; noopener opens a window that cannot read them.
+  const previewWindow = window.open(url, "_blank");
+  if (!previewWindow) {
+    URL.revokeObjectURL(url);
+    throw new Error("Preview tab was blocked. Allow popups for this site, or use Download.");
+  }
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return "tab";
 }
 
 async function downloadWithAuth(artifact: ArtifactMetadata, scope: Scope): Promise<void> {
@@ -413,8 +482,47 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [semanticSkippedReason, setSemanticSkippedReason] = useState<string | null>(null);
+  const [preview, setPreview] = useState<ArtifactPreview | null>(null);
   const queryClient = useQueryClient();
   const { token: themeToken } = theme.useToken();
+
+  const previewRef = useRef<ArtifactPreview | null>(null);
+  previewRef.current = preview;
+
+  const replacePreview = (next: ArtifactPreview | null) => {
+    setPreview((current) => {
+      revokePreviewUrl(current);
+      return next;
+    });
+  };
+
+  const closePreview = () => replacePreview(null);
+
+  const openPreview = async (record: ArtifactMetadata) => {
+    replacePreview({
+      kind: previewKindFor(record.content_type) ?? "image",
+      title: previewTitle(record),
+      artifactId: record.id,
+      url: "",
+      loading: true,
+    });
+    try {
+      const result = await loadPreview(record, scope);
+      if (result === "tab") {
+        closePreview();
+        return;
+      }
+      replacePreview(result);
+    } catch (err) {
+      closePreview();
+      const msg = err instanceof Error ? err.message : String(err);
+      message.error(`Preview failed: ${msg}`);
+    }
+  };
+
+  useEffect(() => {
+    return () => revokePreviewUrl(previewRef.current);
+  }, []);
 
   // Clear selection when scope or kind filter changes.
   useEffect(() => {
@@ -814,14 +922,8 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
               type="text"
               size="small"
               icon={<EyeOutlined />}
-              onClick={async () => {
-                try {
-                  await openPreviewWithAuth(record.id, scope);
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  message.error(`Preview failed: ${msg}`);
-                }
-              }}
+              loading={preview?.loading === true && preview.artifactId === record.id}
+              onClick={() => void openPreview(record)}
             />
           </Tooltip>
           <Tooltip title="Download">
@@ -1196,6 +1298,50 @@ export function ArtifactsPage({ scope }: ArtifactsPageProps) {
           }}
         />
       </Card>
+
+      <Modal
+        title={preview?.title}
+        open={preview != null}
+        onCancel={closePreview}
+        footer={null}
+        width={preview?.kind === "image" ? "80vw" : 720}
+        destroyOnHidden
+      >
+        {preview?.loading ? (
+          <div style={{ textAlign: "center", padding: 48 }}>
+            <Spin />
+          </div>
+        ) : preview?.kind === "image" ? (
+          <img
+            src={preview.url}
+            alt={preview.title}
+            style={{
+              display: "block",
+              maxWidth: "100%",
+              maxHeight: "70vh",
+              width: "auto",
+              height: "auto",
+              margin: "0 auto",
+            }}
+          />
+        ) : preview?.text != null ? (
+          <pre
+            style={{
+              margin: 0,
+              maxHeight: "70vh",
+              overflow: "auto",
+              fontSize: 12,
+              background: themeToken.colorFillSecondary,
+              padding: 12,
+              borderRadius: 4,
+            }}
+          >
+            {preview.text}
+          </pre>
+        ) : (
+          <Text type="secondary">This file is too large to preview. Use Download.</Text>
+        )}
+      </Modal>
     </div>
   );
 }

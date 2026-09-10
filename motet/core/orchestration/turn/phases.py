@@ -261,6 +261,7 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
                 pending_action_carry=data.pending_action_carry,
                 thinking_text=data.thinking_text,
                 tool_summaries=data.tool_summaries,
+                media=data.media,
                 cost_usd=data.cost_usd,
                 spawn_children=data.spawn_children,
             )

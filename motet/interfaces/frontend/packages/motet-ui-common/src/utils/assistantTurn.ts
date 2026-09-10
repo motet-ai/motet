@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     Pure helpers that turn per-agent stream buckets into one assistant-turn
@@ -30,6 +30,7 @@
  *     - Reloaded history is grouped: consecutive attributed assistants between
  *       user rows become one message with reconstructed agentStreams. thinking_text
  *       and tool_summaries on a history row are copied onto that agent's stream.
+ *       media on a history row is merged onto the grouped assistant message.
  *       spawn_children also seed those streams so the parent rail can restore
  *       sub-agent steps and cost after reload. A live parent stream is only
  *       shown on that parent or a projected spawn child — never an unrelated
@@ -241,6 +242,7 @@ export type TranscriptHistoryMessage = {
   content: string;
   meta?: Record<string, unknown>;
   attachments?: unknown[];
+  media?: Array<{ artifact_id?: string; url?: string; [key: string]: unknown }>;
 };
 
 /** Pick the turn's main agent from stream keys and the selected chat agent. */
@@ -333,6 +335,23 @@ function mergeAttachments(
   return out.length > 0 ? out : undefined;
 }
 
+function mergeMedia(
+  messages: TranscriptHistoryMessage[]
+): TranscriptHistoryMessage["media"] {
+  const seen = new Set<string>();
+  const out: NonNullable<TranscriptHistoryMessage["media"]> = [];
+  for (const msg of messages) {
+    for (const part of msg.media || []) {
+      const id = String(part?.artifact_id || part?.url || "");
+      const key = id || JSON.stringify(part);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /** Seed parent-turn streams from persisted spawn cards so reload matches live rails. */
 function applySpawnChildrenToStreams(
   streams: Record<string, AgentStreamView>,
@@ -396,6 +415,7 @@ function mergeAssistantGroup(
   const primaryKey = resolveTranscriptPrimaryAgentKey(keys, selectedAgentId) || keys[0];
   const primaryText = (primaryKey && streams[primaryKey]?.contentText) || group[group.length - 1].content;
   const attachments = mergeAttachments(group);
+  const media = mergeMedia(group);
   const spawnChildren = group.flatMap((msg) => asSpawnChildCards(msg.meta?.spawn_children));
   applySpawnChildrenToStreams(streams, spawnChildren);
   return {
@@ -407,6 +427,7 @@ function mergeAssistantGroup(
       ...(spawnChildren.length ? { spawn_children: spawnChildren } : {}),
     },
     ...(attachments ? { attachments } : {}),
+    ...(media ? { media } : {}),
   };
 }
 

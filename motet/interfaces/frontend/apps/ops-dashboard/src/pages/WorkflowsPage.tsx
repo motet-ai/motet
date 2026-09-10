@@ -19,7 +19,7 @@ import {
   Tooltip,
 } from "antd";
 import { message } from "../antdApp";
-import { ApartmentOutlined, DeleteOutlined } from "@ant-design/icons";
+import { ApartmentOutlined, DeleteOutlined, DownloadOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
 import type { Scope } from "../hooks/useScope";
@@ -28,6 +28,152 @@ const { Title, Text } = Typography;
 
 function isUserWorkflow(workflowId: string): boolean {
   return workflowId.startsWith("user.");
+}
+
+function canExportWorkflow(record: WorkflowInfo): boolean {
+  if (record.source === "catalog") {
+    return false;
+  }
+  if ((record.step_count || 0) > 0) {
+    return true;
+  }
+  return isUserWorkflow(record.workflow_id);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function formatYamlScalar(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "null";
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "null";
+  }
+  const text = String(value);
+  if (text === "") {
+    return '""';
+  }
+  if (
+    /^[A-Za-z0-9_./+-]+$/.test(text) &&
+    !/^(?:true|false|null|yes|no|on|off)$/i.test(text)
+  ) {
+    return text;
+  }
+  return JSON.stringify(text);
+}
+
+function dumpYaml(value: unknown, indent = 0): string {
+  const pad = "  ".repeat(indent);
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return "[]";
+    }
+    return value
+      .map((item) => {
+        if (isPlainObject(item)) {
+          const inner = dumpYaml(item, indent + 1).split("\n");
+          return `${pad}- ${inner[0].trimStart()}${
+            inner.length > 1 ? `\n${inner.slice(1).join("\n")}` : ""
+          }`;
+        }
+        if (Array.isArray(item) && item.length > 0) {
+          return `${pad}-\n${dumpYaml(item, indent + 1)}`;
+        }
+        return `${pad}- ${formatYamlScalar(item)}`;
+      })
+      .join("\n");
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 0) {
+      return "{}";
+    }
+    return keys
+      .map((key) => {
+        const child = value[key];
+        if (Array.isArray(child)) {
+          if (child.length === 0) {
+            return `${pad}${key}: []`;
+          }
+          return `${pad}${key}:\n${dumpYaml(child, indent + 1)}`;
+        }
+        if (isPlainObject(child)) {
+          if (Object.keys(child).length === 0) {
+            return `${pad}${key}: {}`;
+          }
+          return `${pad}${key}:\n${dumpYaml(child, indent + 1)}`;
+        }
+        return `${pad}${key}: ${formatYamlScalar(child)}`;
+      })
+      .join("\n");
+  }
+  return formatYamlScalar(value);
+}
+
+function workflowRecordToYaml(record: WorkflowInfo): string {
+  const localId = record.workflow_id.includes(".")
+    ? record.workflow_id.split(".").pop() || record.workflow_id
+    : record.workflow_id;
+  const stepsOut: Record<string, unknown> = {};
+  for (const [stepId, step] of Object.entries(record.steps || {})) {
+    stepsOut[stepId] = {
+      step_id: step.step_id,
+      name: step.name,
+      command_type: step.command_type,
+      command_data: step.command_data || {},
+      dependencies: step.dependencies || [],
+    };
+  }
+  const doc: Record<string, unknown> = {
+    workflow_id: localId,
+    name: record.name || localId,
+    description: record.description || "",
+    steps: stepsOut,
+  };
+  if (record.required_inputs && record.required_inputs.length > 0) {
+    doc.required_inputs = record.required_inputs;
+  }
+  if (record.input_parameters && Object.keys(record.input_parameters).length > 0) {
+    doc.input_parameters = record.input_parameters;
+  }
+  if (record.use_for && record.use_for.length > 0) {
+    doc.use_for = record.use_for;
+  }
+  if (record.output_field) {
+    doc.output_field = record.output_field;
+  }
+  return `${dumpYaml(doc)}\n`;
+}
+
+function workflowYamlFilename(workflowId: string): string {
+  const localId = workflowId.includes(".")
+    ? workflowId.split(".").pop() || workflowId
+    : workflowId;
+  const safe = localId.replace(/[^a-zA-Z0-9_-]/g, "_") || "workflow";
+  return `${safe}.yaml`;
+}
+
+async function parseApiError(response: Response): Promise<string> {
+  let detail = `${response.status} ${response.statusText}`;
+  try {
+    const body = await response.json();
+    const apiDetail = body?.detail;
+    if (typeof apiDetail === "string") {
+      detail = apiDetail;
+    } else if (apiDetail?.errors?.[0]?.message) {
+      detail = apiDetail.errors[0].message;
+    } else if (typeof body?.message === "string") {
+      detail = body.message;
+    }
+  } catch {
+    // keep status text
+  }
+  return detail;
 }
 
 interface WorkflowsPageProps {
@@ -86,22 +232,53 @@ async function deleteUserWorkflow(workflowId: string): Promise<void> {
     headers,
   });
   if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`;
-    try {
-      const body = await response.json();
-      const apiDetail = body?.detail;
-      if (typeof apiDetail === "string") {
-        detail = apiDetail;
-      } else if (apiDetail?.errors?.[0]?.message) {
-        detail = apiDetail.errors[0].message;
-      } else if (typeof body?.message === "string") {
-        detail = body.message;
-      }
-    } catch {
-      // keep status text
-    }
-    throw new Error(detail);
+    throw new Error(await parseApiError(response));
   }
+}
+
+async function fetchExportedYaml(workflowId: string): Promise<string> {
+  const headers = getAuthHeaders();
+  const response = await fetch(
+    `/api/v1/workflows/${encodeURIComponent(workflowId)}/export`,
+    { headers }
+  );
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+  const body = await response.json();
+  const yaml = body?.yaml;
+  if (typeof yaml !== "string") {
+    throw new Error("Export response missing yaml");
+  }
+  return yaml;
+}
+
+function triggerYamlDownload(filename: string, yaml: string): void {
+  const blob = new Blob([yaml], { type: "text/yaml;charset=utf-8" });
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = blobUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(blobUrl);
+}
+
+async function downloadWorkflowYaml(record: WorkflowInfo): Promise<string> {
+  const filename = workflowYamlFilename(record.workflow_id);
+  let yaml: string | undefined;
+  try {
+    yaml = await fetchExportedYaml(record.workflow_id);
+  } catch (err) {
+    if (record.steps && Object.keys(record.steps).length > 0) {
+      yaml = workflowRecordToYaml(record);
+    } else {
+      throw err;
+    }
+  }
+  triggerYamlDownload(filename, yaml);
+  return filename;
 }
 
 export function WorkflowsPage({ scope }: WorkflowsPageProps) {
@@ -124,6 +301,16 @@ export function WorkflowsPage({ scope }: WorkflowsPageProps) {
     },
     onError: (err: Error) => {
       message.error(`Failed to unregister workflow: ${err.message}`);
+    },
+  });
+
+  const downloadMutation = useMutation({
+    mutationFn: downloadWorkflowYaml,
+    onSuccess: (filename) => {
+      message.success(`Downloaded ${filename}`);
+    },
+    onError: (err: Error) => {
+      message.error(`Failed to download workflow YAML: ${err.message}`);
     },
   });
 
@@ -171,17 +358,28 @@ export function WorkflowsPage({ scope }: WorkflowsPageProps) {
     {
       title: "Actions",
       key: "actions",
-      width: 100,
+      width: 140,
       render: (_: unknown, record: WorkflowInfo) => {
         const canDelete = isUserWorkflow(record.workflow_id);
-        if (!canDelete) {
-          return (
-            <Tooltip title="Only user.* workflows can be unregistered">
-              <Button size="small" danger icon={<DeleteOutlined />} disabled />
-            </Tooltip>
-          );
-        }
-        return (
+        const canExport = canExportWorkflow(record);
+        const downloadButton = canExport ? (
+          <Tooltip title="Download YAML">
+            <Button
+              size="small"
+              icon={<DownloadOutlined />}
+              loading={
+                downloadMutation.isPending &&
+                downloadMutation.variables?.workflow_id === record.workflow_id
+              }
+              onClick={() => downloadMutation.mutate(record)}
+            />
+          </Tooltip>
+        ) : (
+          <Tooltip title="Catalog-only listings have no loaded definition to export">
+            <Button size="small" icon={<DownloadOutlined />} disabled />
+          </Tooltip>
+        );
+        const deleteButton = canDelete ? (
           <Popconfirm
             title="Unregister workflow"
             description={`Remove ${record.workflow_id} from the catalog and worker registries?`}
@@ -200,6 +398,16 @@ export function WorkflowsPage({ scope }: WorkflowsPageProps) {
               }
             />
           </Popconfirm>
+        ) : (
+          <Tooltip title="Only user.* workflows can be unregistered">
+            <Button size="small" danger icon={<DeleteOutlined />} disabled />
+          </Tooltip>
+        );
+        return (
+          <Space size={4}>
+            {downloadButton}
+            {deleteButton}
+          </Space>
         );
       },
     },

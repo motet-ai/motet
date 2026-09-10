@@ -49,8 +49,6 @@ def test_clipboard_read_binary_materializes_artifact_and_trims_inline(
     monkeypatch,
 ) -> None:
     png_stub = b"\x89PNG\r\n\x1a\n\x00\x01"
-    fake_store = SimpleNamespace()
-    fake_store.put = lambda **_: "art-123"  # type: ignore[assignment]
     fake_motet = SimpleNamespace(
         tenant_id="tenant-1",
         principal_id="user-1",
@@ -66,8 +64,8 @@ def test_clipboard_read_binary_materializes_artifact_and_trims_inline(
             return_value=fake_motet,
         ),
         patch(
-            "motet.core.tools.builtin.clipboard_read.get_artifact_store",
-            return_value=fake_store,
+            "motet.core.tools.observation_media.store_observation_image_bytes",
+            return_value="art-123",
         ),
     ):
         r = run_read({"mode": "binary"})

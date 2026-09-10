@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-09-08
 
 Description:
     Defines and registers built-in workflow templates that ship with the
@@ -32,12 +32,14 @@ def register_builtin_workflows(Workflow: Any, WorkflowStep: Any, WorkflowRegistr
         workflow_id="navigate_screenshot",
         name="Navigate and Screenshot",
         description=(
-            "Navigate to a URL and take a screenshot. Omits filename so "
-            "@playwright/mcp returns PNG image content in-band (required for "
-            "vision / ui_verify). Passing filename writes under the MCP "
-            "container only and suppresses the image payload."
+            "Navigate to a URL and take a screenshot. Each run uses its own "
+            "browser, so two captures in parallel do not share a tab. Omits "
+            "filename so @playwright/mcp returns PNG image content in-band "
+            "(required for vision / ui_verify). Passing filename writes under "
+            "the MCP container only and suppresses the image payload."
         ),
         keywords=["browser", "playwright", "url", "screenshot", "navigate", "website"],
+        conversation_scope="run",
         required_inputs=["url"],
         input_parameters={
             "url": {

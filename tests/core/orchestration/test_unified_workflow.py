@@ -699,6 +699,7 @@ class TestNavigateScreenshotWorkflow:
         assert "browser" in (workflow.keywords or [])
         assert "playwright" in workflow.discovery_keywords()
         assert workflow.name == "Navigate and Screenshot"
+        assert workflow.conversation_scope == "run"
     
     def test_navigate_screenshot_has_correct_steps(self):
         """Test that navigate_screenshot has correct steps."""
@@ -1125,7 +1126,7 @@ class TestWorkflowForeach:
     """Sequential foreach step type (ADR-0122 Phase 9 / ADR-0049 extension)."""
 
     def test_step_foreach_fields_round_trip(self):
-        """foreach / loop_var / max_loop_iterations / isolate_conversation survive to_dict/from_dict."""
+        """foreach / loop_var / max_loop_iterations / conversation_scope survive to_dict/from_dict."""
         step = WorkflowStep(
             step_id="implement",
             name="Implement chunks",
@@ -1134,13 +1135,13 @@ class TestWorkflowForeach:
             foreach="parse_plan.chunks",
             loop_var="chunk",
             max_loop_iterations=8,
-            isolate_conversation=True,
+            conversation_scope="step",
         )
         restored = WorkflowStep.from_dict(step.to_dict())
         assert restored.foreach == "parse_plan.chunks"
         assert restored.loop_var == "chunk"
         assert restored.max_loop_iterations == 8
-        assert restored.isolate_conversation is True
+        assert restored.conversation_scope == "step"
 
     def test_validate_rejects_foreach_on_workflow_execution(self):
         """Nested foreach via workflow_execution is rejected in v1."""
@@ -1250,7 +1251,7 @@ class TestWorkflowForeach:
         assert "step_results" in result
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
-    def test_foreach_isolate_conversation_mints_child_ids(self, mock_registry):
+    def test_foreach_conversation_scope_step_mints_child_ids(self, mock_registry):
         """Each foreach iteration gets its own conversation_id override."""
         mock_reg = Mock()
         mock_reg.implementation = Mock()
@@ -1287,7 +1288,7 @@ class TestWorkflowForeach:
                     command_data={"chunk": "{{chunk}}"},
                     foreach="chunks",
                     loop_var="chunk",
-                    isolate_conversation=True,
+                    conversation_scope="step",
                     max_loop_iterations=5,
                     dependencies=[],
                 )
@@ -1301,6 +1302,210 @@ class TestWorkflowForeach:
         assert seen_cids[0] != seen_cids[1]
         assert all(cid and str(cid).startswith("iso-") for cid in seen_cids)
         assert all(cid != "api-exec-parent" for cid in seen_cids)
+
+    def test_conversation_scope_run_round_trip(self):
+        """conversation_scope=run survives to_dict/from_dict and execution data."""
+        workflow = Workflow(
+            workflow_id="run_iso_rt",
+            name="Run Isolate",
+            description="",
+            conversation_scope="run",
+            steps={
+                "s1": WorkflowStep(
+                    step_id="s1",
+                    name="S1",
+                    command_type="core.tool_execution",
+                    command_data={"tool_name": "core.help"},
+                    dependencies=[],
+                )
+            },
+        )
+        restored = Workflow.from_dict(workflow.to_dict())
+        assert restored.conversation_scope == "run"
+        assert "_run_isolated_conversation" not in restored.metadata
+        data = workflow.to_execution_data()
+        assert data.conversation_scope == "run"
+        rebuilt = Workflow.from_execution_data(data, original_workflow=workflow)
+        assert rebuilt.conversation_scope == "run"
+
+    def test_from_execution_data_omitted_scope_uses_registered_run(self):
+        """Unset WorkflowExecutionData.conversation_scope defers to the registry."""
+        from motet.core.commands.command_data_classes import WorkflowExecutionData
+
+        workflow = Workflow(
+            workflow_id="run_iso_omit",
+            name="Run Isolate Omit",
+            description="",
+            conversation_scope="run",
+            steps={
+                "s1": WorkflowStep(
+                    step_id="s1",
+                    name="S1",
+                    command_type="core.tool_execution",
+                    command_data={"tool_name": "core.help"},
+                    dependencies=[],
+                )
+            },
+        )
+        data = WorkflowExecutionData(workflow_id=workflow.workflow_id)
+        assert data.conversation_scope is None
+        rebuilt = Workflow.from_execution_data(data, original_workflow=workflow)
+        assert rebuilt.conversation_scope == "run"
+
+    def test_from_execution_data_explicit_inherit_overrides_registered_run(self):
+        """Explicit inherit on the payload wins over a registered run workflow."""
+        from motet.core.commands.command_data_classes import WorkflowExecutionData
+
+        workflow = Workflow(
+            workflow_id="run_iso_override",
+            name="Run Isolate Override",
+            description="",
+            conversation_scope="run",
+            steps={
+                "s1": WorkflowStep(
+                    step_id="s1",
+                    name="S1",
+                    command_type="core.tool_execution",
+                    command_data={"tool_name": "core.help"},
+                    dependencies=[],
+                )
+            },
+        )
+        data = WorkflowExecutionData(
+            workflow_id=workflow.workflow_id,
+            conversation_scope="inherit",
+        )
+        rebuilt = Workflow.from_execution_data(data, original_workflow=workflow)
+        assert rebuilt.conversation_scope == "inherit"
+
+    @patch("motet.core.commands.command_type_registry.command_type_registry")
+    def test_workflows_run_navigate_screenshot_uses_run_child(self, mock_registry):
+        """motet.workflows.run omits scope; navigate_screenshot still mints a run child."""
+        from motet.core.commands.command_data_classes import WorkflowExecutionData
+        from motet.core.commands.context.helpers import MotetWorkflowsHelper
+
+        registered = WorkflowRegistry.get("navigate_screenshot")
+        assert registered is not None
+        assert registered.conversation_scope == "run"
+
+        captured: dict = {}
+        mock_motet = Mock()
+        mock_motet.task_id = "task_nav_run"
+
+        def _do(cmd, data=None, **kwargs):
+            captured["data"] = data
+            return {"status": "success", "data": {"ok": True}}
+
+        mock_motet.do = _do
+        MotetWorkflowsHelper(mock_motet).run(
+            "navigate_screenshot",
+            context={"url": "https://example.com"},
+        )
+        data = captured["data"]
+        assert isinstance(data, WorkflowExecutionData)
+        assert data.conversation_scope is None
+        rebuilt = Workflow.from_execution_data(data, original_workflow=registered)
+        assert rebuilt.conversation_scope == "run"
+
+        mock_reg = Mock()
+        mock_reg.implementation = Mock()
+
+        class _Data:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        mock_reg.data_class = _Data
+        mock_registry.get.return_value = mock_reg
+
+        exec_motet = Mock()
+        exec_motet.task_id = "task_nav_run"
+        exec_motet.command_id = "cmd-nav-run"
+        exec_motet.conversation_id = "api-exec-parent"
+        exec_motet.tenant_id = None
+        exec_motet.redis = None
+        exec_motet.event_bus = Mock()
+        exec_motet.metadata = {}
+        exec_motet.replaying = False
+        seen: list = []
+
+        def _step_do(*args, **kwargs):
+            seen.append(kwargs.get("conversation_id"))
+            return {"status": "success", "data": {"ok": True}}
+
+        exec_motet.do = Mock(side_effect=_step_do)
+        WorkflowExecutor().execute_workflow(rebuilt, exec_motet)
+        assert exec_motet.do.call_count == 2
+        assert seen[0] == seen[1]
+        assert str(seen[0]).startswith("iso-")
+        assert seen[0] != "api-exec-parent"
+
+    @patch("motet.core.commands.command_type_registry.command_type_registry")
+    def test_conversation_scope_run_shares_child_across_steps(self, mock_registry):
+        """Both steps of one run share one iso-* conversation; a second run differs."""
+        mock_reg = Mock()
+        mock_reg.implementation = Mock()
+
+        class _Data:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        mock_reg.data_class = _Data
+        mock_registry.get.return_value = mock_reg
+
+        def _new_motet(command_id: str) -> Mock:
+            mock_motet = Mock()
+            mock_motet.task_id = "task_run_iso"
+            mock_motet.command_id = command_id
+            mock_motet.conversation_id = "api-exec-parent"
+            mock_motet.tenant_id = None
+            mock_motet.redis = None
+            mock_motet.event_bus = Mock()
+            mock_motet.metadata = {}
+            mock_motet.replaying = False
+            seen: list = []
+
+            def _call(*args, **kwargs):
+                seen.append(kwargs.get("conversation_id"))
+                return {"status": "success", "data": {"ok": True}}
+
+            mock_motet.do = Mock(side_effect=_call)
+            mock_motet._seen = seen
+            return mock_motet
+
+        def _two_step_workflow() -> Workflow:
+            return Workflow(
+                workflow_id="run_iso_share",
+                name="Run Isolate Share",
+                conversation_scope="run",
+                steps={
+                    "first": WorkflowStep(
+                        step_id="first",
+                        name="First",
+                        command_type="tool_execution",
+                        command_data={"n": 1},
+                        dependencies=[],
+                    ),
+                    "second": WorkflowStep(
+                        step_id="second",
+                        name="Second",
+                        command_type="tool_execution",
+                        command_data={"n": 2},
+                        dependencies=["first"],
+                    ),
+                },
+            )
+
+        motet_a = _new_motet("cmd-run-a")
+        WorkflowExecutor().execute_workflow(_two_step_workflow(), motet_a)
+        assert motet_a.do.call_count == 2
+        assert motet_a._seen[0] == motet_a._seen[1]
+        assert str(motet_a._seen[0]).startswith("iso-")
+        assert motet_a._seen[0] != "api-exec-parent"
+
+        motet_b = _new_motet("cmd-run-b")
+        WorkflowExecutor().execute_workflow(_two_step_workflow(), motet_b)
+        assert motet_b._seen[0] == motet_b._seen[1]
+        assert motet_b._seen[0] != motet_a._seen[0]
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_empty_list(self, mock_registry):
@@ -2162,7 +2367,7 @@ class TestWorkflowUntil:
                     loop_var="chunk",
                     until="if_equals:result.passed:True",
                     max_loop_iterations=4,
-                    isolate_conversation=True,
+                    conversation_scope="step",
                     skip_condition="if_empty:plan.chunks",
                     continue_on_failure=True,
                     step_retry_attempts=2,
@@ -2177,7 +2382,7 @@ class TestWorkflowUntil:
         assert step.loop_var == "chunk"
         assert step.until == "if_equals:result.passed:True"
         assert step.max_loop_iterations == 4
-        assert step.isolate_conversation is True
+        assert step.conversation_scope == "step"
         assert step.skip_condition == "if_empty:plan.chunks"
         assert step.continue_on_failure is True
         assert step.step_retry_attempts == 2

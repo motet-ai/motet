@@ -10,7 +10,7 @@ A turn that made a priced call carries `cost_usd` (also on the loop usage accumu
 
 After each model fold the loop emits a chat `usage` frame with the running token envelope and, when priced, top-level `cost_usd`. Chat Explorer uses that so the turn total can update before `end`.
 
-Spend rolls up by tenant, principal, and conversation. A `core.spawn_agents` child and a workflow step with `isolate_conversation` each get an opaque child conversation id plus stored parent/root pointers. Those children are separately attributable; GET conversation cost and conversation detail include them when rolling up the root. Deleting the root conversation deletes those child conversations and their scoped spend records.
+Spend rolls up by tenant, principal, and conversation. A `core.spawn_agents` child and a workflow child from `conversation_scope` (`run` or `step`) each get an opaque child conversation id plus stored parent/root pointers. Those children are separately attributable; GET conversation cost and conversation detail include them when rolling up the root. Deleting the root conversation deletes those child conversations and their scoped spend records.
 
 `after_finalize` hooks can export `cost_usd` and `usage`. Treat a missing cost as unknown.
 

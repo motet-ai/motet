@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Comprehensive command data classes for the Motet distributed framework.
@@ -664,7 +664,7 @@ class ClearConversationData(BaseCommandData):
         ...,
         description=(
             "Conversation ID to clear. Isolated descendants of this conversation "
-            "(spawn children and isolate_conversation steps) are cleared too."
+            "(spawn children and workflow conversation_scope children) are cleared too."
         ),
     )
 
@@ -1128,6 +1128,14 @@ class FinalizeTurnData(MessageFieldMixin, BaseCommandData):
             "Omitted from next-turn model replay. Not full tool payloads."
         ),
     )
+    media: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description=(
+            "Artifact-backed image parts produced this turn for conversation "
+            "reload. Same shape as the live end event media list. Omitted from "
+            "next-turn model replay."
+        ),
+    )
     cost_usd: Optional[float] = Field(
         default=None,
         description=(
@@ -1239,6 +1247,15 @@ class WorkflowExecutionData(BaseCommandData):
     handback_tools: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="Client tool schemas for ownership=handback steps (non-agent workflow entry; issue #149).",
+    )
+    conversation_scope: Optional[Literal["inherit", "run"]] = Field(
+        default=None,
+        description=(
+            "Which conversation this run's steps use. Omit to use the registered "
+            "workflow's conversation_scope. inherit uses the caller. run mints "
+            "one child for the whole execution so every step shares it."
+        ),
+        json_schema_extra={"example": "run"},
     )
     # conversation_history inherited from BaseCommandData with automatic Message conversion
     # reasoning_task inherited from BaseCommandData

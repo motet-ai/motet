@@ -17,7 +17,8 @@ if [[ -z "${CHROME_BIN}" ]]; then
   exit 1
 fi
 
-# Default browser context: desktop Chrome UA + viewport (matches core.http_get_browser).
+# Default browser context: desktop Chrome UA + 1920x1080 @ 2x DPR
+# (matches core.http_get_browser viewport; DPR so scale=device is retina).
 # Sites like cnn.com return a bare "Unknown Error" page to Playwright's default
 # HeadlessChrome UA; overriding via --config fixes that. Callers may still pass
 # their own --config (first wins for duplicate flags is undefined — we only add

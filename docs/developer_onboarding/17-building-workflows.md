@@ -69,6 +69,8 @@ document_analysis_workflow = Workflow(
 )
 ```
 
+Set `conversation_scope` when the run or a step should not use the caller's chat conversation. On the workflow, `conversation_scope="run"` mints one child for the execution so every step shares it (Playwright gets its own browser; two parallel captures do not share the parent tab). On a step, `conversation_scope="step"` mints a child per invocation or foreach item. The default is `inherit`. YAML field names match; see [YAML structure](./11-workflow-system.md#yaml-structure).
+
 ## Step 2: Add Conditional Execution
 
 Add skip conditions and fallbacks:

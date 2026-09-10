@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-09-10
 
 Description:
     Unit tests for stateless reasoning replay in the OpenAI Responses adapter:
@@ -34,6 +34,7 @@ from motet.core.models.adapters.providers.openai_responses import (
     _extract_reasoning_replay_items,
     _format_messages_for_openai,
     _resolve_openai_reasoning_effort,
+    _supports_temperature,
     _valid_replay_items_for_message,
 )
 from motet.core.models.adapters.providers.xai_responses import XAIResponsesAdapter
@@ -57,9 +58,15 @@ def test_openai_reasoning_effort_maps_supported_rungs() -> None:
     )
 
 
-def test_openai_reasoning_effort_allows_max_on_gpt_56_responses() -> None:
-    """gpt-5.6 Responses accepts Motet max; aliases/tiers must not clamp it away."""
-    for model in ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
+def test_openai_reasoning_effort_allows_max_on_gpt_56_and_gpt_6_responses() -> None:
+    """gpt-5.6 and gpt-6 Responses accept Motet max; aliases/tiers must not clamp it away."""
+    for model in (
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-6-astra",
+    ):
         assert (
             _resolve_openai_reasoning_effort(
                 {"model_name": model, "reasoning_effort": "max"}
@@ -72,6 +79,13 @@ def test_openai_reasoning_effort_allows_max_on_gpt_56_responses() -> None:
             )
             == "xhigh"
         )
+
+
+def test_openai_gpt6_astra_rejects_temperature() -> None:
+    """GPT-6 Astra does not accept custom temperature (same as gpt-5 / o-series)."""
+    assert _supports_temperature("gpt-6-astra") is False
+    assert _supports_temperature("gpt-5.6-sol") is False
+    assert _supports_temperature("gpt-4o") is True
 
 
 def test_openai_reasoning_effort_normalizes_unusable_values() -> None:

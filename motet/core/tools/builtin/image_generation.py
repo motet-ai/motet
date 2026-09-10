@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Agent-facing built-in tool for image generation. Wraps the distributed
     `core.image_generation` command so agentic loops can generate images from a text prompt.
     Generated images are stored as artifacts (ArtifactKind.GENERATED_IMAGE) and returned as
-    artifact IDs / canonical MediaParts, which the agent loop surfaces and persists.
+    artifact IDs / canonical MediaParts. presentation.observation_media=image lets the
+    agentic loop attach those parts as a vision sidecar on the next model step.
 
 Dependencies:
     - pydantic: Tool parameter schema validation
@@ -140,6 +141,7 @@ def register(registry: ToolRegistry) -> None:
             "gpt-image",
         ],
         required_capabilities=["tool_execution", "model_inference"],
+        presentation={"observation_media": "image"},
     )
 
 

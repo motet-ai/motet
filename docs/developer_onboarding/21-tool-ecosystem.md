@@ -26,7 +26,7 @@ Motet includes a comprehensive set of built-in tools for common operations.
 **Available Tools** (canonical names):
 - `core.http_get`: GET requests for APIs and simple static content
 - `core.http_post`: POST requests with JSON/form data
-- `core.http_get_browser`: Browser-based GET with JavaScript execution (recommended for web pages). `main_content` keeps up to 80k characters; `content_length` is the full extract and `truncated` is set when that rail hits. The live observation may still be clipped, with the rest on the tool artifact.
+- `core.http_get_browser`: Browser-based GET with JavaScript execution (recommended for web pages). `main_content` keeps up to 80k characters; `content_length` is the full extract and `truncated` is set when that rail hits. The live observation keeps a 48k head (`presentation.observation_clip=head`); the rest stays on the tool artifact. `screenshot=true` stores a PNG artifact and attaches it as a vision sidecar; a text fetch does not.
 
 A successful fetch from `core.http_get`, `core.http_get_browser`, or `core.web_search` may return `cache_control` (`same-turn` when the page or results are usable, `no-store` on errors and empty shells). If the model asks for the same tool with the same arguments while that result is still fresh, Motet replays a short cached notice instead of fetching again. Other tools default to `no-store` (a file read after an edit still runs). Bundle tools can opt in with `ok(..., cache_control="same-turn")`.
 
@@ -266,6 +266,8 @@ services:
     lifecycle_duration: "permanent"
     instances: 1
 ```
+
+Optional `presentation.default` plus per-tool `presentation.tools.<name>` overrides attach to each registered MCP tool. Playwright page reads set `observation_clip: head`; click / type stay on the default tail. `browser_take_screenshot` sets `observation_media: image` so the next vision-capable step sees the PNG as a `MediaPart`, not in-band base64, and `drop_arguments: [filename]` so Playwright returns that image in the MCP result instead of writing a file Motet cannot read.
 
 ### Native Function Calling Discovery
 
@@ -617,6 +619,7 @@ Guidelines:
 - Do not include bundle prefix in `name` (use `lookup_customer`, not `my_bundle.lookup_customer`).
 - Provide accurate `description` and `schema` to improve discovery and usability.
 - Keep outputs deterministic where possible; use `observation_formatter` if you need concise observation text.
+- Page-text tools that should keep the article start: `presentation={"observation_clip": "head"}`. Default is `tail` (CLI / logs). Tools whose product is an image: `presentation={"observation_media": "image"}`. Caller-only arguments the model must not send: `presentation={"drop_arguments": ["filename"]}`. MCP services set the same keys in `config/mcp_instance_manager.yaml` under `presentation.default` plus per-tool `presentation.tools.<name>` overrides.
 
 See [Your first bundle](./15a-your-first-bundle.md#21-using-motettool-effectively) for a compact starter recipe and pitfalls checklist.
 

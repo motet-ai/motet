@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-17
+Last Modified: 2026-09-08
 
 Description:
 Unit tests for per-conversation running cost totals in CostTrackingService
 (ADR-0122 / ADR-0018): _update_conversation_totals write path (hash increments,
-model/provider sets, isolate_conversation child indexing) and
+model/provider sets, conversation_scope child indexing) and
 get_conversation_cost_summary read path (exact O(1) totals, include_children
 rollup, empty/error handling). Uses a fake Redis — no stream scan involved.
 

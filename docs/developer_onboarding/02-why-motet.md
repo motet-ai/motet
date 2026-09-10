@@ -25,7 +25,7 @@ From a clean clone, two decisions stand between you and an agent that calls a to
 | Who the caller is | A Keycloak realm, JWT, and principal and tenant context on every hop |
 | Where credentials are kept | An encrypted vault |
 | What runs work that outlives a request | Taskiq workers behind one command API |
-| Where it runs in production | Install scripts for EC2 and Fargate |
+| Where it runs in production | EC2 via `motet-host` |
 | How locked in you are to one provider | Seven cloud vendors (OpenAI, Anthropic, Gemini, xAI, Meta, DeepSeek, Moonshot) plus local llama.cpp and mock — [Supported models](./03a-supported-models.md) |
 
 None of this is exotic. It is the list most teams rebuild, in roughly that order, and the reason the second week costs more than the first.

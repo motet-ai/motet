@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-10
 
 Description:
     Model specifications, capability definitions, and model registry.
     Defines what capabilities each model supports, pricing configuration,
     provenance, optional public release dates, and metadata about models.
-    Includes DeepSeek V4 Responses + Chat Completions specs, Claude Opus 5, Grok 4.6,
-    and Meta Muse Spark.
+    Includes GPT-6 Astra, DeepSeek V4 Responses + Chat Completions specs,
+    Claude Opus 5, Grok 4.6, and Meta Muse Spark.
     tags eligible hosted chat models with CAP_PROMPT_CACHING.
 
 Dependencies:
@@ -392,7 +392,39 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 reasoning_per_1k=Decimal("0.0044"),
             ),
         ),
-        # GPT-5.6 family — current OpenAI generation (GA July 9, 2026): Sol (flagship),
+        # GPT-6 Astra — current OpenAI flagship (GA September 3, 2026).
+        # 1.05M context, 128k max output, text+image in / text out.
+        # Responses default (tool calling is Responses-only); Chat Completions fallback
+        # for non-tool calls. reasoning.effort: low|medium|high|xhigh|max (Responses).
+        # Pricing per 1M: $10 input / $1 cached / $12.50 cache write / $50 output.
+        # Requests over 272K input tokens use higher documented rates (not encoded here).
+        "gpt-6-astra": ModelSpec(
+            provider="openai",
+            name="gpt-6-astra",
+            display_name="GPT-6 Astra",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=128000,
+            released_at=date(2026, 9, 3),
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            fallback_adapters=["chat_completions"],
+            supported_builtin_tools=["openai.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.01"),
+                output_per_1k=Decimal("0.05"),
+                cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.0125"),
+                reasoning_per_1k=Decimal("0.05"),
+            ),
+        ),
+        # GPT-5.6 family — previous OpenAI generation (GA July 9, 2026): Sol (flagship),
         # Terra (balanced), Luna (cost-efficient). All tiers: 1.05M context, 128k max
         # output, multimodal + reasoning-effort. Alias "gpt-5.6" routes to Sol.
         # Pricing per 1M: Sol $5/$30, Terra $2.50/$15, Luna $1/$6; cache reads -90%.

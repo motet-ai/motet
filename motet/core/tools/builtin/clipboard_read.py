@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-04-01
+Last Modified: 2026-09-08
 
 Description:
     Read text or binary (e.g. images) from the system clipboard via pyclip. Routed only to
@@ -14,7 +14,8 @@ Description:
 Dependencies:
     - pyclip
     - clipboard MIME sniff helper (SDK import with runtime fallback)
-    - motet.core.artifacts (optional binary artifact materialization)
+    - motet.core.artifacts (optional non-image binary artifact materialization)
+    - motet.core.tools.observation_media (image bytes via create_artifact)
     - Tool registry and protocol (err)
 
 Usage:
@@ -25,7 +26,10 @@ Notes:
     - Maximum returned text length capped by MOTET_CLIPBOARD_MAX_CHARS (default 1_048_576).
     - Binary payloads capped by MOTET_CLIPBOARD_MAX_BINARY_BYTES (default 8_388_608).
     - Binary clipboard data can be materialized to artifact storage when execution context
-      has tenant/principal identity. This keeps large payloads out of tool message text.
+      has tenant/principal identity. Image bytes go through create_artifact; other
+      binaries use a store put. This keeps large payloads out of tool message text.
+    - Image clipboard results set a ``media`` list so a vision model can see the
+      picture (presentation.observation_media=image). Non-image binary stays text-only.
     - When MOTET_CLIPBOARD_BRIDGE_URL is set (motet-cli device start), uses the host bridge
       instead of in-container pyclip.
 """
@@ -116,6 +120,18 @@ def _store_binary_as_artifact(binary: bytes, mime: Optional[str], mode: str) -> 
     if not tenant_id or not principal_id:
         return None
 
+    if isinstance(mime, str) and mime.lower().startswith("image/"):
+        from motet.core.tools.observation_media import store_observation_image_bytes
+
+        return store_observation_image_bytes(
+            binary,
+            mime,
+            source="clipboard_read",
+            tool_name="core.clipboard_read",
+            extra_metadata={"mode": mode, "mime": mime},
+            ttl_seconds=max(30, _artifact_ttl_seconds()),
+        )
+
     metadata: Dict[str, Any] = {
         "source": "clipboard_read",
         "mode": mode,
@@ -162,6 +178,11 @@ def _postprocess_binary_result(res: Dict[str, Any], mode: str) -> Dict[str, Any]
     out = dict(res)
     if artifact_id:
         out["artifact_id"] = artifact_id
+        mime = out.get("mime")
+        if isinstance(mime, str) and mime.lower().startswith("image/"):
+            from motet.core.tools.observation_media import media_part_dict
+
+            out["media"] = [media_part_dict(artifact_id, mime)]
     if keep_inline:
         out["inline_base64"] = True
     else:
@@ -287,6 +308,7 @@ def register(registry: ToolRegistry) -> None:
         observation_formatter=_fmt,
         category="clipboard",
         required_capabilities=["TOOL_EXECUTION", "EDGE_EXECUTION", "EDGE_CLIPBOARD"],
+        presentation={"observation_media": "image"},
     )
 
 

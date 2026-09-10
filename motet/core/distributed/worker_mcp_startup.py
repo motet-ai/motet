@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Worker-side MCP startup module: starts the MCP tool watcher
@@ -30,6 +30,9 @@ Notes:
     - The watcher is the only worker-side MCP component; it runs in the
       Taskiq worker process and is PID-aware.
     - Manager process lifecycle is owned by the orchestrator (compose / k8s).
+    - Service YAML ``presentation`` merges a service default with per-tool
+      overrides onto each RegisteredTool (observation_clip,
+      observation_media, drop_arguments).
 """
 
 import json
@@ -48,6 +51,28 @@ logger = structlog.get_logger(__name__)
 
 _MCP_MANAGER_BINDING_RETRY_ATTEMPTS = 10
 _MCP_MANAGER_BINDING_RETRY_INTERVAL_SECONDS = 1.0
+
+
+def merge_mcp_tool_presentation(
+    service_presentation: Optional[Dict[str, Any]],
+    mcp_tool_name: str,
+) -> Optional[Dict[str, Any]]:
+    """Merge MCP service ``presentation.default`` with ``presentation.tools.<name>``.
+
+    Per-tool keys win. Empty merge is ``None`` so the registry stores no dict.
+    """
+    if not isinstance(service_presentation, dict):
+        return None
+    default_raw = service_presentation.get("default")
+    default_pres = default_raw if isinstance(default_raw, dict) else {}
+    tools_raw = service_presentation.get("tools")
+    tool_overrides = tools_raw if isinstance(tools_raw, dict) else {}
+    tool_pres_raw = tool_overrides.get(mcp_tool_name)
+    tool_pres = tool_pres_raw if isinstance(tool_pres_raw, dict) else {}
+    merged: Dict[str, Any] = {}
+    merged.update(default_pres)
+    merged.update(tool_pres)
+    return merged or None
 
 
 def _resolve_manager_id(worker_id: Optional[str] = None) -> Optional[str]:
@@ -452,22 +477,8 @@ def _discover_and_register_tools_for_service(
         )
         tool_priority = 5 if is_web_search else 10
         tool_category = "search" if is_web_search else "mcp"
-        presentation = None
-        try:
-            svc_pres = service_config.get("presentation") if isinstance(service_config, dict) else None
-            if isinstance(svc_pres, dict):
-                _default_raw = svc_pres.get("default")
-                default_pres = _default_raw if isinstance(_default_raw, dict) else {}
-                _tools_raw = svc_pres.get("tools")
-                tool_overrides: Dict[str, Any] = _tools_raw if isinstance(_tools_raw, dict) else {}
-                _tpres_raw = tool_overrides.get(mcp_tool_name)
-                tool_pres: Dict[str, Any] = _tpres_raw if isinstance(_tpres_raw, dict) else {}
-                merged = {}
-                merged.update(default_pres or {})
-                merged.update(tool_pres or {})
-                presentation = merged or None
-        except Exception:
-            presentation = None
+        svc_pres = service_config.get("presentation") if isinstance(service_config, dict) else None
+        presentation = merge_mcp_tool_presentation(svc_pres, mcp_tool_name)
 
         try:
             tool_registry.register(

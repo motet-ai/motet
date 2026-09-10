@@ -280,6 +280,31 @@ test("mapHistoryToMessages: restores thinking_text onto agentStreams", () => {
   assert.equal(streams["core.default"].thinkingText, "I should combine the findings.");
 });
 
+test("mapHistoryToMessages: restores assistant media onto the grouped bubble", () => {
+  const mapped = mapHistoryToMessages(
+    [
+      { role: "user", content: "screenshot the homepage" },
+      {
+        role: "assistant",
+        content: "Here is the homepage.",
+        agent_id: "core.default",
+        media: [
+          {
+            type: "media",
+            media_type: "image",
+            mime_type: "image/png",
+            artifact_id: "art-shot-1",
+          },
+        ],
+      },
+    ],
+    "core.default"
+  );
+  assert.equal(mapped.length, 2);
+  const media = (mapped[1] as { media?: Array<{ artifact_id?: string }> }).media;
+  assert.equal(media?.[0]?.artifact_id, "art-shot-1");
+});
+
 test("mapHistoryToMessages: restores tool_summaries onto agentStreams", () => {
   const mapped = mapHistoryToMessages(
     [

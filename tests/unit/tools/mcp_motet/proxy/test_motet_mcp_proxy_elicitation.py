@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-08
 
 Description:
     Unit tests for server-initiated MCP request handling in MotetMCPProxy,
@@ -22,6 +22,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
@@ -149,10 +150,9 @@ async def test_unknown_server_request_returns_method_not_found(proxy: MotetMCPPr
 async def test_initialize_advertises_elicitation_modes_and_protocol(proxy: MotetMCPProxy, monkeypatch):
     monkeypatch.setenv("MOTET_MCP_ELICITATION_MODES", "form,url")
 
-    # First read satisfies initialize response.
-    proxy.mcp_process.stdout.readline = AsyncMock(
-        side_effect=[b'{"jsonrpc":"2.0","id":"init-ok","result":{"capabilities":{}}}\n']
-    )
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b'{"jsonrpc":"2.0","id":"init-ok","result":{"capabilities":{}}}\n')
+    proxy.mcp_process.stdout = stdout
     proxy.mcp_process.stderr.read = AsyncMock(return_value=b"")
 
     await proxy._send_mcp_initialization()

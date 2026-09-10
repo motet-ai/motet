@@ -1,0 +1,412 @@
+"""
+Motet - Observation Media Helpers
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-09-08
+
+Description:
+    Helpers for attaching tool-produced images to the next model step.
+    Observations never carry in-band pixels. Bytes go to a tool artifact;
+    the model sees a short text pointer plus an optional MediaPart sidecar
+    when RegisteredTool.presentation.observation_media is ``image`` or the
+    result already declares ``media`` / ``sidecar_required``. Do not sniff
+    every ``image/*`` download — only MCP image content parts, an explicit
+    screenshot field, or a tool that already returned artifact-backed media.
+
+Dependencies:
+    - base64: Decode MCP / screenshot payloads before artifact storage
+    - motet.core.commands.builtin.artifacts: create_artifact for the write
+    - MotetContext: identity plus motet.do when storing bytes
+
+Usage:
+    from motet.core.tools.observation_media import (
+        collect_observation_media_refs,
+        offload_inband_observation_images,
+        redact_inband_image_payloads,
+        should_attach_observation_media,
+    )
+
+    refs = offload_inband_observation_images(result)
+    if should_attach_observation_media(
+        result, observation_media="image", supports_vision=True
+    ):
+        ...
+
+Notes:
+    - Fleet clip ceilings stay on observation_clip. This module only decides
+      whether an image artifact is the product of the tool.
+    - store_observation_image_bytes is best-effort: missing identity skips
+      the write and still strips pixels from the result dict. Bytes go
+      through create_artifact (filename, conversation scope, image
+      derivations), not a raw store put.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from typing import Any, Callable, Dict, List, Optional
+
+_IMAGE_MEDIA = "image"
+_MCP_IMAGE_DATA_KEYS = ("data", "base64", "blob")
+_DEFAULT_IMAGE_TTL_SECONDS = 604800
+
+
+def observation_media_from_presentation(presentation: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Read ``presentation.observation_media``. Only ``image`` is recognized."""
+    if not isinstance(presentation, dict):
+        return None
+    value = presentation.get("observation_media")
+    if isinstance(value, str) and value.strip().lower() == _IMAGE_MEDIA:
+        return _IMAGE_MEDIA
+    return None
+
+
+def _is_image_mime(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith("image/")
+
+
+def _image_mime(*candidates: Any, default: str = "image/png") -> str:
+    for candidate in candidates:
+        if _is_image_mime(candidate):
+            return str(candidate).strip()
+    return default
+
+
+def _decode_base64_image(raw: Any) -> Optional[bytes]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        payload = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        try:
+            payload = base64.b64decode(raw)
+        except (binascii.Error, ValueError):
+            return None
+    return payload or None
+
+
+def media_part_dict(artifact_id: str, mime_type: str) -> Dict[str, Any]:
+    """Canonical artifact-backed image dict used on tool results."""
+    return {
+        "type": "media",
+        "media_type": "image",
+        "mime_type": mime_type or "image/png",
+        "artifact_id": artifact_id,
+    }
+
+
+def _merge_media_list(result: Dict[str, Any], parts: List[Dict[str, Any]]) -> None:
+    existing = result.get("media")
+    merged: List[Dict[str, Any]] = list(existing) if isinstance(existing, list) else []
+    seen = {
+        str(item.get("artifact_id"))
+        for item in merged
+        if isinstance(item, dict) and item.get("artifact_id")
+    }
+    for part in parts:
+        artifact_id = str(part.get("artifact_id") or "").strip()
+        if not artifact_id or artifact_id in seen:
+            continue
+        seen.add(artifact_id)
+        merged.append(part)
+    if merged:
+        result["media"] = merged
+
+
+def _add_ref(
+    refs: List[Dict[str, str]],
+    seen: set[str],
+    artifact_id: Any,
+    mime_type: Any,
+) -> None:
+    aid = str(artifact_id or "").strip()
+    if not aid or aid in seen:
+        return
+    seen.add(aid)
+    refs.append({"artifact_id": aid, "mime_type": _image_mime(mime_type)})
+
+
+def collect_observation_media_refs(result: Any) -> List[Dict[str, str]]:
+    """Collect artifact-backed image refs from a tool result dict."""
+    if not isinstance(result, dict):
+        return []
+    refs: List[Dict[str, str]] = []
+    seen: set[str] = set()
+
+    staged = result.get("staged_media")
+    if isinstance(staged, list):
+        for item in staged:
+            if not isinstance(item, dict):
+                continue
+            _add_ref(refs, seen, item.get("artifact_id"), item.get("mime_type"))
+
+    media = result.get("media")
+    if isinstance(media, list):
+        for item in media:
+            if not isinstance(item, dict):
+                continue
+            if item.get("media_type") not in (None, "image"):
+                continue
+            mime = item.get("mime_type") or item.get("mimeType")
+            if mime and not _is_image_mime(mime):
+                continue
+            _add_ref(refs, seen, item.get("artifact_id"), mime)
+
+    screenshot = result.get("screenshot")
+    if isinstance(screenshot, dict):
+        _add_ref(
+            refs,
+            seen,
+            screenshot.get("artifact_id"),
+            screenshot.get("mime_type") or screenshot.get("mimeType"),
+        )
+
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type") or "").lower() != "image":
+                continue
+            _add_ref(
+                refs,
+                seen,
+                item.get("artifact_id"),
+                item.get("mimeType") or item.get("mime_type"),
+            )
+
+    mime = result.get("mime") or result.get("mime_type") or result.get("content_type")
+    if result.get("artifact_id") and _is_image_mime(mime):
+        _add_ref(refs, seen, result.get("artifact_id"), mime)
+
+    return refs
+
+
+def should_attach_observation_media(
+    result: Any,
+    *,
+    observation_media: Optional[str] = None,
+    supports_vision: bool,
+) -> bool:
+    """True when the next model step should receive a MediaPart sidecar."""
+    if not supports_vision:
+        return False
+    refs = collect_observation_media_refs(result)
+    if not refs:
+        return False
+    if isinstance(result, dict) and (
+        result.get("sidecar_required")
+        or (isinstance(result.get("media"), list) and bool(result.get("media")))
+    ):
+        return True
+    return observation_media == _IMAGE_MEDIA
+
+
+def redact_inband_image_payloads(value: Any) -> Any:
+    """Drop in-band image bytes so observation text never dumps pixels."""
+    if isinstance(value, dict):
+        is_image = str(value.get("type") or "").lower() == "image"
+        out: Dict[str, Any] = {}
+        for key, item in value.items():
+            if is_image and key in _MCP_IMAGE_DATA_KEYS:
+                continue
+            if key == "screenshot" and isinstance(item, str) and len(item) > 200:
+                out[key] = f"[omitted {len(item)} chars]"
+                continue
+            out[key] = redact_inband_image_payloads(item)
+        return out
+    if isinstance(value, list):
+        return [redact_inband_image_payloads(item) for item in value]
+    return value
+
+
+_IMAGE_FILENAME_EXT = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/svg+xml": "svg",
+}
+
+
+def observation_image_filename(tool_name: str, mime_type: str) -> str:
+    """Stable download name from canonical tool name and MIME type."""
+    stem = (tool_name or "tool").replace(".", "_")
+    ext = _IMAGE_FILENAME_EXT.get((mime_type or "").strip().lower(), "png")
+    return f"{stem}.{ext}"
+
+
+def store_observation_image_bytes(
+    payload: bytes,
+    mime_type: str,
+    *,
+    source: str,
+    tool_name: str = "",
+    extra_metadata: Optional[Dict[str, Any]] = None,
+    ttl_seconds: Optional[int] = None,
+) -> Optional[str]:
+    """Persist image bytes via create_artifact when MotetContext has identity."""
+    if not payload:
+        return None
+    try:
+        from motet.core.commands.decorator import get_motet_context
+
+        motet = get_motet_context()
+    except Exception:
+        return None
+    if not getattr(motet, "tenant_id", None) or not getattr(motet, "principal_id", None):
+        return None
+    do = getattr(motet, "do", None)
+    if not callable(do):
+        return None
+    metadata: Dict[str, Any] = {
+        "source": source,
+        "tool_name": tool_name or None,
+        "conversation_id": getattr(motet, "conversation_id", None),
+        "task_id": getattr(motet, "task_id", None),
+        "byte_length": len(payload),
+    }
+    if extra_metadata:
+        metadata.update(extra_metadata)
+    metadata = {key: value for key, value in metadata.items() if value is not None}
+    content_type = mime_type or "image/png"
+    try:
+        from motet.core.commands.builtin.artifacts import create_artifact
+        from motet.core.commands.command_data_classes import CreateArtifactData
+
+        artifact_result = do(
+            create_artifact,
+            data=CreateArtifactData(
+                payload=payload,
+                content_type=content_type,
+                kind="tool_artifact",
+                filename=observation_image_filename(tool_name, content_type),
+                conversation_id=getattr(motet, "conversation_id", None),
+                metadata=metadata,
+                ttl_seconds=ttl_seconds if ttl_seconds is not None else _DEFAULT_IMAGE_TTL_SECONDS,
+                trigger_derivations=True,
+                include_text_derivation_for_json=False,
+            ),
+        )
+        artifact_id = (
+            str(artifact_result.get("artifact_id") or "")
+            if isinstance(artifact_result, dict)
+            else ""
+        )
+        return artifact_id or None
+    except Exception:
+        return None
+
+
+def _offload_mcp_image_item(
+    item: Dict[str, Any],
+    *,
+    store: Callable[[bytes, str], Optional[str]],
+) -> Optional[Dict[str, Any]]:
+    raw = None
+    for key in _MCP_IMAGE_DATA_KEYS:
+        if isinstance(item.get(key), str) and item.get(key):
+            raw = item.get(key)
+            break
+    source = item.get("source")
+    if raw is None and isinstance(source, dict):
+        raw = source.get("data") or source.get("base64")
+    payload = _decode_base64_image(raw)
+    if payload is None:
+        return None
+    mime = _image_mime(
+        item.get("mimeType"),
+        item.get("mime_type"),
+        source.get("media_type") if isinstance(source, dict) else None,
+        source.get("mimeType") if isinstance(source, dict) else None,
+    )
+    artifact_id = store(payload, mime)
+    if not artifact_id:
+        return None
+    return media_part_dict(artifact_id, mime)
+
+
+def offload_inband_observation_images(
+    result: Any,
+    *,
+    store: Optional[Callable[[bytes, str], Optional[str]]] = None,
+    tool_name: str = "",
+) -> List[Dict[str, Any]]:
+    """Replace in-band screenshot / MCP image bytes with artifact ids.
+
+    Mutates ``result`` in place. Returns the media parts that were stored.
+    """
+    if not isinstance(result, dict):
+        return []
+
+    def _store(payload: bytes, mime: str) -> Optional[str]:
+        if store is not None:
+            return store(payload, mime)
+        return store_observation_image_bytes(
+            payload,
+            mime,
+            source="observation_media",
+            tool_name=tool_name,
+        )
+
+    stored: List[Dict[str, Any]] = []
+    content = result.get("content")
+    if isinstance(content, list):
+        new_content: List[Any] = []
+        for item in content:
+            if isinstance(item, dict) and str(item.get("type") or "").lower() == "image":
+                part = _offload_mcp_image_item(item, store=_store)
+                item = {
+                    key: value
+                    for key, value in item.items()
+                    if key not in _MCP_IMAGE_DATA_KEYS
+                }
+                item["type"] = "image"
+                if isinstance(item.get("source"), dict):
+                    src = dict(item["source"])
+                    src.pop("data", None)
+                    src.pop("base64", None)
+                    item["source"] = src
+                if part is not None:
+                    stored.append(part)
+                    item["artifact_id"] = part["artifact_id"]
+                    item["mimeType"] = part["mime_type"]
+                    item["mime_type"] = part["mime_type"]
+            new_content.append(item)
+        result["content"] = new_content
+
+    screenshot = result.get("screenshot")
+    if isinstance(screenshot, str) and screenshot:
+        payload = _decode_base64_image(screenshot)
+        if payload is not None:
+            artifact_id = _store(payload, "image/png")
+            if artifact_id:
+                result["screenshot"] = {
+                    "artifact_id": artifact_id,
+                    "mime_type": "image/png",
+                }
+                stored.append(media_part_dict(artifact_id, "image/png"))
+            else:
+                result.pop("screenshot", None)
+                result["screenshot_omitted"] = True
+
+    if stored:
+        _merge_media_list(result, stored)
+    return stored
+
+
+__all__ = [
+    "collect_observation_media_refs",
+    "media_part_dict",
+    "observation_image_filename",
+    "observation_media_from_presentation",
+    "offload_inband_observation_images",
+    "redact_inband_image_payloads",
+    "should_attach_observation_media",
+    "store_observation_image_bytes",
+]

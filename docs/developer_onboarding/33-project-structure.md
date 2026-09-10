@@ -63,7 +63,7 @@ flowchart TB
 - `motet/interfaces/frontend/apps/chat-explorer/` — Chat Explorer (`/chat-explorer/`)
 - `motet/interfaces/frontend/apps/ops-dashboard/` — operations dashboard (`/manage/`)
 - `motet-sdk/` — bundle-author SDK; example bundles under `motet-sdk/examples/bundles/`
-- `hosting/` — deploy targets (AWS EC2, Fargate) + motet-host CLI
+- `hosting/` — AWS EC2 via `motet-host`, plus Railway and Fly
 - `config/mcp_instance_manager.yaml` — MCP configuration
 - `docs/developer_onboarding/`, `docs/architecture/`, `docs/operations/`
 

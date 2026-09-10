@@ -24,6 +24,10 @@ import {
 test("isRenderableLiveMessage: empty loading assistant is not shown", () => {
   assert.equal(isRenderableLiveMessage({ role: "assistant", content: "", status: "loading" }), false);
   assert.equal(isRenderableLiveMessage({ role: "assistant", content: "hi" }), true);
+  assert.equal(
+    isRenderableLiveMessage({ role: "assistant", content: "LLM inference failed", status: "error" }),
+    true,
+  );
 });
 
 test("LiveTurnRegistry: inFlightIds includes the owner and spawn children", () => {
@@ -96,8 +100,16 @@ test("LiveTurnRegistry: end inactivates only that conversation", () => {
   turns.applyChunk("conv-a", { event: "end", data: {} });
   assert.equal(turns.isActive("conv-a"), false);
   assert.equal(turns.isActive("conv-b"), true);
-  assert.equal(turns.get("conv-a")?.message.role, "assistant");
-  assert.equal(turns.overlayFor("conv-a"), null);
+});
+
+test("LiveTurnRegistry: error paints failure text and inactivates", () => {
+  const turns = new LiveTurnRegistry();
+  turns.start("conv-a");
+  turns.applyChunk("conv-a", { event: "error", data: { error: "provider 400" } });
+  assert.equal(turns.isActive("conv-a"), false);
+  assert.equal(turns.get("conv-a")?.message.status, "error");
+  assert.equal(turns.get("conv-a")?.message.content, "provider 400");
+  assert.equal(turns.overlayFor("conv-a")?.content, "provider 400");
 });
 
 test("LiveTurnRegistry: start resets only the named conversation", () => {

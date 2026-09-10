@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-10
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Responses API** (`/v1/responses`) and
@@ -650,11 +650,16 @@ def _valid_replay_items_for_message(m: Message) -> Optional[List[Dict[str, Any]]
 def _supports_temperature(model_name: str) -> bool:
     """Return False for OpenAI models that reject temperature."""
     model = (model_name or "").lower()
-    return not (model.startswith("o1") or model.startswith("o3") or model.startswith("gpt-5"))
+    return not (
+        model.startswith("o1")
+        or model.startswith("o3")
+        or model.startswith("gpt-5")
+        or model.startswith("gpt-6")
+    )
 
 
 # OpenAI Responses ``reasoning.effort`` vocabulary. ``none``/``minimal`` are unused by Motet.
-# Most models top out at ``xhigh``; gpt-5.6 (Responses only) also accepts ``max``.
+# Most models top out at ``xhigh``; gpt-5.6 and gpt-6 (Responses only) also accept ``max``.
 _VALID_OPENAI_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 _VALID_OPENAI_REASONING_EFFORTS_WITH_MAX = frozenset({"low", "medium", "high", "xhigh", "max"})
 
@@ -663,22 +668,26 @@ def _openai_model_supports_max_reasoning_effort(model_name: str) -> bool:
     """
     True when OpenAI Responses accepts ``reasoning.effort=max`` for this model.
 
-    Verified against OpenAI/Azure docs (2026-07): ``max`` is gpt-5.6-only on the
+    Verified against OpenAI docs: ``max`` is gpt-5.6 and gpt-6 on the
     Responses API (Chat Completions rejects it). Model ids may be aliases
-    (``gpt-5.6``) or tiered (``gpt-5.6-sol`` / ``terra`` / ``luna``).
+    (``gpt-5.6``, ``gpt-6-astra``) or tiered (``gpt-5.6-sol`` / ``terra`` / ``luna``).
     """
     model = (model_name or "").lower().strip()
-    return model == "gpt-5.6" or model.startswith("gpt-5.6-")
+    return (
+        model == "gpt-5.6"
+        or model.startswith("gpt-5.6-")
+        or model.startswith("gpt-6")
+    )
 
 
 def _resolve_openai_reasoning_effort(settings: Dict[str, Any]) -> str:
     """
     Map canonical reasoning effort onto OpenAI's ``reasoning.effort``.
 
-    Supported rungs are model-dependent. gpt-5.6 Responses accepts ``max``;
-    earlier models (and Chat Completions) 400 on it, so Motet ``max`` clamps
-    to ``xhigh`` there. Values still reach us from unvalidated overrides, so
-    normalize rather than pass through raw.
+    Supported rungs are model-dependent. gpt-5.6 and gpt-6 Responses accept
+    ``max``; earlier models (and Chat Completions) 400 on it, so Motet ``max``
+    clamps to ``xhigh`` there. Values still reach us from unvalidated
+    overrides, so normalize rather than pass through raw.
     """
     model_name = str(settings.get("model_name") or settings.get("model") or "")
     supported = (

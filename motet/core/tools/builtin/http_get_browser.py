@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-09-08
 
 Description:
     Browser-based HTTP GET tool for the Motet distributed framework.
@@ -14,8 +14,10 @@ Description:
     dynamic content processing. Includes security controls and content extraction.
     ``main_content`` keeps a real page (80k chars) so official docs are not
     silently sliced at 10k; ``content_length`` is the pre-clip size and
-    ``truncated`` is set when the extract rail hits. Observation clipping and
-    artifact offload still decide what the model sees.
+    ``truncated`` is set when the extract rail hits. The loop then keeps a
+    48k head (``presentation.observation_clip=head``); artifact offload
+    still holds the rest. An optional screenshot is stored as an image
+    artifact (``media`` list) rather than in-band base64.
 
 Dependencies:
     - json: Data serialization and processing
@@ -148,7 +150,10 @@ class BrowserParams(BaseModel):
     extract_strategy: str = Field(default="auto", description="Content extraction strategy")
     include_links: bool = Field(default=False, description="Extract links from the page")
     include_images: bool = Field(default=False, description="Extract images from the page")
-    screenshot: bool = Field(default=False, description="Take a screenshot (returns base64)")
+    screenshot: bool = Field(
+        default=False,
+        description="Take a full-page screenshot and store it as an image artifact",
+    )
     execute_js: Optional[str] = Field(
         default=None,
         description=(
@@ -252,13 +257,31 @@ def run_browser(params: Dict[str, Any]) -> Dict[str, Any]:
                     page, extract_strategy, include_links, include_images
                 )
                 
-                # Take screenshot if requested
+                # Take screenshot if requested — store pixels as an artifact.
                 screenshot_data = None
+                screenshot_media = None
                 if screenshot:
                     try:
                         screenshot_bytes = await page.screenshot(type='png', full_page=True)
-                        import base64
-                        screenshot_data = base64.b64encode(screenshot_bytes).decode('utf-8')
+                        from motet.core.tools.observation_media import (
+                            media_part_dict,
+                            store_observation_image_bytes,
+                        )
+
+                        artifact_id = store_observation_image_bytes(
+                            screenshot_bytes,
+                            "image/png",
+                            source="http_get_browser.screenshot",
+                            tool_name="core.http_get_browser",
+                        )
+                        if artifact_id:
+                            screenshot_data = {
+                                "artifact_id": artifact_id,
+                                "mime_type": "image/png",
+                            }
+                            screenshot_media = media_part_dict(artifact_id, "image/png")
+                        else:
+                            screenshot_data = {"omitted": True, "reason": "no_artifact_store"}
                     except Exception as e:
                         screenshot_data = {"error": str(e)}
                 
@@ -286,6 +309,8 @@ def run_browser(params: Dict[str, Any]) -> Dict[str, Any]:
                 
                 if screenshot_data:
                     result["screenshot"] = screenshot_data
+                if screenshot_media:
+                    result["media"] = [screenshot_media]
                 
                 return attach_snapshot_cache_control("core.http_get_browser", result)
             
@@ -697,6 +722,7 @@ def register_browser(registry: ToolRegistry) -> None:
         context_requirement=context_req,
         default_timeout_seconds=60.0,  # Longer timeout for browser operations
         cost_class="high",  # Mark as expensive
+        presentation={"observation_clip": "head"},
     )
 
 

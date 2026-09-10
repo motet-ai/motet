@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-09-08
 
 Description:
     Distributed commands for conversation list, get, clear, and register.
@@ -14,7 +14,7 @@ Description:
     conversation_get returns an optional warning when the conversation index
     has rows but transcript replay is empty. conversation_clear also deletes
     isolated descendants of the conversation (spawn children and
-    isolate_conversation steps), found by merging the lineage children index
+    workflow conversation_scope children), found by merging the lineage children index
     with the registry's durable parent_conversation_id rows.
 
 Dependencies:
@@ -265,7 +265,7 @@ def _clear_one_conversation(
 def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
     """
     Clear a conversation and isolated descendants (spawn children,
-    isolate_conversation steps). In-thread panelists share this id and
+    workflow conversation_scope children). In-thread panelists share this id and
     go away with its scoped memory. Deleting a child does not delete
     its parent or siblings.
     """

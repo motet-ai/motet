@@ -5,19 +5,20 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Helpers for replaying canonical conversation_transcript memories into
     Message lists: get_conversation_history_from_transcripts (used by prepare_context
     and conversation_get), merge_conversation_history (dedupe merge for prepare_context),
     and message_to_history_item (API history item shape for conversation_get).
-    Display-only ``thinking_text``, ``tool_summaries``, ``cost_usd``, and
-    ``spawn_children`` on a transcript row are copied onto the last assistant
-    message metadata for GET. Rail steps come from that row's stored
-    ``tool_summaries`` (empty means this agent ran no tools). prepare_context
-    strips these so the next model turn does not see them as content or extra
-    tool messages. Parent conversation GET skips ``core.subagent`` transcript
+    Display-only ``thinking_text``, ``tool_summaries``, ``media``, ``cost_usd``,
+    and ``spawn_children`` on a transcript row are copied onto the last
+    assistant message metadata for GET. Rail steps come from that row's stored
+    ``tool_summaries`` (empty means this agent ran no tools). ``media`` is the
+    same artifact-backed list the live end event already carries.
+    prepare_context strips these so the next model turn does not see them as
+    content or extra tool messages. Parent conversation GET skips ``core.subagent`` transcript
     rows (spawn-child briefs/replies). Isolated-child GET keeps those rows.
     Parentage comes from the lineage index, not the conversation id string.
 
@@ -180,6 +181,19 @@ def _stamp_tool_summaries_on_assistant(msgs: List[Any], summaries: List[Dict[str
             continue
         meta = dict(getattr(msg, "metadata", None) or {})
         meta["tool_summaries"] = summaries
+        msg.metadata = meta
+        return
+
+
+def _stamp_media_on_assistant(msgs: List[Any], media: List[Dict[str, Any]]) -> None:
+    """Attach display media parts to the last assistant of one transcript row."""
+    if not media:
+        return
+    for msg in reversed(msgs):
+        if getattr(msg, "role", None) != "assistant":
+            continue
+        meta = dict(getattr(msg, "metadata", None) or {})
+        meta["media"] = media
         msg.metadata = meta
         return
 
@@ -400,6 +414,9 @@ def get_conversation_history_from_transcripts(
                 else []
             )
             _stamp_tool_summaries_on_assistant(msgs, row_summaries)
+            from motet.core.conversations.transcript_storage import coerce_display_media
+
+            _stamp_media_on_assistant(msgs, coerce_display_media(md.get("media")))
             _stamp_cost_on_assistant(msgs, md.get("cost_usd"))
             from motet.core.conversations.transcript_storage import coerce_spawn_children
 
@@ -520,7 +537,7 @@ def merge_conversation_history(
 
 def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     """
-    Convert a Message and created_at to the API history item dict (content, role, created_at, attachments, agent_id, parent_agent_id, thinking_text, tool_summaries, cost_usd, spawn_children).
+    Convert a Message and created_at to the API history item dict (content, role, created_at, attachments, agent_id, parent_agent_id, thinking_text, tool_summaries, media, cost_usd, spawn_children).
     Returns None for assistant messages that are only tool-call placeholders (empty content + tool_calls)
     and have no display thinking, so the UI can skip them.
     """
@@ -614,6 +631,11 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     summaries = _coerce_row_tool_summaries(meta.get("tool_summaries") if isinstance(meta, dict) else None)
     if summaries:
         item["tool_summaries"] = summaries
+    from motet.core.conversations.transcript_storage import coerce_display_media
+
+    media = coerce_display_media(meta.get("media") if isinstance(meta, dict) else None)
+    if media:
+        item["media"] = media
     from motet.core.conversations.transcript_storage import coerce_cost_usd
 
     cost_usd = coerce_cost_usd(meta.get("cost_usd") if isinstance(meta, dict) else None)

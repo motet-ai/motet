@@ -9,8 +9,9 @@ Last Modified: 2026-09-08
 
 Description:
     Isolated conversations use an opaque id plus stored parent and root
-    pointers. Used by workflow ``isolate_conversation`` and
-    ``core.spawn_agents``. Cost rollup reads ``root_conversation_id`` from
+    pointers. Used by workflow ``conversation_scope`` and
+    ``core.spawn_agents``. Cost rollup
+    reads ``root_conversation_id`` from
     the child context (or the parentage hash) — it does not parse the id.
     Conversation clear walks this index so deleting a parent also deletes
     isolated descendants.

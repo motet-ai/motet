@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Unit tests for transcript replay ordering behavior.
@@ -594,6 +594,63 @@ def test_replay_uses_stored_tool_summaries_on_history_item(
     assert "arguments_json" not in str(item)
 
 
+def test_replay_uses_stored_media_on_history_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = [
+        Message(role="user", content="screenshot?"),
+        Message(role="assistant", content="here", agent_id="core.default"),
+    ]
+
+    monkeypatch.setattr(transcript_codec, "deserialize_transcript_items", lambda raw: items)
+    monkeypatch.setattr(
+        transcript_rendering,
+        "render_transcript_items_to_messages",
+        lambda items, **k: [i for i in items if isinstance(i, Message)],
+    )
+    memories = [
+        SimpleNamespace(
+            created_at=1.0,
+            metadata={
+                "sequence": 1,
+                "agent_id": "core.default",
+                "root_turn": True,
+                "media": [
+                    {
+                        "type": "media",
+                        "media_type": "image",
+                        "mime_type": "image/png",
+                        "artifact_id": "art-shot-1",
+                    },
+                ],
+                "items": [{"placeholder": True}],
+            },
+        ),
+    ]
+    motet = _fake_motet(memories)
+    out = transcript_replay.get_conversation_history_from_transcripts(motet, "conv-shot")
+    assistant = out[-1][1]
+    assert assistant.content == "here"
+    assert (assistant.metadata or {}).get("media") == [
+        {
+            "type": "media",
+            "media_type": "image",
+            "mime_type": "image/png",
+            "artifact_id": "art-shot-1",
+        },
+    ]
+    item = transcript_replay.message_to_history_item(assistant, "2026-09-08T00:00:00Z")
+    assert item is not None
+    assert item["media"] == [
+        {
+            "type": "media",
+            "media_type": "image",
+            "mime_type": "image/png",
+            "artifact_id": "art-shot-1",
+        },
+    ]
+
+
 def test_replay_empty_tool_summaries_are_not_filled_from_items(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -720,6 +777,24 @@ def test_to_turn_messages_strips_display_tool_summaries() -> None:
     assert msgs[0].content == "hello"
     assert msgs[0].metadata.get("other") == "keep"
     assert "tool_summaries" not in msgs[0].metadata
+
+
+def test_to_turn_messages_strips_display_media() -> None:
+    msgs = to_turn_messages(
+        [
+            Message(
+                role="assistant",
+                content="hello",
+                metadata={
+                    "media": [{"artifact_id": "art-1", "mime_type": "image/png"}],
+                    "other": "keep",
+                },
+            )
+        ]
+    )
+    assert msgs[0].content == "hello"
+    assert msgs[0].metadata.get("other") == "keep"
+    assert "media" not in msgs[0].metadata
 
 
 def test_replay_stamps_spawn_children_on_history_item(monkeypatch: pytest.MonkeyPatch) -> None:

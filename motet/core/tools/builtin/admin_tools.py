@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Read-only admin tools used by the Motet Admin Persona.
@@ -496,7 +496,7 @@ class AdminConversationCostParams(BaseModel):
         default=False,
         description=(
             "Also sum totals for isolated child conversation_ids "
-            "(workflow isolate_conversation and spawn children)"
+            "(workflow conversation_scope children and spawn children)"
         ),
     )
 
@@ -563,8 +563,8 @@ class AdminConversationSummaryParams(BaseModel):
     include_children: bool = Field(
         default=False,
         description=(
-            "Attach child_conversation_ids (workflow isolate_conversation "
-            "chunks indexed under each conversation) for cycle observability"
+            "Attach child_conversation_ids (workflow conversation_scope "
+            "children indexed under each conversation) for cycle observability"
         ),
     )
 

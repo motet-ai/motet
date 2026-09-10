@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Web search tool for the Motet distributed framework.
@@ -679,4 +679,5 @@ def register(registry: ToolRegistry) -> None:
             "location",
         ],
         tool_schema=WebSearchParams,
+        presentation={"observation_clip": "head"},
     )

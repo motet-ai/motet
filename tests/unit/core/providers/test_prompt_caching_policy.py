@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-18
+Last Modified: 2026-09-10
 
 Description:
     Unit tests for ADR-0124 provider prompt caching policy:
@@ -32,7 +32,10 @@ from motet.core.models.adapters.prompt_caching import (
     prompt_caching_enabled,
 )
 from motet.core.models.adapters.providers.anthropic_messages import (
+    AnthropicMessagesAdapter,
+    _ANTHROPIC_CACHE_DIAGNOSIS_BETA,
     _canonical_tools_to_anthropic,
+    _diagnostics_from_sdk_result,
     _format_messages_for_anthropic,
 )
 from motet.core.models.adapters.providers.openai_responses import OpenAIResponsesAdapter
@@ -255,6 +258,73 @@ def test_anthropic_system_string_join_when_caching_disabled() -> None:
         enable_prompt_caching=False,
     )
     assert system == "Base prompt.\n\nPending action text."
+
+
+def test_anthropic_prepare_call_opts_in_cache_diagnostics() -> None:
+    """Cache diagnosis uses the beta Messages path and threads previous_message_id."""
+    adapter = AnthropicMessagesAdapter(
+        provider="anthropic",
+        adapter_name="messages",
+        credentials={"anthropic_api_key": "test-key"},
+    )
+    seed = LLMRequest(
+        messages=[Message(role="user", content="one")],
+        model_settings={
+            "model_name": "claude-opus-5",
+            "max_tokens": 32,
+            "enable_prompt_caching": True,
+            "anthropic_cache_diagnostics": True,
+        },
+    )
+    prepared = adapter._prepare_call(seed, operation="complete")
+    assert prepared.use_beta_messages is True
+    assert prepared.params["diagnostics"] == {"previous_message_id": None}
+    assert prepared.beta_features is not None
+    assert _ANTHROPIC_CACHE_DIAGNOSIS_BETA in prepared.beta_features
+
+    replay = LLMRequest(
+        messages=[Message(role="user", content="two")],
+        model_settings={
+            "model_name": "claude-opus-5",
+            "max_tokens": 32,
+            "enable_prompt_caching": True,
+            "anthropic_cache_diagnostics": True,
+            "anthropic_previous_message_id": "msg_seed",
+        },
+    )
+    prepared_replay = adapter._prepare_call(replay, operation="complete")
+    assert prepared_replay.params["diagnostics"] == {"previous_message_id": "msg_seed"}
+
+
+def test_anthropic_diagnostics_null_is_distinct_from_absent() -> None:
+    class _Result:
+        diagnostics = None
+
+    present, diag = _diagnostics_from_sdk_result(_Result(), {})
+    assert present is True
+    assert diag is None
+    present_missing, diag_missing = _diagnostics_from_sdk_result(object(), {})
+    assert present_missing is False
+    assert diag_missing is None
+
+
+def test_anthropic_prepare_call_omits_cache_diagnostics_by_default() -> None:
+    adapter = AnthropicMessagesAdapter(
+        provider="anthropic",
+        adapter_name="messages",
+        credentials={"anthropic_api_key": "test-key"},
+    )
+    request = LLMRequest(
+        messages=[Message(role="user", content="hi")],
+        model_settings={
+            "model_name": "claude-opus-5",
+            "max_tokens": 32,
+            "enable_prompt_caching": True,
+        },
+    )
+    prepared = adapter._prepare_call(request, operation="complete")
+    assert prepared.use_beta_messages is False
+    assert "diagnostics" not in prepared.params
 
 
 def test_anthropic_tools_cache_control_on_last_tool() -> None:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-09-08
 
 Description:
     Unified workflow management system.
@@ -34,11 +34,13 @@ Description:
     repeats up to ``max_loop_iterations`` times, so a gate can be retried until it
     passes; the step reports ``stopped_reason`` for dependents to gate on.
 
-    **Conversation isolation** (``isolate_conversation``): when set, each step
-    invocation (or each foreach iteration) runs under a new opaque child
-    ``conversation_id`` with stored parent/root pointers so transcript history
-    does not accumulate across chunks; parent Redis history is retained for
-    audit/cost.
+    **Conversation scope**: ``conversation_scope`` chooses which conversation
+    commands run under. Workflow ``run`` mints one child for the whole
+    execution (every step shares it — one Playwright browser for navigate
+    then screenshot; two parallel runs get two browsers). Step ``step``
+    mints a child per invocation (or foreach iteration). Default ``inherit``
+    uses the caller's conversation. Parent Redis history is retained
+    for audit/cost.
 
     **Discovery keywords**: optional ``keywords`` plus tokens from the workflow
     id, name, and step ``tool_name`` values are indexed for ``core.tools_search``
@@ -195,13 +197,12 @@ class WorkflowStep(BaseModel):
             "repeats up to max_loop_iterations times until the condition holds."
         ),
     )
-    isolate_conversation: bool = Field(
-        default=False,
+    conversation_scope: Literal["inherit", "step"] = Field(
+        default="inherit",
         description=(
-            "When True, run this step (or each foreach iteration) under a child "
-            "conversation_id derived from the parent. Keeps within-turn transcript "
-            "history while preventing cross-chunk context blow-up; parent transcripts "
-            "remain in Redis for audit/cost."
+            "Which conversation this step runs under. inherit (default) uses the "
+            "caller or the run child. step mints a child conversation_id per "
+            "invocation (or foreach iteration)."
         ),
     )
     
@@ -223,8 +224,10 @@ class WorkflowStep(BaseModel):
     @classmethod
     def _accept_yaml_type_alias(cls, data: Any) -> Any:
         """Bundle YAML may use ``type: elicitation``; map to step_type."""
-        if isinstance(data, dict) and "step_type" not in data and data.get("type"):
-            data = dict(data)
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        if "step_type" not in data and data.get("type"):
             data["step_type"] = data.pop("type")
         return data
 
@@ -270,7 +273,7 @@ class WorkflowStep(BaseModel):
             "loop_var": self.loop_var,
             "max_loop_iterations": self.max_loop_iterations,
             "until": self.until,
-            "isolate_conversation": self.isolate_conversation,
+            "conversation_scope": self.conversation_scope,
             "timeout_seconds": self.timeout_seconds,
             "retry_attempts": self.retry_attempts,
             "status": self.status.value,
@@ -327,7 +330,9 @@ class WorkflowStep(BaseModel):
             loop_var=str(data.get("loop_var") or "item"),
             max_loop_iterations=int(data.get("max_loop_iterations", 20)),
             until=data.get("until"),
-            isolate_conversation=bool(data.get("isolate_conversation", False)),
+            conversation_scope=(
+                "step" if data.get("conversation_scope") == "step" else "inherit"
+            ),
             module_name=str(data.get("module_name", "")),
             operation=str(data.get("operation", "")),
             parameters=dict(data.get("parameters") or {}),
@@ -421,6 +426,24 @@ def workflow_discovery_keywords(workflow: Any) -> List[str]:
     return ordered
 
 
+def _execution_conversation_scope(
+    data: Any, original_workflow: Optional["Workflow"]
+) -> Literal["inherit", "run"]:
+    """Resolve run conversation_scope from the payload or the registered workflow.
+
+    ``inherit`` / ``run`` on the execution payload override. ``None`` (omitted
+    by ``motet.workflows.run`` and HTTP run) uses the registered definition.
+    """
+    raw = getattr(data, "conversation_scope", None)
+    if raw in ("run", "inherit"):
+        return raw
+    if original_workflow is not None:
+        orig = getattr(original_workflow, "conversation_scope", "inherit")
+        if orig in ("run", "inherit"):
+            return orig
+    return "inherit"
+
+
 class Workflow(BaseModel):
     """Unified workflow model - directed acyclic graph of command executions"""
     workflow_id: str
@@ -502,6 +525,14 @@ class Workflow(BaseModel):
         description=(
             "Optional per-workflow nest depth cap for issue #189. When unset, "
             "MOTET_WORKFLOW_MAX_NESTING_DEPTH (default 5) applies."
+        ),
+    )
+    conversation_scope: Literal["inherit", "run"] = Field(
+        default="inherit",
+        description=(
+            "Which conversation this run's steps use. inherit (default) is the "
+            "caller. run mints one child for the whole execution so every step "
+            "shares it. A step with conversation_scope=step still mints its own."
         ),
     )
 
@@ -747,7 +778,7 @@ class Workflow(BaseModel):
                 "loop_var": step.loop_var,
                 "max_loop_iterations": step.max_loop_iterations,
                 "until": step.until,
-                "isolate_conversation": step.isolate_conversation,
+                "conversation_scope": step.conversation_scope,
             })
         
         return WorkflowExecutionData(
@@ -757,6 +788,7 @@ class Workflow(BaseModel):
             context=context,
             description=self.description,
             handback_tools=self.handback_tools,
+            conversation_scope=self.conversation_scope,
         )
     
     def to_dict(self) -> Dict[str, Any]:
@@ -772,6 +804,7 @@ class Workflow(BaseModel):
             "output_field": self.output_field,
             "presentation": self.presentation,
             "handback_tools": self.handback_tools,
+            "conversation_scope": self.conversation_scope,
             "status": self.status.value,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
@@ -779,7 +812,11 @@ class Workflow(BaseModel):
             "steps": {step_id: step.to_dict() for step_id, step in self.steps.items()},
             "execution_order": self.execution_order,
             "context": self.context,
-            "metadata": self.metadata,
+            "metadata": {
+                k: v
+                for k, v in (self.metadata or {}).items()
+                if k != "_run_isolated_conversation"
+            },
         }
 
     @classmethod
@@ -789,7 +826,8 @@ class Workflow(BaseModel):
         
         This method converts WorkflowExecutionData (used by workflow_execution command) back
         into a Workflow object. It preserves input_parameters and required_inputs from the
-        original workflow definition if provided.
+        original workflow definition if provided. Omitted ``conversation_scope`` on the
+        payload uses the registered workflow; explicit ``inherit`` / ``run`` override.
         
         Args:
             data: WorkflowExecutionData from workflow_execution command
@@ -859,10 +897,13 @@ class Workflow(BaseModel):
                 if original_workflow
                 else None
             ),
+            conversation_scope=_execution_conversation_scope(
+                data, original_workflow
+            ),
         )
         
         return workflow
-    
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Workflow":
         """Create a Workflow from a serialized dict."""
@@ -927,6 +968,9 @@ class Workflow(BaseModel):
             handback_tools=data.get("handback_tools"),
             durable=bool(data.get("durable", False)),
             max_nesting_depth=data.get("max_nesting_depth"),
+            conversation_scope=(
+                "run" if data.get("conversation_scope") == "run" else "inherit"
+            ),
             context=dict(data.get("context") or {}),
             metadata=dict(data.get("metadata") or {}),
             status=wf_status,

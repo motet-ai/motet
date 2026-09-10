@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-09-08
 
 Description:
     Shared author → validate → (execute | register | unregister) pipeline for
@@ -496,6 +496,9 @@ def parse_workflow_strict(
             handback_tools=data.get("handback_tools"),
             durable=bool(data.get("durable", False)),
             max_nesting_depth=data.get("max_nesting_depth"),
+            conversation_scope=(
+                "run" if data.get("conversation_scope") == "run" else "inherit"
+            ),
             context=dict(data.get("context") or {}),
             metadata=dict(data.get("metadata") or {}),
         )

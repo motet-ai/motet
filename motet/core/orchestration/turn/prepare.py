@@ -129,6 +129,7 @@ def _metadata_without_display_thinking(metadata: Any) -> Dict[str, Any]:
     cleaned = dict(metadata)
     cleaned.pop("thinking_text", None)
     cleaned.pop("tool_summaries", None)
+    cleaned.pop("media", None)
     cleaned.pop("cost_usd", None)
     cleaned.pop("spawn_children", None)
     return cleaned

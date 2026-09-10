@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-10
 
 Description:
     Opt-in live API suite that exercises Motet adapters against real provider
@@ -22,7 +22,8 @@ Description:
       clamping (CAP_REASONING)
     - vision → model acknowledges a small solid PNG (CAP_VISION)
     - prompt cache hit → identical tools+system prefix yields cache_read_tokens > 0
-      on the second call (ADR-0124 / CAP_PROMPT_CACHING)
+      on the second call (ADR-0124 / CAP_PROMPT_CACHING). Anthropic also opts into
+      cache diagnostics so a miss includes ``cache_miss_reason``.
     - native web_search → URL-bearing citations when ModelSpec lists a
       ``*.web_search`` builtin (OpenAI / Anthropic / Grok / DeepSeek); those
       citations must also serialize through ``_citations_payload`` (the
@@ -584,6 +585,40 @@ def test_live_native_web_search_mixes_with_function_tools(case: LiveAdapterCase)
     )
 
 
+def _anthropic_cache_diag_summary(resp: Any) -> str:
+    """Format Anthropic cache-diagnosis fields for live assertion / -s output."""
+    meta = getattr(resp, "raw_provider_metadata", None) or {}
+    present = meta.get("anthropic_cache_diagnostics_present")
+    diag = meta.get("anthropic_cache_diagnostics")
+    if present is False:
+        meaning = "absent (beta not applied)"
+    elif present and diag is None:
+        meaning = "null (first turn or prefixes matched)"
+    elif isinstance(diag, dict) and diag.get("cache_miss_reason") is None:
+        meaning = "pending (comparison not ready)"
+    elif isinstance(diag, dict):
+        meaning = f"miss={diag.get('cache_miss_reason')!r}"
+    else:
+        meaning = f"diagnostics={diag!r}"
+    return (
+        f"anthropic_message_id={meta.get('anthropic_message_id')!r} "
+        f"present={present!r} {meaning}"
+    )
+
+
+def _anthropic_message_id(resp: Any) -> Optional[str]:
+    meta = getattr(resp, "raw_provider_metadata", None) or {}
+    msg_id = meta.get("anthropic_message_id")
+    if isinstance(msg_id, str) and msg_id:
+        return msg_id
+    raw = meta.get("raw")
+    if isinstance(raw, dict):
+        raw_id = raw.get("id")
+        if isinstance(raw_id, str) and raw_id:
+            return raw_id
+    return None
+
+
 def _usage_cache_creation(usage: Optional[LLMUsage]) -> int:
     if usage is None:
         return 0
@@ -612,7 +647,13 @@ def test_live_prompt_cache_hit_on_stable_prefix(case: LiveAdapterCase) -> None:
     # Always-on reasoning hosts need headroom; content is still a short token.
     out_max = 256 if (_always_on_thinking(case) or CAP_REASONING in case.spec.capabilities) else 32
 
-    def _request(user_text: str) -> LLMRequest:
+    diagnose_anthropic = case.provider == "anthropic"
+
+    def _request(user_text: str, previous_message_id: Optional[str] = None) -> LLMRequest:
+        extra: dict[str, Any] = {}
+        if diagnose_anthropic:
+            extra["anthropic_cache_diagnostics"] = True
+            extra["anthropic_previous_message_id"] = previous_message_id
         return LLMRequest(
             messages=[
                 Message(role="system", content=system_text),
@@ -624,6 +665,7 @@ def test_live_prompt_cache_hit_on_stable_prefix(case: LiveAdapterCase) -> None:
                 max_tokens=out_max,
                 enable_thinking=False,
                 enable_prompt_caching=True,
+                **extra,
             ),
             request_context=RequestContext(
                 conversation_id=conversation_id,
@@ -635,8 +677,11 @@ def test_live_prompt_cache_hit_on_stable_prefix(case: LiveAdapterCase) -> None:
     resp1 = adapter.complete(_request("Reply with exactly the single word: one"))
     assert_canonical_llm_response(resp1)
     assert resp1.usage is not None, f"{case.provider}/{case.model}: missing usage on cache seed call"
+    prev_id = _anthropic_message_id(resp1) if diagnose_anthropic else None
 
-    resp2 = adapter.complete(_request("Reply with exactly the single word: two"))
+    resp2 = adapter.complete(
+        _request("Reply with exactly the single word: two", previous_message_id=prev_id)
+    )
     assert_canonical_llm_response(resp2)
     assert resp2.usage is not None, f"{case.provider}/{case.model}: missing usage on cache replay call"
 
@@ -644,17 +689,30 @@ def test_live_prompt_cache_hit_on_stable_prefix(case: LiveAdapterCase) -> None:
     if read2 <= 0:
         # Automatic providers may need a beat for cache affinity / write visibility.
         time.sleep(1.5)
-        resp3 = adapter.complete(_request("Reply with exactly the single word: three"))
+        prev_id = _anthropic_message_id(resp2) if diagnose_anthropic else prev_id
+        resp3 = adapter.complete(
+            _request("Reply with exactly the single word: three", previous_message_id=prev_id)
+        )
         assert_canonical_llm_response(resp3)
         read2 = _usage_cache_read(resp3.usage)
         resp2 = resp3
 
     created1 = _usage_cache_creation(resp1.usage)
     read1 = _usage_cache_read(resp1.usage)
+    diag = ""
+    if diagnose_anthropic:
+        diag = (
+            f" seed[{_anthropic_cache_diag_summary(resp1)}]"
+            f" replay[{_anthropic_cache_diag_summary(resp2)}]"
+        )
+        print(
+            f"anthropic cache diagnostics: seed={_anthropic_cache_diag_summary(resp1)} "
+            f"replay={_anthropic_cache_diag_summary(resp2)}"
+        )
     assert read2 > 0, (
         f"{case.provider}/{case.model}: expected cache_read_tokens > 0 on stable "
         f"tools+system prefix replay (ADR-0124). "
         f"usage1(creation={created1}, read={read1}) "
         f"usage2(creation={_usage_cache_creation(resp2.usage)}, read={read2}) "
-        f"conversation_id={conversation_id}"
+        f"conversation_id={conversation_id}{diag}"
     )

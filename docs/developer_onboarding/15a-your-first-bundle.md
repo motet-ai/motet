@@ -68,7 +68,7 @@ Recommended kwargs:
 - `description` (required): short, user-facing summary of what the tool does.
 - `name` (optional): explicit tool name; defaults to function name.
 - `schema` (recommended): Pydantic model for parameters.
-- Optional metadata: `category`, `keywords`, `cost_class`, `observation_formatter`.
+- Optional metadata: `category`, `keywords`, `cost_class`, `observation_formatter`, `presentation` (for example `{"observation_clip": "head"}` to keep the article start, `{"observation_media": "image"}` when the product is an image artifact, or `{"drop_arguments": ["filename"]}` to hide and strip caller-only arguments).
 
 Example with richer metadata:
 

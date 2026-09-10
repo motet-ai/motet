@@ -6,6 +6,84 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-09-10
+
+The snapshot after 0.2.1: tool-produced images persist as artifacts and
+render in Chat Explorer, Playwright screenshots stay at capture resolution
+with a run-scoped browser, and snapshot observations keep a 48k article
+head. HTTP `/api/v1` is unchanged.
+
+### Added
+- Anthropic cache diagnostics opt-in (`anthropic_cache_diagnostics` /
+  `anthropic_previous_message_id`) so a live cache miss reports
+  `cache_miss_reason` instead of only rewrite token counts.
+- OpenAI GPT-6 Astra (`gpt-6-astra`) in the model registry: 128k max
+  output, Responses default with Chat Completions fallback, `openai.web_search`,
+  and $10 / $50 per 1M token pricing (cached input $1; cache writes $12.50).
+  Responses accepts reasoning effort `max`; Chat Completions still clamps to
+  `xhigh`.
+- Tools whose product is an image opt in with
+  `RegisteredTool.presentation.observation_media=image`. The loop offloads
+  in-band pixels to a tool artifact and attaches a `MediaPart` sidecar
+  when the model has vision (`core.image_generation`, `core.clipboard_read`,
+  Playwright `browser_take_screenshot`). A text `http_get_browser` fetch
+  does not attach; `screenshot=true` does via the result `media` list.
+  `presentation.drop_arguments` hides named parameters from the model
+  schema and strips them at execution. Playwright screenshot drops
+  `filename` so the MCP result keeps in-band image content.
+- Manage workflows can download a loaded definition as bundle-shaped YAML
+  from the actions column.
+
+### Fixed
+- Gemini live calls no longer crash on retry with
+  `aiohttp.ClientConnectorDNSError` missing. Floor is now `aiohttp>=3.10.11`
+  so `google-genai` can classify DNS failures (the class landed in 3.10.11;
+  3.10.5 was still installable under the old `>=3.9.0` pin).
+- `WorkflowExecutionData.conversation_scope` omitted by `motet.workflows.run`
+  and HTTP run now uses the registered workflow's scope (so
+  `navigate_screenshot` still mints a run-scoped browser) instead of
+  forcing `inherit`.
+
+### Changed
+- `workflow_navigate_screenshot` sets `conversation_scope: run`:
+  one child conversation (and Playwright browser) per run, shared by
+  navigate then screenshot. Two parallel captures no longer race on the
+  parent chat's browser. Workflow `conversation_scope` is `inherit` or
+  `run`; a step uses `inherit` or `step`.
+- Chat Explorer paints loop failures on the live bubble (`agentic_loop_error`
+  is forwarded as SSE `error`; `end` with `stop_reason=error` replaces
+  earlier tokens with the failure text). The model-rendering boundary fits
+  vision images to 4096px on a side (DCI 4K width) so a tall Playwright screenshot cannot
+  400 Anthropic's 8000px limit; the lightbox still uses the stored original.
+- Playwright MCP is `@playwright/mcp@0.0.80` so `browser_take_screenshot`
+  returns the captured pixels instead of shrinking them to Claude's 1568px
+  / 1.15MP vision cap. The default context is 1920×1080 at `deviceScaleFactor`
+  2 (pass `scale=device` on the tool for a 2× bitmap).
+- Chat Explorer renders tool-produced images with the same FileCard
+  thumbnail and lightbox as user uploads.
+- Conversation GET returns assistant-turn `media` (the same artifact-backed
+  image list as the live `end` event) so Chat Explorer can redraw a
+  screenshot after reload. `store_turn_transcript` stamps it as
+  display-only metadata; the next model turn does not replay it.
+- MCP stdio stdout is read in chunks and split on newline instead of
+  `StreamReader.readline()`, so a Playwright screenshot JSON-RPC line
+  larger than the 1 MiB reader cap is published instead of dropped
+  (which previously looked like a 30s MCP client timeout). Handshake
+  and the live loop share one reader per pipe so leftover bytes after
+  `initialize` are not dropped.
+- Observation image bytes persist through `create_artifact` (filename,
+  conversation scope, image derivations) instead of a raw store put.
+  Clipboard images use the same helper; non-image clipboard binaries
+  still use a store put.
+- Snapshot tool observations keep a 48k article start instead of an 8k
+  tail, so a fetch-then-answer turn can write up without a default
+  `artifact_read`. Clip side is `RegisteredTool.presentation.observation_clip`
+  (`head` or `tail`, default `tail`): built-ins set it on register
+  (`core.http_get`, `core.http_get_browser`, `core.web_search`); MCP YAML
+  merges a service default with per-tool overrides (Playwright page reads
+  are head). CLI / exec / click stay on the 8k tail.
+  `MOTET_AGENTIC_SNAPSHOT_OBSERVATION_MAX_CHARS` overrides the head budget.
+
 ## [0.2.1] - 2026-09-08
 
 The snapshot after 0.2.0: workflow step waits use the same journaled re-entry

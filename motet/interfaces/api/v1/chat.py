@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-09-08
 
 Description:
     Chat API for the Motet distributed framework.
@@ -1009,6 +1009,19 @@ async def ws_chat(ws: WebSocket):
                             ws,
                             ev,
                             {"event": "usage", "data": _flat_stream_event_body(ev)},
+                        )
+                    elif ev_name == "error":
+                        data_obj = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                        await _ws_send_with_agent(
+                            ws,
+                            ev,
+                            {
+                                "event": "error",
+                                "error": ev.get("error")
+                                or data_obj.get("error")
+                                or data_obj.get("message")
+                                or "unknown error",
+                            },
                         )
             elif stream:
                 # Orchestrator is mandatory for streaming

@@ -45,6 +45,10 @@ When a media file is uploaded or produced by a tool, background commands run to 
  - **detail**: 2048px max side (high-res for text extraction, OCR tasks)
 - Stored as `DERIVED_IMAGE_THUMB`, `DERIVED_IMAGE_BASE`, `DERIVED_IMAGE_DETAIL` artifacts.
 - All derivations are generated eagerly on upload for simplicity and immediate availability.
+- The model-rendering boundary (`normalize_model_image_bytes`) also fits either
+  side to 4096px (`MODEL_VISION_MAX_SIDE`, DCI 4K width) when sending pixels to a provider,
+  so a tall tool screenshot cannot exceed vendor dimension limits (8000px).
+  Chat UI previews still use the original artifact.
 
 **Office Embedded Images** (`derive_office_embedded_images`):
 - Extracts embedded image payloads from DOCX and PPTX OOXML packages.

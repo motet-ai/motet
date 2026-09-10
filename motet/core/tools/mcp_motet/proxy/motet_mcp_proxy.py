@@ -1,17 +1,18 @@
 """
 Motet - Motet MCP Proxy
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-09-08
 
 Description:
     Main Motet MCP proxy component for the Motet distributed framework.
     Bridges Motet Streams and MCP server stdio communication, translating
-    Motet Stream messages to JSON-RPC over stdio. Includes comprehensive
-    protocol translation, connection management, and error handling.
+    Motet Stream messages to JSON-RPC over stdio. Stdio responses are
+    NDJSON; stdout is read in chunks (not StreamReader.readline) so a
+    multi-megabyte screenshot line is not dropped by the 1 MiB line cap.
 
 Dependencies:
     - asyncio: Asynchronous communication and subprocess management
@@ -20,6 +21,7 @@ Dependencies:
     - structlog: Structured logging and observability
     - pydantic: Data validation and model definitions
     - MCP protocol and stream bridge
+    - ndjson_stdout: chunked NDJSON stdout (screenshot-sized JSON-RPC lines)
 
 Usage:
     from motet.core.tools.mcp_motet.proxy.motet_mcp_proxy import MotetMCPProxy
@@ -44,7 +46,9 @@ Notes:
     - Includes connection management and error handling
     - Supports tool execution and result processing
     - Integrates with Motet Streams and MCP protocol
-    - Includes comprehensive observability and logging
+    - Stdio stdout uses one NdjsonLineReader per pipe so handshake leftovers
+      stay available to the live loop, and image JSON-RPC lines can exceed
+      StreamReader.limit without a 30s client timeout
 """
 
 import asyncio
@@ -74,6 +78,7 @@ from motet.core.tools.mcp_motet.protocol import (
 )
 from motet.core.tools.mcp_motet.proxy.motet_mcp_stream_bridge import MotetMCPStreamBridge
 from motet.core.tools.mcp_motet.proxy.mcp_docker_stdio import DockerMCPAsyncProcess
+from motet.core.tools.mcp_motet.proxy.ndjson_stdout import NdjsonLineReader, NdjsonLineTooLong
 
 logger = structlog.get_logger(__name__)
 
@@ -292,6 +297,8 @@ class MotetMCPProxy:
         
         # MCP server process management (direct subprocess - Option 3.5)
         self.mcp_process: Optional[Union[asyncio.subprocess.Process, DockerMCPAsyncProcess]] = None
+        self._stdout_lines: Optional[NdjsonLineReader] = None
+        self._stdout_source: Any = None
         self.consumer_name = f"consumer-{self.proxy_id}"
         self.group_name = f"group-{config.server_id}-{self.instance_key}"
         
@@ -547,9 +554,10 @@ class MotetMCPProxy:
                 attempt = 0
                 response_data = None
                 
+                stdout_lines = self._stdout_ndjson(stdout_r)
                 while attempt < max_attempts:
                     response_line = await asyncio.wait_for(
-                        stdout_r.readline(),
+                        stdout_lines.readline(),
                         timeout=read_timeout,
                     )
                     
@@ -872,6 +880,13 @@ class MotetMCPProxy:
                         process_returncode=self.mcp_process.returncode if self.mcp_process else None,
                         exc_info=True)
     
+    def _stdout_ndjson(self, stdout: Any) -> NdjsonLineReader:
+        """One NDJSON reader per stdout pipe so handshake leftovers stay available."""
+        if self._stdout_lines is None or self._stdout_source is not stdout:
+            self._stdout_lines = NdjsonLineReader(stdout)
+            self._stdout_source = stdout
+        return self._stdout_lines
+
     async def _process_stdout(self) -> None:
         """Process stdout from MCP server and publish responses."""
         while self._running:
@@ -879,9 +894,9 @@ class MotetMCPProxy:
                 if not self.mcp_process or not self.mcp_process.stdout:
                     await asyncio.sleep(1)
                     continue
-                
-                # Read line from stdout (asyncio StreamReader)
-                line_bytes = await self.mcp_process.stdout.readline()
+                stdout_lines = self._stdout_ndjson(self.mcp_process.stdout)
+
+                line_bytes = await stdout_lines.readline()
                 
                 if not line_bytes:
                     # EOF: attach/process is gone. Do not spin — a tight continue
@@ -915,7 +930,16 @@ class MotetMCPProxy:
                 except json.JSONDecodeError:
                     # Not valid JSON, treat as diagnostic output
                     await self._publish_log("info", f"MCP server output: {line}")
-                    
+
+            except NdjsonLineTooLong as e:
+                self.stats.errors += 1
+                self.stats.last_error = str(e)
+                logger.error(
+                    "mcp_stdio_ndjson_line_too_long",
+                    proxy_id=self.proxy_id,
+                    size_bytes=e.size_bytes,
+                    max_line_bytes=e.max_line_bytes,
+                )
             except Exception as e:
                 self.stats.errors += 1
                 self.stats.last_error = str(e)

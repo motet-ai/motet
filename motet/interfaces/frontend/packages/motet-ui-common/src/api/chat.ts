@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-29
+ * Last Modified: 2026-09-08
  *
  * Description:
  *     Framework-agnostic protocol types and SSE event reducer for the
@@ -15,8 +15,10 @@
  *     The reducer handles all standard Motet SSE event types:
  *       token, thinking, usage, step, workflow_step, reasoning, reasoning_step,
  *       reasoning_meta, conversation_analyzed, turn, end, auth_required,
- *       error, tool_execution_started, tool_execution_completed,
- *       tool_execution_failed.
+ *       error, agentic_loop_error, tool_execution_started,
+ *       tool_execution_completed, tool_execution_failed.
+ *     Loop failures set status error and put the message on content so the
+ *     bubble shows them live. ``end`` with ``stop_reason=error`` does the same.
  *
  *     Budget-stop Continue (issue #188): ``end.stop_reason`` of
  *     ``max_iterations`` / ``max_model_calls`` is stored on message meta so
@@ -50,6 +52,20 @@ function withRunningCost(
 ): Record<string, unknown> {
   const costUsd = eventCostUsd(data);
   return costUsd != null ? { ...prev, costUsd } : prev;
+}
+
+/** Text from an SSE ``error`` frame (loop failure, provider 400, …). */
+function streamErrorText(data: unknown): string {
+  if (typeof data === "string" && data.trim()) return data.trim();
+  if (!data || typeof data !== "object") return "";
+  const row = data as { error?: unknown; message?: unknown };
+  if (typeof row.error === "string" && row.error.trim()) return row.error.trim();
+  if (row.error && typeof row.error === "object") {
+    const inner = (row.error as { message?: unknown }).message;
+    if (typeof inner === "string" && inner.trim()) return inner.trim();
+  }
+  if (typeof row.message === "string" && row.message.trim()) return row.message.trim();
+  return "";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -358,17 +374,31 @@ export function reduceChatEvent(
             data?.response ||
             ""
           : "";
-      const nextContent =
-        base.content && base.content.length > 0
+      const stopReason =
+        typeof data === "object" && typeof data?.stop_reason === "string"
+          ? data.stop_reason
+          : undefined;
+      const isError =
+        base.status === "error" ||
+        stopReason === "error" ||
+        Boolean(typeof data === "object" && data?.error);
+      const failureText = isError
+        ? String(endContent || base.content || streamErrorText(data) || "")
+        : "";
+      const nextContent = isError
+        ? failureText || String(base.content || "")
+        : base.content && base.content.length > 0
           ? base.content
           : String(endContent || "");
       const { aid, meta } = withAgentStream(base, data, (prev) => ({
         ...withRunningCost(prev, data),
-        contentText:
-          prev.contentText && prev.contentText.length > 0
+        contentText: isError
+          ? failureText || String(prev.contentText || "")
+          : prev.contentText && prev.contentText.length > 0
             ? prev.contentText
             : String(endContent || prev.contentText || ""),
         contentComplete: true,
+        ...(isError ? { error: data } : {}),
       }));
       // ADR-0113: surface assistant-generated media (e.g. images) carried on `end`.
       const endMedia =
@@ -377,16 +407,11 @@ export function reduceChatEvent(
               (m) => m && (m.artifact_id || m.url),
             )
           : undefined;
-      // Issue #188: surface budget/other stop_reason for Continue affordance.
-      const stopReason =
-        typeof data === "object" && typeof data?.stop_reason === "string"
-          ? data.stop_reason
-          : undefined;
       return {
         message: {
           ...base,
           content: nextContent,
-          status: event === "end" ? "success" : "updating",
+          status: isError ? "error" : event === "end" ? "success" : "updating",
           taskId: data?.task_id || base.taskId,
           media: endMedia && endMedia.length > 0 ? endMedia : base.media,
           meta: {
@@ -410,12 +435,24 @@ export function reduceChatEvent(
       };
     }
 
-    case "error": {
+    case "error":
+    case "agentic_loop_error": {
+      const text = streamErrorText(data);
       const { aid, meta } = withAgentStream(base, data, (prev) => ({
         ...prev,
         error: data,
+        contentText: text || prev.contentText,
+        contentComplete: true,
       }));
-      return { message: { ...base, status: "error", meta }, agentKey: aid };
+      return {
+        message: {
+          ...base,
+          content: text || base.content || "Turn failed",
+          status: "error",
+          meta,
+        },
+        agentKey: aid,
+      };
     }
 
     case "tool_execution_started": {

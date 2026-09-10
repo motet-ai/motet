@@ -177,7 +177,8 @@ implement:
 - MCP tool steps store an envelope at `{{step.result}}`. Unwrap with `core.transform` `mcp_text`; Playwright `browser_evaluate` reports also need `playwright_result` before `json_parse`. See `docs/developer_onboarding/11-workflow-system.md` (YAML structure).
 - Utility lookup also accepts unprefixed names where possible.
 - Built-in templates are registered during package import using `register_builtin_workflows(...)`.
-- `navigate_screenshot` declares discovery keywords (`browser`, `playwright`, `url`, …) so `core.tools_search` can surface the composed workflow instead of only the raw Playwright tools.
+- `navigate_screenshot` declares discovery keywords (`browser`, `playwright`, `url`, …) so `core.tools_search` can surface the composed workflow instead of only the raw Playwright tools. It sets `conversation_scope: run` so each run gets its own browser; two parallel captures do not share the parent chat tab.
+- `conversation_scope` on a workflow is `inherit` (caller) or `run` (one child for the execution; all steps share it). On a step it is `inherit` or `step` (a child per invocation).
 - Workflow YAML may declare `presentation` metadata for agentic-loop fast-path:
  - `user_facing: true` and `requires_llm: false` allow streaming workflow output directly to the user.
  - `passthrough_field` names the final-step field to stream (defaults to `output_field`).

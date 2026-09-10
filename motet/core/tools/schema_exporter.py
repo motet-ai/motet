@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Export tool registry entries as CanonicalToolSchema.
     Converts Pydantic tool schemas to JSON Schema for native function calling.
     Includes caching, semantic pre-filtering, and MCP service grouping.
+    ``presentation.drop_arguments`` is removed from exported properties.
 
     Provider JSON (OpenAI / Anthropic / Gemini) is adapter-owned. This module
     does not sanitize names or render provider wire formats.
@@ -53,6 +54,10 @@ import structlog
 
 from ..types import CanonicalToolSchema
 from ..registry import RegistryProtocol
+from .presentation import (
+    apply_drop_arguments_to_schema,
+    drop_arguments_from_presentation,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -272,8 +277,12 @@ class ToolSchemaExporter:
             if tool_audience == "prep_planner" and getattr(tool_info, "prep_manifest", None) is None:
                 continue
             
-            # Extract JSON Schema from Pydantic model
-            parameters_schema = self._extract_json_schema(tool_info.tool_schema)
+            parameters_schema = apply_drop_arguments_to_schema(
+                self._extract_json_schema(tool_info.tool_schema),
+                drop_arguments_from_presentation(
+                    getattr(tool_info, "presentation", None)
+                ),
+            )
             
             tools.append({
                 "name": tool_name,

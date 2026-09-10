@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-10
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Chat Completions API** (`/v1/chat/completions`)
@@ -146,7 +146,12 @@ def _finish_reason_to_stop_reason(finish_reason: str, *, has_tool_calls: bool) -
 def _supports_temperature(model_name: str) -> bool:
     """Return False for OpenAI models that reject temperature."""
     model = (model_name or "").lower()
-    return not (model.startswith("o1") or model.startswith("o3") or model.startswith("gpt-5"))
+    return not (
+        model.startswith("o1")
+        or model.startswith("o3")
+        or model.startswith("gpt-5")
+        or model.startswith("gpt-6")
+    )
 
 
 def _build_response_format(request: LLMRequest) -> Optional[Dict[str, Any]]:
@@ -406,7 +411,11 @@ class OpenAIChatCompletionsAdapter:
                             fallback=None,
                         )
                         if max_tokens is not None:
-                            if model_name and ("gpt-4.1" in model_name or "gpt-5" in model_name):
+                            if model_name and (
+                                "gpt-4.1" in model_name
+                                or "gpt-5" in model_name
+                                or "gpt-6" in model_name
+                            ):
                                 params["max_completion_tokens"] = max_tokens
                             else:
                                 params["max_tokens"] = max_tokens
@@ -423,9 +432,9 @@ class OpenAIChatCompletionsAdapter:
                                 model=model_name,
                                 mode=response_format.get("type"),
                             )
-                        # ADR-0064: Enable reasoning for gpt-5/o-series models.
+                        # ADR-0064: Enable reasoning for gpt-5/gpt-6/o-series models.
                         # Chat Completions rejects Motet ``max`` even on gpt-5.6
-                        # (Responses-only); always clamp to ``xhigh``.
+                        # and gpt-6-astra (Responses-only); always clamp to ``xhigh``.
                         if settings.get("enable_thinking"):
                             params["reasoning_effort"] = normalize_reasoning_effort(
                                 settings.get("reasoning_effort"),
@@ -593,7 +602,11 @@ class OpenAIChatCompletionsAdapter:
                     fallback=None,
                 )
                 if max_tokens is not None:
-                    if model_name and ("gpt-4.1" in model_name or "gpt-5" in model_name):
+                    if model_name and (
+                        "gpt-4.1" in model_name
+                        or "gpt-5" in model_name
+                        or "gpt-6" in model_name
+                    ):
                         stream_params["max_completion_tokens"] = max_tokens
                     else:
                         stream_params["max_tokens"] = max_tokens
@@ -612,9 +625,9 @@ class OpenAIChatCompletionsAdapter:
                         mode=response_format.get("type"),
                     )
 
-                # ADR-0064: Enable reasoning for gpt-5/o-series models (Chat Completions uses reasoning_effort).
+                # ADR-0064: Enable reasoning for gpt-5/gpt-6/o-series models (Chat Completions uses reasoning_effort).
                 # Chat Completions rejects Motet ``max`` even on gpt-5.6
-                # (Responses-only); always clamp to ``xhigh``.
+                # and gpt-6-astra (Responses-only); always clamp to ``xhigh``.
                 if settings.get("enable_thinking"):
                     stream_params["reasoning_effort"] = normalize_reasoning_effort(
                         settings.get("reasoning_effort"),

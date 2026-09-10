@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-08
 
 Description:
     Native Gemini adapter targeting the **generateContent** / **streamGenerateContent** API
@@ -221,7 +221,10 @@ def _image_parts_to_gemini(
             raw = bytes(payload)
 
         if raw:
-            out.append(types.Part.from_bytes(data=raw, mime_type=content_type))
+            from motet.core.media.image_processing import normalize_model_image_bytes
+
+            fitted, fitted_type = normalize_model_image_bytes(raw, content_type)
+            out.append(types.Part.from_bytes(data=fitted, mime_type=fitted_type))
     return out
 
 

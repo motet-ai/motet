@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-09-08
 
 Description:
     Verifies deterministic transcript sequence behavior and finalize storage path.
@@ -335,6 +335,51 @@ def test_store_turn_transcript_persists_tool_summaries(monkeypatch: pytest.Monke
         },
     ]
     assert "https://cnn.com" not in str(md.get("items"))
+
+
+def test_store_turn_transcript_persists_display_media(monkeypatch: pytest.MonkeyPatch) -> None:
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+
+    monkeypatch.setattr(transcript_service, "parse_and_dedupe_tool_invocation_memories", lambda *a, **k: [])
+    monkeypatch.setattr(
+        transcript_codec,
+        "serialize_transcript_items",
+        lambda items: [{"role": i.role, "content": i.content} for i in items],
+    )
+
+    result = transcript_storage.store_turn_transcript(
+        motet,
+        messages=[Message(role="user", content="screenshot news.google.com")],
+        assistant_response="Here is the homepage.",
+        agent_id="core.default",
+        transcript_sequence=11,
+        media=[
+            {
+                "type": "media",
+                "media_type": "image",
+                "mime_type": "image/png",
+                "artifact_id": "art-shot-1",
+                "data": "should-not-persist",
+            },
+            {"artifact_id": "art-shot-1", "mime_type": "image/png"},
+            {"mime_type": "image/png"},
+        ],
+    )
+
+    assert result["canonical_transcript_stored"] is True
+    rows = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)
+    md = rows[0].metadata
+    assert md.get("media") == [
+        {
+            "type": "media",
+            "media_type": "image",
+            "mime_type": "image/png",
+            "artifact_id": "art-shot-1",
+        },
+    ]
+    assert "should-not-persist" not in str(md)
 
 
 def test_store_turn_transcript_persists_priced_cost(monkeypatch: pytest.MonkeyPatch) -> None:

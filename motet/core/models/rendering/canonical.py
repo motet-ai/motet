@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-19
+Last Modified: 2026-09-08
 
 Description:
     Materializes Motet internal `Message.content_parts` into a canonical, provider-agnostic form
@@ -71,9 +71,30 @@ class CanonicalMultimodalRenderer(ProviderMessageRenderer):
                         if image_count > context.max_images:
                             raise ValueError(f"max_images exceeded (max_images={context.max_images})")
 
-                        # If already materialized, keep as-is (still enforce count/budgets best-effort).
+                        # Already materialized: still fit oversized pixels before
+                        # a provider request (tall screenshots, pre-baked base64).
                         if isinstance(part.base64_data, str) and part.base64_data:
-                            new_parts.append(part)
+                            try:
+                                raw = base64.b64decode(part.base64_data)
+                            except Exception:
+                                new_parts.append(part)
+                                continue
+                            fitted, mime_type = normalize_model_image_bytes(
+                                raw,
+                                part.mime_type or "image/png",
+                            )
+                            if len(fitted) > context.max_image_bytes:
+                                raise ValueError(
+                                    f"Image artifact exceeds max_image_bytes ({len(fitted)} > {context.max_image_bytes})"
+                                )
+                            new_parts.append(
+                                part.model_copy(
+                                    update={
+                                        "base64_data": base64.b64encode(fitted).decode("ascii"),
+                                        "mime_type": mime_type,
+                                    }
+                                )
+                            )
                             continue
 
                         if not part.artifact_id:

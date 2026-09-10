@@ -138,6 +138,7 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
         extract_response_text,
         extract_thinking_text,
         extract_tool_summaries,
+        extract_generated_media,
         extract_spawn_children,
         extract_turn_cost,
     )
@@ -191,6 +192,7 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
             update_memory=False,
             thinking_text=extract_thinking_text(loop_result),
             tool_summaries=extract_tool_summaries(loop_result),
+            media=extract_generated_media(loop_result, assistant_response),
             cost_usd=extract_turn_cost(loop_result),
             spawn_children=extract_spawn_children(loop_result),
         )
@@ -231,6 +233,7 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
             update_memory=True,
             thinking_text=extract_thinking_text(loop_result),
             tool_summaries=extract_tool_summaries(loop_result),
+            media=extract_generated_media(loop_result, final_response),
             cost_usd=extract_turn_cost(loop_result),
             spawn_children=extract_spawn_children(loop_result),
         )
@@ -386,6 +389,7 @@ def _finalize_resume(
     update_memory: bool,
     thinking_text: Optional[str] = None,
     tool_summaries: Optional[List[Any]] = None,
+    media: Optional[List[Any]] = None,
     cost_usd: Optional[float] = None,
     spawn_children: Optional[List[Any]] = None,
 ) -> None:
@@ -436,6 +440,7 @@ def _finalize_resume(
                 root_agent_id=finalize_root_agent_id,
                 thinking_text=thinking_text,
                 tool_summaries=tool_summaries,
+                media=media,
                 cost_usd=cost_usd,
                 spawn_children=spawn_children,
             ),

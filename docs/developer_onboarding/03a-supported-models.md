@@ -38,7 +38,7 @@ Ids below are **registry keys** — the `name` you pass as `model_name`, and the
 
 | Provider | Flagship registry keys | What they are good for |
 |---|---|---|
-| OpenAI | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-4o`, `gpt-4o-mini`, `o3` | Current GPT-5.6 family (Sol / Terra / Luna; `gpt-5.6` is Sol), general GPT-4o, and o-series reasoning. Tools, vision, and `openai.web_search` on the chat models. |
+| OpenAI | `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-4o`, `gpt-4o-mini`, `o3` | Current GPT-6 Astra flagship, GPT-5.6 family (Sol / Terra / Luna; `gpt-5.6` is Sol), general GPT-4o, and o-series reasoning. Tools, vision, and `openai.web_search` on the chat models. |
 | Anthropic | `claude-fable-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-4-5-20251001` | Long-horizon, flagship, balanced, and fast. Tools, vision, thinking, and `anthropic.web_search`. |
 | Gemini | `gemini-3.1-pro-preview`, `gemini-3-flash-preview`, `gemini-2.5-pro`, `gemini-2.5-flash` | Gemini 3.x previews plus the 2.5 line. Tools and vision; thought signatures on Gemini 3+ tool rounds. |
 | xAI | `grok-4.6`, `grok-4.5` | Grok with tools, vision, thinking, and `xai.web_search`. |
@@ -128,4 +128,4 @@ Routing order is request override, then the tenant **ModelProfile**, then the Mo
 
 ---
 
-**Last Updated**: 2026-08-26
+**Last Updated**: 2026-09-10

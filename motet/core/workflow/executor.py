@@ -14,6 +14,8 @@ Description:
     resume, and persist progress across workers (issue #149 / #189).
     Durable runs push ``workflow_run_id`` onto ``cancel_scopes``
     so nested commands honor workflow cancel via the shared control key.
+    ``conversation_scope=run`` mints one child conversation for the run
+    so stateful MCP (Playwright) does not share the parent chat browser.
 
     Orchestrates topological levels via ``execute_workflow``; step dispatch
     lives in ``executor_steps.WorkflowStepsMixin``, enter-pause in
@@ -102,6 +104,7 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
         # Propagate workflow model identity into MotetContext metadata so nested
         # tool_execution / core.web_search can use the LLM-native search path.
         self._stamp_model_metadata_from_context(workflow, motet)
+        self._ensure_run_isolated_conversation(workflow, motet)
 
         done = set(completed_step_ids or [])
         results: Dict[str, Any] = dict(step_results or {})

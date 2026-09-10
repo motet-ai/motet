@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-08
 
 Description:
     Starts long-lived MCP servers as Docker containers with JSON-RPC over
@@ -28,8 +28,10 @@ Notes:
       (e.g. ``host.docker.internal:host-gateway``).
     - Sets Docker ``Entrypoint`` to the MCP argv and ``Cmd`` to ```` so images with a
       worker ``ENTRYPOINT`` (e.g. ``/entrypoint.sh``) still run the MCP binary directly.
-    - ``asyncio.StreamReader`` limits match ``MotetMCPProxy`` subprocess limits so large
-      single-line JSON-RPC (OpenAPI tool catalogs) does not hit the default 64KiB cap.
+    - ``asyncio.StreamReader`` limits match ``MotetMCPProxy`` subprocess limits
+      (flow control / pause). Stdio JSON-RPC lines are framed by
+      ``NdjsonLineReader`` in the proxy, not ``readline()``, so a Playwright
+      screenshot line can exceed the 1 MiB StreamReader cap.
     - Attach socket uses a short timeout so a dead peer cannot block ``sendall`` on
       the manager event loop.
 """

@@ -62,7 +62,7 @@ services:
     args: []
     env:
       # Headless + image-responses are CLI flags in start-playwright-mcp.sh.
-      # Desktop Chrome UA/viewport come from /etc/playwright-mcp/config.json
+      # Desktop Chrome UA/viewport/DPR come from /etc/playwright-mcp/config.json
       # (baked into the image; override via args: ["--config", "..."] if needed).
       PLAYWRIGHT_BROWSERS_PATH: "/ms-playwright"
     
@@ -73,6 +73,25 @@ services:
     lifecycle_duration: "conversation"
     shared_state_allowed: false
     # Conversation-scoped; created on demand. Do not replica-scale.
+
+    # Loop clip: page reads keep the article start. Click / type / wait /
+    # stay on the default tail — do not set a service-wide head.
+    # Screenshot is still a tail clip (short text) but the image itself
+    # attaches as a vision sidecar (observation_media=image).
+    presentation:
+      default:
+        observation_clip: tail
+      tools:
+        browser_snapshot:
+          observation_clip: head
+        browser_navigate:
+          observation_clip: head
+        browser_evaluate:
+          observation_clip: head
+        browser_take_screenshot:
+          observation_media: image
+          # Playwright skips in-band image content when filename is set.
+          drop_arguments: [filename]
     
     # Health and monitoring
     health_check_interval: 10
