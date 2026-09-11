@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-09-11
+
+The snapshot after 0.2.2: DeepSeek-V4.1-Flash and the live Kimi catalog
+(K2.6 / K2.7 / K3 reasoning), plus `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`
+aliases so Chat Explorer sees those models as keyed. HTTP `/api/v1` is
+unchanged.
+
+### Added
+- DeepSeek-V4.1-Flash (`deepseek-v4.1-flash`, wire `deepseek-flash`) with a
+  floating `deepseek-flash` alias. Off-peak pricing, vision, and MIT
+  provenance are refreshed; V4 ids stay as compatibility entries so cost
+  estimates track Flash after the Pro cutover.
+- Moonshot Kimi K2.6 (`kimi-k2.6`) and K2.7 Code Highspeed
+  (`kimi-k2.7-code-highspeed`). The adapter treats K2.6 thinking as
+  toggleable, K2.7 thinking as always-on, and K3 `reasoning_effort` as
+  `low|high|max`. Formula web search stays unregistered.
+
+### Fixed
+- OpenAI and Anthropic accept unprefixed `OPENAI_API_KEY` and
+  `ANTHROPIC_API_KEY` the same way Gemini, xAI, and Moonshot already alias
+  vendor env names. AWS and local `.env` files set those names, so Chat
+  Explorer listed those models as unkeyed.
+- Moonshot registry matches the live Kimi catalog: dead K2.5 / K2 preview
+  specs that now 404 are retired.
+
 ## [0.2.2] - 2026-09-10
 
 The snapshot after 0.2.1: tool-produced images persist as artifacts and

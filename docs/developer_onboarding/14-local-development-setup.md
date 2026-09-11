@@ -86,7 +86,7 @@ MOTET_MODEL_NAME=gpt-4o-mini
 OPENAI_API_KEY=your-openai-key-here
 # Optional: Moonshot / Kimi K3 when selected in the UI
 # MOTET_MOONSHOT_API_KEY=your-moonshot-key-here
-# Optional: DeepSeek V4 (deepseek-v4-flash / deepseek-v4-pro)
+# Optional: DeepSeek V4.1 Flash (deepseek-v4.1-flash / deepseek-flash; also deepseek-v4-flash / deepseek-v4-pro)
 # MOTET_DEEPSEEK_API_KEY=your-deepseek-key-here
 # Optional: Meta Muse Spark (muse-spark-1.2)
 # MOTET_META_API_KEY=your-meta-model-api-key-here

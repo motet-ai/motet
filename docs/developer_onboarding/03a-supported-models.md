@@ -20,8 +20,8 @@ Seven hosted APIs, plus llama.cpp on your workers, plus a mock for tests:
 
 | Provider | Registry id | Credential | Notes |
 |---|---|---|---|
-| OpenAI | `openai` | `MOTET_OPENAI_API_KEY` | Responses by default; Chat Completions fallback on many chat models. Image-generation models are registered separately. |
-| Anthropic | `anthropic` | `MOTET_ANTHROPIC_API_KEY` | Messages API. Account availability varies; some ids are date-stamped. |
+| OpenAI | `openai` | `MOTET_OPENAI_API_KEY` (or `OPENAI_API_KEY`) | Responses by default; Chat Completions fallback on many chat models. Image-generation models are registered separately. |
+| Anthropic | `anthropic` | `MOTET_ANTHROPIC_API_KEY` (or `ANTHROPIC_API_KEY`) | Messages API. Account availability varies; some ids are date-stamped. |
 | Google Gemini | `gemini` | `MOTET_GEMINI_API_KEY` (or `GEMINI_API_KEY` / `GOOGLE_API_KEY`) | Native `generateContent`. Preview ids change when Google promotes a model. |
 | xAI | `xai` | `MOTET_XAI_API_KEY` | Grok via Responses. |
 | Meta | `meta` | `MOTET_META_API_KEY` | Muse Spark via Responses. |
@@ -43,12 +43,12 @@ Ids below are **registry keys** — the `name` you pass as `model_name`, and the
 | Gemini | `gemini-3.1-pro-preview`, `gemini-3-flash-preview`, `gemini-2.5-pro`, `gemini-2.5-flash` | Gemini 3.x previews plus the 2.5 line. Tools and vision; thought signatures on Gemini 3+ tool rounds. |
 | xAI | `grok-4.6`, `grok-4.5` | Grok with tools, vision, thinking, and `xai.web_search`. |
 | Meta | `muse-spark-1.2`, `muse-spark-1.1` | Muse Spark with tools, vision, thinking, and `meta.web_search`. |
-| DeepSeek | `deepseek-v4-pro`, `deepseek-v4-flash` | V4 reasoning with tools and `deepseek.web_search`. |
-| Moonshot | `kimi-k3`, `kimi-k2.5`, `kimi-k2.7-code` | Kimi K3 (vision, always-on thinking) and K2.x. K2 models expose `moonshot.web_search`; K3 does not yet — use `core.web_search` or MCP. |
+| DeepSeek | `deepseek-v4.1-flash`, `deepseek-flash`, `deepseek-v4-pro`, `deepseek-v4-flash` | Pinned V4.1 Flash (`deepseek-v4.1-flash`; wire id `deepseek-flash`) with tools, vision, and `deepseek.web_search`. `deepseek-flash` is the floating current-Flash alias. Legacy V4 ids remain for compatibility. |
+| Moonshot | `kimi-k3`, `kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, `kimi-k2.6` | Kimi K3 (vision, always-on thinking via `reasoning_effort`), K2.7 Code (+ highspeed; always-on thinking), and K2.6 (vision, toggleable thinking). Formula `moonshot.web_search` is not registered while Moonshot updates it — use `core.web_search` or MCP. |
 
-Also registered, not listed above: GPT-5.x minors and GPT-4.1, Claude 4.x snapshots, Gemini 2.5 Flash-Lite / 3.1 Flash-Lite, remaining Kimi K2 ids, and OpenAI image models (`gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, `dall-e-3`). Image models generate images; they are not the agent chat loop.
+Also registered, not listed above: GPT-5.x minors and GPT-4.1, Claude 4.x snapshots, Gemini 2.5 Flash-Lite / 3.1 Flash-Lite, and OpenAI image models (`gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, `dall-e-3`). Image models generate images; they are not the agent chat loop.
 
-Gemini and Kimi K3 have no provider-native search builtin in the registry. Use [Motet’s `core.web_search`](./21-tool-ecosystem.md) or an MCP server.
+Gemini and Kimi have no provider-native search builtin in the registry. Use [Motet’s `core.web_search`](./21-tool-ecosystem.md) or an MCP server.
 
 ## Local models
 

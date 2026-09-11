@@ -59,7 +59,7 @@ def test_default_live_cases_prefer_newest_month_then_cheapest() -> None:
     assert cases["anthropic"] == "claude-opus-5"  # newest month (July 2026)
     assert cases["gemini"] == "gemini-3.1-flash-lite-preview"
     assert cases["moonshot"] == "kimi-k3"
-    assert cases["deepseek"] == "deepseek-v4-flash"  # same month as pro, cheaper
+    assert cases["deepseek"] == "deepseek-flash"
     assert cases["xai"] == "grok-4.6"
     assert cases["meta"] == "muse-spark-1.2"
 
@@ -68,3 +68,4 @@ def test_alias_keys_not_selected_as_live_canary() -> None:
     cases = dict(default_live_cases())
     assert cases["anthropic"] != "claude-opus-4.8"
     assert not cases["openai"].endswith("-chat")
+    assert cases["deepseek"] != "deepseek-v4.1-flash"  # pinned key; wire differs

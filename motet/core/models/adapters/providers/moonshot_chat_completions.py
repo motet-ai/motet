@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-11
 
 Description:
     Moonshot/Kimi provider adapter that extends the OpenAI Chat Completions adapter
@@ -16,16 +16,19 @@ Description:
 
     - reasoning_content: Required on assistant tool-call messages when thinking mode is enabled
     (K2.x and K3). Multi-turn tool loops must replay the full assistant message.
-    - $web_search: Moonshot's builtin web search tool uses $ prefix on wire (K2.x)
-    - temperature: Kimi K2.5 requires temperature=1.0 (thinking enabled) or 0.6 (thinking disabled)
-    - thinking mode (K2.5): Controlled by request.model_settings.enable_thinking (chat UI toggle).
-    Only the builtin $web_search tool is incompatible with K2.5 thinking (Moonshot docs);
+    - $web_search: Moonshot's builtin web search tool uses $ prefix on wire when advertised
+    - temperature: K2.6 requires temperature=1.0 (thinking enabled) or 0.6 (thinking disabled);
+    K2.7 Code / Highspeed fix temperature at 1.0 (always thinking)
+    - thinking mode (K2.6): Controlled by request.model_settings.enable_thinking (chat UI toggle).
+    Only the builtin $web_search tool is incompatible with K2.6 thinking (Moonshot docs);
     other tools can use thinking when enable_thinking is True. When $web_search is in the
-    tool list, thinking is forced off for kimi-k2.5. Without tools (or with non-web_search
+    tool list, thinking is forced off for kimi-k2.6. Without tools (or with non-web_search
     tools), enable_thinking=True requests thinking (enabled + temperature=1.0);
     enable_thinking=False requests thinking disabled (extra_body + temperature=0.6).
     ThinkingEvent is only emitted when enable_thinking is True.
-    - Kimi K3: Always-on thinking via top-level reasoning_effort (currently only "max").
+    - Kimi K2.7 Code / Highspeed: Always-on thinking (API rejects thinking disabled). Omit
+    sampling overrides; send thinking enabled + temperature=1.0. ThinkingEvent always emitted.
+    - Kimi K3: Always-on thinking via top-level reasoning_effort (low|high|max; default max).
     Do not send the K2.x thinking{} block. Sampling params are fixed by the API — omit them.
     Prefer max_completion_tokens. ThinkingEvent is always emitted when reasoning streams.
 
@@ -231,7 +234,7 @@ def _tools_include_web_search(moonshot_tools: List[Dict[str, Any]]) -> bool:
 
 def _build_kimi_thinking_params(enable_thinking: bool, web_search_in_use: bool) -> Dict[str, Any]:
     """
-    Return extra_body and temperature for kimi-k2.5 thinking mode (Moonshot docs).
+    Return extra_body and temperature for K2.6-style toggleable thinking (Moonshot docs).
 
     $web_search is incompatible with thinking; all other tool combinations respect the
     enable_thinking flag. When thinking is off (or forced off by web_search), temperature
@@ -247,9 +250,26 @@ def _is_kimi_k3(model_name: str) -> bool:
     return (model_name or "").strip().lower() == "kimi-k3"
 
 
-def _is_kimi_k25(model_name: str) -> bool:
-    """True for Kimi K2.5 (toggleable thinking{} + temperature constraints)."""
-    return (model_name or "").strip().lower() == "kimi-k2.5"
+def _is_kimi_k26(model_name: str) -> bool:
+    """True for Kimi K2.6 (toggleable thinking{} + temperature constraints)."""
+    return (model_name or "").strip().lower() == "kimi-k2.6"
+
+
+def _is_kimi_k27_code(model_name: str) -> bool:
+    """True for Kimi K2.7 Code / Highspeed (always-on thinking{}; cannot disable)."""
+    name = (model_name or "").strip().lower()
+    return name in {"kimi-k2.7-code", "kimi-k2.7-code-highspeed"}
+
+
+def _map_kimi_k3_reasoning_effort(raw: Any) -> str:
+    """Map canonical effort onto K3's supported rungs (low|high|max)."""
+    effort = str(raw or "max").lower().strip()
+    if effort in {"low", "high", "max"}:
+        return effort
+    if effort in {"medium", "xhigh"}:
+        # Clamp to nearest supported rung at or below the request.
+        return "low" if effort == "medium" else "high"
+    return "max"
 
 
 def _apply_moonshot_generation_params(
@@ -274,7 +294,7 @@ def _apply_moonshot_generation_params(
     from ...output_limits import resolve_max_output_tokens
 
     if _is_kimi_k3(model_name):
-        # K3: always-on thinking via top-level reasoning_effort (only "max" today).
+        # K3: always-on thinking via top-level reasoning_effort (low|high|max).
         # Do not send K2.x thinking{} or fixed sampling overrides (API rejects / ignores).
         # Prefer max_completion_tokens (wire key) when both request keys are set.
         max_out = None
@@ -295,8 +315,9 @@ def _apply_moonshot_generation_params(
             )
         if max_out is not None:
             params["max_completion_tokens"] = max_out
-        effort = str(settings.get("reasoning_effort") or "max").lower().strip()
-        params["reasoning_effort"] = effort if effort == "max" else "max"
+        params["reasoning_effort"] = _map_kimi_k3_reasoning_effort(
+            settings.get("reasoning_effort")
+        )
         return True
 
     max_tokens = resolve_max_output_tokens(
@@ -308,7 +329,13 @@ def _apply_moonshot_generation_params(
     if max_tokens is not None:
         params["max_tokens"] = max_tokens
 
-    if _is_kimi_k25(model_name):
+    if _is_kimi_k27_code(model_name):
+        # Always-on thinking; API errors if thinking is disabled. Sampling is fixed.
+        params["extra_body"] = {"thinking": {"type": "enabled"}}
+        params["temperature"] = 1.0
+        return True
+
+    if _is_kimi_k26(model_name):
         params.update(_build_kimi_thinking_params(enable_thinking, web_search_in_use))
         if web_search_in_use:
             logger.info(
@@ -317,6 +344,7 @@ def _apply_moonshot_generation_params(
                 reason="web_search_in_use",
                 temperature=0.6,
             )
+            return False
         return enable_thinking
 
     temp = settings.get("temperature")

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-09-11
 
 Description:
     Core type definitions for the Motet distributed framework.
@@ -274,7 +274,7 @@ class FallbackPolicy(str, Enum):
 #   xai        low|medium|high|xhigh       (no max)
 #   meta       minimal|low|medium|high|xhigh  (no none/max; thinking-off → minimal)
 #   deepseek   high|max                    (low/medium collapse up to high)
-#   moonshot   max only on K3
+#   moonshot   low|high|max on K3 (medium→low, xhigh→high)
 ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
 REASONING_EFFORT_LADDER: Tuple[ReasoningEffort, ...] = ("low", "medium", "high", "xhigh", "max")

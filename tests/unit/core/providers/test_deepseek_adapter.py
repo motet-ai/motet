@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-11
 
 Description:
-    Unit tests for DeepSeek V4 ModelSpec registration, adapter registration,
-    credential normalization, thinking/reasoning_effort params, and
-    reasoning_content replay on assistant tool-call messages.
+    Unit tests for DeepSeek-V4.1-Flash ModelSpec registration, adapter
+    registration, credential normalization, thinking/reasoning_effort params,
+    and reasoning_content replay on assistant tool-call messages.
 
 Dependencies:
     - pytest: Test framework
@@ -89,13 +89,15 @@ def test_normalize_credentials_deepseek_env_base_url(monkeypatch) -> None:
     assert out["api_key"] == "k"
 
 
-def test_deepseek_v4_flash_model_spec() -> None:
-    spec = get_model_spec("deepseek", "deepseek-v4-flash")
+def test_deepseek_v41_flash_model_spec() -> None:
+    """Pinned Motet generation key; wire id is floating deepseek-flash."""
+    spec = get_model_spec("deepseek", "deepseek-v4.1-flash")
     assert spec is not None
     assert spec.provider == "deepseek"
+    assert spec.name == "deepseek-flash"
     assert CAP_TOOL_USE in spec.capabilities
     assert CAP_REASONING in spec.capabilities
-    assert CAP_VISION not in spec.capabilities
+    assert CAP_VISION in spec.capabilities
     assert spec.default_adapter == "responses"
     assert spec.supported_adapters == ["responses", "chat_completions"]
     assert spec.fallback_adapters == ["chat_completions"]
@@ -103,23 +105,77 @@ def test_deepseek_v4_flash_model_spec() -> None:
     assert spec.base_url == "https://api.deepseek.com"
     assert spec.max_output_tokens == 384000
     assert spec.pricing is not None
-    assert spec.pricing.input_per_1k == Decimal("0.00014")
-    assert spec.pricing.output_per_1k == Decimal("0.00028")
+    assert spec.pricing.input_per_1k == Decimal("0.00015")
+    assert spec.pricing.output_per_1k == Decimal("0.0006")
+    assert spec.pricing.cache_read_discount_pct == Decimal("98.0")
     assert spec.provenance is not None
     assert spec.provenance.origin == "cn"
+    assert spec.provenance.open_weights is True
+    assert spec.provenance.license == "MIT"
+
+
+def test_deepseek_flash_model_spec() -> None:
+    """Floating current-Flash alias (key == wire name)."""
+    spec = get_model_spec("deepseek", "deepseek-flash")
+    assert spec is not None
+    assert spec.provider == "deepseek"
+    assert spec.name == "deepseek-flash"
+    assert CAP_TOOL_USE in spec.capabilities
+    assert CAP_REASONING in spec.capabilities
+    assert CAP_VISION in spec.capabilities
+    assert spec.default_adapter == "responses"
+    assert spec.supported_adapters == ["responses", "chat_completions"]
+    assert spec.fallback_adapters == ["chat_completions"]
+    assert spec.supported_builtin_tools == ["deepseek.web_search"]
+    assert spec.base_url == "https://api.deepseek.com"
+    assert spec.max_output_tokens == 384000
+    assert spec.pricing is not None
+    assert spec.pricing.input_per_1k == Decimal("0.00015")
+    assert spec.pricing.output_per_1k == Decimal("0.0006")
+    assert spec.pricing.cache_read_discount_pct == Decimal("98.0")
+    assert spec.provenance is not None
+    assert spec.provenance.origin == "cn"
+    assert spec.provenance.open_weights is True
+    assert spec.provenance.license == "MIT"
+
+
+def test_deepseek_v4_flash_model_spec() -> None:
+    """Retired V4 Flash id is a wire alias to deepseek-flash."""
+    spec = get_model_spec("deepseek", "deepseek-v4-flash")
+    assert spec is not None
+    assert spec.provider == "deepseek"
+    assert spec.name == "deepseek-flash"
+    assert CAP_TOOL_USE in spec.capabilities
+    assert CAP_REASONING in spec.capabilities
+    assert CAP_VISION in spec.capabilities
+    assert spec.default_adapter == "responses"
+    assert spec.supported_adapters == ["responses", "chat_completions"]
+    assert spec.fallback_adapters == ["chat_completions"]
+    assert spec.supported_builtin_tools == ["deepseek.web_search"]
+    assert spec.base_url == "https://api.deepseek.com"
+    assert spec.max_output_tokens == 384000
+    assert spec.pricing is not None
+    assert spec.pricing.input_per_1k == Decimal("0.00015")
+    assert spec.pricing.output_per_1k == Decimal("0.0006")
+    assert spec.provenance is not None
+    assert spec.provenance.origin == "cn"
+    assert spec.provenance.open_weights is True
 
 
 def test_deepseek_v4_pro_model_spec() -> None:
     spec = get_model_spec("deepseek", "deepseek-v4-pro")
     assert spec is not None
+    assert spec.name == "deepseek-v4-pro"
     assert CAP_TOOL_USE in spec.capabilities
     assert CAP_REASONING in spec.capabilities
+    assert CAP_VISION in spec.capabilities
     assert spec.default_adapter == "responses"
     assert spec.supported_adapters == ["responses", "chat_completions"]
     assert spec.supported_builtin_tools == ["deepseek.web_search"]
     assert spec.pricing is not None
-    assert spec.pricing.input_per_1k == Decimal("0.000435")
-    assert spec.pricing.output_per_1k == Decimal("0.00087")
+    assert spec.pricing.input_per_1k == Decimal("0.00015")
+    assert spec.pricing.output_per_1k == Decimal("0.0006")
+    assert spec.pricing.cache_read_discount_pct == Decimal("98.0")
 
 
 def test_deepseek_adapter_capabilities() -> None:
@@ -128,11 +184,11 @@ def test_deepseek_adapter_capabilities() -> None:
         adapter_name="chat_completions",
         credentials={"api_key": "k"},
     )
-    caps = adapter.capabilities(model="deepseek-v4-pro")
+    caps = adapter.capabilities(model="deepseek-v4.1-flash")
     assert caps.supports_tools is True
     assert caps.supports_parallel_tool_calls is True
     assert caps.supports_reasoning is True
-    assert caps.supports_vision is False
+    assert caps.supports_vision is True
     assert caps.provider_metadata.get("adapter") == "deepseek_chat_completions"
 
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-09-10
 
 Description:
     Configuration management system for the Motet distributed framework.
@@ -27,7 +27,8 @@ Usage:
     model_name = config.default_model
 
 Notes:
-    - Supports environment variable configuration
+    - Provider API keys accept MOTET_<PROVIDER>_API_KEY and the vendor-standard
+      unprefixed name (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, …)
     - Includes validation and type checking
     - Provides default values and overrides
     - Integrates with distributed architecture
@@ -175,9 +176,14 @@ class Config(BaseSettings):
     otel_exporter: str = "otlp"  # otlp|memory
     otel_otlp_endpoint: Optional[str] = None
 
-    # Reserved for future providers
-    openai_api_key: Optional[str] = None
-    anthropic_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("MOTET_OPENAI_API_KEY", "OPENAI_API_KEY"),
+    )
+    anthropic_api_key: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("MOTET_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+    )
     moonshot_api_key: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("MOTET_MOONSHOT_API_KEY", "MOONSHOT_API_KEY"),

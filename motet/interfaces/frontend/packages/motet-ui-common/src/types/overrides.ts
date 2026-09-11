@@ -39,6 +39,6 @@ export type Overrides = {
   model_profile_name?: string;
   /** Enable extended thinking/reasoning (provider summaries) for capable models (e.g. o-series, gpt-5) */
   enable_thinking?: boolean;
-  /** Reasoning effort when enable_thinking is true: low, medium, high, xhigh, or max (Kimi K3) */
+  /** Reasoning effort when enable_thinking is true: low, medium, high, xhigh, or max (Kimi K3: low|high|max) */
   reasoning_effort?: ReasoningEffort;
 };

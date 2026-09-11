@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-09-11
 
 Description:
     Opt-in live API suite that exercises Motet adapters against real provider
@@ -148,8 +148,10 @@ def _always_on_thinking(case: LiveAdapterCase) -> bool:
         return True
     if case.provider == "meta":
         return True
-    if case.provider == "moonshot" and case.model.lower() == "kimi-k3":
-        return True
+    if case.provider == "moonshot":
+        name = case.model.lower()
+        # K3 and K2.7 Code(+highspeed) reject thinking-off; K2.6 is toggleable.
+        return name == "kimi-k3" or name.startswith("kimi-k2.7-code")
     return False
 
 
@@ -159,9 +161,12 @@ def _base_settings(case: LiveAdapterCase, **extra: Any) -> dict[str, Any]:
     settings: dict[str, Any] = {
         "provider": case.provider,
         "model_name": _api_model_name(case),
-        "temperature": 0.0,
         "max_tokens": default_max,
     }
+    # Moonshot K2.6/K2.7 fix temperature by thinking mode; K3 omits sampling.
+    # A generic 0.0 here would 400 those hosts.
+    if case.provider != "moonshot":
+        settings["temperature"] = 0.0
     settings.update(extra)
     return settings
 

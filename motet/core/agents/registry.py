@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-09-11
 
 Description:
     Agent configuration registry. Lookup from fully-qualified agent_id
@@ -302,7 +302,7 @@ class AgentConfig(BaseModel):
         description=(
             "Reasoning effort when enable_thinking is True. Adapters clamp to what each "
             "provider supports (e.g. OpenAI 'max' on gpt-5.6 and gpt-6-astra Responses; "
-            "xAI has no 'max'). Use 'max' for Kimi K3."
+            "xAI has no 'max'). Kimi K3 accepts low|high|max."
         ),
     )
     conversation_id_prefix: Optional[str] = Field(

@@ -19,11 +19,11 @@ MOTET_MODEL_RETRY_BACKOFF_SECONDS=0.5        # Retry backoff
 # Provider-Specific
 MOTET_OPENAI_MODEL_NAME=gpt-4o-mini
 MOTET_ANTHROPIC_MODEL_NAME=claude-3-5-sonnet-latest
-MOTET_OPENAI_API_KEY=your-openai-key
-MOTET_ANTHROPIC_API_KEY=your-anthropic-key
+MOTET_OPENAI_API_KEY=your-openai-key         # or OPENAI_API_KEY
+MOTET_ANTHROPIC_API_KEY=your-anthropic-key   # or ANTHROPIC_API_KEY
 MOTET_GEMINI_API_KEY=your-gemini-key         # or GEMINI_API_KEY / GOOGLE_API_KEY
 MOTET_MOONSHOT_API_KEY=your-moonshot-key     # or MOONSHOT_API_KEY (when using moonshot/kimi-k3)
-MOTET_DEEPSEEK_API_KEY=your-deepseek-key     # or DEEPSEEK_API_KEY (deepseek-v4-flash / deepseek-v4-pro)
+MOTET_DEEPSEEK_API_KEY=your-deepseek-key     # or DEEPSEEK_API_KEY (deepseek-v4.1-flash / deepseek-flash; also deepseek-v4-flash / deepseek-v4-pro)
 MOTET_XAI_API_KEY=your-xai-key               # or XAI_API_KEY
 MOTET_META_API_KEY=your-meta-key             # or MODEL_API_KEY / META_API_KEY (muse-spark-1.2)
 
@@ -32,7 +32,7 @@ MOTET_META_API_KEY=your-meta-key             # or MODEL_API_KEY / META_API_KEY (
 # MOTET_LIVE_ADAPTER_MATRIX=1
 # MOTET_LIVE_ADAPTER_CASES=deepseek:deepseek-v4-pro,openai:gpt-5.5
 
-# Reasoning (Kimi K3 always thinks when selected; effort currently only max)
+# Reasoning (Kimi K3 always thinks when selected; effort low|high|max)
 MOTET_ENABLE_THINKING=false
 MOTET_REASONING_EFFORT=medium                # low|medium|high|xhigh|max
 MOTET_TOKEN_BUDGET=5000                      # Token budget
@@ -348,7 +348,7 @@ MOTET_DEBUG_MODE=false                      # Enable debug mode
 
 # Convenience images (compose / motet-cli local up)
 MOTET_IMAGE_REGISTRY=ghcr.io/motet-ai       # Registry prefix for Motet-bearing images
-MOTET_IMAGE_TAG=v0.2.2                      # Product version tag; `local up` pulls, `--build` rebuilds
+MOTET_IMAGE_TAG=v0.2.3                      # Product version tag; `local up` pulls, `--build` rebuilds
 ```
 
 ### Circuit Breakers

@@ -86,7 +86,7 @@ def test_moonshot_response_format_none_for_text_or_missing() -> None:
 
 def test_moonshot_advertises_structured_output() -> None:
     adapter = moon.MoonshotChatCompletionsAdapter(provider="moonshot", adapter_name="chat_completions")
-    assert adapter.capabilities(model="kimi-k2.5").supports_json_schema_strict is True
+    assert adapter.capabilities(model="kimi-k2.6").supports_json_schema_strict is True
 
 
 # --------------------------------------------------------------------------- #

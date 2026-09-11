@@ -5,14 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-09-11
 
 Description:
     Model specifications, capability definitions, and model registry.
     Defines what capabilities each model supports, pricing configuration,
     provenance, optional public release dates, and metadata about models.
-    Includes GPT-6 Astra, DeepSeek V4 Responses + Chat Completions specs,
-    Claude Opus 5, Grok 4.6, and Meta Muse Spark.
+    Includes GPT-6 Astra, DeepSeek-V4.1-Flash (pinned `deepseek-v4.1-flash`,
+    floating `deepseek-flash`, plus V4 compatibility ids), Claude Opus 5,
+    Grok 4.6, and Meta Muse Spark.
     tags eligible hosted chat models with CAP_PROMPT_CACHING.
 
 Dependencies:
@@ -1296,13 +1297,15 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
     },
     "moonshot": {
         # Moonshot AI (Kimi) - Uses dedicated MoonshotChatCompletionsAdapter
-        # Handles reasoning_content replay, $web_search builtin, temperature constraints
+        # Handles reasoning_content replay, thinking{} / reasoning_effort, temperature
         # Credentials: vault key "moonshot" or config moonshot_api_key
-        # See https://platform.moonshot.ai/docs/pricing/chat for model list and pricing.
-        "kimi-k2.5": ModelSpec(
+        # Live catalog (platform.kimi.ai, Aug 2026+): k3, k2.7-code(+highspeed), k2.6.
+        # Retired Aug 31 2026: kimi-k2.5, moonshot-v1*. Retired May 25 2026: older kimi-k2*.
+        # General-purpose K2.6: 256k context, vision, toggleable thinking{}.
+        "kimi-k2.6": ModelSpec(
             provider="moonshot",
-            name="kimi-k2.5",
-            display_name="Kimi K2.5",
+            name="kimi-k2.6",
+            display_name="Kimi K2.6",
             capabilities={
                 CAP_STREAM,
                 CAP_SYSTEM_PROMPT,
@@ -1315,63 +1318,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
             fallback_adapters=None,
-            supported_builtin_tools=["moonshot.web_search"],
+            # Formula web_search being updated; use core.web_search / MCP until stable.
+            supported_builtin_tools=[],
             pricing=ModelPricing(
-                input_per_1k=Decimal("0.0006"),
-                output_per_1k=Decimal("0.003"),
-                cache_read_discount_pct=Decimal("83.33"),
+                input_per_1k=Decimal("0.00095"),
+                output_per_1k=Decimal("0.004"),
+                cache_read_discount_pct=Decimal("83.16"),
             ),
             base_url="https://api.moonshot.ai/v1",
         ),
-        # K2 generation model: code/agent, 256k context. No vision.
-        "kimi-k2-0905-preview": ModelSpec(
-            provider="moonshot",
-            name="kimi-k2-0905-preview",
-            display_name="Kimi K2 (0905)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_REASONING,
-            },
-            max_output_tokens=65536,
-            supported_adapters=["chat_completions"],
-            default_adapter="chat_completions",
-            fallback_adapters=None,
-            supported_builtin_tools=["moonshot.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0006"),
-                output_per_1k=Decimal("0.0025"),
-                cache_read_discount_pct=Decimal("75.0"),
-            ),
-            base_url="https://api.moonshot.ai/v1",
-        ),
-        # K2 thinking model: deep reasoning, 256k context. Uses reasoning_content replay like K2.5. No vision.
-        "kimi-k2-thinking": ModelSpec(
-            provider="moonshot",
-            name="kimi-k2-thinking",
-            display_name="Kimi K2 Thinking",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_REASONING,
-            },
-            max_output_tokens=65536,
-            supported_adapters=["chat_completions"],
-            default_adapter="chat_completions",
-            fallback_adapters=None,
-            supported_builtin_tools=["moonshot.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0006"),
-                output_per_1k=Decimal("0.0025"),
-                cache_read_discount_pct=Decimal("75.0"),
-            ),
-            base_url="https://api.moonshot.ai/v1",
-        ),
-        # Coding-specialized K2.7 (ADR-0122 cheap challenger). No vision unless verified.
+        # Coding-specialized K2.7: 256k context, vision, always-on thinking (cannot disable).
         "kimi-k2.7-code": ModelSpec(
             provider="moonshot",
             name="kimi-k2.7-code",
@@ -1381,13 +1337,14 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_SYSTEM_PROMPT,
                 CAP_TOOL_USE,
                 CAP_JSON_MODE,
+                CAP_VISION,
                 CAP_REASONING,
             },
             max_output_tokens=65536,
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
             fallback_adapters=None,
-            supported_builtin_tools=["moonshot.web_search"],
+            supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00095"),
                 output_per_1k=Decimal("0.004"),
@@ -1395,9 +1352,33 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             ),
             base_url="https://api.moonshot.ai/v1",
         ),
-        # Kimi K3 flagship (Jul 2026): 1M context, native vision, always-on thinking via
-        # top-level reasoning_effort (not K2.x thinking{}). Chat Completions only.
-        # Builtin web_search omitted while Moonshot Formula search is being updated.
+        # Same weights as k2.7-code with higher output throughput (~180 tok/s).
+        "kimi-k2.7-code-highspeed": ModelSpec(
+            provider="moonshot",
+            name="kimi-k2.7-code-highspeed",
+            display_name="Kimi K2.7 Code Highspeed",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            supported_adapters=["chat_completions"],
+            default_adapter="chat_completions",
+            fallback_adapters=None,
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0019"),
+                output_per_1k=Decimal("0.008"),
+                cache_read_discount_pct=Decimal("80.0"),
+            ),
+            base_url="https://api.moonshot.ai/v1",
+        ),
+        # Kimi K3 flagship: 1M context, native vision, always-on thinking via
+        # top-level reasoning_effort (low|high|max). Chat Completions only.
         "kimi-k3": ModelSpec(
             provider="moonshot",
             name="kimi-k3",
@@ -1414,7 +1395,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
             fallback_adapters=None,
-            # Formula web_search being updated; use core.web_search / MCP until stable.
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
@@ -1539,20 +1519,26 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
         ),
     },
     "deepseek": {
-        # DeepSeek V4 via Responses (default; builtin web_search) with Chat Completions fallback.
-        # Credentials: vault key "deepseek" or config deepseek_api_key
-        # (MOTET_DEEPSEEK_API_KEY / DEEPSEEK_API_KEY). See https://api-docs.deepseek.com/
-        # Pricing: per-1M → per-1k; cache_read_discount from cache-hit vs cache-miss input.
-        "deepseek-v4-flash": ModelSpec(
+        # DeepSeek-V4.1-Flash via Responses (default; builtin web_search) with Chat
+        # Completions fallback. Credentials: vault key "deepseek" or config
+        # deepseek_api_key (MOTET_DEEPSEEK_API_KEY / DEEPSEEK_API_KEY).
+        # See https://api-docs.deepseek.com/ — wire id is floating `deepseek-flash`.
+        # Motet registry: pin the generation (`deepseek-v4.1-flash`); keep
+        # `deepseek-flash` as a floating alias to current Flash (same pattern as
+        # Claude convenience aliases / Gemini versioned ids).
+        # Pricing: off-peak per-1M → per-1k (peak is 2×; specs use off-peak).
+        # Cache-hit $0.003 / miss $0.15 / output $0.60 per 1M → 98% cache discount.
+        "deepseek-v4.1-flash": ModelSpec(
             provider="deepseek",
-            name="deepseek-v4-flash",
-            display_name="DeepSeek V4 Flash",
+            name="deepseek-flash",
+            display_name="DeepSeek V4.1 Flash",
             capabilities={
                 CAP_STREAM,
                 CAP_SYSTEM_PROMPT,
                 CAP_TOOL_USE,
                 CAP_JSON_MODE,
                 CAP_REASONING,
+                CAP_VISION,
             },
             max_output_tokens=384000,
             supported_adapters=["responses", "chat_completions"],
@@ -1560,12 +1546,103 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             fallback_adapters=["chat_completions"],
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
-                input_per_1k=Decimal("0.00014"),
-                output_per_1k=Decimal("0.00028"),
+                input_per_1k=Decimal("0.00015"),
+                output_per_1k=Decimal("0.0006"),
                 cache_read_discount_pct=Decimal("98.0"),
             ),
             base_url="https://api.deepseek.com",
+            provenance=ModelProvenance(
+                origin="cn",
+                vendor="DeepSeek",
+                open_weights=True,
+                license="MIT",
+                hosting=ModelHosting.HOSTED_API,
+                restrictions=frozenset({
+                    RestrictionTag.FOREIGN_ADVERSARY_ORIGIN,
+                    RestrictionTag.NON_US_ORIGIN,
+                    RestrictionTag.DATA_EGRESS,
+                }),
+                notes="DeepSeek-V4.1-Flash; MIT open weights; wire id deepseek-flash.",
+            ),
         ),
+        # Floating "current Flash" alias — retarget when a newer Flash ships.
+        "deepseek-flash": ModelSpec(
+            provider="deepseek",
+            name="deepseek-flash",
+            display_name="DeepSeek Flash",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=384000,
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            fallback_adapters=["chat_completions"],
+            supported_builtin_tools=["deepseek.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.00015"),
+                output_per_1k=Decimal("0.0006"),
+                cache_read_discount_pct=Decimal("98.0"),
+            ),
+            base_url="https://api.deepseek.com",
+            provenance=ModelProvenance(
+                origin="cn",
+                vendor="DeepSeek",
+                open_weights=True,
+                license="MIT",
+                hosting=ModelHosting.HOSTED_API,
+                restrictions=frozenset({
+                    RestrictionTag.FOREIGN_ADVERSARY_ORIGIN,
+                    RestrictionTag.NON_US_ORIGIN,
+                    RestrictionTag.DATA_EGRESS,
+                }),
+                notes="Floating current Flash (V4.1); retarget when DeepSeek ships a newer Flash.",
+            ),
+        ),
+        # Retired V4 Flash id — DeepSeek routes to V4.1-Flash at Flash rates.
+        "deepseek-v4-flash": ModelSpec(
+            provider="deepseek",
+            name="deepseek-flash",
+            display_name="DeepSeek V4.1 Flash",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=384000,
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            fallback_adapters=["chat_completions"],
+            supported_builtin_tools=["deepseek.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.00015"),
+                output_per_1k=Decimal("0.0006"),
+                cache_read_discount_pct=Decimal("98.0"),
+            ),
+            base_url="https://api.deepseek.com",
+            provenance=ModelProvenance(
+                origin="cn",
+                vendor="DeepSeek",
+                open_weights=True,
+                license="MIT",
+                hosting=ModelHosting.HOSTED_API,
+                restrictions=frozenset({
+                    RestrictionTag.FOREIGN_ADVERSARY_ORIGIN,
+                    RestrictionTag.NON_US_ORIGIN,
+                    RestrictionTag.DATA_EGRESS,
+                }),
+                notes="Compatibility id; wire name deepseek-flash (V4.1-Flash).",
+            ),
+        ),
+        # V4 Pro id — DeepSeek routes to V4.1-Flash at Flash rates from 2026-09-14.
+        # Keep wire name until that cutover; estimate spend at Flash off-peak rates.
         "deepseek-v4-pro": ModelSpec(
             provider="deepseek",
             name="deepseek-v4-pro",
@@ -1576,6 +1653,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_TOOL_USE,
                 CAP_JSON_MODE,
                 CAP_REASONING,
+                CAP_VISION,
             },
             max_output_tokens=384000,
             supported_adapters=["responses", "chat_completions"],
@@ -1583,11 +1661,24 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             fallback_adapters=["chat_completions"],
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
-                input_per_1k=Decimal("0.000435"),
-                output_per_1k=Decimal("0.00087"),
-                cache_read_discount_pct=Decimal("99.17"),
+                input_per_1k=Decimal("0.00015"),
+                output_per_1k=Decimal("0.0006"),
+                cache_read_discount_pct=Decimal("98.0"),
             ),
             base_url="https://api.deepseek.com",
+            provenance=ModelProvenance(
+                origin="cn",
+                vendor="DeepSeek",
+                open_weights=True,
+                license="MIT",
+                hosting=ModelHosting.HOSTED_API,
+                restrictions=frozenset({
+                    RestrictionTag.FOREIGN_ADVERSARY_ORIGIN,
+                    RestrictionTag.NON_US_ORIGIN,
+                    RestrictionTag.DATA_EGRESS,
+                }),
+                notes="Compatibility id; billed as V4.1-Flash after 2026-09-14.",
+            ),
         ),
     },
     "gemini": {
@@ -2086,11 +2177,10 @@ _MODEL_RELEASED_AT: Dict[Tuple[str, str], date] = {
     ("anthropic", "claude-opus-4-6"): date(2026, 2, 4),
     ("anthropic", "claude-opus-4-7"): date(2026, 4, 14),
     ("anthropic", "claude-opus-4.7"): date(2026, 4, 14),
-    # moonshot
-    ("moonshot", "kimi-k2-0905-preview"): date(2025, 9, 5),
-    ("moonshot", "kimi-k2-thinking"): date(2025, 11, 6),
-    ("moonshot", "kimi-k2.5"): date(2026, 1, 27),
+    # moonshot — live catalog only (k2.5 / older k2 retired 2026)
+    ("moonshot", "kimi-k2.6"): date(2026, 5, 1),
     ("moonshot", "kimi-k2.7-code"): date(2026, 6, 1),
+    ("moonshot", "kimi-k2.7-code-highspeed"): date(2026, 6, 1),
     ("moonshot", "kimi-k3"): date(2026, 7, 1),
     # xai
     ("xai", "grok-4.5"): date(2026, 6, 1),
@@ -2098,8 +2188,10 @@ _MODEL_RELEASED_AT: Dict[Tuple[str, str], date] = {
     # meta — Muse Spark 1.2 announced 2026-08-05; 1.1 is the earlier checkpoint
     ("meta", "muse-spark-1.1"): date(2026, 7, 1),
     ("meta", "muse-spark-1.2"): date(2026, 8, 5),
-    # deepseek
-    ("deepseek", "deepseek-v4-flash"): date(2026, 7, 1),
+    # deepseek — V4.1-Flash shipped 2026-09-10; floating deepseek-flash tracks current
+    ("deepseek", "deepseek-v4.1-flash"): date(2026, 9, 10),
+    ("deepseek", "deepseek-flash"): date(2026, 9, 10),
+    ("deepseek", "deepseek-v4-flash"): date(2026, 9, 10),
     ("deepseek", "deepseek-v4-pro"): date(2026, 7, 1),
     # gemini
     ("gemini", "gemini-2.5-flash"): date(2025, 5, 20),

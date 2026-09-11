@@ -69,13 +69,13 @@ def test_ocr_image_page_preserves_moonshot_provider(monkeypatch: pytest.MonkeyPa
             page_num=1,
             source_artifact_id="artifact-pdf-1",
             model_provider="moonshot",
-            model_name="kimi-k2.5",
+            model_name="kimi-k2.6",
         )
     )
 
     assert fake_motet.calls
     assert fake_motet.calls[0]["provider"] == "moonshot"
-    assert fake_motet.calls[0]["model_name"] == "kimi-k2.5"
+    assert fake_motet.calls[0]["model_name"] == "kimi-k2.6"
     assert result["text"] == "Line one\nLine two"
     assert result["attempts"][0]["provider"] == "moonshot"
 

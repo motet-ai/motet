@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-09-11
 
 Description:
     Distributed model inference command system for the Motet distributed framework.
@@ -653,7 +653,7 @@ def _select_adapter_and_effective_model_settings(
                 provider=provider,
                 model_name=model_name,
                 spec_name=spec.name,
-                note="Set enable_thinking=True only with models that have CAP_REASONING (e.g. claude-sonnet-4, claude-opus-4, kimi-k2.5, kimi-k3).",
+                note="Set enable_thinking=True only with models that have CAP_REASONING (e.g. claude-sonnet-4, claude-opus-4, kimi-k2.6, kimi-k3).",
             )
             effective_model_settings["enable_thinking"] = False
 

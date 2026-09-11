@@ -57,7 +57,7 @@ def test_cap_prompt_caching_tagged_on_hosted_chat_models() -> None:
     assert CAP_PROMPT_CACHING in MODEL_REGISTRY["anthropic"]["claude-sonnet-5"].capabilities
     assert CAP_PROMPT_CACHING in MODEL_REGISTRY["xai"]["grok-4.5"].capabilities
     assert CAP_PROMPT_CACHING in MODEL_REGISTRY["xai"]["grok-4.6"].capabilities
-    assert CAP_PROMPT_CACHING in MODEL_REGISTRY["moonshot"]["kimi-k2.5"].capabilities
+    assert CAP_PROMPT_CACHING in MODEL_REGISTRY["moonshot"]["kimi-k3"].capabilities
     assert CAP_PROMPT_CACHING in MODEL_REGISTRY["deepseek"]["deepseek-v4-flash"].capabilities
 
 
