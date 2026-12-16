@@ -5,41 +5,48 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-05
+ * Last Modified: 2026-10-25
  *
  * Description:
  *     Shared types, API fetch, and color/label helpers for task flow visualization.
  *     Used by TaskFlowPage (popup route) and TaskFlowGraph (React Flow diagram).
  *     Command nodes color by family (turn, analysis, model, …), not one
  *     hue per type. Live status is a chip + border: executing vs suspended.
+ *     ``fetchTaskFlow`` reads the task from the audit record
+ *     (``GET /api/v1/audit/tasks/{id}``): commands, the flow graph and a
+ *     summary, metadata only. A node names what its step acted on (tool,
+ *     workflow, model, loop round) from those fields, never from content.
+ *     It throws an ``HttpError`` carrying the API's status and reason, so the
+ *     page can stop on a refusal instead of retrying. ``fetchCommandDebugData``
+ *     reads one command's inputs and result from the debug API, which only a
+ *     developer stack serves. Both send the organization (``tenant_id``).
  */
 
-import { getAuthHeaders } from "../api/http";
+import { getAuthHeaders, readHttpError } from "../api/http";
+import { scopedUrl } from "../api/scope";
+import type { Scope } from "../hooks/useScope";
+import type { CommandContent } from "../api/commandContentRules";
 
-// Task flow data from /api/v1/debug/task-flow/{task_id}
+/** One command of a task, as the audit record holds it (``AuditEvent``). */
 export interface TaskFlowCommand {
   command_id: string;
   command_type: string;
   created_at: string;
-  executed_at?: string;
-  completed_at?: string;
+  started_at?: string | null;
+  finished_at?: string | null;
   status: string;
-  worker_id: string;
-  parent_command_id?: string;
-  duration_ms?: number;
-  conversation_id?: string;
-  agentic_loop_iteration?: number;
-  resume_epoch?: number;
-  inputs?: Record<string, unknown>;
-  results?: Record<string, unknown>;
-}
-
-export interface TaskFlowEvent {
-  kind: string;
-  timestamp: string;
-  command_id?: string;
-  command_type?: string;
-  data?: Record<string, unknown>;
+  worker_id?: string | null;
+  parent_command_id?: string | null;
+  duration_ms?: number | null;
+  conversation_id?: string | null;
+  principal_id?: string | null;
+  agent_id?: string | null;
+  model_name?: string | null;
+  tool_name?: string | null;
+  workflow_id?: string | null;
+  loop_iteration?: number | null;
+  resume_epoch?: number | null;
+  error_class?: string | null;
 }
 
 export interface TaskFlowSummary {
@@ -72,64 +79,38 @@ export interface ExecutionFlow {
 
 export interface TaskFlowData {
   task_id: string;
-  total_commands: number;
+  tenant_id?: string | null;
   commands: TaskFlowCommand[];
-  events: TaskFlowEvent[];
   summary: TaskFlowSummary;
   execution_flow?: ExecutionFlow;
+  truncated?: boolean;
 }
 
-export async function fetchTaskFlow(taskId: string): Promise<TaskFlowData | null> {
-  try {
-    const headers = getAuthHeaders();
-    const response = await fetch(`/api/v1/debug/task-flow/${taskId}`, { headers });
-    if (!response.ok) return null;
-    return await response.json();
-  } catch {
-    return null;
-  }
+/** The task's flow from the audit record; throws an ``HttpError`` with the API's reason when it refuses or fails. */
+export async function fetchTaskFlow(taskId: string, scope: Scope): Promise<TaskFlowData> {
+  const headers = getAuthHeaders();
+  const response = await fetch(scopedUrl(`/api/v1/audit/tasks/${encodeURIComponent(taskId)}`, scope), { headers });
+  if (!response.ok) throw await readHttpError(response);
+  return await response.json();
 }
 
-// Full (untruncated) command data from /api/v1/debug/commands/{command_id}
-export interface CommandDebugData {
-  command_id: string;
-  metadata?: Record<string, unknown> | null;
-  command_data?: Record<string, unknown> | null;
-  result?: Record<string, unknown> | null;
-}
-
-export async function fetchCommandDebugData(
-  commandId: string
-): Promise<CommandDebugData | null> {
-  try {
-    const headers = getAuthHeaders();
-    const response = await fetch(
-      `/api/v1/debug/commands/${encodeURIComponent(commandId)}`,
-      { headers }
-    );
-    if (!response.ok) {
-      let detail = `HTTP ${response.status}`;
-      try {
-        const body = (await response.json()) as { detail?: string };
-        if (body?.detail) detail = body.detail;
-      } catch {
-        // ignore non-JSON error bodies
-      }
-      throw new Error(detail);
-    }
-    return await response.json();
-  } catch (error) {
-    if (error instanceof Error) throw error;
-    throw new Error("Failed to load command debug data");
-  }
+/** "Show inputs and result": one command's content through the access check (GET /api/v1/audit/commands/{id}/content). */
+export async function fetchCommandContent(commandId: string, scope: Scope, reason?: string): Promise<CommandContent> {
+  const response = await fetch(
+    scopedUrl(`/api/v1/audit/commands/${encodeURIComponent(commandId)}/content`, scope, reason ? { reason } : {}),
+    { headers: getAuthHeaders() },
+  );
+  if (!response.ok) throw await readHttpError(response);
+  return response.json();
 }
 
 export function commandStatusKey(status: string | undefined | null): string {
   return String(status || "").toLowerCase();
 }
 
+/** Dispatched or started and not yet ended (the audit record's in-flight statuses). */
 export function isCommandRunning(status: string | undefined | null): boolean {
-  return ["running", "executing", "pending"].includes(commandStatusKey(status));
+  return ["dispatched", "started"].includes(commandStatusKey(status));
 }
 
 export function isCommandSuspended(status: string | undefined | null): boolean {
@@ -144,16 +125,13 @@ export function isCommandInProgressStatus(status: string | undefined | null): bo
 export function getStatusColor(status: string): string {
   switch (commandStatusKey(status)) {
     case "completed":
-    case "success":
       return "success";
-    case "running":
-    case "executing":
-    case "pending":
+    case "dispatched":
+    case "started":
       return "processing";
     case "suspended":
       return "purple";
     case "failed":
-    case "error":
       return "error";
     case "cancelled":
       return "warning";
@@ -332,7 +310,7 @@ function isValidString(val: unknown): val is string {
 export function getAgenticLoopIterationNumber(
   cmd: TaskFlowCommand | null | undefined
 ): number | undefined {
-  const raw = cmd?.agentic_loop_iteration;
+  const raw = cmd?.loop_iteration;
   const n =
     typeof raw === "number"
       ? raw
@@ -351,9 +329,20 @@ export function getAgenticLoopIterationLabel(
   return n == null ? "" : `iter ${n}`;
 }
 
+/** What a step acted on, by name: its tool, its workflow, or its model (metadata from the audit record). */
+export function getCommandSubject(cmd: TaskFlowCommand | null | undefined): string {
+  const baseType = baseCommandType(cmd?.command_type ?? "");
+  if (baseType === "tool_execution" && isValidString(cmd?.tool_name)) return cmd.tool_name;
+  if (baseType.includes("workflow") && isValidString(cmd?.workflow_id)) return cmd.workflow_id;
+  if ((baseType === "model_inference" || baseType === "model_stream") && isValidString(cmd?.model_name)) {
+    return cmd.model_name;
+  }
+  return "";
+}
+
 /**
  * Build compact multi-line label content for a command graph node.
- * Order: type, detail (tool/model/workflow), duration, optional counts.
+ * Order: type, what it acted on (tool, workflow or model), duration, worker.
  * Loop round is shown by the iteration group box, not repeated on each node.
  */
 export function getCommandNodeLabelLines(
@@ -372,44 +361,10 @@ export function getCommandNodeLabelLines(
         : "";
 
   const lines: string[] = [nodeType || "unknown"];
-
-  if (baseType === "workflow_execution") {
-    const workflowName = cmd?.inputs?.workflow_name;
-    if (isValidString(workflowName)) lines.push(workflowName);
-  }
-  if (baseType === "tool_execution") {
-    const toolName =
-      cmd?.inputs?.tool_name ??
-      (cmd?.inputs?.parameters as Record<string, unknown> | undefined)?.tool_name;
-    if (isValidString(toolName)) lines.push(toolName);
-  }
-  if (baseType === "model_inference" || baseType === "model_stream") {
-    let modelName = "";
-    const modelSettings = cmd?.inputs?.model_settings as Record<string, unknown> | undefined;
-    if (modelSettings && isValidString(modelSettings.model)) modelName = modelSettings.model as string;
-    else if (modelSettings && isValidString(modelSettings.model_name)) {
-      modelName = modelSettings.model_name as string;
-    } else if (cmd?.results && isValidString(cmd.results.model)) {
-      const m = cmd.results.model as string;
-      modelName = m.includes(":") ? m.split(":")[1] : m;
-    }
-    if (isValidString(modelName)) lines.push(modelName);
-  }
-
+  const subject = getCommandSubject(cmd);
+  if (subject) lines.push(subject);
   if (duration) lines.push(duration);
-
-  const extras: string[] = [];
-  if (isValidString(cmd?.worker_id)) extras.push(cmd.worker_id);
-  if (cmd?.inputs?.messages && Array.isArray(cmd.inputs.messages) && cmd.inputs.messages.length > 0) {
-    extras.push(`${cmd.inputs.messages.length} msgs`);
-  }
-  if (cmd?.inputs?.tools && Array.isArray(cmd.inputs.tools) && cmd.inputs.tools.length > 0) {
-    extras.push(`${cmd.inputs.tools.length} tools`);
-  }
-  if (cmd?.results?.tool_calls && Array.isArray(cmd.results.tool_calls) && cmd.results.tool_calls.length > 0) {
-    extras.push(`${cmd.results.tool_calls.length} calls`);
-  }
-  if (extras.length) lines.push(extras.join(" · "));
+  if (isValidString(cmd?.worker_id)) lines.push(cmd.worker_id);
 
   return lines;
 }

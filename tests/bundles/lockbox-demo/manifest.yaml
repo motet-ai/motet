@@ -1,0 +1,11 @@
+format_version: "1"
+type: tools
+namespace: "lockbox-demo"
+name: "lockbox-demo"
+version: "1.0.0"
+description: "Lockbox test bundle: tools whose own code uses the calling person's GitHub entry."
+load_order:
+  - tools
+# The code uses the GitHub entry of the person each call runs as, once that person allows it.
+permissions:
+  entries: ["github"]

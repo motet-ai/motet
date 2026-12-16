@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-15
 
 Description:
     Conversations API for the Motet. Provides REST endpoints
     for listing, retrieving, and clearing conversations for a principal in a tenant.
     The API is a thin layer: it invokes distributed conversation commands via the
-    global invoker and maps command results to HTTP responses. Get detail includes
-    an optional warning when stored transcript rows cannot be decrypted.
+    global invoker and maps command results to HTTP responses. A conversation
+    whose stored transcript rows do not decrypt answers 500 ``record_unreadable``.
 
 Dependencies:
     - fastapi: Web framework for REST API
@@ -27,27 +27,50 @@ Notes:
     - List/get/clear delegate to conversation commands.
     - Commands run on workers with MEMORY_OPERATIONS capability.
     - List rejects unknown surface_id values and agents the principal
-      cannot see.
+      cannot see. The agent is a core agent or one of a bundle the
+      organization has installed, named by qualified id or alias
+      (``agent_for_tenant``); when that cannot be read the answer is 503.
+    - Get returns user and assistant history items only; system prompts,
+      skill text and tool results are never returned. A turn's tools are the
+      assistant item's ``tool_summaries`` (name, status, code, fixed preview
+      on failure).
     - List and get always include parent_conversation_id (null for root chats).
+    - Get includes the conversation's ``summary`` (sentences, fact ids, when written), or null.
+    - List items carry ``memory_extraction`` (false after "don't remember this chat").
       Registry extras such as spawn_contract stay off the HTTP schema.
+    - Failures are explicit (public error contract): a conversation id that
+      was never created is 404 ``conversation_not_found``; another
+      principal's is 403; when the backing command cannot run the answer is
+      503 (or 504 on a timeout) with ``code`` and a retry hint. A failure is
+      never an empty list or an empty history.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Literal, Optional
 from uuid import uuid4
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..shared.auth import get_current_principal
-from ..shared.identity import get_principal_context
-from ....core.conversations.ownership import (
-    ACCESS_DENIED_MESSAGE,
-    is_conversation_access_denied,
+from ..shared.errors import (
+    PublicHTTPException,
+    raise_for_dispatch_failure,
+    raise_for_envelope_error,
 )
+from ..shared.identity import get_principal_context
+from ..shared.models import PrincipalLabel, TurnCitation
+from ..shared.scope import ManageAppScope, admin_project_scope, get_manage_app_scope
+from ....core.commands.public_errors import (
+    PublicErrorCode,
+    envelope_error,
+    public_error,
+)
+from ....core.conversations.transcript_replay import DEFAULT_PAGE_TURNS, MAX_PAGE_TURNS, parse_page_cursor
 from ....core.types import Principal
 
 logger = structlog.get_logger(__name__)
@@ -62,19 +85,24 @@ def _enforce_list_scope(
 ) -> tuple[str, Optional[str]]:
     """Validate agent visibility and surface catalog membership for list filters.
 
-    Returns the qualified agent id and the validated surface id (or None).
+    The agent is one of the core agents or one of a bundle the organization
+    has installed. Returns the qualified agent id and the validated surface
+    id (or None). Reads Valkey for a bundle's agent: call it off the event loop.
     """
     from motet.core.agents import (
-        get_agent_registry,
+        agent_for_tenant,
         principal_may_access_agent,
-        resolve_agent_id,
     )
 
-    qualified_id = resolve_agent_id(agent_id)
-    agent_config = get_agent_registry().get(qualified_id)
+    try:
+        qualified_id, agent_config = agent_for_tenant(agent_id, principal.tenant_id)
+    except Exception as e:
+        # Cannot tell whether the organization has the agent: 503, never "unknown agent".
+        raise_for_dispatch_failure(e, operation="list_conversations_agent_lookup", agent_id=agent_id,
+                                   tenant_id=principal.tenant_id)
     if agent_config is None:
         raise HTTPException(status_code=404, detail=f"Unknown agent: {qualified_id}")
-    if not principal_may_access_agent(agent_config, list(principal.roles or [])):
+    if not principal_may_access_agent(agent_config, list(principal.roles or []), tenant_id=principal.tenant_id):
         raise HTTPException(
             status_code=403,
             detail=f"Not authorized to list conversations for agent '{qualified_id}'",
@@ -85,13 +113,43 @@ def _enforce_list_scope(
 
     from ..shared.surfaces import require_catalog_surface
 
-    return qualified_id, require_catalog_surface(surface_id)
+    return qualified_id, require_catalog_surface(surface_id, tenant_id=principal.tenant_id)
 
 
-def _raise_if_conversation_access_denied(message: str) -> None:
-    """Map ownership denials (issue #139) to HTTP 403."""
-    if is_conversation_access_denied(message):
-        raise HTTPException(status_code=403, detail=ACCESS_DENIED_MESSAGE)
+_ERROR_RESPONSES: Dict[Any, Dict[str, Any]] = {
+    403: {"description": "Conversation owned by another principal"},
+    404: {"description": "Conversation not found (code conversation_not_found)"},
+    500: {"description": "A stored transcript row does not decrypt (code record_unreadable)"},
+    503: {"description": "Conversation service unavailable; retry after Retry-After seconds"},
+    504: {"description": "The conversation command timed out"},
+}
+
+
+async def _run_conversation_command(command: Any, *, operation: str, conversation_id: str = "") -> Dict[str, Any]:
+    """Dispatch ``command`` and return its ``data``; raise the public error on any failure."""
+    from ....core.workers import global_invoker
+
+    try:
+        global_invoker.initialize()
+        result = await asyncio.to_thread(global_invoker.execute_command, command)
+    except Exception as e:
+        raise_for_dispatch_failure(e, operation=operation, conversation_id=conversation_id)
+
+    failed = envelope_error(result)
+    if failed is not None:
+        # Ownership denials (issue #139) are 403, unknown ids 404, the rest 503.
+        raise_for_envelope_error(*failed, operation=operation, conversation_id=conversation_id)
+
+    payload = result.get("result") if isinstance(result, dict) and result.get("status") == "completed" else result
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise_for_dispatch_failure(
+            RuntimeError(f"{operation} returned no data"),
+            operation=operation,
+            default=PublicErrorCode.INTERNAL_ERROR,
+            conversation_id=conversation_id,
+        )
+    return data
 
 
 def _distributed_command(
@@ -100,16 +158,16 @@ def _distributed_command(
     task_id: str,
     conversation_id: str,
     data: BaseModel,
-    motet_id: str,
+    project_id: str,
     tenant_id: str,
     principal_id: str,
 ) -> Any:
-    """Instantiate a command from a @distributed_command wrapper (extra kwargs are not on the inner callable's type)."""
+    """Instantiate a command from a @motet.command wrapper (extra kwargs are not on the inner callable's type)."""
     return factory(
         task_id=task_id,
         conversation_id=conversation_id,
         data=data,
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
     )
@@ -154,13 +212,33 @@ class ConversationItem(ConversationParentage):
             "agent (e.g. core.subagent on a spawn child)."
         ),
     )
+    memory_extraction: bool = Field(
+        True,
+        description=(
+            "False when the person chose \"don't remember this chat\": no facts are "
+            "extracted from it. Set with PUT /api/v1/memories/conversations/{id}/extraction."
+        ),
+        json_schema_extra={"example": True},
+    )
+    read_errors: Optional[Dict[str, str]] = Field(
+        None,
+        description=(
+            "Parts of the row that are stored but could not be opened, by name (\"title\": "
+            "\"record_unreadable\"); the title then reads \"Title can't be read\"."
+        ),
+        json_schema_extra={"example": None},
+    )
+
+
+UNREADABLE_TITLE = "Title can't be read"
 
 
 def _conversation_item_from_row(raw: Any) -> ConversationItem:
     """Validate a registry row onto the list schema; extra registry keys are dropped."""
     row = dict(raw) if isinstance(raw, dict) else {}
     row.setdefault("id", "")
-    row.setdefault("title", "New Chat")
+    if row.get("title") is None:
+        row["title"] = UNREADABLE_TITLE if (row.get("read_errors") or {}).get("title") else "New Chat"
     if row.get("created_at") is None:
         row["created_at"] = 0
     if row.get("updated_at") is None:
@@ -234,22 +312,62 @@ class ConversationHistoryMedia(BaseModel):
     )
 
 
+class ConversationModelCall(BaseModel):
+    """One model call in a turn, as its activity row read; for chat reload."""
+
+    label: str = Field(
+        ...,
+        description="The row's label, in plain words",
+        json_schema_extra={"example": "Calling the model"},
+    )
+    status: str = Field(
+        ...,
+        description="done or failed",
+        json_schema_extra={"example": "done"},
+    )
+    step: Optional[int] = Field(
+        default=None,
+        description="Loop round the call ran in (sidebar Step N)",
+        json_schema_extra={"example": 1},
+    )
+    duration_ms: Optional[int] = Field(
+        default=None,
+        description="How long the call took, in milliseconds",
+        json_schema_extra={"example": 1700},
+    )
+    model: Optional[str] = Field(
+        default=None,
+        description="The model that answered the call",
+        json_schema_extra={"example": "claude-haiku-5-5"},
+    )
+
+
 class ConversationToolSummary(BaseModel):
-    """Short tool invocation for chat reload. No arguments or result body."""
+    """Short tool invocation for chat reload. No arguments or result body; a command's printed output's end."""
 
     tool_name: str = Field(
         ...,
         description="Registry tool name",
         json_schema_extra={"example": "core.web_search"},
     )
+    label: Optional[str] = Field(
+        default=None,
+        description="The tool's plain-word row label, the one its tool_execution_started frame carried; absent when the tool has none",
+        json_schema_extra={"example": "Reading a web page"},
+    )
     status: str = Field(
         ...,
-        description="Invocation outcome (success or error)",
+        description="Invocation outcome (success, error or auth_required), as the tool's stream frame reported it",
         json_schema_extra={"example": "success"},
+    )
+    code: Optional[str] = Field(
+        default=None,
+        description="Public error code for a failed call (tool_failed, timeout, ...), the same code its stream frame carried",
+        json_schema_extra={"example": "timeout"},
     )
     preview: Optional[str] = Field(
         default=None,
-        description="One-line result preview when available",
+        description="One-line result preview when available. For a failed call it is \"The tool '<name>' failed.\", never the error text",
         json_schema_extra={"example": "Found 3 pricing pages."},
     )
     step: Optional[int] = Field(
@@ -261,6 +379,11 @@ class ConversationToolSummary(BaseModel):
         default=None,
         description="Tool wall time in milliseconds when recorded",
         json_schema_extra={"example": 2364},
+    )
+    output: Optional[str] = Field(
+        default=None,
+        description="The end of what a command printed (stdout, then stderr), at most 16 KB, for a shell call",
+        json_schema_extra={"example": "added 212 packages in 6s\n"},
     )
 
 
@@ -299,12 +422,66 @@ class ConversationSpawnChild(BaseModel):
         description="Provider reasoning from the child's first turn, for parent-rail reload",
         json_schema_extra={"example": "Look up the published list price."},
     )
+    thinking_ms: Optional[int] = Field(
+        default=None,
+        description="How long the child thought in its first turn, in milliseconds, when it was timed",
+        json_schema_extra={"example": 3100},
+    )
+    model_calls: Optional[List[ConversationModelCall]] = Field(
+        default=None,
+        description="The child's first-turn model calls, for parent-rail reload",
+    )
     tool_summaries: Optional[List[ConversationToolSummary]] = Field(
         default=None,
         description="Short tool name/status/preview rows from the child's first turn",
         json_schema_extra={
             "example": [{"tool_name": "core.web_search", "status": "success", "preview": "list price"}]
         },
+    )
+
+
+class ConversationHistorySent(BaseModel):
+    """How much of the conversation an assistant turn's model was sent."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    tokens: int = Field(
+        ...,
+        description="Estimated tokens of the history sent (characters / 4), the agent's instructions included",
+        json_schema_extra={"example": 24100},
+    )
+    size: Optional[int] = Field(
+        default=None,
+        description="The turn's history size in tokens: the most history its model could be sent",
+        json_schema_extra={"example": 80000},
+    )
+    limited_by: Optional[str] = Field(
+        default=None,
+        description=(
+            "The limit that set the history size: setting, context_window, context_window_unknown, "
+            "price_step, max_prompt_tokens or max_cost_usd"
+        ),
+        json_schema_extra={"example": "setting"},
+    )
+    turns_sent: Optional[int] = Field(
+        default=None,
+        description="Earlier turns of the conversation sent with this one",
+        json_schema_extra={"example": 12},
+    )
+    turns_left_out: Optional[int] = Field(
+        default=None,
+        description="Earliest turns of the conversation not sent",
+        json_schema_extra={"example": 0},
+    )
+    prompt_tokens: Optional[int] = Field(
+        default=None,
+        description="Prompt tokens of the turn's model calls, cached tokens included",
+        json_schema_extra={"example": 51000},
+    )
+    cache_read_tokens: Optional[int] = Field(
+        default=None,
+        description="Of prompt_tokens, those read from the provider's prompt cache",
+        json_schema_extra={"example": 49980},
     )
 
 
@@ -318,9 +495,9 @@ class ConversationHistoryMessage(BaseModel):
         description="Message body text",
         json_schema_extra={"example": "Hello"},
     )
-    role: str = Field(
+    role: Literal["user", "assistant"] = Field(
         ...,
-        description="Message role (user|assistant|tool|system)",
+        description="Message role (user|assistant). System prompts, skill text and tool results are never returned; an assistant's tools are its tool_summaries.",
         json_schema_extra={"example": "user"},
     )
     created_at: str = Field(
@@ -352,6 +529,21 @@ class ConversationHistoryMessage(BaseModel):
         ),
         json_schema_extra={"example": "I should look up the current price first."},
     )
+    thinking_ms: Optional[int] = Field(
+        default=None,
+        description=(
+            "How long the agent thought this turn, in milliseconds, when it was timed. "
+            "Present only with thinking_text; chat UIs title the thinking block with it."
+        ),
+        json_schema_extra={"example": 4200},
+    )
+    model_calls: Optional[List[ConversationModelCall]] = Field(
+        default=None,
+        description=(
+            "This assistant turn's model calls as their activity rows read (label, status, "
+            "step, duration_ms, model). Used by chat UIs after reload to show the same steps as live."
+        ),
+    )
     tool_summaries: Optional[List[ConversationToolSummary]] = Field(
         default=None,
         description=(
@@ -368,6 +560,15 @@ class ConversationHistoryMessage(BaseModel):
             "reload; not next-turn model content."
         ),
     )
+    citations: Optional[List[TurnCitation]] = Field(
+        default=None,
+        description=(
+            "Sources this assistant turn's tools showed the model (places in the person's files, and links "
+            "from web search, bundle tools and MCP tools), "
+            "``cited`` where the reply names them. Same list the live end event carries. "
+            "Used by chat UIs after reload; not next-turn model content."
+        ),
+    )
     cost_usd: Optional[float] = Field(
         default=None,
         description=(
@@ -375,6 +576,22 @@ class ConversationHistoryMessage(BaseModel):
             "Omitted when unpriced; never means free."
         ),
         json_schema_extra={"example": 0.0124},
+    )
+    history_sent: Optional[ConversationHistorySent] = Field(
+        default=None,
+        description=(
+            "How much of the conversation this agent's model was sent on this turn: the history's tokens, "
+            "the history size and the limit that set it, turns sent and left out, prompt and cached tokens. "
+            "Same record the live end event carries. Used by chat UIs after reload; not model replay content."
+        ),
+    )
+    stopped: Optional[bool] = Field(
+        default=None,
+        description=(
+            "True on an assistant reply the person stopped: the text is what had streamed when they "
+            "pressed Stop, and the tool summaries are the calls that had finished. Omitted otherwise."
+        ),
+        json_schema_extra={"example": True},
     )
     spawn_children: Optional[List[ConversationSpawnChild]] = Field(
         default=None,
@@ -420,8 +637,8 @@ def _conversation_priced_cost(tenant_id: Optional[str], conversation_id: str) ->
             cid,
             include_children=True,
         )
-        if int(summary.get("event_count") or 0) <= 0:
-            return None
+        if int(summary.get("priced_event_count") or 0) <= 0:
+            return None  # no call, or none with a price: unknown, not free
         return coerce_cost_usd(summary.get("cost_usd"))
     except Exception as e:
         logger.debug(
@@ -433,27 +650,52 @@ def _conversation_priced_cost(tenant_id: Optional[str], conversation_id: str) ->
         return None
 
 
+class ConversationSummarySentence(BaseModel):
+    """One sentence of a conversation's summary, with the facts it states."""
+
+    text: str = Field(..., description="The sentence, written to the person",
+                      json_schema_extra={"example": "You chose the blue sailboat for its lower running costs."})
+    fact_ids: List[str] = Field(default_factory=list, description="Ids of the person's facts the sentence states",
+                                json_schema_extra={"example": ["8f0c2a4e-1d5b-4c3a-9e7f-2b6d1a0c9e11"]})
+
+
+class ConversationSummary(BaseModel):
+    """The conversation's summary, written once it went quiet and refreshed after enough new turns."""
+
+    text: str = Field(..., description="The summary's sentences joined",
+                      json_schema_extra={"example": "You chose the blue sailboat for its lower running costs."})
+    sentences: List[ConversationSummarySentence] = Field(default_factory=list, description="The summary, sentence by sentence")
+    summarized_at: Optional[str] = Field(None, description="The time of the newest turn the summary covers (ISO 8601, UTC)",
+                                         json_schema_extra={"example": "2026-10-12T18:40:00+00:00"})
+
+
 class ConversationDetailResponse(ConversationParentage):
     """Response model for conversation details."""
     conversation_id: str = Field(..., description="Conversation ID", json_schema_extra={"example": "conv-123"})
     history: List[ConversationHistoryMessage] = Field(
         ...,
-        description="Conversation history from canonical transcript memories; entries may include agent_id",
+        description=(
+            "A page of the conversation's history, oldest message first: the newest page_size turns, or with "
+            "cursor the turns before that page; entries may include agent_id"
+        ),
+    )
+    next_cursor: Optional[str] = Field(
+        None,
+        description="Pass as cursor for the page of turns before this one; null when this page starts the conversation",
+        json_schema_extra={"example": "151"},
     )
     counts: Dict[str, int] = Field(
         ...,
         description="Memory and vector counts",
         json_schema_extra={"example": {"memory": 10, "vector": 5}},
     )
-    summary: Optional[str] = Field(
+    summary: Optional[ConversationSummary] = Field(
         None,
-        description="Rolling summary if enabled",
-        json_schema_extra={"example": "User discussed AI topics..."},
-    )
-    warning: Optional[str] = Field(
-        None,
-        description="Set when stored transcript rows exist but cannot be decrypted",
-        json_schema_extra={"example": "This conversation has stored messages that cannot be decrypted."},
+        description=(
+            "The conversation's summary, or null before it has gone quiet, when it has fewer than two exchanges "
+            "that are not greetings or thanks, with summaries off by memory policy, "
+            "or when the person marked it \"don't remember this chat\""
+        ),
     )
     cost_usd: Optional[float] = Field(
         None,
@@ -478,8 +720,12 @@ class ConversationClearResponse(BaseModel):
     conversation_id: str = Field(..., description="Cleared conversation ID", json_schema_extra={"example": "conv-123"})
     cleared: Dict[str, int] = Field(
         ...,
-        description="Counts of cleared items across this conversation and isolated descendants",
-        json_schema_extra={"example": {"memory": 10, "vector": 5}},
+        description=(
+            "Counts of cleared items across this conversation and isolated descendants: memory, vector, artifacts "
+            "(the turns' stored tool data, and the files the chats made with delete_files) and workspaces "
+            "(discarded with their files)"
+        ),
+        json_schema_extra={"example": {"memory": 10, "vector": 5, "artifacts": 2, "workspaces": 1}},
     )
     child_conversation_ids: List[str] = Field(
         default_factory=list,
@@ -524,6 +770,8 @@ class ConversationRenameResponse(BaseModel):
         400: {"description": "Invalid or unknown surface_id"},
         403: {"description": "Not authorized to list the requested agent"},
         404: {"description": "Unknown agent_id"},
+        503: {"description": "Conversation list unavailable; retry after Retry-After seconds"},
+        504: {"description": "The list command timed out"},
     },
 )
 async def list_conversations(
@@ -535,191 +783,269 @@ async def list_conversations(
     """
     List all conversations for the principal in the tenant.
     Optional agent_id and surface_id filter; response includes scope fields when present.
+    When the list cannot be read the answer is 503 with a reason, never an empty list.
     """
+    from motet.core.commands.builtin.conversation import conversations_list as conversations_list_cmd
+    from motet.core.commands.command_data_classes import ListConversationsData
+
+    qualified_agent_id, validated_surface_id = await asyncio.to_thread(
+        _enforce_list_scope, agent_id, surface_id, principal
+    )
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    command = _distributed_command(
+        conversations_list_cmd,
+        task_id=str(uuid4()),
+        conversation_id="",
+        data=ListConversationsData(
+            limit=100,
+            agent_id=qualified_agent_id,
+            surface_id=validated_surface_id,
+        ),
+        project_id=project_id,
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+    )
+    data = await _run_conversation_command(command, operation="list_conversations")
+    raw = data.get("conversations") or []
+    return ConversationListResponse(conversations=[_conversation_item_from_row(c) for c in raw])
+
+
+CONVERSATION_VIEW_ACTION = "api.conversation_view"
+CONVERSATION_EXPORT_ACTION = "api.conversation_export"
+CONVERSATION_DELETE_ACTION = "api.conversation_delete"
+#: The most conversations the admin listing returns, newest first.
+PEOPLE_CONVERSATIONS_LIMIT = 1000
+
+
+class PeopleConversation(BaseModel):
+    """One conversation as an admin sees it: whose, which agent, when; never its title or what was said."""
+
+    conversation_id: str = Field(..., description="Conversation id", json_schema_extra={"example": "conv-123"})
+    owner_id: str = Field(..., description="Whose conversation it is", json_schema_extra={"example": "u-123"})
+    agent_id: Optional[str] = Field(None, description="The agent", json_schema_extra={"example": "core.default"})
+    surface_id: Optional[str] = Field(None, description="Where it was held", json_schema_extra={"example": "demo_chat"})
+    created_at: Optional[float] = Field(None, description="When it started (Unix seconds)")
+    updated_at: Optional[float] = Field(None, description="Its last activity (Unix seconds)")
+    parent_conversation_id: Optional[str] = Field(None, description="The parent, for a spawned conversation")
+    owned: bool = Field(default=False, description="Whether it is the caller's own")
+
+
+class PersonConversationTotals(BaseModel):
+    """One person's conversations in the project, counted."""
+
+    owner_id: str = Field(..., description="Whose", json_schema_extra={"example": "u-123"})
+    conversations: int = Field(..., description="How many", json_schema_extra={"example": 14})
+    last_activity: Optional[float] = Field(default=None, description="The newest's last activity (Unix seconds)")
+
+
+class PeopleConversationsResponse(BaseModel):
+    """Every person's conversations in the project for an admin, or per-person totals when the setting is off."""
+
+    tenant_id: str = Field(..., description="The organization", json_schema_extra={"example": "acme"})
+    project_id: str = Field(..., description="The project", json_schema_extra={"example": "default"})
+    mode: Literal["conversations", "totals"] = Field(..., description="conversations under with_reason; totals under off")
+    admin_data_access: str = Field(..., description="The organization's setting", json_schema_extra={"example": "with_reason"})
+    conversations: List[PeopleConversation] = Field(default_factory=list, description="Newest first (mode conversations)")
+    totals: List[PersonConversationTotals] = Field(default_factory=list, description="Per person (mode totals)")
+    truncated: bool = Field(False, description="Whether the project has more conversations than were returned")
+    principals: Dict[str, PrincipalLabel] = Field(
+        default_factory=dict, description="Name and email of each owner the directory knows, by id")
+
+
+def _people_conversations(tenant_id: str, project_id: str, owner_id: Optional[str], caller_id: str) -> Dict[str, Any]:
+    from motet.core.conversations.registry import list_project_conversations_sync
+    from motet.core.tenancy.admin_data_access import AdminDataAccess
+    from motet.core.tenancy.tenant_registry import TenantRegistry
+
+    setting = TenantRegistry().get_tenant(tenant_id).admin_data_access
+    off = setting is AdminDataAccess.OFF
+    # Totals count every conversation; the listing returns the newest.
+    rows, truncated = list_project_conversations_sync(project_id, tenant_id, owner_id=owner_id,
+                                                      limit=None if off else PEOPLE_CONVERSATIONS_LIMIT)
+    if off:
+        totals: Dict[str, PersonConversationTotals] = {}
+        for r in rows:
+            t = totals.setdefault(r["owner_id"], PersonConversationTotals(owner_id=r["owner_id"], conversations=0))
+            t.conversations += 1
+            stamp = float(r.get("updated_at") or r.get("created_at") or 0) or None
+            if stamp and (t.last_activity is None or stamp > t.last_activity):
+                t.last_activity = stamp
+        return {"mode": "totals", "admin_data_access": setting.value, "truncated": truncated,
+                "totals": sorted(totals.values(), key=lambda t: -t.conversations)}
+    conversations = [PeopleConversation(
+        conversation_id=str(r["id"]), owner_id=r["owner_id"], agent_id=r.get("agent_id"), surface_id=r.get("surface_id"),
+        created_at=float(r["created_at"]) if r.get("created_at") else None,
+        updated_at=float(r["updated_at"]) if r.get("updated_at") else None,
+        parent_conversation_id=r.get("parent_conversation_id"), owned=r["owner_id"] == caller_id) for r in rows]
+    return {"mode": "conversations", "admin_data_access": setting.value, "conversations": conversations,
+            "truncated": truncated}
+
+
+@router.get(
+    "/people",
+    response_model=PeopleConversationsResponse,
+    summary="Every person's conversations in the project, for its admins",
+    responses={200: {"description": "The conversations without titles, or per-person totals under off"},
+               403: {"description": "Needs an admin of the organization"},
+               503: {"description": "The registry could not be read"}},
+)
+async def list_people_conversations(
+    owner_id: Optional[str] = Query(None, description="Only this person's conversations"),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_current_principal),
+) -> PeopleConversationsResponse:
+    """For an admin: every conversation in the project with its owner, agent, start and last activity, newest
+    first; never its title (the person's first message) or what was said. Opening one is
+    ``POST /{conversation_id}/admin-open`` (a case or a reason, recorded). Under the organization's ``off``
+    setting, per-person totals only."""
+    from ..shared.principals import resolve_principals
+
+    tenant_id, project_id = admin_project_scope(principal, scope)
     try:
-        from motet.core.commands.builtin.conversation import conversations_list as conversations_list_cmd
-        from motet.core.commands.command_data_classes import ListConversationsData
-        from ....core.workers import global_invoker
-
-        qualified_agent_id, validated_surface_id = _enforce_list_scope(
-            agent_id, surface_id, principal
-        )
-
-        global_invoker.initialize()
-        motet_id, tenant_id, principal_id = get_principal_context(principal)
-        command = _distributed_command(
-            conversations_list_cmd,
-            task_id=str(uuid4()),
-            conversation_id="",
-            data=ListConversationsData(
-                limit=100,
-                agent_id=qualified_agent_id,
-                surface_id=validated_surface_id,
-            ),
-            motet_id=motet_id,
-            tenant_id=tenant_id,
-            principal_id=principal_id,
-        )
-        result = await asyncio.to_thread(global_invoker.execute_command, command)
-
-        # Accept both shapes: inner ADR-0029 (status/data) or outer invoker envelope (status='completed', result=ADR-0029)
-        payload = result.get("result") if result.get("status") == "completed" else result
-        if not isinstance(payload, dict):
-            payload = {}
-
-        if payload.get("status") == "error" or result.get("status") == "error":
-            err = payload.get("error") or result.get("error") or {}
-            msg = err.get("message", "Failed to list conversations") if isinstance(err, dict) else str(err)
-            logger.warning("list_conversations_command_failed", error=msg)
-            return ConversationListResponse(conversations=[])
-
-        data = payload.get("data") or {}
-        raw = data.get("conversations") or []
-        conversations = [_conversation_item_from_row(c) for c in raw]
-        return ConversationListResponse(conversations=conversations)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.warning("list_conversations_failed", error=str(e), exc_info=True)
-        return ConversationListResponse(conversations=[])
+        listed = await asyncio.to_thread(_people_conversations, tenant_id, project_id, owner_id, principal.id)
+    except Exception as exc:
+        logger.error("people_conversations_unavailable", tenant_id=tenant_id, project_id=project_id,
+                     error=str(exc), error_type=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="The conversation list cannot be read right now")
+    owners = {c.owner_id for c in listed.get("conversations", [])} | {t.owner_id for t in listed.get("totals", [])}
+    names = await resolve_principals([tenant_id], owners)
+    return PeopleConversationsResponse(**listed, tenant_id=tenant_id, project_id=project_id, principals=names)
 
 
 @router.get(
     "/{conversation_id}",
     summary="Get conversation details",
     description=(
-        'Get conversation history and counts for a specific conversation. Each history message may include **agent_id** (qualified registry id) for the authoring agent, **parent_agent_id** when the author is a nested loop, **thinking_text** when provider reasoning was stored, **tool_summaries** (name, status, preview) when tools ran, **media** (artifact-backed images from this turn), **cost_usd** when that agent loop recorded a priced estimate, and **spawn_children** when this turn created isolated spawn conversations. The conversation may include **cost_usd** for the priced conversation rollup, **turn_agent_id** when follow-up uses a different agent than the list scope, and **parent_conversation_id** (null for root chats).'
+        'Get conversation history and counts for a specific conversation. Each history message may include **agent_id** (qualified registry id) for the authoring agent, **parent_agent_id** when the author is a nested loop, **thinking_text** when provider reasoning was stored (with **thinking_ms**, how long the agent thought, when it was timed), **model_calls** (each model call of the turn: label, status, step, duration, model), **tool_summaries** (name, status, preview) when tools ran, **media** (artifact-backed images from this turn), **citations** (sources the tools of this turn showed the model: places in files, and links from web search, bundle tools and MCP tools; cited where the reply names them), **cost_usd** when that agent loop recorded a priced estimate, **history_sent** (how much of the conversation the model was sent), and **spawn_children** when this turn created isolated spawn conversations. The conversation may include **summary** (its sentences and when it was written; null until it has gone quiet), **cost_usd** for the priced conversation rollup, **turn_agent_id** when follow-up uses a different agent than the list scope, and **parent_conversation_id** (null for root chats). An id that was never created is 404 with code conversation_not_found.'
     ),
     response_model=ConversationDetailResponse,
     response_description="Conversation details with typed history messages and counts",
+    responses={200: {"description": "Conversation returned"}, **_ERROR_RESPONSES},
 )
 async def get_conversation(
     request: Request,
     conversation_id: str,
+    cursor: Optional[str] = Query(None, description="The next_cursor of the page read before; omit for the newest page",
+                                  json_schema_extra={"example": "151"}),
+    page_size: int = Query(DEFAULT_PAGE_TURNS, ge=1, le=MAX_PAGE_TURNS, description="Turns on the page (1 to 200)"),
     principal: Principal = Depends(get_current_principal),
 ):
     """
     Get conversation details: history and counts via conversation_get command.
     Auth: same as chat (JWT, X-API-Key, or service account).
-    Returns empty history when workers are unavailable (no 500) so the UI keeps working.
+    An id that was never created is 404 (``conversation_not_found``); when
+    the history cannot be read the answer is 503 with a reason.
 
     History items are typed in OpenAPI: each message may include **agent_id** when the canonical
     transcript recorded the authoring agent, **parent_agent_id** when the author
-    is a nested loop, **thinking_text** when provider reasoning was stored,
+    is a nested loop, **thinking_text** when provider reasoning was stored
+    (with **thinking_ms** when it was timed), **model_calls** (the turn's
+    model calls as their activity rows read),
     **tool_summaries** (name, status, preview) when tools ran, **media**
-    (artifact-backed images from this turn), and
-    **spawn_children** when this turn created isolated spawn conversations.
-    The conversation includes **parent_conversation_id** (null for root chats).
+    (artifact-backed images from this turn), **citations** (sources the
+    turn's tools showed the model: file places and links), and
+    **spawn_children** when this turn created isolated spawn conversations,
+    and **stopped** on a reply the person stopped (its text is what had
+    streamed). The conversation includes **parent_conversation_id** (null for root chats).
+    The history is one page: the newest ``page_size`` turns (50 unless set),
+    or with ``cursor`` the turns before the page that returned it;
+    ``next_cursor`` reads the page before, null at the conversation's start.
+    A cursor no page returned is 422.
     """
+    project_id, tenant_id, principal_id = get_principal_context(principal)
     try:
-        from motet.core.commands.builtin.conversation import conversation_get as conversation_get_cmd
-        from motet.core.commands.command_data_classes import GetConversationData
-        from ....core.workers import global_invoker
+        parse_page_cursor(cursor)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="cursor is not a next_cursor this endpoint returned")
+    return await _conversation_detail(conversation_id, project_id=project_id, tenant_id=tenant_id,
+                                      principal_id=principal_id, operation="get_conversation",
+                                      cursor=cursor, page_size=page_size)
 
-        global_invoker.initialize()
-        motet_id, tenant_id, principal_id = get_principal_context(principal)
-        command = _distributed_command(
-            conversation_get_cmd,
-            task_id=str(uuid4()),
-            conversation_id=conversation_id,
-            data=GetConversationData(conversation_id=conversation_id),
-            motet_id=motet_id,
-            tenant_id=tenant_id,
-            principal_id=principal_id,
-        )
-        result = await asyncio.to_thread(global_invoker.execute_command, command)
 
-        # Unwrap invoker envelope if present (status='completed', result=ADR-0029)
-        payload = result.get("result") if result.get("status") == "completed" else result
-        if not isinstance(payload, dict):
-            payload = {}
-        if payload.get("status") == "error" or result.get("status") == "error":
-            err = payload.get("error") or result.get("error") or {}
-            msg = err.get("message", "Failed to get conversation") if isinstance(err, dict) else str(err)
-            _raise_if_conversation_access_denied(msg)
-            logger.warning("get_conversation_command_failed", conversation_id=conversation_id, error=msg)
-            return ConversationDetailResponse(
-                conversation_id=conversation_id,
-                history=[],
-                counts={"memory": 0, "vector": 0},
-                summary=None,
-                warning=None,
-            )
+async def _conversation_detail(conversation_id: str, *, project_id: str, tenant_id: str, principal_id: str,
+                               operation: str, cursor: Optional[str] = None,
+                               page_size: int = DEFAULT_PAGE_TURNS) -> "ConversationDetailResponse":
+    """A page of the conversation's history and its counts, read by ``conversation_get`` as ``principal_id``."""
+    from motet.core.commands.builtin.conversation import conversation_get as conversation_get_cmd
+    from motet.core.commands.command_data_classes import GetConversationData
 
-        data = payload.get("data") or {}
-        return ConversationDetailResponse(
-            conversation_id=data.get("conversation_id", conversation_id),
-            history=_coerce_conversation_history(data.get("history")),
-            counts=data.get("counts") or {"memory": 0, "vector": 0},
-            summary=data.get("summary"),
-            warning=data.get("warning"),
-            cost_usd=_conversation_priced_cost(tenant_id, conversation_id),
-            turn_agent_id=data.get("turn_agent_id"),
-            parent_conversation_id=data.get("parent_conversation_id"),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.warning("get_conversation_failed", conversation_id=conversation_id, error=str(e), exc_info=True)
-        return ConversationDetailResponse(
-            conversation_id=conversation_id,
-            history=[],
-            counts={"memory": 0, "vector": 0},
-            summary=None,
-            warning=None,
-        )
+    command = _distributed_command(
+        conversation_get_cmd,
+        task_id=str(uuid4()),
+        conversation_id=conversation_id,
+        data=GetConversationData(conversation_id=conversation_id, cursor=cursor, page_size=page_size),
+        project_id=project_id,
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+    )
+    data = await _run_conversation_command(command, operation=operation, conversation_id=conversation_id)
+    if data.get("found") is False:
+        raise PublicHTTPException(public_error(PublicErrorCode.CONVERSATION_NOT_FOUND))
+    return ConversationDetailResponse(
+        conversation_id=data.get("conversation_id", conversation_id),
+        history=_coerce_conversation_history(data.get("history")),
+        next_cursor=data.get("next_cursor"),
+        counts=data.get("counts") or {"memory": 0, "vector": 0},
+        summary=data.get("summary"),
+        cost_usd=_conversation_priced_cost(tenant_id, conversation_id),
+        turn_agent_id=data.get("turn_agent_id"),
+        parent_conversation_id=data.get("parent_conversation_id"),
+    )
+
+
+#: The query option that also deletes the files the chats made.
+DELETE_FILES_QUERY = Query(False, description="Also delete the files the chats made (screenshots, generated images, "
+                                              "files tools wrote); without it they stay with the person's files")
+
+
+async def _clear(conversation_id: str, principal: Principal, *, operation: str,
+                 delete_files: bool = False) -> ConversationClearResponse:
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    return await _clear_as(conversation_id, project_id=project_id, tenant_id=tenant_id, principal_id=principal_id,
+                           operation=operation, delete_files=delete_files)
+
+
+async def _clear_as(conversation_id: str, *, project_id: str, tenant_id: str, principal_id: str,
+                    operation: str, delete_files: bool = False) -> ConversationClearResponse:
+    """Clear the conversation (registry, memories, vectors, isolated descendants) as ``principal_id``, its owner;
+    with ``delete_files``, the files the chats made too."""
+    from motet.core.commands.builtin.conversation import conversation_clear as conversation_clear_cmd
+    from motet.core.commands.command_data_classes import ClearConversationData
+
+    command = _distributed_command(
+        conversation_clear_cmd,
+        task_id=str(uuid4()),
+        conversation_id=conversation_id,
+        data=ClearConversationData(conversation_id=conversation_id, delete_files=delete_files),
+        project_id=project_id,
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+    )
+    data = await _run_conversation_command(command, operation=operation, conversation_id=conversation_id)
+    return _clear_response(conversation_id, data)
 
 
 @router.post(
     "/{conversation_id}/clear",
     summary="Clear conversation",
-    description="Clear this conversation and its isolated descendants from the registry and associated memories/vectors",
+    description=(
+        "Clear this conversation and its isolated descendants from the registry and associated memories/vectors "
+        "and discard their workspaces. The files the chats made stay unless delete_files is set"
+    ),
     response_model=ConversationClearResponse,
     response_description="Clear operation results",
+    responses={200: {"description": "Conversation cleared"}, **_ERROR_RESPONSES},
 )
 async def clear_conversation(
     conversation_id: str,
+    delete_files: bool = DELETE_FILES_QUERY,
     principal: Principal = Depends(get_current_principal),
 ):
     """
     Clear a conversation via conversation_clear (registry + memory/vector, plus isolated descendants).
     Auth: same as chat (JWT, X-API-Key, or service account).
     """
-    try:
-        from motet.core.commands.builtin.conversation import conversation_clear as conversation_clear_cmd
-        from motet.core.commands.command_data_classes import ClearConversationData
-        from ....core.workers import global_invoker
-
-        global_invoker.initialize()
-        motet_id, tenant_id, principal_id = get_principal_context(principal)
-        command = _distributed_command(
-            conversation_clear_cmd,
-            task_id=str(uuid4()),
-            conversation_id=conversation_id,
-            data=ClearConversationData(conversation_id=conversation_id),
-            motet_id=motet_id,
-            tenant_id=tenant_id,
-            principal_id=principal_id,
-        )
-        result = await asyncio.to_thread(global_invoker.execute_command, command)
-
-        payload = result.get("result") if result.get("status") == "completed" else result
-        if not isinstance(payload, dict):
-            payload = {}
-        if payload.get("status") == "error" or result.get("status") == "error":
-            err = payload.get("error") or result.get("error") or {}
-            msg = err.get("message", "Failed to clear conversation") if isinstance(err, dict) else str(err)
-            _raise_if_conversation_access_denied(msg)
-            logger.warning("clear_conversation_command_failed", conversation_id=conversation_id, error=msg)
-            raise HTTPException(status_code=500, detail=msg)
-
-        data = payload.get("data") or {}
-        return _clear_response(conversation_id, data)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("clear_conversation_failed", conversation_id=conversation_id, error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to clear conversation: {str(e)}") from e
+    return await _clear(conversation_id, principal, operation="clear_conversation", delete_files=delete_files)
 
 
 @router.patch(
@@ -728,6 +1054,7 @@ async def clear_conversation(
     description="Update the display title of a conversation",
     response_model=ConversationRenameResponse,
     response_description="Updated conversation id and title",
+    responses={200: {"description": "Conversation renamed"}, **_ERROR_RESPONSES},
 )
 async def rename_conversation(
     conversation_id: str,
@@ -738,93 +1065,156 @@ async def rename_conversation(
     Rename a conversation via conversation_rename command.
     Auth: same as chat (JWT, X-API-Key, or service account).
     """
-    try:
-        from motet.core.commands.builtin.conversation import conversation_rename as conversation_rename_cmd
-        from motet.core.commands.command_data_classes import UpdateConversationTitleData
-        from ....core.workers import global_invoker
+    from motet.core.commands.builtin.conversation import conversation_rename as conversation_rename_cmd
+    from motet.core.commands.command_data_classes import UpdateConversationTitleData
 
-        global_invoker.initialize()
-        motet_id, tenant_id, principal_id = get_principal_context(principal)
-        command = _distributed_command(
-            conversation_rename_cmd,
-            task_id=str(uuid4()),
-            conversation_id=conversation_id,
-            data=UpdateConversationTitleData(conversation_id=conversation_id, title=body.title.strip()),
-            motet_id=motet_id,
-            tenant_id=tenant_id,
-            principal_id=principal_id,
-        )
-        result = await asyncio.to_thread(global_invoker.execute_command, command)
-
-        payload = result.get("result") if result.get("status") == "completed" else result
-        if not isinstance(payload, dict):
-            payload = {}
-        if payload.get("status") == "error" or result.get("status") == "error":
-            err = payload.get("error") or result.get("error") or {}
-            msg = err.get("message", "Failed to rename conversation") if isinstance(err, dict) else str(err)
-            _raise_if_conversation_access_denied(msg)
-            logger.warning("rename_conversation_command_failed", conversation_id=conversation_id, error=msg)
-            raise HTTPException(status_code=500, detail=msg)
-
-        data = payload.get("data") or {}
-        return ConversationRenameResponse(
-            conversation_id=data.get("conversation_id", conversation_id),
-            title=data.get("title", body.title.strip()),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("rename_conversation_failed", conversation_id=conversation_id, error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to rename conversation: {str(e)}") from e
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    command = _distributed_command(
+        conversation_rename_cmd,
+        task_id=str(uuid4()),
+        conversation_id=conversation_id,
+        data=UpdateConversationTitleData(conversation_id=conversation_id, title=body.title.strip()),
+        project_id=project_id,
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+    )
+    data = await _run_conversation_command(command, operation="rename_conversation", conversation_id=conversation_id)
+    return ConversationRenameResponse(
+        conversation_id=data.get("conversation_id", conversation_id),
+        title=data.get("title", body.title.strip()),
+    )
 
 
 @router.delete(
     "/{conversation_id}",
     summary="Delete conversation",
-    description="Remove this conversation and its isolated descendants from the registry and clear associated memories/vectors",
+    description=(
+        "Remove this conversation and its isolated descendants from the registry, clear associated memories/vectors "
+        "and discard their workspaces with every file in them. The files the chats made (screenshots, generated "
+        "images, files tools wrote) stay with the person's files unless delete_files is set"
+    ),
     response_model=ConversationClearResponse,
     response_description="Deleted conversation id and cleared counts",
+    responses={200: {"description": "Conversation deleted"}, **_ERROR_RESPONSES},
 )
 async def delete_conversation(
     conversation_id: str,
+    delete_files: bool = DELETE_FILES_QUERY,
     principal: Principal = Depends(get_current_principal),
 ):
     """
-    Delete a conversation (same as clear): registry + memory/vector via conversation_clear, including isolated descendants.
+    Delete a conversation (same as clear) via conversation_clear, including isolated descendants: registry,
+    memory/vector and their workspaces (seat and volume); with delete_files, the files the chats made.
     Auth: same as chat (JWT, X-API-Key, or service account).
     """
-    try:
-        from motet.core.commands.builtin.conversation import conversation_clear as conversation_clear_cmd
-        from motet.core.commands.command_data_classes import ClearConversationData
-        from ....core.workers import global_invoker
+    return await _clear(conversation_id, principal, operation="delete_conversation", delete_files=delete_files)
 
-        global_invoker.initialize()
-        motet_id, tenant_id, principal_id = get_principal_context(principal)
-        command = _distributed_command(
-            conversation_clear_cmd,
-            task_id=str(uuid4()),
-            conversation_id=conversation_id,
-            data=ClearConversationData(conversation_id=conversation_id),
-            motet_id=motet_id,
-            tenant_id=tenant_id,
-            principal_id=principal_id,
-        )
-        result = await asyncio.to_thread(global_invoker.execute_command, command)
 
-        payload = result.get("result") if result.get("status") == "completed" else result
-        if not isinstance(payload, dict):
-            payload = {}
-        if payload.get("status") == "error" or result.get("status") == "error":
-            err = payload.get("error") or result.get("error") or {}
-            msg = err.get("message", "Failed to delete conversation") if isinstance(err, dict) else str(err)
-            _raise_if_conversation_access_denied(msg)
-            logger.warning("delete_conversation_command_failed", conversation_id=conversation_id, error=msg)
-            raise HTTPException(status_code=500, detail=msg)
+class AdminConversationRequest(BaseModel):
+    """An admin's open, export or delete of a person's conversation: a reason, unless an open case covers them."""
 
-        data = payload.get("data") or {}
-        return _clear_response(conversation_id, data)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("delete_conversation_failed", conversation_id=conversation_id, error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to delete conversation: {str(e)}") from e
+    reason: Optional[str] = Field(default=None, max_length=500, description="Why (5 to 500 characters); not "
+                                  "needed inside an open case that covers the person",
+                                  json_schema_extra={"example": "HR ticket 88: the hand-over discussion"})
+
+
+class AdminConversationResponse(BaseModel):
+    """A person's conversation an admin opened or exported: its owner, title and transcript, read only."""
+
+    owner_id: str = Field(..., description="Whose conversation it is", json_schema_extra={"example": "u-123"})
+    tenant_id: str = Field(..., description="The organization", json_schema_extra={"example": "acme"})
+    project_id: str = Field(..., description="The project", json_schema_extra={"example": "default"})
+    title: Optional[str] = Field(None, description="Its title (the person's first message)")
+    basis: str = Field(..., description="What allowed the read: owner, case or reason", json_schema_extra={"example": "case"})
+    conversation: ConversationDetailResponse = Field(..., description="The whole transcript as its owner sees it "
+                                                     "(every page; next_cursor is null)")
+    exported_at: Optional[datetime] = Field(default=None, description="When it was exported (an export only)")
+
+
+async def _admin_read(conversation_id: str, principal: Principal, scope: ManageAppScope, reason: Optional[str],
+                      action: str) -> tuple[str, str, str, str]:
+    """(tenant, project, owner, basis) for an admin's action on a conversation, its access row written."""
+    from motet.core.conversations.ownership import get_conversation_owner_sync
+    from motet.core.privacy.access import Item, ItemKind
+    from ..shared.content_access import authorize_content_read
+
+    tenant_id, project_id = admin_project_scope(principal, scope)
+    owner = await asyncio.to_thread(get_conversation_owner_sync, project_id, tenant_id, conversation_id)
+    if not owner:
+        raise PublicHTTPException(public_error(PublicErrorCode.CONVERSATION_NOT_FOUND))
+    item = Item(ItemKind.CONVERSATION, conversation_id, owner_id=owner, tenant_id=tenant_id, project_id=project_id)
+    access = await authorize_content_read(principal, item, action=action, project_id=project_id, reason=reason)
+    return tenant_id, project_id, owner, access.basis.value
+
+
+async def _admin_conversation(conversation_id: str, principal: Principal, scope: ManageAppScope,
+                              reason: Optional[str], action: str) -> AdminConversationResponse:
+    from motet.core.conversations.registry import get_conversation_sync
+
+    tenant_id, project_id, owner, basis = await _admin_read(conversation_id, principal, scope, reason, action)
+    # The read runs as the owner, the only principal the transcript opens for; the access row names the admin.
+    # An admin opens or exports the whole transcript: every page, oldest page first in the history.
+    detail = await _conversation_detail(conversation_id, project_id=project_id, tenant_id=tenant_id,
+                                        principal_id=owner, operation=action, page_size=MAX_PAGE_TURNS)
+    while detail.next_cursor:
+        older = await _conversation_detail(conversation_id, project_id=project_id, tenant_id=tenant_id,
+                                           principal_id=owner, operation=action, cursor=detail.next_cursor,
+                                           page_size=MAX_PAGE_TURNS)
+        detail = detail.model_copy(update={"history": older.history + detail.history,
+                                           "next_cursor": older.next_cursor})
+    row = await asyncio.to_thread(get_conversation_sync, project_id, tenant_id, owner, conversation_id) or {}
+    return AdminConversationResponse(owner_id=owner, tenant_id=tenant_id, project_id=project_id, title=row.get("title"),
+                                     basis=basis, conversation=detail)
+
+
+_ADMIN_RESPONSES: Dict[int | str, Dict[str, Any]] = {
+    403: {"description": "Needs an admin; or a case or a reason (reason_needed); or the setting is off (admin_access_off)"},
+    404: {"description": "No such conversation in the project"},
+    503: {"description": "The Audit row could not be written or the transcript read; nothing was read"},
+}
+
+
+@router.post("/{conversation_id}/admin-open", response_model=AdminConversationResponse,
+             summary="Open a person's conversation (admins: a case or a reason, recorded)",
+             responses={200: {"description": "The transcript, read only"}, **_ADMIN_RESPONSES})
+async def admin_open_conversation(
+    conversation_id: str,
+    body: AdminConversationRequest = Body(default_factory=AdminConversationRequest),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_current_principal),
+) -> AdminConversationResponse:
+    """Read a person's conversation with its title, inside an open case that covers them or with a reason, while
+    the organization's admin data access is with_reason. Writes an access row (``api.conversation_view``) first."""
+    return await _admin_conversation(conversation_id, principal, scope, body.reason, CONVERSATION_VIEW_ACTION)
+
+
+@router.post("/{conversation_id}/admin-export", response_model=AdminConversationResponse,
+             summary="Export a person's conversation (admins: a case or a reason, recorded)",
+             responses={200: {"description": "The transcript as a file's content"}, **_ADMIN_RESPONSES})
+async def admin_export_conversation(
+    conversation_id: str,
+    body: AdminConversationRequest = Body(default_factory=AdminConversationRequest),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_current_principal),
+) -> AdminConversationResponse:
+    """The same as an open, recorded as an export (``api.conversation_export``), with the export's time."""
+    exported = await _admin_conversation(conversation_id, principal, scope, body.reason, CONVERSATION_EXPORT_ACTION)
+    return exported.model_copy(update={"exported_at": datetime.now(timezone.utc)})
+
+
+@router.post("/{conversation_id}/admin-delete", response_model=ConversationClearResponse,
+             summary="Delete a person's conversation (admins: a case or a reason, recorded)",
+             responses={200: {"description": "Deleted"}, **_ADMIN_RESPONSES})
+async def admin_delete_conversation(
+    conversation_id: str,
+    delete_files: bool = DELETE_FILES_QUERY,
+    body: AdminConversationRequest = Body(default_factory=AdminConversationRequest),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_current_principal),
+) -> ConversationClearResponse:
+    """Delete a person's conversation and its isolated descendants under the same rule as an open
+    (``api.conversation_delete`` written first)."""
+    tenant_id, project_id, owner, _basis = await _admin_read(conversation_id, principal, scope, body.reason,
+                                                             CONVERSATION_DELETE_ACTION)
+    return await _clear_as(conversation_id, project_id=project_id, tenant_id=tenant_id, principal_id=owner,
+                           operation=CONVERSATION_DELETE_ACTION, delete_files=delete_files)

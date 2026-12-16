@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-11-11
 
 Description:
     Unit tests for the S3-compatible artifact store backend. These tests verify
     encrypted payload round-tripping, Redis-backed metadata indexes, portal
-    Redis wrapping, envelope-only run_blocking_io, and backend factory
-    selection without requiring a live S3 or SeaweedFS service.
+    Redis wrapping, envelope-only run_blocking_io, backend factory
+    selection, the rebuild of a tenant's listing from its S3 sidecars, and
+    chunk removal on delete, without requiring a live S3 or SeaweedFS
+    service.
 
 Dependencies:
     - pytest: test runner
@@ -26,7 +28,10 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 from typing import Any, Dict
+
+import pytest
 from unittest.mock import patch
 
 
@@ -82,6 +87,10 @@ class FakeS3Client:
 
     def get_object(self, *, Bucket: str, Key: str, Range: str | None = None, **kwargs: Any) -> Dict[str, Any]:
         self.get_calls.append({"Key": Key, "Range": Range})
+        if (Bucket, Key) not in self.objects:
+            from botocore.exceptions import ClientError
+
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "The specified key does not exist."}}, "GetObject")
         data = self.objects[(Bucket, Key)]
         if Range:
             spec = Range.replace("bytes=", "")
@@ -93,6 +102,15 @@ class FakeS3Client:
     def delete_object(self, *, Bucket: str, Key: str) -> None:
         self.deleted.append((Bucket, Key))
         self.objects.pop((Bucket, Key), None)
+
+    def list_objects_v2(self, *, Bucket: str, Prefix: str, ContinuationToken: str = "") -> Dict[str, Any]:
+        # Two keys a page, so the transport's paging is exercised.
+        keys = sorted(k for b, k in self.objects if b == Bucket and k.startswith(Prefix))
+        start = int(ContinuationToken or 0)
+        page = keys[start:start + 2]
+        more = start + 2 < len(keys)
+        return {"Contents": [{"Key": k} for k in page], "IsTruncated": more,
+                **({"NextContinuationToken": str(start + 2)} if more else {})}
 
 
 class DummyEncryptionService:
@@ -107,6 +125,11 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 class DummyS3Config:
     artifact_store_backend = "s3"
@@ -151,7 +174,7 @@ def test_s3_store_roundtrips_encrypted_bytes_payload() -> None:
         content_type="application/octet-stream",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     object_keys = {key for _, key in s3.objects}
@@ -159,7 +182,7 @@ def test_s3_store_roundtrips_encrypted_bytes_payload() -> None:
     assert any(key.endswith(f"{artifact_id}.metadata.json") for key in object_keys)
     assert redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["tenant_id"] == "tenant-a"
     assert redis.ttls == {}
-    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == payload
+    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") == payload
 
 
 def test_s3_store_applies_explicit_ttl_to_redis_metadata() -> None:
@@ -172,7 +195,7 @@ def test_s3_store_applies_explicit_ttl_to_redis_metadata() -> None:
         content_type="text/plain",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
         ttl_seconds=123,
     )
 
@@ -195,7 +218,7 @@ def test_s3_store_list_uses_redis_source_index() -> None:
         metadata={"conversation_id": "conv-1"},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
     store.put(
         payload="b",
@@ -205,7 +228,7 @@ def test_s3_store_list_uses_redis_source_index() -> None:
         metadata={"conversation_id": "conv-1"},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     results = store.list(
@@ -213,7 +236,7 @@ def test_s3_store_list_uses_redis_source_index() -> None:
         source_artifact_id="source-a",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert [item.id for item in results] == [derived_a]
@@ -224,11 +247,11 @@ def test_s3_store_delete_removes_object_and_metadata() -> None:
     s3 = FakeS3Client()
     store = _make_store(redis, s3)
 
-    artifact_id = store.put(payload="data", tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
+    artifact_id = store.put(payload="data", tenant_id="tenant-a", principal_id="principal-1", project_id="default")
     object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"]
     metadata_object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["metadata_object_key"]
 
-    assert store.delete(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") is True
+    assert store.delete(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") is True
     assert ("motet-artifacts", object_key) in s3.deleted
     assert ("motet-artifacts", metadata_object_key) in s3.deleted
     assert f"tenant-a:meta:art:{artifact_id}" not in redis.hashes
@@ -249,7 +272,7 @@ def test_s3_store_recovers_metadata_from_sidecar_and_rehydrates_indexes() -> Non
         metadata={"conversation_id": "conv-1"},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     redis.hashes.clear()
@@ -259,7 +282,7 @@ def test_s3_store_recovers_metadata_from_sidecar_and_rehydrates_indexes() -> Non
         artifact_id,
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert meta is not None
@@ -282,7 +305,7 @@ def test_s3_store_recovers_raw_video_metadata_from_sidecar() -> None:
         content_type="video/mp4",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
     object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"]
     sidecar_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["metadata_object_key"]
@@ -297,7 +320,7 @@ def test_s3_store_recovers_raw_video_metadata_from_sidecar() -> None:
         artifact_id,
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert meta is not None
@@ -305,7 +328,7 @@ def test_s3_store_recovers_raw_video_metadata_from_sidecar() -> None:
     assert meta.payload_format == "raw"
     assert redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"] == object_key
     assert artifact_id in redis.zsets["tenant-a:idx:art:tenant:tenant-a"]
-    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == payload
+    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") == payload
 
 
 def test_s3_store_video_payload_stored_raw_with_sse() -> None:
@@ -319,7 +342,7 @@ def test_s3_store_video_payload_stored_raw_with_sse() -> None:
         content_type="video/mp4",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"]
@@ -331,9 +354,9 @@ def test_s3_store_video_payload_stored_raw_with_sse() -> None:
     assert s3.put_kwargs[object_key]["SSEKMSKeyId"] == "kms-key-1"
     assert s3.put_kwargs[object_key]["ContentType"] == "video/mp4"
 
-    meta = store.get_metadata(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
+    meta = store.get_metadata(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
     assert meta is not None and meta.payload_format == "raw"
-    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == payload
+    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") == payload
 
 
 def test_s3_store_raw_get_range_uses_native_ranged_get() -> None:
@@ -347,7 +370,7 @@ def test_s3_store_raw_get_range_uses_native_ranged_get() -> None:
         content_type="video/mp4",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     s3.get_calls.clear()
@@ -357,7 +380,7 @@ def test_s3_store_raw_get_range_uses_native_ranged_get() -> None:
         end=19,
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert chunk == payload[10:20]
@@ -378,15 +401,15 @@ def test_s3_store_raw_get_range_clamps_to_payload_size() -> None:
         content_type="video/mp4",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert (
-        store.get_range(artifact_id, start=8, end=500, tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
+        store.get_range(artifact_id, start=8, end=500, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
         == b"89"
     )
     assert (
-        store.get_range(artifact_id, start=50, end=60, tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
+        store.get_range(artifact_id, start=50, end=60, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
         == b""
     )
 
@@ -402,7 +425,7 @@ def test_s3_store_raw_update_metadata_skips_wrapper_rewrite() -> None:
         metadata={"filename": "clip.mp4"},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
     object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"]
     body_before = s3.objects[("motet-artifacts", object_key)]
@@ -412,7 +435,7 @@ def test_s3_store_raw_update_metadata_skips_wrapper_rewrite() -> None:
         {"memo_asset_id": "asset-1"},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert updated is not None
@@ -420,6 +443,35 @@ def test_s3_store_raw_update_metadata_skips_wrapper_rewrite() -> None:
     assert updated.metadata["filename"] == "clip.mp4"
     # Payload object untouched — raw format has no wrapper to rewrite
     assert s3.objects[("motet-artifacts", object_key)] == body_before
+
+
+def test_s3_store_raw_update_metadata_refuses_unparseable_stored_metadata() -> None:
+    """Stored metadata that does not parse raises; the patch never overwrites it."""
+    from motet.core.security.record_errors import RecordUnreadable
+
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    artifact_id = store.put(
+        payload=b"video-bytes",
+        content_type="video/mp4",
+        metadata={"filename": "clip.mp4"},
+        tenant_id="tenant-a",
+        principal_id="principal-1",
+        project_id="default",
+    )
+    meta_key = f"tenant-a:meta:art:{artifact_id}"
+    redis.hashes[meta_key]["metadata"] = "{not json"
+
+    with pytest.raises(RecordUnreadable):
+        store.update_metadata(
+            artifact_id,
+            {"memo_asset_id": "asset-1"},
+            tenant_id="tenant-a",
+            principal_id="principal-1",
+            project_id="default",
+        )
+    assert redis.hashes[meta_key]["metadata"] == "{not json"
 
 
 def test_s3_store_raw_disabled_falls_back_to_envelope() -> None:
@@ -434,15 +486,15 @@ def test_s3_store_raw_disabled_falls_back_to_envelope() -> None:
         content_type="video/mp4",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     object_key = redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["object_key"]
     assert object_key.endswith(f"{artifact_id}.json")
     assert redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["payload_format"] == "envelope"
-    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == payload
+    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") == payload
     assert (
-        store.get_range(artifact_id, start=0, end=4, tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
+        store.get_range(artifact_id, start=0, end=4, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
         == payload[:5]
     )
 
@@ -466,14 +518,14 @@ def test_s3_envelope_methods_use_run_blocking_io_for_encrypt_only() -> None:
             content_type="application/octet-stream",
             tenant_id="tenant-a",
             principal_id="principal-1",
-            motet_id="default",
+            project_id="default",
         )
         assert (
             store.get(
                 artifact_id,
                 tenant_id="tenant-a",
                 principal_id="principal-1",
-                motet_id="default",
+                project_id="default",
             )
             == b"loop-offload"
         )
@@ -484,12 +536,12 @@ def test_s3_envelope_methods_use_run_blocking_io_for_encrypt_only() -> None:
                 end=3,
                 tenant_id="tenant-a",
                 principal_id="principal-1",
-                motet_id="default",
+                project_id="default",
             )
             == b"loop"
         )
 
-    assert called == ["prepare_put", "process_get", "process_get"]
+    assert called == ["prepare_put", "process_get_json", "process_get_json"]
 
 
 def test_s3_raw_video_put_skips_store_encrypt_offload() -> None:
@@ -511,14 +563,14 @@ def test_s3_raw_video_put_skips_store_encrypt_offload() -> None:
             content_type="video/mp4",
             tenant_id="tenant-a",
             principal_id="principal-1",
-            motet_id="default",
+            project_id="default",
         )
         assert (
             store.get(
                 artifact_id,
                 tenant_id="tenant-a",
                 principal_id="principal-1",
-                motet_id="default",
+                project_id="default",
             )
             == b"0123456789"
         )
@@ -529,7 +581,7 @@ def test_s3_raw_video_put_skips_store_encrypt_offload() -> None:
                 end=3,
                 tenant_id="tenant-a",
                 principal_id="principal-1",
-                motet_id="default",
+                project_id="default",
             )
             == b"0123"
         )
@@ -561,9 +613,158 @@ def test_get_artifact_store_selects_s3_backend() -> None:
     sentinel = object()
     redis_artifact_store._global_store = None
     try:
-        with patch("motet.core.artifacts.redis_artifact_store.Config", return_value=DummyS3Config()), patch(
+        with patch("motet.core.artifacts.redis_artifact_store.own_config", return_value=DummyS3Config()), patch(
             "motet.core.artifacts.s3_artifact_store.S3ArtifactStore", return_value=sentinel
         ):
             assert redis_artifact_store.get_artifact_store() is sentinel
     finally:
         redis_artifact_store._global_store = None
+
+
+def test_s3_store_delete_drops_the_artifacts_chunks() -> None:
+    redis = FakeRedis()
+    store = _make_store(redis, FakeS3Client())
+    artifact_id = store.put(payload="data", tenant_id="tenant-a", principal_id="principal-1", project_id="default")
+
+    with patch("motet.core.rag.repository.drop_artifact_chunks") as dropped:
+        assert store.delete(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
+    dropped.assert_called_once_with("tenant-a", artifact_id)
+
+
+def test_s3_store_rebuilds_a_tenants_listing_from_its_sidecars() -> None:
+    import time
+
+    from motet.core.artifacts.types import ArtifactKind
+
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    ids = [
+        store.put(payload=f"doc {n}", kind=ArtifactKind.DERIVED_TEXT, source_artifact_id="src", tenant_id="tenant-a",
+                  principal_id="p1", project_id="default")
+        for n in range(3)
+    ]
+    other = store.put(payload="theirs", tenant_id="tenant-b", principal_id="p2", project_id="default")
+    # One artifact past its expiry: its sidecar says so.
+    expired_key = redis.hashes[f"tenant-a:meta:art:{ids[2]}"]["metadata_object_key"]
+    stale = dict(redis.hashes[f"tenant-a:meta:art:{ids[2]}"], expires_at=str(time.time() - 10))
+    s3.objects[("motet-artifacts", expired_key)] = json.dumps(stale).encode()
+    kept = dict(redis.hashes[f"tenant-a:meta:art:{ids[1]}"])
+
+    redis.hashes.clear()
+    redis.zsets.clear()
+    redis.hashes[f"tenant-a:meta:art:{ids[1]}"] = kept  # written again since the loss: left alone
+
+    counts = store.rebuild_tenant_indexes("tenant-a")
+
+    assert counts == {"sidecars": 3, "restored": 1, "present": 1, "expired": 1, "unreadable": 0}
+    assert set(redis.zsets["tenant-a:idx:art:tenant:tenant-a"]) == {ids[0]}
+    assert ids[0] in redis.zsets["tenant-a:idx:art:tenant:tenant-a:source:src:kind:derived_text"]
+    assert f"tenant-b:meta:art:{other}" not in redis.hashes  # another tenant's prefix is not read
+    listed = store.list(tenant_id="tenant-a", principal_id="p1", project_id="default")
+    assert [m.id for m in listed] == [ids[0]]
+
+
+def test_rebuild_artifact_indexes_is_none_off_s3() -> None:
+    from motet.core.artifacts.s3_artifact_store import rebuild_artifact_indexes
+
+    with patch("motet.core.artifacts.redis_artifact_store.get_artifact_store", return_value=object()):
+        assert rebuild_artifact_indexes("tenant-a") is None
+
+
+def test_s3_store_purges_only_the_tenants_prefix() -> None:
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    for n in range(3):
+        store.put(payload=f"doc {n}", tenant_id="tenant-a", principal_id="p1", project_id="default")
+    store.put(payload="theirs", tenant_id="tenant-b", principal_id="p2", project_id="default")
+
+    assert store.purge_tenant_objects("tenant-a") == 6  # three payloads and their sidecars
+    assert [k for _b, k in s3.objects] and all("/tenant/tenant-b/" in k for _b, k in s3.objects)
+
+
+def test_rebuild_queues_the_restored_artifacts_that_were_indexed() -> None:
+    from motet.core.artifacts.s3_artifact_store import rebuild_artifact_indexes
+    from motet.core.rag import reindex_queue
+    from tests.fixtures.memory_redis import MemoryRedis
+
+    redis = FakeRedis()
+    store = _make_store(redis, FakeS3Client())
+    store._cfg.artifact_rag_enabled = True
+    indexed = store.put(payload="doc", metadata={"prep_state_by_strategy": {"text": "prep_complete"}},
+                        tenant_id="tenant-a", principal_id="p1", project_id="default")
+    store.put(payload="never indexed", tenant_id="tenant-a", principal_id="p1", project_id="default")
+    redis.hashes.clear()
+    redis.zsets.clear()
+    queue = MemoryRedis()
+
+    with patch("motet.core.artifacts.redis_artifact_store.get_artifact_store", return_value=store), \
+            patch("motet.core.artifacts.s3_artifact_store.get_sync_redis_client", return_value=queue):
+        counts = rebuild_artifact_indexes("tenant-a")
+
+    assert counts["restored"] == 2 and counts["reindex_queued"] == 1
+    assert list(queue.hgetall(reindex_queue.queue_key("tenant-a"))) == [indexed]
+
+
+def test_a_missing_object_is_absent_but_an_s3_outage_raises() -> None:
+    """Not found answers None; any other S3 failure (outage, auth) is raised, never read as absent."""
+    from botocore.exceptions import ClientError
+
+    redis = FakeRedis()
+    s3 = FakeS3Client()
+    store = _make_store(redis, s3)
+    missing = ClientError({"Error": {"Code": "NoSuchKey", "Message": "no"}}, "GetObject")
+
+    def _get_missing(**kwargs):
+        raise missing
+
+    s3.get_object = _get_missing  # type: ignore[method-assign]
+    assert store._read_metadata_sidecar("acme/artifacts/x.meta.json") is None
+
+    def _get_down(**kwargs):
+        raise ConnectionError("s3 unreachable")
+
+    s3.get_object = _get_down  # type: ignore[method-assign]
+    with pytest.raises(ConnectionError):
+        store._read_metadata_sidecar("acme/artifacts/x.meta.json")
+
+
+def test_is_not_found_knows_each_transport() -> None:
+    from botocore.exceptions import ClientError
+    from obstore.exceptions import NotFoundError
+
+    from motet.core.artifacts.s3_transport import is_not_found
+
+    assert is_not_found(FileNotFoundError("x")) is True
+    assert is_not_found(ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")) is True
+    assert is_not_found(ClientError({"Error": {"Code": "404"}}, "HeadObject")) is True
+    assert is_not_found(ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")) is False
+    assert is_not_found(NotFoundError("x")) is True
+    assert is_not_found(ConnectionError("down")) is False
+
+
+@pytest.mark.parametrize("stored", ["{not json", "[1, 2]"], ids=["not-json", "not-an-object"])
+def test_s3_store_metadata_that_does_not_parse_raises_and_the_listing_skips_only_it(stored: str) -> None:
+    """Never ``{}`` in its place: get_metadata raises, list leaves that one out (warned) and keeps its index entry."""
+    from structlog.testing import capture_logs
+
+    from motet.core.security.record_errors import RecordUnreadable
+
+    redis = FakeRedis()
+    store = _make_store(redis, FakeS3Client())
+    scope = {"tenant_id": "tenant-a", "principal_id": "principal-1", "project_id": "default"}
+    good = store.put(payload="a", content_type="text/plain", metadata={"conversation_id": "conv-1"}, **scope)
+    bad = store.put(payload="b", content_type="text/plain", metadata={"conversation_id": "conv-1"}, **scope)
+    redis.hashes[f"tenant-a:meta:art:{bad}"]["metadata"] = stored
+
+    with pytest.raises(RecordUnreadable):
+        store.get_metadata(bad, **scope)
+    assert store.get_metadata(good, **scope).metadata == {"conversation_id": "conv-1"}
+
+    with capture_logs() as logs:
+        listed = store.list(**scope)
+    assert [item.id for item in listed] == [good]
+    skipped = [e for e in logs if e["event"] == "s3_artifact_store_list_entry_unreadable"]
+    assert skipped and skipped[0]["artifact_id"] == bad and skipped[0]["log_level"] == "warning"
+    assert any(bad in members for members in redis.zsets.values())

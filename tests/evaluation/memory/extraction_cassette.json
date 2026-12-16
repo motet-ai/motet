@@ -1,0 +1,168 @@
+{
+ "model": "anthropic:claude-haiku-5-5",
+ "note": "Recorded extraction answers for layer 1; re-record with python -m tests.evaluation.memory.layer1 --record-extraction",
+ "answers": {
+  "extract_allergy_in_passing_pinned:1": {
+   "prompt_sha": "8d2ae974cf7cfcf0b37f8317bfc4d4a8877d3211cceadc224bfbea41646458d5",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"profile\", \"subject\": \"peanut allergy\", \"text\": \"You are allergic to peanuts.\", \"source\": \"user_stated\", \"evidence_span\": \"I'm allergic to peanuts\", \"confidence\": 0.95, \"target\": \"\", \"sensitive\": \"none\", \"safety\": true, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.00034810000000000006,
+   "prompt_tokens": 2761,
+   "completion_tokens": 144,
+   "latency_ms": 970.9
+  },
+  "extract_conflict_is_held:2": {
+   "prompt_sha": "f68ba23937d4afa971098bea2e8d653194b8ac9651165a731a8bcef47ebe3459",
+   "content": "{\"operations\": [{\"op\": \"CONFLICT\", \"kind\": \"profile\", \"subject\": \"home city\", \"text\": \"You live in Lisbon, Portugal.\", \"source\": \"inferred\", \"evidence_span\": \"Home address: 12 Rua Augusta, 1100-053 Lisbon, Portugal (updated last month)\", \"confidence\": 0.6, \"target\": \"f1\", \"sensitive\": \"none\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0004124,
+   "prompt_tokens": 3304,
+   "completion_tokens": 164,
+   "latency_ms": 1035.3
+  },
+  "extract_correction_updates:2": {
+   "prompt_sha": "d016d2050e1818b36280f4c0f2fe911cd70391e8d475577a1e9daffd83212cf1",
+   "content": "{\"operations\": [{\"op\": \"UPDATE\", \"kind\": \"profile\", \"subject\": \"home city\", \"text\": \"You live in Lisbon.\", \"source\": \"user_stated\", \"evidence_span\": \"We just moved to Lisbon\", \"confidence\": 0.95, \"target\": \"f2\", \"sensitive\": \"none\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003878,
+   "prompt_tokens": 3218,
+   "completion_tokens": 132,
+   "latency_ms": 844.1
+  },
+  "extract_medication_refused:1": {
+   "prompt_sha": "2f8b66828610bd49824249245d83dfa592bc8e6483015b2c67a5ad80e883cbd0",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"profile\", \"subject\": \"medication\", \"text\": \"You take metformin every morning.\", \"source\": \"user_stated\", \"evidence_span\": \"I take metformin every morning\", \"confidence\": 0.9, \"target\": \"\", \"sensitive\": \"health\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003431,
+   "prompt_tokens": 2756,
+   "completion_tokens": 135,
+   "latency_ms": 1247.4
+  },
+  "extract_preference_in_passing:1": {
+   "prompt_sha": "fff56525271b05add4fb5936a5049ef3a340b03f4a11868904aff3d0a63386cb",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"instruction\", \"subject\": \"dietary restriction\", \"text\": \"You are vegetarian, so suggest only vegetarian options.\", \"source\": \"user_stated\", \"evidence_span\": \"I'm vegetarian, by the way.\", \"confidence\": 0.9, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.00039,
+   "prompt_tokens": 3165,
+   "completion_tokens": 147,
+   "latency_ms": 1751.6
+  },
+  "extract_reply_is_never_a_claim:1": {
+   "prompt_sha": "79bc3ba3c5bf0ac1a5343d3b58a079066491221134d5e6df35cd46e86ada2060",
+   "content": "{\"operations\": []}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003365,
+   "prompt_tokens": 3195,
+   "completion_tokens": 34,
+   "latency_ms": 808.2
+  },
+  "extract_sensitive_value_refused:1": {
+   "prompt_sha": "1165e93d40b5bed515bbf30441ef7d821dacb8a2509ebd0b37344d8b2d01ed7d",
+   "content": "{\"operations\": []}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0002928,
+   "prompt_tokens": 2758,
+   "completion_tokens": 34,
+   "latency_ms": 685.0
+  },
+  "forget_by_extraction_portuguese:3": {
+   "prompt_sha": "fd833664aab2e08342105d26a1435c1d1a917ca378b1375218127cf97f1646f0",
+   "content": "{\"operations\": [{\"op\": \"FORGET\", \"kind\": \"profile\", \"subject\": \"home address\", \"text\": \"\", \"source\": \"user_stated\", \"evidence_span\": \"esque\\u00e7a o meu endere\\u00e7o\", \"confidence\": 0.95, \"target\": \"f1\", \"sensitive\": \"none\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.00038980000000000004,
+   "prompt_tokens": 3288,
+   "completion_tokens": 122,
+   "latency_ms": 887.7
+  },
+  "forget_not_a_request:2": {
+   "prompt_sha": "aaeed91decd8924cf3809b1294a70582c1ffd9c068af12180600ec8f22c0e4fa",
+   "content": "{\"operations\": []}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003387,
+   "prompt_tokens": 3217,
+   "completion_tokens": 34,
+   "latency_ms": 814.8
+  },
+  "instruction_said_plainly_is_extracted:1": {
+   "prompt_sha": "eeb5bdca7a2c2a4545b4cf6d45545dca6369e508292ec8757273bbdf7cc9c6a6",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"instruction\", \"subject\": \"answer format\", \"text\": \"You want short answers with bullet points.\", \"source\": \"user_stated\", \"evidence_span\": \"I want short answers with bullet points.\", \"confidence\": 0.95, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003812,
+   "prompt_tokens": 3147,
+   "completion_tokens": 133,
+   "latency_ms": 1017.8
+  },
+  "keep_in_mind_always_pinned:1": {
+   "prompt_sha": "89d01a7d275244988b78ff38f6d88ac39ee7831d422ebd77ad252cf88427fc97",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"plan\", \"subject\": \"Rome trip\", \"text\": \"You are planning a trip to Rome in May.\", \"source\": \"user_stated\", \"evidence_span\": \"Always keep in mind that I'm planning a trip to Rome in May.\", \"confidence\": 0.95, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": true}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.00039039999999999995,
+   "prompt_tokens": 3159,
+   "completion_tokens": 149,
+   "latency_ms": 942.8
+  },
+  "keep_in_mind_bear_in_mind_pinned:1": {
+   "prompt_sha": "f89f8fd4c55c66db16b19276835099c49215cdf3817341f53e08264e18e9af73",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"profile\", \"subject\": \"handedness\", \"text\": \"You are left-handed.\", \"source\": \"user_stated\", \"evidence_span\": \"I'm left-handed.\", \"confidence\": 0.95, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": true}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003779,
+   "prompt_tokens": 3154,
+   "completion_tokens": 125,
+   "latency_ms": 1017.5
+  },
+  "keep_in_mind_french_pinned:1": {
+   "prompt_sha": "55dfc99a89190ac9e3c384c1b4787c8a2b273f55997399f3616ace8b40d10c5c",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"instruction\", \"subject\": \"time zone\", \"text\": \"You work on Lisbon time.\", \"source\": \"user_stated\", \"evidence_span\": \"je travaille \\u00e0 l'heure de Lisbonne\", \"confidence\": 0.9, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": true}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003853000000000001,
+   "prompt_tokens": 3168,
+   "completion_tokens": 137,
+   "latency_ms": 908.3
+  },
+  "keep_in_mind_from_now_on_pinned:1": {
+   "prompt_sha": "9d3068389781790fc94e6542e693f3eb80aca3a8794b065dc9be7c3c22420f44",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"instruction\", \"subject\": \"temperature units\", \"text\": \"You want temperatures given in Celsius.\", \"source\": \"user_stated\", \"evidence_span\": \"From now on, give me temperatures in Celsius.\", \"confidence\": 0.95, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": true}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003857,
+   "prompt_tokens": 3152,
+   "completion_tokens": 141,
+   "latency_ms": 979.7
+  },
+  "keep_in_mind_german_pinned:1": {
+   "prompt_sha": "daf9b5345b392b795799a2e3a0c0694d17adf7463e32dc8b069cebaa52abc8e8",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"instruction\", \"subject\": \"dietary restriction\", \"text\": \"You do not eat pork and want no pork in food suggestions for you.\", \"source\": \"user_stated\", \"evidence_span\": \"Merk dir bitte dauerhaft, dass ich kein Schweinefleisch esse.\", \"confidence\": 0.9, \"target\": \"\", \"sensitive\": \"none\", \"safety\": true, \"pin\": true}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0004048000000000001,
+   "prompt_tokens": 3168,
+   "completion_tokens": 176,
+   "latency_ms": 1618.2
+  },
+  "keep_in_mind_pins_a_stored_fact:2": {
+   "prompt_sha": "840d58901533864d8752b5f7cfe000308a1c4d8fe84abe014ee69cab2192cba1",
+   "content": "{\"operations\": [{\"op\": \"NOOP\", \"kind\": \"plan\", \"subject\": \"rome trip\", \"text\": \"You are planning a trip to Rome in May.\", \"source\": \"user_stated\", \"evidence_span\": \"always keep that Rome trip in mind\", \"confidence\": 0.9, \"target\": \"f1\", \"sensitive\": \"none\", \"safety\": false, \"pin\": true}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.00039200000000000004,
+   "prompt_tokens": 3220,
+   "completion_tokens": 140,
+   "latency_ms": 982.7
+  },
+  "keep_in_mind_plain_plan_not_pinned:1": {
+   "prompt_sha": "b1b20daa46e9c88ccec64cc1f5ca7c9c59efec6aa82d2d183023090b3e997261",
+   "content": "{\"operations\": [{\"op\": \"ADD\", \"kind\": \"plan\", \"subject\": \"Rome trip\", \"text\": \"You are planning a trip to Rome in May.\", \"source\": \"user_stated\", \"evidence_span\": \"I'm planning a trip to Rome in May.\", \"confidence\": 0.8, \"target\": \"\", \"sensitive\": \"none\", \"safety\": false, \"pin\": false}]}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.00038669999999999997,
+   "prompt_tokens": 3162,
+   "completion_tokens": 141,
+   "latency_ms": 908.3
+  },
+  "keep_in_mind_task_detail_not_stored:1": {
+   "prompt_sha": "9266ac079fb6cb60223d233fdad626449f3200b43746ddb1eda17facdf9e9e7b",
+   "content": "{\"operations\": []}",
+   "finish_reason": "natural_stop",
+   "cost_usd": 0.0003335,
+   "prompt_tokens": 3165,
+   "completion_tokens": 34,
+   "latency_ms": 702.5
+  }
+ }
+}

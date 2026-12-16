@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-12-06
 
 Description:
     Redis-backed checkpoint store for turn lifecycle snapshots. Two writers share
@@ -18,7 +18,8 @@ Description:
     the loop with the **same** remaining budget.
     - Issue #188 budget Continue: when the loop stops on ``max_iterations`` /
     ``max_model_calls``, it persists the same snapshot under
-    ``checkpoint_kind=budget_continue`` (conversation index). The prior turn
+    ``checkpoint_kind=budget_continue`` (conversation index), or
+    ``checkpoint_kind=approval`` (a call waits for an approver; kept 26 hours). The prior turn
     still finalizes; Continue starts a **new** turn that rehydrates via
     ``LoopStateSnapshot`` with a **fresh** budget policy.
 
@@ -45,11 +46,14 @@ Motet history ending at the unfinished ``workflow_*`` tool call so resume can
     handbacks are same-iteration: ``remaining_iterations`` is not decremented on
     suspend; ``max_model_calls`` bounds Read↔model loops.
 
-    Storage shape (issue #157): Redis blobs use ``schema_version`` with nested
-    ``identity`` / ``loop_state`` / ``handback`` sections. The in-process
-    ``TurnCheckpoint`` model keeps a flat constructor/attribute API for call
-    sites; load flattens nested v1 and flat v0 blobs; store writes v1.
-    ``checkpoint_kind`` and optional ``budget_stop_reason`` are top-level extras.
+    Storage shape (issue #157): Redis blobs carry ``schema_version`` 1 with
+    nested ``identity`` / ``loop_state`` / ``handback`` sections;
+    ``checkpoint_kind`` (required) and optional ``budget_stop_reason`` are
+    top-level extras. The in-process ``TurnCheckpoint`` model keeps a flat
+    constructor/attribute API for call sites. ``to_storage_dict`` writes the
+    nested blob and ``from_storage_dict`` reads only that shape: a stored blob
+    with another ``schema_version``, a missing section, or no
+    ``checkpoint_kind`` raises.
 
     Mixed turns (issue #159, execute-at-resume): ``handed_back_tool_calls``
     always records the whole turn so the wire assistant message declares every
@@ -60,6 +64,8 @@ Motet history ending at the unfinished ``workflow_*`` tool call so resume can
 Dependencies:
     - motet.core.distributed.redis_manager: Centralized Redis operations
       (store/retrieve_structured_data_sync per AGENTS.md requirements)
+    - motet.core.security.record_errors: RecordUnreadable for a stored blob
+      that is present but is not a readable checkpoint
     - pydantic: TurnCheckpoint model validation/serialization
     - structlog: Structured logging
 
@@ -73,13 +79,20 @@ Usage:
 
     checkpoint = TurnCheckpoint(tenant_id=..., principal_id=..., handed_back_tool_calls=[...])
     store_turn_checkpoint(checkpoint)
-    cp = load_turn_checkpoint(tenant_id=..., motet_id=..., checkpoint_id=checkpoint.checkpoint_id)
+    cp = load_turn_checkpoint(tenant_id=..., project_id=..., checkpoint_id=checkpoint.checkpoint_id)
 
 Notes:
     - Reads are non-consuming (idempotent resume retries;). Records
       expire after MOTET_TURN_CHECKPOINT_TTL_SECONDS (default 24h).
-    - Keys are scoped by tenant/motet so cross-tenant access is structurally
+    - A missing or expired checkpoint loads as None; a present blob that does
+      not parse raises RecordUnreadable, never None.
+    - Keys are scoped by tenant/project so cross-tenant access is structurally
       impossible; principal re-authorization happens in resume_turn / Continue.
+    - ``fired_by`` is the schedule whose fire the suspended turn belongs to
+      (None for a person's own turn), read from the running command's
+      cancel scopes when the checkpoint is made; ``resume_turn`` puts the
+      fire's scope on the resuming command, so a turn a schedule started
+      stays that schedule's across a suspension.
     - store_turn_checkpoint raises on failure: a suspension without a durable
       checkpoint cannot be resumed, so it must fail loudly (no silent loss).
       Budget-continue writers may catch and soft-fail; handback must not.
@@ -87,32 +100,39 @@ Notes:
 
 from __future__ import annotations
 
-import os
+from motet.core.constants import AGENT_MAX_ITERATIONS
 import time
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 from uuid import uuid4
 
 import structlog
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field
+
+from motet.core.security.encryption_contexts import EncryptionContext
+from motet.core.types import DEFAULT_MODEL_NAME, DEFAULT_MODEL_PROVIDER
 
 from .redis_store import (
-    flatten_nested_blob,
-    load_json_blob,
+    from_nested_blob,
+    load_sealed_blob,
     lookup_id_index,
+    queue_id_index,
+    queue_sealed_blob,
     scoped_key,
-    store_json_blob,
     to_nested_blob,
-    write_id_index,
 )
+from motet.core.security.record_errors import unreadable_record
+from motet.core.utils.env import env_int
 
 logger = structlog.get_logger(__name__)
 
 _SERVICE = "turn_checkpoint"
+# The change-log family of a turn checkpoint and its handle index entries.
+CHANGE_FAMILY = "turn"
 
-TURN_CHECKPOINT_TTL_SECONDS = int(
-    os.getenv("MOTET_TURN_CHECKPOINT_TTL_SECONDS", str(24 * 3600))
-)
+TURN_CHECKPOINT_TTL_SECONDS = env_int("MOTET_TURN_CHECKPOINT_TTL_SECONDS", 24 * 3600)
+#: A turn waiting for approval outlives its request (24 hours) so its expiry still resumes it.
+APPROVAL_CHECKPOINT_TTL_SECONDS = 26 * 3600
 
 # Nested Redis blob version (issue #157). In-process API stays flat.
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -123,16 +143,22 @@ class CheckpointKind(str, Enum):
 
     HANDBACK = "handback"
     BUDGET_CONTINUE = "budget_continue"
+    #: A call needs approval: the turn waits for an approver's decision.
+    APPROVAL = "approval"
 
 
 _IDENTITY_FIELDS = (
-    "motet_id",
+    "project_id",
     "tenant_id",
     "principal_id",
     "task_id",
     "conversation_id",
     "agent_id",
     "parent_agent_id",
+    "turn_skill_ids",
+    "turn_skill_catalog_listed",
+    "active_skill_ids",
+    "fired_by",
 )
 _HANDBACK_FIELDS = (
     "handed_back_tool_calls",
@@ -143,6 +169,9 @@ _HANDBACK_FIELDS = (
     "nested_workflow_tool_call_id",
     "nested_workflow_tool_name",
     "nested_resume_history",
+    "approval_tool_call_ids",
+    "spawn_wait_id",
+    "spawn_tool_call_id",
 )
 # Loop-state storage keys (agent_id lives under identity; still flat on the model).
 _LOOP_STATE_FIELDS = (
@@ -171,6 +200,8 @@ _LOOP_STATE_FIELDS = (
     "usage_accumulator",
     "media_accumulator",
     "thinking_parts",
+    "thinking_ms",
+    "model_calls",
     "tool_summaries",
     "spawn_children",
     "skill_refs",
@@ -191,38 +222,51 @@ _CHECKPOINT_EXTRAS = (
 )
 
 
-def _flatten_storage_blob(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Accept nested v1 or legacy flat v0 Redis blobs as flat constructor kwargs."""
-    return flatten_nested_blob(
-        data,
-        sections=_STORAGE_SECTIONS,
-        id_field="checkpoint_id",
-        schema_version=CHECKPOINT_SCHEMA_VERSION,
-        extras=_CHECKPOINT_EXTRAS,
-    )
+def current_fire() -> Optional[str]:
+    """The mark of the schedule's fire the running command belongs to; None for any other command and for none.
+
+    A turn's checkpoint and a workflow run's both record it when they are
+    made, so a resume, which is a new root command, can carry it on.
+    """
+    from motet.core.commands.context import get_motet_context_optional
+    from motet.core.distributed.task_control import fire_of
+
+    return fire_of(get_motet_context_optional())
 
 
 class TurnCheckpoint(BaseModel):
     """Motet-authoritative loop state for handback resume or budget Continue.
 
-    Flat in-process fields; Redis storage is nested v1 via ``to_storage_dict``.
+    Flat in-process fields; Redis storage is nested v1 via ``to_storage_dict``
+    and ``from_storage_dict``.
     """
 
     schema_version: int = Field(default=CHECKPOINT_SCHEMA_VERSION)
     checkpoint_id: str = Field(default_factory=lambda: f"suspend-{uuid4().hex}")
     created_at: float = Field(default_factory=time.time)
     # Shared store, two policies (ADR-0127 keep-budget vs #188 fresh-budget).
-    # Legacy blobs without the field load as HANDBACK.
+    # Stored blobs must name it; see from_storage_dict.
     checkpoint_kind: CheckpointKind = Field(default=CheckpointKind.HANDBACK)
     # Populated only for budget_continue snapshots (max_iterations / max_model_calls).
     budget_stop_reason: Optional[str] = None
 
     # Identity scope (re-authorization on resume / Continue).
-    motet_id: str = Field(default="default")
+    project_id: str = Field(default="default")
     tenant_id: Optional[str] = None
     principal_id: Optional[str] = None
     task_id: Optional[str] = None
     conversation_id: Optional[str] = None
+    # The turn's skill list, whether its prompt lists the catalog, and the
+    # conversation's active skills (command metadata ``turn_skill_ids`` /
+    # ``turn_skill_catalog_listed`` / ``active_skill_ids``); resume stamps them back.
+    turn_skill_ids: List[str] = Field(default_factory=list)
+    turn_skill_catalog_listed: bool = True
+    active_skill_ids: List[str] = Field(default_factory=list)
+    # The schedule whose fire the suspended turn belongs to, None for a
+    # person's own turn. Read from the command that makes the checkpoint, so
+    # no place that builds one can leave it out; a resume, which is a new
+    # root command, carries it on (``resume_turn``).
+    fired_by: Optional[str] = Field(default_factory=lambda: current_fire())
 
     # Handback record: the turn's tool calls, in assistant-message order.
     # Each entry: {tool_call_id, tool_name, parameters}.
@@ -241,16 +285,16 @@ class TurnCheckpoint(BaseModel):
     stalled_iterations: int = 0
     observation_cache: Dict[str, Any] = Field(default_factory=dict)
     used_tool_names: List[str] = Field(default_factory=list)
-    max_iterations: int = 20
+    max_iterations: int = AGENT_MAX_ITERATIONS
     remaining_iterations: int = 0
-    max_model_calls: int = 60
+    max_model_calls: int = AGENT_MAX_ITERATIONS * 3
     model_calls_used: int = 0
     max_cost_usd: float = 0.0
     max_prompt_tokens: int = 0
     max_tool_time_ms: int = 0
     max_tools: int = 10
-    model_provider: str = "openai"
-    model_name: str = "gpt-4.1-mini"
+    model_provider: str = DEFAULT_MODEL_PROVIDER
+    model_name: str = DEFAULT_MODEL_NAME
     model_profile_name: Optional[str] = None
     temperature: float = 0.7
     enable_thinking: bool = False
@@ -260,6 +304,8 @@ class TurnCheckpoint(BaseModel):
     usage_accumulator: Optional[Dict[str, Any]] = None
     media_accumulator: List[Dict[str, Any]] = Field(default_factory=list)
     thinking_parts: List[str] = Field(default_factory=list)
+    thinking_ms: int = 0
+    model_calls: List[Dict[str, Any]] = Field(default_factory=list)
     tool_summaries: List[Dict[str, Any]] = Field(default_factory=list)
     spawn_children: List[Dict[str, Any]] = Field(default_factory=list)
     skill_refs: Optional[List[Dict[str, Any]]] = None
@@ -283,24 +329,27 @@ class TurnCheckpoint(BaseModel):
     nested_workflow_tool_name: Optional[str] = None
     # Motet history at nested suspend (ends with assistant workflow_* tool_calls).
     nested_resume_history: Optional[List[Dict[str, Any]]] = None
+    # An approval checkpoint: the calls that wait for the decision (the rest run at resume).
+    approval_tool_call_ids: Optional[List[str]] = None
+    # A turn waiting on its sub-agents' approvals: the sealed fan-in so far, and the spawn call it answers.
+    spawn_wait_id: Optional[str] = None
+    spawn_tool_call_id: Optional[str] = None
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    @field_validator("checkpoint_kind", mode="before")
     @classmethod
-    def _coerce_checkpoint_kind(cls, v: Any) -> Any:
-        if v is None or v == "":
-            return CheckpointKind.HANDBACK
-        if isinstance(v, CheckpointKind):
-            return v
-        return CheckpointKind(str(v))
-
-    @model_validator(mode="before")
-    @classmethod
-    def _accept_nested_storage(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            return _flatten_storage_blob(data)
-        return data
+    def from_storage_dict(cls, data: Any) -> "TurnCheckpoint":
+        """Parse a stored nested blob; raise ``ValueError`` for any other shape."""
+        return cls.model_validate(
+            from_nested_blob(
+                data,
+                sections=_STORAGE_SECTIONS,
+                id_field="checkpoint_id",
+                schema_version=CHECKPOINT_SCHEMA_VERSION,
+                extras=_CHECKPOINT_EXTRAS,
+                required_extras=("checkpoint_kind",),
+            )
+        )
 
     def to_storage_dict(self) -> Dict[str, Any]:
         """Nested Redis blob (schema_version + identity / loop_state / handback)."""
@@ -318,17 +367,17 @@ class TurnCheckpoint(BaseModel):
         )
 
 
-def _checkpoint_key(tenant_id: Optional[str], motet_id: Optional[str], checkpoint_id: str) -> str:
-    return scoped_key("turn_checkpoint", tenant_id, motet_id, checkpoint_id)
+def _checkpoint_key(tenant_id: Optional[str], project_id: Optional[str], checkpoint_id: str) -> str:
+    return scoped_key("turn_checkpoint", tenant_id, project_id, checkpoint_id)
 
 
-def _tool_call_index_key(tenant_id: Optional[str], motet_id: Optional[str], tool_call_id: str) -> str:
-    return scoped_key("turn_checkpoint:index", tenant_id, motet_id, tool_call_id)
+def _tool_call_index_key(tenant_id: Optional[str], project_id: Optional[str], tool_call_id: str) -> str:
+    return scoped_key("turn_checkpoint:index", tenant_id, project_id, tool_call_id)
 
 
 def _conversation_kind_index_key(
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     conversation_id: str,
     kind: Union[CheckpointKind, str],
 ) -> str:
@@ -336,7 +385,7 @@ def _conversation_kind_index_key(
     return scoped_key(
         "turn_checkpoint:by_conversation",
         tenant_id,
-        motet_id,
+        project_id,
         f"{conversation_id}:{kind_value}",
     )
 
@@ -352,43 +401,41 @@ def store_turn_checkpoint(checkpoint: TurnCheckpoint) -> str:
     checkpoint was lost cannot be resumed, so this must never fail silently.
     Budget-continue callers may catch and degrade to transcript-only Continue.
     """
-    key = _checkpoint_key(checkpoint.tenant_id, checkpoint.motet_id, checkpoint.checkpoint_id)
-    store_json_blob(
-        _SERVICE,
-        key,
-        checkpoint.to_storage_dict(),
-        TURN_CHECKPOINT_TTL_SECONDS,
-        error_label="turn_checkpoint",
-    )
-    for call in checkpoint.handed_back_tool_calls:
-        tool_call_id = str(call.get("tool_call_id") or "").strip()
-        if not tool_call_id:
-            continue
-        write_id_index(
-            _SERVICE,
-            _tool_call_index_key(checkpoint.tenant_id, checkpoint.motet_id, tool_call_id),
-            target_field="checkpoint_id",
-            target_id=checkpoint.checkpoint_id,
-            ttl_seconds=TURN_CHECKPOINT_TTL_SECONDS,
-        )
+    from motet.core.distributed.redis_manager import get_portal_redis_client
 
+    key = _checkpoint_key(checkpoint.tenant_id, checkpoint.project_id, checkpoint.checkpoint_id)
+    handles = [
+        _tool_call_index_key(checkpoint.tenant_id, checkpoint.project_id, tool_call_id)
+        for tool_call_id in (str(call.get("tool_call_id") or "").strip() for call in checkpoint.handed_back_tool_calls)
+        if tool_call_id
+    ]
     conversation_id = str(checkpoint.conversation_id or "").strip()
-    if (
-        conversation_id
-        and checkpoint.checkpoint_kind == CheckpointKind.BUDGET_CONTINUE
-    ):
-        write_id_index(
-            _SERVICE,
-            _conversation_kind_index_key(
-                checkpoint.tenant_id,
-                checkpoint.motet_id,
-                conversation_id,
-                checkpoint.checkpoint_kind,
-            ),
-            target_field="checkpoint_id",
-            target_id=checkpoint.checkpoint_id,
-            ttl_seconds=TURN_CHECKPOINT_TTL_SECONDS,
+    if conversation_id and checkpoint.checkpoint_kind == CheckpointKind.BUDGET_CONTINUE:
+        handles.append(_conversation_kind_index_key(
+            checkpoint.tenant_id, checkpoint.project_id, conversation_id, checkpoint.checkpoint_kind,
+        ))
+    ttl_seconds = TURN_CHECKPOINT_TTL_SECONDS
+    if checkpoint.checkpoint_kind == CheckpointKind.APPROVAL or checkpoint.suspend_reason == "confirmation":
+        # A turn waiting for an approval (its own call, or a workflow step it ran) outlives the request.
+        ttl_seconds = max(ttl_seconds, APPROVAL_CHECKPOINT_TTL_SECONDS)
+    try:
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        queue_sealed_blob(
+            pipe, _SERVICE, key, checkpoint.to_storage_dict(), ttl_seconds,
+            context=EncryptionContext.TURN_CHECKPOINT.value, tenant_id=checkpoint.tenant_id,
+            project_id=checkpoint.project_id, principal_id=checkpoint.principal_id, change_family=CHANGE_FAMILY,
         )
+        for index_key in handles:
+            queue_id_index(
+                pipe, index_key, target_field="checkpoint_id", target_id=checkpoint.checkpoint_id,
+                ttl_seconds=ttl_seconds, tenant_id=checkpoint.tenant_id, change_family=CHANGE_FAMILY,
+            )
+        pipe.execute()
+    except ValueError:
+        raise
+    except Exception as e:
+        logger.error("turn_checkpoint_store_failed", key=key, error=str(e), error_type=type(e).__name__, exc_info=True)
+        raise RuntimeError(f"failed to persist turn_checkpoint: {e}") from e
 
     logger.info(
         "turn_checkpoint_stored",
@@ -400,7 +447,7 @@ def store_turn_checkpoint(checkpoint: TurnCheckpoint) -> str:
         handed_back_count=len(checkpoint.handed_back_tool_calls),
         remaining_iterations=checkpoint.remaining_iterations,
         budget_stop_reason=checkpoint.budget_stop_reason,
-        ttl_seconds=TURN_CHECKPOINT_TTL_SECONDS,
+        ttl_seconds=ttl_seconds,
     )
     return checkpoint.checkpoint_id
 
@@ -408,40 +455,35 @@ def store_turn_checkpoint(checkpoint: TurnCheckpoint) -> str:
 def load_turn_checkpoint(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     checkpoint_id: str,
 ) -> Optional[TurnCheckpoint]:
     """
     Load a checkpoint by id (non-consuming; ADR-0127 idempotent resume reads).
 
-    Returns None when the checkpoint does not exist, has expired, or Redis is
-    unavailable.
+    Returns None when the checkpoint does not exist or has expired. Raises
+    ``RecordUnreadable`` when a row is stored under the key and does not open
+    or is not a schema_version 1 checkpoint; a Valkey outage propagates.
     """
     if not checkpoint_id:
         return None
-    data = load_json_blob(
-        _SERVICE,
-        _checkpoint_key(tenant_id, motet_id, checkpoint_id),
-        error_label="turn_checkpoint",
+    key = _checkpoint_key(tenant_id, project_id, checkpoint_id)
+    data = load_sealed_blob(
+        _SERVICE, key, context=EncryptionContext.TURN_CHECKPOINT.value,
+        tenant_id=tenant_id, project_id=project_id, error_label="turn_checkpoint",
     )
     if not data:
         return None
     try:
-        return TurnCheckpoint.model_validate(data)
-    except Exception as e:
-        logger.warning(
-            "turn_checkpoint_load_failed",
-            checkpoint_id=checkpoint_id,
-            error=str(e),
-            error_type=type(e).__name__,
-        )
-        return None
+        return TurnCheckpoint.from_storage_dict(data)
+    except ValueError as e:
+        raise unreadable_record(_SERVICE, key, tenant_id, e) from e
 
 
 def find_checkpoint_id_by_tool_call(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     tool_call_id: str,
 ) -> Optional[str]:
     """Resolve a handed-back tool_call_id (the resume handle) to its checkpoint_id."""
@@ -449,7 +491,7 @@ def find_checkpoint_id_by_tool_call(
         return None
     return lookup_id_index(
         _SERVICE,
-        _tool_call_index_key(tenant_id, motet_id, tool_call_id),
+        _tool_call_index_key(tenant_id, project_id, tool_call_id),
         target_field="checkpoint_id",
         error_label="turn_checkpoint_index",
     )
@@ -458,7 +500,7 @@ def find_checkpoint_id_by_tool_call(
 def find_latest_checkpoint_for_conversation(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     conversation_id: str,
     kind: Union[CheckpointKind, str] = CheckpointKind.BUDGET_CONTINUE,
 ) -> Optional[TurnCheckpoint]:
@@ -473,7 +515,7 @@ def find_latest_checkpoint_for_conversation(
         return None
     checkpoint_id = lookup_id_index(
         _SERVICE,
-        _conversation_kind_index_key(tenant_id, motet_id, conversation_id, kind),
+        _conversation_kind_index_key(tenant_id, project_id, conversation_id, kind),
         target_field="checkpoint_id",
         error_label="turn_checkpoint_conversation_index",
     )
@@ -481,7 +523,7 @@ def find_latest_checkpoint_for_conversation(
         return None
     return load_turn_checkpoint(
         tenant_id=tenant_id,
-        motet_id=motet_id,
+        project_id=project_id,
         checkpoint_id=checkpoint_id,
     )
 
@@ -489,7 +531,7 @@ def find_latest_checkpoint_for_conversation(
 def resolve_resume_checkpoint(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     tool_call_ids: List[str],
 ) -> Optional[TurnCheckpoint]:
     """
@@ -501,14 +543,14 @@ def resolve_resume_checkpoint(
     for tool_call_id in tool_call_ids:
         checkpoint_id = find_checkpoint_id_by_tool_call(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             tool_call_id=tool_call_id,
         )
         if not checkpoint_id:
             continue
         checkpoint = load_turn_checkpoint(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             checkpoint_id=checkpoint_id,
         )
         if checkpoint is not None:

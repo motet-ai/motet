@@ -2,10 +2,10 @@
  * Motet UI Common - Attachment Types
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-06-15
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Type definitions and helper functions for file attachments in chat messages.

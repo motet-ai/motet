@@ -5,13 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-28
 
 Description:
     Extract tool calls from model_inference payloads and normalize them to
     ``{tool_name, parameters, id}`` dicts via the codec.
 
-    Provider Chat Completions / Anthropic routing was deleted.
     Local XML / ``<tool_call>`` parsing lives in ``motet.core.models.local.reasoning``.
 
 Dependencies:
@@ -29,7 +28,7 @@ Usage:
     parsed = parse_tool_calls(raw)
 
 Notes:
-    - Reads ``tool_calls_canonical`` on the command payload only (issue #225).
+    - Reads ``tool_calls_canonical`` on the command payload only.
     - Wire names are canonicalized by ``inbound_tool_call_request``.
 """
 
@@ -49,14 +48,12 @@ logger = structlog.get_logger(__name__)
 
 def extract_tool_calls_from_response(
     model_result: Dict[str, Any],
-    provider: str = "openai",
 ) -> List[Any]:
     """Extract tool-call payloads from a model_inference result dict.
 
-    Reads ``tool_calls_canonical`` only. Leftover ``tool_calls`` keys on the
-    payload or ``raw`` dict are ignored (issue #225).
+    Reads ``tool_calls_canonical`` only. ``tool_calls`` keys on the
+    payload or ``raw`` dict are ignored.
     """
-    _ = provider  # retained for call-site compatibility
     canonical = model_result.get("tool_calls_canonical")
     if canonical:
         logger.debug("extracted_tool_calls_canonical", count=len(canonical))
@@ -68,14 +65,12 @@ def extract_tool_calls_from_response(
 
 def parse_tool_calls(
     tool_calls: Optional[List[Any]],
-    provider: str = "openai",
     tool_name_mapping: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Normalize mixed tool-call payloads to ``{tool_name, parameters, id}``.
 
-    Provider format routing is gone (ADR-0137). Shape detection is the codec.
+    Shape detection is the codec's ``tool_call_request_from_unknown``.
     """
-    _ = provider
     if not tool_calls:
         return []
 

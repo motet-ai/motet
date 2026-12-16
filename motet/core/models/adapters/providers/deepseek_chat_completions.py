@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-11
 
 Description:
     DeepSeek V4 provider adapter that extends OpenAI Chat Completions wire format
@@ -37,10 +37,12 @@ Usage:
     resp = adapter.complete(LLMRequest(messages=[...], tools=[...]))
 
 Notes:
-    - Env override: DEEPSEEK_API_BASE (wired in model.py); config key deepseek_api_key /
-      MOTET_DEEPSEEK_API_KEY / DEEPSEEK_API_KEY; vault key "deepseek".
+    - Config key deepseek_api_key / MOTET_DEEPSEEK_API_KEY; vault key "deepseek".
     - Prefer ModelSpec.base_url when set via _normalize_adapter_credentials.
     - Pattern mirrors MoonshotChatCompletionsAdapter (reasoning_content replay).
+    - A stream that fails ends with `provider_error_event`: a provider SDK's error
+      becomes a coded `ErrorEvent` (`provider_*` code, status, `retryable`), never the
+      SDK exception's text with its request and response.
 """
 
 from __future__ import annotations
@@ -52,7 +54,6 @@ from typing import Any, Dict, Iterator, List, Optional
 import structlog
 
 from ....types import (
-    ErrorEvent,
     LLMRequest,
     LLMResponse,
     LLMStreamEvent,
@@ -62,17 +63,16 @@ from ....types import (
     TextDeltaEvent,
     TextPart,
     ThinkingEvent,
-    ToolCallCompleteEvent,
-    ToolCallDeltaEvent,
     ToolCallRequest,
     UsageEvent,
 )
 from ....observability.metrics import observe_model_latency, increment_model_errors
 from ....observability.tracing import get_tracer
-from ....config import Config
+from ....config import get_config
 from ....resilience import get_breaker_configured
+from ..provider_errors import provider_error_event
 from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
-from ..base import CapabilityDescriptor
+from ..base import CapabilityDescriptor, require_model_name
 from ...registry import get_model_spec
 from ...specs import (
     CAP_JSON_MODE,
@@ -95,7 +95,7 @@ logger = structlog.get_logger(__name__)
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
-# DeepSeek only documents high/max; low/medium are mapped to high for compatibility.
+# DeepSeek only documents high/max; low/medium are mapped to high.
 _VALID_DEEPSEEK_EFFORTS = frozenset({"high", "max"})
 
 
@@ -139,7 +139,7 @@ def _resolve_reasoning_effort(settings: Dict[str, Any]) -> str:
         effort = raw.strip().lower()
         if effort in _VALID_DEEPSEEK_EFFORTS:
             return effort
-        if effort in {"low", "medium"}:
+        if effort in {"none", "low", "medium"}:
             return "high"
         if effort in {"xhigh"}:
             return "max"
@@ -288,11 +288,7 @@ class DeepSeekChatCompletionsAdapter:
     def complete(self, request: LLMRequest) -> LLMResponse:
         """Execute non-streaming completion with DeepSeek."""
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError(
-                "LLMRequest.model_settings.model_name is required for DeepSeek adapter"
-            )
+        model_name = require_model_name(request, adapter="DeepSeek")
 
         client = _build_deepseek_client(self.credentials)
         openai_tools = _canonical_tools_to_openai(request.tools)
@@ -319,7 +315,7 @@ class DeepSeekChatCompletionsAdapter:
                 start = time.perf_counter()
                 tracer = get_tracer("imf.model")
                 with tracer.start_as_current_span(f"model:deepseek:{model_name}"):
-                    cfg = Config()
+                    cfg = get_config()
                     br = get_breaker_configured(
                         f"model:deepseek:{model_name}",
                         default_failure_threshold=int(
@@ -470,11 +466,7 @@ class DeepSeekChatCompletionsAdapter:
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         """Execute streaming completion with DeepSeek."""
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError(
-                "LLMRequest.model_settings.model_name is required for DeepSeek adapter"
-            )
+        model_name = require_model_name(request, adapter="DeepSeek")
 
         client = _build_deepseek_client(self.credentials)
         openai_tools = _canonical_tools_to_openai(request.tools)
@@ -603,6 +595,6 @@ class DeepSeekChatCompletionsAdapter:
                 increment_model_errors(self.provider, model_name, error_type)
             except Exception:
                 pass  # logging best-effort; must not crash error propagation
-            yield ErrorEvent(error_type=error_type, message=error_msg)
+            yield provider_error_event(exc, self.provider)
             yield StopEvent(reason=StopReason.ERROR)
             return

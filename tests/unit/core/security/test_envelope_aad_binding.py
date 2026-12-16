@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-18
+Last Modified: 2026-10-20
 
 Description:
     Unit tests for AES-GCM AAD binding in envelope encryption (ADR-0056 hardening).
@@ -42,6 +42,11 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 def test_envelope_decrypt_fails_when_aad_mismatch() -> None:
     svc = DummyEncryptionService()
@@ -71,8 +76,8 @@ def test_command_data_aad_binding_prevents_cut_and_paste() -> None:
     tenant_id = "tenant-a"
     plaintext = b"command-data-payload"
 
-    aad_ok = compute_command_data_aad(command_id="cmd-1", tenant_id=tenant_id, motet_id="test-motet")
-    aad_wrong_command = compute_command_data_aad(command_id="cmd-2", tenant_id=tenant_id, motet_id="test-motet")
+    aad_ok = compute_command_data_aad(command_id="cmd-1", tenant_id=tenant_id, project_id="test-project")
+    aad_wrong_command = compute_command_data_aad(command_id="cmd-2", tenant_id=tenant_id, project_id="test-project")
 
     enc = envelope_encrypt_bytes(
         payload_bytes=plaintext,
@@ -94,8 +99,8 @@ def test_command_result_aad_binding_prevents_cut_and_paste() -> None:
     tenant_id = "tenant-a"
     plaintext = b"command-result-payload"
 
-    aad_ok = compute_command_result_aad(command_id="cmd-1", tenant_id=tenant_id, motet_id="test-motet")
-    aad_wrong_tenant = compute_command_result_aad(command_id="cmd-1", tenant_id="tenant-b", motet_id="test-motet")
+    aad_ok = compute_command_result_aad(command_id="cmd-1", tenant_id=tenant_id, project_id="test-project")
+    aad_wrong_tenant = compute_command_result_aad(command_id="cmd-1", tenant_id="tenant-b", project_id="test-project")
 
     enc = envelope_encrypt_bytes(
         payload_bytes=plaintext,
@@ -110,94 +115,3 @@ def test_command_result_aad_binding_prevents_cut_and_paste() -> None:
 
     with pytest.raises(Exception):
         envelope_decrypt_bytes(enc.envelope, encryption_service=svc, context="command_result", aad=aad_wrong_tenant)
-
-
-def test_encrypted_payload_decrypt_accepts_legacy_logical_aad_after_rename() -> None:
-    """Ciphertext written under the unprefixed key still decrypts after RENAME."""
-    from motet.core.security.encrypted_payload_store import IsolationContext, _EncryptedPayloadLogic
-
-    svc = DummyEncryptionService()
-    logic = _EncryptedPayloadLogic(svc)
-    isolation = IsolationContext(tenant_id="acme", motet_id="default", principal_id="user-1")
-    logical = "imf:mem:default:acme:mem-1"
-    phase2 = "acme:imf:mem:default:acme:mem-1"
-    collapsed = "acme:mem:default:mem-1"
-    payload = b'{"memory":{"id":"mem-1","content":"hello"}}'
-
-    mapping, _ = logic.prepare_put(
-        key=logical,
-        payload=payload,
-        isolation=isolation,
-        context="memory",
-    )
-    result = logic.process_get(
-        key=phase2,
-        data=mapping,
-        isolation=isolation,
-        context="memory",
-    )
-    assert result.plaintext == payload
-    result_collapsed = logic.process_get(
-        key=collapsed,
-        data=mapping,
-        isolation=isolation,
-        context="memory",
-    )
-    assert result_collapsed.plaintext == payload
-
-    mapping_new, _ = logic.prepare_put(
-        key=collapsed,
-        payload=payload,
-        isolation=isolation,
-        context="memory",
-    )
-    result_new = logic.process_get(
-        key=collapsed,
-        data=mapping_new,
-        isolation=isolation,
-        context="memory",
-    )
-    assert result_new.plaintext == payload
-
-
-def test_encrypted_payload_decrypt_accepts_historical_physical_aad() -> None:
-    """Ciphertext bound to a Phase 2 physical key still decrypts after collapse."""
-    from motet.core.security.aad_helpers import compute_encrypted_payload_store_aad
-    from motet.core.security.encrypted_payload_store import IsolationContext, _EncryptedPayloadLogic
-    from motet.core.security.json_helpers import json_dumps_compact
-
-    svc = DummyEncryptionService()
-    logic = _EncryptedPayloadLogic(svc)
-    isolation = IsolationContext(tenant_id="acme", motet_id="default", principal_id="user-1")
-    phase2 = "acme:imf:mem:default:acme:mem-1"
-    collapsed = "acme:mem:default:mem-1"
-    payload = b'{"memory":{"id":"mem-1","content":"hello"}}'
-    aad = compute_encrypted_payload_store_aad(
-        key=phase2,
-        payload_context="memory",
-        tenant_id="acme",
-        motet_id="default",
-        principal_id="user-1",
-    )
-    enc = envelope_encrypt_bytes(
-        payload_bytes=payload,
-        tenant_id="acme",
-        encryption_service=svc,
-        context="encrypted_payload_store",
-        aad=aad,
-    )
-    mapping = {
-        "_envelope": json_dumps_compact(enc.envelope),
-        "tenant_id": "acme",
-        "motet_id": "default",
-        "principal_id": "user-1",
-    }
-    result = logic.process_get(
-        key=collapsed,
-        data=mapping,
-        isolation=isolation,
-        context="memory",
-    )
-    assert result.plaintext == payload
-
-

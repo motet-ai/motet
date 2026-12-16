@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-11-06
 
 Description:
     Guards keyword ranking and vector-index integrity in
@@ -25,6 +25,7 @@ Description:
     - entry shape carries description + keywords (all indexing paths)
     - workflow entries carry description + derived keywords (schema v4)
     - stale-shape manifests are rejected so shared indices get rebuilt
+    - a dotted tool call in history adds its server and tool name as context
     - keyword scoring is IDF-weighted with document-length normalization
     - a full reindex leaves every written document reachable by vector KNN
     - command descriptions come from `CommandRegistration.description`
@@ -49,7 +50,6 @@ Notes:
 from __future__ import annotations
 
 import json
-from array import array
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -60,11 +60,8 @@ from motet.core.commands.command_type_registry import (
     CommandRegistration,
     command_type_registry,
 )
-from motet.core.tools.function_discovery_vector_store import (
-    FunctionDiscoveryVectorStore,
-    _KeywordIndex,
-    _ValkeyVectorRetriever,
-)
+from motet.core.tools.function_discovery_vector_store import FunctionDiscoveryVectorStore
+from motet.core.tools.fd_vector_retriever import _ValkeyVectorRetriever
 
 
 class _RecordingRedis:
@@ -548,17 +545,6 @@ class TestVectorIndexLifecycle:
         redis = _RecordingRedis(keys=[], dropindex_raises=True)
         self._retriever(redis).clear_all()  # first run has no index yet
 
-    def test_count_searchable_documents_uses_unit_probe_not_zeros(self) -> None:
-        """Cosine distance against a zero-norm vector is undefined."""
-        redis = _RecordingRedis(keys=[], search_rows=3)
-        r = self._retriever(redis)
-        assert r.count_searchable_documents(limit=50) == 3
-
-        search = next(c for c in redis.commands if c[0] == "FT.SEARCH")
-        vec_idx = list(search).index("vec") + 1
-        values = list(array("f", search[vec_idx]))
-        assert any(v != 0.0 for v in values)
-
     def test_knn_command_sets_explicit_limit(self) -> None:
         """FT.SEARCH returns 10 rows by default, truncating the fusion pool."""
         r = self._retriever(_RecordingRedis(keys=[]))
@@ -709,3 +695,22 @@ class TestIdfEdgeCases:
         ki = store._get_keyword_index()
         assert ki.idf("shared") == ki.idf("shar")
         assert ki.idf("shared") < ki.idf("pool")
+
+
+def test_history_context_names_the_service_and_tool_of_a_dotted_tool_call() -> None:
+    """A canonical ``mcp.server.tool`` call adds its server and tool as keywords."""
+    history = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls_canonical": [
+                {"tool_name": "mcp.google_workspace.list_docs_in_folder", "call_id": "c1", "arguments": {}},
+            ],
+        }
+    ]
+
+    context = _store()._extract_context_from_history(history)
+
+    assert "google workspace" in context
+    assert "list docs in folder" in context
+    assert "mcp." not in context

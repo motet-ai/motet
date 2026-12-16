@@ -1,0 +1,110 @@
+{
+  "all_chats_one_chat_words": "One chat is given read and write on its own, from its Workspace view or when the agent asks there.",
+  "hosts": {
+    "": false,
+    "*.crm.example": false,
+    "-x.crm.example": false,
+    "10.0.0.1": false,
+    "API.crm.example": false,
+    "a-b.crm.example": true,
+    "a_b.crm.example": false,
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.ex": false,
+    "api.crm.example": true,
+    "api.crm.example.": false,
+    "api.crm.example/path": false,
+    "api.crm.example:443": false,
+    "api.crm.example?": false,
+    "crm": false,
+    "https://api.crm.example": false,
+    "user@crm.example": false,
+    "x.123": false
+  },
+  "max_hosts": 5,
+  "narrowing_refusals": [
+    {
+      "code": "",
+      "level_cap": "",
+      "narrowing": {},
+      "server": "",
+      "skills": ""
+    },
+    {
+      "code": "organization_not_offered",
+      "level_cap": "",
+      "narrowing": {
+        "not_offered": true
+      },
+      "server": "",
+      "skills": "organization_not_offered"
+    },
+    {
+      "code": "organization_not_for_code",
+      "level_cap": "",
+      "narrowing": {
+        "not_for_agent_code": true
+      },
+      "server": "",
+      "skills": ""
+    },
+    {
+      "code": "",
+      "level_cap": "",
+      "narrowing": {
+        "not_for_skills_bundles": true
+      },
+      "server": "",
+      "skills": "organization_not_for_skills"
+    },
+    {
+      "code": "",
+      "level_cap": "read",
+      "narrowing": {
+        "read_only": true
+      },
+      "server": "",
+      "skills": ""
+    },
+    {
+      "code": "organization_not_for_code",
+      "level_cap": "",
+      "narrowing": {
+        "not_for_agent_code": true,
+        "not_for_skills_bundles": true
+      },
+      "server": "",
+      "skills": "organization_not_for_skills"
+    }
+  ],
+  "narrowing_words": {
+    "organization_not_for_code": "Your organization doesn't let the agent's own code use {name}",
+    "organization_not_for_skills": "Your organization doesn't let skills use {name}",
+    "organization_not_offered": "Your organization doesn't offer {name}",
+    "organization_services_unknown": "Your organization's settings for {name} can't be read just now. Try again in a minute"
+  },
+  "refused_headers": [
+    "connection",
+    "content-length",
+    "content-type",
+    "cookie",
+    "expect",
+    "forwarded",
+    "host",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip"
+  ],
+  "service_changed_reason": "organization_changed_service",
+  "service_changed_words": "Your organization changed where {name} is sent",
+  "slug_pattern": "^[a-z][a-z0-9_]{1,30}$"
+}

@@ -54,7 +54,7 @@ docker compose -f tests/docker-compose.test.yml run --rm test-runner \
 
 **Only rebuild when**:
 - ✅ First time running tests
-- ✅ `requirements.txt` changed
+- ✅ `docker/locked/test.txt` changed (a `uv.lock` change)
 - ✅ Any service Dockerfile under `docker/images/` changed
 - ✅ Dependencies are broken/outdated
 
@@ -115,8 +115,8 @@ All three are configured in `docker-compose.test.yml`; the notes matter when
 adding a worker service or debugging a command that never arrives.
 
 1. **Per-worker queue.** The router dispatches every command to
-   `worker.<worker_id>` (worker ids are `cloud_`-prefixed, so `worker-1` listens
-   on `worker.cloud_test-worker-1`). A worker that omits this queue leaves
+   `worker.<worker_id>` (worker ids are `core_`-prefixed, so `worker-1` listens
+   on `worker.core_test-worker-1`). A worker that omits this queue leaves
    commands sitting in Redis until the caller times out.
 2. **Invoker Redis DB.** `MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL` must match
    the runner's, as in the distributed dev stack where every service shares one
@@ -152,7 +152,7 @@ redis-cli -p 6479
 psql -h localhost -p 5432 -U motet -d motet_distributed
 
 # Connect to test Postgres
-psql -h localhost -p 5532 -U motet -d imf_test
+psql -h localhost -p 5532 -U motet -d motet_test
 ```
 
 ## Test Environment
@@ -167,14 +167,14 @@ psql -h localhost -p 5532 -U motet -d imf_test
 1. **Redis** - Distributed state and caching
    - External Port: **6479** (mapped to avoid conflict with distributed Redis on 6379)
    - Internal Port: 6379
-   - Database: 1 (tests), 2 (distributed invoker)
+   - Database: 1 (tests and the distributed invoker)
 
-2. **PostgreSQL with pgvector** - Memory storage
+2. **PostgreSQL** - The command audit record, the catalog (tenants, projects, domains, seat hosts), vault rows and the record change log
    - External Port: **5532** (mapped to avoid conflict with distributed Postgres on 5432)
    - Internal Port: 5432
-   - Database: `imf_test`
-   - User: `imf`
-   - Password: `imf_test_password`
+   - Database: `motet_test`
+   - User: `motet`
+   - Password: `motet_test_password`
 
 3. **Keycloak** - OAuth/JWT authentication
    - External Port: **8180** (mapped to avoid conflict with distributed Keycloak on 8080)
@@ -194,7 +194,7 @@ psql -h localhost -p 5532 -U motet -d imf_test
 All required environment variables are pre-configured in `docker-compose.test.yml`:
 
 - **Test Mode**: `MOTET_TEST_MODE=true`
-- **Database**: `MOTET_POSTGRES_URL=postgresql://motet:imf_test_password@postgres:5432/imf_test`
+- **Database**: `MOTET_POSTGRES_URL=postgresql://motet:motet_test_password@postgres:5432/motet_test`
 - **Redis**: `MOTET_REDIS_URL=redis://redis:6379/1`
 - **OAuth/JWT**: Full Keycloak configuration
 - **API Key**: `MOTET_API_KEY=test-key`

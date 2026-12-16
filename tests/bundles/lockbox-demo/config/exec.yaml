@@ -1,0 +1,5 @@
+runtime: python3.14
+worker_requirements_path: worker/requirements.txt
+# A bundle that names a person's entry declares where its code can send it; the seat refuses any other host.
+network:
+  hosts: [api.github.com]

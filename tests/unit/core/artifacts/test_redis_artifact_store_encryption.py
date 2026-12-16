@@ -5,18 +5,21 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-11
 
 Description:
-    Unit tests for ADR-0061 ToolArtifact storage when backed by Redis and protected by
-    ADR-0056 envelope encryption. These tests assert:
+    Unit tests for ToolArtifact storage when backed by Redis and protected by
+    envelope encryption. These tests assert:
       - ToolArtifacts are stored with an `_envelope` field (no plaintext payload fallback)
-      - Access control checks (tenant/principal/motet) are enforced before decrypt
+      - Access control checks (tenant/principal/project) are enforced before decrypt
       - Byte payloads are supported via base64 encoding inside the encrypted wrapper
+      - A payload that decrypts but is not UTF-8 JSON is unreadable, never absent
 
 Dependencies:
     - pytest: test runner
-    - unittest.mock: patching Redis and encryption service dependencies
+    - pytest monkeypatch: keeps Redis, the KEK service and config patched for each test
+    - tests.fixtures.memory_redis.MemoryRedis: in-memory Redis (no server needed)
+    - unittest.mock: asserting decrypt is not reached and payload calls are offloaded
     - motet.core.artifacts.redis_artifact_store: system under test
 
 Usage:
@@ -26,51 +29,15 @@ Usage:
 from __future__ import annotations
 
 import base64
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from unittest.mock import patch
 
 import pytest
+from types import SimpleNamespace
+
+from tests.fixtures.memory_redis import MemoryRedis
 
 
-class FakeRedis:
-    def __init__(self) -> None:
-        self.hashes: Dict[str, Dict[str, str]] = {}
-        self.ttls: Dict[str, int] = {}
-        self.zsets: Dict[str, Dict[str, float]] = {}
-
-    def hset(self, key: str, mapping: Dict[str, str]) -> None:
-        self.hashes.setdefault(key, {}).update(mapping)
-
-    def exists(self, key: str) -> int:
-        return 1 if key in self.hashes or key in self.zsets else 0
-
-    def hgetall(self, key: str) -> Dict[str, str]:
-        return dict(self.hashes.get(key, {}))
-
-    def expire(self, key: str, ttl_seconds: int) -> None:
-        self.ttls[key] = int(ttl_seconds)
-
-    def zadd(self, key: str, mapping: Dict[str, float]) -> None:
-        z = self.zsets.setdefault(key, {})
-        for member, score in mapping.items():
-            z[str(member)] = float(score)
-
-    def zrevrange(self, key: str, start: int, stop: int):
-        z = self.zsets.get(key, {})
-        items = sorted(z.items(), key=lambda kv: kv[1], reverse=True)
-        members = [m for m, _ in items]
-        # Redis zrevrange is inclusive of stop
-        return members[int(start) : int(stop) + 1]
-
-    def zrem(self, key: str, member: str) -> None:
-        z = self.zsets.get(key, {})
-        z.pop(str(member), None)
-
-    def delete(self, key: str) -> int:
-        existed = 1 if key in self.hashes else 0
-        self.hashes.pop(key, None)
-        self.ttls.pop(key, None)
-        return existed
 
 
 class DummyEncryptionService:
@@ -87,6 +54,11 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 class DummyConfig:
     artifact_store_encryption: bool = True
@@ -94,69 +66,71 @@ class DummyConfig:
     artifact_store_ttl_seconds: int | None = None
 
 
-def _make_store(fake_redis: FakeRedis):
+def _make_store(monkeypatch: pytest.MonkeyPatch, redis: MemoryRedis):
+    """Build a store whose Redis, KEK service and config stay patched for the whole test.
+
+    ``put``/``get`` fetch the client on every call, so the patches must outlive
+    construction; ``monkeypatch`` undoes them at teardown.
+    """
+    from motet.core.artifacts import redis_artifact_store as ras
     from motet.core.security import encrypted_payload_store as eps
 
-    # Process-global cache would otherwise reuse another test's Redis client.
-    eps._sync_stores.pop("artifact_store_test", None)
-    # Patch both artifact store and encrypted payload store redis client acquisition.
-    with patch("motet.core.distributed.redis_manager.get_sync_redis_client", return_value=fake_redis), patch(
-        "motet.core.artifacts.redis_artifact_store.get_sync_redis_client", return_value=fake_redis
-    ), patch(
-        "motet.core.security.encryption_service.get_encryption_service", return_value=DummyEncryptionService()
-    ), patch(
-        "motet.core.artifacts.redis_artifact_store.Config", return_value=DummyConfig()
-    ):
-        from motet.core.artifacts.redis_artifact_store import RedisArtifactStore
-
-        return RedisArtifactStore(service_name="artifact_store_test")
+    # A fresh process-global cache so no other test's client is reused or left behind.
+    monkeypatch.setattr(eps, "_sync_stores", {})
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_sync_redis_client", lambda *_a, **_k: redis)
+    monkeypatch.setattr(ras, "get_sync_redis_client", lambda *_a, **_k: redis)
+    monkeypatch.setattr(
+        "motet.core.security.encryption_service.get_encryption_service", lambda *_a, **_k: DummyEncryptionService()
+    )
+    monkeypatch.setattr(ras, "own_config", lambda *_a, **_k: DummyConfig())
+    return ras.RedisArtifactStore(service_name="artifact_store_test")
 
 
-def test_put_stores_envelope_not_plaintext_payload():
-    redis = FakeRedis()
-    store = _make_store(redis)
+def test_put_stores_envelope_not_plaintext_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
 
     artifact_id = store.put(
         payload={"hello": "world"},
         content_type="application/json",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
         ttl_seconds=123,
     )
 
     key = f"tenant-a:art:{artifact_id}"
-    stored = redis.hashes[key]
+    stored = redis.hgetall(key)
 
     assert "_envelope" in stored
     assert "tenant_id" in stored and stored["tenant_id"] == "tenant-a"
-    assert redis.ttls[key] == 123
+    assert redis.ttl(key) == 123
     # Plaintext payload should never be present as a top-level field.
     assert "payload" not in stored
 
 
-def test_get_enforces_tenant_before_decrypt():
-    redis = FakeRedis()
-    store = _make_store(redis)
+def test_get_enforces_tenant_before_decrypt(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
 
     artifact_id = store.put(
         payload={"secret": "data"},
         content_type="application/json",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     # If decryption were attempted, this mock would raise.
-    with patch("motet.core.security.encrypted_payload_store.envelope_decrypt_bytes") as mock_decrypt:
+    with patch("motet.core.security.envelope_helper.envelope_decrypt_bytes") as mock_decrypt:
         mock_decrypt.side_effect = AssertionError("decrypt should not be called on tenant mismatch")
-        result = store.get(artifact_id, tenant_id="tenant-b", principal_id="principal-1", motet_id="default")
+        result = store.get(artifact_id, tenant_id="tenant-b", principal_id="principal-1", project_id="default")
         assert result is None
 
 
-def test_bytes_payload_roundtrip_returns_bytes():
-    redis = FakeRedis()
-    store = _make_store(redis)
+def test_bytes_payload_roundtrip_returns_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
 
     payload = b"\x00\x01binary"
     artifact_id = store.put(
@@ -164,18 +138,18 @@ def test_bytes_payload_roundtrip_returns_bytes():
         content_type="application/octet-stream",
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
-    loaded = store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default")
+    loaded = store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
     assert loaded == payload
-    assert f"art:{artifact_id}" not in redis.ttls
-    assert f"tenant-a:art:{artifact_id}" not in redis.ttls
+    assert redis.ttl(f"art:{artifact_id}") == -2  # only the tenant-prefixed key exists
+    assert redis.ttl(f"tenant-a:art:{artifact_id}") == -1  # stored without a TTL
 
 
-def test_update_metadata_merges_without_changing_payload():
-    redis = FakeRedis()
-    store = _make_store(redis)
+def test_update_metadata_merges_without_changing_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
 
     artifact_id = store.put(
         payload={"hello": "world"},
@@ -183,7 +157,7 @@ def test_update_metadata_merges_without_changing_payload():
         metadata={"filename": "sample.json"},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     updated = store.update_metadata(
@@ -191,20 +165,71 @@ def test_update_metadata_merges_without_changing_payload():
         {"artifact_indexing_enabled": False},
         tenant_id="tenant-a",
         principal_id="principal-1",
-        motet_id="default",
+        project_id="default",
     )
 
     assert updated is not None
     assert updated.metadata["filename"] == "sample.json"
     assert updated.metadata["artifact_indexing_enabled"] is False
-    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", motet_id="default") == {
+    assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") == {
         "hello": "world"
     }
 
 
-def test_redis_payload_methods_use_run_blocking_io():
-    redis = FakeRedis()
-    store = _make_store(redis)
+def test_update_metadata_keeps_the_ttl_without_reading_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A metadata rewrite keeps the record's expiry (HSET leaves the TTL) and never reads TTL first."""
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
+    artifact_id = store.put(
+        payload={"hello": "world"},
+        content_type="application/json",
+        metadata={"filename": "sample.json"},
+        tenant_id="tenant-a",
+        principal_id="principal-1",
+        project_id="default",
+        ttl_seconds=300,
+    )
+    key = f"tenant-a:art:{artifact_id}"
+    scope = {"tenant_id": "tenant-a", "principal_id": "principal-1", "project_id": "default"}
+    real_ttl = redis.ttl
+
+    def _no_ttl_read(_key: str) -> int:
+        raise AssertionError("the rewrite must not read the TTL")
+
+    monkeypatch.setattr(redis, "ttl", _no_ttl_read)
+    updated = store.update_metadata(artifact_id, {"step": 1}, **scope)
+    assert updated is not None and updated.metadata["step"] == 1
+    assert 0 < real_ttl(key) <= 300
+
+
+def test_update_metadata_does_not_rewrite_an_expired_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A record past its expires_at is not written back (no TTL-less resurrection)."""
+    from motet.core.artifacts import redis_artifact_store as ras
+
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
+    artifact_id = store.put(
+        payload={"hello": "world"},
+        content_type="application/json",
+        tenant_id="tenant-a",
+        principal_id="principal-1",
+        project_id="default",
+        ttl_seconds=300,
+    )
+    key = f"tenant-a:art:{artifact_id}"
+    before = redis.hgetall(key)
+    later = ras.time.time() + 301
+    # Only the store's clock moves; the fake Valkey still holds the key.
+    monkeypatch.setattr(ras, "time", SimpleNamespace(time=lambda: later))
+    assert store.update_metadata(
+        artifact_id, {"step": 1}, tenant_id="tenant-a", principal_id="principal-1", project_id="default"
+    ) is None
+    assert redis.hgetall(key) == before
+
+
+def test_redis_payload_methods_use_run_blocking_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
     called: list[str] = []
 
     def _passthrough(fn, *args, **kwargs):
@@ -220,14 +245,14 @@ def test_redis_payload_methods_use_run_blocking_io():
             content_type="application/octet-stream",
             tenant_id="tenant-a",
             principal_id="principal-1",
-            motet_id="default",
+            project_id="default",
         )
         assert (
             store.get(
                 artifact_id,
                 tenant_id="tenant-a",
                 principal_id="principal-1",
-                motet_id="default",
+                project_id="default",
             )
             == b"loop-offload"
         )
@@ -238,7 +263,7 @@ def test_redis_payload_methods_use_run_blocking_io():
                 end=3,
                 tenant_id="tenant-a",
                 principal_id="principal-1",
-                motet_id="default",
+                project_id="default",
             )
             == b"loop"
         )
@@ -246,3 +271,34 @@ def test_redis_payload_methods_use_run_blocking_io():
     assert called == ["_put_blocking", "_get_blocking", "_get_range_blocking"]
 
 
+
+
+def test_a_payload_that_is_not_utf8_json_is_unreadable_not_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.security.encrypted_payload_store import IsolationContext
+    from motet.core.security.encryption_contexts import EncryptionContext
+    from motet.core.security.record_errors import RecordUnreadable
+
+    redis = MemoryRedis()
+    store = _make_store(monkeypatch, redis)
+    artifact_id = store.put(
+        payload={"hello": "world"},
+        content_type="application/json",
+        tenant_id="tenant-a",
+        principal_id="principal-1",
+        project_id="default",
+    )
+    key = f"tenant-a:art:{artifact_id}"
+    plaintext_fields = {k: v for k, v in redis.hgetall(key).items()
+                        if k not in ("_envelope", "tenant_id", "principal_id", "project_id")}
+    # Reseal the same key with bytes that decrypt but are not UTF-8 JSON.
+    store._payload_store.put_bytes(
+        key=key,
+        payload=b'{"payload": "caf\xe9"}',
+        isolation=IsolationContext(tenant_id="tenant-a", principal_id="principal-1", project_id="default"),
+        context=EncryptionContext.TOOL_ARTIFACT.value,
+        plaintext_fields=plaintext_fields,
+    )
+
+    with pytest.raises(RecordUnreadable):
+        store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default")
+    assert store.get("never-stored", tenant_id="tenant-a", principal_id="principal-1", project_id="default") is None

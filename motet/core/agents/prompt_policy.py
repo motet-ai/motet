@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-04
 
 Description:
     Prompt-assembly policies for ``core.agent_turn``, selected from
@@ -35,8 +35,17 @@ Notes:
     - Lives under ``core.agents`` because the policy is AgentConfig metadata /
       system_prompt configuration, consumed by agent_turn and
       TokenBudgetProvider.
-    - Protected system messages carry metadata so TokenBudgetProvider and
-      post-prepare_context re-merge can keep the client system + appendix intact.
+    - Motet's own system messages are never cut by the history budget under
+      any policy: the agent's prompt (source ``agent_system_prompt`` under
+      ``motet_system_primary``, ``agent_system_appendix`` under
+      ``client_system_primary``), the client's system messages under
+      ``client_system_primary``, and the turn's memory facts block
+      (``memory_recall``) and files list (``files``). Protected messages carry
+      metadata so TokenBudgetProvider and the post-prepare_context re-merge
+      keep them.
+    - The agent's own prompt carries ``AUTHORED_PROMPT_KEY``: it names tools
+      canonically and ``model.py`` converts them for the model. A client's
+      system messages are not marked; they reach the model as written.
     - Normative contract: §5c.3 (Cursor / IDE backend) and
       (``metadata.prompt_policy``).
 """
@@ -45,7 +54,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional, Sequence
 
-from motet.core.types import Message
+from motet.core.types import AUTHORED_PROMPT_KEY, Message
 
 PROMPT_POLICY_MOTET_SYSTEM_PRIMARY = "motet_system_primary"
 PROMPT_POLICY_CLIENT_SYSTEM_PRIMARY = "client_system_primary"
@@ -53,6 +62,11 @@ PROMPT_POLICY_DEFAULT = PROMPT_POLICY_MOTET_SYSTEM_PRIMARY
 
 _CLIENT_SYSTEM_SOURCE = "client_system"
 _AGENT_APPENDIX_SOURCE = "agent_system_appendix"
+_AGENT_PROMPT_SOURCE = "agent_system_prompt"
+# System messages Motet adds to every turn's context: the memory facts block
+# and the person's files list. The budget keeps them like the agent's prompt.
+_MOTET_CONTEXT_SOURCES = frozenset({"memory_recall", "files"})
+_PROTECTED_SOURCES = frozenset({_CLIENT_SYSTEM_SOURCE, _AGENT_APPENDIX_SOURCE, _AGENT_PROMPT_SOURCE}) | _MOTET_CONTEXT_SOURCES
 
 
 def prompt_policy_from_agent(agent_config: Any) -> str:
@@ -72,14 +86,15 @@ def is_client_system_primary(policy: Optional[str]) -> bool:
 
 
 def is_prompt_policy_protected(msg: Any) -> bool:
-    """True when a message must survive token-budget trimming for prompt policy."""
+    """True when a message must survive token-budget trimming: the agent's prompt and Motet's own system context."""
     metadata = getattr(msg, "metadata", None) or {}
     if not isinstance(metadata, dict):
         return False
     if metadata.get("prompt_policy_protect"):
         return True
-    source = metadata.get("source")
-    return source in {_CLIENT_SYSTEM_SOURCE, _AGENT_APPENDIX_SOURCE}
+    if getattr(msg, "role", None) not in ("system", "developer"):
+        return False
+    return metadata.get("source") in _PROTECTED_SOURCES
 
 
 def _with_protect_metadata(msg: Message, *, source: str) -> Message:
@@ -109,7 +124,8 @@ def assemble_turn_history(
     """
     Assemble the turn message list under the given prompt policy.
 
-    - ``motet_system_primary`` (default): agent system prompt first, then all inbound.
+    - ``motet_system_primary`` (default): agent system prompt first (protected),
+      then all inbound.
     - ``client_system_primary``: inbound system messages first (protected),
       then agent system prompt as appendix (protected), then remaining inbound.
     """
@@ -120,7 +136,17 @@ def assemble_turn_history(
     if not is_client_system_primary(policy):
         history: List[Message] = []
         if agent_prompt:
-            history.append(Message(role="system", content=agent_prompt, metadata={}))
+            history.append(
+                Message(
+                    role="system",
+                    content=agent_prompt,
+                    metadata={
+                        AUTHORED_PROMPT_KEY: True,
+                        "source": _AGENT_PROMPT_SOURCE,
+                        "prompt_policy_protect": True,
+                    },
+                )
+            )
         history.extend(inbound)
         return history
 
@@ -139,6 +165,7 @@ def assemble_turn_history(
                 role="system",
                 content=agent_prompt,
                 metadata={
+                    AUTHORED_PROMPT_KEY: True,
                     "source": _AGENT_APPENDIX_SOURCE,
                     "prompt_policy_protect": True,
                     # Appendix is stable for a given agent config / handback set;

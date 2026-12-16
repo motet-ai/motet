@@ -6,17 +6,33 @@
  *
  * Description:
  *     Top-level operator view for installed Agent Skills discovered from
- *     deployed bundle catalogs.
+ *     deployed bundle catalogs. Each row shows the programs a skill needs
+ *     (one its bundle's image stack lacks flagged) and the sibling skills it
+ *     reads by relative path, which its workspace holds beside it.
  *
- * Last Modified: 2026-08-24
+ *     **Add skills** (an organization's admin) makes a skills package from
+ *     Agent Skills folders in a git repository or a zip archive, previewed
+ *     and then published for the organization in the header
+ *     (``bundles/AddSkillsModal``), and shows the deploy result. A skill's
+ *     Package column names the package it came from, with its version, and
+ *     links to that package on the Bundles page's Packages tab, where its
+ *     version is changed or it is uninstalled.
+ *
+ * Last Modified: 2026-11-12
  */
 import { useMemo, useState } from "react";
-import { Alert, Card, Input, Space, Table, Tag, Typography } from "antd";
-import { BookOutlined } from "@ant-design/icons";
-import { useQuery } from "@tanstack/react-query";
+import { Alert, Button, Card, Input, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { BookOutlined, PlusOutlined } from "@ant-design/icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { getAuthHeaders } from "../api/http";
-import { scopedUrl } from "../api/scope";
+import { scopedPath, scopedUrl } from "../api/scope";
+import { DEPLOY_QUERY_KEY } from "../api/deploy";
 import type { Scope } from "../hooks/useScope";
+import { useDeployTarget } from "../hooks/useActor";
+import { AddSkillsModal } from "./bundles/AddSkillsModal";
+import { DeployResultModal, type ActionOutcome } from "./bundles/DeployResultModal";
+import { shortVersion } from "./bundles/format";
 
 const { Title, Text } = Typography;
 
@@ -39,6 +55,9 @@ interface BundleSkill {
   requirements_path?: string;
   oci_image_ref?: string;
   execution_available?: boolean;
+  links?: string[];
+  requires_bins?: string[];
+  missing_bins?: string[];
 }
 
 interface ListResponse {
@@ -62,6 +81,9 @@ interface SkillRow {
   requirementsPath?: string;
   ociImageRef?: string;
   executionAvailable: boolean;
+  links: string[];
+  requiresBins: string[];
+  missingBins: string[];
 }
 
 async function fetchSkills(scope: Scope): Promise<ListResponse> {
@@ -91,15 +113,22 @@ function skillRowsFromResponse(skills: BundleSkill[]): SkillRow[] {
       requirementsPath: skill.requirements_path,
       ociImageRef: skill.oci_image_ref,
       executionAvailable: skill.execution_available ?? true,
+      links: skill.links ?? [],
+      requiresBins: skill.requires_bins ?? [],
+      missingBins: skill.missing_bins ?? [],
     };
   });
 }
 
 export function SkillsPage({ scope }: SkillsPageProps) {
   const [search, setSearch] = useState("");
+  const queryClient = useQueryClient();
+  const { actor, targetTenant } = useDeployTarget(scope);
+  const [addSkillsOpen, setAddSkillsOpen] = useState(false);
+  const [outcomes, setOutcomes] = useState<ActionOutcome[] | null>(null);
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["skills", scope.tenantId, scope.motetId],
+    queryKey: ["skills", scope.tenantId, scope.projectId],
     queryFn: () => fetchSkills(scope),
     refetchInterval: 5000,
   });
@@ -125,6 +154,8 @@ export function SkillsPage({ scope }: SkillsPageProps) {
         row.path ?? "",
         row.baseImageStack ?? "",
         row.runtimeCapabilities.join(" "),
+        row.requiresBins.join(" "),
+        row.links.join(" "),
       ]
         .join(" ")
         .toLowerCase();
@@ -140,7 +171,7 @@ export function SkillsPage({ scope }: SkillsPageProps) {
           Skills
         </Title>
         <Text type="secondary">
-          Installed Agent Skills discovered from deployed bundle catalogs
+          The Agent Skills your installed packages carry. Add skills from a git repository or a zip archive.
         </Text>
       </div>
 
@@ -160,7 +191,7 @@ export function SkillsPage({ scope }: SkillsPageProps) {
             <Text strong>{rows.length}</Text>
           </div>
           <div>
-            <Text type="secondary">Bundles With Skills: </Text>
+            <Text type="secondary">Packages With Skills: </Text>
             <Text strong>{bundlesWithSkills}</Text>
           </div>
           <div>
@@ -174,12 +205,21 @@ export function SkillsPage({ scope }: SkillsPageProps) {
         </Space>
       </Card>
 
-      <Card>
+      <Card
+        title="Installed skills"
+        extra={
+          <Tooltip title={actor.isAdmin ? undefined : "Adding skills needs the tenant-admin role or the platform role"}>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setAddSkillsOpen(true)} disabled={!actor.isAdmin}>
+              Add skills
+            </Button>
+          </Tooltip>
+        }
+      >
         <Input.Search
           allowClear
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search by skill, bundle, description, path, or runtime capability"
+          placeholder="Search by skill, package, description, path, or runtime capability"
           style={{ maxWidth: 620, marginBottom: 12 }}
         />
         <Table
@@ -203,13 +243,23 @@ export function SkillsPage({ scope }: SkillsPageProps) {
               ),
             },
             {
-              title: "Bundle",
+              title: "Package",
               dataIndex: "bundleId",
               key: "bundleId",
               width: 190,
               render: (bundleId: string, row: SkillRow) => (
                 <Space orientation="vertical" size={0}>
-                  <Text code>{bundleId}</Text>
+                  <Link
+                    to={scopedPath("/tools/bundles", scope, { tab: "packages", package: bundleId })}
+                    title="Change its version or uninstall it on Packages"
+                  >
+                    <Text code>{bundleId}</Text>
+                  </Link>
+                  {row.bundleVersion ? (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {shortVersion(row.bundleVersion)}
+                    </Text>
+                  ) : null}
                   {row.bundleStatus ? <Tag>{row.bundleStatus}</Tag> : null}
                 </Space>
               ),
@@ -250,6 +300,38 @@ export function SkillsPage({ scope }: SkillsPageProps) {
               ),
             },
             {
+              title: "Needs",
+              key: "needs",
+              width: 220,
+              render: (_: unknown, row: SkillRow) => {
+                if (row.requiresBins.length === 0 && row.links.length === 0) {
+                  return <Text type="secondary">—</Text>;
+                }
+                return (
+                  <Space orientation="vertical" size={2}>
+                    {row.requiresBins.length > 0 ? (
+                      <Space wrap size={[4, 4]}>
+                        {row.requiresBins.map((program) =>
+                          row.missingBins.includes(program) ? (
+                            <Tag key={program} color="red" title={`Its stack does not carry ${program}`}>
+                              {program} (not on its stack)
+                            </Tag>
+                          ) : (
+                            <Tag key={program}>{program}</Tag>
+                          ),
+                        )}
+                      </Space>
+                    ) : null}
+                    {row.links.length > 0 ? (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        Reads {row.links.join(", ")}
+                      </Text>
+                    ) : null}
+                  </Space>
+                );
+              },
+            },
+            {
               title: "Path",
               dataIndex: "path",
               key: "path",
@@ -273,6 +355,19 @@ export function SkillsPage({ scope }: SkillsPageProps) {
           locale={{ emptyText: "No skills installed" }}
         />
       </Card>
+
+      <AddSkillsModal
+        open={addSkillsOpen}
+        tenantId={targetTenant}
+        onClose={() => setAddSkillsOpen(false)}
+        onPublished={(result) => {
+          setAddSkillsOpen(false);
+          setOutcomes([{ action: "Add skills", bundleId: result.bundle_id, tenantId: targetTenant, result }]);
+          void queryClient.invalidateQueries({ queryKey: ["skills"] });
+          void queryClient.invalidateQueries({ queryKey: DEPLOY_QUERY_KEY });
+        }}
+      />
+      <DeployResultModal outcomes={outcomes} onClose={() => setOutcomes(null)} />
     </div>
   );
 }

@@ -1,0 +1,12 @@
+format_version: "1"
+type: tools
+namespace: "content-review"
+name: "content-review-tools"
+version: "0.1.0"
+description: "The commands and tools of the content-review bundle."
+# What the code may reach through MotetContext (nothing it does not name).
+# Its code reaches the agents and workflows of the content-review bundle.
+depends_on:
+  - content-review
+permissions:
+  models: infer

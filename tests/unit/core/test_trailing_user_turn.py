@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-10-21
 
 Description:
     Regression tests for turns assembled without their own user input. A scheduled
@@ -118,7 +118,7 @@ def test_agent_turn_data_accepts_canonical_messages() -> None:
 
 
 def test_validate_command_data_rejects_unknown_field() -> None:
-    error = validate_command_data("core.tool_execution", {"tool": "core.note"})
+    error = validate_command_data("core.tool_execution", {"tool": "core.web_search"})
     assert error is not None
     assert "unknown command_data field" in error
 

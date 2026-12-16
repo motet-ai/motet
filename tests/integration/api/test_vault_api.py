@@ -17,16 +17,12 @@ import os
 import httpx
 import pytest
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
-from motet.core.security.vault_service import (
-    CredentialType,
-    CredentialScope,
-    CredentialSecurityLevel
-)
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -52,11 +48,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_vault_api")
     sa_manager = ServiceAccountManager(redis_client)
     
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-vault-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -99,7 +95,6 @@ def test_store_credential(test_headers):
                     },
                     "credential_type": "api_key",
                     "scope": "principal",
-                    "security_level": "secret",
                     "description": "Test credential for API testing"
                 }
                 
@@ -137,7 +132,6 @@ def test_retrieve_credential(test_headers):
                     "credential_data": {"key": "test-value"},
                     "credential_type": "api_key",
                     "scope": "principal",
-                    "security_level": "secret"
                 }
                 
                 store_response = await client.post(
@@ -225,36 +219,36 @@ def test_delete_credential(test_headers):
 
 @pytest.mark.integration
 def test_mcp_environment(test_headers):
-    """Test MCP environment endpoint."""
+    """The MCP environment endpoint describes a server's variables and returns no value."""
     with with_env({
         "MOTET_API_KEY": "test-key",
         "MOTET_REDIS_URL": os.getenv("MOTET_REDIS_URL", "redis://localhost:6379/0"),
         "MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS": "false"
     }):
         app = create_app()
-        
+
         async def _run():
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=10) as client:
-                payload = {
-                    "mcp_server_id": "test-server",  # Required field
-                    "server_name": "test-server",
-                    "environment": {
-                        "API_KEY": "test-key",
-                        "ENDPOINT": "https://api.example.com"
-                    }
-                }
-                
                 response = await client.post(
                     "/api/v1/vault/mcp/environment",
-                    json=payload,
+                    json={"mcp_server_id": "github"},
                     headers=test_headers
                 )
-                
-                # Should return 200 (success), 400/404 (invalid/not found), or 422 (validation)
+
+                # 200 (described), or 400/404/422 where the stack refuses the request
                 assert response.status_code in [200, 400, 404, 422], \
                     f"Expected 200, 400, 404, or 422, got {response.status_code}: {response.text}"
-        
+                if response.status_code == 200:
+                    body = response.json()
+                    assert body["mcp_server_id"] == "github"
+                    assert isinstance(body["variables"], list)
+                    assert "environment_variables" not in body
+                    for variable in body["variables"]:
+                        assert set(variable) == {"name", "status", "reason", "credential"}
+                        assert variable["status"] in ("set", "missing")
+                        assert set(variable["credential"]) == {"whose", "kind", "entry", "scope", "last4", "account"}
+
         asyncio.run(_run())
 
 
@@ -308,9 +302,21 @@ def test_vault_health(test_headers):
         asyncio.run(_run())
 
 
+@pytest.fixture
+def platform_headers():
+    """Headers for a platform admin: vault stats count every tenant's rows."""
+    sa_manager = ServiceAccountManager(get_sync_redis_client("test_vault_api"))
+    token = create_catalogued_service_account(sa_manager,
+        name="test-vault-api-platform", tenant_id="operator", project_id="default",
+        roles=["motet-admin"], created_by="test@example.com", expires_days=1,
+    )
+    yield {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    sa_manager.revoke_service_account(token)
+
+
 @pytest.mark.integration
-def test_vault_stats(test_headers):
-    """Test vault statistics endpoint."""
+def test_vault_stats(test_headers, platform_headers):
+    """A tenant admin's vault statistics are its own tenant's (another tenant is 403); a platform admin's are every tenant's."""
     with with_env({
         "MOTET_API_KEY": "test-key",
         "MOTET_REDIS_URL": os.getenv("MOTET_REDIS_URL", "redis://localhost:6379/0"),
@@ -321,14 +327,18 @@ def test_vault_stats(test_headers):
         async def _run():
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=10) as client:
+                own = await client.get("/api/v1/vault/stats", headers=test_headers)
+                assert own.status_code == 200, own.text
+                assert own.json()["stats"]["vault_status"] == "healthy"
+                refused = await client.get("/api/v1/vault/stats", params={"tenant_id": "platform"}, headers=test_headers)
+                assert refused.status_code == 403, refused.text
                 response = await client.get(
                     "/api/v1/vault/stats",
-                    headers=test_headers
+                    headers=platform_headers
                 )
                 
                 assert response.status_code == 200, f"Expected 200, got {response.status_code}: {response.text}"
-                data = response.json()
-                assert isinstance(data, dict)
+                assert response.json()["stats"]["total_credentials"] >= own.json()["stats"]["total_credentials"]
         
         asyncio.run(_run())
 
@@ -403,7 +413,6 @@ def test_credential_tenant_isolation(test_headers):
                     "credential_data": {"key": "tenant-specific-value"},
                     "credential_type": "api_key",
                     "scope": "tenant",
-                    "security_level": "secret",
                     "tenant_id": "test-tenant"
                 }
                 

@@ -6,29 +6,21 @@ credential storage/retrieval, access control, and MCP integration.
 """
 
 import pytest
-import asyncio
 import json
 import os
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
-from typing import Dict, Any, Optional
 
 from motet.core.security.vault_service import (
-    DistributedVaultService,
     VaultEncryption,
     CredentialType,
     CredentialScope,
-    CredentialSecurityLevel,
-    CredentialMetadata,
     CredentialAccessRequest,
     CredentialAccessResponse,
-    store_credential_for_principal,
-    get_credential_for_principal
 )
-from motet.core.security.vault_client import VaultClient, VaultClientConfig
-from motet.core.security.vault_mcp_integration import VaultMCPIntegration, MCPCredentialMapping
+from motet.core.security.vault_client import VaultClient
+from motet.core.security.vault_mcp_integration import VaultMCPIntegration
 from motet.core.commands.base import CommandContext
-from motet.core.types import Principal
 
 
 class TestVaultEncryption:
@@ -126,16 +118,16 @@ class TestVaultEncryption:
 
 
 class TestDistributedVaultService:
-    """Test the DistributedVaultService class."""
+    """The DistributedVaultService on an in-memory Valkey and the per-test in-memory record."""
     
     @pytest.fixture
-    def vault_service(self):
-        """Create a vault service instance for testing."""
-        with patch.dict(os.environ, {"MOTET_VAULT_MASTER_KEY": "test-master-key-for-unit-tests"}, clear=False):
-            with patch('motet.core.security.vault_service.get_sync_redis_client') as mock_redis:
-                mock_redis.return_value = Mock()
-                service = DistributedVaultService()
-                yield service
+    def vault_service(self, monkeypatch):
+        """A vault service whose Valkey is a MemoryRedis (its record is the unit conftest's)."""
+        from tests.fixtures.memory_vault import memory_vault
+
+        service, redis = memory_vault(monkeypatch)
+        service.test_redis = redis
+        return service
     
     @pytest.fixture
     def sample_credential_data(self):
@@ -145,103 +137,59 @@ class TestDistributedVaultService:
             "secret": "test-secret-456",
             "metadata": {"created_at": "2024-12-19"}
         }
-    
-    @pytest.fixture
-    def sample_metadata(self):
-        """Sample credential metadata for testing."""
-        return CredentialMetadata(
-            credential_id="test_credential",
+
+    def _store(self, vault_service, credential_id="test_credential", data=None, **overrides):
+        kwargs = dict(
+            credential_id=credential_id,
+            credential_data=data or {"api_key": "test-key"},
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
-            created_by="test_principal",
-            expires_at=datetime.utcnow() + timedelta(days=30),
-            tags=["test", "api"],
-            description="Test credential"
+            project_id="test_motet",
         )
+        kwargs.update(overrides)
+        return vault_service.store_credential(**kwargs)
     
-    def test_store_credential_success(self, vault_service, sample_credential_data):
-        """Test successful credential storage."""
-        with patch('motet.core.security.vault_service.acquire_distributed_lock_sync') as mock_lock:
-            with patch('motet.core.security.vault_service.store_structured_data_sync') as mock_store:
-                with patch.object(vault_service.sync_redis_client, 'scan_iter', return_value=iter([])):
-                    with patch.object(vault_service.sync_redis_client, 'delete', return_value=0):
-                        mock_lock_inst = Mock()
-                        mock_lock_inst.release_sync = Mock(return_value=True)
-                        mock_lock.return_value = mock_lock_inst
-                        mock_store.return_value = None
+    def test_store_credential_success(self, vault_service, sample_credential_data, _memory_vault_record):
+        """A store writes the record (ciphertext and metadata) and leaves no Valkey copy behind."""
+        assert self._store(vault_service, data=sample_credential_data) is True
 
-                        result = vault_service.store_credential(
-                            credential_id="test_credential",
-                            credential_data=sample_credential_data,
-                            credential_type=CredentialType.API_KEY,
-                            scope=CredentialScope.PRINCIPAL,
-                            security_level=CredentialSecurityLevel.CONFIDENTIAL,
-                            principal_id="test_principal",
-                            tenant_id="test_tenant",
-                            motet_id="test_motet"
-                        )
+        row = _memory_vault_record.rows[("test_tenant", "test_credential")]
+        assert vault_service.encryption.decrypt_credential(row.encrypted_data) == sample_credential_data
+        assert row.metadata["principal_id"] == "test_principal"
+        assert row.metadata["scope"] == "principal"
+        assert "security_level" not in row.metadata  # no row stores a classification, whatever a caller sends
+        redis = vault_service.test_redis
+        assert not redis.exists("test_tenant:vault:metadata:test_credential")
+        assert not redis.exists("test_tenant:vault:credential:test_credential")
+        assert redis.get("test_tenant:vault:gen:test_credential") == "1"
+    
+    def test_a_stored_level_is_ignored_on_read(self, vault_service, _memory_vault_record):
+        """A row stored with a ``security_level`` field keeps it until entered again and still reads and lists."""
+        assert self._store(vault_service) is True
+        row = _memory_vault_record.rows[("test_tenant", "test_credential")]
+        row.metadata["security_level"] = "secret"
+        listed = vault_service.list_credentials(principal_id="test_principal", tenant_id="test_tenant")
+        assert [c.credential_id for c in listed] == ["test_credential"]
+        assert vault_service.retrieve_credential(CredentialAccessRequest(
+            principal_id="test_principal", tenant_id="test_tenant", credential_key="test_credential")).success
 
-                        assert result is True
-                        assert mock_lock.called
-                        assert mock_store.call_count >= 2  # credential data + metadata
-                        vault_service.sync_redis_client.sadd.assert_any_call(
-                            "test_tenant:vault:index", "test_credential"
-                        )
-    
-    def test_store_credential_lock_failure(self, vault_service, sample_credential_data):
-        """Test credential storage when lock acquisition fails."""
-        with patch('motet.core.security.vault_service.acquire_distributed_lock_sync') as mock_lock:
-            mock_lock.return_value = None
-            
-            result = vault_service.store_credential(
-                credential_id="test_credential",
-                credential_data=sample_credential_data,
-                credential_type=CredentialType.API_KEY,
-                scope=CredentialScope.PRINCIPAL,
-                security_level=CredentialSecurityLevel.CONFIDENTIAL,
-                principal_id="test_principal"
-            )
-            
-            assert result is False
-    
     def test_retrieve_credential_success(self, vault_service):
         """Test successful credential retrieval."""
+        self._store(vault_service)
         request = CredentialAccessRequest(
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             credential_key="test_credential"
         )
         
-        # Mock the retrieval process
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            with patch('motet.core.security.vault_service.store_structured_data_sync') as mock_store:
-                # Mock cache miss
-                mock_retrieve.side_effect = [
-                    None,  # cache miss
-                    {  # metadata
-                        "credential_id": "test_credential",
-                        "scope": "principal",
-                        "principal_id": "test_principal",
-                        "tenant_id": "test_tenant",
-                        "motet_id": "test_motet",
-                        "expires_at": None
-                    },
-                    {  # credential data
-                        "encrypted_data": vault_service.encryption.encrypt_credential({"api_key": "test-key"})
-                    }
-                ]
-                mock_store.return_value = None
-                
-                response = vault_service.retrieve_credential(request)
-                
-                assert response.success is True
-                assert response.credential_data == {"api_key": "test-key"}
-                assert response.access_granted_at is not None
+        response = vault_service.retrieve_credential(request)
+        
+        assert response.success is True
+        assert response.credential_data == {"api_key": "test-key"}
+        assert response.access_granted_at is not None
     
     def test_retrieve_credential_not_found(self, vault_service):
         """Test credential retrieval when credential doesn't exist."""
@@ -250,64 +198,51 @@ class TestDistributedVaultService:
             credential_key="nonexistent_credential"
         )
         
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            mock_retrieve.side_effect = [None, None]  # cache miss, metadata not found
-            
-            response = vault_service.retrieve_credential(request)
-            
-            assert response.success is False
-            assert "not found" in (response.error_message or "").lower()
+        response = vault_service.retrieve_credential(request)
+        
+        assert response.success is False
+        assert "not found" in (response.error_message or "").lower()
 
     def test_retrieve_credential_unauthorized(self, vault_service):
         """Test credential retrieval when principal is unauthorized."""
+        self._store(vault_service, principal_id="different_principal", tenant_id=None, project_id=None)
         request = CredentialAccessRequest(
             principal_id="unauthorized_principal",
             credential_key="test_credential"
         )
         
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            mock_retrieve.side_effect = [
-                None,  # cache miss
-                {  # metadata with different principal
-                    "credential_id": "test_credential",
-                    "scope": "principal",
-                    "principal_id": "different_principal",
-                    "tenant_id": None,
-                    "motet_id": None
-                }
-            ]
-            
-            response = vault_service.retrieve_credential(request)
-            
-            assert response.success is False
-            assert "access denied" in (response.error_message or getattr(response, "error", "") or "").lower()
+        response = vault_service.retrieve_credential(request)
+        
+        assert response.success is False
+        assert "access denied" in (response.error_message or getattr(response, "error", "") or "").lower()
     
     def test_retrieve_credential_expired(self, vault_service):
-        """Test credential retrieval when credential has expired."""
+        """A row whose expiry has passed is gone: the record serves live rows only."""
+        self._store(vault_service, credential_id="expired_credential", tenant_id=None,
+                    expires_at=datetime.utcnow() - timedelta(days=1))
         request = CredentialAccessRequest(
             principal_id="test_principal",
             credential_key="expired_credential"
         )
         
-        expired_time = datetime.utcnow() - timedelta(days=1)
+        response = vault_service.retrieve_credential(request)
         
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            mock_retrieve.side_effect = [
-                None,  # cache miss
-                {  # metadata with expired time
-                    "credential_id": "expired_credential",
-                    "scope": "principal",
-                    "principal_id": "test_principal",
-                    "tenant_id": None,
-                    "motet_id": None,
-                    "expires_at": expired_time.isoformat()
-                }
-            ]
-            
-            response = vault_service.retrieve_credential(request)
-            
-            assert response.success is False
-            assert "expired" in (response.error_message or "").lower()
+        assert response.success is False
+        assert "not found" in (response.error_message or "").lower()
+
+    def test_a_cached_row_past_its_expiry_answers_expired(self, vault_service):
+        """A Valkey copy still there after its expiry answers "expired", not the secret."""
+        self._store(vault_service, credential_id="soon", tenant_id=None,
+                    expires_at=datetime.utcnow() + timedelta(seconds=60))
+        request = CredentialAccessRequest(principal_id="test_principal", credential_key="soon")
+        assert vault_service.retrieve_credential(request).success is True  # filled into Valkey
+        vault_service.test_redis.hset("motet:vault:metadata:soon", "expires_at",
+                                      (datetime.utcnow() - timedelta(seconds=1)).isoformat())
+
+        response = vault_service.retrieve_credential(request)
+
+        assert response.success is False
+        assert "expired" in (response.error_message or "").lower()
     
     def test_authorization_global_scope(self, vault_service):
         """Test authorization for global scope credentials."""
@@ -367,204 +302,121 @@ class TestDistributedVaultService:
         result = vault_service._check_authorization(request, metadata)
         assert result is False
     
-    def test_authorization_motet_scope(self, vault_service):
-        """Test authorization for motet scope credentials."""
+    def test_authorization_project_scope(self, vault_service):
+        """Test authorization for project scope credentials."""
         # Authorized access
         request = CredentialAccessRequest(
             principal_id="test_principal",
-            motet_id="test_motet",
+            project_id="test_motet",
             credential_key="motet_credential"
         )
         
         metadata = {
-            "scope": "motet",
-            "motet_id": "test_motet"
+            "scope": "project",
+            "project_id": "test_motet"
         }
         
         result = vault_service._check_authorization(request, metadata)
         assert result is True
         
         # Unauthorized access
-        request.motet_id = "different_motet"
+        request.project_id = "different_project"
         result = vault_service._check_authorization(request, metadata)
         assert result is False
     
-    def test_list_credentials(self, vault_service):
-        """Test listing credentials for a principal."""
-        def _smembers(key: str):
-            if key == "test_tenant:vault:index":
-                return {"cred1", "cred2"}
-            return set()
+    def test_list_credentials(self, vault_service, _memory_vault_record):
+        """List takes the tenant's and the platform's rows from the record, read through Valkey; no read is counted."""
+        self._store(vault_service, credential_id="cred1")
+        self._store(vault_service, credential_id="cred2", credential_type=CredentialType.BEARER_TOKEN,
+                    scope=CredentialScope.TENANT)
+        self._store(vault_service, credential_id="other_tenants", tenant_id="other_tenant")
+        vault_service.retrieve_credential(CredentialAccessRequest(
+            principal_id="test_principal", tenant_id="test_tenant", credential_key="cred1",
+        ))
+        
+        credentials = vault_service.list_credentials(
+            principal_id="test_principal",
+            tenant_id="test_tenant"
+        )
+        
+        assert {c.credential_id for c in credentials} == {"cred1", "cred2"}
+        by_id = {c.credential_id: c for c in credentials}
+        assert not hasattr(by_id["cred1"], "access_count")
+        assert not [key for key in vault_service.test_redis.scan_iter(match="*vault:access*")]
+        assert _memory_vault_record.calls["list"] == 1
 
-        vault_service.sync_redis_client.smembers = Mock(side_effect=_smembers)
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            mock_retrieve.side_effect = [
-                {  # cred1 metadata
-                    "credential_id": "cred1",
-                    "credential_type": "api_key",
-                    "scope": "principal",
-                    "security_level": "confidential",
-                    "principal_id": "test_principal"
-                },
-                {  # cred2 metadata
-                    "credential_id": "cred2",
-                    "credential_type": "bearer_token",
-                    "scope": "tenant",
-                    "security_level": "confidential",
-                    "principal_id": "test_principal",
-                    "tenant_id": "test_tenant"
-                }
-            ]
-            
-            credentials = vault_service.list_credentials(
-                principal_id="test_principal",
-                tenant_id="test_tenant"
-            )
-            
-            assert len(credentials) == 2
-            assert {c.credential_id for c in credentials} == {"cred1", "cred2"}
-            vault_service.sync_redis_client.smembers.assert_any_call("test_tenant:vault:index")
-            vault_service.sync_redis_client.smembers.assert_any_call("motet:vault:index")
-            vault_service.sync_redis_client.keys.assert_not_called()
-    
-    def test_clear_credential_cache_scans_and_dedupes(self, vault_service):
-        """Cache clear uses SCAN, not KEYS, and deletes each hash once."""
-        hits = {
-            "vault:cache:*:test_credential*": [
-                b"vault:cache:p1:test_credential",
-                b"acme:vault:cache:p1:test_credential",
-            ],
-            "*:vault:cache:*:test_credential*": [
-                b"acme:vault:cache:p1:test_credential",
-            ],
-            "motet:vault:cache:*:test_credential*": [
-                b"motet:vault:cache:p1:test_credential",
-            ],
-            "*:motet:vault:cache:*:test_credential*": [],
-        }
+    def test_delete_credential_success(self, vault_service, _memory_vault_record):
+        """A delete removes the record's row, then the Valkey copy and the locator."""
+        self._store(vault_service)
+        request = CredentialAccessRequest(principal_id="test_principal", tenant_id="test_tenant",
+                                          credential_key="test_credential")
+        assert vault_service.retrieve_credential(request).success  # Valkey now holds a copy
+        redis = vault_service.test_redis
+        redis.set("motet:vault:locate:test_credential", "test_tenant")
+        assert redis.exists("test_tenant:vault:metadata:test_credential")
 
-        def _scan_iter(*, match: str, count: int = 100):
-            return iter(hits.get(match, []))
+        result = vault_service.delete_credential(
+            credential_id="test_credential",
+            principal_id="test_principal",
+            tenant_id="test_tenant",
+        )
 
-        redis = vault_service.sync_redis_client
-        redis.scan_iter = Mock(side_effect=_scan_iter)
-        redis.delete = Mock(return_value=2)
-        redis.keys = Mock(return_value=["should-not-be-used"])
+        assert result is True
+        assert ("test_tenant", "test_credential") not in _memory_vault_record.rows
+        for key in ("test_tenant:vault:metadata:test_credential", "test_tenant:vault:credential:test_credential",
+                    "motet:vault:locate:test_credential"):
+            assert not redis.exists(key), key
+        assert vault_service.retrieve_credential(request).success is False
 
-        cleared = vault_service._clear_credential_cache("test_credential")
+    def test_delete_of_a_platform_row_removes_it(self, vault_service, _memory_vault_record):
+        """A hash tenant of "None" is no tenant: the ``motet`` row is the one deleted."""
+        self._store(vault_service, credential_id="langfuse", principal_id="", tenant_id=None,
+                    scope=CredentialScope.GLOBAL)
+        assert ("motet", "langfuse") in _memory_vault_record.rows
 
-        assert cleared == 3
-        redis.keys.assert_not_called()
-        redis.delete.assert_called_once()
-        deleted = list(redis.delete.call_args.args)
-        assert deleted == [
-            b"vault:cache:p1:test_credential",
-            b"acme:vault:cache:p1:test_credential",
-            b"motet:vault:cache:p1:test_credential",
-        ]
-        scanned = [c.kwargs["match"] for c in redis.scan_iter.call_args_list]
-        assert "vault:cache:*:test_credential*" in scanned
-        assert "*:vault:cache:*:test_credential*" in scanned
-        assert "motet:vault:cache:*:test_credential*" in scanned
-        assert "imf:vault:cache:*:test_credential*" not in scanned
+        assert vault_service.delete_credential(credential_id="langfuse", principal_id="op") is True
 
-    def test_delete_credential_success(self, vault_service):
-        """Test successful credential deletion."""
-        mock_lock = Mock()
-        mock_lock.release_sync = Mock(return_value=True)
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            with patch('motet.core.security.vault_service.acquire_distributed_lock_sync') as mock_lock_fn:
-                mock_retrieve.return_value = {
-                    "credential_id": "test_credential",
-                    "principal_id": "test_principal",
-                    "tenant_id": "test_tenant",
-                }
-                mock_lock_fn.return_value = mock_lock
-                vault_service.sync_redis_client.delete = Mock(return_value=1)
-                vault_service.sync_redis_client.scan_iter = Mock(return_value=iter([]))
-                
-                result = vault_service.delete_credential(
-                    credential_id="test_credential",
-                    principal_id="test_principal"
-                )
-                
-                assert result is True
-                assert vault_service.sync_redis_client.delete.called
-                vault_service.sync_redis_client.srem.assert_any_call(
-                    "test_tenant:vault:index", "test_credential"
-                )
-                scanned = [
-                    c.kwargs["match"]
-                    for c in vault_service.sync_redis_client.scan_iter.call_args_list
-                ]
-                assert "vault:cache:*:test_credential*" in scanned
-                assert "*:vault:cache:*:test_credential*" in scanned
-                assert "motet:vault:cache:*:test_credential*" in scanned
-                assert "imf:vault:cache:*:test_credential*" not in scanned
-                vault_service.sync_redis_client.keys.assert_not_called()
-    
-    def test_delete_credential_unauthorized(self, vault_service):
+        assert ("motet", "langfuse") not in _memory_vault_record.rows
+        assert not any(key[0] == "None" for key in _memory_vault_record.rows)
+
+    def test_delete_credential_unauthorized(self, vault_service, _memory_vault_record):
         """Test credential deletion when principal is unauthorized."""
-        with patch('motet.core.security.vault_service.retrieve_structured_data_sync') as mock_retrieve:
-            mock_retrieve.return_value = {
-                "credential_id": "test_credential",
-                "principal_id": "different_principal"
-            }
-            
-            result = vault_service.delete_credential(
-                credential_id="test_credential",
-                principal_id="test_principal"
-            )
-            
-            assert result is False
-
-    def test_resolve_vault_key_skips_scan_when_tenant_known(self, vault_service):
-        redis = vault_service.sync_redis_client
-        redis.exists.return_value = 0
-        resolved = vault_service._resolve_vault_key(
-            "vault:credential:oauth_tokens:google_workspace",
-            tenant_id="motet-global",
+        self._store(vault_service, principal_id="different_principal", tenant_id=None)
+        
+        result = vault_service.delete_credential(
+            credential_id="test_credential",
+            principal_id="test_principal"
         )
-        assert resolved == "motet-global:vault:credential:oauth_tokens:google_workspace"
-        redis.scan.assert_not_called()
+        
+        assert result is False
+        assert ("motet", "test_credential") in _memory_vault_record.rows
 
-    def test_resolve_vault_key_uses_locate_when_tenant_unknown(self, vault_service):
-        redis = vault_service.sync_redis_client
-        redis.exists.return_value = 0
-        redis.get.return_value = "acme"
+    def test_a_tenant_caller_resolves_one_home_without_the_locator(self, vault_service):
+        redis = vault_service.test_redis
         redis.scan = Mock(side_effect=AssertionError("vault resolve must not SCAN"))
-        resolved = vault_service._resolve_vault_key(
-            "vault:credential:oauth_tokens:google_workspace",
-        )
-        assert resolved == "acme:vault:credential:oauth_tokens:google_workspace"
-        redis.get.assert_called_with("motet:vault:locate:oauth_tokens:google_workspace")
+        redis.get = Mock(side_effect=AssertionError("a tenant caller never reads the locator"))
+        assert vault_service._candidate_homes("oauth_tokens:google_workspace", tenant_id="motet-global") == [
+            "motet-global"
+        ]
 
-    def test_resolve_vault_key_finds_none_prefix_leftover(self, vault_service):
-        redis = vault_service.sync_redis_client
-        leftover = "None:vault:metadata:encryption:tenant:default"
-        redis.exists.side_effect = lambda key: 1 if key == leftover else 0
-        redis.get.return_value = None
-        resolved = vault_service._resolve_vault_key(
-            "vault:metadata:encryption:tenant:default",
-            tenant_id="default",
-        )
-        assert resolved == leftover
+    def test_a_tenantless_caller_follows_the_locator(self, vault_service):
+        redis = vault_service.test_redis
+        redis.set("motet:vault:locate:oauth_tokens:google_workspace", "acme")
+        redis.scan = Mock(side_effect=AssertionError("vault resolve must not SCAN"))
+        assert vault_service._candidate_homes("oauth_tokens:google_workspace") == ["acme", "motet"]
 
-    def test_scoped_vault_key_rejects_none_tenant(self, vault_service):
-        assert vault_service._scoped_vault_key(
-            "vault:metadata:encryption:tenant:default", "None"
-        ) == "motet:vault:metadata:encryption:tenant:default"
-        assert vault_service._scoped_vault_key(
-            "vault:metadata:encryption:tenant:default", "default"
-        ) == "default:vault:metadata:encryption:tenant:default"
+    def test_a_none_tenant_writes_to_the_platform_home(self, vault_service):
+        assert vault_service._home_for("encryption:tenant:default", "None") == "motet"
+        assert vault_service._home_for("encryption:tenant:default", "default") == "default"
 
 
 class TestVaultClient:
     """Test the VaultClient class."""
     
     @pytest.fixture
-    def vault_client(self):
-        """Create a vault client instance for testing."""
+    def vault_client(self, monkeypatch):
+        """A vault client in a process that hears every vault change event (so it keeps reads)."""
+        monkeypatch.setattr("motet.core.security.vault_cache_observer.hears_vault_changes", lambda tenant_id: True)
         with patch('motet.core.security.vault_client.DistributedVaultService') as mock_service:
             mock_svc = Mock()
             mock_svc.retrieve_credential = Mock(return_value=CredentialAccessResponse(
@@ -581,7 +433,7 @@ class TestVaultClient:
             task_id="test_task",
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             conversation_id="test_conversation"
         )
     
@@ -608,12 +460,12 @@ class TestVaultClient:
         """Test credential retrieval from cache."""
         credential_data = {"api_key": "test-key"}
         
-        # Store in cache first (key is scoped by tenant/motet from the context)
+        # Store in cache first (key is scoped by tenant/project from the context)
         cache_key = vault_client._make_cache_key(
             command_context.principal_id,
             "test_credential",
             tenant_id=command_context.tenant_id,
-            motet_id=command_context.motet_id,
+            project_id=command_context.project_id,
         )
         vault_client._store_in_cache(cache_key, credential_data)
         
@@ -734,7 +586,7 @@ class TestVaultClient:
     
     def test_clear_cache(self, vault_client):
         """Test cache clearing."""
-        # Add some test data to cache (keys are (principal, tenant, motet, credential_key))
+        # Add some test data to cache (keys are (principal, tenant, project, credential_key))
         key1 = ("principal1", "tenant_a", "default", "cred1")
         key2 = ("principal2", "tenant_a", "default", "cred2")
         vault_client._local_cache[key1] = {"data": "test1"}
@@ -777,6 +629,20 @@ class TestVaultClient:
 class TestVaultMCPIntegration:
     """Test the VaultMCPIntegration class."""
     
+    @pytest.fixture(autouse=True)
+    def _servers(self, monkeypatch):
+        """The platform's published servers: an OAuth one, an API-key one, and one with no ``auth``."""
+        servers = {
+            "google_workspace": {"auth": {"type": "oauth2", "vault_credential_key": "oauth:tokens:google_workspace",
+                                          "env_var": "GOOGLE_BEARER_TOKEN"}},
+            "github": {"auth": {"type": "api_key", "vault_credential_key": "github_personal_token",
+                                "env_var": "GITHUB_PERSONAL_ACCESS_TOKEN"}},
+            "gitlab": {"auth": {"type": "api_key", "credential_keys": ["gitlab_platform_token", "gitlab_oauth_token"]}},
+            "weather": {},
+        }
+        monkeypatch.setattr("motet.core.bundles.mcp_installs.server_definitions",
+                            lambda: {sid: {**server, "service_id": sid} for sid, server in servers.items()})
+
     @pytest.fixture
     def vault_mcp_integration(self):
         """Create a vault MCP integration instance for testing."""
@@ -796,49 +662,42 @@ class TestVaultMCPIntegration:
             task_id="test_task",
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             conversation_id="test_conversation"
         )
     
-    def test_initialize_default_mappings(self, vault_mcp_integration):
-        """Test that default MCP mappings are initialized."""
-        assert "google_workspace" in vault_mcp_integration.credential_mappings
-        assert "github" in vault_mcp_integration.credential_mappings
-        assert "openai" in vault_mcp_integration.credential_mappings
-        assert "anthropic" in vault_mcp_integration.credential_mappings
+    def test_a_servers_vault_keys_follow_from_its_auth(self, vault_mcp_integration):
+        """OAuth: the user's tokens and the platform's client; an API key: the key it names; no auth: nothing."""
+        google = vault_mcp_integration.credential_mapping("google_workspace")
+        assert google.credential_keys == ["oauth:tokens:google_workspace", "oauth:client_credentials:google_workspace"]
+        assert vault_mcp_integration.credential_mapping("github").credential_keys == ["github_personal_token"]
+        # auth.credential_keys names them, in order
+        assert vault_mcp_integration.credential_mapping("gitlab").credential_keys == [
+            "gitlab_platform_token", "gitlab_oauth_token"]
+        assert vault_mcp_integration.credential_mapping("weather") is None
+        # No MCP server is handed a model provider key.
+        assert vault_mcp_integration.credential_mapping("openai") is None
     
-    def test_register_mcp_credential_mapping(self, vault_mcp_integration):
-        """Test registering a new MCP credential mapping."""
-        mapping = MCPCredentialMapping(
-            mcp_server_id="custom_service",
-            credential_keys=["custom_key"],
-            credential_types=[CredentialType.API_KEY],
-            required_scopes=[CredentialScope.PRINCIPAL],
-            security_level=CredentialSecurityLevel.CONFIDENTIAL
-        )
-        
-        vault_mcp_integration.register_mcp_credential_mapping(mapping)
-        
-        assert "custom_service" in vault_mcp_integration.credential_mappings
-        assert vault_mcp_integration.credential_mappings["custom_service"] == mapping
-    
-    def test_get_mcp_environment_variables_success(self, vault_mcp_integration, command_context):
-        """Test successful MCP environment variable retrieval."""
-        credential_data = {
-            "access_token": "test-access-token",
-            "refresh_token": "test-refresh-token"
-        }
-        
-        with patch.object(vault_mcp_integration.vault_client, 'get_credential') as mock_get:
-            mock_get.return_value = credential_data
-            
-            env_vars = vault_mcp_integration.get_mcp_environment_variables(
-                "google_workspace", command_context
-            )
-            
-            assert "GOOGLE_ACCESS_TOKEN" in env_vars or "GOOGLE_REFRESH_TOKEN" in env_vars or len(env_vars) >= 0
-            if "GOOGLE_ACCESS_TOKEN" in env_vars:
-                assert env_vars["GOOGLE_ACCESS_TOKEN"] == "test-access-token"
+    def test_an_oauth_token_reaches_the_env_var_its_auth_names(self, vault_mcp_integration, command_context):
+        """The user's tokens give auth.env_var from auth.token_field; the OAuth client gives the client id/secret."""
+        def read(credential_key, **_kw):
+            if credential_key.startswith("oauth:client_credentials:"):
+                return {"client_id": "cid", "client_secret": "csecret"}
+            return {"access_token": "test-access-token", "refresh_token": "test-refresh-token"}
+
+        with patch.object(vault_mcp_integration.vault_client, 'get_credential', side_effect=read):
+            env_vars = vault_mcp_integration.get_mcp_environment_variables("google_workspace", command_context)
+
+        assert env_vars["GOOGLE_BEARER_TOKEN"] == "test-access-token"
+        assert env_vars["GOOGLE_WORKSPACE_OAUTH_CLIENT_ID"] == "cid"
+        assert env_vars["GOOGLE_WORKSPACE_OAUTH_CLIENT_SECRET"] == "csecret"
+        assert "test-refresh-token" not in env_vars.values()
+
+    def test_an_oauth_value_without_its_token_field_gives_no_env(self, vault_mcp_integration, command_context):
+        """google_workspace reads ``access_token`` from the user's tokens: another field is not read."""
+        with patch.object(vault_mcp_integration.vault_client, 'get_credential', return_value={"api_key": "x"}):
+            env_vars = vault_mcp_integration.get_mcp_environment_variables("google_workspace", command_context)
+        assert "GOOGLE_BEARER_TOKEN" not in env_vars
     
     def test_get_mcp_environment_variables_unknown_server(self, vault_mcp_integration, command_context):
         """Test MCP environment variable retrieval for unknown server."""
@@ -865,81 +724,11 @@ class TestVaultMCPIntegration:
             assert result is True
             mock_store.assert_called()
     
-    def test_refresh_mcp_credentials(self, vault_mcp_integration, command_context):
-        """Test refreshing MCP credentials."""
-        with patch.object(vault_mcp_integration.vault_client, 'clear_cache') as mock_clear:
-            with patch.object(vault_mcp_integration, 'get_mcp_environment_variables') as mock_get:
-                mock_get.return_value = {"GOOGLE_ACCESS_TOKEN": "new-token"}
-                
-                result = vault_mcp_integration.refresh_mcp_credentials(
-                    "google_workspace", command_context
-                )
-                
-                assert result is True
-                mock_clear.assert_called()
-                mock_get.assert_called()
-    
     def test_get_supported_mcp_servers(self, vault_mcp_integration):
         """Test getting list of supported MCP servers."""
         servers = vault_mcp_integration.get_supported_mcp_servers()
         
-        assert "google_workspace" in servers
-        assert "github" in servers
-        assert "openai" in servers
-        assert "anthropic" in servers
+        assert servers == ["github", "gitlab", "google_workspace"]  # weather names no credential
     
-    def test_get_mcp_credential_mapping(self, vault_mcp_integration):
-        """Test getting MCP credential mapping."""
-        mapping = vault_mcp_integration.get_mcp_credential_mapping("google_workspace")
-        
-        assert mapping is not None
-        assert mapping.mcp_server_id == "google_workspace"
-        assert "google_bearer_token" in mapping.credential_keys or "oauth:tokens:google_workspace" in str(mapping.credential_keys)
-        
-        # Test unknown server
-        mapping = vault_mcp_integration.get_mcp_credential_mapping("unknown_server")
-        assert mapping is None
-
-
-class TestConvenienceFunctions:
-    """Test convenience functions."""
-    
-    def test_store_credential_for_principal(self):
-        """Test store_credential_for_principal convenience function."""
-        with patch('motet.core.security.vault_service.DistributedVaultService') as mock_service:
-            mock_instance = Mock()
-            mock_instance.store_credential.return_value = True
-            mock_service.return_value = mock_instance
-            
-            result = store_credential_for_principal(
-                credential_id="test_credential",
-                credential_data={"api_key": "test-key"},
-                credential_type=CredentialType.API_KEY,
-                principal_id="test_principal"
-            )
-            
-            assert result is True
-            mock_instance.store_credential.assert_called()
-    
-    def test_get_credential_for_principal(self):
-        """Test get_credential_for_principal convenience function."""
-        with patch('motet.core.security.vault_service.DistributedVaultService') as mock_service:
-            mock_instance = Mock()
-            mock_instance.retrieve_credential.return_value = CredentialAccessResponse(
-                success=True,
-                credential_data={"api_key": "test-key"},
-                access_granted_at=datetime.utcnow()
-            )
-            mock_service.return_value = mock_instance
-            
-            result = get_credential_for_principal(
-                credential_key="test_credential",
-                principal_id="test_principal"
-            )
-            
-            assert result == {"api_key": "test-key"}
-            mock_instance.retrieve_credential.assert_called()
-
-
 if __name__ == "__main__":
     pytest.main([__file__])

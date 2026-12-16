@@ -2,56 +2,83 @@
  * Motet - Motet UI Common - Signed-Out Session
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Session flag and remote logout helpers for the signed-out landing page.
  *     The flag survives an identity-provider redirect so returning users still
- *     see "You've been signed out" instead of a first-visit welcome.
+ *     see "You've been signed out" instead of a first-visit welcome. The
+ *     flag says why: a sign-out the person chose, or one after a time
+ *     without activity (``markSignedOut(prefix, "idle")``).
  *
  * Dependencies:
  *     - sessionStorage for the in-tab signed-out flag
  *     - fetch for Motet and identity-provider logout
  *
  * Usage:
- *     markSignedOut();
+ *     markSignedOut("chat_explorer");
  *     logout();
  *     void finishRemoteLogout({ headers, idToken, redirectUri: appLogoutRedirectUri() });
  *
  * Notes:
  *     Call markSignedOut and clear local credentials before finishRemoteLogout.
  *     Do not await remote logout before clearing or the UI looks frozen.
+ *     finishRemoteLogout ends the browser's one identity-provider session,
+ *     which every tab and app signed in through it shares: call it only for
+ *     an explicit sign-out of a single sign-on session. An expired session
+ *     signs in again (``authSession``); a service-account token or API key
+ *     is cleared locally. Motet's logout needs a live access token: when the
+ *     one held has expired (401), the sign-in is renewed once through the
+ *     refresh cookie and logout sent with the new token, so the server ends
+ *     the sign-in's refresh sessions and clears the cookie.
  */
 
 export const SIGNED_OUT_STORAGE_KEY = "motet_signed_out";
 
-/** Record a voluntary logout in this tab. */
-export function markSignedOut(): void {
+/** sessionStorage key for this app's signed-out flag. */
+export function signedOutStorageKey(appPrefix?: string | null): string {
+  const prefix = String(appPrefix || "").trim();
+  return prefix ? `${prefix}_signed_out` : SIGNED_OUT_STORAGE_KEY;
+}
+
+/** Why this tab was signed out: the person chose to, or was idle. */
+export type SignedOutReason = "chosen" | "idle";
+
+const IDLE_FLAG = "idle";
+
+/** Record a sign-out in this tab: the person's own, or one after a time without activity. */
+export function markSignedOut(appPrefix?: string | null, reason: SignedOutReason = "chosen"): void {
   try {
-    sessionStorage.setItem(SIGNED_OUT_STORAGE_KEY, "1");
+    sessionStorage.setItem(signedOutStorageKey(appPrefix), reason === "idle" ? IDLE_FLAG : "1");
   } catch {
     // Private mode or disabled storage — copy falls back to welcome.
   }
 }
 
 /** Clear the signed-out flag after a successful login. */
-export function clearSignedOutFlag(): void {
+export function clearSignedOutFlag(appPrefix?: string | null): void {
   try {
-    sessionStorage.removeItem(SIGNED_OUT_STORAGE_KEY);
+    sessionStorage.removeItem(signedOutStorageKey(appPrefix));
   } catch {
     // ignore
   }
 }
 
 /** True when this tab signed out (including after an IdP redirect back). */
-export function wasSignedOut(): boolean {
+export function wasSignedOut(appPrefix?: string | null): boolean {
+  return signedOutReason(appPrefix) !== null;
+}
+
+/** Why this tab signed out; null when it did not. */
+export function signedOutReason(appPrefix?: string | null): SignedOutReason | null {
   try {
-    return sessionStorage.getItem(SIGNED_OUT_STORAGE_KEY) === "1";
+    const flag = sessionStorage.getItem(signedOutStorageKey(appPrefix));
+    return flag === IDLE_FLAG ? "idle" : flag === "1" ? "chosen" : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -77,11 +104,19 @@ export async function finishRemoteLogout(options: {
   const headers = options.headers || {};
   try {
     if (headers.Authorization) {
-      await fetch("/api/v1/auth/logout", {
-        method: "GET",
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const logout = (auth: Record<string, string>) =>
+        fetch("/api/v1/auth/logout", { method: "GET", headers: auth, signal: AbortSignal.timeout(timeoutMs) });
+      const answer = await logout(headers);
+      if (answer.status === 401) {
+        // The access token expired: renew once through the refresh cookie, then sign out with it.
+        const renewed = await fetch("/api/v1/auth/refresh", {
+          method: "POST",
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const token = renewed.ok ? ((await renewed.json()) as { access_token?: string }).access_token : "";
+        if (token) await logout({ ...headers, Authorization: `Bearer ${token}` });
+      }
     }
   } catch {
     // Local session is already cleared.

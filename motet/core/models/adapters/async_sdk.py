@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-14
 
 Description:
     Await official async provider SDKs from sync adapter methods. On a Taskiq
@@ -13,12 +13,18 @@ Description:
     Without a portal, run_async_safe reuses this thread's loop so stream
     create / iterate / close stay together. Sync fakes used in unit tests
     pass through unchanged. Official clients are cached per credentials
-    only while a command portal is open (one Taskiq loop).
+    and event loop only while a command portal is open, at most
+    ``MOTET_SDK_CLIENT_CACHE_SIZE`` (256) per SDK, least recently used
+    dropped first; a tenant key's clients are dropped when its vault row
+    changes (``note_key_owner`` / ``evict_clients_of``), so a rotated or
+    removed key is never reused and two tenants never share a client.
 
 Dependencies:
     - motet.core.utils.async_helpers: run_async_safe
     - inspect: awaitable detection
     - threading: client-cache lock (lookup only; not held across SDK calls)
+    - collections.OrderedDict: the bounded least-recently-used cache
+    - motet.core.distributed.snapshot_state: drops the cache before a seat snapshot
 
 Usage:
     from motet.core.models.adapters.async_sdk import (
@@ -44,32 +50,83 @@ Notes:
     - Stub clients that return values or sync iterators keep working.
     - Cached clients live for the worker process. Do not close them per call.
     - Cache only on a command portal. httpx pools and anyio locks bind to the
-      loop that first used the client. Off-portal awaits reuse one loop so a
-      stream can be read after it is created.
+      loop that first used the client, so a cached client is reused only on
+      the loop it was built on; a seat restored from a snapshot runs on a new
+      loop and builds new clients. A snapshot drops every cached client
+      (``sdk_clients`` in ``snapshot_state``). Off-portal awaits reuse one
+      loop so a stream can be read after it is created.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import inspect
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Set, Tuple
+
+import structlog
 
 from motet.core.utils.async_helpers import run_async_safe
+from motet.core.utils.env import env_int
 from motet.core.workers.sync_portal import has_command_portal
 
+logger = structlog.get_logger(__name__)
+
 _client_lock = threading.Lock()
-_openai_clients: Dict[Tuple[Optional[str], Optional[str]], Any] = {}
-_anthropic_clients: Dict[Tuple[Optional[str], Tuple[Tuple[str, str], ...]], Any] = {}
-_gemini_clients: Dict[Optional[str], Any] = {}
+# Each family's clients, least recently used first; at most CLIENT_CACHE_SIZE each.
+_openai_clients: "OrderedDict[Any, Any]" = OrderedDict()
+_anthropic_clients: "OrderedDict[Any, Any]" = OrderedDict()
+_gemini_clients: "OrderedDict[Any, Any]" = OrderedDict()
+# Whose key each cached client was built with: a key's SHA-256 -> owners
+# ("{tenant}:{provider}"), so a changed or removed tenant key drops its clients.
+_key_owners: Dict[str, Set[str]] = {}
+
+CLIENT_CACHE_SIZE = env_int("MOTET_SDK_CLIENT_CACHE_SIZE", 256)
+
+
+def _families() -> Tuple["OrderedDict[Any, Any]", ...]:
+    return (_openai_clients, _anthropic_clients, _gemini_clients)
+
+
+def _key_hash(api_key: Optional[str]) -> str:
+    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
 
 
 def reset_sdk_client_cache() -> None:
     """Drop cached official clients (unit tests that swap SDK stubs)."""
     with _client_lock:
-        _openai_clients.clear()
-        _anthropic_clients.clear()
-        _gemini_clients.clear()
+        for cache in _families():
+            cache.clear()
+        _key_owners.clear()
+
+
+def note_key_owner(api_key: Optional[str], owner: str) -> None:
+    """Remember that ``api_key`` is ``owner``'s (``{tenant}:{provider}``), so its clients go when that key changes."""
+    if not api_key or not owner:
+        return
+    with _client_lock:
+        _key_owners.setdefault(_key_hash(api_key), set()).add(owner)
+
+
+def evict_clients_of(owner: str) -> int:
+    """Drop every cached client built with a key ``owner`` held; how many were dropped."""
+    with _client_lock:
+        hashes = {h for h, owners in _key_owners.items() if owner in owners}
+        dropped = 0
+        for cache in _families():
+            for key in [k for k in cache if _key_hash(k[0] if isinstance(k, tuple) else k) in hashes]:
+                cache.pop(key, None)
+                dropped += 1
+        for h in hashes:
+            _key_owners[h].discard(owner)
+            if not _key_owners[h]:
+                _key_owners.pop(h, None)
+    if dropped:
+        logger.info("sdk_clients_evicted", owner=owner, clients=dropped)
+    return dropped
 
 
 def await_sdk(value: Any) -> Any:
@@ -79,38 +136,70 @@ def await_sdk(value: Any) -> Any:
     return value
 
 
-def _cached_or_build(cache: Dict[Any, Any], key: Any, factory: Any) -> Any:
-    """Reuse ``factory()`` on a command portal; always build fresh off-portal."""
+def _cached_or_build(cache: "OrderedDict[Any, Any]", key: Any, factory: Any) -> Any:
+    """Reuse ``factory()`` on a command portal's own loop (least recently used dropped past the bound); fresh off-portal.
+
+    A client keeps the loop it was built on: its connection pool belongs to that loop, so a
+    client from another loop (a seat restored from a snapshot runs on a new one) is built again.
+    """
     if not has_command_portal():
         return factory()
+    loop = asyncio._get_running_loop()
     with _client_lock:
-        client = cache.get(key)
-        if client is not None:
-            return client
+        held = cache.get(key)
+        if held is not None and held[0] is loop:
+            cache.move_to_end(key)
+            return held[1]
         client = factory()
-        cache[key] = client
+        cache[key] = (loop, client)
+        cache.move_to_end(key)
+        while len(cache) > max(1, CLIENT_CACHE_SIZE):
+            cache.popitem(last=False)
         return client
 
 
-def build_async_openai(*, api_key: Optional[str], base_url: Optional[str] = None) -> Any:
-    """Construct or reuse the official AsyncOpenAI client."""
+def sdk_client_policy() -> Dict[str, Any]:
+    """``timeout`` and ``max_retries`` for a provider SDK client, from Config (not the SDK defaults)."""
+    from motet.core.config import get_config
+
+    cfg = get_config()
+    return {
+        "timeout": float(getattr(cfg, "model_request_timeout_seconds", 120.0)),
+        "max_retries": int(getattr(cfg, "model_sdk_max_retries", 2)),
+    }
+
+
+def build_async_openai(
+    *,
+    api_key: Optional[str],
+    base_url: Optional[str] = None,
+    organization: Optional[str] = None,
+    project: Optional[str] = None,
+) -> Any:
+    """Construct or reuse the official AsyncOpenAI client, with Motet's timeout and retry policy."""
     try:
         from openai import AsyncOpenAI
     except Exception as exc:
         raise RuntimeError("openai package not available") from exc
 
     def _build() -> Any:
+        kwargs: Dict[str, Any] = {"api_key": api_key, **sdk_client_policy()}
         if base_url:
-            return AsyncOpenAI(api_key=api_key, base_url=base_url)
-        return AsyncOpenAI(api_key=api_key)
+            kwargs["base_url"] = base_url
+        if organization:
+            kwargs["organization"] = organization
+        if project:
+            kwargs["project"] = project
+        return AsyncOpenAI(**kwargs)
 
-    return _cached_or_build(_openai_clients, (api_key, base_url or None), _build)
+    return _cached_or_build(_openai_clients, (api_key, base_url or None, organization or None, project or None), _build)
 
 
 def build_async_anthropic(
     *,
     api_key: Optional[str],
     default_headers: Optional[Dict[str, str]] = None,
+    base_url: Optional[str] = None,
 ) -> Any:
     """Construct or reuse the official AsyncAnthropic client."""
     try:
@@ -118,11 +207,14 @@ def build_async_anthropic(
     except Exception as exc:
         raise RuntimeError("anthropic package not available") from exc
     header_items = tuple(sorted((default_headers or {}).items()))
-    return _cached_or_build(
-        _anthropic_clients,
-        (api_key, header_items),
-        lambda: AsyncAnthropic(api_key=api_key, default_headers=default_headers),
-    )
+
+    def _build() -> Any:
+        kwargs: Dict[str, Any] = {"api_key": api_key, "default_headers": default_headers, **sdk_client_policy()}
+        if base_url:
+            kwargs["base_url"] = base_url
+        return AsyncAnthropic(**kwargs)
+
+    return _cached_or_build(_anthropic_clients, (api_key, header_items, base_url or None), _build)
 
 
 def build_gemini_client(*, api_key: Optional[str]) -> Any:
@@ -133,7 +225,7 @@ def build_gemini_client(*, api_key: Optional[str]) -> Any:
         raise RuntimeError("google-genai package not available") from exc
     return _cached_or_build(
         _gemini_clients,
-        api_key,
+        (api_key,),
         lambda: genai.Client(api_key=api_key),
     )
 
@@ -190,3 +282,21 @@ def sdk_stream_scope(cm: Any) -> Iterator[Any]:
         return
     with cm as stream:
         yield stream
+
+
+# --- snapshot hygiene ---
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe  # noqa: E402
+
+
+def _drop_for_snapshot() -> bool:
+    """Forget every cached client, so a snapshot keeps no provider connection; a restored seat builds new ones."""
+    with _client_lock:
+        held = any(_families())
+        for cache in _families():
+            cache.clear()
+        _key_owners.clear()
+    return held
+
+
+register_snapshot_unsafe("sdk_clients", _drop_for_snapshot)
+

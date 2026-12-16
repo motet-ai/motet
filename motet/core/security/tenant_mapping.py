@@ -5,13 +5,14 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-08
 
 Description:
     Utilities for translating external tenant claims (e.g., Keycloak organization
-    identifiers) into canonical Motet tenant IDs. Supports JSON-configured
-    mappings and explicit global-tenant whitelists to power cross-tenant
-    operations without relying on implicit defaults.
+    identifiers) into canonical Motet tenant IDs through a JSON-configured
+    mapping (``MOTET_TENANT_ID_MAP_JSON``). Mapping names a tenant; it
+    grants nothing. Cross-tenant authority comes only from the platform role
+    (``motet.core.security.platform_roles``).
 
 Dependencies:
     - json: Configuration parsing
@@ -26,15 +27,14 @@ Usage:
 Notes:
     - Mapping configuration is sourced from Config attributes to avoid tight
       coupling to environment variables.
-    - Both mapping dictionaries and global tenant lists accept JSON or
-      comma-separated strings for convenience.
+    - The mapping accepts JSON or comma-separated ``key=value`` pairs.
 """
 
 from __future__ import annotations
 
 import json
 from functools import lru_cache
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional
 
 import structlog
 
@@ -72,19 +72,6 @@ def _parse_mapping(raw: Optional[str]) -> Dict[str, str]:
     return mapping
 
 
-@lru_cache(maxsize=32)
-def _parse_global(raw: Optional[str]) -> Set[str]:
-    if not raw:
-        return set()
-    try:
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return {str(v).strip() for v in data if str(v).strip()}
-    except json.JSONDecodeError:
-        pass
-    return {v.strip() for v in str(raw).split(",") if v.strip()}
-
-
 def resolve_tenant_id(cfg: Config, raw_value: Any, claims: Dict[str, Any]) -> Optional[str]:
     """
     Resolve canonical tenant identifier.
@@ -92,7 +79,7 @@ def resolve_tenant_id(cfg: Config, raw_value: Any, claims: Dict[str, Any]) -> Op
     Args:
         cfg: Runtime configuration
         raw_value: Value pulled directly from JWT/service account claims
-        claims: Mutable claims dictionary for annotating scope metadata
+        claims: Claims of the token being resolved (read for ``tenant_origin``)
 
     Returns:
         Canonical tenant identifier or None if no value could be resolved.
@@ -109,7 +96,7 @@ def resolve_tenant_id(cfg: Config, raw_value: Any, claims: Dict[str, Any]) -> Op
 
     mapping = _parse_mapping(getattr(cfg, "tenant_id_map_json", None))
     canonical = mapping.get(tenant_value, tenant_value)
-    
+
     logger.info(
         "resolve_tenant_id: Mapping tenant",
         raw_value=tenant_value,
@@ -118,11 +105,6 @@ def resolve_tenant_id(cfg: Config, raw_value: Any, claims: Dict[str, Any]) -> Op
         was_mapped=tenant_value != canonical,
         tenant_origin=tenant_origin
     )
-
-    global_ids = _parse_global(getattr(cfg, "tenant_global_ids", None))
-    if canonical in global_ids:
-        claims["tenant_scope"] = "global"
-        logger.info("resolve_tenant_id: Marked as global tenant", canonical=canonical)
 
     return canonical
 

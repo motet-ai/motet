@@ -10,10 +10,9 @@ def test_cli_traces_and_backfill_help_runs():
     cwd = os.getcwd()
     env["PYTHONPATH"] = f"{cwd}{os.pathsep}{existing}" if existing else cwd
     cmds = [
-        [sys.executable, "-m", "motet.cli", "--help"],
-        [sys.executable, "-m", "motet.cli", "version", "--help"],
-        [sys.executable, "-m", "motet.cli", "traces", "--help"],
-        [sys.executable, "-m", "motet.cli", "database", "migrate-pgvector", "--help"],
+        [sys.executable, "-m", "motet_sdk.cli", "--help"],
+        [sys.executable, "-m", "motet_sdk.cli", "version", "--help"],
+        [sys.executable, "-m", "motet_sdk.cli", "traces", "--help"],
     ]
     for cmd in cmds:
         subprocess.run(cmd, check=True, env=env)

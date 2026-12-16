@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for ScopedArtifactStore, the wrapper that pre-binds isolation
-    context (tenant_id, principal_id, motet_id) onto an underlying artifact
+    context (tenant_id, principal_id, project_id) onto an underlying artifact
     store. These tests verify that delegating methods forward the pre-bound
     context to the underlying store so callers never pass isolation params.
 
@@ -39,7 +39,7 @@ def _make_scoped() -> tuple[ScopedArtifactStore, MagicMock]:
         store=underlying,
         tenant_id="tenant-123",
         principal_id="user-456",
-        motet_id="default",
+        project_id="default",
     )
     return scoped, underlying
 
@@ -57,7 +57,7 @@ def test_update_metadata_delegates_with_bound_context() -> None:
         metadata_patch={"prep_state_by_strategy": {"video_default": "prep_complete"}},
         tenant_id="tenant-123",
         principal_id="user-456",
-        motet_id="default",
+        project_id="default",
     )
 
 

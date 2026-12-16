@@ -5,13 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-12-05
 
 Description:
     Integration-style unit test for conversation_get history replay ordering.
     Simulates panel-agent transcript completion before the outer turn transcript
     and verifies API history is reconstructed as:
-    user -> panel agents -> default agent assistant.
+    user -> panel agents -> default agent assistant. Also checks that no
+    role=system item (agent prompt, skill catalog) is ever returned, and
+    that a transcript row that does not decrypt fails the read as
+    ``RecordUnreadable`` (public code ``record_unreadable``), and that any
+    other history read failure raises instead of returning an empty history.
 
 Dependencies:
     - pytest
@@ -28,7 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, List
+from typing import Any, List, Tuple
 from unittest.mock import patch
 
 import pytest
@@ -37,6 +41,7 @@ from motet.core.conversations.transcript_codec import build_transcript_items_for
 from motet.core.commands.builtin import conversation as conversation_module
 from motet.core.commands.command_data_classes import GetConversationData
 from motet.core.commands.builtin.conversation import conversation_get
+from motet.core.security.record_errors import RecordUnreadable
 from motet.core.types import Message
 
 
@@ -76,6 +81,16 @@ class FakeConversationMemory:
             return []
         filtered = [it for it in self._items if (it.metadata or {}).get("conversation_id") == conversation_id]
         return filtered[:limit]
+
+    def conversation_turns_page(self, *, conversation_id: str, before: Any, count: int,
+                                **_k: Any) -> Tuple[List[FakeMemoryItem], bool]:
+        rows = sorted((it for it in self._items if (it.metadata or {}).get("conversation_id") == conversation_id
+                       and (before is None or int(it.metadata["sequence"]) < before)),
+                      key=lambda it: int(it.metadata["sequence"]))
+        return rows[-count:], len(rows) > count
+
+    def conversation_summary(self, conversation_id: str, **_k: Any) -> None:
+        return None
 
 
 class FakeStackMemory:
@@ -143,7 +158,7 @@ def test_conversation_get_reconstructs_panel_turn_order() -> None:
     ]
 
     fake_motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-1",
         principal_id="principal-1",
         conversation_id=conversation_id,
@@ -229,7 +244,7 @@ def test_conversation_get_places_root_assistant_after_subagents_when_root_sequen
     ]
 
     fake_motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-1",
         principal_id="principal-1",
         conversation_id=conversation_id,
@@ -296,7 +311,7 @@ def test_conversation_get_uses_root_agent_id_when_root_turn_flag_missing() -> No
     ]
 
     fake_motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-1",
         principal_id="principal-1",
         conversation_id=conversation_id,
@@ -383,7 +398,7 @@ def test_conversation_get_handles_subagent_rows_that_also_contain_user_messages(
     ]
 
     fake_motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-1",
         principal_id="principal-1",
         conversation_id=conversation_id,
@@ -405,36 +420,65 @@ def test_conversation_get_handles_subagent_rows_that_also_contain_user_messages(
     ]
 
 
-def test_conversation_get_warns_when_index_has_sealed_rows() -> None:
+def test_conversation_get_raises_when_a_transcript_row_does_not_decrypt() -> None:
     conversation_id = "conv-sealed"
 
-    class SealedIndexMemory:
-        def conversation_index_count(self, cid: str) -> int:
-            assert cid == conversation_id
-            return 6
+    class SealedMemory:
+        def conversation_turns_page(self, **_kw: Any) -> Any:
+            raise RecordUnreadable("memory", f"tenant-1:mem:default:{conversation_id}", "tenant-1",
+                                   "EncryptionError: authentication failed: wrong key or AAD")
 
     fake_motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-1",
         principal_id="principal-1",
         conversation_id=conversation_id,
-        memory=FakeConversationMemory([]),
-        stack=SimpleNamespace(memory=SealedIndexMemory(), vector=None),
+        memory=SealedMemory(),
+        stack=SimpleNamespace(memory=FakeStackMemory(), vector=None),
     )
 
     with patch("motet.core.commands.builtin.conversation.get_motet_context", return_value=fake_motet):
-        out = conversation_get.__wrapped__(GetConversationData(conversation_id=conversation_id))
+        with pytest.raises(RecordUnreadable):
+            conversation_get.__wrapped__(GetConversationData(conversation_id=conversation_id))
 
-    assert out["history"] == []
-    assert out["counts"]["memory"] == 6
-    assert out["warning"]
-    assert "cannot be decrypted" in out["warning"]
+
+def test_conversation_get_raises_when_the_history_read_fails() -> None:
+    """A failed replay fails the read; it is never answered as a chat with no turns."""
+    conversation_id = "conv-store-down"
+
+    class BrokenMemory:
+        def conversation_turns_page(self, **_kw: Any) -> Any:
+            raise ConnectionError("artifact store unreachable")
+
+    fake_motet = SimpleNamespace(
+        project_id="default",
+        tenant_id="tenant-1",
+        principal_id="principal-1",
+        conversation_id=conversation_id,
+        memory=BrokenMemory(),
+        stack=SimpleNamespace(memory=FakeStackMemory(), vector=None),
+    )
+
+    with patch("motet.core.commands.builtin.conversation.get_motet_context", return_value=fake_motet):
+        with pytest.raises(ConnectionError):
+            conversation_get.__wrapped__(GetConversationData(conversation_id=conversation_id))
+
+
+def test_an_unreadable_record_is_a_public_record_unreadable_error() -> None:
+    from motet.core.commands.public_errors import PublicErrorCode, public_error_for
+
+    exc = RecordUnreadable("memory", "k", "tenant-1", "EncryptionError: wrong key or AAD")
+    assert public_error_for(exc).code is PublicErrorCode.RECORD_UNREADABLE
+    # Across a worker boundary it arrives as an envelope's "type: message" text.
+    error = public_error_for(RuntimeError(f"RecordUnreadable: {exc}"))
+    assert error.code is PublicErrorCode.RECORD_UNREADABLE and error.http_status == 500 and not error.retryable
+    assert "wrong key" not in error.message
 
 
 def test_conversation_get_includes_parent_conversation_id() -> None:
     conversation_id = "iso-child"
     fake_motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-1",
         principal_id="principal-1",
         conversation_id=conversation_id,
@@ -457,3 +501,76 @@ def test_conversation_get_includes_parent_conversation_id() -> None:
 
     assert out["turn_agent_id"] == "core.subagent"
     assert out["parent_conversation_id"] == "conv-parent"
+
+
+def test_conversation_get_never_returns_system_messages() -> None:
+    """A row holding the agent prompt and skill catalog returns only user/assistant items."""
+    conversation_id = "conv-system"
+    row = serialize_transcript_items(
+        build_transcript_items_for_turn(
+            [
+                Message(role="system", content="You are a helpful AI assistant."),
+                Message(role="system", content="# Available Agent Skills\n- pdf"),
+                Message(role="user", content="hello"),
+            ],
+            [],
+            assistant_response="hi there",
+            agent_id="core.default",
+        )
+    )
+    fake_motet = SimpleNamespace(
+        project_id="default",
+        tenant_id="tenant-1",
+        principal_id="principal-1",
+        conversation_id=conversation_id,
+        memory=FakeConversationMemory(
+            [
+                FakeMemoryItem(
+                    created_at=_dt(10),
+                    metadata={
+                        "conversation_id": conversation_id,
+                        "sequence": 1,
+                        "agent_id": "core.default",
+                        "items": row,
+                    },
+                )
+            ]
+        ),
+        stack=SimpleNamespace(memory=FakeStackMemory(), vector=None),
+    )
+
+    with patch("motet.core.commands.builtin.conversation.get_motet_context", return_value=fake_motet):
+        out = conversation_get.__wrapped__(GetConversationData(conversation_id=conversation_id))
+
+    history = out["history"]
+    assert [h["role"] for h in history] == ["user", "assistant"]
+    assert all("Available Agent Skills" not in h["content"] for h in history)
+    assert all("helpful AI assistant" not in h["content"] for h in history)
+
+
+def test_the_memory_count_reads_the_tenants_own_store_not_the_stack_template(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stack's store is a template whose prefix (``_stack``) is no tenant's; history counts in the tenant's."""
+    asked: List[Any] = []
+
+    class _TenantStore:
+        def conversation_index_count(self, conversation_id: str) -> int:
+            asked.append(("count", conversation_id))
+            return 3
+
+    def _store(stack: Any, *, project_id: str, tenant_id: str) -> Any:
+        asked.append((project_id, tenant_id))
+        return _TenantStore()
+
+    class _Template:
+        def conversation_index_count(self, conversation_id: str) -> int:
+            raise AssertionError("history must not read the stack's template store")
+
+    monkeypatch.setattr(conversation_module, "_tenant_memory_store", _store)
+    fake_motet = SimpleNamespace(
+        project_id="default", tenant_id="tenant-1", principal_id="principal-1", conversation_id="c-1",
+        memory=FakeConversationMemory([]), stack=SimpleNamespace(memory=_Template(), vector=None),
+    )
+    with patch("motet.core.commands.builtin.conversation.get_motet_context", return_value=fake_motet):
+        out = conversation_get.__wrapped__(GetConversationData(conversation_id="c-1"))
+    assert asked == [("default", "tenant-1"), ("count", "c-1")]
+    assert out["counts"]["memory"] == 3

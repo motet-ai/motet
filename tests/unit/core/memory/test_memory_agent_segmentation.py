@@ -1,3 +1,30 @@
+"""
+Motet - Memory agent segmentation tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-20
+
+Description:
+    ``MemoryManager.store_memory`` stamps the active agent (metadata and an
+    ``agent:`` tag) and a conversation tag on conversation rows (callers pass
+    no tags: they are the store's own); agent scope
+    modes (disabled, prefer, strict) filter recalled items, and the turn's
+    metadata overrides the stack's mode.
+
+Dependencies:
+    - motet.core.memory.manager: MemoryManager
+    - motet.core.types: MemoryItem
+
+Usage:
+    pytest tests/unit/core/memory/test_memory_agent_segmentation.py -q
+
+Notes:
+    - Stores are small in-test doubles; no Valkey.
+"""
+
 from types import SimpleNamespace
 
 from motet.core.memory.manager import MemoryManager
@@ -14,7 +41,7 @@ class _FakeStore:
 
 def _ctx(agent_id: str = "core.default") -> SimpleNamespace:
     return SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="motet-global",
         principal_id="principal-1",
         conversation_id="conv-1",
@@ -26,10 +53,7 @@ def test_store_memory_adds_agent_tag_and_metadata() -> None:
     store = _FakeStore()
     stack = SimpleNamespace(
         config=SimpleNamespace(
-            memory_working_tag="wm",
             memory_short_term_tag="stm",
-            memory_long_term_tag="ltm",
-            store_assistant_vector=False,
             enable_vector_memory=False,
             memory_agent_scope_mode="prefer",
             memory_agent_tag_prefix="agent:",
@@ -42,7 +66,6 @@ def test_store_memory_adds_agent_tag_and_metadata() -> None:
     manager.store_memory(
         content="hello",
         type="assistant_response",
-        tags=["conversation:conv-1"],
         metadata={},
         motet_context=_ctx("core.default"),
     )
@@ -57,10 +80,7 @@ def test_store_memory_adds_conversation_scope_tag() -> None:
     store = _FakeStore()
     stack = SimpleNamespace(
         config=SimpleNamespace(
-            memory_working_tag="wm",
             memory_short_term_tag="stm",
-            memory_long_term_tag="ltm",
-            store_assistant_vector=False,
             enable_vector_memory=False,
             memory_agent_scope_mode="prefer",
             memory_agent_tag_prefix="agent:",
@@ -73,13 +93,13 @@ def test_store_memory_adds_conversation_scope_tag() -> None:
     manager.store_memory(
         content="hello",
         type="note",
-        tags=["agent_scope_test"],
         metadata={},
         motet_context=_ctx("core.foreign"),
     )
 
     assert store.last_item is not None
     assert "conversation:conv-1" in (store.last_item.tags or [])
+    assert "stm" in store.last_item.tags
     assert store.last_item.conversation_id == "conv-1"
 
 

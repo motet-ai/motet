@@ -4,1344 +4,674 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-09-08
+ * Author: Matt Chisholm <matt@motet.dev>
+ * Last Modified: 2026-10-29
  *
  * Description:
- *     Tenant-scoped artifact listing with derived-text chunk indexing status and reindex.
- *     Supports contains search, semantic chunk search, multi-select checkboxes,
- *     bulk delete, bulk reindex, and in-page preview for images and text.
+ *     The files people uploaded in a project, for the organization's admins
+ *     and platform admins (GET /api/v1/artifacts/people-files).
+ *
+ *     - The list: every upload in the project chosen in the header (the
+ *       caller's own project under "All projects"), newest first, with its
+ *       name, owner (by name), kind, size, upload date, whether it is shared
+ *       with the project or private, and "Yours" on the caller's own. Search
+ *       by name, filter by owner, or show shared files only. A file's tags,
+ *       conversation and text are not listed.
+ *     - Open: the caller's own file and a file shared with the project open
+ *       at once. Another person's private file opens inside an open case of
+ *       the caller's that covers the owner ("Recorded under case …"), or
+ *       with a reason of 5 to 500 characters for that one open. The API
+ *       writes the access row first, then the dialog shows the file's
+ *       metadata, a preview (image, video, audio, PDF or text) and a
+ *       download, from a link good for a few minutes.
+ *     - Stop sharing takes a shared file out of the project; the file is kept.
+ *     - Delete: the caller's own file at once; another person's under the
+ *       same case-or-reason rule as Open, recorded in Audit first.
+ *     - A refused open or delete is read from the API's code:
+ *       ``reason_needed`` (the case offered has ended) asks for a reason,
+ *       ``admin_access_off`` says the setting is off.
+ *     - When the organization's admin data access is off, the page shows
+ *       per-person totals (files, size, shared) and says why there is no
+ *       list.
+ *     - Upload project file uploads a file of the caller's and shares it
+ *       with the caller's project.
+ *     - Platform admins also see each file's derived-text chunk index and
+ *       can reindex a file.
+ *
+ * Dependencies:
+ *     - @tanstack/react-query: the listing, indexing status and the actions
+ *     - ../api/peopleFiles: listing, open, delete, stop sharing, upload, indexing
+ *     - ../components/CaseOrReason: the covering case or the reason an action needs
+ *     - ../components/OpenedFileModal: the opened file, its preview and download
+ *     - ../api/principals: the owner filter's search
+ *
+ * Usage:
+ *     <Route path="/data/files" element={<ArtifactsPage scope={scope} authority={authority} ownTenantId={userTenantId} />} />
+ *
+ * Notes:
+ *     - Opened content is never cached: the content link lives only in the
+ *       open dialog's state, and closing the dialog drops it.
+ *     - Stop sharing, upload, indexing status and reindex take the header's
+ *       organization and project from a platform admin only; a tenant
+ *       admin's call acts in its own project.
  */
-import { useEffect, useRef, useState, type Key } from "react";
-import { Typography, Card, Table, Tag, Space, Alert, Descriptions, Statistic, Button, Popconfirm, Tooltip, theme, Switch, Checkbox, Input, Radio, Modal, Spin } from "antd";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  Alert,
+  Button,
+  Card,
+  Empty,
+  Input,
+  Modal,
+  Popconfirm,
+  Select,
+  Space,
+  Spin,
+  Statistic,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+} from "antd";
+import type { ColumnsType } from "antd/es/table";
+import {
+  DeleteOutlined,
+  EyeOutlined,
+  FileOutlined,
+  ReloadOutlined,
+  StopOutlined,
+  UploadOutlined,
+} from "@ant-design/icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Authority } from "@motet/ui-common";
 import { message } from "../antdApp";
-import { FileOutlined, DownloadOutlined, EyeOutlined, DeleteOutlined, PictureOutlined, FileTextOutlined, FileUnknownOutlined, ReloadOutlined, SearchOutlined, InfoCircleOutlined } from "@ant-design/icons";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { getAuthHeaders } from "../api/http";
-import { applyScopeParams, scopedUrl } from "../api/scope";
 import type { Scope } from "../hooks/useScope";
+import { scopedPath } from "../api/scope";
+import { principalOptionLabel, principalText, searchPrincipals, type PrincipalLabel } from "../api/principals";
+import { PrincipalName } from "../components/PrincipalName";
+import { CaseOrReason, useCoveringCase } from "../components/CaseOrReason";
+import { OpenedFileModal, type OpenedFile } from "../components/OpenedFileModal";
+import { accessBody, reasonReady } from "../api/cases";
+import {
+  adminDeleteFile,
+  fetchIndexingStatus,
+  PEOPLE_FILE_SOURCES,
+  fetchPeopleFiles,
+  fileTotals,
+  formatBytes,
+  openPersonFile,
+  platformScope,
+  reindexFile,
+  reindexSkipReason,
+  sourceLabel,
+  sourceOptionLabel,
+  stopSharingFile,
+  uploadProjectFile,
+  type FileOpenResponse,
+  type IndexingStatus,
+  type PeopleFile,
+  type PeopleFileSource,
+  type PersonFileTotals,
+} from "../api/peopleFiles";
+import { GUIDES, PageIntro } from "../components/PageIntro";
 
-const { Title, Text } = Typography;
-const { Search } = Input;
-
-type SearchMode = "contains" | "semantic";
+const { Title, Text, Paragraph } = Typography;
 
 interface ArtifactsPageProps {
   scope: Scope;
+  authority: Authority;
+  /** The signed-in principal's tenant (identity), for a tenant admin. */
+  ownTenantId?: string | null;
 }
 
-interface ArtifactMetadata {
-  id: string;
-  kind: string;
-  content_type: string;
-  bytes: number;
-  checksum_sha256: string;
-  created_at: number;
-  expires_at?: number;
-  source_artifact_id?: string;
-  tenant_id?: string;
-  principal_id?: string;
-  motet_id?: string;
-  metadata?: Record<string, any>;
-  search_score?: number;
-  search_snippet?: string;
+type FileAction = { file: PeopleFile; action: "open" | "delete" };
+
+function uploadedAt(seconds: number): string {
+  return seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—";
 }
 
-interface ArtifactSearchChunk {
-  source_artifact_id: string;
-  derived_artifact_id?: string;
-  filename?: string;
-  content_text: string;
-  similarity: number;
-  hybrid_score: number;
-  lexical_score?: number;
-  chunk_index?: number;
-}
-
-interface ArtifactSearchHit {
-  artifact_id: string;
-  artifact?: ArtifactMetadata;
-  filename?: string;
-  score: number;
-  snippet: string;
-  chunk_count: number;
-  chunks: ArtifactSearchChunk[];
-}
-
-interface ArtifactSearchResponse {
-  items: ArtifactSearchHit[];
-  query: string;
-  scope: string;
-  skipped: boolean;
-  reason?: string;
-  chunk_count: number;
-  hybrid_enabled?: boolean;
-}
-
-interface ArtifactsResponse {
-  items: ArtifactMetadata[];
-  total?: number;
-  limit: number;
-  offset: number;
-}
-
-interface ArtifactIndexingStatusItem {
-  artifact_id: string;
-  artifact_rag_globally_enabled: boolean;
-  index_role: string;
-  source_artifact_id?: string;
-  derived_text_artifact_id?: string;
-  indexing_enabled: boolean;
-  chunks_indexed: number;
-  summary: string;
-  detail?: string;
-}
-
-interface ArtifactReindexResponse {
-  command_type: string;
-  task_id: string;
-  status: "queued" | "running" | "success" | "error";
-  result?: any;
-  error?: string;
-}
-
-async function parseApiError(response: Response): Promise<string> {
-  try {
-    const body = await response.json();
-    if (typeof body?.detail === "string") return body.detail;
-    if (typeof body?.error === "string") return body.error;
-    return JSON.stringify(body?.detail ?? body);
-  } catch {
-    return `${response.status} ${response.statusText}`;
-  }
-}
-
-async function fetchArtifacts(
-  scope: Scope,
-  filters: { kind?: string; q?: string; conversation_id?: string } = {},
-): Promise<ArtifactsResponse> {
-  const headers = getAuthHeaders();
-  const response = await fetch(
-    scopedUrl("/api/v1/artifacts", scope, {
-      limit: 100,
-      kind: filters.kind,
-      q: filters.q,
-      conversation_id: filters.conversation_id,
-    }),
-    { headers },
-  );
-  if (!response.ok) {
-    throw new Error(await parseApiError(response));
-  }
-  return response.json();
-}
-
-function hitToRow(hit: ArtifactSearchHit): ArtifactMetadata {
-  const base = hit.artifact ?? {
-    id: hit.artifact_id,
-    kind: "unknown",
-    content_type: "application/octet-stream",
-    bytes: 0,
-    checksum_sha256: "",
-    created_at: 0,
-    metadata: hit.filename ? { filename: hit.filename } : {},
-  };
-  return {
-    ...base,
-    search_score: hit.score,
-    search_snippet: hit.snippet,
-  };
-}
-
-async function searchArtifactsSemantic(
-  scope: Scope,
-  query: string,
-  conversationId?: string,
-): Promise<ArtifactSearchResponse> {
-  const headers = getAuthHeaders();
-  const response = await fetch(
-    scopedUrl("/api/v1/artifacts/search", scope, {
-      q: query,
-      top_k: 20,
-      conversation_id: conversationId,
-    }),
-    { headers },
-  );
-  if (!response.ok) {
-    throw new Error(await parseApiError(response));
-  }
-  return response.json();
-}
-
-function artifactFilename(record: ArtifactMetadata): string {
-  const name = record.metadata?.filename ?? record.metadata?.original_filename;
-  return typeof name === "string" && name.trim() ? name.trim() : "";
-}
-
-const INDEXING_STATUS_MAX_IDS_PER_REQUEST = 80;
-
-async function fetchArtifactsIndexingStatus(scope: Scope, artifactIds: string[]): Promise<Map<string, ArtifactIndexingStatusItem>> {
-  const m = new Map<string, ArtifactIndexingStatusItem>();
-  if (artifactIds.length === 0) return m;
-  const headers = getAuthHeaders();
-  for (let i = 0; i < artifactIds.length; i += INDEXING_STATUS_MAX_IDS_PER_REQUEST) {
-    const slice = artifactIds.slice(i, i + INDEXING_STATUS_MAX_IDS_PER_REQUEST);
-    const params = new URLSearchParams();
-    applyScopeParams(params, scope);
-    for (const id of slice) {
-      params.append("artifact_id", id);
-    }
-    const response = await fetch(`/api/v1/artifacts/indexing-status?${params.toString()}`, { headers });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    }
-    const data = await response.json();
-    for (const item of data.items || []) {
-      const row = item as ArtifactIndexingStatusItem;
-      m.set(row.artifact_id, row);
-    }
-  }
-  return m;
-}
-
-async function postReindexText(artifactId: string, scope: Scope): Promise<ArtifactReindexResponse> {
-  const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/reindex`, scope), {
-    method: "POST",
-    headers,
-  });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `HTTP ${response.status}`);
-  }
-  return response.json();
-}
-
-function getReindexSkipReason(status?: ArtifactIndexingStatusItem): string | null {
-  if (!status) return null;
-  if (!status.indexing_enabled) return "indexing disabled";
-  if (status.summary === "awaiting_derivation") return "awaiting derived text";
-  if (status.summary === "index_unavailable") return "index unavailable";
-  if (status.summary === "unsupported_kind") return "unsupported kind";
-  if (status.summary === "missing_source_link") return "missing source link";
-  return null;
-}
-
-interface SelectedReindexResult {
-  reindexed_count: number;
-  skipped_count: number;
-  failed_count: number;
-  skips: Array<{ artifact_id: string; reason: string }>;
-  failures: Array<{ artifact_id: string; error: string }>;
-}
-
-async function reindexSelectedArtifacts(
-  artifactIds: string[],
-  scope: Scope,
-  indexingById: Map<string, ArtifactIndexingStatusItem>,
-): Promise<SelectedReindexResult> {
-  let reindexed_count = 0;
-  let skipped_count = 0;
-  let failed_count = 0;
-  const skips: Array<{ artifact_id: string; reason: string }> = [];
-  const failures: Array<{ artifact_id: string; error: string }> = [];
-
-  // Sequential reindexes avoid stampeding workers/embeddings for large selections.
-  for (const artifactId of artifactIds) {
-    const skipReason = getReindexSkipReason(indexingById.get(artifactId));
-    if (skipReason) {
-      skipped_count += 1;
-      skips.push({ artifact_id: artifactId, reason: skipReason });
-      continue;
-    }
-    try {
-      await postReindexText(artifactId, scope);
-      reindexed_count += 1;
-    } catch (err) {
-      failed_count += 1;
-      failures.push({
-        artifact_id: artifactId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  return { reindexed_count, skipped_count, failed_count, skips, failures };
-}
-
-async function patchIndexingPolicy(artifactId: string, scope: Scope, indexingEnabled: boolean): Promise<void> {
-  const headers = { ...getAuthHeaders(), "Content-Type": "application/json" };
-  const response = await fetch(scopedUrl(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/indexing-policy`, scope), {
-    method: "PATCH",
-    headers,
-    body: JSON.stringify({ indexing_enabled: indexingEnabled }),
-  });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `HTTP ${response.status}`);
-  }
-}
-
-async function deleteArtifact(artifactId: string, scope: Scope): Promise<void> {
-  const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl(`/api/v1/artifacts/${artifactId}`, scope), {
-    method: "DELETE",
-    headers,
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  }
-}
-
-interface SelectedDeleteResult {
-  deleted_count: number;
-  failed_count: number;
-  failures: Array<{ artifact_id: string; error: string }>;
-}
-
-async function deleteSelectedArtifacts(artifactIds: string[], scope: Scope): Promise<SelectedDeleteResult> {
-  let deleted_count = 0;
-  let failed_count = 0;
-  const failures: Array<{ artifact_id: string; error: string }> = [];
-
-  // Sequential deletes keep load modest and avoid stampeding the API for large selections.
-  for (const artifactId of artifactIds) {
-    try {
-      await deleteArtifact(artifactId, scope);
-      deleted_count += 1;
-    } catch (err) {
-      failed_count += 1;
-      failures.push({
-        artifact_id: artifactId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  return { deleted_count, failed_count, failures };
-}
-
-function parseFilenameFromContentDisposition(header: string | null, fallback: string): string {
-  if (!header) return fallback;
-  const utf8Match = header.match(/filename\*=UTF-8''([^;]+)/i);
-  if (utf8Match?.[1]) {
-    try {
-      return decodeURIComponent(utf8Match[1]);
-    } catch {
-      return utf8Match[1];
-    }
-  }
-  const plainMatch = header.match(/filename="?([^"]+)"?/i);
-  return plainMatch?.[1] || fallback;
-}
-
-type PreviewKind = "image" | "text";
-
-interface ArtifactPreview {
-  kind: PreviewKind;
-  title: string;
-  artifactId: string;
-  url: string;
-  text?: string;
-  loading?: boolean;
-}
-
-function revokePreviewUrl(preview: ArtifactPreview | null | undefined): void {
-  if (preview?.url) {
-    URL.revokeObjectURL(preview.url);
-  }
-}
-
-const _TEXT_PREVIEW_MAX_BYTES = 512_000;
-
-function previewKindFor(contentType: string): PreviewKind | null {
-  const ct = (contentType || "").toLowerCase();
-  if (ct.startsWith("image/")) {
-    return "image";
-  }
-  if (
-    ct.startsWith("text/") ||
-    ct.includes("json") ||
-    ct.includes("xml") ||
-    ct === "application/javascript"
-  ) {
-    return "text";
-  }
-  return null;
-}
-
-function previewTitle(artifact: ArtifactMetadata): string {
-  const meta = artifact.metadata || {};
-  const named = meta.filename || meta.tool_name;
-  return typeof named === "string" && named.trim() ? named : artifact.id;
-}
-
-function prettyPrintPreviewText(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) {
-    return text;
-  }
-  try {
-    return JSON.stringify(JSON.parse(trimmed), null, 2);
-  } catch {
-    return text;
-  }
-}
-
-async function loadPreview(artifact: ArtifactMetadata, scope: Scope): Promise<ArtifactPreview | "tab"> {
-  const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl(`/api/v1/artifacts/${artifact.id}/preview`, scope), { headers });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  }
-  const blob = await response.blob();
-  const contentType = (blob.type || artifact.content_type || "application/octet-stream").toLowerCase();
-  const url = URL.createObjectURL(blob);
-  const kind = previewKindFor(contentType);
-  const base = { title: previewTitle(artifact), artifactId: artifact.id, url };
-  if (kind === "image") {
-    return { ...base, kind };
-  }
-  if (kind === "text") {
-    const raw = blob.size <= _TEXT_PREVIEW_MAX_BYTES ? await blob.text() : undefined;
-    const text = raw != null ? prettyPrintPreviewText(raw) : undefined;
-    return { ...base, kind, text };
-  }
-  // Blob URLs are document-scoped; noopener opens a window that cannot read them.
-  const previewWindow = window.open(url, "_blank");
-  if (!previewWindow) {
-    URL.revokeObjectURL(url);
-    throw new Error("Preview tab was blocked. Allow popups for this site, or use Download.");
-  }
-  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  return "tab";
-}
-
-async function downloadWithAuth(artifact: ArtifactMetadata, scope: Scope): Promise<void> {
-  const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl(`/api/v1/artifacts/${artifact.id}/download`, scope), { headers });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  }
-  const blob = await response.blob();
-  const blobUrl = URL.createObjectURL(blob);
-  const fallback = `${artifact.id}.dat`;
-  const filename = parseFilenameFromContentDisposition(
-    response.headers.get("Content-Disposition"),
-    fallback
-  );
-  const anchor = document.createElement("a");
-  anchor.href = blobUrl;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(blobUrl);
-}
-
-const ARTIFACT_KINDS = [
-  { value: "user_upload", label: "User Upload", color: "blue" },
-  { value: "tool_artifact", label: "Tool Artifact", color: "green" },
-  { value: "derived_text", label: "Derived Text", color: "orange" },
-  { value: "derived_ocr", label: "Derived OCR", color: "purple" },
-  { value: "derived_page_image", label: "Page Image", color: "cyan" },
-  { value: "derived_image_thumb", label: "Thumbnail", color: "magenta" },
-  { value: "derived_image_base", label: "Base Image", color: "gold" },
-  { value: "derived_image_detail", label: "Detail Image", color: "lime" },
-  { value: "derived_image_roi", label: "ROI Image", color: "volcano" },
-  { value: "unknown", label: "Unknown", color: "default" },
-];
-
-function getKindConfig(kind: string) {
-  return ARTIFACT_KINDS.find(k => k.value === kind) || { value: kind, label: kind, color: "default" };
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B";
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
-}
-
-function getFileIcon(contentType: string) {
-  if (contentType.startsWith("image/")) return <PictureOutlined />;
-  if (contentType.startsWith("text/") || contentType.includes("json")) return <FileTextOutlined />;
-  if (contentType.includes("pdf")) return <FileTextOutlined />;
-  return <FileUnknownOutlined />;
-}
-
-export function ArtifactsPage({ scope }: ArtifactsPageProps) {
-  const [expandedRows, setExpandedRows] = useState<string[]>([]);
-  const [kindFilter, setKindFilter] = useState<string | undefined>(undefined);
-  const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [committedQuery, setCommittedQuery] = useState("");
-  const [searchMode, setSearchMode] = useState<SearchMode>("contains");
-  const [conversationFilter, setConversationFilter] = useState<string | undefined>();
-  const [semanticItems, setSemanticItems] = useState<ArtifactMetadata[] | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [semanticSkippedReason, setSemanticSkippedReason] = useState<string | null>(null);
-  const [preview, setPreview] = useState<ArtifactPreview | null>(null);
+export function ArtifactsPage({ scope, authority, ownTenantId }: ArtifactsPageProps) {
+  const tenantId = authority.platformAdmin ? scope.tenantId : ownTenantId || scope.tenantId;
+  const fileScope: Scope = { tenantId, projectId: scope.projectId };
+  const callScope = platformScope(fileScope, authority.platformAdmin);
   const queryClient = useQueryClient();
-  const { token: themeToken } = theme.useToken();
-
-  const previewRef = useRef<ArtifactPreview | null>(null);
-  previewRef.current = preview;
-
-  const replacePreview = (next: ArtifactPreview | null) => {
-    setPreview((current) => {
-      revokePreviewUrl(current);
-      return next;
-    });
-  };
-
-  const closePreview = () => replacePreview(null);
-
-  const openPreview = async (record: ArtifactMetadata) => {
-    replacePreview({
-      kind: previewKindFor(record.content_type) ?? "image",
-      title: previewTitle(record),
-      artifactId: record.id,
-      url: "",
-      loading: true,
-    });
-    try {
-      const result = await loadPreview(record, scope);
-      if (result === "tab") {
-        closePreview();
-        return;
-      }
-      replacePreview(result);
-    } catch (err) {
-      closePreview();
-      const msg = err instanceof Error ? err.message : String(err);
-      message.error(`Preview failed: ${msg}`);
-    }
-  };
+  const [searchInput, setSearchInput] = useState("");
+  const [q, setQ] = useState("");
+  const [ownerId, setOwnerId] = useState<string | undefined>();
+  const [ownerQuery, setOwnerQuery] = useState("");
+  const [pickedOwner, setPickedOwner] = useState<PrincipalLabel | null>(null);
+  const [sharedOnly, setSharedOnly] = useState(false);
+  const [source, setSource] = useState<PeopleFileSource | undefined>();
+  const [acting, setActing] = useState<FileAction | null>(null);
+  const [opened, setOpened] = useState<OpenedFile | null>(null);
 
   useEffect(() => {
-    return () => revokePreviewUrl(previewRef.current);
-  }, []);
+    setActing(null);
+    setOpened(null);
+  }, [tenantId, scope.projectId]);
 
-  // Clear selection when scope or kind filter changes.
-  useEffect(() => {
-    setSelectedRowKeys([]);
-    setSemanticItems(null);
-    setSearchError(null);
-    setSemanticSkippedReason(null);
-    setExpandedRows([]);
-  }, [scope.tenantId, scope.motetId, kindFilter]);
-  
-  const { data, isLoading, error, dataUpdatedAt } = useQuery({
-    queryKey: ["artifacts", scope.tenantId, scope.motetId, kindFilter, searchMode, committedQuery, conversationFilter],
-    queryFn: () =>
-      fetchArtifacts(scope, {
-        kind: kindFilter,
-        q: searchMode === "contains" ? committedQuery.trim() || undefined : undefined,
-        conversation_id: conversationFilter,
-      }),
-    refetchInterval: searchMode === "semantic" && semanticItems ? false : 2000,
+  const listing = useQuery({
+    queryKey: ["artifacts", "people-files", tenantId, scope.projectId, q, ownerId, source],
+    queryFn: () => fetchPeopleFiles(fileScope, { q, ownerId, source }),
+    enabled: Boolean(tenantId),
+    refetchInterval: 15_000,
+  });
+  const data = listing.data;
+  const labels = data?.principals ?? {};
+  const files = (data?.files ?? []).filter((f) => !sharedOnly || f.shared);
+  const totals = data ? fileTotals(data) : null;
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ["artifacts"] });
+
+  const owners = useQuery({
+    queryKey: ["audit-principals", tenantId, ownerQuery],
+    queryFn: () => searchPrincipals(fileScope, ownerQuery),
+    staleTime: 60_000,
+    enabled: Boolean(tenantId),
+  });
+  const ownerOptions = [...(owners.data ?? [])];
+  if (pickedOwner && !ownerOptions.some((p) => p.principal_id === pickedOwner.principal_id)) ownerOptions.unshift(pickedOwner);
+
+  const fileIds = data?.mode === "files" ? data.files.map((f) => f.artifact_id) : [];
+  const indexing = useQuery({
+    queryKey: ["artifacts", "indexing-status", tenantId, scope.projectId, fileIds.join("|")],
+    queryFn: () => fetchIndexingStatus(fileScope, fileIds),
+    enabled: authority.platformAdmin && fileIds.length > 0,
+    refetchInterval: 15_000,
+  });
+  const indexingById = indexing.data ?? new Map<string, IndexingStatus>();
+
+  const unshare = useMutation({
+    mutationFn: (file: PeopleFile) => stopSharingFile(callScope, file.artifact_id),
+    onSuccess: () => {
+      message.success("No longer shared with the project");
+      void refresh();
+    },
+    onError: (err: Error) => message.error(`Could not stop sharing: ${err.message}`),
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: (artifactId: string) => deleteArtifact(artifactId, scope),
-    onSuccess: (_result, artifactId) => {
-      message.success("Artifact deleted");
-      setSelectedRowKeys((prev) => prev.filter((key) => key !== artifactId));
-      queryClient.invalidateQueries({ queryKey: ["artifacts"] });
+  const upload = useMutation({
+    mutationFn: (file: File) => uploadProjectFile(file),
+    onSuccess: () => {
+      message.success("Uploaded and shared with your project");
+      void refresh();
     },
-    onError: (err: Error) => {
-      message.error(`Failed to delete: ${err.message}`);
-    },
+    onError: (err: Error) => message.error(`Upload failed: ${err.message}`),
   });
 
-  const deleteSelectedMutation = useMutation({
-    mutationFn: (artifactIds: string[]) => deleteSelectedArtifacts(artifactIds, scope),
-    onSuccess: (result) => {
-      if (result.failed_count > 0) {
-        message.warning(
-          `Deleted ${result.deleted_count} artifact${result.deleted_count === 1 ? "" : "s"}; ${result.failed_count} could not be deleted`
-        );
-      } else {
-        message.success(
-          `Deleted ${result.deleted_count} artifact${result.deleted_count === 1 ? "" : "s"}`
-        );
-      }
-      setSelectedRowKeys([]);
-      queryClient.invalidateQueries({ queryKey: ["artifacts"] });
-      queryClient.invalidateQueries({ queryKey: ["artifacts-indexing-status"] });
-    },
-    onError: (err: Error) => {
-      message.error(`Failed to delete selected artifacts: ${err.message}`);
-    },
-  });
-
-  const browseItems = data?.items || [];
-  const showingSemantic = searchMode === "semantic" && semanticItems !== null;
-  const artifacts = showingSemantic
-    ? semanticItems.filter((item) => {
-        if (kindFilter && item.kind !== kindFilter) return false;
-        if (conversationFilter && item.metadata?.conversation_id !== conversationFilter) return false;
-        return true;
-      })
-    : browseItems;
-  const artifactIds = artifacts.map((a) => a.id);
-
-  const handleSearch = async (query: string) => {
-    const trimmed = query.trim();
-    setSearchQuery(query);
-    setCommittedQuery(trimmed);
-    setSearchError(null);
-    setSemanticSkippedReason(null);
-    setSelectedRowKeys([]);
-    if (searchMode === "contains") {
-      setSemanticItems(null);
-      return;
-    }
-    if (!trimmed) {
-      setSemanticItems(null);
-      return;
-    }
-    setSearching(true);
-    try {
-      const result = await searchArtifactsSemantic(scope, trimmed, conversationFilter);
-      if (result.skipped) {
-        setSemanticItems([]);
-        setSemanticSkippedReason(result.reason || "artifact RAG is off");
-      } else {
-        setSemanticItems(result.items.map(hitToRow));
-      }
-    } catch (err) {
-      setSemanticItems([]);
-      setSearchError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  const { data: indexingStatusMap, isPending: indexingStatusPending } = useQuery({
-    queryKey: ["artifacts-indexing-status", scope.tenantId, scope.motetId, artifactIds.join("|")],
-    queryFn: () => fetchArtifactsIndexingStatus(scope, artifactIds),
-    enabled: artifactIds.length > 0,
-    refetchInterval: 4000,
-  });
-  const indexingById = indexingStatusMap ?? new Map<string, ArtifactIndexingStatusItem>();
-
-  const reindexMutation = useMutation({
-    mutationFn: (id: string) => postReindexText(id, scope),
+  const reindex = useMutation({
+    mutationFn: (file: PeopleFile) => reindexFile(fileScope, file.artifact_id),
     onSuccess: (result) => {
       message.success(result.status === "success" ? "Text reindex completed" : "Text reindex queued");
-      queryClient.invalidateQueries({ queryKey: ["artifacts-indexing-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["artifacts", "indexing-status"] });
     },
-    onError: (err: Error) => {
-      message.error(err.message || "Text reindex failed");
-    },
+    onError: (err: Error) => message.error(err.message || "Text reindex failed"),
   });
 
-  const reindexSelectedMutation = useMutation({
-    mutationFn: (ids: string[]) => reindexSelectedArtifacts(ids, scope, indexingById),
-    onSuccess: (result) => {
-      const parts: string[] = [];
-      if (result.reindexed_count > 0) {
-        parts.push(
-          `Indexed ${result.reindexed_count} artifact${result.reindexed_count === 1 ? "" : "s"}`
-        );
-      }
-      if (result.skipped_count > 0) {
-        parts.push(`skipped ${result.skipped_count}`);
-      }
-      if (result.failed_count > 0) {
-        parts.push(`failed ${result.failed_count}`);
-      }
-      const summary = parts.join("; ") || "No artifacts were indexed";
-      if (result.failed_count > 0 || (result.reindexed_count === 0 && result.skipped_count > 0)) {
-        message.warning(summary);
-      } else {
-        message.success(summary);
-      }
-      queryClient.invalidateQueries({ queryKey: ["artifacts-indexing-status"] });
-    },
-    onError: (err: Error) => {
-      message.error(`Failed to index selected artifacts: ${err.message}`);
-    },
-  });
+  if (!tenantId) {
+    return (
+      <div>
+        <Title level={2}>
+          <FileOutlined style={{ marginRight: 12 }} />
+          Files
+        </Title>
+        <Empty description="Choose an organization in the header to see its files." />
+      </div>
+    );
+  }
 
-  const indexingPolicyMutation = useMutation({
-    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) => patchIndexingPolicy(id, scope, enabled),
-    onSuccess: (_result, variables) => {
-      message.success(variables.enabled ? "Indexing enabled" : "Indexing disabled");
-      queryClient.invalidateQueries({ queryKey: ["artifacts"] });
-      queryClient.invalidateQueries({ queryKey: ["artifacts-indexing-status"] });
-    },
-    onError: (err: Error) => {
-      message.error(err.message || "Failed to update indexing policy");
-    },
-  });
+  const indexingColumn: ColumnsType<PeopleFile> = authority.platformAdmin
+    ? [
+        {
+          title: "Index",
+          key: "indexing",
+          width: 110,
+          render: (_: unknown, f: PeopleFile) => <IndexingTag status={indexingById.get(f.artifact_id)} />,
+        },
+      ]
+    : [];
 
-  const indexingFeatureDisabled =
-    indexingById.size > 0 && [...indexingById.values()].every((v) => !v.artifact_rag_globally_enabled);
-
-  const formatLastUpdated = (timestamp: number) => {
-    if (!timestamp) return "";
-    return new Date(timestamp).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  };
-
-  // Calculate stats
-  const totalCount = artifacts.length;
-  const totalBytes = artifacts.reduce((sum, a) => sum + a.bytes, 0);
-  const kindCounts = artifacts.reduce((acc, a) => {
-    acc[a.kind] = (acc[a.kind] || 0) + 1;
-    return acc;
-  }, {} as Record<string, number>);
-
-  const selectedCount = selectedRowKeys.length;
-  const bulkActionPending =
-    deleteSelectedMutation.isPending || reindexSelectedMutation.isPending;
-  const selectedReindexEligibleCount = selectedRowKeys.reduce((count, key) => {
-    return getReindexSkipReason(indexingById.get(String(key))) ? count : count + 1;
-  }, 0);
-  const artifactIdsKey = artifactIds.join("|");
-
-  // Drop selections for rows that disappeared after refresh/delete.
-  useEffect(() => {
-    if (selectedRowKeys.length === 0) return;
-    const visible = new Set(artifactIdsKey ? artifactIdsKey.split("|") : []);
-    const next = selectedRowKeys.filter((key) => visible.has(String(key)));
-    if (next.length !== selectedRowKeys.length) {
-      setSelectedRowKeys(next);
-    }
-  }, [artifactIdsKey, selectedRowKeys]);
-
-  const selectedIdSet = new Set(selectedRowKeys.map(String));
-  const allVisibleSelected = totalCount > 0 && artifactIds.every((id) => selectedIdSet.has(id));
-  const someVisibleSelected = artifactIds.some((id) => selectedIdSet.has(id));
-
-  const toggleRowSelected = (artifactId: string, checked: boolean) => {
-    setSelectedRowKeys((prev) => {
-      if (checked) {
-        if (prev.some((key) => String(key) === artifactId)) return prev;
-        return [...prev, artifactId];
-      }
-      return prev.filter((key) => String(key) !== artifactId);
-    });
-  };
-
-  const toggleSelectAllVisible = (checked: boolean) => {
-    if (checked) {
-      setSelectedRowKeys((prev) => {
-        const next = new Set(prev.map(String));
-        for (const id of artifactIds) next.add(id);
-        return Array.from(next);
-      });
-      return;
-    }
-    const visible = new Set(artifactIds);
-    setSelectedRowKeys((prev) => prev.filter((key) => !visible.has(String(key))));
-  };
-
-  const confirmDeleteSelected = () => {
-    deleteSelectedMutation.mutate(selectedRowKeys.map(String));
-  };
-
-  const confirmReindexSelected = () => {
-    reindexSelectedMutation.mutate(selectedRowKeys.map(String));
-  };
-
-  const columns = [
+  const columns: ColumnsType<PeopleFile> = [
     {
-      title: "ID",
-      dataIndex: "id",
-      key: "id",
-      width: 120,
-      render: (id: string) => (
-        <Tooltip title={id}>
-          <Text code style={{ fontSize: 10 }}>{id.slice(0, 12)}...</Text>
-        </Tooltip>
-      ),
-    },
-    {
-      title: "Filename",
-      key: "filename",
-      width: 160,
-      render: (_: unknown, record: ArtifactMetadata) => {
-        const filename = artifactFilename(record);
-        return filename ? (
-          <Tooltip title={filename}>
-            <Text style={{ fontSize: 11 }}>{filename}</Text>
-          </Tooltip>
-        ) : (
-          <Text type="secondary">—</Text>
-        );
-      },
-    },
-    {
-      title: "Kind",
-      dataIndex: "kind",
-      key: "kind",
-      width: 140,
-      filters: ARTIFACT_KINDS.map(k => ({ text: k.label, value: k.value })),
-      onFilter: (value: any, record: ArtifactMetadata) => record.kind === value,
-      render: (kind: string) => {
-        const config = getKindConfig(kind);
-        return <Tag color={config.color}>{config.label}</Tag>;
-      },
-    },
-    {
-      title: "Type",
-      dataIndex: "content_type",
-      key: "content_type",
-      width: 150,
-      render: (type: string) => (
+      title: "Name",
+      dataIndex: "file",
+      key: "file",
+      ellipsis: true,
+      render: (name: string, f: PeopleFile) => (
         <Space size={4}>
-          {getFileIcon(type)}
-          <Text style={{ fontSize: 11 }}>{type}</Text>
+          <Tooltip title={name}>
+            <Text>{name}</Text>
+          </Tooltip>
+          {f.owned ? <Tag color="blue">Yours</Tag> : null}
         </Space>
       ),
     },
+    {
+      title: "Owner",
+      dataIndex: "owner_id",
+      key: "owner_id",
+      width: 180,
+      render: (id: string) => <PrincipalName id={id} labels={labels} />,
+    },
+    {
+      title: "Source",
+      key: "source",
+      width: 200,
+      ellipsis: true,
+      render: (_: unknown, f: PeopleFile) => <Text type={f.source === "upload" ? undefined : "secondary"}>{sourceLabel(f)}</Text>,
+    },
+    { title: "Kind", dataIndex: "kind", key: "kind", width: 110 },
     {
       title: "Size",
       dataIndex: "bytes",
       key: "bytes",
       width: 90,
-      sorter: (a: ArtifactMetadata, b: ArtifactMetadata) => a.bytes - b.bytes,
-      render: (bytes: number) => <Text>{formatBytes(bytes)}</Text>,
+      sorter: (a: PeopleFile, b: PeopleFile) => a.bytes - b.bytes,
+      render: (bytes: number) => formatBytes(bytes),
     },
     {
-      title: "Created",
-      dataIndex: "created_at",
-      key: "created_at",
-      width: 160,
-      sorter: (a: ArtifactMetadata, b: ArtifactMetadata) => a.created_at - b.created_at,
-      defaultSortOrder: "descend" as const,
-      render: (ts: number) => (
-        <Text style={{ fontSize: 11 }}>{new Date(ts * 1000).toLocaleString()}</Text>
-      ),
+      title: "Uploaded",
+      dataIndex: "uploaded_at",
+      key: "uploaded_at",
+      width: 170,
+      sorter: (a: PeopleFile, b: PeopleFile) => a.uploaded_at - b.uploaded_at,
+      render: (seconds: number) => uploadedAt(seconds),
     },
     {
-      title: "Indexing",
-      key: "indexing",
-      width: 118,
-      render: (_: unknown, record: ArtifactMetadata) => {
-        const st = indexingById.get(record.id);
-        if (!st) {
-          return <Text type="secondary" style={{ fontSize: 11 }}>…</Text>;
-        }
-        if (st.summary === "indexed") {
-          return (
-            <Tooltip title={st.detail || `${st.chunks_indexed} chunks indexed in Valkey Search`}>
-              <Tag color="green">{st.chunks_indexed} chunks</Tag>
-            </Tooltip>
-          );
-        }
-        if (st.summary === "awaiting_derivation") {
-          return (
-            <Tooltip title={st.detail}>
-              <Tag>Pending text</Tag>
-            </Tooltip>
-          );
-        }
-        if (st.summary === "ready_not_indexed") {
-          return (
-            <Tooltip title={st.detail}>
-              <Tag color="orange">Not indexed</Tag>
-            </Tooltip>
-          );
-        }
-        if (st.summary === "indexing_disabled") {
-          return (
-            <Tooltip title={st.detail}>
-              <Tag color="default">Disabled</Tag>
-            </Tooltip>
-          );
-        }
-        if (st.summary === "index_unavailable") {
-          return (
-            <Tooltip title={st.detail}>
-              <Tag color="red">Index error</Tag>
-            </Tooltip>
-          );
-        }
-        return (
-          <Tooltip title={st.detail || st.summary}>
-            <Tag color="default">—</Tag>
-          </Tooltip>
-        );
-      },
+      title: "Sharing",
+      key: "shared",
+      width: 110,
+      render: (_: unknown, f: PeopleFile) =>
+        f.shared ? <Tag color="geekblue">Shared</Tag> : <Tag>Private</Tag>,
     },
-    ...(showingSemantic
-      ? [
-          {
-            title: "Score",
-            key: "search_score",
-            width: 80,
-            render: (_: unknown, record: ArtifactMetadata) =>
-              typeof record.search_score === "number" ? record.search_score.toFixed(3) : "—",
-          },
-          {
-            title: "Match",
-            key: "search_snippet",
-            width: 220,
-            render: (_: unknown, record: ArtifactMetadata) =>
-              record.search_snippet ? (
-                <Tooltip title={record.search_snippet}>
-                  <Text style={{ fontSize: 11 }}>{record.search_snippet}</Text>
-                </Tooltip>
-              ) : (
-                <Text type="secondary">—</Text>
-              ),
-          },
-        ]
-      : []),
+    ...indexingColumn,
     {
-      title: (
-        <Space size={8}>
-          <span>Actions</span>
-          <Tooltip title={allVisibleSelected ? "Clear selection" : "Select all"}>
-            <Checkbox
-              checked={allVisibleSelected}
-              indeterminate={!allVisibleSelected && someVisibleSelected}
-              disabled={totalCount === 0 || bulkActionPending}
-              onChange={(e) => toggleSelectAllVisible(e.target.checked)}
-            />
-          </Tooltip>
-        </Space>
-      ),
+      title: "",
       key: "actions",
-      width: 196,
-      render: (_: any, record: ArtifactMetadata) => (
+      width: authority.platformAdmin ? 190 : 160,
+      render: (_: unknown, f: PeopleFile) => (
         <Space size={4}>
-          <Tooltip title="Preview">
+          <Tooltip title="Open">
+            <Button size="small" type="text" icon={<EyeOutlined />} aria-label={`Open ${f.file}`}
+              onClick={() => setActing({ file: f, action: "open" })} />
+          </Tooltip>
+          {f.shared ? (
+            <Popconfirm
+              title="Stop sharing with the project?"
+              description="People in the project can no longer search or read it. The file is kept."
+              okText="Stop sharing"
+              onConfirm={() => unshare.mutate(f)}
+            >
+              <Tooltip title="Stop sharing with the project">
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<StopOutlined />}
+                  aria-label={`Stop sharing ${f.file}`}
+                  loading={unshare.isPending && unshare.variables?.artifact_id === f.artifact_id}
+                />
+              </Tooltip>
+            </Popconfirm>
+          ) : null}
+          <Tooltip title="Delete">
             <Button
-              type="text"
               size="small"
-              icon={<EyeOutlined />}
-              loading={preview?.loading === true && preview.artifactId === record.id}
-              onClick={() => void openPreview(record)}
+              type="text"
+              danger
+              icon={<DeleteOutlined />}
+              aria-label={`Delete ${f.file}`}
+              onClick={() => setActing({ file: f, action: "delete" })}
             />
           </Tooltip>
-          <Tooltip title="Download">
-            <Button
-              type="text"
-              size="small"
-              icon={<DownloadOutlined />}
-              onClick={async () => {
-                try {
-                  await downloadWithAuth(record, scope);
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  message.error(`Download failed: ${msg}`);
-                }
-              }}
-            />
-          </Tooltip>
-          <Tooltip title="Reindex derived-text chunks. Server needs MOTET_ARTIFACT_RAG_ENABLED and embedding-capable workers; otherwise the API returns an error.">
-            <Button
-              type="text"
-              size="small"
-              icon={<ReloadOutlined />}
-              loading={reindexMutation.isPending}
-              disabled={
-                reindexMutation.isPending ||
-                bulkActionPending ||
-                (artifactIds.length > 0 && indexingStatusPending) ||
-                Boolean(getReindexSkipReason(indexingById.get(record.id)))
-              }
-              onClick={() => reindexMutation.mutate(record.id)}
-            />
-          </Tooltip>
-          <Popconfirm
-            title="Delete artifact?"
-            description="This action cannot be undone."
-            onConfirm={() => deleteMutation.mutate(record.id)}
-            okText="Delete"
-            cancelText="Cancel"
-          >
-            <Tooltip title="Delete">
+          {authority.platformAdmin ? (
+            <Tooltip title="Reindex the file's derived-text chunks">
               <Button
-                type="text"
                 size="small"
-                danger
-                icon={<DeleteOutlined />}
-                loading={deleteMutation.isPending}
+                type="text"
+                icon={<ReloadOutlined />}
+                aria-label={`Reindex ${f.file}`}
+                disabled={Boolean(reindexSkipReason(indexingById.get(f.artifact_id))) || reindex.isPending}
+                loading={reindex.isPending && reindex.variables?.artifact_id === f.artifact_id}
+                onClick={() => reindex.mutate(f)}
               />
             </Tooltip>
-          </Popconfirm>
-          <Tooltip title={selectedIdSet.has(record.id) ? "Deselect" : "Select for bulk actions"}>
-            <Checkbox
-              checked={selectedIdSet.has(record.id)}
-              disabled={bulkActionPending}
-              onChange={(e) => toggleRowSelected(record.id, e.target.checked)}
-            />
-          </Tooltip>
+          ) : null}
         </Space>
       ),
     },
   ];
 
-  const expandedRowRender = (record: ArtifactMetadata) => (
-    <div style={{ padding: 8 }}>
-      <Descriptions size="small" column={2} bordered>
-        <Descriptions.Item label="Artifact ID" span={2}>
-          <Text code copyable>{record.id}</Text>
-        </Descriptions.Item>
-        <Descriptions.Item label="Checksum (SHA256)" span={2}>
-          <Text code style={{ fontSize: 10 }}>{record.checksum_sha256}</Text>
-        </Descriptions.Item>
-        {record.source_artifact_id && (
-          <Descriptions.Item label="Source Artifact" span={2}>
-            <Text code>{record.source_artifact_id}</Text>
-          </Descriptions.Item>
-        )}
-        {record.tenant_id && (
-          <Descriptions.Item label="Tenant">
-            <Tag>🏢 {record.tenant_id}</Tag>
-          </Descriptions.Item>
-        )}
-        {record.motet_id && (
-          <Descriptions.Item label="Motet">
-            <Tag>🏗️ {record.motet_id}</Tag>
-          </Descriptions.Item>
-        )}
-        {record.principal_id && (
-          <Descriptions.Item label="Principal" span={2}>
-            <Text code style={{ fontSize: 10 }}>{record.principal_id}</Text>
-          </Descriptions.Item>
-        )}
-        {record.expires_at && (
-          <Descriptions.Item label="Expires" span={2}>
-            <Text type={record.expires_at * 1000 < Date.now() ? "danger" : undefined}>
-              {new Date(record.expires_at * 1000).toLocaleString()}
-            </Text>
-          </Descriptions.Item>
-        )}
-        {record.search_snippet && (
-          <Descriptions.Item label="Search match" span={2}>
-            <Text style={{ fontSize: 11 }}>{record.search_snippet}</Text>
-          </Descriptions.Item>
-        )}
-        {record.metadata && Object.keys(record.metadata).length > 0 && (
-          <Descriptions.Item label="Metadata" span={2}>
-            <pre style={{ 
-              fontSize: 10, 
-              margin: 0, 
-              maxHeight: 150, 
-              overflow: "auto",
-              background: themeToken.colorFillSecondary,
-              padding: 8,
-              borderRadius: 4,
-            }}>
-              {JSON.stringify(record.metadata, null, 2)}
-            </pre>
-          </Descriptions.Item>
-        )}
-        {(() => {
-          const st = indexingById.get(record.id);
-          if (!st) return null;
-          return (
-            <>
-              <Descriptions.Item label="Chunk indexing (server)" span={2}>
-                <Tag color={st.artifact_rag_globally_enabled ? "green" : "red"}>
-                  {st.artifact_rag_globally_enabled ? "Enabled server-side" : "Disabled (MOTET_ARTIFACT_RAG_ENABLED)"}
-                </Tag>
-              </Descriptions.Item>
-              <Descriptions.Item label="Indexing status" span={2}>
-                <Space orientation="vertical" size={4}>
-                  <Text code style={{ fontSize: 11 }}>{st.summary}</Text>
-                  <Text type="secondary" style={{ fontSize: 11 }}>
-                    Role: {st.index_role}
-                    {st.source_artifact_id ? ` · source ${st.source_artifact_id.slice(0, 8)}…` : ""}
-                    {st.derived_text_artifact_id ? ` · derived ${st.derived_text_artifact_id.slice(0, 8)}…` : ""}
-                  </Text>
-                  {st.detail && <Text style={{ fontSize: 11 }}>{st.detail}</Text>}
-                </Space>
-              </Descriptions.Item>
-              <Descriptions.Item label="Indexing eligible" span={2}>
-                <Space size={8}>
-                  <Switch
-                    size="small"
-                    checked={st.indexing_enabled}
-                    loading={indexingPolicyMutation.isPending}
-                    disabled={st.index_role === "unsupported" || st.summary === "missing_source_link"}
-                    onChange={(enabled) => indexingPolicyMutation.mutate({ id: record.id, enabled })}
-                  />
-                  <Text type="secondary" style={{ fontSize: 11 }}>
-                    Controls whether this artifact source participates in text chunk indexing.
-                  </Text>
-                </Space>
-              </Descriptions.Item>
-            </>
-          );
-        })()}
-      </Descriptions>
-    </div>
-  );
+  const totalsColumns: ColumnsType<PersonFileTotals> = [
+    {
+      title: "Person",
+      dataIndex: "owner_id",
+      key: "owner_id",
+      render: (id: string) => <PrincipalName id={id} labels={labels} />,
+    },
+    { title: "Files", dataIndex: "files", key: "files", width: 100 },
+    { title: "Size", dataIndex: "bytes", key: "bytes", width: 120, render: (bytes: number) => formatBytes(bytes) },
+    { title: "Shared with the project", dataIndex: "shared", key: "shared", width: 200 },
+  ];
 
   return (
     <div>
-      <div className="page-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+      <div
+        className="page-header"
+        style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16, flexWrap: "wrap" }}
+      >
         <div>
           <Title level={2}>
             <FileOutlined style={{ marginRight: 12 }} />
-            Artifacts
+            Files
           </Title>
-          <Text type="secondary">Uploaded files, derived artifacts, contains search, and semantic chunk search</Text>
-        </div>
-        {dataUpdatedAt && (
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            Updated: {formatLastUpdated(dataUpdatedAt)}
+          <Text type="secondary">
+            Files people uploaded in {scope.projectId ? `project ${scope.projectId}` : "your project"} · {tenantId}
           </Text>
-        )}
+        </div>
+        <Space wrap>
+          <Button icon={<ReloadOutlined />} loading={listing.isFetching} onClick={() => void listing.refetch()}>
+            Refresh
+          </Button>
+          <UploadButton pending={upload.isPending} onFile={(file) => upload.mutate(file)} />
+        </Space>
       </div>
 
-      {/* Stats Row */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 16, marginBottom: 16 }}>
-        <Card size="small">
-          <Statistic title="Total Artifacts" value={totalCount} />
-        </Card>
-        <Card size="small">
-          <Statistic title="Total Size" value={formatBytes(totalBytes)} />
-        </Card>
-        <Card size="small">
-          <Statistic 
-            title="User Uploads" 
-            value={kindCounts["user_upload"] || 0} 
-            styles={{ content: { color: themeToken.colorPrimary } }}
-          />
-        </Card>
-        <Card size="small">
-          <Statistic 
-            title="Derived" 
-            value={totalCount - (kindCounts["user_upload"] || 0) - (kindCounts["tool_artifact"] || 0)} 
-            styles={{ content: { color: themeToken.colorWarning } }}
-          />
-        </Card>
+      <div style={{ marginBottom: 16 }}>
+        <PageIntro guide={GUIDES.privacy}>
+          Files in the project, private until their owner shares one. Opening another person's private file needs a case
+          or a reason.
+        </PageIntro>
       </div>
 
-      {/* Kind Breakdown */}
-      {Object.keys(kindCounts).length > 0 && (
-        <Card size="small" style={{ marginBottom: 16 }}>
-          <Text strong style={{ marginRight: 12 }}>By Kind:</Text>
-          <Space wrap>
-            {Object.entries(kindCounts).map(([kind, count]) => {
-              const config = getKindConfig(kind);
-              return (
-                <Tag key={kind} color={config.color}>
-                  {config.label}: {count}
-                </Tag>
-              );
-            })}
-          </Space>
-        </Card>
-      )}
+      {totals ? (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 16, marginBottom: 16 }}>
+          <Card size="small">
+            <Statistic title="Files" value={totals.files} />
+          </Card>
+          <Card size="small">
+            <Statistic title="Total size" value={formatBytes(totals.bytes)} />
+          </Card>
+          <Card size="small">
+            <Statistic title="Shared with the project" value={totals.shared} />
+          </Card>
+          <Card size="small">
+            <Statistic title="People" value={totals.people} />
+          </Card>
+        </div>
+      ) : null}
 
-      {indexingFeatureDisabled && (
+      {listing.isError ? (
         <Alert
-          type="warning"
+          type="error"
           showIcon
           style={{ marginBottom: 16 }}
-          title="Derived-text chunk indexing is off on this server"
-          description="Set MOTET_ARTIFACT_RAG_ENABLED=true and ensure workers expose embeddings. Status columns still show derivation readiness. Semantic search needs the same flag."
+          title="Could not load the files"
+          description={(listing.error as Error).message}
         />
-      )}
+      ) : null}
 
-      <Card size="small" style={{ marginBottom: 16 }}>
-        <Space orientation="vertical" style={{ width: "100%" }} size={12}>
-          <Space wrap>
-            <Text strong>
-              <SearchOutlined /> Search
-            </Text>
-            <Radio.Group
-              value={searchMode}
-              onChange={(event) => {
-                setSearchMode(event.target.value);
-                setSemanticItems(null);
-                setSearchError(null);
-                setSemanticSkippedReason(null);
-              }}
-              options={[
-                { value: "contains", label: "Contains" },
-                { value: "semantic", label: "Semantic" },
-              ]}
-            />
-          </Space>
-          <Search
-            placeholder={
-              searchMode === "contains"
-                ? "Filter by filename, id, kind, tags, or conversation"
-                : "Ask a question against indexed artifact chunks"
-            }
-            value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
-            onSearch={handleSearch}
-            enterButton="Search"
-            loading={searching}
-            allowClear
-            style={{ maxWidth: 640 }}
-          />
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            <InfoCircleOutlined />{" "}
-            {searchMode === "contains"
-              ? "Substring match on filename, id, kind, content type, tags, and conversation id in the newest 500 artifacts in this scope."
-              : "Hybrid vector search via artifact RAG. Admin tenant/motet scope searches the whole environment; add a conversation id to narrow to one thread."}
-          </Text>
-          <Input
-            allowClear
-            placeholder="Conversation id"
-            value={conversationFilter}
-            onChange={(event) => setConversationFilter(event.target.value || undefined)}
-            style={{ maxWidth: 320 }}
-          />
-        </Space>
-      </Card>
-
-      {error && (
-        <Alert
-          title="Error loading artifacts"
-          description={String(error)}
-          type="error"
-          style={{ marginBottom: 16 }}
-        />
-      )}
-      {searchError && (
-        <Alert title="Search failed" description={searchError} type="error" style={{ marginBottom: 16 }} />
-      )}
-      {semanticSkippedReason && (
-        <Alert
-          title="Semantic search skipped"
-          description={
-            semanticSkippedReason === "artifact_rag_disabled"
-              ? "MOTET_ARTIFACT_RAG_ENABLED is off, so there is no chunk index to search. Contains search still works."
-              : semanticSkippedReason
-          }
-          type="warning"
-          style={{ marginBottom: 16 }}
-        />
-      )}
-
-      <Card
-        title={
-          showingSemantic
-            ? `Semantic results for "${committedQuery}" (${artifacts.length})`
-            : committedQuery && searchMode === "contains"
-              ? `Contains matches for "${committedQuery}" (${data?.total ?? artifacts.length})`
-              : undefined
-        }
-      >
-        {selectedCount > 0 && (
+      {data?.mode === "totals" ? (
+        <Card>
           <Alert
             type="info"
             showIcon
-            style={{ marginBottom: 12 }}
-            title={`${selectedCount} artifact${selectedCount === 1 ? "" : "s"} selected`}
-            action={
-              <Space size={8}>
-                <Button size="small" onClick={() => setSelectedRowKeys([])} disabled={bulkActionPending}>
-                  Clear
-                </Button>
-                <Tooltip title="Index or reindex derived-text chunks. Skips artifacts that are not eligible (disabled, awaiting text, unsupported, etc.).">
-                  <Button
-                    size="small"
-                    icon={<ReloadOutlined />}
-                    disabled={bulkActionPending || selectedReindexEligibleCount === 0}
-                    loading={reindexSelectedMutation.isPending}
-                    onClick={confirmReindexSelected}
-                  >
-                    Index Selected ({selectedReindexEligibleCount}/{selectedCount})
-                  </Button>
-                </Tooltip>
-                <Popconfirm
-                  title={`Delete ${selectedCount} selected artifact${selectedCount === 1 ? "" : "s"}?`}
-                  description="This action cannot be undone."
-                  onConfirm={confirmDeleteSelected}
-                  okText="Delete"
-                  cancelText="Cancel"
-                  okButtonProps={{ danger: true, loading: deleteSelectedMutation.isPending }}
-                >
-                  <Button
-                    size="small"
-                    danger
-                    icon={<DeleteOutlined />}
-                    disabled={bulkActionPending}
-                    loading={deleteSelectedMutation.isPending}
-                  >
-                    Delete Selected ({selectedCount})
-                  </Button>
-                </Popconfirm>
-              </Space>
+            style={{ marginBottom: 16 }}
+            title="Admin access to people's data is off in this organization"
+            description={
+              <span>
+                Nobody but the person opens their private files, so admins see each person's totals only, with no file
+                names. Files shared with the project stay readable by the project in Chat Explorer. An admin changes this
+                on <Link to={scopedPath("/privacy", fileScope)}>Privacy</Link>.
+              </span>
             }
           />
-        )}
-        <Table
-          dataSource={artifacts}
-          columns={columns}
-          rowKey="id"
-          loading={isLoading || searching}
-          pagination={{ pageSize: 20 }}
-          expandable={{
-            expandedRowRender,
-            expandedRowKeys: expandedRows,
-            onExpandedRowsChange: (keys) => setExpandedRows(keys as string[]),
-          }}
-          locale={{
-            emptyText: showingSemantic
-              ? "No indexed chunks matched this query"
-              : committedQuery
-                ? "No artifacts matched this contains search"
-                : "No artifacts found",
-          }}
-        />
-      </Card>
-
-      <Modal
-        title={preview?.title}
-        open={preview != null}
-        onCancel={closePreview}
-        footer={null}
-        width={preview?.kind === "image" ? "80vw" : 720}
-        destroyOnHidden
-      >
-        {preview?.loading ? (
-          <div style={{ textAlign: "center", padding: 48 }}>
-            <Spin />
-          </div>
-        ) : preview?.kind === "image" ? (
-          <img
-            src={preview.url}
-            alt={preview.title}
-            style={{
-              display: "block",
-              maxWidth: "100%",
-              maxHeight: "70vh",
-              width: "auto",
-              height: "auto",
-              margin: "0 auto",
+          <Table<PersonFileTotals>
+            rowKey="owner_id"
+            size="small"
+            columns={totalsColumns}
+            dataSource={data.totals}
+            pagination={{ pageSize: 50, hideOnSinglePage: true }}
+            locale={{ emptyText: "No one has uploaded a file in this project" }}
+          />
+        </Card>
+      ) : (
+        <Card>
+          <Space wrap style={{ marginBottom: 12 }}>
+            <Input.Search
+              allowClear
+              placeholder="Search by file name"
+              style={{ width: 280 }}
+              value={searchInput}
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                if (!e.target.value) setQ("");
+              }}
+              onSearch={(value) => setQ(value.trim())}
+            />
+            <Select
+              showSearch
+              allowClear
+              placeholder="Owner (name or email)"
+              style={{ width: 260 }}
+              filterOption={false}
+              value={ownerId}
+              onSearch={setOwnerQuery}
+              loading={owners.isFetching}
+              notFoundContent={owners.isError ? "Could not search people" : "No one matches"}
+              options={ownerOptions.map((p) => ({ value: p.principal_id, label: principalOptionLabel(p) }))}
+              onChange={(value?: string) => {
+                setPickedOwner(ownerOptions.find((p) => p.principal_id === value) ?? null);
+                setOwnerId(value || undefined);
+              }}
+            />
+            <Select
+              allowClear
+              placeholder="Source"
+              style={{ width: 170 }}
+              value={source}
+              options={PEOPLE_FILE_SOURCES.map((s) => ({ value: s, label: sourceOptionLabel(s) }))}
+              onChange={(value?: PeopleFileSource) => setSource(value || undefined)}
+              aria-label="Filter by source"
+            />
+            <Space size={6}>
+              <Switch size="small" checked={sharedOnly} onChange={setSharedOnly} aria-label="Shared files only" />
+              <Text type="secondary">Shared files only</Text>
+            </Space>
+          </Space>
+          {data?.truncated ? (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              title="Only the newest uploads in this project are listed"
+            />
+          ) : null}
+          <Table<PeopleFile>
+            rowKey="artifact_id"
+            size="small"
+            columns={columns}
+            dataSource={files}
+            loading={listing.isLoading}
+            pagination={{ pageSize: 50, hideOnSinglePage: true }}
+            locale={{
+              emptyText: q || ownerId || sharedOnly || source ? "No files match" : "No one has a file in this project",
             }}
           />
-        ) : preview?.text != null ? (
-          <pre
-            style={{
-              margin: 0,
-              maxHeight: "70vh",
-              overflow: "auto",
-              fontSize: 12,
-              background: themeToken.colorFillSecondary,
-              padding: 12,
-              borderRadius: 4,
-            }}
-          >
-            {preview.text}
-          </pre>
-        ) : (
-          <Text type="secondary">This file is too large to preview. Use Download.</Text>
-        )}
-      </Modal>
+        </Card>
+      )}
+
+      <FileActionDialog
+        target={acting}
+        scope={fileScope}
+        labels={labels}
+        onCancel={() => setActing(null)}
+        onOpened={(file, response) => {
+          setActing(null);
+          setOpened({ ownerId: file.owner_id, response });
+        }}
+        onDeleted={(file) => {
+          setActing(null);
+          message.success(`Deleted ${file.file}`);
+          void refresh();
+        }}
+      />
+      <OpenedFileModal opened={opened} labels={labels} onClose={() => setOpened(null)} />
     </div>
+  );
+}
+
+function UploadButton({ pending, onFile }: { pending: boolean; onFile: (file: File) => void }) {
+  const [input, setInput] = useState<HTMLInputElement | null>(null);
+  return (
+    <>
+      <input
+        ref={setInput}
+        type="file"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onFile(file);
+          e.target.value = "";
+        }}
+      />
+      <Tooltip title="Upload a file of yours and share it with everyone in your project">
+        <Button icon={<UploadOutlined />} loading={pending} onClick={() => input?.click()}>
+          Upload project file
+        </Button>
+      </Tooltip>
+    </>
+  );
+}
+
+function IndexingTag({ status }: { status?: IndexingStatus }) {
+  if (!status) return <Text type="secondary">…</Text>;
+  const tag = (color: string, text: string) => (
+    <Tooltip title={status.detail || status.summary}>
+      <Tag color={color}>{text}</Tag>
+    </Tooltip>
+  );
+  switch (status.summary) {
+    case "indexed":
+      return tag("green", `${status.chunks_indexed} chunks`);
+    case "awaiting_derivation":
+      return tag("default", "Pending text");
+    case "ready_not_indexed":
+      return tag("orange", "Not indexed");
+    case "indexing_disabled":
+      return tag("default", "Disabled");
+    case "index_unavailable":
+      return tag("red", "Index error");
+    default:
+      return tag("default", "—");
+  }
+}
+
+interface FileActionDialogProps {
+  target: FileAction | null;
+  scope: Scope;
+  labels: Record<string, PrincipalLabel>;
+  onCancel: () => void;
+  onOpened: (file: PeopleFile, response: FileOpenResponse) => void;
+  onDeleted: (file: PeopleFile) => void;
+}
+
+/** Open or delete one file: no reason for your own (or a shared file, to open); otherwise the covering case or a reason. */
+function FileActionDialog({ target, scope, labels, onCancel, onOpened, onDeleted }: FileActionDialogProps) {
+  const [reason, setReason] = useState("");
+  const file = target?.file;
+  const deleting = target?.action === "delete";
+  const { need, loading, noteRefusal } = useCoveringCase(scope, file?.owner_id, {
+    owned: file?.owned,
+    // Deleting another person's file is never a colleague's read: it always needs a case or a reason.
+    shared: !deleting && file?.shared,
+    enabled: Boolean(target),
+  });
+  const owner = file ? principalText(file.owner_id, labels) : "";
+
+  const act = useMutation({
+    mutationFn: async () => {
+      if (!file) throw new Error("No file");
+      const body = accessBody(need, reason);
+      if (deleting) {
+        await adminDeleteFile(scope, file.artifact_id, body);
+        return null;
+      }
+      return openPersonFile(scope, file.artifact_id, body);
+    },
+    onSuccess: (response) => {
+      setReason("");
+      if (!file) return;
+      if (response) onOpened(file, response);
+      else onDeleted(file);
+    },
+    onError: noteRefusal,
+  });
+
+  const close = () => {
+    act.reset();
+    setReason("");
+    onCancel();
+  };
+
+  let explanation: string;
+  if (!file) explanation = "";
+  else if (need.kind === "none" && need.why === "owner") {
+    explanation = deleting
+      ? `Deletes your file ${file.file} with its derived text and pages. This cannot be undone.`
+      : `${file.file} is your file. Opening it is not recorded.`;
+  } else if (need.kind === "none") {
+    explanation = `${file.file} is ${owner}'s, shared with the project. Opening it is recorded as file activity.`;
+  } else if (deleting) {
+    explanation =
+      `Deletes ${owner}'s file ${file.file} with its derived text and pages. This cannot be undone. Audit records ` +
+      `that you deleted it, and why.`;
+  } else {
+    explanation =
+      `${file.file} is ${owner}'s private file. Opening it is recorded in Audit: who opened it, whose it is, when, ` +
+      `and why. The content shows here from a link good for a few minutes.`;
+  }
+
+  const recorded = need.kind === "case" || need.kind === "reason";
+  const verb = deleting ? "Delete" : "Open";
+  return (
+    <Modal
+      open={Boolean(target)}
+      title={file ? `${verb} ${file.file}` : verb}
+      okText={recorded ? `${verb} and record` : verb}
+      okButtonProps={{
+        danger: deleting,
+        disabled: loading || !reasonReady(need, reason),
+        loading: act.isPending,
+        icon: deleting ? <DeleteOutlined /> : <EyeOutlined />,
+      }}
+      onOk={() => act.mutate()}
+      onCancel={close}
+      destroyOnHidden
+    >
+      <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+        <Paragraph style={{ margin: 0 }}>{explanation}</Paragraph>
+        {loading ? <Spin size="small" /> : null}
+        <CaseOrReason
+          need={need}
+          reason={reason}
+          onReason={setReason}
+          scope={scope}
+          placeholder={
+            deleting
+              ? "For example: the person left; their manager asked to remove this file (ticket 91)"
+              : "For example: HR ticket 88, handing over the contract to the team"
+          }
+        />
+        {act.isError ? (
+          <Alert
+            type="error"
+            showIcon
+            title={deleting ? "Nothing was deleted" : "Nothing was opened"}
+            description={(act.error as Error).message}
+          />
+        ) : null}
+      </Space>
+    </Modal>
   );
 }

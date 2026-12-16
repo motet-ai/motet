@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-03-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the three identity-hygiene lint rules added to
@@ -29,9 +29,8 @@ Notes:
 
 import textwrap
 
-import pytest
 
-from motet.core.bundles.deploy import _lint_python_file
+from motet.core.bundles.bundle_lint import _lint_python_file
 
 
 class TestToolMotetContextParameter:
@@ -114,7 +113,7 @@ class TestHardcodedSystemPrincipal:
     def test_no_system_principal_is_clean(self):
         src = textwrap.dedent("""\
             from motet_sdk import IdentityContext
-            ID = IdentityContext(tenant_id="t1", motet_id="m1", principal_id="user-1")
+            ID = IdentityContext(tenant_id="t1", project_id="m1", principal_id="user-1")
         """)
         errors = _lint_python_file("tools/clean.py", src)
         sys_errors = [e for e in errors if "system:*" in e.message]

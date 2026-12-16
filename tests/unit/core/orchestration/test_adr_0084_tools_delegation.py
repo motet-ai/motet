@@ -1,28 +1,69 @@
 """
-Unit tests for ADR-0084: MotetContext resource helpers delegate to commands (tools, memory, agents, models, workflows, schedules, conversations).
+Motet - MotetContext Resource Helper Delegation Tests
 
-Tests cover:
-- MotetToolsHelper.execute: inner path when no task_id, when inside tool_execution, when allow/deny/role
-- MotetToolsHelper.execute: delegation when task_id and not inside tool_execution; return shape adaptation
-- motet.tools returns MotetToolsHelper when registry present; None when absent
-- motet.memory returns MotetMemoryHelper when manager present; agents/models/workflows/schedules return helpers
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-12-06
+
+Description:
+    Unit tests for the MotetContext resource helpers (tools, memory, agents,
+    models, workflows, schedules, conversations) delegating to commands:
+    - MotetToolsHelper.execute: inner path when no task_id, when inside
+      tool_execution, when allow/deny/role; delegation when task_id and not
+      inside tool_execution; return shape adaptation; ``timeout`` as the
+      child command's time limit and the timeout observation; a result
+      that crossed as a view comes back whole from its stored copy, or as
+      an error when there is none
+    - motet.tools returns MotetToolsHelper when a registry is present, None
+      when absent; motet.memory and the other helpers likewise
+    - motet.memory: store_row on the inner path inside a memory command,
+      recall through hybrid_retrieve (an empty query lists the newest facts)
+    - the memory_store / memory_recall commands' return shape (memory_store
+      answers the manager's id; memory_recall calls hybrid_retrieve) and
+      their tenant guard, run through the decorator with ``_do_execute``
+
+Dependencies:
+    - pytest / unittest.mock: fixtures and the mocked registry, manager, stack
+    - tests.fixtures.memory_redis: the in-memory Redis behind the command path
+
+Notes:
+    - ``memory_redis`` (autouse) pins every redis_manager client to a
+      MemoryRedis. The tenant-guard tests run a root command through the
+      decorator and take its error path, which cancels the command's own
+      scope: a sticky ``{tenant}:task:control:{command_id}`` write through
+      task_control. Off a portal that reaches the real Redis named by
+      ``MOTET_REDIS_URL``; with the pin it stays in this process.
 """
+
+from datetime import datetime, timezone
 
 import pytest
 from unittest.mock import Mock, patch
 
-from motet.core.commands.decorator import (
-    MotetContext,
-    MotetToolsHelper,
-    MotetMemoryHelper,
+from motet.core.commands.context.helpers import (
     MotetAgentsHelper,
-    MotetModelsHelper,
-    MotetWorkflowsHelper,
-    MotetSchedulesHelper,
     MotetCommandsHelper,
     MotetConversationsHelper,
+    MotetMemoryHelper,
+    MotetModelsHelper,
+    MotetSchedulesHelper,
+    MotetToolsHelper,
+    MotetWorkflowsHelper,
 )
+from motet.core.commands.decorator import MotetContext
+from motet.core.types import FactRecord, FactSource, MemoryItem
 from motet.core.tools.registry import ToolRegistry
+from tests.fixtures.memory_redis import MemoryRedis, pin_redis_manager
+
+
+@pytest.fixture(autouse=True)
+def memory_redis(monkeypatch: pytest.MonkeyPatch) -> MemoryRedis:
+    """Every Redis client the command path can open is this in-memory store."""
+    redis = MemoryRedis()
+    pin_redis_manager(monkeypatch, redis)
+    return redis
 
 
 class TestMotetToolsHelperInnerPath:
@@ -87,6 +128,57 @@ class TestMotetToolsHelperInnerPath:
         assert call_kw.get("allow") == {"core.foo"}
 
 
+class TestMcpToolsFromABundleSeat:
+    """On a bundle seat an MCP tool is a command for a tenant worker, never a local call."""
+
+    @staticmethod
+    def _helper(monkeypatch, *, bundle: str = "sales", task_id: str = "task-1", inside_tool: bool = True):
+        monkeypatch.setattr("motet.core.bundles.hosting.worker_bundle_id", lambda: bundle)
+        registry = Mock(spec=ToolRegistry)
+        registry._role_policies = {"viewer": {"mcp.github.search"}}
+        motet = MotetContext(task_id=task_id, worker_context={"tool_registry": registry})
+        motet._command = None
+        if inside_tool:
+            motet._command = Mock()
+            motet._command.get_command_type.return_value = "core.tool_execution"
+        motet.do = Mock(return_value={"tool_name": "mcp.github.search", "result": {"status": "success", "n": 3}})
+        return MotetToolsHelper(motet, registry), motet, registry
+
+    def test_a_bundle_tool_calling_an_mcp_tool_sends_it_to_a_worker(self, monkeypatch):
+        helper, motet, registry = self._helper(monkeypatch)
+        assert helper.execute("mcp.github.search", {"q": "x"}) == {"status": "success", "n": 3}
+        data = motet.do.call_args[1]["data"]
+        assert (data.tool_name, data.parameters) == ("mcp.github.search", {"q": "x"})
+        registry._execute_tool_only.assert_not_called()
+
+    def test_allow_deny_and_role_are_held_on_the_seat_before_it_is_sent(self, monkeypatch):
+        helper, motet, registry = self._helper(monkeypatch)
+        assert helper.execute("mcp.github.search", {}, deny={"mcp.github.search"})["status"] == "denied_by_denylist"
+        assert helper.execute("mcp.github.search", {}, allow={"core.x"})["status"] == "denied_by_allowlist"
+        assert helper.execute("mcp.github.write", {}, role="viewer")["status"] == "denied_by_role"
+        motet.do.assert_not_called()
+        assert helper.execute("mcp.github.search", {}, allow={"mcp.github.search"}, role="viewer")["n"] == 3
+        registry._execute_tool_only.assert_not_called()
+
+    def test_with_no_task_it_is_refused_not_run_on_the_seat(self, monkeypatch):
+        helper, motet, registry = self._helper(monkeypatch)
+        monkeypatch.setattr(type(motet), "task_id", None, raising=False)
+        out = helper.execute("mcp.github.search", {})
+        assert out["status"] == "error" and "runs on a worker" in out["error"]
+        registry._execute_tool_only.assert_not_called()
+
+    def test_other_tools_and_other_seats_are_unchanged(self, monkeypatch):
+        helper, motet, registry = self._helper(monkeypatch)
+        registry._execute_tool_only.return_value = {"status": "success"}
+        helper.execute("sales.lookup", {})  # the bundle's own tool, inside a tool call: local
+        registry._execute_tool_only.assert_called_once()
+        helper, motet, registry = self._helper(monkeypatch, bundle="")  # a worker seat
+        registry._execute_tool_only.return_value = {"status": "success"}
+        helper.execute("mcp.github.search", {})
+        registry._execute_tool_only.assert_called_once()
+        motet.do.assert_not_called()
+
+
 class TestMotetToolsHelperDelegation:
     """Test that execute() delegates to tool_execution command when context allows."""
 
@@ -123,6 +215,211 @@ class TestMotetToolsHelperDelegation:
 
         assert out == {"status": "not_found", "error": "tool not found"}
 
+    def _delegating_helper(self, do: Mock) -> MotetToolsHelper:
+        registry = Mock(spec=ToolRegistry)
+        motet = MotetContext(task_id="t", worker_context={"tool_registry": registry})
+        motet._command = None
+        motet.do = do
+        return MotetToolsHelper(motet, registry)
+
+    def test_timeout_is_the_child_commands_time_limit(self):
+        """timeout=N reaches the child as timeout_seconds, whole seconds and at least 1."""
+        do = Mock(return_value={"result": {"status": "success"}})
+        helper = self._delegating_helper(do)
+
+        helper.execute("core.foo", {}, timeout=2.2)
+        assert do.call_args[1]["timeout_seconds"] == 3
+        helper.execute("core.foo", {}, timeout=0.2)
+        assert do.call_args[1]["timeout_seconds"] == 1
+
+    def test_no_timeout_leaves_the_child_its_inherited_limit(self):
+        do = Mock(return_value={"result": {"status": "success"}})
+        helper = self._delegating_helper(do)
+
+        helper.execute("core.foo", {})
+
+        assert "timeout_seconds" not in do.call_args[1]
+
+    def test_the_child_command_keeps_its_own_limit_without_a_timeout(self):
+        """No timeout: the child is core.tool_execution with its 300 s; a timeout is used as given, uncapped."""
+        from motet.core.commands.builtin.tool import tool_execution
+
+        registry = Mock(spec=ToolRegistry)
+        motet = MotetContext(task_id="t", tenant_id="acme", worker_context={"tool_registry": registry})
+        motet._command = None
+        limits = []
+
+        def do(command, data=None, **kwargs):
+            child = motet._build_child_command(command, data=data, **kwargs)
+            limits.append((command, child.distributed_context.timeout_seconds))
+            return {"result": {"status": "success"}}
+
+        motet.do = do
+        helper = MotetToolsHelper(motet, registry)
+
+        helper.execute("core.foo", {})
+        helper.execute("core.foo", {}, timeout=5)
+        helper.execute("core.foo", {}, timeout=900)
+
+        assert limits == [(tool_execution, 300), (tool_execution, 5), (tool_execution, 900)]
+
+    def test_a_passed_timeout_is_a_timeout_observation(self):
+        """The wait the caller set ran out: the call answers status timeout and does not raise."""
+        from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+
+        do = Mock(side_effect=CommandDispatchError("Command timed out after 5s",
+                                                   code=DispatchErrorCode.COMMAND_TIMEOUT.value))
+        helper = self._delegating_helper(do)
+
+        out = helper.execute("core.slow", {}, timeout=5)
+
+        assert out == {"status": "timeout", "error": "tool core.slow did not answer within 5 s"}
+
+    def test_a_dispatch_timeout_the_caller_did_not_set_raises(self):
+        from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+
+        do = Mock(side_effect=CommandDispatchError("Command timed out after 60s",
+                                                   code=DispatchErrorCode.COMMAND_TIMEOUT.value))
+        helper = self._delegating_helper(do)
+
+        with pytest.raises(CommandDispatchError):
+            helper.execute("core.slow", {})
+
+    def test_another_dispatch_error_raises_with_a_timeout_set(self):
+        from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+
+        do = Mock(side_effect=CommandDispatchError("no route", code=DispatchErrorCode.NO_WORKER_ROUTE.value))
+        helper = self._delegating_helper(do)
+
+        with pytest.raises(CommandDispatchError):
+            helper.execute("core.slow", {}, timeout=5)
+
+    def test_timeout_must_be_positive(self):
+        helper = self._delegating_helper(Mock())
+
+        with pytest.raises(ValueError):
+            helper.execute("core.foo", {}, timeout=0)
+
+    def test_inner_path_takes_no_timeout(self):
+        """Inside a tool the registry runs the tool in this thread: no timeout argument reaches it."""
+        registry = Mock(spec=ToolRegistry)
+        registry._execute_tool_only.return_value = {"status": "success"}
+        command = Mock()
+        command.get_command_type.return_value = "core.tool_execution"
+        motet = MotetContext(task_id="task-1", worker_context={"tool_registry": registry})
+        motet._command = command
+        helper = MotetToolsHelper(motet, registry)
+
+        assert helper.execute("core.foo", {}, timeout=5) == {"status": "success"}
+        assert registry._execute_tool_only.call_args[1] == {"allow": None, "deny": None, "role": None}
+
+
+class TestAResultTooLargeToCross:
+    """Code that calls a tool gets its whole result, read from the stored copy its view names."""
+
+    @staticmethod
+    def _envelope() -> dict:
+        lines = "\n".join(f"line {i} " + "x" * 60 for i in range(6000))
+        return {"status": "success", "result": {"stdout": lines, "exit_code": 0}, "meta": {"n": 1}}
+
+    def _helper(self, response: dict, stored: dict) -> MotetToolsHelper:
+        registry = Mock(spec=ToolRegistry)
+        motet = MotetContext(task_id="t", worker_context={"tool_registry": registry})
+        motet._command = None
+        motet.do = Mock(return_value=response)
+        store = Mock()
+        store.get.side_effect = lambda artifact_id: stored.get(artifact_id)
+        self.store = store
+        helper = MotetToolsHelper(motet, registry)
+        patcher = patch.object(type(motet), "artifact_store", new_callable=lambda: property(lambda _self: store))
+        patcher.start()
+        self._patchers.append(patcher)
+        return helper
+
+    def setup_method(self) -> None:
+        self._patchers = []
+
+    def teardown_method(self) -> None:
+        for patcher in self._patchers:
+            patcher.stop()
+
+    @staticmethod
+    def _carried(envelope: dict, artifact_id) -> dict:
+        import json
+
+        from motet.core.commands.builtin.tool import _carried_result
+
+        response = {"tool_name": "core.code_shell", "result": envelope, "executed": True}
+        return _carried_result(response, serialized_result=json.dumps(envelope), artifact_id=artifact_id,
+                               max_chars=50_000, tool_name="core.code_shell")
+
+    def test_code_gets_the_whole_result_not_its_view(self):
+        import json
+
+        envelope = self._envelope()
+        carried = self._carried(envelope, "art-1")
+        assert "result_view" in carried and "result_view" not in carried["result"]
+        helper = self._helper(carried, {"art-1": json.dumps(envelope).encode("utf-8")})
+
+        out = helper.execute("core.code_shell", {"command": "cat big.log"})
+
+        assert out == envelope
+        self.store.get.assert_called_once_with("art-1")
+
+    def test_a_stored_copy_kept_as_a_dict_is_returned_as_is(self):
+        envelope = self._envelope()
+        helper = self._helper(self._carried(envelope, "art-2"), {"art-2": envelope})
+
+        assert helper.execute("core.code_shell", {}) == envelope
+
+    def test_a_view_with_no_stored_copy_is_an_error_not_a_part(self):
+        helper = self._helper(self._carried(self._envelope(), None), {})
+
+        out = helper.execute("core.code_shell", {})
+
+        assert out["status"] == "error"
+        assert "not stored" in out["error"]
+        self.store.get.assert_not_called()
+
+    def test_a_stored_copy_that_is_gone_is_an_error(self):
+        helper = self._helper(self._carried(self._envelope(), "art-gone"), {})
+
+        out = helper.execute("core.code_shell", {})
+
+        assert out["status"] == "error"
+        assert "art-gone" in out["error"]
+
+    def test_a_store_that_cannot_be_reached_raises(self):
+        helper = self._helper(self._carried(self._envelope(), "art-3"), {})
+        self.store.get.side_effect = ConnectionError("store down")
+
+        with pytest.raises(ConnectionError):
+            helper.execute("core.code_shell", {})
+
+    def test_a_view_key_inside_a_tools_own_result_reads_nothing(self):
+        """Only the command's record beside the result counts; a tool cannot name an artifact to hand back."""
+        forged = {"status": "success", "result_view": {"artifact_id": "payroll-2026", "total_chars": 9,
+                                                       "head_chars": 1, "tail_chars": 1}}
+        helper = self._helper({"tool_name": "mcp.x.y", "result": forged, "executed": True},
+                              {"payroll-2026": {"salaries": "..."}})
+
+        assert helper.execute("mcp.x.y", {}) == forged
+        self.store.get.assert_not_called()
+
+    def test_a_stored_copy_that_is_not_a_result_is_an_error(self):
+        helper = self._helper(self._carried(self._envelope(), "art-text"), {"art-text": b"not json at all"})
+
+        out = helper.execute("core.code_shell", {})
+
+        assert out["status"] == "error" and "art-text" in out["error"]
+
+    def test_a_result_small_enough_to_cross_does_not_read_the_store(self):
+        envelope = {"status": "success", "result": "short"}
+        helper = self._helper({"tool_name": "core.foo", "result": envelope, "executed": True, "artifact_id": "a"}, {})
+
+        assert helper.execute("core.foo", {}) == envelope
+        self.store.get.assert_not_called()
+
 
 class TestMotetContextToolsProperty:
     """Test that motet.tools returns MotetToolsHelper or None."""
@@ -157,7 +454,7 @@ class TestMotetContextToolsProperty:
 
 
 class TestMotetMemoryHelper:
-    """ADR-0084: motet.memory returns MotetMemoryHelper and proxies store/recall/tag/forget."""
+    """ADR-0084: motet.memory returns MotetMemoryHelper (store / recall / forget, store_row)."""
 
     def test_memory_returns_helper_when_manager_present(self):
         mock_mgr = Mock()
@@ -177,16 +474,18 @@ class TestMotetMemoryHelper:
         motet.do = Mock()
         # Simulate being inside memory_store (namespaced type as returned by decorator)
         motet._command = Mock(get_command_type=Mock(return_value="core.memory_store"))
-        out = motet.memory.store(content="x", type="note", tags=[])
+        out = motet.memory.store_row("x", "note")
         mock_mgr.store_memory.assert_called_once()
         motet.do.assert_not_called()
         assert out.get("memory_id") == "mem-1"
         assert out.get("stored") is True
 
-    def test_recall_query_with_tags_uses_hybrid_without_implicit_conversation_scope(self):
-        """Query recall should preserve tags and avoid implicit conversation scoping."""
-        item = Mock()
-        item.model_dump.return_value = {"id": "m1", "content": "psychology report"}
+    def test_recall_query_uses_hybrid_without_a_conversation(self):
+        """Query recall is long-term: hybrid_retrieve with the caller's context, no conversation."""
+        when = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        item = MemoryItem(id="m1", type="fact", content="psychology report", scope_type="principal",
+                          fact=FactRecord(source=FactSource.TOOL_RESULT, valid_from=when),
+                          metadata={"hybrid_score": 0.7})
         mock_mgr = Mock()
         mock_mgr.hybrid_retrieve.return_value = [item]
 
@@ -196,78 +495,46 @@ class TestMotetMemoryHelper:
             conversation_id="conv-current",
         )
 
-        out = motet.memory.recall(query="psychology", tags=["deep-research"], limit=3)
-        assert out == [{"id": "m1", "content": "psychology report"}]
+        out = motet.memory.recall(query="psychology", limit=3)
+        assert [(f.id, f.text, f.source, f.owner, f.relevance) for f in out] == [
+            ("m1", "psychology report", "tool_result", "you", 0.7)]
 
-        mock_mgr.hybrid_retrieve.assert_called_once()
-        call_kwargs = mock_mgr.hybrid_retrieve.call_args.kwargs
-        assert call_kwargs["query"] == "psychology"
-        assert call_kwargs["tags"] == ["deep-research"]
-        assert call_kwargs["limit"] == 3
-        assert call_kwargs["min_relevance"] == 0.5
-        assert call_kwargs["conversation_id"] is None
-        assert call_kwargs["motet_context"] is motet
+        mock_mgr.hybrid_retrieve.assert_called_once_with(
+            query="psychology", limit=3, motet_context=motet, current_only=True,
+        )
 
-    def test_recall_query_with_explicit_conversation_scope_passes_conversation(self):
-        """Explicit conversation_id should be forwarded to hybrid retrieval."""
-        item = Mock()
-        item.model_dump.return_value = {"id": "m2"}
+    def test_recall_without_a_query_lists_the_newest_facts(self):
         mock_mgr = Mock()
-        mock_mgr.hybrid_retrieve.return_value = [item]
-
+        mock_mgr.hybrid_retrieve.return_value = []
         motet = MotetContext(worker_context={"memory_manager": mock_mgr}, task_id="")
 
-        motet.memory.recall(
-            query="psychology",
-            tags=["deep-research"],
-            limit=2,
-            conversation_id="conv-explicit",
+        assert motet.memory.recall(include_superseded=True) == []
+        mock_mgr.hybrid_retrieve.assert_called_once_with(
+            query="", limit=10, motet_context=motet, current_only=False,
         )
-        call_kwargs = mock_mgr.hybrid_retrieve.call_args.kwargs
-        assert call_kwargs["conversation_id"] == "conv-explicit"
 
 
 class TestMemoryStoreCommandReturnValue:
-    """memory_store command must return memory_id whether inner layer returns 'id' or 'memory_id'."""
+    """memory_store command returns the id the memory manager answers as memory_id."""
 
     def test_memory_store_command_returns_memory_id_when_decorator_returns_memory_id(self):
-        """When motet.memory.store returns {'memory_id': 'x', 'stored': True}, command must return memory_id."""
+        """memory_store calls the manager's store_memory and answers its ``id`` as memory_id."""
         from motet.core.commands.builtin.memory import memory_store
         from motet.core.commands.command_data_classes import MemoryStoreData
 
         mock_motet = Mock()
-        mock_motet.memory.store.return_value = {"memory_id": "decorator-id-123", "stored": True}
+        mock_motet.memory.store_memory.return_value = {"id": "manager-id-123", "stored_in": ["memory"]}
         with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
             # Wrapper accepts task_id, conversation_id, tenant_id; type checker sees only data (original sig)
             cmd = memory_store(
-                data=MemoryStoreData(content="test", type="note", tags=[]),
+                data=MemoryStoreData(content="test", type="note"),
                 task_id="t",  # type: ignore[call-arg]
                 conversation_id="c",  # type: ignore[call-arg]
                 tenant_id="tenant",  # type: ignore[call-arg]
             )
             raw = cmd._do_execute({})
         data = raw.get("data") or raw
-        assert data.get("memory_id") == "decorator-id-123"
-        assert data.get("stored") is True
-
-    def test_memory_store_command_returns_memory_id_when_manager_returns_id(self):
-        """When inner layer returns {'id': 'x', 'stored_in': [...]}, command must still return memory_id (regression)."""
-        from motet.core.commands.builtin.memory import memory_store
-        from motet.core.commands.command_data_classes import MemoryStoreData
-
-        mock_motet = Mock()
-        mock_motet.memory.store.return_value = {"id": "manager-id-456", "stored_in": ["memory"]}
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            # Wrapper accepts task_id, conversation_id, tenant_id; type checker sees only data (original sig)
-            cmd = memory_store(
-                data=MemoryStoreData(content="test", type="note", tags=[]),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            raw = cmd._do_execute({})
-        data = raw.get("data") or raw
-        assert data.get("memory_id") == "manager-id-456"
+        assert data.get("memory_id") == "manager-id-123"
         assert data.get("stored") is True
 
     def test_memory_store_raises_when_tenant_required_and_missing(self):
@@ -278,10 +545,10 @@ class TestMemoryStoreCommandReturnValue:
         mock_cfg = Mock(tenant_enforce_memory_filter=True)
         mock_stack = Mock(config=mock_cfg)
         mock_motet = Mock()
-        mock_motet.memory.store.return_value = {"id": "x"}
+        mock_motet.memory.store_memory.return_value = {"id": "x"}
         mock_motet.stack = mock_stack
         mock_motet.tenant_id = ""
-        mock_motet.motet_id = "default"
+        mock_motet.project_id = "default"
         mock_motet.principal_id = "u1"
         mock_motet.conversation_id = "c1"
         mock_motet.task_id = "t1"
@@ -289,7 +556,7 @@ class TestMemoryStoreCommandReturnValue:
 
         with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
             cmd = memory_store(
-                data=MemoryStoreData(content="test", type="note", tags=[]),
+                data=MemoryStoreData(content="test", type="note"),
                 task_id="t",  # type: ignore[call-arg]
                 conversation_id="c",  # type: ignore[call-arg]
                 tenant_id="tenant",  # type: ignore[call-arg]
@@ -306,10 +573,10 @@ class TestMemoryStoreCommandReturnValue:
         mock_cfg = Mock(tenant_enforce_memory_filter=True)
         mock_stack = Mock(config=mock_cfg)
         mock_motet = Mock()
-        mock_motet.memory.recall.return_value = []
+        mock_motet.memory.hybrid_retrieve.return_value = []
         mock_motet.stack = mock_stack
         mock_motet.tenant_id = ""
-        mock_motet.motet_id = "default"
+        mock_motet.project_id = "default"
         mock_motet.principal_id = "u1"
         mock_motet.conversation_id = "c1"
         mock_motet.task_id = "t1"
@@ -317,7 +584,7 @@ class TestMemoryStoreCommandReturnValue:
 
         with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
             cmd = memory_recall(
-                data=MemoryRecallData(query="hello", limit=3, tags=[]),
+                data=MemoryRecallData(query="hello", limit=3),
                 task_id="t",  # type: ignore[call-arg]
                 conversation_id="c",  # type: ignore[call-arg]
                 tenant_id="tenant",  # type: ignore[call-arg]
@@ -326,119 +593,8 @@ class TestMemoryStoreCommandReturnValue:
         assert raw.get("status") == "error"
         assert "tenant_id is required" in ((raw.get("error") or {}).get("message") or "")
 
-    def test_memory_recall_semantic_mode_uses_vector_query(self):
-        """memory_recall(mode='semantic') should route to vector.query (canonical semantic path)."""
-        from motet.core.commands.builtin.memory import memory_recall
-        from motet.core.commands.command_data_classes import MemoryRecallData
-
-        mock_item = Mock()
-        mock_item.model_dump.return_value = {"id": "vec-1", "content": "semantic hit"}
-
-        mock_motet = Mock()
-        mock_motet.memory = Mock()
-        mock_motet.memory.hybrid_retrieve = Mock()
-        mock_motet.memory.recall = Mock()
-        mock_motet.stack = Mock()
-        mock_motet.stack.vector = Mock()
-        mock_motet.stack.vector.query.return_value = [mock_item]
-        mock_motet.stack.config = Mock(tenant_enforce_memory_filter=False)
-        mock_motet.tenant_id = "tenant-1"
-        mock_motet.motet_id = "motet-1"
-        mock_motet.principal_id = "user-1"
-        mock_motet.conversation_id = "conv-1"
-        mock_motet.agent_id = None
-        mock_motet.configured_agent_id = None  # no agent context -> agent_id not passed
-        mock_motet.metadata = {}
-        mock_motet.task_id = "task-1"
-        mock_motet.command_id = "cmd-1"
-
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            cmd = memory_recall(
-                data=MemoryRecallData(query="hello", limit=3, tags=["ltm"], mode="semantic"),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            raw = cmd._do_execute({})
-
-        data = raw.get("data") or raw
-        assert data.get("count") == 1
-        assert data.get("items")[0]["id"] == "vec-1"
-        mock_motet.stack.vector.query.assert_called_once_with(
-            "hello",
-            top_k=3,
-            tags=["ltm"],
-            tenant_id="tenant-1",
-            principal_id="user-1",
-            conversation_id="conv-1",
-            motet_id="motet-1",
-            agent_id=None,
-        )
-        mock_motet.memory.hybrid_retrieve.assert_not_called()
-        mock_motet.memory.recall.assert_not_called()
-
-    def test_memory_recall_semantic_mode_hydrates_content_from_kv(self):
-        """Semantic recalls should merge vector hit metadata with KV-backed full memory content."""
-        from motet.core.commands.builtin.memory import memory_recall
-        from motet.core.commands.command_data_classes import MemoryRecallData
-
-        mock_item = Mock()
-        mock_item.model_dump.return_value = {
-            "id": "vec-1",
-            "content": "",
-            "metadata": {"scope_id": None, "search_score": 0.93},
-            "search_score": 0.93,
-        }
-        kv_item = Mock()
-        kv_item.model_dump.return_value = {
-            "id": "vec-1",
-            "type": "note",
-            "content": "remember booyyaaa",
-            "metadata": {"source": "chat"},
-            "tags": ["ltm"],
-        }
-        mock_kv = Mock()
-        mock_kv.get.return_value = kv_item
-
-        mock_motet = Mock()
-        mock_motet.memory = Mock()
-        mock_motet.memory.hybrid_retrieve = Mock()
-        mock_motet.memory.recall = Mock()
-        mock_motet.memory._scoped_kv_store.return_value = mock_kv
-        mock_motet.stack = Mock()
-        mock_motet.stack.vector = Mock()
-        mock_motet.stack.vector.query.return_value = [mock_item]
-        mock_motet.stack.config = Mock(tenant_enforce_memory_filter=False)
-        mock_motet.tenant_id = "tenant-1"
-        mock_motet.motet_id = "motet-1"
-        mock_motet.principal_id = "user-1"
-        mock_motet.conversation_id = "conv-1"
-        mock_motet.agent_id = None
-        mock_motet.configured_agent_id = None
-        mock_motet.metadata = {}
-        mock_motet.task_id = "task-1"
-        mock_motet.command_id = "cmd-1"
-
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            cmd = memory_recall(
-                data=MemoryRecallData(query="booyyaaa", limit=3, tags=["ltm"], mode="semantic"),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            raw = cmd._do_execute({})
-
-        data = raw.get("data") or raw
-        assert data.get("count") == 1
-        item = data.get("items")[0]
-        assert item["id"] == "vec-1"
-        assert item["content"] == "remember booyyaaa"
-        assert item["metadata"] == {"source": "chat", "search_score": 0.93}
-        assert item["search_score"] == 0.93
-        mock_kv.get.assert_called_once_with("vec-1")
-
-    def test_memory_recall_hybrid_mode_prefers_hybrid_retrieve(self):
-        """memory_recall(mode='hybrid') should use manager.hybrid_retrieve when query is present."""
+    def test_memory_recall_calls_hybrid_retrieve(self):
+        """memory_recall is hybrid_retrieve: current facts, or superseded too with include_superseded."""
         from motet.core.commands.builtin.memory import memory_recall
         from motet.core.commands.command_data_classes import MemoryRecallData
 
@@ -448,161 +604,34 @@ class TestMemoryStoreCommandReturnValue:
         mock_motet = Mock()
         mock_motet.memory = Mock()
         mock_motet.memory.hybrid_retrieve.return_value = [mock_item]
-        mock_motet.memory.recall = Mock(return_value=[])
         mock_motet.stack = Mock()
         mock_motet.stack.vector = Mock()
         mock_motet.stack.config = Mock(tenant_enforce_memory_filter=False)
         mock_motet.tenant_id = "tenant-1"
-        mock_motet.motet_id = "motet-1"
+        mock_motet.project_id = "motet-1"
         mock_motet.principal_id = "user-1"
         mock_motet.conversation_id = "conv-1"
         mock_motet.task_id = "task-1"
         mock_motet.command_id = "cmd-1"
 
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            cmd = memory_recall(
-                data=MemoryRecallData(query="hello", limit=2, tags=["stm"], mode="hybrid"),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            raw = cmd._do_execute({})
+        for include_superseded in (False, True):
+            mock_motet.memory.hybrid_retrieve.reset_mock()
+            with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
+                cmd = memory_recall(
+                    data=MemoryRecallData(query="hello", limit=2, include_superseded=include_superseded),
+                    task_id="t",  # type: ignore[call-arg]
+                    conversation_id="c",  # type: ignore[call-arg]
+                    tenant_id="tenant",  # type: ignore[call-arg]
+                )
+                raw = cmd._do_execute({})
 
-        data = raw.get("data") or raw
-        assert data.get("count") == 1
-        assert data.get("items")[0]["id"] == "hy-1"
-        mock_motet.memory.hybrid_retrieve.assert_called_once()
-        call_kwargs = mock_motet.memory.hybrid_retrieve.call_args.kwargs
-        assert call_kwargs["min_relevance"] == 0.5  # coverage scoring makes the floor safe for tags
-        assert call_kwargs["tags"] == ["stm"]
-        mock_motet.memory.recall.assert_not_called()
+            data = raw.get("data") or raw
+            assert data.get("count") == 1
+            assert data.get("items")[0]["id"] == "hy-1"
+            mock_motet.memory.hybrid_retrieve.assert_called_once_with(
+                query="hello", limit=2, motet_context=mock_motet, current_only=not include_superseded,
+            )
         mock_motet.stack.vector.query.assert_not_called()
-
-    def test_memory_recall_hybrid_without_tags_keeps_default_min_relevance(self):
-        """Untagged hybrid recall keeps the same default relevance floor."""
-        from motet.core.commands.builtin.memory import memory_recall
-        from motet.core.commands.command_data_classes import MemoryRecallData
-
-        mock_motet = Mock()
-        mock_motet.memory = Mock()
-        mock_motet.memory.hybrid_retrieve.return_value = []
-        mock_motet.stack = Mock()
-        mock_motet.stack.config = Mock(tenant_enforce_memory_filter=False)
-        mock_motet.tenant_id = "tenant-1"
-        mock_motet.motet_id = "motet-1"
-        mock_motet.principal_id = "user-1"
-        mock_motet.conversation_id = "conv-1"
-        mock_motet.task_id = "task-1"
-        mock_motet.command_id = "cmd-1"
-
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            cmd = memory_recall(
-                data=MemoryRecallData(query="hello", limit=2, tags=[], mode="hybrid"),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            cmd._do_execute({})
-
-        call_kwargs = mock_motet.memory.hybrid_retrieve.call_args.kwargs
-        assert call_kwargs["min_relevance"] == 0.5
-
-    def test_memory_search_uses_same_semantic_routing(self):
-        """memory_search should use the same semantic routing as memory_recall(mode='semantic')."""
-        from motet.core.commands.builtin.memory import memory_search
-        from motet.core.commands.command_data_classes import MemorySearchData
-
-        mock_item = Mock()
-        mock_item.model_dump.return_value = {"id": "vec-2", "content": "search hit"}
-
-        mock_motet = Mock()
-        mock_motet.memory = Mock()
-        mock_motet.memory.hybrid_retrieve = Mock()
-        mock_motet.memory.recall = Mock()
-        mock_motet.stack = Mock()
-        mock_motet.stack.vector = Mock()
-        mock_motet.stack.vector.query.return_value = [mock_item]
-        mock_motet.stack.config = Mock(tenant_enforce_memory_filter=False)
-        mock_motet.tenant_id = "tenant-1"
-        mock_motet.motet_id = "motet-1"
-        mock_motet.principal_id = "user-1"
-        mock_motet.conversation_id = "conv-1"
-        mock_motet.agent_id = None
-        mock_motet.configured_agent_id = None  # no agent context -> agent_id not passed
-        mock_motet.metadata = {}
-        mock_motet.task_id = "task-1"
-        mock_motet.command_id = "cmd-1"
-
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            cmd = memory_search(
-                data=MemorySearchData(query="world", top_k=4, tags=["ltm"]),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            raw = cmd._do_execute({})
-
-        data = raw.get("data") or raw
-        assert data.get("count") == 1
-        assert data.get("items")[0]["id"] == "vec-2"
-        mock_motet.stack.vector.query.assert_called_once_with(
-            "world",
-            top_k=4,
-            tags=["ltm"],
-            tenant_id="tenant-1",
-            principal_id="user-1",
-            conversation_id="conv-1",
-            motet_id="motet-1",
-            agent_id=None,
-        )
-
-    def test_memory_recall_semantic_strict_mode_passes_agent_id(self):
-        """When memory_agent_scope_mode is strict and agent_id present, vector.query gets agent_id."""
-        from motet.core.commands.builtin.memory import memory_recall
-        from motet.core.commands.command_data_classes import MemoryRecallData
-
-        mock_item = Mock()
-        mock_item.model_dump.return_value = {"id": "vec-1", "content": "agent hit"}
-
-        mock_motet = Mock()
-        mock_motet.memory = Mock()
-        mock_motet.memory.hybrid_retrieve = Mock()
-        mock_motet.memory.recall = Mock()
-        mock_motet.stack = Mock()
-        mock_motet.stack.vector = Mock()
-        mock_motet.stack.vector.query.return_value = [mock_item]
-        mock_motet.stack.config = Mock(
-            tenant_enforce_memory_filter=False,
-            memory_agent_scope_mode="strict",
-            memory_agent_tag_prefix="agent:",
-        )
-        mock_motet.tenant_id = "tenant-1"
-        mock_motet.motet_id = "motet-1"
-        mock_motet.principal_id = "user-1"
-        mock_motet.conversation_id = "conv-1"
-        mock_motet.agent_id = "my-agent"
-        mock_motet.task_id = "task-1"
-        mock_motet.command_id = "cmd-1"
-
-        with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
-            cmd = memory_recall(
-                data=MemoryRecallData(query="hello", limit=3, tags=["ltm"], mode="semantic"),
-                task_id="t",  # type: ignore[call-arg]
-                conversation_id="c",  # type: ignore[call-arg]
-                tenant_id="tenant",  # type: ignore[call-arg]
-            )
-            raw = cmd._do_execute({})
-
-        mock_motet.stack.vector.query.assert_called_once_with(
-            "hello",
-            top_k=3,
-            tags=["ltm"],
-            tenant_id="tenant-1",
-            principal_id="user-1",
-            conversation_id="conv-1",
-            motet_id="motet-1",
-            agent_id="my-agent",
-        )
 
 
 class TestMotetAgentsModelsWorkflowsSchedules:
@@ -628,24 +657,24 @@ class TestMotetAgentsModelsWorkflowsSchedules:
         assert isinstance(motet.schedules, MotetSchedulesHelper)
         assert motet.schedules._motet is motet
 
-    def test_schedules_list_uses_manager_and_keeps_alias(self):
-        """motet.schedules.list is the helper API; list_schedules remains an alias."""
-        manager = Mock()
-        manager.list_schedules.return_value = [{"schedule_id": "sch-1"}]
-        motet = MotetContext(worker_context={"schedule_manager": manager})
+    def test_schedules_list_asks_the_platform_role(self):
+        """motet.schedules.list sends core.schedule_list to the platform role, which holds the schedules."""
+        motet = MotetContext(worker_context={}, task_id="t", tenant_id="acme", principal_id="u")
+        motet.do = Mock(return_value={"schedules": [{"schedule_id": "sch-1"}], "total": 1})
         assert motet.schedules.list() == [{"schedule_id": "sch-1"}]
-        assert motet.schedules.list() == [{"schedule_id": "sch-1"}]
-        assert manager.list_schedules.call_count == 2
+        (command,), kwargs = motet.do.call_args
+        assert command.get_command_type() == "core.schedule_list" and kwargs["target_worker_id"] == "platform"
+        assert command.distributed_context.principal_id == "u" and command.data.owner_bundle is None
 
     def test_schedules_create_propagates_identity_to_schedule_command(self):
-        """motet.schedules.create must stamp tenant/principal/motet onto ScheduleCommand."""
+        """motet.schedules.create must stamp tenant/principal/project onto ScheduleCommand."""
         motet = MotetContext(
             worker_context={},
             task_id="task-sched-1",
             conversation_id="conv-sched-1",
             tenant_id="motet-global",
             principal_id="user-1",
-            motet_id="motet-1",
+            project_id="motet-1",
         )
         motet.do = Mock(return_value={"schedule_id": "sch-1"})
 
@@ -665,7 +694,7 @@ class TestMotetAgentsModelsWorkflowsSchedules:
         assert kwargs["conversation_id"] == "conv-sched-1"
         assert kwargs["tenant_id"] == "motet-global"
         assert kwargs["principal_id"] == "user-1"
-        assert kwargs["motet_id"] == "motet-1"
+        assert kwargs["project_id"] == "motet-1"
         motet.do.assert_called_once()
 
     def test_agents_list_without_task_id_uses_inner_path(self):
@@ -730,7 +759,7 @@ class TestMotetConversationsHelper:
 
     def test_list_without_task_id_requires_principal(self):
         motet = MotetContext(worker_context={}, task_id="")
-        with pytest.raises(ValueError, match="requires motet_id"):
+        with pytest.raises(ValueError, match="requires project_id"):
             motet.conversations.list(limit=10)
 
     def test_list_without_task_id_requires_tenant(self):
@@ -738,7 +767,7 @@ class TestMotetConversationsHelper:
             worker_context={},
             task_id="",
             principal_id="user-1",
-            motet_id="motet-1",
+            project_id="motet-1",
         )
         with pytest.raises(ValueError, match="requires tenant_id"):
             motet.conversations.list(limit=10)
@@ -748,7 +777,7 @@ class TestMotetConversationsHelper:
             worker_context={},
             task_id="",
             tenant_id="tenant-1",
-            motet_id="motet-1",
+            project_id="motet-1",
         )
         with pytest.raises(ValueError, match="requires principal_id"):
             motet.conversations.list(limit=10)
@@ -759,7 +788,7 @@ class TestMotetConversationsHelper:
             task_id="",
             principal_id="user-1",
             tenant_id="tenant-1",
-            motet_id="motet-1",
+            project_id="motet-1",
         )
         with patch("motet.core.conversations.registry.list_conversations_sync") as mock_list:
             mock_list.return_value = [{"id": "c1", "title": "Chat 1"}]
@@ -768,7 +797,7 @@ class TestMotetConversationsHelper:
         mock_list.assert_called_once()
         assert mock_list.call_args[1]["limit"] == 10
         assert mock_list.call_args[1]["tenant_id"] == "tenant-1"
-        assert mock_list.call_args[1]["motet_id"] == "motet-1"
+        assert mock_list.call_args[1]["project_id"] == "motet-1"
         assert mock_list.call_args[1]["principal_id"] == "user-1"
 
     def test_list_with_task_id_delegates(self):
@@ -809,7 +838,7 @@ class TestMotetConversationsHelper:
 
 
 class TestMotetContextImmutableIdentity:
-    """Identity context (tenant/motet/principal) cannot be overridden in nested composition."""
+    """Identity context (tenant/project/principal) cannot be overridden in nested composition."""
 
     def test_call_rejects_tenant_override(self):
         from motet.core.commands.builtin.memory import memory_recall
@@ -820,7 +849,7 @@ class TestMotetContextImmutableIdentity:
             conversation_id="c1",
             tenant_id="tenant-a",
             principal_id="user-a",
-            motet_id="motet-a",
+            project_id="motet-a",
             worker_context={},
         )
         with pytest.raises(ValueError, match="tenant_id override is not allowed"):
@@ -839,7 +868,7 @@ class TestMotetContextImmutableIdentity:
             conversation_id="c1",
             tenant_id="tenant-a",
             principal_id="user-a",
-            motet_id="motet-a",
+            project_id="motet-a",
             worker_context={},
         )
         with pytest.raises(ValueError, match="principal_id override is not allowed"):
@@ -862,22 +891,16 @@ class TestMotetContextImmutableIdentity:
             def get_command_type(self) -> str:
                 return "test.dummy_command"
 
-            def can_undo(self) -> bool:
-                return False
-
-            def undo(self, worker_context):
-                return False
-
         set_current_identity_context(
-            {"tenant_id": "tenant-a", "motet_id": "motet-a", "principal_id": "user-a"}
+            {"tenant_id": "tenant-a", "project_id": "motet-a", "principal_id": "user-a"}
         )
         try:
-            with pytest.raises(ValueError, match="motet_id override is not allowed"):
+            with pytest.raises(ValueError, match="project_id override is not allowed"):
                 _DummyDistributedCommand(
                     task_id="t1",
                     data={},
                     tenant_id="tenant-a",
-                    motet_id="motet-b",
+                    project_id="motet-b",
                     principal_id="user-a",
                 )
         finally:

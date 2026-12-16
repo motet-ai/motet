@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-16
 
 Description:
     Event observer system for the Motet distributed framework.
@@ -27,6 +27,8 @@ Usage:
             pass
 
 Notes:
+    - ``Event`` carries ``event_id`` and ``provenance`` (publisher, command,
+      principal, tenant, depth) as the runtime stamped them
     - Provides observer pattern for event handling
     - Includes comprehensive event filtering
     - Supports priority-based event processing
@@ -41,14 +43,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Set, Optional, Callable
 from collections import defaultdict, deque
-from types import SimpleNamespace
 
 import structlog
-from ..security.system_principals import (
-    SYSTEM_PRINCIPAL_SCHEDULER,
-    SYSTEM_TENANT_ID,
-    SYSTEM_MOTET_ID,
-)
 
 logger = structlog.get_logger(__name__)
 
@@ -65,6 +61,8 @@ class Event(BaseModel):
     event_type: str
     source: str
     data: Dict[str, Any] = Field(default_factory=dict)
+    event_id: Optional[str] = None
+    provenance: Dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=datetime.utcnow)
     priority: EventPriority = EventPriority.NORMAL
     correlation_id: Optional[str] = None
@@ -81,7 +79,9 @@ class Event(BaseModel):
             priority=EventPriority(event_dict.get("priority", EventPriority.NORMAL.value)),
             correlation_id=event_dict.get("correlation_id"),
             tags=event_dict.get("tags", []),
-            metadata=event_dict.get("metadata", {})
+            metadata=event_dict.get("metadata", {}),
+            event_id=event_dict.get("event_id"),
+            provenance=event_dict.get("provenance") if isinstance(event_dict.get("provenance"), dict) else {},
         )
     
     def to_dict(self) -> Dict[str, Any]:
@@ -94,7 +94,9 @@ class Event(BaseModel):
             "priority": self.priority.value,
             "correlation_id": self.correlation_id,
             "tags": self.tags,
-            "metadata": self.metadata
+            "metadata": self.metadata,
+            "event_id": self.event_id,
+            "provenance": self.provenance,
         }
     
     def matches_filter(self, event_filter: 'EventFilter') -> bool:
@@ -195,159 +197,6 @@ class Observer(ABC):
         }
 
 
-class MemoryModuleObserver(Observer):
-    """Observer that reacts to memory-related events"""
-    
-    def __init__(self, memory_manager=None):
-        super().__init__("memory_module_observer")
-        self.memory_manager = memory_manager
-        self.stored_items = 0
-        self.consolidations = 0
-        self.cleanups = 0
-
-    def _system_memory_context(self) -> Any:
-        """Explicit system identity for observer-driven memory operations."""
-        return SimpleNamespace(
-            principal_id=SYSTEM_PRINCIPAL_SCHEDULER,
-            tenant_id=SYSTEM_TENANT_ID,
-            motet_id=SYSTEM_MOTET_ID,
-            conversation_id=None,
-        )
-    
-    def on_event(self, event: Event) -> None:
-        """Handle memory-related events"""
-        if not self.memory_manager:
-            return
-        
-        if event.event_type == "task_completed":
-            self._handle_task_completion(event)
-        elif event.event_type == "user_feedback_received":
-            self._handle_user_feedback(event)
-        elif event.event_type == "conversation_ended":
-            self._handle_conversation_end(event)
-        elif event.event_type == "memory_cleanup_needed":
-            self._handle_memory_cleanup(event)
-    
-    def _handle_task_completion(self, event: Event):
-        """Store successful task results in long-term memory"""
-        try:
-            mm = self.memory_manager
-            if mm is None:
-                return
-
-            task_id = event.data.get("task_id")
-            result = event.data.get("result")
-            execution_time = event.data.get("execution_time")
-            
-            if task_id and result:
-                if hasattr(mm, 'store_memory'):
-                    mm.store_memory(
-                        content=f"Task {task_id} completed successfully: {str(result)[:500]}",
-                        type="task_result",
-                        tags=["task_completion", f"task:{task_id}"],
-                        metadata={
-                            "task_id": task_id,
-                            "execution_time": execution_time,
-                            "success": True
-                        },
-                        long_term=True,
-                        motet_context=self._system_memory_context(),
-                    )
-                    self.stored_items += 1
-        except Exception as e:
-            self._handle_error(event, e)
-    
-    def _handle_user_feedback(self, event: Event):
-        """Store user feedback for learning"""
-        try:
-            mm = self.memory_manager
-            if mm is None:
-                return
-
-            feedback = event.data.get("feedback")
-            task_id = event.data.get("task_id")
-            
-            if feedback and task_id and hasattr(mm, 'store_memory'):
-                mm.store_memory(
-                    content=f"User feedback for task {task_id}: {feedback}",
-                    type="user_feedback",
-                    tags=["feedback", f"task:{task_id}"],
-                    metadata={
-                        "task_id": task_id,
-                        "feedback_type": event.data.get("feedback_type", "general")
-                    },
-                    long_term=True,
-                    motet_context=self._system_memory_context(),
-                )
-                self.stored_items += 1
-        except Exception as e:
-            self._handle_error(event, e)
-    
-    def _handle_conversation_end(self, event: Event):
-        """Consolidate conversation memories"""
-        try:
-            mm = self.memory_manager
-            if mm is None:
-                return
-
-            conversation_id = event.data.get("conversation_id")
-            
-            if conversation_id and hasattr(mm, 'consolidate_memories'):
-                # Use existing consolidate_memories method with conversation-specific tags
-                mm.consolidate_memories(
-                    memory_ids=[],  # Empty list means consolidate all memories
-                    strategy="conversation_summary"
-                )
-                self.consolidations += 1
-        except Exception as e:
-            self._handle_error(event, e)
-    
-    def _handle_memory_cleanup(self, event: Event):
-        """Perform memory cleanup"""
-        try:
-            mm = self.memory_manager
-            if mm is None:
-                return
-
-            # Since cleanup_old_memories doesn't exist, we'll implement a simple cleanup
-            # by recalling old memories and potentially removing them
-            if hasattr(mm, 'recall'):
-                # Get old memories that might need cleanup
-                old_memories = mm.recall(
-                    tags=["old", "cleanup"],
-                    limit=100,
-                    motet_context=self._system_memory_context(),
-                )
-                # For now, just log the cleanup attempt
-                # In a real implementation, you might want to delete or archive these memories
-                logger.debug("memory_cleanup_scan", old_memories_found=len(old_memories))
-                self.cleanups += 1
-        except Exception as e:
-            self._handle_error(event, e)
-    
-    def get_event_filter(self) -> EventFilter:
-        """Return event filter for memory-related events"""
-        return EventFilter(
-            event_types={
-                "task_completed",
-                "user_feedback_received", 
-                "conversation_ended",
-                "memory_cleanup_needed"
-            },
-            min_priority=EventPriority.LOW
-        )
-    
-    def get_stats(self) -> Dict[str, Any]:
-        """Get memory observer statistics"""
-        base_stats = super().get_stats()
-        base_stats.update({
-            "stored_items": self.stored_items,
-            "consolidations": self.consolidations,
-            "cleanups": self.cleanups
-        })
-        return base_stats
-
-
 class PerformanceObserver(Observer):
     """Observer that tracks system performance metrics"""
     
@@ -431,26 +280,6 @@ class PerformanceObserver(Observer):
         return base_stats
 
 
-class FunctionObserver(Observer):
-    """Wrapper to convert function-based observers to class-based observers"""
-    
-    def __init__(self, name: str, func: Callable[[Dict[str, Any]], None]):
-        super().__init__(name)
-        self.func = func
-    
-    def on_event(self, event: Event) -> None:
-        """Convert Event object to dict and call the function"""
-        try:
-            # Call function with dict representation for backward compatibility
-            self.func(event.to_dict())
-        except Exception as e:
-            self._handle_error(event, e)
-    
-    def get_event_filter(self) -> EventFilter:
-        """Allow all events for function-based observers"""
-        return EventFilter()  # Empty filter matches all events
-
-
 # ============================================================================
 # DISTRIBUTED OBSERVERS
 # ============================================================================
@@ -462,10 +291,6 @@ class WorkerStats(BaseModel):
     total_commands: int = 0
     successful_commands: int = 0
     failed_commands: int = 0
-    active_commands: int = 0
-    avg_execution_time_ms: float = 0.0
-    capabilities: Set[str] = Field(default_factory=set)
-    load_factor: float = 0.0  # 0.0 = idle, 1.0 = fully loaded
     
     @property
     def success_rate(self) -> float:
@@ -484,13 +309,12 @@ class WorkerStats(BaseModel):
 
 class WorkerObserver(Observer):
     """
-    Observer for monitoring worker health, load, and performance in distributed architecture.
+    Observer for monitoring worker health in distributed architecture.
     
     Tracks:
     - Worker registration/deregistration
     - Command execution success/failure rates
-    - Worker load and performance metrics
-    - Worker capability utilization
+    - The set of unhealthy workers
     """
     
     def __init__(self):
@@ -498,12 +322,6 @@ class WorkerObserver(Observer):
         
         # Worker tracking
         self.workers: Dict[str, WorkerStats] = {}
-        self.worker_history: deque = deque(maxlen=1000)  # Recent worker events
-        
-        # Performance tracking
-        self.total_distributed_commands = 0
-        self.total_execution_time_ms = 0.0
-        self.command_distribution: Dict[str, int] = defaultdict(int)  # command_type -> count
         
         # Health monitoring
         self.unhealthy_workers: Set[str] = set()
@@ -517,7 +335,6 @@ class WorkerObserver(Observer):
                 "worker_registered", 
                 "worker_deregistered",
                 "worker_health_check",
-                "task_state_changed"
             },
             sources={"distributed_orchestrator", "taskiq_worker", "command_invoker"},
             min_priority=EventPriority.LOW,
@@ -538,9 +355,6 @@ class WorkerObserver(Observer):
             
         elif event.event_type == "worker_health_check":
             self._handle_worker_health_check(event)
-            
-        elif event.event_type == "task_state_changed":
-            self._handle_task_state_changed(event)
     
     def _handle_command_executed(self, event: Event) -> None:
         """Track command execution statistics."""
@@ -548,14 +362,7 @@ class WorkerObserver(Observer):
         
         # Extract worker information
         worker_id = data.get("worker_id", "unknown")
-        command_type = data.get("command_type", "unknown")
         status = data.get("status", "unknown")
-        execution_time_ms = data.get("execution_time_ms", 0.0)
-        
-        # Update global stats
-        self.total_distributed_commands += 1
-        self.total_execution_time_ms += execution_time_ms
-        self.command_distribution[command_type] += 1
         
         # Update or create worker stats
         if worker_id not in self.workers:
@@ -573,27 +380,6 @@ class WorkerObserver(Observer):
         else:
             worker.failed_commands += 1
         
-        # Update average execution time (rolling average)
-        if worker.total_commands == 1:
-            worker.avg_execution_time_ms = execution_time_ms
-        else:
-            # Exponential moving average with alpha=0.1
-            alpha = 0.1
-            worker.avg_execution_time_ms = (
-                alpha * execution_time_ms + 
-                (1 - alpha) * worker.avg_execution_time_ms
-            )
-        
-        # Add to history
-        self.worker_history.append({
-            "timestamp": datetime.utcnow().isoformat(),
-            "event_type": "command_executed",
-            "worker_id": worker_id,
-            "command_type": command_type,
-            "status": status,
-            "execution_time_ms": execution_time_ms
-        })
-        
         # Check worker health
         self._check_worker_health(worker_id)
     
@@ -601,29 +387,17 @@ class WorkerObserver(Observer):
         """Handle worker registration."""
         data = event.data
         worker_id = data.get("worker_id", "unknown")
-        capabilities = set(data.get("capabilities", []))
         
         if worker_id not in self.workers:
             self.workers[worker_id] = WorkerStats(
                 worker_id=worker_id,
                 last_seen=datetime.utcnow(),
-                capabilities=capabilities
             )
         else:
-            # Update existing worker
-            worker = self.workers[worker_id]
-            worker.last_seen = datetime.utcnow()
-            worker.capabilities.update(capabilities)
+            self.workers[worker_id].last_seen = datetime.utcnow()
         
         # Remove from unhealthy set if present
         self.unhealthy_workers.discard(worker_id)
-        
-        self.worker_history.append({
-            "timestamp": datetime.utcnow().isoformat(),
-            "event_type": "worker_registered",
-            "worker_id": worker_id,
-            "capabilities": list(capabilities)
-        })
     
     def _handle_worker_deregistered(self, event: Event) -> None:
         """Handle worker deregistration."""
@@ -632,12 +406,6 @@ class WorkerObserver(Observer):
         
         # Mark as unhealthy
         self.unhealthy_workers.add(worker_id)
-        
-        self.worker_history.append({
-            "timestamp": datetime.utcnow().isoformat(),
-            "event_type": "worker_deregistered", 
-            "worker_id": worker_id
-        })
     
     def _handle_worker_health_check(self, event: Event) -> None:
         """Handle periodic worker health checks."""
@@ -651,27 +419,6 @@ class WorkerObserver(Observer):
                 self.unhealthy_workers.discard(worker_id)
         
         self.last_health_check = current_time
-    
-    def _handle_task_state_changed(self, event: Event) -> None:
-        """Handle task state changes to track active commands per worker."""
-        data = event.data
-        worker_id = data.get("worker_id")
-        new_state = data.get("new_state")
-        
-        if not worker_id or worker_id not in self.workers:
-            return
-        
-        worker = self.workers[worker_id]
-        
-        # Track active commands based on state
-        if new_state in ["thinking", "responding"]:
-            worker.active_commands += 1
-        elif new_state in ["completed", "failed"]:
-            worker.active_commands = max(0, worker.active_commands - 1)
-        
-        # Update load factor (simple heuristic: active_commands / max_concurrent)
-        max_concurrent = 10  # Could be configurable
-        worker.load_factor = min(1.0, worker.active_commands / max_concurrent)
     
     def _check_worker_health(self, worker_id: str) -> None:
         """Check health of a specific worker."""
@@ -688,39 +435,9 @@ class WorkerObserver(Observer):
             self.unhealthy_workers.discard(worker_id)
             # Could emit recovery event here
     
-    def get_worker_stats(self) -> Dict[str, Any]:
-        """Get comprehensive worker statistics."""
-        return {
-            "total_workers": len(self.workers),
-            "healthy_workers": len([w for w in self.workers.values() if w.is_healthy]),
-            "unhealthy_workers": len(self.unhealthy_workers),
-            "total_distributed_commands": self.total_distributed_commands,
-            "avg_execution_time_ms": (
-                self.total_execution_time_ms / max(1, self.total_distributed_commands)
-            ),
-            "command_distribution": dict(self.command_distribution),
-            "workers": {
-                worker_id: {
-                    "last_seen": worker.last_seen.isoformat(),
-                    "total_commands": worker.total_commands,
-                    "success_rate": worker.success_rate,
-                    "active_commands": worker.active_commands,
-                    "avg_execution_time_ms": worker.avg_execution_time_ms,
-                    "capabilities": list(worker.capabilities),
-                    "load_factor": worker.load_factor,
-                    "is_healthy": worker.is_healthy
-                }
-                for worker_id, worker in self.workers.items()
-            }
-        }
-    
     def get_unhealthy_workers(self) -> List[str]:
         """Get list of unhealthy worker IDs."""
         return list(self.unhealthy_workers)
-    
-    def get_worker_history(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get recent worker event history."""
-        return list(self.worker_history)[-limit:]
 
 
 class CommandRoutingObserver(Observer):
@@ -741,7 +458,7 @@ class CommandRoutingObserver(Observer):
         self.routing_decisions: deque = deque(maxlen=1000)
         self.strategy_usage: Dict[str, int] = defaultdict(int)
         self.worker_selection_count: Dict[str, int] = defaultdict(int)
-        self.capability_routing: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.component_routing: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
         
         # Performance tracking
         self.total_routing_time_ms = 0.0
@@ -783,7 +500,7 @@ class CommandRoutingObserver(Observer):
         routing_time_ms = data.get("routing_time_ms", 0.0)
         selected_worker = data.get("selected_worker")
         command_type = data.get("command_type")
-        required_capabilities = data.get("required_capabilities", [])
+        component = data.get("component")
         
         # Update global stats
         self.total_routing_decisions += 1
@@ -792,17 +509,16 @@ class CommandRoutingObserver(Observer):
         if selected_worker:
             self.worker_selection_count[selected_worker] += 1
         
-        # Track capability-based routing
-        for capability in required_capabilities:
-            if selected_worker:
-                self.capability_routing[capability][selected_worker] += 1
+        # Track where each component's work went
+        if component and selected_worker:
+            self.component_routing[component][selected_worker] += 1
         
         # Add to routing history
         self.routing_decisions.append({
             "timestamp": datetime.utcnow().isoformat(),
             "command_type": command_type,
             "selected_worker": selected_worker,
-            "required_capabilities": required_capabilities,
+            "component": component,
             "routing_time_ms": routing_time_ms
         })
     
@@ -831,9 +547,9 @@ class CommandRoutingObserver(Observer):
             ),
             "strategy_usage": dict(self.strategy_usage),
             "worker_selection_distribution": dict(self.worker_selection_count),
-            "capability_routing_patterns": {
-                capability: dict(workers) 
-                for capability, workers in self.capability_routing.items()
+            "component_routing_patterns": {
+                component: dict(workers)
+                for component, workers in self.component_routing.items()
             }
         }
 
@@ -980,8 +696,7 @@ class DistributedExecutionObserver(Observer):
 class StreamingObserver(Observer):
     """Observer that can stream events to synchronous generators in real-time
     
-    Pool-aware for gevent/eventlet compatibility (ADR-0033).
-    Uses WorkerLock and WorkerEvent for safe cross-pool operation.
+    Uses WorkerLock and WorkerEvent so it works on every worker pool type.
     """
     
     def __init__(
@@ -1044,10 +759,6 @@ class StreamingObserver(Observer):
             # Signal that a new event is available
             self._new_event.set()
             logger.debug("streaming_observer_event_queued", event_type=event.event_type, task_id=self.task_id)
-    
-    def notify(self, event: Event) -> None:
-        """Compatibility method for deliver_event task"""
-        self.on_event(event)
     
     def _convert_to_streaming_format(self, event: Event) -> Optional[Dict[str, Any]]:
         """Convert Event to streaming format expected by orchestrator"""
@@ -1155,9 +866,7 @@ __all__ = [
     "EventFilter", 
     "EventPriority",
     "Observer",
-    "MemoryModuleObserver",
     "PerformanceObserver",
-    "FunctionObserver",
     # Distributed observers
     "WorkerObserver",
     "CommandRoutingObserver", 

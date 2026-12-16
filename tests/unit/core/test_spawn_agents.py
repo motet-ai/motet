@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-12-06
 
 Description:
     Unit coverage for ``core.spawn_agents``, the parallel sub-agent fan-out.
@@ -38,6 +38,8 @@ from motet.core.agents.registry import CORE_SUBAGENT_ID, get_agent_registry
 from motet.core.tools.builtin.spawn_agents import (
     MAX_FANOUT_WIDTH,
     TOOL_NAME,
+    SpawnTask,
+    _thinking_ms,
     _thinking_text,
     _tool_summaries,
     run_spawn_agents,
@@ -51,7 +53,7 @@ def _core_subagent():
     return cfg
 
 DISCOVERY_FILTER: Dict[str, Any] = {
-    "exclude_tools": ["core.host_exec"],
+    "exclude_tools": ["core.device_shell"],
     "exclude_workflows": None,
     "no_workflows": False,
     "required_tools": ["core.web_search"],
@@ -71,7 +73,7 @@ class _FakeMotet:
         self.conversation_id = None
         self.tenant_id = "t1"
         self.principal_id = "p1"
-        self.motet_id = "default"
+        self.project_id = "default"
         self.command_id = "cmd-1"
         self.joined: List[Any] = []
         self.join_kwargs: Dict[str, Any] = {}
@@ -89,7 +91,11 @@ class _FakeMotet:
 
 
 def _run(motet: _FakeMotet, tasks: List[Any]) -> Dict[str, Any]:
+    # The tool reads its context; the child commands it runs read the parent's.
     with patch(
+        "motet.core.tools.builtin.spawn_agents.get_motet_context_optional",
+        return_value=motet,
+    ), patch(
         "motet.core.commands.decorator.get_motet_context",
         return_value=motet,
     ):
@@ -163,7 +169,7 @@ def test_children_inherit_the_parents_exclusions():
     _run(motet, ["a", "b"])
 
     excluded = _agent_payloads(motet)[0].tool_filter_metadata["exclude_tools"]
-    assert "core.host_exec" in excluded
+    assert "core.device_shell" in excluded
 
 
 def test_children_get_no_handback_tools():
@@ -290,6 +296,13 @@ def test_thinking_text_peels_nested_loop_payload() -> None:
     assert _thinking_text({"data": {"thinking_text": "why two capitals"}}) == "why two capitals"
     assert _thinking_text({"result": {"reasoning_content": "look it up"}}) == "look it up"
     assert _thinking_text({"final_response": "Austin"}) == ""
+
+
+def test_thinking_ms_peels_nested_loop_payload() -> None:
+    assert _thinking_ms({"thinking_text": "t", "thinking_ms": 1800}) == 1800
+    assert _thinking_ms({"data": {"thinking_ms": 900}}) == 900
+    assert _thinking_ms({"thinking_ms": 0}) is None
+    assert _thinking_ms({"final_response": "Austin"}) is None
 
 
 def test_tool_summaries_peels_nested_loop_payload() -> None:
@@ -565,9 +578,8 @@ def test_sibling_system_prompts_are_identical_so_the_prefix_stays_cacheable():
     cfg = _core_subagent()
     assert texts[0] == texts[1] == cfg.system_prompt
     assert f"{cfg.max_iterations} tool rounds" in texts[0]
-    assert f"{cfg.max_tools} tool calls" in texts[0]
-    seconds = int(cfg.metadata["max_tool_time_ms"]) // 1000
-    assert f"{seconds} seconds of tool time" in texts[0]
+    assert "tool calls" not in texts[0]
+    assert "same workspace" in texts[0]
     assert "core.web_search" not in texts[0]
     assert "core.http_get_browser" not in texts[0]
     assert "http_get_browser" not in texts[0]
@@ -575,18 +587,20 @@ def test_sibling_system_prompts_are_identical_so_the_prefix_stays_cacheable():
     assert "core.http_get_browser" in payloads[1].tool_filter_metadata["required_tools"]
 
 
-def test_sub_agents_get_tighter_spend_rails_than_the_parent_defaults():
-    """Eight children inheriting the parent $0.75 ceiling would be a $6 fan-out."""
+def test_sub_agents_get_the_default_agents_limits():
+    """A child can code: default rounds, the stack's cost and token rails, no tool-time rail."""
+    from motet.core.constants import AGENT_MAX_ITERATIONS
+
     cfg = _core_subagent()
     motet = _FakeMotet()
     _run(motet, ["a", "b"])
 
+    assert cfg.max_iterations == AGENT_MAX_ITERATIONS
     for payload in _agent_payloads(motet):
-        assert payload.max_iterations == cfg.max_iterations
-        assert payload.max_cost_usd == cfg.max_cost_usd
-        assert payload.max_prompt_tokens == cfg.max_prompt_tokens
-        assert payload.max_tool_time_ms == cfg.metadata["max_tool_time_ms"]
-        assert cfg.max_cost_usd is not None and cfg.max_cost_usd < 0.75
+        assert payload.max_iterations == AGENT_MAX_ITERATIONS
+        assert payload.max_cost_usd is None  # the stack's MOTET_AGENT_MAX_COST_USD
+        assert payload.max_prompt_tokens is None  # the stack's MOTET_AGENT_MAX_PROMPT_TOKENS
+        assert not payload.max_tool_time_ms
 
 
 def test_spawn_rails_follow_the_registered_subagent():
@@ -846,6 +860,45 @@ def test_declared_tools_are_the_childs_catalog():
     assert second.tool_filter_metadata["required_tools"] == ["core.http_get_browser"]
 
 
+def test_a_child_caged_to_a_skill_tool_is_still_offered_it():
+    """Observed live: children caged to core.skill_file_read ran with no tools.
+
+    The child command's metadata was empty, so the skill gate found no turn
+    skill list and emptied the cage; each child narrated a plan and stopped.
+    The child command now carries the turn's skill keys, and the gate keeps
+    the tool.
+    """
+    from motet.core.skills.turn_skills import offered_skill_tools
+
+    skills = {"turn_skill_ids": ["acme.pptx"], "active_skill_ids": ["acme.pptx"]}
+    motet = _FakeMotet(metadata={"tool_filter_metadata": dict(DISCOVERY_FILTER), **skills})
+    # A conversation makes each child an agent_loop instance on its own
+    # conversation, the path a live turn takes.
+    motet.conversation_id = "conv-1"
+    with patch(
+        "motet.core.tools.builtin.spawn_agents.resolve_child_tool_schemas",
+        side_effect=_echo_schemas,
+    ), patch(
+        "motet.core.conversations.lineage.record_conversation_lineage_sync",
+        return_value="conv-1",
+    ):
+        _run(
+            motet,
+            [
+                {"instruction": "review slides 1-4", "tools": ["core__skill_file_read"]},
+                {"instruction": "review slides 5-8", "tools": ["core__skill_file_read"]},
+            ],
+        )
+
+    assert len(motet.joined) == 2
+    for child in motet.joined:
+        command_metadata = child.distributed_context.metadata
+        assert command_metadata["turn_skill_ids"] == ["acme.pptx"]
+        assert command_metadata["active_skill_ids"] == ["acme.pptx"]
+        offered = offered_skill_tools(child.data.tools, command_metadata)
+        assert [schema["name"] for schema in offered or []] == ["core.skill_file_read"]
+
+
 def test_discover_opt_in_keeps_declared_tools_off_the_cage():
     """discover=true is how we test catalog search without making it the default."""
     motet = _FakeMotet()
@@ -921,15 +974,15 @@ def test_declared_tools_cannot_smuggle_past_the_parents_exclusions():
     _run(
         motet,
         [
-            {"instruction": "a", "tools": ["core.host_exec", TOOL_NAME, "core.file_read"]},
+            {"instruction": "a", "tools": ["core.device_shell", TOOL_NAME, "core.device_file_read"]},
             {"instruction": "b", "tools": []},
         ],
     )
 
     child = _agent_payloads(motet)[0].tool_filter_metadata
-    assert "core.host_exec" not in child["required_tools"]
+    assert "core.device_shell" not in child["required_tools"]
     assert TOOL_NAME not in child["required_tools"]
-    assert "core.file_read" in child["required_tools"]
+    assert "core.device_file_read" in child["required_tools"]
 
 
 def test_always_sticky_meta_tools_are_not_pinned():
@@ -1147,13 +1200,13 @@ def test_child_snapshot_cache_is_returned_for_the_parent_to_inherit():
                         "stored_at": 1.0,
                         "artifact_id": "child-browser-art",
                     },
-                    "core.file_read:ffff": {
-                        "tool_name": "core.file_read",
+                    "core.device_file_read:ffff": {
+                        "tool_name": "core.device_file_read",
                         "cache_control": {"same_turn": True, "no_store": False},
                         "stored_at": 1.0,
                     },
                 },
-                "executed_signatures": [sig, "core.file_read:ffff"],
+                "executed_signatures": [sig, "core.device_file_read:ffff"],
             },
             {"final_response": "cloud sql", "stop_reason": "stop", "tool_results": []},
         ]
@@ -1161,8 +1214,55 @@ def test_child_snapshot_cache_is_returned_for_the_parent_to_inherit():
     result = _run(motet, ["a", "b"])
     meta = result["meta"]
     assert sig in meta["snapshot_signatures"]
-    assert "core.file_read:ffff" not in meta["snapshot_signatures"]
+    assert "core.device_file_read:ffff" not in meta["snapshot_signatures"]
     assert sig in meta["snapshot_cache"]
     assert meta["snapshot_cache"][sig]["tool_name"] == "core.http_get_browser"
     assert meta["snapshot_cache"][sig]["inherited_from"] == "spawn"
     assert meta["snapshot_cache"][sig]["artifact_id"] == "child-browser-art"
+
+
+def test_task_tool_names_in_wire_form_become_canonical():
+    """The parent model copies names from its tool list (wire form); filters hold canonical names."""
+    task = SpawnTask(
+        instruction="read the page",
+        tools=["core__http_get_browser", "mcp__github__list_issues", "core.web_search"],
+    )
+    assert task.tools == ["core.http_get_browser", "mcp.github.list_issues", "core.web_search"]
+
+
+def test_fanout_is_a_registered_tool():
+    """Fan-out is reachable the way every other capability is: as a tool."""
+    from motet.core.tools.builtin.spawn_agents import register
+    from motet.core.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    register(registry)
+
+    assert TOOL_NAME in registry.list_items()
+
+
+def test_a_sub_agent_waiting_for_approval_makes_the_fan_in_wait():
+    from motet.core.reasoning.react.loop_execution import spawn_waiting
+
+    waiting_raw = {"suspended": True, "stop_reason": "suspended", "checkpoint_id": "child-cp",
+                   "approval": {"approval_id": "a1", "tool_names": ["mcp.github.create_issue"]}}
+    motet = _FakeMotet(results=[{"final_response": "Prices are 12 EUR", "tool_results": []}, waiting_raw])
+    motet.conversation_id = "conv-1"
+    stored: Dict[str, Any] = {}
+
+    def store(_motet: Any, *, state: Dict[str, Any]) -> str:
+        stored.update(state)
+        return "wait-1"
+
+    with patch("motet.core.conversations.lineage.record_conversation_lineage_sync",
+               side_effect=lambda **kw: "conv-1"), \
+            patch("motet.core.orchestration.turn.subagent_wait.store_wait", side_effect=store):
+        result = _run(motet, ["research pricing", "open an issue"])
+
+    wait = spawn_waiting(result)
+    assert wait is not None and wait["wait_id"] == "wait-1"
+    assert [(w["index"], w["approval_id"]) for w in wait["waiting"]] == [(1, "a1")]
+    assert "waiting for approval" in result["text"] and "mcp.github.create_issue" in result["text"]
+    assert stored["results"][0]["final_response"] == "Prices are 12 EUR"  # the finished sibling is kept
+    assert [t["instruction"] for t in stored["tasks"]] == ["research pricing", "open an issue"]
+    assert spawn_waiting({"result": {"status": "success", "result": {"results": []}}}) is None

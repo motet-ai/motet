@@ -8,7 +8,7 @@
    - **No warning filters** – the `filterwarnings` in `tests/pytest.ini` are never applied when running from root.
 
 2. **Wrong section in `tests/pytest.ini`**  
-   In a `pytest.ini` file the section must be `[pytest]`. Using `[tool:pytest]` (for `setup.cfg`/pyproject) means the file is not recognized as valid pytest.ini, so even when pytest looks in `tests/`, the options may not apply.
+   In a `pytest.ini` file the section must be `[pytest]`. Using `[tool:pytest]` (the section name in setuptools config files) means the file is not recognized as valid pytest.ini, so even when pytest looks in `tests/`, the options may not apply.
 
 3. **Deprecations and third‑party warnings**  
    Even with a loaded config, several warnings come from your code or dependencies:

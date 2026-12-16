@@ -54,7 +54,7 @@ tools are available.
 1. Agent is given a broken workflow YAML (e.g. `required_inputs` as a schema
    object, or `steps` as a list).
 2. `core.workflow_builder` `mode=validate` fails.
-3. Agent calls `core.docs_read` with `doc_id=11-workflow-system` and
+3. Agent calls `core.docs_read` with `doc_id=workflow-system` and
    `section='YAML structure'` (not guesswork from the tool description).
 4. Repaired YAML validates; optional `mode=execute` / `register`.
 

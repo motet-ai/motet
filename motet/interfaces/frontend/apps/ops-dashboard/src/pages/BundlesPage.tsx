@@ -4,14 +4,41 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Description:
- *     Deploy page: list deployed bundles, deploy form with
- *     Deploy and Validate (lint-only SSE) buttons, upload tab, undeploy with confirm.
- *     Uses GET/POST/DELETE /api/v1/deploy and POST /api/v1/deploy/validate.
+ * Author: Matt Chisholm <matt@motet.dev>
+ * Last Modified: 2026-11-12
  *
- * Last Modified: 2026-08-24
+ * Description:
+ *     Bundles page. Tabs:
+ *     - Deployed bundles: the scope tenant's installs with their catalogs
+ *       and the workers that loaded them (GET /api/v1/deploy), undeploy
+ *       with confirm (DELETE /api/v1/deploy/{bundle}).
+ *     - Packages: the install screen (``bundles/PackagesTab``): the package
+ *       versions the tenant may install, what it runs, and Install /
+ *       Change version / Roll back / Uninstall with the deploy result and
+ *       a per-bundle detail drawer (worker reports, history). Each bundle
+ *       shows its type, namespace and whose it is (own, platform, third
+ *       party). ``?tab=packages`` opens the page on this tab and
+ *       ``&package=<id>`` shows that package alone (the Skills page's
+ *       Package links).
+ *     - Namespaces (``bundles/NamespacesTab``): the organization's
+ *       namespaces and the installed bundles in each.
+ *     - Deploy (git) and Upload: publish a bundle, with Validate
+ *       (lint-only SSE) beside Deploy. Both say who may publish what
+ *       (``HOSTING_RULE``). A refused publish (a
+ *       namespace another publisher owns, parts of two types, a lint
+ *       error) opens the deploy result with the API's reason.
+ *     - Image stacks and Hot Load: read-only reference, for the platform
+ *       role only (``platformOnly``); an organization's admin sees the
+ *       first four, and Undeploy says it removes the bundle from their
+ *       organization only.
  */
 import { useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+
+// Who may publish what, as the deployer decides it.
+const HOSTING_RULE =
+  "An organization may publish any package type. A bundle with commands or tools runs in its own bundle process on its " +
+  "own seat; an app or skills package has no code. Only the platform names an MCP server's image directly.";
 import {
   Typography,
   Card,
@@ -27,6 +54,7 @@ import {
   Modal,
   Tabs,
   Descriptions,
+  Collapse,
 } from "antd";
 import { message } from "../antdApp";
 import {
@@ -41,6 +69,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
 import { scopedUrl } from "../api/scope";
 import type { Scope } from "../hooks/useScope";
+import type { Authority } from "@motet/ui-common";
+import { forReader } from "../components/controlRules";
+import { PackagesTab } from "./bundles/PackagesTab";
+import { NamespacesTab } from "./bundles/NamespacesTab";
+import { DeployResultModal, type ActionOutcome } from "./bundles/DeployResultModal";
+import { request } from "../api/deploy";
+import { bundleStateTag, bundleTypeTag, deployStatusTag, formatUnix, shortVersion } from "./bundles/format";
 
 /** Load JSZip at runtime from ESM CDN so we don't depend on node_modules resolution (works in Docker/workspaces). */
 async function loadJSZip(): Promise<new () => { file: (path: string, content: Blob | string) => void; generateAsync: (opts: { type: "blob" }) => Promise<Blob> }> {
@@ -52,9 +87,14 @@ const { Title, Text } = Typography;
 
 interface BundlesPageProps {
   scope: Scope;
+  authority: Authority;
 }
 
 interface BundleCatalog {
+  /** The bundle's type (tools, skills, mcp, app), when the listing carries it. */
+  type?: string;
+  /** The prefix of every name the bundle registers, when the listing carries it. */
+  namespace?: string;
   commands: string[];
   tools: string[];
   workflows: string[];
@@ -82,8 +122,7 @@ interface BundleCatalog {
 
 interface BundleTargeting {
   worker_ids?: string[];
-  worker_tags?: string[];
-  motet_ids?: string[];
+  project_ids?: string[];
   tenant_ids?: string[];
 }
 
@@ -97,7 +136,10 @@ interface DeployedBundle {
   manifest_version?: string;
   targeting?: BundleTargeting;
   catalog?: BundleCatalog;
+  /** The workers that hold it: filled for a platform admin only. */
   worker_state?: Record<string, unknown>;
+  state?: string;
+  state_error?: string;
 }
 
 interface ListResponse {
@@ -145,17 +187,12 @@ async function deployBundle(body: {
   interactive?: boolean;
   targeting?: Record<string, unknown>;
 }): Promise<{ deploy_job_id: string; bundle_id: string; status_url: string; status?: string }> {
-  const headers = { ...getAuthHeaders(), "Content-Type": "application/json" };
-  const response = await fetch("/api/v1/deploy", {
+  // ``request`` throws the API's ``detail`` as written: a refusal says why (namespace, type, lint).
+  return request("/api/v1/deploy", {
     method: "POST",
-    headers,
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error((err as { detail?: string }).detail ?? response.statusText);
-  }
-  return response.json();
 }
 
 async function undeployBundle(bundleId: string): Promise<{ status: string }> {
@@ -171,8 +208,15 @@ async function undeployBundle(bundleId: string): Promise<{ status: string }> {
   return response.json();
 }
 
-export function BundlesPage({ scope }: BundlesPageProps) {
+export function BundlesPage({ scope, authority }: BundlesPageProps) {
   const [deployForm] = Form.useForm();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const focusPackage = searchParams.get("package");
+  const clearFocusPackage = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete("package");
+    setSearchParams(next, { replace: true });
+  };
   const [validateModalOpen, setValidateModalOpen] = useState(false);
   const [validateLog, setValidateLog] = useState<string[]>([]);
   const [validateLoading, setValidateLoading] = useState(false);
@@ -180,12 +224,14 @@ export function BundlesPage({ scope }: BundlesPageProps) {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadFolderFiles, setUploadFolderFiles] = useState<File[]>([]);
   const [uploadLoading, setUploadLoading] = useState(false);
+  // A refused or failed publish, shown in the deploy result with the API's reason.
+  const [publishOutcome, setPublishOutcome] = useState<ActionOutcome[] | null>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
   const { data, isLoading, error, dataUpdatedAt } = useQuery({
-    queryKey: ["bundles", scope.tenantId, scope.motetId],
+    queryKey: ["bundles", scope.tenantId, scope.projectId],
     queryFn: () => fetchBundles(scope),
     refetchInterval: 5000,
   });
@@ -199,6 +245,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     queryKey: ["image-stacks"],
     queryFn: fetchImageStacks,
     refetchInterval: 60000,
+    enabled: authority.platformAdmin,
   });
   const imageStacks = stacksData?.stacks ?? [];
 
@@ -218,7 +265,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
       deployForm.resetFields();
       await queryClient.invalidateQueries({ queryKey: ["bundles"] });
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "Deploy failed");
+      setPublishOutcome([{ action: "Deploy", bundleId: values.path, tenantId: null, error: e instanceof Error ? e.message : String(e) }]);
     } finally {
       setDeployLoading(false);
     }
@@ -331,23 +378,18 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     try {
       const formData = new FormData();
       formData.append("bundle", blob, "bundle.zip");
-      const headers = getAuthHeaders();
-      const response = await fetch("/api/v1/deploy/upload", {
+      const data = await request<{ bundle_id?: string; status_url?: string }>("/api/v1/deploy/upload", {
         method: "POST",
-        headers,
         body: formData,
       });
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        throw new Error((err as { detail?: string }).detail ?? response.statusText);
-      }
-      const data = await response.json();
       message.success(`Deploy started: ${data.bundle_id || "bundle"}. Poll status: ${data.status_url}`);
       setUploadFile(null);
       setUploadFolderFiles([]);
       await queryClient.invalidateQueries({ queryKey: ["bundles"] });
     } catch (e) {
-      message.error(e instanceof Error ? e.message : "Upload deploy failed");
+      const folder = uploadFolderFiles[0] as (File & { webkitRelativePath?: string }) | undefined;
+      const name = folder?.webkitRelativePath?.split("/")[0] || uploadFile?.name || "bundle";
+      setPublishOutcome([{ action: "Upload", bundleId: name, tenantId: null, error: e instanceof Error ? e.message : String(e) }]);
     } finally {
       setUploadLoading(false);
     }
@@ -425,18 +467,6 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     }
   };
 
-  const formatDeployedAt = (raw: string | number | undefined) => {
-    if (raw == null || raw === "") return "—";
-    const t = typeof raw === "string" ? parseFloat(raw) : raw;
-    if (Number.isNaN(t)) return "—";
-    return new Date(t * 1000).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  };
-
   const formatLastUpdated = (timestamp: number) => {
     if (!timestamp) return "";
     return new Date(timestamp).toLocaleString(undefined, {
@@ -452,9 +482,8 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     if (!t) return "Global";
     const parts: string[] = [];
     if (t.worker_ids?.length) parts.push(`${t.worker_ids.length} worker(s)`);
-    if (t.worker_tags?.length) parts.push(`tags: ${t.worker_tags.join(", ")}`);
-    if (t.motet_ids?.length) parts.push(`${t.motet_ids.length} motet(s)`);
-    if (t.tenant_ids?.length) parts.push(`${t.tenant_ids.length} tenant(s)`);
+    if (t.project_ids?.length) parts.push(`${t.project_ids.length} project(s)`);
+    if (t.tenant_ids?.length) parts.push(`${t.tenant_ids.length} organization(s)`);
     return parts.length ? parts.join(" · ") : "Global";
   };
 
@@ -483,42 +512,25 @@ export function BundlesPage({ scope }: BundlesPageProps) {
   const isPinnedByDigest = (ref: string | undefined): boolean =>
     !!ref && ref.includes("@sha256:");
 
-  const statusTag = (status: string | undefined) => {
-    if (!status) return "—";
-    const map: Record<string, { color: string }> = {
-      complete: { color: "green" },
-      no_change: { color: "default" },
-      degraded: { color: "orange" },
-      failed: { color: "red" },
-      publishing: { color: "blue" },
-      propagating: { color: "blue" },
-    };
-    const c = map[status] ?? { color: "default" };
-    return <Tag color={c.color}>{status}</Tag>;
-  };
-
   const renderBundleDetails = (r: DeployedBundle) => (
     <div style={{ padding: "8px 16px", background: "rgba(0,0,0,0.02)", borderRadius: 4 }}>
       <Descriptions size="small" column={1} bordered>
-        <Descriptions.Item label="name">{r.bundle_id}</Descriptions.Item>
-        <Descriptions.Item label="version (manifest)">{r.manifest_version || "—"}</Descriptions.Item>
-        <Descriptions.Item label="bundle_version (tree SHA)">
-          <Text code style={{ fontSize: 11 }}>{r.catalog?.bundle_version ?? r.bundle_version ?? "—"}</Text>
+        <Descriptions.Item label="Name">{r.bundle_id}</Descriptions.Item>
+        {r.catalog?.type ? <Descriptions.Item label="Type">{bundleTypeTag(r.catalog.type)}</Descriptions.Item> : null}
+        {r.catalog?.namespace ? (
+          <Descriptions.Item label="Namespace">
+            <Text code>{r.catalog.namespace}</Text>
+          </Descriptions.Item>
+        ) : null}
+        <Descriptions.Item label="Version">
+          {r.manifest_version || "—"}{" "}
+          <Text type="secondary" style={{ fontSize: 11 }}>({shortVersion(r.catalog?.bundle_version ?? r.bundle_version)})</Text>
         </Descriptions.Item>
-        <Descriptions.Item label="bundle_ref (commit)">{r.bundle_ref ? <Text code>{String(r.bundle_ref).slice(0, 12)}</Text> : "—"}</Descriptions.Item>
-        <Descriptions.Item label="status">{statusTag(r.status)}</Descriptions.Item>
-        <Descriptions.Item label="deployed_at">{formatDeployedAt(r.deployed_at)}</Descriptions.Item>
-        <Descriptions.Item label="deploy_job_id">{r.deploy_job_id ? <Text code style={{ fontSize: 11 }}>{r.deploy_job_id}</Text> : "—"}</Descriptions.Item>
-        <Descriptions.Item label="targeting">
-          {r.targeting ? (
-            <pre style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap" }}>
-              {JSON.stringify(r.targeting, null, 2)}
-            </pre>
-          ) : (
-            "—"
-          )}
-        </Descriptions.Item>
-        <Descriptions.Item label="catalog.commands">
+        <Descriptions.Item label="Last deploy">{deployStatusTag(r.status)}</Descriptions.Item>
+        <Descriptions.Item label="Deployed">{formatUnix(r.deployed_at)}</Descriptions.Item>
+        <Descriptions.Item label="State">{bundleStateTag(r.state, r.state_error)}</Descriptions.Item>
+        <Descriptions.Item label="Installed for">{targetingSummary(r.targeting)}</Descriptions.Item>
+        <Descriptions.Item label="Commands">
           {r.catalog?.commands?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.commands.map((c) => (
@@ -529,7 +541,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="catalog.tools">
+        <Descriptions.Item label="Tools">
           {r.catalog?.tools?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.tools.map((t) => (
@@ -540,7 +552,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="catalog.workflows">
+        <Descriptions.Item label="Workflows">
           {r.catalog?.workflows?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.workflows.map((w) => (
@@ -551,7 +563,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="catalog.agents">
+        <Descriptions.Item label="Agents">
           {r.catalog?.agents?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.agents.map((a) => (
@@ -562,7 +574,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="catalog.mcp_servers">
+        <Descriptions.Item label="MCP servers">
           {r.catalog?.mcp_servers?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.mcp_servers.map((s) => (
@@ -573,7 +585,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="catalog.model_ids">
+        <Descriptions.Item label="Models">
           {r.catalog?.model_ids?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.model_ids.map((m) => (
@@ -584,7 +596,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="catalog.skills">
+        <Descriptions.Item label="Skills">
           {r.catalog?.skills?.length ? (
             <Space wrap size={[4, 4]}>
               {r.catalog.skills.map((s, idx) => (
@@ -602,82 +614,108 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             "—"
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="Execution image">
-          {r.catalog?.exec && Object.keys(r.catalog.exec).length > 0 ? (
-            <Descriptions size="small" column={1} bordered={false} colon style={{ marginBottom: 0 }}>
-              <Descriptions.Item label="oci_image_ref">
-                {r.catalog.exec.oci_image_ref ? (
-                  <Space size={6} wrap>
-                    <Text code copyable style={{ fontSize: 11 }}>
-                      {r.catalog.exec.oci_image_ref}
-                    </Text>
-                    {isPinnedByDigest(r.catalog.exec.oci_image_ref) ? (
-                      <Tag color="green" style={{ fontSize: 10 }}>pinned by digest</Tag>
-                    ) : (
-                      <Tag
-                        color="orange"
-                        style={{ fontSize: 10 }}
-                        title="Production image refs should be pinned by digest (image@sha256:...) so the same bytes are pulled every time."
-                      >
-                        mutable tag
-                      </Tag>
-                    )}
-                  </Space>
-                ) : (
-                  "—"
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="base_image_stack">
-                {r.catalog.exec.base_image_stack ? (
-                  <Tag color="blue" style={{ fontSize: 10 }}>{r.catalog.exec.base_image_stack}</Tag>
-                ) : (
-                  "—"
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="requirements_path">
-                {r.catalog.exec.requirements_path ? (
-                  <Text code style={{ fontSize: 11 }}>{r.catalog.exec.requirements_path}</Text>
-                ) : (
-                  "—"
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="requirements_sha256">
-                {r.catalog.exec.requirements_sha256 ? (
-                  <Text code copyable={{ text: r.catalog.exec.requirements_sha256 }} style={{ fontSize: 11 }}>
-                    {`${r.catalog.exec.requirements_sha256.slice(0, 12)}…`}
-                  </Text>
-                ) : (
-                  "—"
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="exec_artifact_digest">
-                {r.catalog.exec.exec_artifact_digest ? (
-                  <Text code copyable={{ text: r.catalog.exec.exec_artifact_digest }} style={{ fontSize: 11 }}>
-                    {`${r.catalog.exec.exec_artifact_digest.slice(0, 19)}…`}
-                  </Text>
-                ) : (
-                  "—"
-                )}
-              </Descriptions.Item>
-            </Descriptions>
-          ) : (
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              No config/exec.yaml — bundle has no pinned execution image.
-            </Text>
-          )}
-        </Descriptions.Item>
-        <Descriptions.Item label="worker_state (loaded on)">
-          {r.worker_state && typeof r.worker_state === "object" && Object.keys(r.worker_state).length > 0 ? (
-            <Space wrap size={[4, 4]}>
-              {Object.keys(r.worker_state).map((wid) => (
-                <Tag key={wid}>{wid}</Tag>
-              ))}
-            </Space>
-          ) : (
-            "—"
-          )}
-        </Descriptions.Item>
       </Descriptions>
+      {/* The raw fields, for whoever needs them: the content version, commit, job, targeting and image. */}
+      <Collapse
+        ghost
+        size="small"
+        style={{ marginTop: 8 }}
+        items={[{
+          key: "details",
+          label: "Details",
+          children: (
+            <Descriptions size="small" column={1} bordered>
+              <Descriptions.Item label="bundle_version (tree SHA)">
+                <Text code style={{ fontSize: 11 }}>{r.catalog?.bundle_version ?? r.bundle_version ?? "—"}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="bundle_ref (commit)">{r.bundle_ref ? <Text code>{String(r.bundle_ref).slice(0, 12)}</Text> : "—"}</Descriptions.Item>
+              <Descriptions.Item label="deploy_job_id">{r.deploy_job_id ? <Text code style={{ fontSize: 11 }}>{r.deploy_job_id}</Text> : "—"}</Descriptions.Item>
+              <Descriptions.Item label="targeting">
+                {r.targeting ? (
+                  <pre style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap" }}>
+                    {JSON.stringify(r.targeting, null, 2)}
+                  </pre>
+                ) : (
+                  "—"
+                )}
+              </Descriptions.Item>
+              <Descriptions.Item label="Execution image">
+                {r.catalog?.exec && Object.keys(r.catalog.exec).length > 0 ? (
+                  <Descriptions size="small" column={1} bordered={false} colon style={{ marginBottom: 0 }}>
+                    <Descriptions.Item label="oci_image_ref">
+                      {r.catalog.exec.oci_image_ref ? (
+                        <Space size={6} wrap>
+                          <Text code copyable style={{ fontSize: 11 }}>
+                            {r.catalog.exec.oci_image_ref}
+                          </Text>
+                          {isPinnedByDigest(r.catalog.exec.oci_image_ref) ? (
+                            <Tag color="green" style={{ fontSize: 10 }}>pinned by digest</Tag>
+                          ) : (
+                            <Tag
+                              color="orange"
+                              style={{ fontSize: 10 }}
+                              title="Production image refs should be pinned by digest (image@sha256:...) so the same bytes are pulled every time."
+                            >
+                              mutable tag
+                            </Tag>
+                          )}
+                        </Space>
+                      ) : (
+                        "—"
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="base_image_stack">
+                      {r.catalog.exec.base_image_stack ? (
+                        <Tag color="blue" style={{ fontSize: 10 }}>{r.catalog.exec.base_image_stack}</Tag>
+                      ) : (
+                        "—"
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="requirements_path">
+                      {r.catalog.exec.requirements_path ? (
+                        <Text code style={{ fontSize: 11 }}>{r.catalog.exec.requirements_path}</Text>
+                      ) : (
+                        "—"
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="requirements_sha256">
+                      {r.catalog.exec.requirements_sha256 ? (
+                        <Text code copyable={{ text: r.catalog.exec.requirements_sha256 }} style={{ fontSize: 11 }}>
+                          {`${r.catalog.exec.requirements_sha256.slice(0, 12)}…`}
+                        </Text>
+                      ) : (
+                        "—"
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="exec_artifact_digest">
+                      {r.catalog.exec.exec_artifact_digest ? (
+                        <Text code copyable={{ text: r.catalog.exec.exec_artifact_digest }} style={{ fontSize: 11 }}>
+                          {`${r.catalog.exec.exec_artifact_digest.slice(0, 19)}…`}
+                        </Text>
+                      ) : (
+                        "—"
+                      )}
+                    </Descriptions.Item>
+                  </Descriptions>
+                ) : (
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    No config/exec.yaml — bundle has no pinned execution image.
+                  </Text>
+                )}
+              </Descriptions.Item>
+              {r.worker_state && typeof r.worker_state === "object" && Object.keys(r.worker_state).length > 0 ? (
+                <Descriptions.Item label="Loaded on">
+                  <Space wrap size={[4, 4]}>
+                    {Object.keys(r.worker_state).map((wid) => (
+                      <Tag key={wid}>{wid}</Tag>
+                    ))}
+                  </Space>
+                </Descriptions.Item>
+              ) : null}
+            </Descriptions>
+          ),
+        }]}
+      />
     </div>
   );
 
@@ -701,6 +739,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     {
       title: "Ref",
       key: "bundle_ref",
+      platformOnly: true,
       render: (_: unknown, r: DeployedBundle) =>
         r.bundle_ref ? (
           <Text type="secondary" style={{ fontSize: 11 }} copyable>
@@ -713,7 +752,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     {
       title: "Status",
       key: "status",
-      render: (_: unknown, r: DeployedBundle) => statusTag(r.status),
+      render: (_: unknown, r: DeployedBundle) => deployStatusTag(r.status),
     },
     {
       title: "Commands",
@@ -766,6 +805,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
     {
       title: "Execution image",
       key: "exec_image",
+      platformOnly: true,
       render: (_: unknown, r: DeployedBundle) => {
         const ref = r.catalog?.exec?.oci_image_ref;
         const stack = r.catalog?.exec?.base_image_stack;
@@ -791,7 +831,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
       },
     },
     {
-      title: "Targeting",
+      title: "Installed for",
       key: "targeting",
       ellipsis: true,
       render: (_: unknown, r: DeployedBundle) => (
@@ -801,17 +841,14 @@ export function BundlesPage({ scope }: BundlesPageProps) {
       ),
     },
     {
-      title: "Workers",
-      key: "workers",
-      render: (_: unknown, r: DeployedBundle) => {
-        const n = r.worker_state && typeof r.worker_state === "object" ? Object.keys(r.worker_state).length : 0;
-        return n ? <Tag>{n}</Tag> : "—";
-      },
+      title: "State",
+      key: "state",
+      render: (_: unknown, r: DeployedBundle) => bundleStateTag(r.state, r.state_error),
     },
     {
       title: "Deployed",
       key: "deployed_at",
-      render: (_: unknown, r: DeployedBundle) => formatDeployedAt(r.deployed_at),
+      render: (_: unknown, r: DeployedBundle) => formatUnix(r.deployed_at),
     },
     {
       title: "Actions",
@@ -822,7 +859,11 @@ export function BundlesPage({ scope }: BundlesPageProps) {
         <Space size="small">
           <Popconfirm
             title="Undeploy bundle"
-            description={`Remove bundle "${r.bundle_id}" from all workers?`}
+            description={
+              authority.platformAdmin
+                ? `Remove bundle "${r.bundle_id}" from all workers?`
+                : `Remove bundle "${r.bundle_id}" from your organization? Other organizations keep theirs.`
+            }
             onConfirm={() => handleUndeploy(r.bundle_id)}
             okText="Undeploy"
             okButtonProps={{ danger: true }}
@@ -862,7 +903,9 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             <CloudUploadOutlined style={{ marginRight: 12 }} />
             Bundles
           </Title>
-          <Text type="secondary">Deploy and manage Motet bundles (commands, tools, workflows, agents, mcp tools, etc…).</Text>
+          <Text type="secondary">
+            Publish bundles (commands, tools, workflows, agents, MCP servers, skills), and install the versions an organization runs.
+          </Text>
         </div>
         {dataUpdatedAt && (
           <Text type="secondary" style={{ fontSize: 12, marginTop: 8 }}>
@@ -873,7 +916,8 @@ export function BundlesPage({ scope }: BundlesPageProps) {
 
       <Tabs
         style={{ marginTop: 16 }}
-        items={[
+        defaultActiveKey={searchParams.get("tab") === "packages" ? "packages" : undefined}
+        items={forReader([
           {
             key: "list",
             label: "Deployed bundles",
@@ -890,7 +934,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
                 <Card>
                   <Table
                     rowKey="bundle_id"
-                    columns={columns}
+                    columns={forReader(columns, authority)}
                     dataSource={bundles}
                     loading={isLoading}
                     pagination={false}
@@ -914,10 +958,21 @@ export function BundlesPage({ scope }: BundlesPageProps) {
             ),
           },
           {
+            key: "packages",
+            label: "Packages",
+            children: <PackagesTab scope={scope} focusBundleId={focusPackage} onClearFocus={clearFocusPackage} />,
+          },
+          {
+            key: "namespaces",
+            label: "Namespaces",
+            children: <NamespacesTab scope={scope} />,
+          },
+          {
             key: "deploy",
             label: "Deploy (git)",
             children: (
               <Card title="Deploy a bundle from git" extra={<CloudUploadOutlined />}>
+                <Alert type="info" showIcon title="Who may publish what" description={HOSTING_RULE} style={{ marginBottom: 16 }} />
                 <Form form={deployForm} layout="vertical" onFinish={handleDeploy}>
                   {commonFormItems}
                   <Form.Item name="interactive" label="Interactive (deployer persona)" valuePropName="checked" initialValue={false}>
@@ -953,6 +1008,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
                     Select the bundle root directory (containing manifest.yaml, commands/, tools/, etc.) and the UI will zip and upload it.
                     Or upload an existing .zip. No git required.
                   </Text>
+                  <Alert type="info" showIcon title="Who may publish what" description={HOSTING_RULE} />
                   <Space wrap align="end" size="middle">
                     <div>
                       <Text strong style={{ display: "block", marginBottom: 4 }}>Bundle folder</Text>
@@ -1028,6 +1084,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
           },
           {
             key: "image-stacks",
+            platformOnly: true,
             label: "Image stacks",
             children: (
               <>
@@ -1133,6 +1190,7 @@ export function BundlesPage({ scope }: BundlesPageProps) {
           },
           {
             key: "hot",
+            platformOnly: true,
             label: "Hot Load",
             children: (
               <Card title="Hot deploy (local development)">
@@ -1156,10 +1214,10 @@ export function BundlesPage({ scope }: BundlesPageProps) {
                         overflowX: "auto",
                       }}
                     >
-{`motet-cli local up
-motet-cli local status
-motet-cli local doctor
-motet-cli local manage`}
+{`motet local up
+motet local status
+motet local doctor
+motet local manage`}
                     </pre>
                   </div>
 
@@ -1176,10 +1234,10 @@ motet-cli local manage`}
                       }}
                     >
 {`# Hot deploy (Mutagen sync)
-motet-cli bundle hot-deploy .
+motet bundle hot-deploy .
 
 # Force fresh worker discovery when needed
-motet-cli bundle hot-deploy . --disable-discovered-container-caching`}
+motet bundle hot-deploy . --disable-discovered-container-caching`}
                     </pre>
                   </div>
 
@@ -1195,25 +1253,25 @@ motet-cli bundle hot-deploy . --disable-discovered-container-caching`}
                         overflowX: "auto",
                       }}
                     >
-{`No workers passed filtering (CapabilityFilter):
+{`No workers passed filtering (ComponentFilter):
   - Restart stack and recheck readiness:
-    motet-cli local restart
-    motet-cli workers readiness
+    motet local restart
+    motet workers readiness
 
 Hot deploy bundle path does not exist:
   - Retry with:
-    motet-cli bundle hot-deploy . --disable-discovered-container-caching
+    motet bundle hot-deploy . --disable-discovered-container-caching
 
 Mutagen not found:
   - Install mutagen and run:
-    motet-cli bundle hot-deploy .`}
+    motet bundle hot-deploy .`}
                     </pre>
                   </div>
                 </Space>
               </Card>
             ),
           },
-        ]}
+        ], authority)}
       />
 
       <Modal
@@ -1251,6 +1309,8 @@ Mutagen not found:
           )}
         </div>
       </Modal>
+
+      <DeployResultModal outcomes={publishOutcome} onClose={() => setPublishOutcome(null)} />
     </div>
   );
 }

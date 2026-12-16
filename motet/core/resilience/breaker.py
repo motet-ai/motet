@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-12-11
 
 Description:
     Implements a distributed circuit breaker pattern for resilience in the Motet
@@ -14,6 +14,7 @@ Description:
 
 Dependencies:
     - pydantic: For data validation and serialization
+    - structlog: the open and close log lines
     - typing: For type hints and generic types
     - datetime: For time-based operations
     - collections: For deque-based sliding window
@@ -29,52 +30,31 @@ Notes:
     - Integrates with WorkerLock for distributed coordination
     - Supports both sync and async operations
     - Configurable failure thresholds and recovery timeouts
+    - An opening breaker logs ``circuit_breaker_opened`` at warning (``circuit_breaker_closed``
+      at info when it closes). The calls it refuses fail, so on ``/metrics`` they count as
+      that tool group's ``motet_tool_call_errors_total``
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import Callable, Dict, Optional, TypeVar, Any, List, TYPE_CHECKING
+from typing import Callable, Dict, Optional, TypeVar, Any, TYPE_CHECKING
 from pydantic import BaseModel, Field
 from datetime import datetime
 from collections import deque
-from abc import ABC, abstractmethod
+
+import structlog
 
 if TYPE_CHECKING:
-    from ..workers.concurrency_primitives import WorkerLock
+    pass
 
+
+logger = structlog.get_logger(__name__)
 
 T = TypeVar("T")
 
 # Prometheus counters (optional); initialized lazily so imports without prometheus_client still work.
-_CB_TRANSITIONS: Optional[Any] = None
-_CB_BLOCKED: Optional[Any] = None
-
-
-def _ensure_breaker_metrics() -> None:
-    """Best-effort registration of breaker counters when prometheus_client is available."""
-    global _CB_TRANSITIONS, _CB_BLOCKED
-    if _CB_TRANSITIONS is not None:
-        return
-    try:
-        from prometheus_client import Counter
-
-        _CB_TRANSITIONS = Counter(
-            "motet_breaker_transitions_total",
-            "Circuit breaker transitions",
-            ["to"],
-        )
-        _CB_BLOCKED = Counter(
-            "motet_breaker_blocked_total",
-            "Breaker blocked calls",
-            ["reason"],
-        )
-    except Exception:
-        _CB_TRANSITIONS = None
-        _CB_BLOCKED = None
-
-
 def _get_worker_lock():
     """Lazy import of WorkerLock to avoid circular dependencies."""
     from ..workers.concurrency_primitives import WorkerLock
@@ -101,58 +81,6 @@ class CallResult(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
 
-class FallbackStrategy(ABC):
-    """Base class for fallback strategies when circuit breaker is open"""
-    
-    @abstractmethod
-    def execute(self, service_name: str, original_error: Exception, *args, **kwargs) -> Any:
-        """Execute fallback strategy"""
-        pass
-
-
-class DefaultValueFallback(FallbackStrategy):
-    """Fallback to a default value"""
-    
-    def __init__(self, default_value: Any):
-        self.default_value = default_value
-    
-    def execute(self, service_name: str, original_error: Exception, *args, **kwargs) -> Any:
-        """Return default value"""
-        return self.default_value
-
-
-class CachedResponseFallback(FallbackStrategy):
-    """Fallback to cached response"""
-    
-    def __init__(self, cache_ttl_seconds: int = 300):
-        self.cache: Dict[str, Any] = {}
-        self.cache_timestamps: Dict[str, float] = {}
-        self.cache_ttl = cache_ttl_seconds
-    
-    def execute(self, service_name: str, original_error: Exception, *args, **kwargs) -> Any:
-        """Return cached response if available"""
-        cache_key = self._generate_cache_key(service_name, args, kwargs)
-        current_time = time.time()
-        
-        if (cache_key in self.cache and 
-            cache_key in self.cache_timestamps and
-            current_time - self.cache_timestamps[cache_key] < self.cache_ttl):
-            return self.cache[cache_key]
-        
-        # No valid cache entry
-        raise RuntimeError(f"circuit_open_no_cache: {original_error}")
-    
-    def cache_response(self, service_name: str, response: Any, *args, **kwargs):
-        """Cache a successful response"""
-        cache_key = self._generate_cache_key(service_name, args, kwargs)
-        self.cache[cache_key] = response
-        self.cache_timestamps[cache_key] = time.time()
-    
-    def _generate_cache_key(self, service_name: str, args: tuple, kwargs: dict) -> str:
-        """Generate cache key from service name and parameters"""
-        return f"{service_name}:{hash((args, tuple(sorted(kwargs.items()))))}"
-
-
 class CircuitBreaker:
     def __init__(self, 
                  *, 
@@ -162,11 +90,11 @@ class CircuitBreaker:
                  monitor_window_seconds: int = 300,
                  failure_rate_threshold: float = 0.5,
                  name: str = "unnamed") -> None:
-        # Original parameters (backward compatibility)
+        # Consecutive-failure trip parameters
         self.failure_threshold = max(1, int(failure_threshold))
         self.reset_timeout_seconds = max(1.0, float(reset_timeout_seconds))
         
-        # Enhanced parameters
+        # Recovery and failure-rate parameters
         self.success_threshold = max(1, int(success_threshold))
         self.monitor_window_seconds = max(60, int(monitor_window_seconds))
         self.failure_rate_threshold = max(0.0, min(1.0, float(failure_rate_threshold)))
@@ -178,7 +106,7 @@ class CircuitBreaker:
         self._success_count: int = 0
         self._opened_at: Optional[float] = None
         self._half_open_probe_in_flight: bool = False
-        # Pool-agnostic lock (WorkerLock from concurrency_primitives) for fork/threads/gevent
+        # Pool-agnostic lock (WorkerLock from concurrency_primitives) for asyncio/threads/fork
         self._lock = _get_worker_lock()
         
         # Enhanced tracking
@@ -190,16 +118,10 @@ class CircuitBreaker:
         self.last_success_time: Optional[float] = None
         self.state_changed_at = time.time()
 
-        _ensure_breaker_metrics()
 
     @property
     def state(self) -> str:
         return self._state
-
-    @property
-    def failure_count(self) -> int:
-        """Backward-compatible access to current failure count."""
-        return self._failure_count
 
     def call(self, func: Callable[[], T]) -> T:
         """Enhanced call method with failure rate monitoring and detailed tracking"""
@@ -216,24 +138,12 @@ class CircuitBreaker:
                     self._half_open_probe_in_flight = False
                     self.state_changed_at = now
                     self._emit_state_change_event("half_open")
-                    try:
-                        _CB_TRANSITIONS.labels("half_open").inc()  # type: ignore
-                    except Exception:
-                        pass  # metrics best-effort; don't fail circuit
                 else:
-                    try:
-                        _CB_BLOCKED.labels("circuit_open").inc()  # type: ignore
-                    except Exception:
-                        pass  # metrics best-effort; don't fail circuit
                     self._emit_circuit_event("call_rejected")
                     raise CircuitBreakerOpenException("circuit_open")
 
             if self._state == CircuitState.HALF_OPEN:
                 if self._half_open_probe_in_flight:
-                    try:
-                        _CB_BLOCKED.labels("circuit_half_open_probe_in_flight").inc()  # type: ignore
-                    except Exception:
-                        pass  # metrics best-effort; don't fail circuit
                     raise RuntimeError("circuit_half_open_probe_in_flight")
                 self._half_open_probe_in_flight = True
 
@@ -269,23 +179,11 @@ class CircuitBreaker:
                     self._half_open_probe_in_flight = False
                     self.state_changed_at = now
                     self._emit_state_change_event("half_open")
-                    try:
-                        _CB_TRANSITIONS.labels("half_open").inc()  # type: ignore
-                    except Exception:
-                        pass  # metrics best-effort; don't fail circuit
                 else:
-                    try:
-                        _CB_BLOCKED.labels("circuit_open").inc()  # type: ignore
-                    except Exception:
-                        pass  # metrics best-effort; don't fail circuit
                     self._emit_circuit_event("call_rejected")
                     raise RuntimeError("circuit_open")
             if self._state == CircuitState.HALF_OPEN:
                 if self._half_open_probe_in_flight:
-                    try:
-                        _CB_BLOCKED.labels("circuit_half_open_probe_in_flight").inc()  # type: ignore
-                    except Exception:
-                        pass  # metrics best-effort; don't fail circuit
                     raise RuntimeError("circuit_half_open_probe_in_flight")
                 self._half_open_probe_in_flight = True
 
@@ -391,10 +289,8 @@ class CircuitBreaker:
         self._success_count = 0
         
         self._emit_state_change_event("open", old_state)
-        try:
-            _CB_TRANSITIONS.labels("open").inc()  # type: ignore
-        except Exception:
-            pass  # metrics best-effort; don't fail circuit
+        logger.warning("circuit_breaker_opened", circuit_name=self.name, previous_state=old_state,
+                       failure_count=self._failure_count, reset_timeout_seconds=self.reset_timeout_seconds)
 
     def _transition_to_closed(self):
         """Transition circuit to CLOSED state"""
@@ -406,10 +302,7 @@ class CircuitBreaker:
         self._half_open_probe_in_flight = False
         
         self._emit_state_change_event("closed", old_state)
-        try:
-            _CB_TRANSITIONS.labels("closed").inc()  # type: ignore
-        except Exception:
-            pass  # metrics best-effort; don't fail circuit
+        logger.info("circuit_breaker_closed", circuit_name=self.name, previous_state=old_state)
 
     def _emit_state_change_event(
         self, new_state: str, old_state: Optional[str] = None
@@ -472,18 +365,6 @@ class CircuitBreaker:
             }
         }
 
-    def force_open(self):
-        """Manually force circuit to OPEN state"""
-        with self._lock:
-            self._transition_to_open()
-            self._emit_circuit_event("manually_opened")
-
-    def force_close(self):
-        """Manually force circuit to CLOSED state"""
-        with self._lock:
-            self._transition_to_closed()
-            self._emit_circuit_event("manually_closed")
-
     def reset(self):
         """Reset circuit breaker statistics"""
         with self._lock:
@@ -506,7 +387,7 @@ _breakers: Dict[str, CircuitBreaker] = {}
 
 
 def get_breaker(name: str, *, failure_threshold: int, reset_timeout_seconds: float, **kwargs) -> CircuitBreaker:
-    """Get or create a circuit breaker with enhanced options (backward compatible)"""
+    """Get or create the named circuit breaker; extra kwargs go to CircuitBreaker."""
     br = _breakers.get(name)
     if br is None:
         br = CircuitBreaker(
@@ -550,79 +431,6 @@ def reset_all_breakers():
         breaker.reset()
 
 
-class ResilientServiceCaller:
-    """Enhanced service caller with fallback strategies using existing circuit breakers"""
-    
-    def __init__(self):
-        self.fallback_strategies: Dict[str, FallbackStrategy] = {}
-        self.cached_fallback = CachedResponseFallback()
-    
-    def register_fallback(self, service_name: str, strategy: FallbackStrategy):
-        """Register fallback strategy for a service"""
-        self.fallback_strategies[service_name] = strategy
-    
-    def call_service(self, 
-                          service_name: str, 
-                          func: Callable[[], T], 
-                          use_fallback: bool = True,
-                          **circuit_config) -> T:
-        """Call service with circuit breaker protection and fallback strategies"""
-        
-        # Get or create circuit breaker using existing infrastructure
-        circuit_breaker = get_breaker_configured(
-            service_name,
-            default_failure_threshold=circuit_config.get('failure_threshold', 5),
-            default_reset_timeout_seconds=circuit_config.get('reset_timeout_seconds', 30.0),
-            success_threshold=circuit_config.get('success_threshold', 1),
-            monitor_window_seconds=circuit_config.get('monitor_window_seconds', 300),
-            failure_rate_threshold=circuit_config.get('failure_rate_threshold', 0.5)
-        )
-        
-        try:
-            result = circuit_breaker.call(func)
-            
-            # Cache successful response for fallback
-            self.cached_fallback.cache_response(service_name, result)
-            
-            return result
-            
-        except RuntimeError as e:
-            if "circuit_open" in str(e) and use_fallback:
-                # Try fallback strategies
-                return self._execute_fallback(service_name, e)
-            raise
-    
-    def _execute_fallback(self, service_name: str, original_error: Exception) -> Any:
-        """Execute fallback strategies in order"""
-        # Try service-specific fallback first
-        if service_name in self.fallback_strategies:
-            try:
-                return self.fallback_strategies[service_name].execute(
-                    service_name, original_error
-                )
-            except Exception:
-                pass  # Try next fallback
-        
-        # Try cached response fallback
-        try:
-            return self.cached_fallback.execute(service_name, original_error)
-        except Exception:
-            pass  # try next fallback or re-raise
-
-        # No fallback available
-        raise RuntimeError(
-            f"Circuit breaker for '{service_name}' is open and no fallback available"
-        ) from original_error
-    
-    def get_circuit_stats(self) -> Dict[str, Dict[str, Any]]:
-        """Get statistics for all circuit breakers"""
-        return get_all_breaker_stats()
-
-
-# Global resilient service caller instance
-global_resilient_caller = ResilientServiceCaller()
-
-
 __all__ = [
     "CircuitBreaker", 
     "CircuitState",
@@ -631,11 +439,6 @@ __all__ = [
     "get_breaker_configured",
     "get_all_breaker_stats",
     "reset_all_breakers",
-    "FallbackStrategy",
-    "DefaultValueFallback",
-    "CachedResponseFallback",
-    "ResilientServiceCaller",
-    "global_resilient_caller"
 ]
 
 

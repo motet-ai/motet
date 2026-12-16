@@ -11,7 +11,7 @@ instead (turn still succeeds).
 
 Motet does **not** ship Langfuse as platform infrastructure. Platform cost
 tracking stays in Motet. This bundle talks to your Cloud project over HTTPS
-with vault-backed keys.
+with keys a tenant admin sets as the bundle's secrets.
 
 ## What you get
 
@@ -45,37 +45,36 @@ text).
 Workers need HTTPS egress to Langfuse Cloud. Motet compose does **not** run
 Langfuse.
 
-## Store credentials in Motet vault
+## Set the bundle's secrets
 
-Store one credential (id/key `langfuse`) with JSON like:
+The manifest declares three secrets, all required:
 
-```json
-{
- "public_key": "pk-lf-…",
- "secret_key": "sk-lf-…",
- "host": "https://us.cloud.langfuse.com"
-}
-```
+| Secret | Value |
+|--------|-------|
+| `public_key` | Langfuse Cloud public key (`pk-lf-…`) |
+| `secret_key` | Langfuse Cloud secret key (`sk-lf-…`) |
+| `host` | `https://cloud.langfuse.com` (EU) or `https://us.cloud.langfuse.com` (US) |
 
-**Use `--scope tenant` (or `motet`) for Chat Explorer.** A `principal`-scoped
-credential stored by the CLI service account is invisible to your browser
-login; inject then falls back to the static demo prompt and the agent will
-not use your Langfuse CMS text.
+A tenant admin sets them on the bundle: Manage → Bundles → **langfuse-cms-tools** →
+Secrets (or the install form), or the CLI:
 
 ```bash
-motet-cli vault store --id langfuse --type api_key --scope tenant \
- --description "Langfuse Cloud for langfuse-cms demo" \
- --data '{
- "public_key": "pk-lf-…",
- "secret_key": "sk-lf-…",
- "host": "https://us.cloud.langfuse.com"
- }'
+motet bundle secrets set langfuse-cms-tools public_key pk-lf-…
+motet bundle secrets set langfuse-cms-tools secret_key sk-lf-…
+motet bundle secrets set langfuse-cms-tools host https://us.cloud.langfuse.com
+motet bundle secrets list langfuse-cms
 ```
+
+They are stored in the bundle's own credential space for your tenant (one
+value for every user of the tenant) and are never shown again: the drawer and
+`secrets list` show whether each is set, when, and its last four characters.
+Until all three are set the bundle shows **needs setup**, and the turn hook
+injects the static fallback prompt.
 
 ### Local-demo env fallback
 
-If vault has no readable `langfuse` credential for the calling principal, the
-bundle also accepts worker env vars:
+When the bundle's secrets are not set (a local run, for instance), the bundle
+also accepts env vars:
 
 | Variable | Purpose |
 |----------|---------|
@@ -88,7 +87,8 @@ Never bake secrets into the bundle artifact.
 ## Deploy the bundle
 
 ```bash
-motet-cli deploy dir-deploy motet-sdk/examples/bundles/langfuse-cms
+motet deploy dir-deploy motet-sdk/examples/bundles/langfuse-cms-tools   # its commands and tools
+motet deploy dir-deploy motet-sdk/examples/bundles/langfuse-cms         # its agents and workflows
 ```
 
 After reload you should see:
@@ -123,12 +123,11 @@ Optional turn context overrides (advanced):
 
 - `langfuse_prompt_name`
 - `langfuse_prompt_label`
-- `langfuse_vault_key`
 
 ## Try the CLI wrapper (optional)
 
 ```bash
-motet-cli command run langfuse-cms.agent_turn_with_langfuse_prompt \
+motet command run langfuse-cms.agent_turn_with_langfuse_prompt \
  --data '{
  "message": "Say hello in one sentence.",
  "provider": "openai",
@@ -144,7 +143,7 @@ Response fields: `prompt_source` (`langfuse` \| `fallback`),
 Quick inject check (no model call):
 
 ```bash
-motet-cli command run langfuse-cms.inject_langfuse_prompt --data '{}'
+motet command run langfuse-cms.inject_langfuse_prompt --data '{}'
 ```
 
 Look for `context_patch.langfuse_prompt_source` = `langfuse`.
@@ -159,9 +158,8 @@ Ask the agent to list or update the Cloud prompt, or call the tools directly.
 
 | Symptom | Likely cause |
 |---------|----------------|
-| Agent talks like the Motet “demo assistant” / ignores Cloud prompt | Vault key not readable for your Chat Explorer user — use `--scope tenant` (not `principal` from CLI SA) |
+| Agent talks like the Motet “demo assistant” / ignores Cloud prompt | The bundle needs setup: set `public_key`, `secret_key` and `host` (`motet bundle secrets list langfuse-cms`) |
 | Inject reports `prompt_source: fallback` | Missing keys, wrong host (EU vs US), or empty Cloud prompt |
-| `Credential access denied` in worker logs | Scope/principal mismatch on vault credential `langfuse` |
 | HTTP errors to Langfuse | Wrong host for your Cloud region, or keys from a different project |
 | `record_turn_to_langfuse` returns a `TypeError` about an argument after you edit `_langfuse.py` | Restart workers so they pick up the new `_langfuse.py` |
 

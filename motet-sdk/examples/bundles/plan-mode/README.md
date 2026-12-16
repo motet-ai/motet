@@ -20,14 +20,14 @@ command DAGs; planning here is structured plans/todos + `agentic_loop`.
 
 ## Plan shape
 
-**Live source of truth:** JSON per conversation
-(`plan-mode:plan:{conversation_id}` in Redis, 7-day TTL).
+**Live source of truth:** JSON per conversation, in the bundle's state
+(`motet.state` key `plan`, scope `conversation`, 7-day TTL).
 
 **Durable dual-write:** on `write_plan`, `update_plan`, and `approve_plan`,
 plan-mode also creates a **new** `text/markdown` artifact (create-once;
 payloads are not updated in place). Tags: `plan-mode`,
 `plan-{approval_status}`, `plan-snapshot-{write|update|approve|reject}`.
-`latest_artifact_id` is stored on the Redis plan. Use
+`latest_artifact_id` is stored on the plan. Use
 `core.search_artifacts` (`artifact_tags: ["plan-mode"]`) or
 `core.artifact_read` to find prior snapshots. Todo progress
 (`update_todo`) does **not** snapshot.
@@ -60,14 +60,14 @@ payloads are not updated in place). Tags: `plan-mode`,
 ```mermaid
 flowchart TD
  user[User_or_agent] -->|"chat as plan-mode.plan-manager or start_plan"| agent[plan-mode.plan-manager]
- agent -->|"write_plan"| draft[ConversationPlan_draft_Redis]
+ agent -->|"write_plan"| draft[ConversationPlan_draft_state]
  draft -->|"dual-write"| artDraft[Artifact_markdown_snapshot]
  draft --> review[Human_reviews_markdown]
  review -->|"approve / go ahead"| approve[approve_plan]
  review -->|"changes"| agent
  approve -->|"approved"| build[Build_update_todo]
  approve -->|"dual-write"| artApproved[Artifact_approved_snapshot]
- build --> store[ConversationPlan_approved_Redis]
+ build --> store[ConversationPlan_approved_state]
 ```
 
 1. Plan — Chat Explorer: select **Plan Mode**, describe the goal
@@ -88,23 +88,22 @@ enforcement), not a mid-workflow pause worker.
 ## Deploy
 
 ```bash
-motet-cli bundle deploy./motet-sdk/examples/bundles/plan-mode
-# or hot-load in local/dev per your environment
+motet deploy dir-deploy motet-sdk/examples/bundles/plan-mode-tools   # its commands and tools
+motet deploy dir-deploy motet-sdk/examples/bundles/plan-mode         # its agents and workflows
+# or, on a local stack: motet bundle hot-deploy motet-sdk/examples/bundles/plan-mode-tools (and plan-mode)
 ```
 
 Confirm agents appear:
 
 ```bash
-motet-cli agents list | rg plan-mode
+motet agents list | rg plan-mode
 ```
 
 ## Naming
 
-Bundle id is **`plan-mode`** (not `planner`) to avoid colliding with
-`app-builder.planner` and artifact-prep “planner”.
+Bundle id is **`plan-mode`** (not `planner`) to avoid colliding with other
+bundles' `planner` agents and artifact-prep “planner”.
 
 ## Related
 
-- Prior art: `motet-sdk/examples/bundles/app-builder` planner + `approve_plan`
- (GitHub label gate)
-- Onboarding: [Your First Bundle](../../../../docs/developer_onboarding/15a-your-first-bundle.md)
+- Onboarding: [Your First Bundle](../../../../docs/developer_onboarding/your-first-bundle.md)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-12-06
 
 Description:
     Unit tests for serialize_agent_config covering model, loop limits, skills,
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from motet.core.constants import AGENT_MAX_ITERATIONS
 from motet.core.agents.discovery import serialize_agent_config
 from motet.core.agents.registry import AgentConfig, ToolFilter, TurnHooks
 
@@ -28,6 +29,7 @@ def test_serialize_agent_config_includes_model_skills_and_metadata() -> None:
     cfg = AgentConfig(
         agent_id="assistant",
         bundle_id="cursor",
+        namespace="cursor",
         display_name="Cursor Assistant",
         description="IDE backend agent",
         system_prompt="You are helpful.",
@@ -96,7 +98,7 @@ def test_serialize_agent_config_defaults_for_core_agent() -> None:
     assert payload["model_provider"] is None
     assert payload["model_name"] is None
     assert payload["temperature"] == 0.2
-    assert payload["max_iterations"] == 20
+    assert payload["max_iterations"] == AGENT_MAX_ITERATIONS
     assert payload["max_model_calls"] is None
     assert payload["enable_thinking"] is False
     assert payload["metadata"] is None

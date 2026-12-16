@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-02
+Last Modified: 2026-11-18
 
 Description:
     Unit tests for keyword pins of core.current_time and schedule tools so
@@ -43,5 +43,5 @@ def test_non_temporal_query_does_not_pin_time_tools() -> None:
 
 def test_oauth_pin_uses_canonical_core_names() -> None:
     pinned = _keyword_pinned_tool_names("please login with oauth")
-    assert "core.oauth_login" in pinned
-    assert "oauth_login" not in pinned
+    assert "core.lockbox_ask" in pinned
+    assert "lockbox_ask" not in pinned

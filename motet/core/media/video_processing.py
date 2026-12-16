@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-11-11
 
 Description:
     Derives poster frames, keyframe images, and optional transcripts from
@@ -25,10 +25,12 @@ Description:
     per-request, so multi-chunk uploads log a structured consistency warning.
 
 Dependencies:
-    - ffmpeg/ffprobe CLI (WorkerCapability.MEDIA_PROCESSING)
+    - ffmpeg/ffprobe CLI (the media image; the core.media component)
     - motet.core.artifacts for storage and lineage
     - motet.core.config for transcription backend selection
     - motet.core.tools.portal_http: openai_api POST awaits on the command portal
+    - motet.core.models.provider_keys: the OpenAI key for the upload's
+      organization (its own, else the platform's when its policy allows)
     - httpx: timeout / transport errors from that POST
 
 Usage:
@@ -47,6 +49,9 @@ Notes:
     - ffmpeg/ffprobe/whisper CLI waits go through run_blocking_io (to_thread
       on a command portal). The openai_api POST uses portal_request so the
       hosted transcription wait yields the Taskiq loop.
+    - The openai_api backend uses the organization's own OpenAI key and
+      endpoint when it has one, never retrying on the platform's key; with
+      no key it skips transcription with a structured log.
 """
 
 from __future__ import annotations
@@ -66,7 +71,7 @@ import structlog
 
 from ..artifacts import get_artifact_store
 from ..artifacts.types import ArtifactKind
-from ..config import Config
+from ..config import Config, get_config
 from ..tools.portal_http import portal_request
 from .exceptions import DerivationError
 
@@ -135,7 +140,7 @@ def _require_ffmpeg() -> None:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise DerivationError(
             "ffmpeg/ffprobe not available on this worker; "
-            "video derivation requires WorkerCapability.MEDIA_PROCESSING"
+            "video derivation runs on a media seat (the core.media component)"
         )
 
 
@@ -438,25 +443,35 @@ def _split_wav_for_api(wav_path: str) -> List[str]:
     return chunks
 
 
-def _transcribe_openai_api(wav_path: str, config: Config) -> List[TranscriptSegment]:
+def _transcribe_openai_api(
+    wav_path: str,
+    config: Config,
+    *,
+    tenant_id: Optional[str] = None,
+    principal_id: Optional[str] = None,
+) -> List[TranscriptSegment]:
     """Transcribe via OpenAI /v1/audio/transcriptions (ADR-0119 openai_api backend).
 
     Sends tenant audio to OpenAI — choosing this backend is the deployment's
-    explicit egress authorization. Missing API key and HTTP failures degrade
-    to an empty transcript with a structured log, never a derivation failure.
+    explicit egress authorization. The key is the tenant's own or, when its
+    policy allows, the platform's. No key and HTTP failures degrade to an
+    empty transcript with a structured log, never a derivation failure.
     """
+    from motet.core.models.provider_keys import ProviderKeyRefused, resolve_provider_key
 
-    api_key = str(getattr(config, "openai_api_key", "") or "") or os.getenv("OPENAI_API_KEY", "")
-    if not api_key:
-        logger.warning("video_transcription_skipped", reason="openai_api_key_missing")
+    try:
+        key = resolve_provider_key(tenant_id=tenant_id, principal_id=principal_id, provider="openai", cfg=config)
+    except ProviderKeyRefused as exc:
+        logger.warning("video_transcription_skipped", reason=f"openai_key_{exc.reason}", tenant_id=tenant_id)
         return []
+    api_key = key.api_key
 
     model = str(getattr(config, "video_transcription_model", "") or "").strip()
     if not model or model.lower() in _LOCAL_WHISPER_MODEL_NAMES:
         model = _OPENAI_API_DEFAULT_MODEL
     language = str(getattr(config, "video_transcription_language", "") or "").strip()
     base_url = str(
-        getattr(config, "video_transcription_api_base", "") or "https://api.openai.com/v1"
+        key.base_url or getattr(config, "video_transcription_api_base", "") or "https://api.openai.com/v1"
     ).rstrip("/")
 
     # whisper-1 returns per-segment timestamps via verbose_json; the
@@ -490,10 +505,15 @@ def _transcribe_openai_api(wav_path: str, config: Config) -> List[TranscriptSegm
                 form["response_format"] = "verbose_json" if verbose else "json"
             try:
                 with open(chunk_path, "rb") as handle:
+                    headers = {"Authorization": f"Bearer {api_key}"}
+                    if key.organization:
+                        headers["OpenAI-Organization"] = key.organization
+                    if key.project:
+                        headers["OpenAI-Project"] = key.project
                     response = portal_request(
                         "POST",
                         f"{base_url}/audio/transcriptions",
-                        headers={"Authorization": f"Bearer {api_key}"},
+                        headers=headers,
                         data=form,
                         files={"file": (os.path.basename(chunk_path), handle, "audio/wav")},
                         timeout=_OPENAI_API_TIMEOUT_SECONDS,
@@ -513,6 +533,7 @@ def _transcribe_openai_api(wav_path: str, config: Config) -> List[TranscriptSegm
                     backend="openai_api",
                     chunk_index=chunk_index,
                     status_code=response.status_code,
+                    key_source=key.key_source.value,
                     body=response.text[:500],
                 )
                 return []
@@ -563,7 +584,13 @@ def _transcribe_openai_api(wav_path: str, config: Config) -> List[TranscriptSegm
     return [seg for seg in segments if seg.text]
 
 
-def _transcribe_wav(wav_path: str, config: Config) -> List[TranscriptSegment]:
+def _transcribe_wav(
+    wav_path: str,
+    config: Config,
+    *,
+    tenant_id: Optional[str] = None,
+    principal_id: Optional[str] = None,
+) -> List[TranscriptSegment]:
     """Transcribe audio using the worker-configured backend."""
 
     if not bool(getattr(config, "video_transcription_enabled", True)):
@@ -575,7 +602,7 @@ def _transcribe_wav(wav_path: str, config: Config) -> List[TranscriptSegment]:
         return []
 
     if backend == "openai_api":
-        return _transcribe_openai_api(wav_path, config)
+        return _transcribe_openai_api(wav_path, config, tenant_id=tenant_id, principal_id=principal_id)
 
     if backend == "whisper_cli":
         if not shutil.which("whisper"):
@@ -658,7 +685,7 @@ def _materialize_source_video(
     source_artifact_id: str,
     tenant_id: str,
     principal_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
 ) -> tuple[str, Any, Optional[int]]:
     """Fetch and validate the source video, writing it to a temp file.
 
@@ -669,7 +696,7 @@ def _materialize_source_video(
         source_artifact_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     if not source_meta:
         raise DerivationError(f"Source artifact {source_artifact_id} not found")
@@ -680,7 +707,7 @@ def _materialize_source_video(
         source_artifact_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     if not source_bytes or not isinstance(source_bytes, (bytes, bytearray)):
         raise DerivationError("Source video payload missing or not binary")
@@ -711,7 +738,7 @@ def derive_video_visual_artifacts(
     source_artifact_id: str,
     tenant_id: str,
     principal_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
     keyframe_strategy: KeyframeStrategy = KeyframeStrategy.SCENE,
     max_keyframes: int = 12,
     force_regenerate: bool = False,
@@ -721,7 +748,7 @@ def derive_video_visual_artifacts(
     """
 
     store = get_artifact_store()
-    config = Config()
+    config = get_config()
 
     if not force_regenerate:
         existing_poster = store.list(
@@ -730,7 +757,7 @@ def derive_video_visual_artifacts(
             limit=1,
             tenant_id=tenant_id,
             principal_id=principal_id,
-            motet_id=motet_id,
+            project_id=project_id,
         )
         existing_keyframes = store.list(
             kind=ArtifactKind.DERIVED_VIDEO_KEYFRAME,
@@ -738,7 +765,7 @@ def derive_video_visual_artifacts(
             limit=max_keyframes,
             tenant_id=tenant_id,
             principal_id=principal_id,
-            motet_id=motet_id,
+            project_id=project_id,
         )
         if existing_poster and existing_keyframes:
             return {
@@ -763,7 +790,7 @@ def derive_video_visual_artifacts(
         source_artifact_id=source_artifact_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     try:
         probe = ffprobe_json(src_path)
@@ -792,7 +819,7 @@ def derive_video_visual_artifacts(
             },
             tenant_id=tenant_id,
             principal_id=principal_id,
-            motet_id=motet_id,
+            project_id=project_id,
             ttl_seconds=ttl_seconds,
         )
 
@@ -812,7 +839,7 @@ def derive_video_visual_artifacts(
                 },
                 tenant_id=tenant_id,
                 principal_id=principal_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 ttl_seconds=ttl_seconds,
             )
             keyframe_results.append({"id": kid, "t_ms": frame.t_ms, "index": frame.index})
@@ -843,7 +870,7 @@ def derive_video_transcript_artifact(
     source_artifact_id: str,
     tenant_id: str,
     principal_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
     force_regenerate: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -855,7 +882,7 @@ def derive_video_transcript_artifact(
     """
 
     store = get_artifact_store()
-    config = Config()
+    config = get_config()
 
     backend = str(getattr(config, "video_transcription_backend", "none") or "none").strip().lower()
     if not bool(getattr(config, "video_transcription_enabled", True)) or backend == "none":
@@ -878,7 +905,7 @@ def derive_video_transcript_artifact(
             limit=1,
             tenant_id=tenant_id,
             principal_id=principal_id,
-            motet_id=motet_id,
+            project_id=project_id,
         )
         if existing_transcript:
             return {
@@ -893,7 +920,7 @@ def derive_video_transcript_artifact(
         source_artifact_id=source_artifact_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     wav_path: Optional[str] = None
     try:
@@ -912,7 +939,7 @@ def derive_video_transcript_artifact(
             }
 
         wav_path = extract_audio_wav(src_path)
-        segments = _transcribe_wav(wav_path, config)
+        segments = _transcribe_wav(wav_path, config, tenant_id=tenant_id, principal_id=principal_id)
         if not segments:
             return {
                 "status": "skipped",
@@ -942,7 +969,7 @@ def derive_video_transcript_artifact(
             },
             tenant_id=tenant_id,
             principal_id=principal_id,
-            motet_id=motet_id,
+            project_id=project_id,
             ttl_seconds=ttl_seconds,
         )
 

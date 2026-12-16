@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
     Defines the data models for Tool Invocations, which serve as the canonical
@@ -67,7 +67,7 @@ class ToolInvocation(BaseModel):
     # Isolation
     tenant_id: Optional[str] = None
     principal_id: Optional[str] = None
-    motet_id: Optional[str] = None
+    project_id: Optional[str] = None
     
     # Inputs
     arguments_json: str = Field(

@@ -5,13 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-02
+Last Modified: 2026-11-30
 
 Description:
     Unit tests for the prefilled-tool-call path in agentic_loop (ADR-0111):
     synthesis of a canonical tool call, the model_stream-shaped stand-in used to
-    skip the planning model call, and validation/authz against the registry and
-    the agent tool filter.
+    skip the planning model call, and the checks a prefilled call passes: the
+    ones core.tool_call applies (``call_checks.check_call``: the agent's tool
+    filter including prefix and category, the target exists, its arguments
+    against the tool's schema or the workflow's required fields) and the
+    agent's declared tool list.
 
 Dependencies:
     - pytest: test framework
@@ -24,10 +27,11 @@ Usage:
 
 import json
 
+from pydantic import BaseModel, Field
+
 from motet.core.workflow import Workflow, WorkflowRegistry
 from motet.core.reasoning.react.loop_execution import (
     prefilled_stream_data,
-    _prefilled_tool_filter_violation,
     _synthesize_prefilled_tool_call,
     validate_prefilled_tool_calls,
 )
@@ -35,21 +39,29 @@ from motet.core.reasoning.react.agentic_loop_data import (
     AgenticLoopData,
     PrefilledToolCall,
 )
+from motet.core.tools.protocol import ok
+from motet.core.tools.registry import ToolRegistry
 
 
-class _FakeToolRegistry:
-    """Minimal tool registry stub exposing .get()."""
+class _RosterParams(BaseModel):
+    q: str = Field(..., description="Jersey number to look up")
 
-    def __init__(self, known_names):
-        self._known = set(known_names)
 
-    def get(self, name):
-        return object() if name in self._known else None
+def _registry() -> ToolRegistry:
+    reg = ToolRegistry()
+    reg.register(name="memo.roster_lookup", description="Look up a player", func=lambda p: ok({}),
+                 tool_schema=_RosterParams, category="memo")
+    reg.register(name="admin.purge", description="Admin only", func=lambda p: ok({}), category="admin")
+    return reg
 
 
 class _FakeMotet:
+    tenant_id = None
+    principal_id = None
+    metadata: dict = {}
+
     def __init__(self, tools=None):
-        self.tools = tools
+        self.tools = tools if tools is not None else _registry()
 
 
 def _register_workflow(workflow: Workflow) -> None:
@@ -135,35 +147,40 @@ def test_validate_rejects_unknown_workflow():
     prefilled = [PrefilledToolCall(tool_name="workflow_test.does_not_exist", arguments={})]
     err = validate_prefilled_tool_calls(_FakeMotet(), AgenticLoopData(), prefilled)
     assert err is not None
-    assert "Unknown workflow" in err
+    assert "unknown workflow" in err
 
 
 def test_validate_rejects_unknown_tool():
     """A non-workflow tool absent from the registry fails validation."""
-    motet = _FakeMotet(tools=_FakeToolRegistry(known_names={"memo.roster_lookup"}))
     prefilled = [PrefilledToolCall(tool_name="memo.bogus", arguments={})]
-    err = validate_prefilled_tool_calls(motet, AgenticLoopData(), prefilled)
+    err = validate_prefilled_tool_calls(_FakeMotet(), AgenticLoopData(), prefilled)
     assert err is not None
-    assert "Unknown tool" in err
+    assert "memo.bogus" in err
 
 
 def test_validate_accepts_known_tool():
-    """A registered non-workflow tool validates cleanly."""
-    motet = _FakeMotet(tools=_FakeToolRegistry(known_names={"memo.roster_lookup"}))
+    """A registered non-workflow tool with valid arguments validates cleanly."""
     prefilled = [PrefilledToolCall(tool_name="memo.roster_lookup", arguments={"q": "23"})]
-    assert validate_prefilled_tool_calls(motet, AgenticLoopData(), prefilled) is None
+    assert validate_prefilled_tool_calls(_FakeMotet(), AgenticLoopData(), prefilled) is None
+
+
+def test_validate_rejects_arguments_the_schema_refuses():
+    """Arguments are checked against the tool's schema, as core.tool_call checks them."""
+    prefilled = [PrefilledToolCall(tool_name="memo.roster_lookup", arguments={})]
+    err = validate_prefilled_tool_calls(_FakeMotet(), AgenticLoopData(), prefilled)
+    assert err is not None
+    assert "failed validation" in err
 
 
 def test_validate_rejects_any_invalid_entry_in_list():
     """When multiple calls are prefilled, the first invalid entry fails the turn."""
-    motet = _FakeMotet(tools=_FakeToolRegistry(known_names={"memo.roster_lookup"}))
     prefilled = [
-        PrefilledToolCall(tool_name="memo.roster_lookup", arguments={}),
+        PrefilledToolCall(tool_name="memo.roster_lookup", arguments={"q": "1"}),
         PrefilledToolCall(tool_name="memo.bogus", arguments={}),
     ]
-    err = validate_prefilled_tool_calls(motet, AgenticLoopData(), prefilled)
+    err = validate_prefilled_tool_calls(_FakeMotet(), AgenticLoopData(), prefilled)
     assert err is not None
-    assert "Unknown tool" in err
+    assert "memo.bogus" in err
 
 
 def test_validate_rejects_empty_list():
@@ -174,12 +191,29 @@ def test_validate_rejects_empty_list():
 
 def test_validate_rejects_excluded_tool():
     """A tool present in the registry but excluded by the tool filter is rejected."""
-    motet = _FakeMotet(tools=_FakeToolRegistry(known_names={"memo.roster_lookup"}))
     data = AgenticLoopData(tool_filter_metadata={"exclude_tools": ["memo.roster_lookup"]})
-    prefilled = [PrefilledToolCall(tool_name="memo.roster_lookup", arguments={})]
-    err = validate_prefilled_tool_calls(motet, data, prefilled)
+    prefilled = [PrefilledToolCall(tool_name="memo.roster_lookup", arguments={"q": "1"})]
+    err = validate_prefilled_tool_calls(_FakeMotet(), data, prefilled)
     assert err is not None
     assert "excluded" in err
+
+
+def test_validate_applies_the_filters_prefix_and_category():
+    """A discovery agent's prefix and category filters hold for a prefilled call."""
+    prefilled = [PrefilledToolCall(tool_name="admin.purge", arguments={})]
+    by_prefix = AgenticLoopData(tool_filter_metadata={"prefix": ["memo."]})
+    by_category = AgenticLoopData(tool_filter_metadata={"category": ["memo"]})
+    assert "prefix" in (validate_prefilled_tool_calls(_FakeMotet(), by_prefix, prefilled) or "")
+    assert "categor" in (validate_prefilled_tool_calls(_FakeMotet(), by_category, prefilled) or "")
+
+
+def test_validate_holds_a_declared_tool_list():
+    """A turn with a declared tool list takes a prefilled call only for a tool on it."""
+    data = AgenticLoopData(tools=[{"name": "memo.roster_lookup", "description": "x", "parameters": {}}])
+    outside = [PrefilledToolCall(tool_name="admin.purge", arguments={})]
+    inside = [PrefilledToolCall(tool_name="memo.roster_lookup", arguments={"q": "7"})]
+    assert "not one of this agent's tools" in (validate_prefilled_tool_calls(_FakeMotet(), data, outside) or "")
+    assert validate_prefilled_tool_calls(_FakeMotet(), data, inside) is None
 
 
 def test_validate_rejects_workflow_when_no_workflows():
@@ -191,12 +225,6 @@ def test_validate_rejects_workflow_when_no_workflows():
         prefilled = [PrefilledToolCall(tool_name=f"workflow_{wf_id}", arguments={})]
         err = validate_prefilled_tool_calls(_FakeMotet(), data, prefilled)
         assert err is not None
-        assert "Workflows are disabled" in err
+        assert "no_workflows" in err
     finally:
         WorkflowRegistry.unregister(wf_id)
-
-
-def test_tool_filter_violation_none_when_no_metadata():
-    """No tool filter metadata means no violation."""
-    assert _prefilled_tool_filter_violation(None, "memo.anything") is None
-    assert _prefilled_tool_filter_violation({}, "memo.anything") is None

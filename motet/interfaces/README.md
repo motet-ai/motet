@@ -27,7 +27,7 @@ This separation ensures:
  - Tool execution (`/tool`, `/tools`)
  - Memory management (`/memories/*`)
  - Conversation management (`/api/v1/conversations`)
- - Observability (`/metrics`, `/traces/*`)
+ - Observability (`/metrics`, `/api/v1/debug/traces.json`, `/api/v1/debug/traces/{id}.json`)
  - Identity & tenancy (`/me`, `/tenants/*`)
  - Artifacts (`/api/v1/artifacts`, including metadata/tag patching, derived-text chunk indexing status, reindex task status, and indexing policy)
  - Startup (`_lifespan`) registers core command types in the API process, so
@@ -43,29 +43,19 @@ This separation ensures:
  Motet tools), `agent` (full agent stack with memory and artifact RAG)
  - See `api/openai_compat/README.md` for setup, policy, and security posture
 
-- **`cli.py`**: Command-line interface (`motet-cli`) aligned with HTTP APIs
- - Interactive chat mode
- - Batch processing capabilities
- - Configuration management
- - Development utilities
-
 ### Supporting Components
-- **`sessions.py`**: In-memory session manager
- - Conversation history storage
- - Context window management
- - Session lifecycle management
 
 - **`templates/`**: Supporting HTML templates
- - Trace visualization (`traces.html`, `trace_detail.html`)
- - Auth flow pages (`auth_success.html`, `auth_error.html`, `auth_cli_success.html`)
- - OAuth flow pages (`oauth_success.html`, `oauth_error.html`)
+ - Auth flow pages (`auth_success.html`, `auth_error.html`)
+ - OAuth flow pages (`oauth_popup.html`, the page a sign-in popup opens on, which asks the page that opened it for its verifier before the sign-in starts; `oauth_confirm.html`; `oauth_success.html`, `oauth_error.html`)
+ - Shared partials (`_page_head.html`, `_logo.html`, `_status_icon.html`): the pages share the apps' colours, card and wordmark, and open in the light or dark theme last chosen in Chat Explorer or Manage
 
 ## Key Features
 
 ### 🚀 Distributed Architecture Integration
 - **Fully distributed execution**: All operations route through distributed workers
 - **MCP tool support**: Seamless integration with Playwright and other MCP tools
-- **State-aware routing**: Intelligent worker selection based on capabilities
+- **State-aware routing**: Intelligent worker selection based on the components a worker serves
 - **Distributed metrics**: Comprehensive observability across all workers
 
 ### 🔧 Advanced Capabilities
@@ -81,7 +71,7 @@ This separation ensures:
 - **Multi-tenant architecture**: Tenant isolation and scoping
 - **Role-based access control**: Granular permissions system
 - **Development headers**: Configurable auth bypass for development (dev mode only)
-- **See**: `docs/operations/authentication.md` for complete authentication guide
+- **See**: [Authentication](../../docs/developer_onboarding/authentication.md)
 
 ### 📊 Observability
 - **Distributed tracing**: End-to-end request tracking
@@ -93,7 +83,7 @@ This separation ensures:
 
 ### Chat & Reasoning
 - `POST /api/v1/chat` - Chat completion (SSE when `stream: true`)
-- `WS /api/v1/chat/ws` - Bidirectional chat WebSocket
+- `WS /api/v1/chat/ws` - The same turns over one socket: each message a `POST /api/v1/chat` body, each reply message an SSE frame as `{"event", "data"}`
 - `GET /api/v1/workflows` - List registered workflows
 - `POST /api/v1/workflows/validate` - Validate authored YAML/JSON workflow
 - `POST /api/v1/workflows/register` - Register user.* workflow definition
@@ -101,15 +91,17 @@ This separation ensures:
 - `POST /api/v1/workflows/execute` - Execute a workflow
 
 ### Memory & Sessions
-- `GET /memories` - List memory entries
-- `POST /memories/tag` - Tag memories
+- `GET /api/v1/memories/facts` - The caller's facts and the project's (Chat Explorer's Memory panel); `POST`, `PATCH /facts/{id}`, `DELETE /facts/{id}` write, edit and forget them
+- `GET /api/v1/memories/facts/summary` - Counts per person without text (tenant admins); a person's text only through the audited `POST /facts/people/{id}/view`
+- `GET /api/v1/memories/facts/search` / `GET /api/v1/memories/conversations/search` - The caller's facts by meaning; what was said in the caller's own conversations, with dates (`include_older=true` also searches conversations with no turn for 30 days)
 - `GET /api/v1/conversations` - List conversations for principal in tenant
+- `GET /api/v1/conversations/{id}` - A page of a conversation's turns (the newest 50 unless `page_size` says; `cursor` = the previous page's `next_cursor` for the turns before), counts and summary
 - `POST /api/v1/conversations/{id}/clear` - Clear conversation and associated memory
 
 ### Observability
 - `GET /metrics` - Prometheus metrics endpoint
-- `GET /traces` - Distributed trace listing
-- `GET /traces/{id}` - Detailed trace view
+- `GET /api/v1/debug/traces.json` - Stored trace listing (debug mode, admin)
+- `GET /api/v1/debug/traces/{id}.json` - Stored trace events (debug mode, admin)
 - `GET /health` - Liveness (Redis PING and component presence). Docker uses this path.
 - `GET /health/vector` - Valkey Search index probe (off the request loop, 2s timeout)
 
@@ -120,7 +112,7 @@ This separation ensures:
 ## Development
 
 ### Frontend Applications
-- `/chat-explorer` - Chat Explorer (multi-surface reference chat UI)
+- `/chat` - Chat Explorer (multi-surface reference chat UI)
 - `/manage` - Operations dashboard (Vite/React)
 
 OpenAI-compatible facade (when `MOTET_OPENAI_COMPAT_ENABLED=true`): `/v1` — see `api/openai_compat/`.
@@ -130,7 +122,6 @@ See `motet/interfaces/frontend/README.md` for development setup.
 ### Configuration
 Key environment variables:
 - `MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS=true` - Enable dev auth headers
-- `MOTET_CONVERSATION_CONTEXT_WINDOW=10` - Session history limit
 - `MOTET_MCP_ENABLED=true` - Enable MCP tool discovery
 
 ### Headers for Development
@@ -141,7 +132,6 @@ When `MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS=true`:
 
 ## Future Enhancements
 
-- **WebSocket feature parity**: Full real-time capabilities
 - **GraphQL API**: Flexible query interface
 - **Enhanced UI**: Multi-tab interface with history export
 - **Advanced auth**: OAuth2/OIDC integration

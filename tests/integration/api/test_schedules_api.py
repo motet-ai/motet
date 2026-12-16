@@ -2,7 +2,7 @@
 Integration tests for Schedules API endpoints.
 
 Tests all schedule management endpoints including:
-- Schedule creation (one-time, recurring, conditional)
+- Schedule creation (one-time, recurring; conditional is refused)
 - Schedule listing and filtering
 - Schedule retrieval and details
 - Schedule suspension and resumption
@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -46,11 +47,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_schedules_api")
     sa_manager = ServiceAccountManager(redis_client)
     
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-schedules-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -258,6 +259,31 @@ def test_create_recurring_schedule(test_headers):
                 assert response.status_code in [200, 400, 404, 500], \
                     f"Expected 200, 400, 404, or 500, got {response.status_code}: {response.text}"
         
+        asyncio.run(_run())
+
+
+@pytest.mark.integration
+def test_create_conditional_schedule_is_refused(test_headers):
+    """A conditional schedule is refused at create time with a message saying why."""
+    with with_env({
+        "MOTET_API_KEY": "test-key",
+        "MOTET_REDIS_URL": os.getenv("MOTET_REDIS_URL", "redis://localhost:6379/0"),
+        "MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS": "false"
+    }):
+        app = create_app()
+
+        async def _run():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=10) as client:
+                response = await client.post(
+                    "/api/v1/schedules/",
+                    json={"command_type": "test_command", "command_data": {"test": "data"},
+                          "schedule_type": "conditional", "condition_expression": "queue_depth > 1000"},
+                    headers=test_headers,
+                )
+                assert response.status_code == 422, response.text
+                assert "conditional schedules are not supported" in response.text
+
         asyncio.run(_run())
 
 

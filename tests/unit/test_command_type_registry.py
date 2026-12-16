@@ -4,15 +4,14 @@ Unit tests for CommandTypeRegistry (Phase 2 - ADR-0024)
 Tests the unified command type registry for managing command implementations.
 """
 
-import pytest
 import threading
 from typing import Dict, Any
-from pydantic import BaseModel
+
+import pytest
 
 from motet.core.commands.command_type_registry import (
     CommandTypeRegistry,
     CommandImplementationType,
-    CommandRegistration,
     command_type_registry,
     register_command_type,
     get_command_registration,
@@ -25,6 +24,27 @@ from motet.core.commands.base_command_data import BaseCommandData
 # ========================================
 # Test Fixtures
 # ========================================
+
+@pytest.fixture(autouse=True)
+def _restore_process_registry():
+    """These tests clear the process-wide registry; put back what it held.
+
+    Command modules register when first imported, and importing them again
+    does not re-register, so a registry left empty stays empty for every
+    later test in the session.
+    """
+    registry = command_type_registry
+    entries = dict(registry._entries)
+    versions = {key: dict(by_version) for key, by_version in registry._versions.items()}
+    stats = dict(registry._stats)
+    yield
+    with registry._lock:
+        registry._entries.clear()
+        registry._entries.update(entries)
+        registry._versions.clear()
+        registry._versions.update(versions)
+        registry._stats = stats
+
 
 class SampleCommandData(BaseCommandData):
     """Sample data class for command registry tests (name avoids pytest collecting as test class)."""
@@ -291,32 +311,6 @@ class TestVersionManagement:
         v2 = command_type_registry.get("versioned_cmd", version="2.0.0")
         assert v2.version == "2.0.0"
     
-    def test_get_all_versions(self):
-        """Test getting all versions of a command."""
-        command_type_registry.register_command(
-            "versioned_cmd", MockDistributedCommand,
-            CommandImplementationType.CLASS_BASED,
-            version="1.0.0",
-            overwrite=True
-        )
-        command_type_registry.register_command(
-            "versioned_cmd", MockDistributedCommand,
-            CommandImplementationType.CLASS_BASED,
-            version="2.0.0",
-            overwrite=True
-        )
-        command_type_registry.register_command(
-            "versioned_cmd", MockDistributedCommand,
-            CommandImplementationType.CLASS_BASED,
-            version="1.5.0",
-            overwrite=True
-        )
-        
-        versions = command_type_registry.get_versions("versioned_cmd")
-        assert len(versions) == 3
-        # Should be sorted in descending order
-        assert versions == ["2.0.0", "1.5.0", "1.0.0"]
-    
     def test_is_registered_with_version(self):
         """Test checking registration for specific version."""
         command_type_registry.register_command(
@@ -449,7 +443,7 @@ class TestUnregistration:
         removed = command_type_registry.unregister_namespace("bundle_ns")
         assert removed == ["bundle_ns.cmd_a", "bundle_ns.cmd_b"]
         assert not command_type_registry.is_registered("bundle_ns.cmd_a")
-        assert command_type_registry.get_versions("bundle_ns.cmd_a") == []
+        assert not command_type_registry.is_registered("bundle_ns.cmd_a", version="1.0.0")
         assert command_type_registry.is_registered("other.keep")
         stats = command_type_registry.get_stats()
         assert stats["registered"] == 1

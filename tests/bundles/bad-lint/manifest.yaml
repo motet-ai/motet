@@ -1,4 +1,6 @@
 format_version: "1"
+type: tools
+namespace: "bad-lint"
 name: "bad-lint"
 version: "1.0.0"
 description: "Intentionally broken bundle used for negative lint / validate tests."

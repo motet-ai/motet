@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ADR-0105: MCP servers are NOT built into the worker image. Each MCP server runs in its
-# own Docker sidecar (config/mcp_instance_manager.yaml exec_image: motet-google-workspace-mcp,
-# motet-playwright-mcp, ...) spawned by the `mcp-manager` sibling; npx servers use
-# MOTET_MCP_DOCKER_IMAGE=node:20-bookworm-slim. So the worker no longer installs Node,
-# the workspace-mcp fork (pip -e), or builds web-search-mcp (npm/tsc).
-# (If you ever run a worker with MOTET_MCP_EXEC_BACKEND=subprocess, build those MCP servers
-# in a derived image instead of here.)
+# Installs Playwright's Chromium for the worker image. MCP servers do not run here:
+# each runs in its own sidecar image (exec_image in config/mcp_instance_manager.yaml)
+# started by mcp-manager.
 
 # Install Chromium once via Python Playwright only.
 # The MCP server uses PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH (set in mcp_instance_manager.yaml)
 # to point at the symlink /usr/local/bin/chromium, so it skips its own version-specific
 # browser discovery and reuses the same binary.
-python -m playwright install chromium
+# --no-shell: http_get_browser launches the full chrome binary by path (CHROME_BIN or
+# the PLAYWRIGHT_BROWSERS_PATH scan), so the separate headless shell (~260 MB) is unused.
+python -m playwright install --no-shell chromium
 
 # Symlink so CHROME_BIN/CHROME_PATH point at Playwright's Chromium (shared by http_get_browser and MCP)
-# Prefer classic chromium (chrome); fall back to headless_shell (newer Playwright on Linux)
+# Prefer classic chromium (chrome); fall back to a headless_shell if one is present
 PLAYWRIGHT_BROWSERS="${PLAYWRIGHT_BROWSERS_PATH:-/tmp/playwright-browsers}"
-PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" -path '*chromium*/chrome-linux/chrome' -type f 2>/dev/null | head -1)
+# chrome-linux* covers chrome-linux (amd64) and chrome-linux-arm64 (arm64).
+PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" -path '*chromium*/chrome-linux*/chrome' -type f 2>/dev/null | head -1)
 if [ -z "$PLAYWRIGHT_CHROME" ]; then
-    PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" -path '*chromium*/chrome-linux/headless_shell' -type f 2>/dev/null | head -1)
+    PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" \( -path '*chromium*/chrome-linux*/headless_shell' -o -path '*chromium*/chrome-headless-shell-linux*/chrome-headless-shell' \) -type f 2>/dev/null | head -1)
 fi
 if [ -n "$PLAYWRIGHT_CHROME" ]; then
     mkdir -p /usr/local/bin

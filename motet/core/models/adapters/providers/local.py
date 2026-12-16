@@ -5,16 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-11
 
 Description:
     Local adapter that uses LocalInferenceClient via Redis Streams.
     Implements the canonical adapter interface without provider objects.
 
 Dependencies:
-    - motet.core.models.local: LocalInferenceClient
+    - motet.core.models.local.inference_client: LocalInferenceClient
     - motet.core.distributed.redis_manager: UnifiedRedisManager
-    - motet.core.models.local: LocalInferenceClient awaits Redis Streams on a command portal
+    - motet.core.models.local.inference_client: LocalInferenceClient awaits Redis Streams on a command portal
     - motet.core.models.local.reasoning: pure parsing helpers (think split, usage /
       finish-reason mapping, tool-call parsing)
     - motet.core.types: Canonical protocol models
@@ -81,7 +81,7 @@ from ...local.reasoning import (
     map_usage,
     parse_tool_calls,
 )
-from ..base import CapabilityDescriptor
+from ..base import CapabilityDescriptor, require_model_name
 from ...registry import get_model_spec
 from ...specs import (
     CAP_STREAM,
@@ -121,48 +121,13 @@ logger = structlog.get_logger(__name__)
 
 def _get_client() -> Any:
     try:
-        from ...local import LocalInferenceClient
+        from ...local.inference_client import LocalInferenceClient
     except Exception as exc:
         raise RuntimeError("LocalInferenceClient not available") from exc
 
     redis_manager = UnifiedRedisManager()
     redis_client = redis_manager.get_sync_client()
     return LocalInferenceClient(redis_client)
-
-
-def _tool_call_name_and_args(tool_call: Any) -> Optional[Dict[str, Any]]:
-    """Extract ``{"name", "arguments"}`` from a canonical-or-legacy tool-call dict.
-
-    Tolerates the three shapes tool calls arrive in (ADR-0064 canonical
-    ``tool_name``/``arguments``/``arguments_json``; ChatCompletions
-    ``function.name``/``function.arguments``; Responses ``name``/``arguments``)
-    so the synthesized assistant turn matches what the model emitted regardless
-    of provenance.
-    """
-    if not isinstance(tool_call, dict):
-        return None
-    name = tool_call.get("tool_name") or tool_call.get("name")
-    args: Any = tool_call.get("arguments")
-    fn = tool_call.get("function")
-    if isinstance(fn, dict):
-        name = name or fn.get("name")
-        if args is None:
-            args = fn.get("arguments")
-    if args is None:
-        raw = tool_call.get("arguments_json")
-        if isinstance(raw, str) and raw.strip():
-            try:
-                args = json.loads(raw)
-            except (TypeError, ValueError):
-                args = raw
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except (TypeError, ValueError):
-            pass
-    if not name:
-        return None
-    return {"name": str(name), "arguments": args if args is not None else {}}
 
 
 def _assistant_tool_call_text(message: Any) -> str:
@@ -419,9 +384,7 @@ class LocalAdapter:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for local adapter")
+        model_name = require_model_name(request, adapter="local")
 
         temperature = settings.get("temperature", 0.7)
         max_tokens = settings.get("max_tokens", _DEFAULT_LOCAL_MAX_TOKENS)
@@ -434,7 +397,7 @@ class LocalAdapter:
             tools_kwargs = self._tools_kwargs(request, model_name)
             tracer = get_tracer("imf.model")
             with tracer.start_as_current_span(f"model:local:{model_name}"):
-                result = client.infer_sync(
+                result = client.infer(
                     model_id=model_name,
                     messages=formatted_messages,
                     temperature=temperature,
@@ -493,9 +456,7 @@ class LocalAdapter:
 
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for local adapter")
+        model_name = require_model_name(request, adapter="local")
 
         temperature = settings.get("temperature", 0.7)
         max_tokens = settings.get("max_tokens", _DEFAULT_LOCAL_MAX_TOKENS)
@@ -582,7 +543,7 @@ class LocalAdapter:
                         finish_reason = event.get("finish_reason")
                         usage = map_usage(event.get("usage"))
                 elif event:
-                    # Legacy simple string token.
+                    # Bare string token (vLLM/transformers engines).
                     yield from _route(str(event))
 
             # Drain any buffered partial-tag tail.

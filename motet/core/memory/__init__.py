@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-01
 
 Description:
     Memory management system for the Motet distributed framework.
@@ -14,11 +14,10 @@ Description:
 Dependencies:
     - Redis: Distributed memory storage
     - Valkey Search: LTM semantic index
-    - ChromaDB, pgvector: Optional for non-memory use (e.g. migration, tests)
     - Base store implementations
 
 Usage:
-    from motet.core.memory import InMemoryStore, RedisStore, ChromaVectorStore
+    from motet.core.memory import InMemoryStore, RedisStore, ValkeyVectorStore
     
     # Create memory store
     store = InMemoryStore(ttl_seconds=3600)
@@ -42,8 +41,6 @@ from ..types import BaseRegistry
 from .base import BaseStore, VectorStoreBase, CacheMixin
 from .inmemory import InMemoryStore
 from .redis_store import RedisStore
-from .chroma_store import ChromaVectorStore
-from .pgvector_store import PGVectorStore
 from .valkey_vector_store import ValkeyVectorStore
 
 
@@ -86,8 +83,6 @@ __all__ = [
     "CacheMixin",
     "InMemoryStore",
     "RedisStore",
-    "ChromaVectorStore",
-    "PGVectorStore",
     "ValkeyVectorStore",
     "store_registry",
 ]

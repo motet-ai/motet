@@ -5,10 +5,13 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-09
 
 Description:
     Worker process health monitor for the Motet distributed framework.
+    Measures each worker process's CPU and memory (USS), classifies it
+    healthy / warning / critical / stuck / unresponsive, and builds the
+    worker's utilization summary (slot ceiling, health score, memory).
 
 Dependencies:
     - typing: Type hints and annotations
@@ -18,21 +21,25 @@ Usage:
     from motet.core.workers.process_health_monitor import ProcessHealthMonitor
 
 Notes:
-    - Provides core functionality
-    - Integrates with distributed architecture
+    - The parent coordinator's health thread calls
+      perform_comprehensive_health_check every few seconds and stores the
+      utilization summary for routing and Manage. A critical or stuck
+      process is logged at warning level; the monitor never terminates a
+      process or worker.
 """
 
 
 import os
 import time
-import signal
 import psutil
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 from pydantic import BaseModel
 # Removed: from concurrent.futures import ThreadPoolExecutor, as_completed
 # Now using WorkerPool for pool-aware execution (ADR-0033)
 from enum import Enum
 import structlog
+
+from motet.core.utils.env import env_float
 
 logger = structlog.get_logger(__name__)
 
@@ -136,12 +143,12 @@ class ProcessHealthMetrics(BaseModel):
         container. Use this for dashboards, threshold decisions, and
         OOM-proximity reasoning.
 
-        ``memory_rss_mb`` is the legacy RSS reading kept for diagnostics
-        and historical comparison. It includes file-backed mappings
+        ``memory_rss_mb`` is the RSS reading, reported for diagnostics.
+        It includes file-backed mappings
         (shared libraries, mmap'd artifact payloads, or other file-backed mappings)
         which are evictable by the kernel under cgroup pressure and
         therefore overstate true OOM exposure. Do **not** use it for
-        new threshold logic.
+        threshold logic.
 
         On platforms where USS is unavailable (e.g. macOS without
         elevated privileges, or a kernel that does not expose
@@ -158,9 +165,6 @@ class ProcessHealthMetrics(BaseModel):
     create_time: float
     last_check: float
     response_time_ms: Optional[float] = None
-    active_tasks: int = 0
-    completed_tasks: int = 0
-    failed_tasks: int = 0
     consecutive_failures: int = 0
     health_status: ProcessHealthStatus = ProcessHealthStatus.HEALTHY
     
@@ -213,9 +217,6 @@ class WorkerUtilizationSummary(BaseModel):
     total_memory_rss_mb: float = 0.0  # sum of RSS — diagnostic; double-counts shared pages in prefork
     cgroup_memory_working_set_mb: float = 0.0  # container cgroup working set; matches `docker stats`
     avg_memory_percent: float
-    total_active_tasks: int
-    total_completed_tasks: int
-    total_failed_tasks: int
     overall_health_score: float  # 0.0 to 1.0
     last_updated: float
     
@@ -238,7 +239,6 @@ class ProcessHealthMonitor:
     - Performs individual health checks with configurable thresholds
     - Terminates stuck or unhealthy processes
     - Aggregates utilization data for routing decisions
-    - Integrates with circuit breakers for failure handling
     """
     
     def __init__(self, worker_id: str, pool_type: str = "fork", worker_concurrency: Optional[int] = None):
@@ -251,9 +251,8 @@ class ProcessHealthMonitor:
         # Health check thresholds (configurable)
         self.cpu_warning_threshold = 80.0  # 80% CPU
         self.cpu_critical_threshold = 95.0  # 95% CPU
-        self.memory_warning_threshold = float(os.getenv("MOTET_MEMORY_WARNING_MB", "1200"))  # 1200MB default
-        self.memory_critical_threshold = float(os.getenv("MOTET_MEMORY_CRITICAL_MB", "1800"))  # 1800MB default
-        self.response_timeout_ms = 5000  # 5 second response timeout
+        self.memory_warning_threshold = env_float("MOTET_MEMORY_WARNING_MB", 1200.0)  # 1200MB default
+        self.memory_critical_threshold = env_float("MOTET_MEMORY_CRITICAL_MB", 1800.0)  # 1800MB default
         self.consecutive_failure_threshold = 3  # 3 consecutive failures = stuck
         
         # Process tracking
@@ -340,15 +339,8 @@ class ProcessHealthMonitor:
             # Get existing metrics for trend analysis
             existing_metrics = self._process_metrics.get(pid)
             
-            # Initialize counters from existing metrics or defaults
-            active_tasks = existing_metrics.active_tasks if existing_metrics else 0
-            completed_tasks = existing_metrics.completed_tasks if existing_metrics else 0
-            failed_tasks = existing_metrics.failed_tasks if existing_metrics else 0
             consecutive_failures = existing_metrics.consecutive_failures if existing_metrics else 0
-            
-            # TODO: Implement task counting via worker registration / readiness
-            # For now, we'll use placeholder values
-            
+
             # Determine health status based on thresholds
             health_status = self._determine_health_status(
                 cpu_percent, memory_mb, memory_percent, status, consecutive_failures
@@ -365,9 +357,6 @@ class ProcessHealthMonitor:
                 status=status,
                 create_time=create_time,
                 last_check=time.time(),
-                active_tasks=active_tasks,
-                completed_tasks=completed_tasks,
-                failed_tasks=failed_tasks,
                 consecutive_failures=consecutive_failures,
                 health_status=health_status
             )
@@ -465,86 +454,6 @@ class ProcessHealthMonitor:
         
         return ProcessHealthStatus.HEALTHY
     
-    def terminate_stuck_process(self, pid: int, force: bool = False) -> bool:
-        """
-        Terminate a stuck or unhealthy process.
-        
-        Args:
-            pid: Process ID to terminate
-            force: If True, use SIGKILL instead of SIGTERM
-            
-        Returns:
-            True if process was terminated, False otherwise
-        """
-        try:
-            process = psutil.Process(pid)
-            
-            logger.warning("Terminating stuck process", 
-                          worker_id=self.worker_id,
-                          pid=pid,
-                          force=force,
-                          process_status=process.status())
-            
-            if force:
-                # Force kill with SIGKILL
-                process.kill()
-                signal_used = "SIGKILL"
-            else:
-                # Graceful termination with SIGTERM
-                process.terminate()
-                signal_used = "SIGTERM"
-            
-            # Wait for process to terminate (up to 10 seconds)
-            try:
-                process.wait(timeout=10)
-                terminated = True
-            except psutil.TimeoutExpired:
-                if not force:
-                    # Graceful termination failed, try force kill
-                    logger.warning("Graceful termination failed, forcing kill", 
-                                  worker_id=self.worker_id,
-                                  pid=pid)
-                    return self.terminate_stuck_process(pid, force=True)
-                else:
-                    terminated = False
-            
-            if terminated:
-                logger.info("Process terminated successfully", 
-                           worker_id=self.worker_id,
-                           pid=pid,
-                           signal=signal_used)
-                
-                # Remove from tracking
-                if pid in self._process_metrics:
-                    del self._process_metrics[pid]
-                
-                return True
-            else:
-                logger.error("Failed to terminate process", 
-                            worker_id=self.worker_id,
-                            pid=pid,
-                            signal=signal_used)
-                return False
-                
-        except psutil.NoSuchProcess:
-            # Process already terminated
-            logger.info("Process already terminated", 
-                       worker_id=self.worker_id,
-                       pid=pid)
-            
-            if pid in self._process_metrics:
-                del self._process_metrics[pid]
-            
-            return True
-            
-        except Exception as e:
-            logger.error("Failed to terminate process", 
-                        worker_id=self.worker_id,
-                        pid=pid,
-                        error=str(e),
-                        exc_info=True)
-            return False
-    
     def perform_comprehensive_health_check(self) -> List[ProcessHealthMetrics]:
         """
         Perform comprehensive health check on all worker processes.
@@ -598,14 +507,11 @@ class ProcessHealthMonitor:
                         status="unknown",
                         create_time=now_ts,
                         last_check=now_ts,
-                        active_tasks=0,
-                        completed_tasks=0,
-                        failed_tasks=0,
                         consecutive_failures=1,
                         health_status=ProcessHealthStatus.UNRESPONSIVE,
                     ))
         
-        # Check if any processes need termination (after parallel collection)
+        # Report unhealthy processes; the monitor observes and never terminates.
         for metrics in all_metrics:
             if metrics.health_status in [ProcessHealthStatus.STUCK, ProcessHealthStatus.CRITICAL]:
                 logger.warning("Unhealthy process detected", 
@@ -615,89 +521,6 @@ class ProcessHealthMonitor:
                               cpu_percent=metrics.cpu_percent,
                               memory_mb=metrics.memory_mb,
                               consecutive_failures=metrics.consecutive_failures)
-                
-                # Implement termination policy - integrate with WorkerLifecycleService
-                if metrics.health_status == ProcessHealthStatus.STUCK:
-                    logger.critical("Process is stuck and will be terminated", 
-                                   worker_id=self.worker_id,
-                                   pid=metrics.pid)
-                    
-                    # Schedule termination via WorkerLifecycleService
-                    try:
-                        # Import here to avoid circular dependencies
-                        import asyncio
-                        from ..distributed.worker_lifecycle import get_lifecycle_service, TerminationReason, TerminationMethod
-                        
-                        # Create async task to terminate the worker
-                        async def terminate_stuck_worker():
-                            try:
-                                lifecycle_service = get_lifecycle_service()
-                                result = lifecycle_service.terminate_worker(
-                                    worker_id=self.worker_id,
-                                    reason=TerminationReason.STUCK_TASKS,
-                                    method=TerminationMethod.GRACEFUL_SHUTDOWN,
-                                    timeout_seconds=30
-                                )
-                                logger.info("Stuck worker termination completed", 
-                                          worker_id=self.worker_id,
-                                          result=result)
-                            except Exception as e:
-                                logger.error("Failed to terminate stuck worker", 
-                                           worker_id=self.worker_id,
-                                           error=str(e))
-                        
-                        # Schedule the termination (non-blocking)
-                        loop = asyncio.get_event_loop()
-                        loop.create_task(terminate_stuck_worker())
-                        
-                    except Exception as e:
-                        logger.error("Failed to schedule worker termination", 
-                                   worker_id=self.worker_id,
-                                   pid=metrics.pid,
-                                   error=str(e))
-                
-                elif metrics.health_status == ProcessHealthStatus.CRITICAL:
-                    logger.warning("Process is critical - monitoring for escalation", 
-                                 worker_id=self.worker_id,
-                                 pid=metrics.pid,
-                                 consecutive_failures=metrics.consecutive_failures)
-                    
-                    # Escalate to termination if critical for too long
-                    if metrics.consecutive_failures >= 3:
-                        logger.critical("Critical process escalated to termination", 
-                                       worker_id=self.worker_id,
-                                       pid=metrics.pid)
-                        
-                        try:
-                            import asyncio
-                            from ..distributed.worker_lifecycle import get_lifecycle_service, TerminationReason, TerminationMethod
-                            
-                            async def terminate_critical_worker():
-                                try:
-                                    lifecycle_service = get_lifecycle_service()
-                                    result = lifecycle_service.terminate_worker(
-                                        worker_id=self.worker_id,
-                                        reason=TerminationReason.HIGH_ERROR_RATE,
-                                        method=TerminationMethod.GRACEFUL_SHUTDOWN,
-                                        timeout_seconds=60
-                                    )
-                                    logger.info("Critical worker termination completed", 
-                                              worker_id=self.worker_id,
-                                              result=result)
-                                except Exception as e:
-                                    logger.error("Failed to terminate critical worker", 
-                                               worker_id=self.worker_id,
-                                               error=str(e))
-                            
-                            # Schedule the termination (non-blocking)
-                            loop = asyncio.get_event_loop()
-                            loop.create_task(terminate_critical_worker())
-                            
-                        except Exception as e:
-                            logger.error("Failed to schedule critical worker termination", 
-                                       worker_id=self.worker_id,
-                                       pid=metrics.pid,
-                                       error=str(e))
         
         logger.info("Comprehensive health check completed", 
                    worker_id=self.worker_id,
@@ -728,9 +551,6 @@ class ProcessHealthMonitor:
                 total_memory_rss_mb=0.0,
                 cgroup_memory_working_set_mb=_read_cgroup_working_set_mb(),
                 avg_memory_percent=0.0,
-                total_active_tasks=0,
-                total_completed_tasks=0,
-                total_failed_tasks=0,
                 overall_health_score=0.0,
                 last_updated=time.time()
             )
@@ -745,15 +565,12 @@ class ProcessHealthMonitor:
         actual_process_count = len(process_metrics)
         avg_cpu = sum(m.cpu_percent for m in process_metrics) / actual_process_count
         # ADR-0107 metric-fix: total_memory_mb is sum of USS (additive, no
-        # double-count of shared pages); total_memory_rss_mb is the legacy
-        # sum-of-RSS kept for diagnostics and historical comparison.
+        # double-count of shared pages); total_memory_rss_mb is the
+        # sum-of-RSS, reported for diagnostics.
         total_memory = sum(m.memory_mb for m in process_metrics)
         total_memory_rss = sum(m.memory_rss_mb for m in process_metrics)
         cgroup_working_set = _read_cgroup_working_set_mb()
         avg_memory_percent = sum(m.memory_percent for m in process_metrics) / actual_process_count
-        total_active_tasks = sum(m.active_tasks for m in process_metrics)
-        total_completed_tasks = sum(m.completed_tasks for m in process_metrics)
-        total_failed_tasks = sum(m.failed_tasks for m in process_metrics)
         
         # Slot pools share one OS process; advertised capacity is the
         # --max-async-tasks / MOTET_WORKER_CONCURRENCY ceiling. Fork
@@ -798,28 +615,25 @@ class ProcessHealthMonitor:
             total_memory_rss_mb=total_memory_rss,
             cgroup_memory_working_set_mb=cgroup_working_set,
             avg_memory_percent=avg_memory_percent,
-            total_active_tasks=total_active_tasks,
-            total_completed_tasks=total_completed_tasks,
-            total_failed_tasks=total_failed_tasks,
             overall_health_score=overall_health_score,
             last_updated=time.time()
         )
     
-    def store_utilization_data_sync(self, utilization: WorkerUtilizationSummary, 
-                                   process_metrics: Optional[List[ProcessHealthMetrics]] = None) -> None:
+    def store_utilization_data_sync(self, utilization: WorkerUtilizationSummary) -> None:
         """
         Store worker utilization data in Redis for routing decisions (synchronous version).
-        Also updates circuit breaker states based on health metrics.
         
         Args:
             utilization: WorkerUtilizationSummary to store
-            process_metrics: Optional list of ProcessHealthMetrics for circuit breaker updates
         """
         try:
             from ..distributed.redis_manager import store_structured_data_sync
             
-            # Store utilization data with TTL
-            utilization_key = f"worker:utilization:{self.worker_id}"
+            from motet.core.distributed.tenant_keys import worker_utilization_key
+            from motet.core.workers.worker_assignment import get_worker_assignment
+
+            # This worker's own row, under its tenant once it serves one.
+            utilization_key = worker_utilization_key(get_worker_assignment(), self.worker_id)
             
             store_structured_data_sync(
                 client_id="process_health_monitoring",
@@ -827,24 +641,6 @@ class ProcessHealthMonitor:
                 data=utilization.to_dict(),
                 format_type="hash"
             )
-            
-            # Update circuit breaker states if process metrics provided
-            if process_metrics:
-                try:
-                    from .process_circuit_breakers import get_circuit_breaker_manager
-                    
-                    # Update circuit breaker states synchronously (without storing to Redis)
-                    manager = get_circuit_breaker_manager()
-                    manager.update_from_utilization_summary(utilization, process_metrics)
-                    
-                    logger.debug("Circuit breaker states updated", 
-                                worker_id=self.worker_id,
-                                process_count=len(process_metrics))
-                    
-                except Exception as cb_error:
-                    logger.error("Failed to update circuit breaker states", 
-                                worker_id=self.worker_id,
-                                error=str(cb_error))
             
             logger.debug("Worker utilization data stored", 
                         worker_id=self.worker_id,
@@ -892,24 +688,10 @@ def perform_worker_health_check_sync(worker_id: str) -> WorkerUtilizationSummary
     # Calculate utilization summary
     utilization = monitor.calculate_worker_utilization(process_metrics)
     
-    # Store in Redis for routing and update circuit breakers (sync version)
-    monitor.store_utilization_data_sync(utilization, process_metrics)
+    # Store in Redis for routing (sync version)
+    monitor.store_utilization_data_sync(utilization)
     
     return utilization
-
-
-async def perform_worker_health_check(worker_id: str) -> WorkerUtilizationSummary:
-    """
-    Convenience function to perform a complete health check and return utilization summary (async version).
-    
-    Args:
-        worker_id: Worker ID to check
-        
-    Returns:
-        WorkerUtilizationSummary with current health data
-    """
-    # Use the sync version since all the underlying operations are sync
-    return perform_worker_health_check_sync(worker_id)
 
 
 # Export main classes and functions
@@ -920,5 +702,4 @@ __all__ = [
     'ProcessHealthMonitor',
     'create_process_health_monitor',
     'perform_worker_health_check_sync',
-    'perform_worker_health_check'
 ]

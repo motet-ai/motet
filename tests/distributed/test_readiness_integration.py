@@ -6,10 +6,8 @@ These tests help identify why workers aren't registering with the readiness serv
 
 import os
 import pytest
-import asyncio
-import time
 import redis.asyncio as redis
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from motet.core.distributed.worker_readiness import (
     WorkerReadinessService,

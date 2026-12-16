@@ -5,45 +5,211 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-28
+Last Modified: 2026-12-08
 
 Description:
-    Implements token budgeting and final token counting for the context
-    preparation pipeline. It keeps protected agent skill messages and
-    prompt-policy system prefixes (client harness + Motet appendix) while
-    trimming older conversation history and sanitizing any orphaned tool-call
-    spans left behind by budget enforcement. It also enforces the request image
-    budget so context replay cannot exceed the model renderer's multimodal
-    limits.
+    The last stage of the context preparation pipeline: it holds a
+    conversation's history to the turn's history size, in tokens, and counts
+    what the model receives. Every system message is kept (the agent's
+    prompt, Motet's memory facts and Files, per-turn notes and protected
+    client prompts: all belong to the turn being answered) and counts first;
+    past turns are then kept from the newest back, whole turns only, and the
+    turn being answered is always kept. The cut moves in blocks of
+    ``HISTORY_BLOCK_TURNS`` turns, so the start of the history a model sees
+    stays the same between blocks and a provider's cached prefix stays
+    valid; when fewer than twice that many past turns fit, the block is half
+    of those that fit, so a small history size never empties the history.
+    It also sanitizes tool-call spans the cut leaves orphaned and enforces
+    the renderer's image limit. When the oldest kept turn is not the
+    conversation's first, one system line before it says how many earlier
+    turns there are and how to search them (``note_earlier_turns``).
+
+    ``resolve_history_tokens`` gives a turn's history size: the smallest of
+    the setting (``agent_turn`` passes the agent's ``history_tokens``, else
+    the organization's memory-policy default, else ``MOTET_HISTORY_TOKENS``,
+    100,000, held to the organization's ceiling), half the model's context
+    window (``prompt_fit.context_window``: the catalog's, a local model's
+    ``n_ctx``, or a smaller window a provider's refusal named; 32,000 when
+    none is known), 80% of the model's first price step, half the turn's
+    prompt-token rail, and what half the turn's cost rail buys at the model's
+    input or cache-write rate.
 
 Dependencies:
     - time for provider timing metrics
-    - context.tool_calls for post-budget tool-call sanitization
+    - message_history_sanitizer: post-budget tool-call sanitization (the provider adapters' rules)
     - context.types for shared pipeline state
+    - motet.core.types: the skill content kinds the budget never trims
+    - motet.core.models.registry: context windows and price steps (resolve_history_tokens)
 
 Usage:
+    tokens, limited_by = resolve_history_tokens(100_000, provider="anthropic", model="claude-haiku-5-5",
+                                                max_prompt_tokens=500_000, max_cost_usd=2.50)
     state = TokenBudgetProvider().apply(state, data=data, motet=motet, logger=logger)
 
 Notes:
-    - Token counting remains the existing word-based approximation until a
-      model-specific tokenizer is introduced.
+    - A message's tokens are estimated as characters / 4 (its text, text
+      parts, tool-call names and arguments) plus 4, and 1,600 for an image.
+      The stage multiplies the estimate by ``data.token_ratio``, the turn's
+      calibration against the provider's reported prompt tokens for the
+      same model (1.0 when there is none); ``context_info["token_ratio"]``
+      records it.
+    - The size comes from ``data.max_context_tokens`` (``agent_turn`` sets it
+      with ``resolve_history_tokens``), else ``MOTET_HISTORY_TOKENS``.
+    - Blocks are counted from the first turn ``core.prepare_context`` loaded
+      (the newest ``TURN_HISTORY_ENTRIES`` turns or more, from a start that
+      moves in blocks of ``HISTORY_START_BLOCK``).
+    - The earlier turns are counted from the oldest kept history message's
+      ``TURN_SEQUENCE_KEY`` (its turn's sequence less one), whether the
+      budget cut them or the history's start left them out. The line's
+      ``metadata.source`` is ``earlier_turns``; it is Motet's authored text
+      (``AUTHORED_PROMPT_KEY``), counted in ``token_count`` but not in
+      ``system_messages_kept``, and ``context_info["earlier_turns"]`` holds
+      the count.
+    - ``context_info`` reports ``token_budget`` (the size), ``history_tokens``
+      (estimated tokens kept), ``turns_kept``, ``turns_dropped``,
+      ``token_budget_dropped`` (messages cut, before the tool-call sanitizer),
+      ``system_messages_kept`` and ``token_count`` (estimated tokens of
+      everything prepared), which the long-conversation evaluation reads.
     - Image budgeting keeps the newest image parts first, because later turns
-      are most likely to be relevant to the current request.
+      are most likely to be relevant to the current request. The cap is the
+      renderer's eight-image limit (``RequestContext.max_images``).
 """
 
 from __future__ import annotations
 
+import math
 import time
-from typing import Any, List
+from typing import Any, List, Optional, Tuple
 
-from .tool_calls import sanitize_orphan_tool_call_messages
+from ...models.adapters.providers.message_history_sanitizer import sanitize_orphan_tool_call_messages
+from ...types import AGENT_SKILL_CATALOG_CONTENT_KIND, AGENT_SKILL_CONTENT_KIND
 from .types import ContextPipelineState
+
+# Matches the renderer's per-request image cap (RequestContext.max_images).
+_RENDERER_MAX_IMAGES = 8
+
+CHARS_PER_TOKEN = 4
+MESSAGE_OVERHEAD_TOKENS = 4
+IMAGE_TOKENS = 1_600
+# Past turns are dropped this many at a time, so a cached prefix lasts this many turns.
+HISTORY_BLOCK_TURNS = 20
+# History for a model whose context window the catalog does not record (some local models take 32,000 tokens).
+UNKNOWN_WINDOW_HISTORY_TOKENS = 32_000
+MIN_HISTORY_TOKENS = 2_000
+_PRICE_STEP_SHARE = 0.8
+_RAIL_SHARE = 0.5
+_SYSTEM_ROLES = ("system", "developer")
+#: ``metadata.source`` of the line that says how many earlier turns are left out.
+EARLIER_TURNS_SOURCE = "earlier_turns"
+
+
+def message_tokens(msg: Any) -> int:
+    """Estimated tokens of one message: characters / 4 of its text and tool calls, plus images."""
+    content = getattr(msg, "content", None) or ""
+    chars = len(content)
+    images = 0
+    for part in getattr(msg, "content_parts", None) or []:
+        kind = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
+        if kind == "text":
+            text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+            if isinstance(text, str) and text != content:
+                chars += len(text)
+        elif kind == "media":
+            images += 1
+    for call in getattr(msg, "tool_calls_canonical", None) or []:
+        chars += len(getattr(call, "tool_name", "") or "") + len(getattr(call, "arguments_json", "") or "")
+    return chars // CHARS_PER_TOKEN + MESSAGE_OVERHEAD_TOKENS + images * IMAGE_TOKENS
 
 
 def approx_tokens(messages: List[Any]) -> int:
-    """Approximate token count using the existing word-count heuristic."""
+    """Estimated tokens of ``messages`` (``message_tokens`` summed)."""
+    return sum(message_tokens(msg) for msg in messages)
 
-    return len(" ".join([(msg.content or "") for msg in messages]).split())
+
+def resolve_history_tokens(setting: int, *, provider: Optional[str], model: Optional[str],
+                           max_prompt_tokens: Optional[int] = None,
+                           max_cost_usd: Optional[float] = None,
+                           setting_label: str = "setting",
+                           learned_window: Optional[int] = None) -> Tuple[int, str]:
+    """The turn's history size in tokens and which limit set it.
+
+    The smallest of ``setting`` (named ``setting_label``), half the model's
+    context window (``prompt_fit.context_window``: the catalog's, a local
+    model's ``n_ctx``, lowered to ``learned_window``, the window a
+    provider's refusal named), 80% of its first price step, half the
+    prompt-token rail and what half the cost rail buys; never under
+    ``MIN_HISTORY_TOKENS``.
+    """
+    from ...models.registry import get_model_spec
+    from .prompt_fit import context_window
+
+    limits: List[Tuple[int, str]] = [(int(setting), setting_label)]
+    spec = get_model_spec(provider, model) if provider and model else None
+    window = context_window(provider, model, learned_window)
+    limits.append((int(window) // 2, "context_window") if window else
+                  (UNKNOWN_WINDOW_HISTORY_TOKENS, "context_window_unknown"))
+    pricing = getattr(spec, "pricing", None) if spec is not None else None
+    tiers = list(getattr(pricing, "prompt_tiers", None) or [])
+    if tiers:
+        step = min(int(tier.above_prompt_tokens) for tier in tiers)
+        limits.append((int(step * _PRICE_STEP_SHARE), "price_step"))
+    if max_prompt_tokens and max_prompt_tokens > 0:
+        limits.append((int(max_prompt_tokens * _RAIL_SHARE), "max_prompt_tokens"))
+    if max_cost_usd and max_cost_usd > 0 and pricing is not None and pricing.input_per_1k:
+        per_1k = max(float(pricing.input_per_1k), float(pricing.cache_write_per_1k or 0))
+        limits.append((int(max_cost_usd * _RAIL_SHARE / per_1k * 1000), "max_cost_usd"))
+    tokens, limited_by = min(limits, key=lambda item: item[0])
+    return max(tokens, MIN_HISTORY_TOKENS), limited_by
+
+
+def _token_ratio(value: Any) -> float:
+    """The turn's calibration ratio (``PrepareContextData.token_ratio``); 1.0 when it has none."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 10:
+        return float(value)
+    return 1.0
+
+
+def earlier_turns_text(earlier: int) -> str:
+    """The line before the oldest kept turn: how many earlier turns there are and how to find them."""
+    turns = "1 earlier turn is" if earlier == 1 else f"{earlier:,} earlier turns are"
+    return (f"Earlier in this conversation: {turns} left out here to fit. "
+            "When the user refers to something from them that is not here, look it up before you answer: call "
+            "core.tool_call with tool_name \"core.conversation_search\" and parameters {\"query\": the user's "
+            "question, \"include_current\": true}.")
+
+
+def note_earlier_turns(messages: List[Any]) -> int:
+    """Put the earlier-turns line before the oldest kept history turn; returns how many turns are left out.
+
+    The oldest kept turn is the first message that carries ``TURN_SEQUENCE_KEY``
+    (stored history only); the turns before it are its sequence less one. The
+    count changes only when the history's start moves, so the line keeps a
+    provider's cached prefix between blocks. A conversation whose first turn is
+    kept, or with no stored history, gets no line.
+    """
+    from ...conversations.transcript_replay import TURN_SEQUENCE_KEY
+    from ...types import AUTHORED_PROMPT_KEY, Message
+
+    for index, msg in enumerate(messages):
+        sequence = (getattr(msg, "metadata", None) or {}).get(TURN_SEQUENCE_KEY)
+        if sequence is None or getattr(msg, "role", None) in _SYSTEM_ROLES:
+            continue
+        earlier = int(sequence) - 1
+        if earlier > 0:
+            messages.insert(index, Message(role="system", content=earlier_turns_text(earlier), metadata={
+                "source": EARLIER_TURNS_SOURCE, AUTHORED_PROMPT_KEY: True}))
+        return max(earlier, 0)
+    return 0
+
+
+def _turns(messages: List[Any]) -> List[List[Any]]:
+    """Messages grouped into turns: a turn starts at each user message (earlier messages join the first)."""
+    turns: List[List[Any]] = []
+    for msg in messages:
+        if getattr(msg, "role", None) == "user" or not turns:
+            turns.append([])
+        turns[-1].append(msg)
+    return turns
 
 
 class TokenBudgetProvider:
@@ -61,38 +227,48 @@ class TokenBudgetProvider:
     ) -> ContextPipelineState:
         t0 = time.perf_counter()
         cfg = getattr(getattr(motet, "stack", None), "config", None)
-        budget = None
+        ratio = _token_ratio(getattr(data, "token_ratio", None))
+        budget = 0
         try:
-            budget = int(data.max_context_tokens) if data.max_context_tokens is not None else None
-        except Exception:
-            budget = None
-        if budget is None:
-            try:
-                budget = int(getattr(cfg, "token_budget", 0) or 0)
-            except Exception:
-                budget = 0
+            if data.max_context_tokens is not None:
+                budget = int(data.max_context_tokens)
+            else:
+                budget = int(getattr(cfg, "history_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            logger.warning("prepare_context_history_tokens_invalid", conversation_id=motet.conversation_id,
+                           max_context_tokens=getattr(data, "max_context_tokens", None))
+            budget = 0
 
-        if budget and budget > 0:
+        if budget > 0:
             from motet.core.agents.prompt_policy import is_prompt_policy_protected
 
-            protected_kinds = {"agent_skill", "agent_skill_catalog"}
-            protected = [
-                msg
-                for msg in state.messages
-                if (getattr(msg, "metadata", None) or {}).get("content_kind") in protected_kinds
-                or is_prompt_policy_protected(msg)
-            ]
-            protected_ids = {id(msg) for msg in protected}
-            kept: List[Any] = []
-            running = sum(len((msg.content or "").split()) for msg in protected)
-            for msg in reversed([m for m in state.messages if id(m) not in protected_ids]):
-                words = len((msg.content or "").split())
-                if kept and running + words > budget:
-                    break
-                kept.append(msg)
-                running += words
-            kept_ids = {id(msg) for msg in kept}
-            state.messages = [msg for msg in state.messages if id(msg) in protected_ids or id(msg) in kept_ids]
+            protected_kinds = {AGENT_SKILL_CONTENT_KIND, AGENT_SKILL_CATALOG_CONTENT_KIND}
+
+            def _kept_always(msg: Any) -> bool:
+                return (getattr(msg, "role", None) in _SYSTEM_ROLES
+                        or (getattr(msg, "metadata", None) or {}).get("content_kind") in protected_kinds
+                        or is_prompt_policy_protected(msg))
+
+            always = [msg for msg in state.messages if _kept_always(msg)]
+            turns = _turns([msg for msg in state.messages if not _kept_always(msg)])
+            fixed = int(approx_tokens(always) * ratio)
+            turn_tokens = [int(approx_tokens(turn) * ratio) for turn in turns]
+            history = sum(turn_tokens)
+            dropped_turns = 0
+            while dropped_turns < len(turns) - 1 and fixed + history > budget:
+                history -= turn_tokens[dropped_turns]
+                dropped_turns += 1
+            if dropped_turns:
+                # A block never costs more than half the turns that fit, so a small size keeps some history.
+                block = max(1, min(HISTORY_BLOCK_TURNS, (len(turns) - dropped_turns - 1) // 2))
+                dropped_turns = min(math.ceil(dropped_turns / block) * block, len(turns) - 1)
+            cut_ids = {id(msg) for turn in turns[:dropped_turns] for msg in turn}
+            before = len(state.messages)
+            state.messages = [msg for msg in state.messages if id(msg) not in cut_ids]
+            state.context_info["token_budget_dropped"] = before - len(state.messages)
+            state.context_info["turns_kept"] = len(turns) - dropped_turns
+            state.context_info["turns_dropped"] = dropped_turns
+            state.context_info["history_tokens"] = fixed + sum(turn_tokens[dropped_turns:])
             state.messages, budget_sanitize_stats = sanitize_orphan_tool_call_messages(state.messages)
             if budget_sanitize_stats["removed_assistant_calls"] > 0 or budget_sanitize_stats["removed_tool_messages"] > 0:
                 logger.warning(
@@ -107,7 +283,11 @@ class TokenBudgetProvider:
             state.context_info["token_budget_applied"] = False
 
         self._apply_image_budget(state, motet=motet, logger=logger)
-        state.context_info["token_count"] = approx_tokens(state.messages)
+        state.context_info["system_messages_kept"] = sum(
+            1 for msg in state.messages if getattr(msg, "role", None) in _SYSTEM_ROLES)
+        state.context_info["earlier_turns"] = note_earlier_turns(state.messages)
+        state.context_info["token_count"] = int(approx_tokens(state.messages) * ratio)
+        state.context_info["token_ratio"] = ratio
         state.timings["token_budgeting_s"] = round(time.perf_counter() - t0, 3)
         return state
 
@@ -118,7 +298,7 @@ class TokenBudgetProvider:
         motet: Any,
         logger: Any,
     ) -> None:
-        max_images = self._resolve_max_images(motet)
+        max_images = _RENDERER_MAX_IMAGES
         image_refs = self._collect_image_refs(state.messages)
         image_count = len(image_refs)
 
@@ -157,16 +337,6 @@ class TokenBudgetProvider:
             removed_image_count=removed,
             max_images=max_images,
         )
-
-    def _resolve_max_images(self, motet: Any) -> int:
-        cfg = getattr(getattr(motet, "stack", None), "config", None)
-        raw = getattr(cfg, "max_images", None)
-        if raw is None:
-            raw = getattr(cfg, "multimodal_max_images", None)
-        try:
-            return max(0, int(raw)) if raw is not None else 8
-        except Exception:
-            return 8
 
     def _collect_image_refs(self, messages: List[Any]) -> List[tuple[int, int]]:
         refs: List[tuple[int, int]] = []

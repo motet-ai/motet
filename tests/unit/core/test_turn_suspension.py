@@ -5,13 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-10-26
 
 Description:
     Unit tests for the turn suspension/resume primitive (ADR-0127):
-    - TurnCheckpoint Redis store: write with TTL + tool_call_id index,
-      non-consuming load round-trip, expired/missing lookups, nested v1
-      storage parity.
+    - TurnCheckpoint Redis store: a sealed hash (no conversation text in
+      clear anywhere in Valkey) with TTL + tool_call_id index, change-logged
+      as stored (family ``turn``); non-consuming load round-trip,
+      expired/missing lookups, nested v1 storage parity; a row that does
+      not open, a string where the hash should be, or a blob that is not
+      nested v1 with a checkpoint_kind raises RecordUnreadable; a
+      checkpoint without a tenant is refused.
     - agentic_loop suspension trigger (_maybe_suspend_turn): returns a handback
       intent; Turn Runtime materialize_intent writes the checkpoint (ADR-0134).
     - mixed-turn execute-at-resume (issue #159): whole-turn handback at
@@ -43,7 +47,8 @@ Usage:
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -81,8 +86,24 @@ from motet.core.orchestration.turn import _suspended_turn_response
 from motet.core.orchestration.turn.runtime import materialize_intent
 from motet.core.reasoning.react.loop_intents import is_turn_intent
 from motet.core.types import Message
+from tests.fixtures.memory_redis import MemoryRedis
 
 REDIS_MANAGER = "motet.core.distributed.redis_manager"
+
+
+@contextmanager
+def _stack() -> Iterator[MemoryRedis]:
+    """One MemoryRedis as the only Redis the redis_manager hands out: the checkpoint store, its indexes and change log."""
+    from motet.core.distributed import redis_manager
+    from tests.fixtures.memory_redis import AsyncMemoryRedis
+
+    redis = MemoryRedis()
+    async_redis = AsyncMemoryRedis(redis)
+    with patch.object(redis_manager.UnifiedRedisManager, "get_sync_client", lambda self, client_id="default": redis), \
+         patch.object(redis_manager.UnifiedRedisManager, "get_client", lambda self, client_id="default": async_redis), \
+         patch(f"{REDIS_MANAGER}.get_sync_redis_client", lambda client_id="default": redis), \
+         patch(f"{REDIS_MANAGER}.get_redis_client", lambda client_id="default": async_redis):
+        yield redis
 LOOP_MODULE = "motet.core.reasoning.react.agentic_loop"
 LOOP_ITERATE = "motet.core.reasoning.react.agentic_loop.agentic_loop"
 CHECKPOINT_MODULE = "motet.core.checkpoints"
@@ -99,7 +120,7 @@ def _payload(result: Any) -> Dict[str, Any]:
 
 def _mock_motet(**overrides: Any) -> MagicMock:
     motet = MagicMock()
-    motet.motet_id = overrides.get("motet_id", "default")
+    motet.project_id = overrides.get("project_id", "default")
     motet.tenant_id = overrides.get("tenant_id", "tenant-a")
     motet.principal_id = overrides.get("principal_id", "user-1")
     motet.task_id = overrides.get("task_id", "task-1")
@@ -112,7 +133,7 @@ def _mock_motet(**overrides: Any) -> MagicMock:
 
 def _checkpoint(**overrides: Any) -> TurnCheckpoint:
     defaults: Dict[str, Any] = dict(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-a",
         principal_id="user-1",
         conversation_id="conv-1",
@@ -143,43 +164,60 @@ def _checkpoint(**overrides: Any) -> TurnCheckpoint:
 
 
 class TestTurnCheckpointStore:
-    def test_store_writes_checkpoint_and_index_with_ttl(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        client = MagicMock()
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=client):
+    def test_store_writes_a_sealed_checkpoint_and_its_index_with_ttl(self) -> None:
+        with _stack() as redis:
             checkpoint = _checkpoint()
             returned_id = store_turn_checkpoint(checkpoint)
 
-        assert returned_id == checkpoint.checkpoint_id
-        cp_key = f"tenant-a:turn_checkpoint:tenant-a:default:{checkpoint.checkpoint_id}"
-        assert cp_key in stored
-        blob = stored[cp_key]
-        assert blob["schema_version"] == CHECKPOINT_SCHEMA_VERSION
-        assert blob["loop_state"]["remaining_iterations"] == 7
-        assert blob["identity"]["tenant_id"] == "tenant-a"
-        assert blob["handback"]["handed_back_tool_calls"][0]["tool_call_id"] == "call_1"
-        # Index entries for both handed-back tool_call_ids.
-        for call_id in ("call_1", "call_2"):
-            index_key = f"tenant-a:turn_checkpoint:index:tenant-a:default:{call_id}"
-            assert stored[index_key] == {"checkpoint_id": checkpoint.checkpoint_id}
-        # TTL applied to checkpoint + both index keys.
-        expired_keys = [c.args[0] for c in client.expire.call_args_list]
-        assert cp_key in expired_keys
-        assert all(c.args[1] == TURN_CHECKPOINT_TTL_SECONDS for c in client.expire.call_args_list)
-        assert len(expired_keys) == 3
+            assert returned_id == checkpoint.checkpoint_id
+            cp_key = f"tenant-a:turn_checkpoint:tenant-a:default:{checkpoint.checkpoint_id}"
+            row = redis.hgetall(cp_key)
+            assert "_envelope" in row and row["tenant_id"] == "tenant-a" and row["principal_id"] == "user-1"
+            # The conversation and the handed-back calls are sealed, not in clear anywhere in Valkey.
+            everything = json.dumps({k: redis.hgetall(k) if redis.type(k) == "hash" else redis.get(k)
+                                     for k in redis.scan_iter("*") if ":changes:" not in k}, default=str)
+            assert "weather and news?" not in everything and "get_weather" not in everything
+            loaded = load_turn_checkpoint(tenant_id="tenant-a", project_id="default", checkpoint_id=checkpoint.checkpoint_id)
+            assert loaded is not None and loaded.remaining_iterations == 7
+            assert loaded.handed_back_tool_calls[0]["tool_call_id"] == "call_1"
+            # Index entries for both handed-back tool_call_ids, with the same TTL as the checkpoint.
+            for call_id in ("call_1", "call_2"):
+                index_key = f"tenant-a:turn_checkpoint:index:tenant-a:default:{call_id}"
+                assert json.loads(redis.get(index_key)) == {"checkpoint_id": checkpoint.checkpoint_id}
+                assert redis.ttl(index_key) == TURN_CHECKPOINT_TTL_SECONDS
+            assert redis.ttl(cp_key) == TURN_CHECKPOINT_TTL_SECONDS
+
+    def test_store_is_change_logged_as_stored(self) -> None:
+        """The record keeps the sealed mapping (family ``turn``) and the handle index entries, never clear text."""
+        from motet.core.records import change_log
+
+        with _stack() as redis:
+            checkpoint = _checkpoint()
+            store_turn_checkpoint(checkpoint)
+            changes = [fields for _id, fields in redis.xrange(change_log.stream_key("tenant-a"))]
+            by_key = {c["key"]: c for c in changes}
+            cp = by_key[f"turn_checkpoint:tenant-a:default:{checkpoint.checkpoint_id}"]
+            assert (cp["family"], cp["kind"], cp["op"]) == ("turn", "hash", "put")
+            assert "_envelope" in json.loads(cp["value"]) and "weather" not in cp["value"]
+            assert float(cp["expires_at"]) > checkpoint.created_at
+            idx = by_key["turn_checkpoint:index:tenant-a:default:call_1"]
+            assert (idx["family"], idx["kind"]) == ("turn", "string")
+            assert json.loads(json.loads(idx["value"])) == {"checkpoint_id": checkpoint.checkpoint_id}
 
     def test_store_failure_raises(self) -> None:
-        with patch(
-            f"{REDIS_MANAGER}.store_structured_data_sync",
-            side_effect=ConnectionError("redis down"),
-        ), patch(f"{REDIS_MANAGER}.get_sync_redis_client"):
+        pipe = MagicMock()
+        pipe.execute.side_effect = ConnectionError("redis down")
+        client = MagicMock()
+        client.pipeline.return_value = pipe
+        with patch(f"{REDIS_MANAGER}.get_portal_redis_client", return_value=client):
             with pytest.raises(RuntimeError, match="failed to persist"):
                 store_turn_checkpoint(_checkpoint())
+
+    def test_a_checkpoint_without_a_tenant_is_refused(self) -> None:
+        with _stack() as redis:
+            with pytest.raises(ValueError, match="needs a tenant"):
+                store_turn_checkpoint(_checkpoint(tenant_id=None))
+            assert not list(redis.scan_iter("*"))
 
     def test_budget_continue_store_writes_conversation_index(self) -> None:
         from motet.core.checkpoints import (
@@ -187,18 +225,7 @@ class TestTurnCheckpointStore:
             find_latest_checkpoint_for_conversation,
         )
 
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_retrieve(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        client = MagicMock()
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_retrieve), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=client):
+        with _stack() as redis:
             checkpoint = _checkpoint(
                 checkpoint_id="budget-abc",
                 checkpoint_kind=CheckpointKind.BUDGET_CONTINUE,
@@ -208,52 +235,101 @@ class TestTurnCheckpointStore:
             store_turn_checkpoint(checkpoint)
             loaded = find_latest_checkpoint_for_conversation(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 conversation_id="conv-1",
                 kind=CheckpointKind.BUDGET_CONTINUE,
             )
 
-        assert loaded is not None
-        assert loaded.checkpoint_id == "budget-abc"
-        assert loaded.checkpoint_kind == CheckpointKind.BUDGET_CONTINUE
-        assert loaded.budget_stop_reason == "max_iterations"
-        index_key = "tenant-a:turn_checkpoint:by_conversation:tenant-a:default:conv-1:budget_continue"
-        assert stored[index_key] == {"checkpoint_id": "budget-abc"}
+            assert loaded is not None
+            assert loaded.checkpoint_id == "budget-abc"
+            assert loaded.checkpoint_kind == CheckpointKind.BUDGET_CONTINUE
+            assert loaded.budget_stop_reason == "max_iterations"
+            index_key = "tenant-a:turn_checkpoint:by_conversation:tenant-a:default:conv-1:budget_continue"
+            assert json.loads(redis.get(index_key)) == {"checkpoint_id": "budget-abc"}
 
     def test_load_round_trip_is_non_consuming(self) -> None:
-        checkpoint = _checkpoint()
-        payload = checkpoint.to_storage_dict()
-        retrieve = MagicMock(return_value=payload)
-        with patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", retrieve):
+        with _stack() as redis:
+            checkpoint = _checkpoint()
+            store_turn_checkpoint(checkpoint)
             first = load_turn_checkpoint(
-                tenant_id="tenant-a", motet_id="default", checkpoint_id=checkpoint.checkpoint_id
+                tenant_id="tenant-a", project_id="default", checkpoint_id=checkpoint.checkpoint_id
             )
             second = load_turn_checkpoint(
-                tenant_id="tenant-a", motet_id="default", checkpoint_id=checkpoint.checkpoint_id
+                tenant_id="tenant-a", project_id="default", checkpoint_id=checkpoint.checkpoint_id
             )
-        assert first is not None and second is not None
-        assert first.checkpoint_id == second.checkpoint_id == checkpoint.checkpoint_id
-        assert first.handed_back_tool_calls == checkpoint.handed_back_tool_calls
-        assert first.usage_accumulator == checkpoint.usage_accumulator
-        assert first.remaining_iterations == 7
-        assert first.schema_version == CHECKPOINT_SCHEMA_VERSION
-        # Non-consuming: both reads hit the same key, no deletes issued.
-        assert retrieve.call_count == 2
+            assert first is not None and second is not None
+            assert first.checkpoint_id == second.checkpoint_id == checkpoint.checkpoint_id
+            assert first.handed_back_tool_calls == checkpoint.handed_back_tool_calls
+            assert first.usage_accumulator == checkpoint.usage_accumulator
+            assert first.remaining_iterations == 7
+            assert first.schema_version == CHECKPOINT_SCHEMA_VERSION
+            # Non-consuming: the row is still there after two reads.
+            assert redis.exists(f"tenant-a:turn_checkpoint:tenant-a:default:{checkpoint.checkpoint_id}")
 
-    def test_load_accepts_legacy_flat_blob(self) -> None:
-        """Pre-#157 flat Redis blobs still deserialize (dual-read)."""
+    @pytest.mark.parametrize(
+        "mutate, reason",
+        [
+            (lambda blob: blob["checkpoint"].model_dump(mode="json"), "'identity' section"),
+            (lambda blob: {**blob["nested"], "schema_version": 2}, "schema_version 2"),
+            (lambda blob: {k: v for k, v in blob["nested"].items() if k != "loop_state"}, "'loop_state' section"),
+            (lambda blob: {**blob["nested"], "checkpoint_kind": None}, "checkpoint_kind"),
+            (lambda blob: {k: v for k, v in blob["nested"].items() if k != "checkpoint_kind"}, "checkpoint_kind"),
+        ],
+        ids=["flat", "other_version", "missing_section", "null_kind", "missing_kind"],
+    )
+    def test_load_rejects_blob_that_is_not_v1(self, mutate: Any, reason: str) -> None:
+        """A sealed row whose blob is not nested v1 with a kind is unreadable, not absent."""
+        from motet.core.checkpoints.redis_store import queue_sealed_blob
+        from motet.core.security.record_errors import RecordUnreadable
+
         checkpoint = _checkpoint()
-        flat = checkpoint.model_dump(mode="json")
-        flat.pop("schema_version", None)
-        with patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", return_value=flat):
-            loaded = load_turn_checkpoint(
-                tenant_id="tenant-a",
-                motet_id="default",
-                checkpoint_id=checkpoint.checkpoint_id,
-            )
-        assert loaded is not None
-        assert loaded.remaining_iterations == 7
-        assert loaded.handed_back_tool_calls == checkpoint.handed_back_tool_calls
+        stored = mutate({"checkpoint": checkpoint, "nested": checkpoint.to_storage_dict()})
+        key = f"tenant-a:turn_checkpoint:tenant-a:default:{checkpoint.checkpoint_id}"
+        with _stack() as redis:
+            pipe = redis.pipeline()
+            queue_sealed_blob(pipe, "turn_checkpoint", key, stored, None, context="turn_checkpoint",
+                tenant_id="tenant-a", project_id="default", principal_id="user-1")
+            pipe.execute()
+            with pytest.raises(RecordUnreadable, match=reason):
+                load_turn_checkpoint(
+                    tenant_id="tenant-a",
+                    project_id="default",
+                    checkpoint_id=checkpoint.checkpoint_id,
+                )
+
+    def test_a_string_where_the_hash_should_be_is_unreadable(self) -> None:
+        from motet.core.security.record_errors import RecordUnreadable
+
+        checkpoint = _checkpoint()
+        key = f"tenant-a:turn_checkpoint:tenant-a:default:{checkpoint.checkpoint_id}"
+        with _stack() as redis:
+            redis.set(key, json.dumps(checkpoint.to_storage_dict()))
+            with pytest.raises(RecordUnreadable):
+                load_turn_checkpoint(tenant_id="tenant-a", project_id="default", checkpoint_id=checkpoint.checkpoint_id)
+
+    def test_from_storage_dict_reads_sections_only(self) -> None:
+        """A section field written at the top level is not read."""
+        blob = _checkpoint().to_storage_dict()
+        blob["loop_state"].pop("remaining_iterations")
+        blob["remaining_iterations"] = 7
+        restored = TurnCheckpoint.from_storage_dict(blob)
+        assert restored.remaining_iterations == 0
+
+    def test_a_checkpoint_made_in_a_schedules_fire_names_the_schedule_and_keeps_it(self) -> None:
+        """Read from the command that makes it, so no place that builds a checkpoint can leave it out."""
+        from types import SimpleNamespace
+
+        fire = SimpleNamespace(cancel_scopes=["task-1", "the-fire", "schedule:s1"])
+        with patch("motet.core.commands.context.get_motet_context_optional", return_value=fire):
+            made = _checkpoint()
+        assert made.fired_by == "s1"
+        assert TurnCheckpoint.from_storage_dict(made.to_storage_dict()).fired_by == "s1"
+        turn = SimpleNamespace(cancel_scopes=["task-1", "the-turn"])
+        with patch("motet.core.commands.context.get_motet_context_optional", return_value=turn):
+            assert _checkpoint().fired_by is None  # a person's own turn
+            # Loaded in another command, a stored checkpoint keeps what it was made with.
+            assert TurnCheckpoint.from_storage_dict(made.to_storage_dict()).fired_by == "s1"
+        assert _checkpoint().fired_by is None  # no command at all
 
     def test_storage_sections_cover_all_model_fields(self) -> None:
         """Every TurnCheckpoint field must map to a storage section.
@@ -281,27 +357,22 @@ class TestTurnCheckpointStore:
         assert covered == set(TurnCheckpoint.model_fields)
 
     def test_resolve_resume_checkpoint_loads_via_index(self) -> None:
-        checkpoint = _checkpoint()
-
-        def retrieve(service: str, key: str, format_type: str = "hash"):
-            if ":index:" in key:
-                return {"checkpoint_id": checkpoint.checkpoint_id}
-            return checkpoint.to_storage_dict()
-
-        with patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=retrieve):
+        with _stack():
+            checkpoint = _checkpoint()
+            store_turn_checkpoint(checkpoint)
             loaded = resolve_resume_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 tool_call_ids=["call_1"],
             )
         assert loaded is not None
         assert loaded.checkpoint_id == checkpoint.checkpoint_id
 
     def test_load_missing_returns_none(self) -> None:
-        with patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", return_value=None):
+        with _stack():
             assert (
                 load_turn_checkpoint(
-                    tenant_id="tenant-a", motet_id="default", checkpoint_id="suspend-gone"
+                    tenant_id="tenant-a", project_id="default", checkpoint_id="suspend-gone"
                 )
                 is None
             )
@@ -313,7 +384,7 @@ class TestTurnCheckpointStore:
         ):
             assert (
                 find_checkpoint_id_by_tool_call(
-                    tenant_id="tenant-a", motet_id="default", tool_call_id="call_1"
+                    tenant_id="tenant-a", project_id="default", tool_call_id="call_1"
                 )
                 == "suspend-abc"
             )
@@ -322,7 +393,7 @@ class TestTurnCheckpointStore:
         with patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", return_value=None):
             assert (
                 find_checkpoint_id_by_tool_call(
-                    tenant_id="tenant-a", motet_id="default", tool_call_id="call_x"
+                    tenant_id="tenant-a", project_id="default", tool_call_id="call_x"
                 )
                 is None
             )
@@ -533,6 +604,24 @@ class TestMaybeSuspendTurn:
         assert result is not None
         assert captured["cp"].agent_id == "core.default"
 
+    def test_checkpoint_keeps_the_turns_skill_list(self) -> None:
+        captured: Dict[str, TurnCheckpoint] = {}
+
+        def fake_store(checkpoint: TurnCheckpoint) -> str:
+            captured["cp"] = checkpoint
+            return checkpoint.checkpoint_id
+
+        motet = _mock_motet()
+        motet.metadata = {"turn_skill_ids": ["sales.pdf", "sales.docx"], "active_skill_ids": ["sales.pdf"]}
+        with patch(f"{CHECKPOINT_MODULE}.store_turn_checkpoint", side_effect=fake_store):
+            _materialize_suspend(motet, _loop_data(), UNIQUE_CALLS, "", 3, {}, [])
+
+        assert captured["cp"].turn_skill_ids == ["sales.pdf", "sales.docx"]
+        assert captured["cp"].active_skill_ids == ["sales.pdf"]
+        restored = TurnCheckpoint.from_storage_dict(captured["cp"].to_storage_dict())
+        assert restored.turn_skill_ids == ["sales.pdf", "sales.docx"]
+        assert restored.active_skill_ids == ["sales.pdf"]
+
     def test_checkpoint_prefers_loop_carried_agent_id(self) -> None:
         """Loop-carried agent_id wins when resume→agentic_loop has empty metadata."""
         captured: Dict[str, TurnCheckpoint] = {}
@@ -631,7 +720,7 @@ class TestSuspendedTurnResponse:
         motet = _mock_motet()
         response = _suspended_turn_response(
             motet, dict(self.SUSPENDED_PAYLOAD), "agent", None,
-            {"strategy": "react"}, {"artifact_rag_citations": []},
+            {"strategy": "react"}, {},
         )
         assert response is not None
         assert response["suspended"] is True
@@ -756,8 +845,9 @@ class TestExecuteAtResume:
         fake_execute: Any,
         observations: List[Dict[str, Any]],
         conversation_history: Optional[List[Any]] = None,
+        motet: Optional[MagicMock] = None,
     ) -> tuple:
-        motet = _mock_motet()
+        motet = motet or _mock_motet()
         loop_calls: List[Any] = []
 
         def fake_iterate(data: Any) -> Dict[str, Any]:
@@ -820,6 +910,56 @@ class TestExecuteAtResume:
                 "content": "search results",
             }
         ]
+
+    def test_resume_stamps_the_checkpoints_skill_list(self) -> None:
+        """Resume skips the turn hooks, so the skill tools read the list the checkpoint kept."""
+        from motet.core.reasoning.react.loop_execution import ExecuteToolsResult
+
+        cp = self._mixed_checkpoint(turn_skill_ids=["sales.pdf"], active_skill_ids=["sales.pdf"])
+        motet = _mock_motet()
+        motet.metadata = {"turn_skill_ids": [], "active_skill_ids": []}
+        seen: List[Any] = []
+
+        def fake_execute(_calls, _esc, loop_data, *_args, **_kwargs):
+            seen.append(list(motet.metadata["turn_skill_ids"]))
+            loop_data.conversation_history.append(
+                Message(role="tool", tool_call_id="call_2", name="core.web_search", content="r")
+            )
+            return ExecuteToolsResult(tool_results=[], auth_response=None, early_return=None)
+
+        self._resume(cp, fake_execute, [{"tool_call_id": "call_1", "content": "72F"}], motet=motet)
+
+        assert seen == [["sales.pdf"]]  # stamped before the Motet-owned calls run
+        assert motet.metadata["turn_skill_ids"] == ["sales.pdf"]
+        assert motet.metadata["active_skill_ids"] == ["sales.pdf"]
+
+    def test_a_resumed_turn_of_a_schedules_fire_carries_the_fires_scope(self) -> None:
+        """A resume is a new root command; what it dispatches is still the schedule's work."""
+        from types import SimpleNamespace
+
+        from motet.core.reasoning.react.loop_execution import ExecuteToolsResult
+
+        cp = self._mixed_checkpoint(fired_by="s1")
+        context = SimpleNamespace(metadata={}, cancel_scopes=["task-9", "the-resume"])
+        motet = _mock_motet(command=SimpleNamespace(distributed_context=context))
+        seen: List[Any] = []
+
+        def fake_execute(_calls, _esc, loop_data, *_args, **_kwargs):
+            seen.append(list(context.cancel_scopes))
+            loop_data.conversation_history.append(
+                Message(role="tool", tool_call_id="call_2", name="core.web_search", content="r")
+            )
+            return ExecuteToolsResult(tool_results=[], auth_response=None, early_return=None)
+
+        self._resume(cp, fake_execute, [{"tool_call_id": "call_1", "content": "72F"}], motet=motet)
+
+        assert seen == [["task-9", "the-resume", "schedule:s1"]]  # before the Motet-owned calls run
+
+        # A person's own turn resumes with the scopes it has.
+        own = SimpleNamespace(metadata={}, cancel_scopes=["task-9", "the-resume"])
+        self._resume(self._mixed_checkpoint(), fake_execute, [{"tool_call_id": "call_1", "content": "72F"}],
+                     motet=_mock_motet(command=SimpleNamespace(distributed_context=own)))
+        assert own.cancel_scopes == ["task-9", "the-resume"]
 
     def test_pure_client_resume_omits_motet_owned_tool_observations(self) -> None:
         """Pure externally-owned turns must not ship an empty finalize field."""
@@ -1500,14 +1640,6 @@ class TestResumeFinalize:
         assert "conversation_history" not in _payload(result)
         assert _payload(result)["agent_id"] == "core.default"
         assert not result.conversation_history
-
-    def test_resume_ensures_the_stream_exists(self) -> None:
-        """A resume lands on a fresh task; the terminal `end` needs a stream."""
-        cp = _checkpoint(agent_id="core.default")
-        motet = self._resume_with_finalize(
-            cp, loop_result={"final_response": "done", "stop_reason": "stop"},
-        )
-        assert motet.ensure_stream.called
 
 
 class TestAuthRequiredHistory:

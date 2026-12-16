@@ -3,6 +3,14 @@ Shared test configuration and fixtures for API integration tests.
 
 This module provides common fixtures, utilities, and configuration
 for all API integration tests.
+
+Every API request works in a project active in its tenant's catalog.
+``catalog_projects`` (autouse) puts the tenants these tests authenticate as
+without a service account in the real catalog with their ``default``
+project (``catalog_test_tenants``: ``operator`` for the configured API key,
+``platform`` for the platform's own work, ``test-tenant`` for dev headers). Service-account
+tokens are minted with ``create_catalogued_service_account``, which
+provisions the account's tenant and project first.
 """
 
 from __future__ import annotations
@@ -10,10 +18,11 @@ from __future__ import annotations
 import os
 import pytest
 from contextlib import contextmanager
-from typing import Dict, Any
+from typing import Dict
 
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 # Test environment configuration
@@ -113,6 +122,11 @@ def skip_if_oauth_not_configured(test_func):
     )(test_func)
 
 
+@pytest.fixture(autouse=True)
+def catalog_projects(catalog_test_tenants):
+    """Every API test runs with ``platform`` and ``test-tenant`` in the catalog."""
+
+
 @pytest.fixture(scope="function")
 def isolated_async_redis():
     """
@@ -135,12 +149,7 @@ def isolated_async_redis():
     from motet.core.distributed import redis_manager
 
     def reset() -> None:
-        manager = redis_manager.get_redis_manager()
-        manager._async_clients.clear()
-        manager._pubsub_clients.clear()
-        manager._async_connection_pool = None
-        manager._pubsub_connection_pool = None
-        manager._initialized = False
+        redis_manager.get_redis_manager().reset_async_clients()
 
     reset()
     yield
@@ -156,7 +165,10 @@ def test_service_account_token_factory():
         Function that creates service account tokens
         
     The factory function signature:
-        create_token(name: str = "test-api", tenant_id: str = "test-tenant") -> str
+        create_token(name: str = "test-api", tenant_id: str = "test-tenant", roles: list | None = None) -> str
+
+    Roles default to the tenant's admin: ``motet-admin`` for the ``operator``
+    tenant (acts for every tenant), ``tenant-admin`` for any other.
         
     Example:
         >>> def test_something(test_service_account_token_factory):
@@ -168,13 +180,15 @@ def test_service_account_token_factory():
     sa_manager = ServiceAccountManager(redis_client)
     created_tokens = []
     
-    def create_token(name: str = "test-api", tenant_id: str = "test-tenant") -> str:
-        """Create a test service account token."""
-        token = sa_manager.create_service_account(
+    def create_token(name: str = "test-api", tenant_id: str = "test-tenant", roles: list | None = None) -> str:
+        """Create a test service account token: the tenant's admin unless ``roles`` says otherwise."""
+        if roles is None:
+            roles = ["motet-admin", "user"] if tenant_id == "operator" else ["tenant-admin", "user"]
+        token = create_catalogued_service_account(sa_manager,
             name=name,
             tenant_id=tenant_id,
-            motet_id="production",
-            roles=["admin", "user"],
+            project_id="production",
+            roles=roles,
             created_by="test@example.com",
             expires_days=1
         )

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Structured exception hierarchy for upload processing and artifact derivation.
@@ -63,7 +63,7 @@ class SourceArtifactNotFoundError(DerivationError):
     
     This can occur due to:
     - Artifact ID doesn't exist
-    - Access control denied (wrong tenant/principal/motet)
+    - Access control denied (wrong tenant/principal/project)
     - Artifact expired (TTL elapsed)
     """
     pass

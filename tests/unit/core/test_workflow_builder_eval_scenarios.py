@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-19
+Last Modified: 2026-12-09
 
 Description:
     Smoke coverage for eval scenarios E1–E3 and E6 in
@@ -19,6 +19,8 @@ Dependencies:
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import motet.core.commands.builtin.memory  # noqa: F401
 import motet.core.commands.builtin.tool  # noqa: F401
@@ -56,7 +58,9 @@ def _run(**kwargs):
     kwargs.setdefault("persist", False)
     kwargs.setdefault("fan_out", False)
     kwargs.setdefault("tool_registry", _reg())
-    kwargs.setdefault("scope_slug", "acme")
+    kwargs.setdefault("principal_id", "p1")
+    kwargs.setdefault("tenant_id", "acme")
+    kwargs.setdefault("project_id", "default")
     return run_workflow_builder(**kwargs)
 
 
@@ -80,12 +84,12 @@ def test_e1_validate_register_export_call_shape() -> None:
     data = WorkflowRegistry.prepare_workflow_for_execution(
         workflow_id=wid,
         llm_parameters={"topic": "robots"},
-        tenant_id="acme",
+        motet=SimpleNamespace(tenant_id="acme", project_id="default", principal_id="p1"),
     )
     assert data.workflow_id == wid
     assert data.workflow_steps
 
-    exported = _run(mode="export", workflow_id=wid, principal_id="p1")
+    exported = _run(mode="export", workflow_id=wid, principal_id="p1", tenant_id="acme")
     assert exported.ok
     assert "workflow_id: eval_brief" in exported.data["yaml"]
 
@@ -106,8 +110,8 @@ def test_e3_ownership_gate() -> None:
         principal_id="bob",
         tenant_id="acme",
     )
-    assert not denied.ok
-    assert any(e.code == "ownership_denied" for e in denied.errors)
+    assert not denied.ok  # Alice's personal workflow is not Bob's to see
+    assert any(e.code == "not_found" for e in denied.errors)
 
 
 def test_e6_docs_read_yaml_contract_not_guessing() -> None:
@@ -121,7 +125,7 @@ def test_e6_docs_read_yaml_contract_not_guessing() -> None:
     if get_docs_dir() is None:
         pytest.skip("developer onboarding docs dir not present")
 
-    payload = read_agent_facing(doc_id="11-workflow-system", section="YAML structure")
+    payload = read_agent_facing(doc_id="workflow-system", section="YAML structure")
     text = payload["text"]
     assert "required_inputs" in text
     assert "input_parameters" in text
@@ -135,5 +139,5 @@ def test_e6_docs_read_yaml_contract_not_guessing() -> None:
     wb.register(reg)
     desc = reg.get("core.workflow_builder").description
     assert "core.docs_read" in desc
-    assert "11-workflow-system" in desc
+    assert "workflow-system" in desc
     assert "do not guess" in desc

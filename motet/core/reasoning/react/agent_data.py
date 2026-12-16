@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-12-07
 
 Description:
     Command data model for ``core.agent_loop`` / ``run_agent``. Provides
@@ -40,15 +40,13 @@ Notes:
       turn does not name a model (no_tools reply and AgentData itself).
 """
 
+from motet.core.constants import AGENT_MAX_ITERATIONS
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic import Field, ConfigDict, field_validator
 
 from motet.core.commands.base_command_data import BaseCommandData, MessageFieldMixin
-from ...types import CanonicalToolSchema, ReasoningEffort, SkillRef
-
-DEFAULT_MODEL_PROVIDER = "openai"
-DEFAULT_MODEL_NAME = "gpt-4.1-mini"
+from ...types import DEFAULT_MODEL_NAME, DEFAULT_MODEL_PROVIDER, CanonicalToolSchema, ReasoningEffort, SkillRef
 
 
 class AgentData(MessageFieldMixin, BaseCommandData):
@@ -111,7 +109,7 @@ class AgentData(MessageFieldMixin, BaseCommandData):
         description="Filter metadata for discovery mode (exclude_tools, exclude_workflows, required_tools, required_workflows, prefix, category). Applied when tools is None.",
     )
     max_iterations: int = Field(
-        default=20,
+        default=AGENT_MAX_ITERATIONS,
         description="Max Motet-tool recursion iterations for the agentic loop.",
         ge=1,
     )
@@ -151,8 +149,8 @@ class AgentData(MessageFieldMixin, BaseCommandData):
     max_tools: int = Field(
         default=20,
         description=(
-            "Max schemas in the frozen tools prefix. "
-            "Size above always-sticky + largest keyword pin group."
+            "How many tool schemas the conversation's working set keeps from turn to turn. The permanent "
+            "shortlist members and the turn's keyword pins are always sent."
         ),
         ge=1,
     )

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for Redis URL parsing, MOTET_VALKEY_CLIENT resolution, and the
@@ -92,13 +92,15 @@ def test_resolve_glide_timeout_and_inflight_invalid_env(monkeypatch: pytest.Monk
     assert resolve_glide_inflight_limit() == 128
 
 
-def test_resolve_backend_glide_falls_back_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_backend_glide_raises_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No image installs GLIDE: asking for it there fails loudly, not on redis-py."""
     monkeypatch.setenv("MOTET_VALKEY_CLIENT", "glide")
     monkeypatch.setattr(
         "motet.core.distributed.glide_backend._glide_importable",
         lambda: False,
     )
-    assert resolve_valkey_client_backend() == "redis"
+    with pytest.raises(RuntimeError, match="glide"):
+        resolve_valkey_client_backend()
 
 
 class _FakeGlide:
@@ -176,6 +178,14 @@ class _FakeGlide:
         sliced = items[start:] if end == -1 else items[start : end + 1]
         return [member.encode() for member, _ in sliced]
 
+    def zrange_withscores(self, name: str, range_query: Any, reverse: bool = False) -> Dict[bytes, float]:
+        # GLIDE returns a map; give it in insertion order the adapter must not rely on.
+        items = sorted(self.zsets.get(name, {}).items(), key=lambda item: (item[1], item[0]), reverse=reverse)
+        start = getattr(range_query, "start", 0)
+        end = getattr(range_query, "end", -1)
+        sliced = items[start:] if end == -1 else items[start : end + 1]
+        return {member.encode(): score for member, score in reversed(sliced)}
+
 
 def _install_fake_glide_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     """Adapter set/zrange import GLIDE enums; unit tests must not need the wheel."""
@@ -217,8 +227,8 @@ def test_sync_adapter_set_nx_hset_and_zrevrange(monkeypatch: pytest.MonkeyPatch)
     assert client.set("lock", "other", nx=True, ex=90) is None
     assert client.get("lock") == "pid"
 
-    assert client.hset("mem:1", mapping={"tenant_id": "acme", "motet_id": "default"}) == 2
-    assert client.hgetall("mem:1") == {"tenant_id": "acme", "motet_id": "default"}
+    assert client.hset("mem:1", mapping={"tenant_id": "acme", "project_id": "default"}) == 2
+    assert client.hgetall("mem:1") == {"tenant_id": "acme", "project_id": "default"}
 
     assert client.zadd("idx", {"a": 1.0, "b": 2.0}) == 2
     assert client.zrevrange("idx", 0, -1) == ["b", "a"]
@@ -319,3 +329,27 @@ def test_scan_returns_int_cursor_to_redis_py_callers() -> None:
     cursor, keys = client.scan(cursor=cursor, match="workspace:container:*")
     assert cursor == 0
     assert keys == ["workspace:container:b"]
+
+
+def test_sync_adapter_zrevrange_and_zrange_withscores(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_glide_sync(monkeypatch)
+    fake = _FakeGlide()
+    client = SyncGlideRedisAdapter(fake, decode_responses=True)
+    client.zadd("idx", {"a": 1.0, "b": 2.0, "c": 2.0, "d": 3.0})
+
+    assert client.zrevrange("idx", 0, -1, withscores=True) == [
+        ("d", 3.0), ("c", 2.0), ("b", 2.0), ("a", 1.0),
+    ]
+    assert client.zrevrange("idx", 0, 1, withscores=True) == [("d", 3.0), ("c", 2.0)]
+    assert client.zrange("idx", 0, -1, withscores=True) == [
+        ("a", 1.0), ("b", 2.0), ("c", 2.0), ("d", 3.0),
+    ]
+    assert client.zrange("idx", 0, -1, desc=True, withscores=True)[0] == ("d", 3.0)
+    assert client.zrange("idx", 0, -1, withscores=True, score_cast_func=int)[0] == ("a", 1)
+
+
+def test_sync_adapter_zrange_refuses_unsupported_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_glide_sync(monkeypatch)
+    client = SyncGlideRedisAdapter(_FakeGlide(), decode_responses=True)
+    with pytest.raises(TypeError, match="byscore"):
+        client.zrange("idx", 0, 10, byscore=True)

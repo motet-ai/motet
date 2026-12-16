@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-10-19
 
 Description:
     Thin object-storage transport used by S3ArtifactStore. The store keeps
     Redis indexes, envelope encryption, and ArtifactStoreProtocol. This module
-    only puts, gets, ranges, and deletes object bytes. Live I/O uses obstore
+    only puts, gets, ranges, deletes and lists object bytes (``list_keys``,
+    for rebuilding a tenant's artifact listing from its sidecars). Live I/O uses obstore
     (``*_async`` via run_async_safe). Injected clients (unit-test fakes) use
     InjectedS3Transport and run_blocking_io. boto3 is not an object client;
     it is only used as the credential provider when Motet has no static keys.
@@ -19,6 +20,7 @@ Dependencies:
     - obstore: S3-compatible object client (AWS S3, SeaweedFS)
     - boto3: credential chain only (AWS_PROFILE / instance role)
     - motet.core.config: endpoint, credentials, SSE, path-style knobs
+    - motet.core.artifacts.seat_credentials: a seat's lease-issued credentials
     - motet.core.utils.async_helpers: run_async_safe / run_blocking_io
 
 Usage:
@@ -39,19 +41,47 @@ Notes:
     - When Motet does not pass static access keys, obstore uses
       Boto3CredentialProvider so AWS_PROFILE and the EC2 instance role work.
       Static SeaweedFS keys stay on the store config.
+    - A Firecracker seat whose wake set ``artifact_store_s3_credential_source``
+      to ``seat_lease`` uses ``SeatLeaseCredentialProvider`` instead: its
+      tenant's credentials from the API, fetched with the seat's vault lease.
     - Fakes without ``*_async`` fall back to the sync store methods.
 """
 
 from __future__ import annotations
 
 import importlib
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol
 
 from ..utils.async_helpers import run_async_safe, run_blocking_io
 
 
+def is_not_found(exc: BaseException) -> bool:
+    """True when ``exc`` says the object does not exist (obstore, botocore or a file store); False for an outage.
+
+    A store answers None for a missing object and raises for anything else,
+    so an S3 or sidecar outage is a visible failure, never "absent".
+    """
+    if isinstance(exc, FileNotFoundError):
+        return True
+    try:
+        from obstore.exceptions import NotFoundError
+
+        if isinstance(exc, NotFoundError):
+            return True
+    except ImportError:  # obstore is optional on images that use boto only
+        pass
+    try:
+        from botocore.exceptions import ClientError
+    except ImportError:
+        return False
+    if isinstance(exc, ClientError):
+        code = str(exc.response.get("Error", {}).get("Code") or "")
+        return code in ("NoSuchKey", "NotFound", "404")
+    return False
+
+
 class S3ObjectTransport(Protocol):
-    """Put / get / ranged get / delete for one bucket."""
+    """Put / get / ranged get / delete / list for one bucket."""
 
     def put(
         self,
@@ -69,6 +99,12 @@ class S3ObjectTransport(Protocol):
     def get_range(self, key: str, start: int, end: int) -> bytes: ...
 
     def delete(self, key: str) -> None: ...
+
+    def list_keys(self, prefix: str) -> List[str]: ...
+
+    def list_objects(self, prefix: str) -> List[Dict[str, Any]]:
+        """``{key, size, last_modified}`` (epoch seconds) for every object under ``prefix``."""
+        ...
 
 
 def make_s3_transport(
@@ -128,6 +164,35 @@ class InjectedS3Transport:
     def delete(self, key: str) -> None:
         run_blocking_io(self.client.delete_object, Bucket=self.bucket, Key=key)
 
+    def list_keys(self, prefix: str) -> List[str]:
+        return run_blocking_io(self._list_sync, prefix)
+
+    def list_objects(self, prefix: str) -> List[Dict[str, Any]]:
+        return run_blocking_io(self._list_objects_sync, prefix)
+
+    def _list_objects_sync(self, prefix: str) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        kwargs: Dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix}
+        while True:
+            page = self.client.list_objects_v2(**kwargs)
+            for item in page.get("Contents") or []:
+                modified = item.get("LastModified")
+                found.append({"key": str(item["Key"]), "size": int(item.get("Size") or 0),
+                              "last_modified": modified.timestamp() if hasattr(modified, "timestamp") else 0.0})
+            if not page.get("IsTruncated"):
+                return found
+            kwargs["ContinuationToken"] = page["NextContinuationToken"]
+
+    def _list_sync(self, prefix: str) -> List[str]:
+        keys: List[str] = []
+        kwargs: Dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix}
+        while True:
+            page = self.client.list_objects_v2(**kwargs)
+            keys.extend(str(item["Key"]) for item in page.get("Contents") or [])
+            if not page.get("IsTruncated"):
+                return keys
+            kwargs["ContinuationToken"] = page["NextContinuationToken"]
+
     def _get_sync(self, key: str) -> bytes:
         response = self.client.get_object(Bucket=self.bucket, Key=key)
         return response["Body"].read()
@@ -179,10 +244,16 @@ def _obstore_attributes(
 
 def _obstore_credential_provider(cfg: Any) -> Any:
     """
-    Use boto3's chain (AWS_PROFILE, env keys, instance role) when Motet does
+    A seat with ``artifact_store_s3_credential_source=seat_lease`` asks the
+    API for its tenant's credentials with its vault lease. Otherwise use
+    boto3's chain (AWS_PROFILE, env keys, instance role) when Motet does
     not pass static artifact_store_s3_* keys. Obstore's native chain does not
     honor AWS_PROFILE and falls through to IMDS.
     """
+    if getattr(cfg, "artifact_store_s3_credential_source", "default") == "seat_lease":
+        from .seat_credentials import SeatLeaseCredentialProvider
+
+        return SeatLeaseCredentialProvider()
     if getattr(cfg, "artifact_store_s3_access_key_id", None):
         return None
     try:
@@ -287,6 +358,24 @@ class ObstoreS3Transport:
             run_async_safe(delete_async(key))
             return
         self._plain.delete(key)
+
+    def list_keys(self, prefix: str) -> List[str]:
+        # The listing pages through the bucket; a blocking call on a worker thread.
+        return run_blocking_io(
+            lambda: [str(obj["path"]) for batch in self._plain.list(prefix=prefix) for obj in batch]
+        )
+
+    def list_objects(self, prefix: str) -> List[Dict[str, Any]]:
+        def _list() -> List[Dict[str, Any]]:
+            found: List[Dict[str, Any]] = []
+            for batch in self._plain.list(prefix=prefix):
+                for obj in batch:
+                    modified = obj.get("last_modified")
+                    found.append({"key": str(obj["path"]), "size": int(obj.get("size") or 0),
+                                  "last_modified": modified.timestamp() if hasattr(modified, "timestamp") else 0.0})
+            return found
+
+        return run_blocking_io(_list)
 
     async def _aget(self, key: str) -> bytes:
         result = await self._plain.get_async(key)

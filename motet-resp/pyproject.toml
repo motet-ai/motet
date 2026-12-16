@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "motet-resp"
+version = "0.5.0"
+description = "Motet Valkey gateway: the RESP framers it runs on every byte it carries, compiled"
+readme = "README.md"
+license = "FSL-1.1-ALv2"
+license-files = ["LICENSE"]
+requires-python = ">=3.14,<3.15"
+authors = [{ name = "Motet Contributors", email = "matt@motet.dev" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+motet_resp = ["py.typed", "*.pyi"]
+
+[tool.uv]
+# Rebuild the extension in the project environment (`uv sync`) when its C source changes.
+cache-keys = [{ file = "pyproject.toml" }, { file = "setup.py" }, { file = "src/motet_resp/*.c" }]

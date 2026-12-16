@@ -5,12 +5,11 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-02
 
 Description:
     Local inference manager that runs inference operations in dedicated process pool.
-    Follows the MCP parent process pattern. Manages multiple
-    inference workers, automatic request batching, and model caching. Supports
+    Manages multiple inference workers, automatic request batching, and model caching. Supports
     CPU, NVIDIA GPU, and Apple Silicon inference.
 
     Per this manager is hoisted out of the Taskiq worker lifecycle and runs as an
@@ -19,18 +18,19 @@ Description:
     workers in an orchestrated unit and survives worker restarts while staying warm.
 
 Dependencies:
-    - multiprocessing: Process pool for inference workers
+    - multiprocessing: Inference worker processes, started from an explicit
+      ``fork`` context so the bound ``_run_inference_worker`` target is never pickled
     - redis: Redis Streams for request/response communication
     - structlog: Structured logging
     - LocalModelCache: Model loading and caching
 
 Usage:
-    # As an independent sibling service (the supported deployment shape, ADR-0105).
+    # As an independent sibling service (the supported deployment shape).
     # Workers connect to it via the shared MOTET_LOCAL_INFERENCE_MANAGER_ID.
     python -m motet.core.models.local.inference_manager --manager-id local-inference-default
 
 Notes:
-    - Runs independently of Taskiq workers (like MCPInstanceManager)
+    - Runs independently of Taskiq workers
     - Manages multiple inference workers across multiple devices (CPU/GPU/Apple Silicon)
     - Automatic request batching for 10-50x throughput improvement
     - Centralized model caching and memory management
@@ -47,14 +47,21 @@ import json
 import time
 import asyncio
 import multiprocessing as mp
+from multiprocessing.process import BaseProcess
 from typing import Any, Dict, List, Optional, cast
 from collections import defaultdict
 import structlog
 import psutil
+from motet.core.utils.env import env_int
+from motet.log_safety import content_shape
 # HTTP endpoints removed - using Redis-based status publishing instead
 # from aiohttp import web
 
 logger = structlog.get_logger(__name__)
+
+# Inference workers fork from the manager, as on Linux before Python 3.14:
+# the target is a bound method and nothing the workers share is picklable.
+_MP_CONTEXT = mp.get_context("fork")
 
 
 # Model name to path registry (must match MODEL_REGISTRY["local"] keys in specs.py)
@@ -145,7 +152,7 @@ class LocalInferenceManager:
     Manages local inference workers and request routing.
     Supports CPU, NVIDIA GPU, and Apple Silicon inference.
     
-    Architecture (like MCPInstanceManager):
+    Architecture:
     1. Listen on local-inference:{manager_id}:requests Redis Stream
     2. Batch requests with 50ms window (configurable)
     3. Route batches to inference worker processes
@@ -186,7 +193,7 @@ class LocalInferenceManager:
                 manager owns one manager_id and serves N workers, independent of any single
                 worker's lifecycle.
         """
-        self.worker_count = worker_count or int(os.getenv('MOTET_GPU_WORKER_COUNT', '1'))
+        self.worker_count = worker_count or env_int("MOTET_GPU_WORKER_COUNT", 1)
         self.device_ids = device_ids or self._parse_device_ids()
         self.max_memory_gb = max_memory_gb
         self.cache_size = cache_size
@@ -194,7 +201,7 @@ class LocalInferenceManager:
         self.max_batch_size = max_batch_size
         
         self.redis: Optional[Any] = None
-        self.worker_processes: List[mp.Process] = []
+        self.worker_processes: List[BaseProcess] = []
         self.request_queue: List[Dict[str, Any]] = []
         self.last_batch_time = time.time()
         self._running = False
@@ -213,7 +220,7 @@ class LocalInferenceManager:
         self.manager_id = manager_id or os.getenv('MOTET_LOCAL_INFERENCE_MANAGER_ID', 'local-inference-default')
         
         # Initialize manager status registry
-        from motet.core.distributed.manager_status import ManagerStatusRegistry, ManagerType
+        from motet.core.distributed.manager_status import ManagerType
         self.status_registry = None  # Will be initialized in start() with sync client
         self.manager_type = ManagerType.LOCAL_INFERENCE
         
@@ -239,7 +246,9 @@ class LocalInferenceManager:
         # Start Inference worker processes
         for i in range(self.worker_count):
             device_id = self.device_ids[i % len(self.device_ids)]
-            process = mp.Process(
+            # Fork explicitly: forkserver (the Linux default from Python 3.14)
+            # and spawn would pickle the whole manager to send the bound target.
+            process = _MP_CONTEXT.Process(
                 target=self._run_inference_worker,
                 args=(device_id, i),
                 daemon=True,
@@ -265,7 +274,7 @@ class LocalInferenceManager:
         self._running = True
         logger.info("Starting local inference manager async initialization")
         
-        # Initialize Redis (use async client like MCPInstanceManager)
+        # Initialize Redis (use the async client)
         from motet.core.distributed.redis_manager import get_redis_client
         self.redis = get_redis_client("local_inference_manager")
         
@@ -313,11 +322,14 @@ class LocalInferenceManager:
             # ``local_inference-{worker_id}`` id. Post-hoist ``worker_id`` is only a
             # bootstrap-attribution tag, so without this the Instance Managers UI would
             # key this sibling on a meaningless worker id. ``served_workers`` is left to
-            # server-side inversion in /managers/status (workers post anonymously to the
+            # server-side inversion in /workers/managers/status (workers post anonymously to the
             # manager's Redis Streams, so the manager cannot derive its served set).
+            from motet.core.workers.worker_assignment import assigned_product_tenant_id
+
             self.status_registry.publish_status(
                 worker_id=self.worker_id,
                 manager_type=self.manager_type,
+                tenant_id=assigned_product_tenant_id(),
                 status="running" if self._running else "stopped",
                 pid=os.getpid(),
                 manager_id=self.manager_id,
@@ -477,8 +489,11 @@ class LocalInferenceManager:
     
     async def _process_model_batch(self, model_id: str, requests: List[Dict[str, Any]]):
         """Process batch of requests for a single model"""
-        # Simple round-robin distribution across Inference workers
-        # TODO: Implement smarter routing based on model location and load
+        # Sticky by model: every batch of a model goes to the same inference
+        # subprocess for this manager's life (str hashes are per process, so
+        # the mapping is stable here and may differ after a restart). It does
+        # not weigh load or where a model is already loaded; with the default
+        # one subprocess (MOTET_GPU_WORKER_COUNT) there is no choice to make.
         subprocess_id = hash(model_id) % self.worker_count
         
         batch_data = {
@@ -808,10 +823,10 @@ class LocalInferenceManager:
             
             # Publish tokens/events as they arrive.
             #
-            # llama.cpp now yields typed event dicts ({'type': 'text'|'tool_call_delta'|
-            # 'tool_call_complete'|'final', ...}); vLLM/transformers still yield bare
+            # llama.cpp yields typed event dicts ({'type': 'text'|'tool_call_delta'|
+            # 'tool_call_complete'|'final', ...}); vLLM/transformers yield bare
             # token strings. Handle both: pass typed events through verbatim, wrap raw
-            # strings as legacy {'token': ...}, and capture the terminal 'final' event
+            # strings as {'token': ...}, and capture the terminal 'final' event
             # to enrich the completion marker with finish_reason/usage.
             response_stream = f'local-inference:{self.manager_id}:responses:{request_id}'
             final_meta: Dict[str, Any] = {}
@@ -1189,7 +1204,7 @@ class LocalInferenceManager:
                             logger.warning(
                                 "local_tool_call_markup_unmatched_suppressed",
                                 model_id=model_id,
-                                preview=leftover[:200],
+                                leftover=content_shape(leftover),
                             )
                             leftover = ""
                     if leftover and not extracted:
@@ -1257,7 +1272,6 @@ class LocalInferenceManager:
     
     def _run_transformers_inference_stream(self, model: Any, request: Dict[str, Any]):
         """Run streaming inference with transformers (TRUE STREAMING)"""
-        import torch
         from transformers import TextIteratorStreamer
         from threading import Thread
         
@@ -1380,7 +1394,6 @@ class LocalInferenceManager:
 # orchestrator, so it survives worker restarts while keeping models warm. Workers reach it via
 # the shared --manager-id (== MOTET_LOCAL_INFERENCE_MANAGER_ID) Redis Streams routing prefix.
 if __name__ == '__main__':
-    import asyncio
     import argparse
     
     # Parse command line arguments

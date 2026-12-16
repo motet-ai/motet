@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-10-01
 
 Description:
         TemporaryObserver context manager used by MotetContext.observe_events.
@@ -16,7 +16,7 @@ Dependencies:
     - Event / EventFilter / Observer / EventPriority: worker event bus
 
 Usage:
-    from motet.core.commands.motet_context import MotetContext, get_motet_context
+    from motet.core.commands.context import MotetContext, get_motet_context
     from motet.core.commands.decorator import MotetContext, get_motet_context
 
 Notes:

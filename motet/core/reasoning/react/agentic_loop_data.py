@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-12-07
 
 Description:
     In-process loop state for the `agentic_loop` executor. A single Pydantic
@@ -22,7 +22,6 @@ Dependencies:
     - pydantic: Data validation and serialization
     - BaseCommandData: Base class for distributed command data
     - Message: Conversation message type used for history
-    - Reasoning Budget Gates: Escalation gating metadata fields
 
 Usage:
     from motet.core.reasoning.react.agentic_loop_data import AgenticLoopData
@@ -34,6 +33,7 @@ Notes:
 """
 
 
+from motet.core.constants import AGENT_MAX_ITERATIONS
 from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
@@ -143,11 +143,11 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
     )
     
     # Tool schemas (includes workflows exported as tools with workflow_ prefix)
-    # LLM-compatible format with tokenized context params (ADR-0046)
+    # LLM-compatible format
     # If None or empty, agentic_loop will discover tools via semantic search on first iteration
     tools: Optional[List[Union[Dict[str, Any], CanonicalToolSchema]]] = Field(
         default=None,
-        description="Tool schemas (optional). Supports legacy provider formats (dict) and canonical schemas (CanonicalToolSchema). If None, discovered via semantic search using input."
+        description="Tool schemas (optional): CanonicalToolSchema objects or their dict form. If None, discovered via semantic search using input."
     )
     
     # Progress tracking (repeat calls are executed; stalling is what gets stopped)
@@ -183,12 +183,12 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
     
     # Iteration control
     max_iterations: int = Field(
-        default=20,
+        default=AGENT_MAX_ITERATIONS,
         description="Maximum iterations for this loop (used for iteration counters and budgeting)",
         ge=1,
     )
     remaining_iterations: int = Field(
-        default=20,
+        default=AGENT_MAX_ITERATIONS,
         description=(
             "Remaining Motet-tool recursion iterations before stopping. "
             "Decremented only when the loop executes Motet-owned tools and recurses; "
@@ -197,7 +197,7 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
         ge=0  # Must be >= 0
     )
     max_model_calls: int = Field(
-        default=60,
+        default=AGENT_MAX_ITERATIONS * 3,
         description=(
             "Hard cap on model inference calls per turn. Safety rail against infinite "
             "handback↔model loops when remaining_iterations is not decremented on suspend. "
@@ -242,15 +242,16 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
     )
     
     # Shortlist size for meta-tool progressive disclosure (ADR-0128).
-    # Must clear always-sticky meta tools (4) plus the largest keyword pin group (4);
-    # truncation happens after pins are admitted. Catalog tools are reached via
+    # Permanent members and the turn's keyword pins are always sent; this bounds what is
+    # carried over from earlier turns on top of them. Catalog tools are reached via
     # tools_search → tool_call, not by growing this list each iteration.
     max_tools: int = Field(
-        default=10,
+        default=12,
         description=(
-            "Max schemas in the frozen tools prefix. Size above "
-            "always-sticky (4) + largest keyword pin group (4); catalog reachability "
-            "is tools_search → tool_call, not per-iteration shortlist growth."       ),
+            "How many tool schemas the conversation's working set keeps from turn to turn. The permanent "
+            "shortlist members and the turn's keyword pins are always sent; at or above the permanent "
+            "members plus the largest pin group, a pinned group stays whole for the conversation."
+        ),
         ge=1
     )
 
@@ -321,6 +322,22 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
             "replayed into the next user turn."
         ),
     )
+    thinking_ms: int = Field(
+        default=0,
+        description=(
+            "How long this loop's model calls thought, in milliseconds: the sum "
+            "of each call's first-to-last thinking event time. Carried on the "
+            "loop snapshot and put on the terminal result as thinking_ms."
+        ),
+    )
+    model_calls: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "This loop's model calls as their activity rows read (step, label, "
+            "status, duration_ms, model), for display persist. Carried on the "
+            "loop snapshot and put on the terminal result as model_calls."
+        ),
+    )
     tool_summaries: List[Dict[str, Any]] = Field(
         default_factory=list,
         description=(
@@ -339,8 +356,8 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
         ),
     )
 
-    # Checkpoint / observability (ADR-0127). No longer drives schema re-query merge
-    # under ADR-0128 (tools[] is the frozen meta bag; catalog schemas live in the tail).
+    # Checkpoint / observability (ADR-0127). Does not drive schema re-query merge
+    # (ADR-0128: tools[] is the frozen meta bag; catalog schemas live in the tail).
     used_tool_names: List[str] = Field(
         default_factory=list,
         description=(

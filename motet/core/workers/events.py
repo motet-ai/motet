@@ -1,18 +1,27 @@
 """
 Motet - Event Bus
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-21
 
 Description:
     Event bus system for the Motet distributed framework.
     Provides distributed event publishing, subscription, and observer management.
-    Tenant-attributed events publish to ``{tenant_id}:events:channel`` (issue
-    #233). Events with no usable tenant use the platform channel
-    ``motet:events:channel``.
+    Tenant-attributed events publish to ``{tenant_id}:events:channel``.
+    Events with no usable tenant use the platform channel
+    ``motet:events:channel``. Every event leaves with an ``event_id`` and a
+    ``provenance``: what command and bundle code publish is stamped by
+    ``MotetContext.publish_event`` (``motet_sdk.events.stamp_provenance``);
+    an event the runtime publishes without them gets a fresh id and
+    ``publisher: core``. An event that can wake a bundle's event handler
+    (``motet_sdk.event_catalog.is_triggerable``: a core catalog event, or a
+    bundle's event in its own namespace) is also appended to the tenant's
+    durable stream ``{tenant}:events:stream`` (capped at
+    ``MOTET_EVENT_STREAM_MAXLEN``) in the same round trip as the PUBLISH;
+    the platform's matching pass reads it.
 
 Dependencies:
     - threading: Thread synchronization
@@ -36,13 +45,12 @@ Notes:
     - ``get_stats()`` reports the platform channel name only
     - Integrates with Redis pub/sub for distributed events
     - Publish is portal-aware: on a Taskiq command portal the PUBLISH (and
-      debug-mode RPUSH/EXPIRE) await the async client instead of blocking
-      the worker loop
+      the stream XADD) await the async client instead of blocking the
+      worker loop
 """
 
 from __future__ import annotations
 
-import threading
 import json
 from typing import Any, Dict, List, Optional
 import os
@@ -50,12 +58,38 @@ import os
 import structlog
 
 # Import observer classes directly
-from .observers import Event, Observer, EventFilter
+from .observers import Event
 from ..distributed.redis_manager import get_sync_redis_client, portal_redis_call
 from ..distributed.tenant_keys import event_bus_channel
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 logger = structlog.get_logger(__name__)
-DEBUG_MODE = os.getenv("MOTET_DEBUG_MODE", "false").lower() == "true"
+
+
+def _home_tenant() -> tuple:
+    """(serves a single tenant, that tenant or None): a tenant's seats do."""
+    from motet.core.workers.worker_assignment import roster_tenant, serves_whole_fleet
+
+    if serves_whole_fleet():
+        return False, None
+    return True, roster_tenant()
+
+
+def _triggerable_stream(event_dict: Dict[str, Any], tenant_id: Optional[str]) -> Optional[tuple]:
+    """(stream key, maxlen, tenant) when the event can wake an event handler and has a usable tenant, else None."""
+    from motet.core.distributed.tenant_keys import PLATFORM_OWN_TENANTS, is_usable_tenant_id
+
+    tenant = normalize_tenant_id(tenant_id)
+    # The platform's own tenants (the platform, the shared MCP discovery identity) have no handlers' stream.
+    if not tenant or tenant in PLATFORM_OWN_TENANTS or not is_usable_tenant_id(tenant):
+        return None
+    from motet_sdk.event_catalog import is_triggerable
+
+    if not is_triggerable(event_dict):
+        return None
+    from motet.core.event_handlers.keys import stream_key, stream_maxlen
+
+    return stream_key(tenant), stream_maxlen(), tenant
 
 
 class EventBus:
@@ -79,17 +113,19 @@ class EventBus:
                 # Always use the shared Redis manager so TLS / pool settings stay consistent
                 self._redis = get_sync_redis_client("event_bus")
             except Exception as exc:
-                try:
-                    import structlog
-                    structlog.get_logger().warning("event_bus_durable_init_failed", error=str(exc))
-                except Exception:
-                    pass  # logging fallback; must not re-raise
+                logger.warning("event_bus_durable_init_failed", error=str(exc), error_type=type(exc).__name__)
                 self._redis = None
 
     def publish(self, event: Dict[str, Any]) -> None:
         """Publish event to Redis pub/sub channel for observer consumption"""
         # Convert to Event object for processing
         event_obj = Event.from_dict(event) if isinstance(event, dict) else event
+        if not event_obj.event_id:
+            from motet_sdk.events import new_event_id
+
+            event_obj.event_id = new_event_id()
+        if not event_obj.provenance:
+            event_obj.provenance = {"publisher": "core", "depth": 0}
         
         # Add to event history
         self._event_history.append(event_obj)
@@ -100,26 +136,48 @@ class EventBus:
         if self._redis is not None:
             try:
                 event_dict = event_obj.to_dict()
-                data = event_dict.get("data") if isinstance(event_dict.get("data"), dict) else {}
-                tenant_id = str(data.get("tenant_id") or "").strip() or None
+                raw_data = event_dict.get("data")
+                data: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                tenant_id = normalize_tenant_id(data.get("tenant_id")) or None
+                single, home = _home_tenant()
+                if single:
+                    # A process that serves one tenant (a seat)
+                    # speaks only on that tenant's channel,
+                    # whatever tenant an event names (discovery-tenant
+                    # included); a blank seat has none and stays silent.
+                    if home is None:
+                        return
+                    tenant_id = home
                 channel = event_bus_channel(tenant_id)
                 payload = json.dumps(event_dict)
-                portal_redis_call(
-                    lambda c: c.publish(channel, payload),
-                    client_id="event_bus",
-                    sync_client=self._redis,
-                )
-                if DEBUG_MODE:
-                    logger.debug(
-                        "event_bus_published",
-                        event_type=event_obj.event_type,
-                        channel=channel,
-                        tenant_id=tenant_id,
+                stream = _triggerable_stream(event_dict, tenant_id)
+                if stream is None:
+                    portal_redis_call(
+                        lambda c: c.publish(channel, payload),
+                        client_id="event_bus",
+                        sync_client=self._redis,
                     )
-                
-                # Store event in Redis for task visualization (debug mode only)
-                self._store_event_for_task(event_dict)
-                
+                else:
+                    # A triggerable event also goes on the tenant's durable stream, for the
+                    # platform's matching pass: one round trip, no MULTI (the gateway admits
+                    # a seat's XADD on its own tenant's stream only).
+                    stream_key, maxlen, tenant = stream
+
+                    def _publish_and_append(c: Any) -> Any:
+                        pipe = c.pipeline(transaction=False)
+                        pipe.publish(channel, payload)
+                        pipe.xadd(stream_key, {"tenant_id": tenant, "event": payload}, maxlen=maxlen,
+                                  approximate=True)
+                        return pipe.execute()
+
+                    portal_redis_call(_publish_and_append, client_id="event_bus", sync_client=self._redis)
+                logger.debug(
+                    "event_bus_published",
+                    event_type=event_obj.event_type,
+                    channel=channel,
+                    tenant_id=tenant_id,
+                )
+
             except Exception as exc:
                 self._failures += 1
                 logger.warning(
@@ -129,11 +187,7 @@ class EventBus:
                     error=str(exc),
                     exc_info=True,
                 )
-                try:
-                    import structlog
-                    structlog.get_logger().warning("event_enqueue_failed", error=str(exc))
-                except Exception:
-                    pass  # logging fallback; must not re-raise
+                logger.warning("event_enqueue_failed", error=str(exc))
         else:
             logger.warning(
                 "event_bus_redis_unavailable",
@@ -142,77 +196,9 @@ class EventBus:
         
         self._published += 1
     
-    def _store_event_for_task(self, event_dict: Dict[str, Any]) -> None:
-        """Store event in Redis indexed by task_id for debugging (debug mode only)"""
-        try:
-            # Only store events if debug mode is enabled
-            debug_mode = os.getenv("MOTET_DEBUG_MODE", "false").lower() == "true"
-            if not debug_mode or not self._redis:
-                return
-            
-            # Extract task_id from event data
-            task_id = None
-            if "data" in event_dict and isinstance(event_dict["data"], dict):
-                task_id = event_dict["data"].get("task_id")
-            
-            # Skip events without task_id
-            if not task_id:
-                return
-            
-            # Store event in a Redis list indexed by task_id
-            # Key format: task:events:{task_id}
-            event_key = f"task:events:{task_id}"
-            
-            # Add timestamp if not present
-            if "timestamp" not in event_dict:
-                from datetime import datetime
-                event_dict["timestamp"] = datetime.utcnow().isoformat()
-            
-            # Store event as JSON in Redis list (RPUSH + EXPIRE in one round trip)
-            payload = json.dumps(event_dict)
-            ttl_hours = int(os.getenv("MOTET_DEBUG_TTL_HOURS", "6"))
-
-            def _store(c: Any) -> Any:
-                pipe = c.pipeline()
-                pipe.rpush(event_key, payload)
-                pipe.expire(event_key, ttl_hours * 3600)
-                return pipe.execute()
-
-            portal_redis_call(_store, client_id="event_bus", sync_client=self._redis)
-            
-        except Exception as exc:
-            # Silently fail - event storage is non-critical
-            pass
-
     def publish_event(self, event: Event) -> None:
         """Publish Event object directly"""
         self.publish(event.to_dict())
-
-    def consume_durable(self, *, max_items: int = 100) -> List[Dict[str, Any]]:
-        """Best-effort pop from durable queue. Returns parsed events.
-        Requires durable_backend=redis.
-        """
-        out: List[Dict[str, Any]] = []
-        if self._redis is None:
-            return out
-        try:
-            for _ in range(max_items):
-                # Note: consume_durable is deprecated with pub/sub - this will not work
-                val = None  # Pub/sub doesn't support durable consumption
-                if not val:
-                    break
-                try:
-                    out.append(json.loads(val))
-                except Exception as exc:
-                    continue
-        except Exception as exc:
-            return out
-        return out
-
-    def get_recent_events(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get recent events"""
-        recent = self._event_history[-limit:] if limit > 0 else self._event_history
-        return [event.to_dict() for event in recent]
 
     def get_stats(self) -> Dict[str, Any]:
         """Get comprehensive statistics"""
@@ -253,13 +239,11 @@ def safe_publish(event: Dict[str, Any]) -> None:
     """Publish using the global bus; swallow/log errors to avoid breaking call sites."""
     try:
         if event.get("kind") == "reasoning_step":
-            if DEBUG_MODE:
-                logger.debug("safe_publish_start", event_kind="reasoning_step")
+            logger.debug("safe_publish_start", event_kind="reasoning_step")
         # Direct sync call since global_bus.publish is now synchronous
         global_bus.publish(event)
         if event.get("kind") == "reasoning_step":
-            if DEBUG_MODE:
-                logger.debug("safe_publish_success", event_kind="reasoning_step")
+            logger.debug("safe_publish_success", event_kind="reasoning_step")
     except Exception as exc:
         if event.get("kind") == "reasoning_step":
             logger.warning(
@@ -269,3 +253,22 @@ def safe_publish(event: Dict[str, Any]) -> None:
                 exc_info=True,
             )
 
+
+
+# --- snapshot hygiene (ADR-0154 obligation 4) ---
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe  # noqa: E402
+
+
+def _drop_for_snapshot() -> bool:
+    """Close the bus's Redis client; a seat rebinds it after the wake."""
+    client, global_bus._redis = global_bus._redis, None
+    if client is None:
+        return False
+    try:
+        client.close()
+    except Exception as exc:
+        logger.warning("event_bus_snapshot_close_failed", error=str(exc), error_type=type(exc).__name__)
+    return True
+
+
+register_snapshot_unsafe("event_bus", _drop_for_snapshot)

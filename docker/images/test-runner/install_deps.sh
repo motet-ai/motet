@@ -7,6 +7,7 @@ apt-get update
 apt-get install -y --no-install-recommends \
     curl \
     git \
+    openssh-client \
     ca-certificates \
     tmux \
     ffmpeg
@@ -14,5 +15,5 @@ rm -rf /var/lib/apt/lists/*
 
 mkdir -p /tmp/tmux-data /tmp/tmux-locks
 
-pip install --no-cache-dir -r /app/docker/images/test-runner/requirements.txt
-pip install --no-cache-dir uv
+pip install --no-cache-dir --require-hashes --no-deps -r /app/docker/locked/test.txt
+pip check

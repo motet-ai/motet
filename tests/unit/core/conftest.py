@@ -5,57 +5,73 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-27
 
 Description:
-    Autouse helpers so docker-engine unit tests that mock ``docker_request`` can run
-    in environments (e.g. CI test-runner) where the default Unix socket path does
-    not exist. Without this, ``run_docker`` exits before the mock is invoked.
+    Shared fixtures for ``tests/unit/core/``. ``in_memory_command_data`` keeps command-data storage in a dict so tests
+    that build or join commands never write encrypted payloads through the
+    process Redis and tenant vault.
 
 Dependencies:
     - pytest
-    - motet.core.execution.docker_client
+    - motet.core.distributed: ``get_redis_command_data_manager`` is swapped
+      by ``in_memory_command_data``
 
 Usage:
-    Collected automatically under ``tests/unit/core/`` — no imports required.
+    Collected automatically under ``tests/unit/core/``. Request the store
+    fixture by name::
+
+        def test_gather(in_memory_command_data):
+            gather = GatherCommand.create(commands=[child], tenant_id="t", ...)
+            assert in_memory_command_data.stored
 
 Notes:
-    Scoped to ``test_execution_docker_backend.py`` and docker-related cases in
-    ``test_worker_exec.py`` only.
+    - Command transport serialization stores every command's data (the size
+      threshold defaults to 0) and encrypts it with the tenant KEK from the
+      vault. Against a live Redis that holds another master key's KEK rows
+      (a local dev stack) that raises, so routing and composition tests
+      request ``in_memory_command_data`` instead of reaching Redis at all.
 """
 
 from __future__ import annotations
 
-import os
+from typing import Any, Dict, Optional
 
 import pytest
 
-from motet.core.execution import docker_client
+
+class InMemoryCommandDataManager:
+    """Dict-backed stand-in for ``RedisCommandDataManager`` store/retrieve."""
+
+    def __init__(self) -> None:
+        self.stored: Dict[str, Dict[str, Any]] = {}
+
+    def store_command_data(
+        self,
+        command_id: str,
+        data: Dict[str, Any],
+        command_timeout_seconds: Optional[int] = None,
+        command_type: str = "unknown",
+        tenant_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+    ) -> str:
+        key = f"command:data:{tenant_id or 'platform'}:{command_id}"
+        self.stored[key] = data
+        return key
+
+    def retrieve_command_data(
+        self, key: str, *, tenant_id: Optional[str], project_id: Optional[str]
+    ) -> Dict[str, Any]:
+        return self.stored[key]
 
 
-@pytest.fixture(autouse=True)
-def _pretend_docker_unix_socket_for_mocked_engine_tests(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    nodeid = request.node.nodeid
-    if "test_execution_docker_backend.py" not in nodeid:
-        if "test_worker_exec.py" not in nodeid or "docker" not in nodeid.lower():
-            return
-
-    sock, err = docker_client.docker_socket_path()
-    if err or not sock:
-        return
-
-    sock_norm = os.path.normpath(sock)
-    orig_exists = os.path.exists
-
-    def exists(path: str | os.PathLike[str]) -> bool:
-        try:
-            if os.path.normpath(str(path)) == sock_norm:
-                return True
-        except (OSError, TypeError, ValueError):
-            pass
-        return orig_exists(path)
-
-    monkeypatch.setattr(os.path, "exists", exists)
+@pytest.fixture
+def in_memory_command_data(monkeypatch: pytest.MonkeyPatch) -> InMemoryCommandDataManager:
+    """Route command-data storage to a dict for the duration of one test."""
+    manager = InMemoryCommandDataManager()
+    factory = lambda *_a, **_k: manager  # noqa: E731
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
+        factory,
+    )
+    return manager

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-23
 
 Description:
     Implements the built-in plain-text preparation strategy by lifting
@@ -24,6 +24,14 @@ Usage:
     result = strategy.prepare(plan, context)
 
 Notes:
+    - Chunks are located in order, each from where the previous one started
+      (repeated boilerplate never moves a chunk to a later copy), and take
+      the page and headings of where their own text starts (not the
+      overlapped tail). A page separator line from text extraction
+      (``--- Page N (...) ---``) sets the chunk's page number and is
+      removed from its text; byte
+      coordinates still refer to the text as extracted. ``text_pages``
+      cuts the extracted text at the same lines (``core.artifact_read`` by page).
     - Character budgets remain a lightweight token approximation for worker
       safety; tokenizer-dependent tuning belongs in later retrieval evaluation.
 """
@@ -47,9 +55,16 @@ from ..models import (
 from ..strategy import ArtifactPrepContext
 
 TEXT_STRATEGY_ID = "text_default"
-TEXT_STRATEGY_VERSION = "1.0.0"
+# Sized for the embedding model (EmbeddingGemma 2 reads 8k tokens, so a 2,000-character chunk embeds whole)
+# and for retrieval: at this size a document costs half the chunks of 1,000 characters and scores better.
+DEFAULT_CHUNK_SIZE = 2000
+DEFAULT_CHUNK_OVERLAP = 300
+TEXT_STRATEGY_VERSION = "1.4.0"
 
 _PAGE_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:---\s*)?(?:page|Page)\s+(\d+)\b")
+# The page and slide separators the text extraction writes (``--- Page 3 (OCR) ---``). They give a chunk its page
+# number and are taken out of its text, so they never lead a vector or fill a citation.
+_PAGE_SEPARATOR_LINE_RE = re.compile(r"^[ \t]*---[ \t]*Page[ \t]+(\d+)\b[^\n]*---[ \t]*$\n?", re.MULTILINE)
 _HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
 
 
@@ -65,6 +80,28 @@ def _page_for_offset(text_prefix: str) -> Optional[int]:
         return int(matches[-1].group(1))
     except (TypeError, ValueError):
         return None
+
+
+def text_pages(text: str) -> list[tuple[int, str]]:
+    """The extracted text's pages as ``(page number, text)`` in order, cut at its page separator lines.
+
+    Text before the first separator, and text with none, is not a page. A page's text keeps its separator line,
+    so a read shows what kind of page it is (text layer, OCR, slide).
+    """
+    marks = list(_PAGE_SEPARATOR_LINE_RE.finditer(text or ""))
+    pages: list[tuple[int, str]] = []
+    for index, mark in enumerate(marks):
+        end = marks[index + 1].start() if index + 1 < len(marks) else len(text)
+        pages.append((int(mark.group(1)), text[mark.start():end].strip()))
+    return pages
+
+
+def _strip_page_separators(chunk: str) -> tuple[str, Optional[int]]:
+    """Return the chunk without its page separator lines, and the page of a separator that opens it."""
+
+    leading = _PAGE_SEPARATOR_LINE_RE.match(chunk.lstrip("\n"))
+    leading_page = int(leading.group(1)) if leading else None
+    return _PAGE_SEPARATOR_LINE_RE.sub("", chunk).strip(), leading_page
 
 
 def _heading_path_for_offset(text_prefix: str) -> list[str]:
@@ -129,8 +166,8 @@ class TextPreparationStrategy:
     def plan(self, context: ArtifactPrepContext) -> ArtifactPrepPlan:
         config_hash = canonical_json_hash(
             {
-                "chunk_size": int(context.config.get("chunk_size", 3200)),
-                "chunk_overlap": int(context.config.get("chunk_overlap", 400)),
+                "chunk_size": int(context.config.get("chunk_size", DEFAULT_CHUNK_SIZE)),
+                "chunk_overlap": int(context.config.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)),
                 "strategy": TEXT_STRATEGY_ID,
                 "strategy_version": TEXT_STRATEGY_VERSION,
             }
@@ -162,7 +199,7 @@ class TextPreparationStrategy:
             ),
             tenant_id=context.tenant_id,
             principal_id=context.principal_id,
-            motet_id=context.motet_id,
+            project_id=context.project_id,
             conversation_id=context.conversation_id,
             role=context.role,
             content_type=context.payload_info.content_type,
@@ -172,8 +209,8 @@ class TextPreparationStrategy:
             else list((getattr(context.artifact, "metadata", {}) or {}).get("tags") or []),
             created_at=float(getattr(context.artifact, "created_at", 0.0) or 0.0),
             expires_at=getattr(context.artifact, "expires_at", None),
-            chunk_size=int(context.config.get("chunk_size", 3200)),
-            chunk_overlap=int(context.config.get("chunk_overlap", 400)),
+            chunk_size=int(context.config.get("chunk_size", DEFAULT_CHUNK_SIZE)),
+            chunk_overlap=int(context.config.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)),
             prep_strategy_id=plan.strategy_id,
             prep_strategy_version=plan.strategy_version,
             canonical_config_hash=plan.canonical_config_hash,
@@ -198,7 +235,7 @@ def chunk_text_to_prepared_chunks(
     derived_artifact_id: Optional[str],
     tenant_id: str,
     principal_id: str,
-    motet_id: str,
+    project_id: str,
     conversation_id: str,
     role: str = "user",
     content_type: str = "text/plain",
@@ -206,8 +243,8 @@ def chunk_text_to_prepared_chunks(
     artifact_tags: Optional[list[str]] = None,
     created_at: float = 0.0,
     expires_at: Optional[float] = None,
-    chunk_size: int = 3200,
-    chunk_overlap: int = 400,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     prep_strategy_id: str = TEXT_STRATEGY_ID,
     prep_strategy_version: str = TEXT_STRATEGY_VERSION,
     canonical_config_hash: str = "",
@@ -220,7 +257,7 @@ def chunk_text_to_prepared_chunks(
     if not normalized:
         return []
 
-    max_chars = max(256, int(chunk_size or 3200))
+    max_chars = max(256, int(chunk_size or DEFAULT_CHUNK_SIZE))
     overlap_chars = max(0, min(int(chunk_overlap or 0), max_chars // 2))
     paragraphs = _split_paragraphs(normalized)
 
@@ -243,6 +280,18 @@ def chunk_text_to_prepared_chunks(
     if current:
         raw_chunks.append(current)
 
+    # Where each chunk's own text starts, found in order from where the previous one started: a search of the whole
+    # text matched a later copy of repeated boilerplate and put every chunk after it on one of the last pages.
+    raw_starts: list[int] = []
+    cursor = 0
+    for raw in raw_chunks:
+        at = normalized.find(raw.strip()[:80], cursor)
+        if at < 0:
+            at = cursor
+        raw_starts.append(at)
+        cursor = at + max(1, len(raw) - overlap_chars - 8)
+    own_chunks = list(raw_chunks)
+
     if overlap_chars and len(raw_chunks) > 1:
         overlapped: list[str] = []
         previous_tail = ""
@@ -264,33 +313,33 @@ def chunk_text_to_prepared_chunks(
     )
 
     chunks: list[PreparedArtifactChunk] = []
-    search_start = 0
-    byte_cursor = 0
-    for index, chunk in enumerate(raw_chunks):
+    for chunk, own, own_start in zip(raw_chunks, own_chunks, raw_starts):
         plain_chunk = chunk.strip()
         if not plain_chunk:
             continue
-        char_start = normalized.find(plain_chunk[: min(len(plain_chunk), 80)], search_start)
-        if char_start < 0:
-            char_start = search_start
-        char_end = min(len(normalized), char_start + len(plain_chunk))
+        # An overlapped chunk opens with the previous chunk's tail; its page and headings are where its own text starts.
+        tail = max(0, len(plain_chunk) - len(own.strip()))
+        char_start = max(0, own_start - tail)
+        char_end = min(len(normalized), own_start + len(own.strip()))
         byte_start = _utf8_len(normalized[:char_start])
         byte_end = max(byte_start, _utf8_len(normalized[:char_end]))
-        byte_cursor = max(byte_cursor, byte_end)
-        search_start = max(char_end, search_start)
-        page_number = _page_for_offset(normalized[:char_start])
-        heading_path = _heading_path_for_offset(normalized[:char_start])
+        content_text, _leading = _strip_page_separators(plain_chunk)
+        if not content_text:
+            continue
+        _own_text, own_leading = _strip_page_separators(own)
+        page_number = own_leading if own_leading is not None else _page_for_offset(normalized[:own_start])
+        heading_path = _heading_path_for_offset(normalized[:own_start])
         chunks.append(
             PreparedArtifactChunk(
                 source_artifact_id=source_artifact_id,
                 derived_artifact_id=derived_artifact_id,
-                chunk_index=index,
+                chunk_index=len(chunks),
                 chunk_kind="section" if heading_path else "text",
-                content_text=plain_chunk,
-                content_hash=text_content_hash(plain_chunk),
+                content_text=content_text,
+                content_hash=text_content_hash(content_text),
                 coordinates=TextCoord(
                     byte_start=byte_start,
-                    byte_end=byte_cursor,
+                    byte_end=byte_end,
                     page_number=page_number,
                     heading_path=heading_path,
                     extraction_method=extraction_method,
@@ -300,7 +349,7 @@ def chunk_text_to_prepared_chunks(
                 artifact_tags=list(artifact_tags or []),
                 tenant_id=tenant_id,
                 principal_id=principal_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 role=role or "user",
                 conversation_id=conversation_id,
                 modality="text",

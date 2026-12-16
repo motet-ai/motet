@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-12
 
 Description:
     Routing geographic for the Motet distributed framework.
@@ -15,7 +15,7 @@ Dependencies:
     - Base interfaces and implementations
 
 Usage:
-    from motet.core.workers.routing.filters.geographic import Geographic
+    from motet.core.workers.routing.filters.geographic import GeographicFilter
 
 Notes:
     - Provides core functionality

@@ -5,34 +5,37 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-12
+Last Modified: 2026-11-08
 
 Description:
-    CLI for live orchestration tasks — calls /api/v1/tasks (cooperative
-    task cancel). List in-flight tasks, get a live summary, or request
-    sticky cancel + push wake for a task tree.
+    CLI for tasks — calls /api/v1/tasks. List in-flight tasks, get a live
+    summary, request sticky cancel + push wake for a task tree, watch a
+    task's stream to its last frame (``task_end``; a turn's ``end``), or read
+    a finished task's result.
 
 Dependencies:
     - click: CLI framework
     - motet_sdk.cli._api: api_request, normalize_base_url
     - motet_sdk.cli._auth: get_api_headers
+    - motet_sdk.cli._output: --json and the failure contract
 
 Usage:
-    motet-cli tasks live [--conversation-id ...] [--include-cancelled]
-    motet-cli tasks list                   # alias of live
-    motet-cli tasks get <task_id>
-    motet-cli tasks cancel <task_id> [--reason ...]
+    motet tasks live [--conversation-id ...] [--include-cancelled]
+    motet tasks get <task_id>
+    motet tasks cancel <task_id> [--reason ...]
+    motet tasks watch <task_id> [--after <entry id>]
+    motet tasks result <task_id>
 """
 
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, Optional
 
 import click
 
 from ._api import api_request, api_url_option, normalize_base_url
 from ._auth import get_api_headers
+from ._output import emit_json, json_flag, json_option, print_sse_frames
 
 API_TIMEOUT = 60
 
@@ -48,7 +51,7 @@ def _list_live(
     conversation_id: Optional[str],
     include_cancelled: bool,
     api_url: str,
-    json_output: bool,
+    as_json: bool,
 ) -> None:
     base = normalize_base_url(api_url)
     params: Dict[str, Any] = {}
@@ -64,8 +67,8 @@ def _list_live(
         timeout=API_TIMEOUT,
     )
     data = r.json()
-    if json_output:
-        click.echo(json.dumps(data, indent=2))
+    if as_json:
+        emit_json(data)
         return
     tasks = data.get("tasks") or []
     click.echo(f"count={data.get('count', len(tasks))}")
@@ -89,16 +92,12 @@ def _list_live(
     is_flag=True,
     help="Include live-index rows marked cancelled (TTL linger).",
 )
-@click.option(
-    "--json-output",
-    is_flag=True,
-    help="Print full JSON response instead of a summary table.",
-)
+@json_option(help="Print the full JSON response instead of a summary table")
 @api_url_option()
 def list_live_tasks(
     conversation_id: Optional[str],
     include_cancelled: bool,
-    json_output: bool,
+    as_json: bool,
     api_url: str,
 ) -> None:
     """List in-flight tasks (GET /api/v1/tasks/live)."""
@@ -106,40 +105,13 @@ def list_live_tasks(
         conversation_id=conversation_id,
         include_cancelled=include_cancelled,
         api_url=api_url,
-        json_output=json_output,
-    )
-
-
-@tasks_group.command("list")
-@click.option("--conversation-id", default=None, help="Optional conversation filter.")
-@click.option(
-    "--include-cancelled",
-    is_flag=True,
-    help="Include live-index rows marked cancelled (TTL linger).",
-)
-@click.option(
-    "--json-output",
-    is_flag=True,
-    help="Print full JSON response instead of a summary table.",
-)
-@api_url_option()
-def list_tasks_alias(
-    conversation_id: Optional[str],
-    include_cancelled: bool,
-    json_output: bool,
-    api_url: str,
-) -> None:
-    """Alias for ``tasks live``."""
-    _list_live(
-        conversation_id=conversation_id,
-        include_cancelled=include_cancelled,
-        api_url=api_url,
-        json_output=json_output,
+        as_json=as_json,
     )
 
 
 @tasks_group.command("get")
 @click.argument("task_id")
+@json_flag()
 @api_url_option()
 def get_task(task_id: str, api_url: str) -> None:
     """Get a live task summary (GET /api/v1/tasks/{task_id})."""
@@ -150,7 +122,7 @@ def get_task(task_id: str, api_url: str) -> None:
         headers=get_api_headers(),
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 @tasks_group.command("cancel")
@@ -170,7 +142,36 @@ def cancel_task(task_id: str, reason: Optional[str], api_url: str) -> None:
         json=payload,
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
+
+
+@tasks_group.command("watch")
+@click.argument("task_id")
+@click.option("--after", "after", default=None, help="Resume after this stream entry id (SSE Last-Event-ID).")
+@api_url_option()
+def watch_task(task_id: str, after: Optional[str], api_url: str) -> None:
+    """Print a task's frames as they arrive, until its last (GET /api/v1/tasks/{task_id}/events)."""
+    base = normalize_base_url(api_url)
+    headers = {**get_api_headers(), "Accept": "text/event-stream"}
+    if after:
+        headers["Last-Event-ID"] = after
+    try:
+        r = api_request("GET", f"{base}/api/v1/tasks/{task_id}/events", headers=headers, stream=True,
+                        timeout=API_TIMEOUT)
+        print_sse_frames(r)
+    except KeyboardInterrupt:
+        click.echo("\nStopped (the task runs on).")
+
+
+@tasks_group.command("result")
+@click.argument("task_id")
+@json_flag()
+@api_url_option()
+def task_result(task_id: str, api_url: str) -> None:
+    """A finished task's full result, or the error it ended with (GET /api/v1/tasks/{task_id}/result)."""
+    base = normalize_base_url(api_url)
+    r = api_request("GET", f"{base}/api/v1/tasks/{task_id}/result", headers=get_api_headers(), timeout=API_TIMEOUT)
+    emit_json(r.json())
 
 
 __all__ = ["tasks_group"]

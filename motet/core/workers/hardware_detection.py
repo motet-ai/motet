@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-28
 
 Description:
     Cross-platform hardware detection for CPU, NVIDIA GPUs, and Apple Silicon.
@@ -39,7 +39,7 @@ Notes:
 import os
 import platform
 import subprocess
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, cast
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -264,80 +264,4 @@ def _get_nvidia_gpu_info() -> Dict[str, Any]:
             'gpu_id': -1,
             'error': str(e)
         }
-
-
-def get_gpu_utilization(gpu_id: int = 0) -> Dict[str, float]:
-    """
-    Get current GPU utilization metrics.
-    
-    Args:
-        gpu_id: GPU device ID (default: 0)
-    
-    Returns:
-        Dictionary with utilization metrics:
-        - compute_percent: GPU compute utilization (0-100)
-        - memory_percent: GPU memory utilization (0-100)
-        - temperature_celsius: GPU temperature
-        - power_watts: GPU power consumption (NVIDIA only)
-    """
-    system = platform.system()
-    
-    if system == "Darwin":
-        # Apple Silicon - limited metrics available
-        return {
-            'compute_percent': 0.0,  # Not available via public API
-            'memory_percent': 0.0,   # Not available via public API
-            'temperature_celsius': 0.0,
-            'power_watts': 0.0
-        }
-    else:
-        # NVIDIA GPU
-        try:
-            import pynvml
-            
-            pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(gpu_id)
-            
-            # Get utilization
-            utilization = pynvml.nvmlDeviceGetUtilizationRates(handle)
-            
-            # Get memory info (pynvml stubs may widen field types; normalize to int bytes)
-            memory_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            mem_total = int(cast(Any, memory_info.total))
-            mem_used = int(cast(Any, memory_info.used))
-            memory_percent = (mem_used / mem_total) * 100 if mem_total else 0.0
-            
-            # Get temperature
-            temperature = pynvml.nvmlDeviceGetTemperature(
-                handle,
-                pynvml.NVML_TEMPERATURE_GPU
-            )
-            
-            # Get power usage
-            try:
-                power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000  # mW to W
-            except Exception:
-                power = 0.0  # not all GPUs support power query
-            
-            pynvml.nvmlShutdown()
-            
-            return {
-                'compute_percent': float(utilization.gpu),
-                'memory_percent': float(memory_percent),
-                'temperature_celsius': float(temperature),
-                'power_watts': float(power)
-            }
-            
-        except Exception as e:
-            logger.warning(
-                "Failed to get GPU utilization",
-                gpu_id=gpu_id,
-                error=str(e)
-            )
-            return {
-                'compute_percent': 0.0,
-                'memory_percent': 0.0,
-                'temperature_celsius': 0.0,
-                'power_watts': 0.0
-            }
 

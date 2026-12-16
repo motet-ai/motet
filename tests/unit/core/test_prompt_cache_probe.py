@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-29
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the prompt-cache prefix probe (ADR-0124 diagnostics): segment
@@ -84,6 +84,18 @@ def test_chain_diverges_at_edited_message_index() -> None:
     assert _first_divergence(before, after) == 2
 
 
+def test_chain_diverges_when_an_assistant_turns_tool_calls_change() -> None:
+    from motet.core.types import Message, ToolCallRequest
+
+    def turn(arguments: str) -> List[Any]:
+        call = ToolCallRequest(call_id="c1", tool_name="ReadFile", arguments_json=arguments)
+        return [Message(role="user", content="u"), Message(role="assistant", content="", tool_calls_canonical=[call])]
+
+    before = _chain(_segments([], turn('{"path": "a"}')))
+    after = _chain(_segments([], turn('{"path": "b"}')))
+    assert _first_divergence(before, after) == 1
+
+
 def test_chain_diverges_at_tool_change_before_any_message() -> None:
     """A tools-block change invalidates the system prompt and entire history."""
     messages = [_Msg("system", "s"), _Msg("user", "u")]
@@ -113,7 +125,7 @@ def test_disabled_probe_touches_no_redis() -> None:
         ) as retrieve:
             record_prompt_fingerprint(
                 tenant_id="t",
-                motet_id="m",
+                project_id="m",
                 conversation_id="c",
                 tools=[_tool("ReadFile")],
                 messages=[_Msg("user", "u")],
@@ -129,7 +141,7 @@ def test_missing_conversation_id_is_a_noop() -> None:
         ) as retrieve:
             record_prompt_fingerprint(
                 tenant_id="t",
-                motet_id="m",
+                project_id="m",
                 conversation_id=None,
                 tools=[_tool("ReadFile")],
                 messages=[_Msg("user", "u")],
@@ -183,7 +195,7 @@ def _run_probe(
         ) as logger:
             record_prompt_fingerprint(
                 tenant_id="t",
-                motet_id="m",
+                project_id="m",
                 conversation_id="conv-1",
                 tools=tools,
                 messages=messages,
@@ -266,7 +278,7 @@ def test_redis_failure_degrades_to_warning() -> None:
         ), patch(f"{module}.logger") as logger:
             record_prompt_fingerprint(
                 tenant_id="t",
-                motet_id="m",
+                project_id="m",
                 conversation_id="conv-1",
                 tools=[_tool("ReadFile")],
                 messages=[_Msg("user", "u")],

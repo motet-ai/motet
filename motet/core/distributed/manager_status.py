@@ -1,17 +1,20 @@
 """
 Motet - Manager Status Registry
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-15
 
 Description:
-    Redis-based status registry for instance managers (MCP and Local Inference).
+    Redis-based status registry for instance managers (local inference).
     Provides a consistent pattern for publishing and querying manager health,
-    metrics, and lifecycle state. Fleet listing uses the ``manager:registered``
-    membership set plus per-key hashes (not a keyspace scan).
+    metrics, and lifecycle state. A manager's status hash is
+    ``{tenant}:manager:{manager_id}:status:{type}`` under the tenant it serves
+    (the platform tenant's for a manager no tenant owns), and each tenant's
+    ``{tenant}:manager:registered`` set lists its managers' hashes, so a
+    listing reads sets and hashes, never the keyspace.
 
 Dependencies:
     - pydantic: Data validation and model definitions
@@ -26,19 +29,24 @@ Usage:
 
     registry = ManagerStatusRegistry()
     registry.publish_status(
-        worker_id="cloud_worker1",
-        manager_type=ManagerType.MCP,
+        worker_id="local-inference",
+        manager_type=ManagerType.LOCAL_INFERENCE,
         status="running",
-        metadata={"instances": 5},
+        manager_id="local-inference-default",
+        tenant_id="acme",
+        metadata={"models": ["qwen2.5-7b"]},
     )
-    statuses = registry.get_all_statuses()
+    statuses = registry.get_all_statuses()                 # every tenant's
+    statuses = registry.get_all_statuses(["acme"])         # one tenant's
+    pairs = registry.get_statuses_by_tenant()              # (tenant, status), every tenant's
 
 Notes:
     - Uses Redis hash storage for efficient updates and queries
-    - Supports both MCP Instance Manager and Local Inference Manager
+    - The local inference manager is the one publisher
     - Status hashes expire after 30s; ``is_stale`` flags rows the API should mark stale
-    - Lists managers with ``SMEMBERS manager:registered`` then a pipelined ``HGETALL``
-    - Status hashes expire in 30s; empty members are skipped and dropped from the set
+    - Lists managers with ``SMEMBERS {tenant}:manager:registered`` per tenant
+      (the platform tenant and the tenant index) then a pipelined ``HGETALL``
+    - Status hashes expire in 30s; empty members are skipped and dropped from their set
     - Thread-safe and works across all worker pool types
     - Integrates seamlessly with ops dashboard
 """
@@ -46,20 +54,22 @@ Notes:
 import time
 import json
 from enum import Enum
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
 from pydantic import BaseModel, Field
 
 import redis
 import structlog
 
+from .plane_router import TenantValkeyAsleepReply, pipelined_by_valkey
 from .redis_manager import get_sync_redis_client
+from .tenant_keys import manager_key, manager_registered_key
+from ..utils.redis_decode import redis_text
 
 logger = structlog.get_logger(__name__)
 
 
 class ManagerType(Enum):
     """Manager types"""
-    MCP = "mcp"
     LOCAL_INFERENCE = "local_inference"
 
 
@@ -67,9 +77,9 @@ class ManagerStatus(BaseModel):
     """Manager status information stored in Redis.
 
     Identity decoupling:
-    - ``manager_id`` is the canonical identity of the manager process. It is
-      injected via ``MOTET_MCP_MANAGER_ID`` once the sibling deployment lands.
-      Until then it is synthesized from ``worker_id``.
+    - ``manager_id`` is the canonical identity of the manager process: the
+      local inference manager publishes its ``MOTET_LOCAL_INFERENCE_MANAGER_ID``.
+      A publish that names none gets one synthesized from the type and ``worker_id``.
     - ``served_workers`` enumerates the workers the manager currently serves.
     - ``worker_id`` is the bootstrap-attribution tag (which worker brought the
       manager up). Treat ``manager_id`` as authoritative.
@@ -129,24 +139,20 @@ class ManagerStatusRegistry:
     without requiring HTTP endpoints or port management.
     """
     
-    REDIS_KEY_PREFIX = "manager:status"
-    REGISTERED_MANAGERS_SET = "manager:registered"
     STATUS_TTL = 30  # seconds - if not updated, considered stale
     
     def __init__(self):
         """Initialize the registry with Redis connection"""
         self.redis = cast(redis.Redis, get_sync_redis_client("manager_status_registry"))
     
-    def _get_redis_key(self, manager_id: str, manager_type: ManagerType) -> str:
-        """Generate Redis key for a manager.
+    def _get_redis_key(self, tenant_id: Optional[str], manager_id: str, manager_type: ManagerType) -> str:
+        """A manager's status hash: ``{tenant}:manager:{manager_id}:status:{type}``.
 
-        ADR-0105 §R3: the disambiguator is ``manager_id`` (canonical manager
-        identity), NOT ``worker_id``. Two ``mcp-manager`` deployments on the
-        same Redis bus (e.g. dev cloud stack + edge device) would otherwise
-        collide on ``manager:status:mcp-manager:mcp`` and overwrite each
-        other's heartbeat — visible in the UI as rows flickering on/off.
+        Keyed by ``manager_id`` (the canonical manager identity), not
+        ``worker_id``, so two managers sharing a bootstrap worker tag do not
+        overwrite each other's heartbeat.
         """
-        return f"{self.REDIS_KEY_PREFIX}:{manager_id}:{manager_type.value}"
+        return manager_key(tenant_id, manager_id, f"status:{manager_type.value}")
     
     def publish_status(
         self,
@@ -166,13 +172,14 @@ class ManagerStatusRegistry:
         metadata: Optional[Dict[str, Any]] = None,
         manager_id: Optional[str] = None,
         served_workers: Optional[List[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> None:
         """
-        Publish manager status to Redis.
+        Publish manager status to Redis, under the tenant the manager serves.
 
         Args:
             worker_id: Worker identifier (bootstrap-attribution; see ADR-0105 §R3).
-            manager_type: Type of manager (MCP or Local Inference)
+            manager_type: Type of manager (local inference)
             status: Current status (starting, running, stopping, stopped, error)
             pid: Process ID
             instances_total: Total number of managed instances
@@ -185,15 +192,15 @@ class ManagerStatusRegistry:
             memory_mb: Memory usage in MB
             cpu_percent: CPU usage percentage
             metadata: Additional metadata dictionary
-            manager_id: Canonical manager identity per ADR-0105 §R3. When the
-                sibling deployment lands (ADR-0105 M1+M4), this is read from
-                ``MOTET_MCP_MANAGER_ID`` by the manager process itself. Until
-                then, it is synthesized from ``worker_id`` so the new field is
-                populated for FE/dashboard consumers without coupling the
-                rollout to the still-pending in-worker deletion.
-            served_workers: Workers this manager currently serves. Defaults to
-                ``[worker_id]`` (today's de-facto 1:1 cardinality); shape A / B
-                / C deployments will set this to the actual served list.
+            manager_id: Canonical manager identity (ADR-0105 §R3): the local
+                inference manager passes its ``MOTET_LOCAL_INFERENCE_MANAGER_ID``.
+                When none is given it is synthesized from the type and
+                ``worker_id``.
+            served_workers: Workers this manager currently serves. Defaults
+                to ``[]``: the served set is computed by /managers/status
+                from worker->manager bindings (ADR-0105 §R3, ADR-0153); a
+                manager never reports itself as a served worker.
+            tenant_id: The tenant the manager serves; ``None`` is the platform tenant.
         """
         # Calculate uptime
         uptime_seconds = 0.0
@@ -201,7 +208,7 @@ class ManagerStatusRegistry:
             uptime_seconds = time.time() - start_time
 
         resolved_manager_id = manager_id or f"{manager_type.value}-{worker_id}"
-        resolved_served_workers = served_workers if served_workers is not None else [worker_id]
+        resolved_served_workers = list(served_workers) if served_workers is not None else []
 
         manager_status = ManagerStatus(
             worker_id=worker_id,
@@ -226,57 +233,74 @@ class ManagerStatusRegistry:
         
         # Store in Redis with TTL — keyed by manager_id (ADR-0105 §R3) so
         # multiple managers with the same observability worker_id tag
-        # (e.g. two ``mcp-manager`` services on different deployments
+        # (e.g. two manager services on different deployments
         # sharing one Valkey) do not stomp on each other.
-        key = self._get_redis_key(resolved_manager_id, manager_type)
+        key = self._get_redis_key(tenant_id, resolved_manager_id, manager_type)
         self.redis.hset(key, mapping={
             k: json.dumps(v) if isinstance(v, (dict, list)) else str(v)
             for k, v in manager_status.to_dict().items()
         })
         self.redis.expire(key, self.STATUS_TTL)
-        self.redis.sadd(self.REGISTERED_MANAGERS_SET, key)
+        self.redis.sadd(manager_registered_key(tenant_id), key)
     
     def get_status(
         self,
         manager_id: str,
-        manager_type: ManagerType
+        manager_type: ManagerType,
+        tenant_id: Optional[str] = None,
     ) -> Optional[ManagerStatus]:
         """
         Get status for a specific manager.
 
         Args:
-            manager_id: Canonical manager identity (ADR-0105 §R3). For
-                MCP managers this is ``MOTET_MCP_MANAGER_ID``; for the
-                in-worker LocalInferenceManager it is the synthesized
-                ``local_inference-{worker_id}`` value.
+            manager_id: Canonical manager identity (ADR-0105 §R3): the local
+                inference manager's ``MOTET_LOCAL_INFERENCE_MANAGER_ID``, or the
+                synthesized ``local_inference-{worker_id}`` value.
             manager_type: Type of manager
+            tenant_id: The tenant the manager serves; ``None`` is the platform tenant.
 
         Returns:
             ManagerStatus object or None if not found
         """
-        key = self._get_redis_key(manager_id, manager_type)
+        key = self._get_redis_key(tenant_id, manager_id, manager_type)
         data = cast(Dict[Any, Any], cast(Any, self.redis).hgetall(key))
         return self._parse_status_hash(data)
 
-    def get_all_statuses(self) -> List[ManagerStatus]:
-        """Get all manager statuses.
+    def get_all_statuses(self, tenant_ids: Optional[Iterable[str]] = None) -> List[ManagerStatus]:
+        """The statuses of every tenant's managers, the platform's included; only ``tenant_ids``' when given."""
+        return [status for _tenant, status in self.get_statuses_by_tenant(tenant_ids)]
 
-        Lists members of ``manager:registered`` (full ``manager:status:…``
-        keys) then ``HGETALL`` each in one pipeline. Empty hashes are
-        skipped and dropped from the membership set. Does not scan the
-        keyspace.
+    def get_statuses_by_tenant(self, tenant_ids: Optional[Iterable[str]] = None) -> List[Tuple[str, ManagerStatus]]:
+        """``(tenant, status)`` for every tenant's managers, the platform tenant's included; only ``tenant_ids``' when given.
+
+        Lists each tenant's ``{tenant}:manager:registered`` (full status-hash
+        keys) then ``HGETALL`` each, one pipeline per Valkey. Empty hashes
+        are skipped and dropped from their set. Does not scan the keyspace.
         """
-        keys = [
-            self._decode_member(member)
-            for member in (cast(Any, self.redis).smembers(self.REGISTERED_MANAGERS_SET) or [])
-        ]
-        hashes = self._hgetall_many(keys)
+        from motet.core.distributed.tenant_valkey_sleep import sweeping
+        from motet.core.tenancy.tenant_projection import for_each_tenant
 
-        statuses: List[ManagerStatus] = []
-        stale_keys: List[str] = []
-        for key, data in zip(keys, hashes):
+        only = None if tenant_ids is None else set(tenant_ids)
+        owned: List[Tuple[str, str]] = []
+        tenant_of: Dict[str, str] = {}
+        # Every tenant in turn: a sweep, which passes over a tenant whose Valkey sleeps (no manager runs there).
+        with sweeping():
+            for tenant_id in for_each_tenant(self.redis, platform=True):
+                if only is not None and tenant_id not in only:
+                    continue
+                registered = manager_registered_key(tenant_id)
+                tenant_of[registered] = tenant_id
+                owned.extend((registered, redis_text(member))
+                             for member in (cast(Any, self.redis).smembers(registered) or []))
+            hashes = self._hgetall_many([key for _set, key in owned])
+
+        statuses: List[Tuple[str, ManagerStatus]] = []
+        stale: Dict[str, List[str]] = {}
+        for (registered, key), data in zip(owned, hashes):
+            if isinstance(data, TenantValkeyAsleepReply):
+                continue  # its tenant's Valkey fell asleep under the pass: not read, and not stale
             if not data:
-                stale_keys.append(key)
+                stale.setdefault(registered, []).append(key)
                 continue
             try:
                 status = self._parse_status_hash(data)
@@ -289,10 +313,10 @@ class ManagerStatusRegistry:
                 )
                 continue
             if status is not None:
-                statuses.append(status)
+                statuses.append((tenant_of[registered], status))
 
-        if stale_keys:
-            self._forget_membership(*stale_keys)
+        for registered, keys in stale.items():
+            self.redis.srem(registered, *keys)
 
         return statuses
     
@@ -309,26 +333,11 @@ class ManagerStatusRegistry:
         age = time.time() - status.last_update
         return age > self.STATUS_TTL
 
-    def _decode_member(self, member: Any) -> str:
-        """Normalize a Redis set member to a status-hash key string."""
-        if isinstance(member, bytes):
-            return member.decode("utf-8")
-        return str(member)
-
     def _hgetall_many(self, keys: List[str]) -> List[Any]:
-        """Fetch many hashes in one non-transactional pipeline."""
+        """Fetch many hashes, one non-transactional pipeline per Valkey (a tenant's keys are on its own)."""
         if not keys:
             return []
-        pipe = cast(Any, self.redis).pipeline(transaction=False)
-        for key in keys:
-            pipe.hgetall(key)
-        return list(pipe.execute())
-
-    def _forget_membership(self, *keys: str) -> None:
-        """Drop status-hash keys from the registered membership set."""
-        if not keys:
-            return
-        self.redis.srem(self.REGISTERED_MANAGERS_SET, *keys)
+        return pipelined_by_valkey(self.redis, keys, lambda pipe, key: pipe.hgetall(key))
 
     def _parse_status_hash(self, data: Dict[Any, Any]) -> Optional[ManagerStatus]:
         """Build a ManagerStatus from a Redis hash, or None if empty."""

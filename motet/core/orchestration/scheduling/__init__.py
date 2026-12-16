@@ -5,32 +5,31 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-02
 
 Description:
-    Scheduling system for the Motet distributed framework.
-    Provides comprehensive scheduling capabilities for distributed commands.
+    Schedules for the platform: a command run once (immediate, or delayed
+    to a time) or on an interval or cron (recurring). The record is Postgres (``catalog.schedules``,
+    ``schedule_record``); when each active schedule is next due is the
+    Valkey sorted set ``motet:schedules:due`` (``due``). The platform
+    worker's periodic checks fire what is due.
 
 Dependencies:
-    - Scheduled command management
-    - Cron expression parsing and validation
-    - Storage and persistence
-    - Execution tracking and monitoring
+    - schedule_record: the Postgres record
+    - due: the next-due set in Valkey
+    - storage / manager: rows, status changes and runs
+    - cron_utils: cron parsing and next times
 
 Usage:
-    from motet.core.orchestration.scheduling import ScheduledCommandManager
-    
-    # Create schedule manager
+    from motet.core.orchestration.scheduling import ScheduledCommandManager, ScheduleFilter
+
     manager = ScheduledCommandManager()
-    
-    # Schedule a command
-    await manager.schedule_command(command, schedule_time)
+    schedule_id = manager.schedule_command(command)   # a ScheduleCommand's target, with its schedule fields
+    page = manager.list_schedules(ScheduleFilter(tenant_id="acme", limit=50))
 
 Notes:
-    - Supports delayed and recurring execution
-    - Includes cron expression support
-    - Provides execution tracking
-    - Integrates with distributed architecture
+    - Only platform processes (the API and the platform worker) read or
+      write schedules; a seat sends the schedule commands to the platform.
 """
 
 from .manager import ScheduledCommandManager
@@ -42,6 +41,7 @@ from .cron_utils import (
     get_previous_execution_from_cron,
     describe_cron_expression,
     is_time_for_cron_execution,
+    timezone_problem,
     CronExpressionError
 )
 
@@ -57,5 +57,6 @@ __all__ = [
     "get_previous_execution_from_cron",
     "describe_cron_expression",
     "is_time_for_cron_execution",
+    "timezone_problem",
     "CronExpressionError"
 ]

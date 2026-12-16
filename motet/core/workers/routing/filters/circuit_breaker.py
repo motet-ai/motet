@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-10-12
 
 Description:
     Routing circuit breaker for the Motet distributed framework.
@@ -15,7 +15,7 @@ Dependencies:
     - Base interfaces and implementations
 
 Usage:
-    from motet.core.workers.routing.filters.circuit_breaker import CircuitBreaker
+    from motet.core.workers.routing.filters.circuit_breaker import CircuitBreakerFilter
 
 Notes:
     - Provides core functionality
@@ -24,7 +24,7 @@ Notes:
 
 
 import time
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any
 import structlog
 
 from ....resilience.breaker import get_breaker_configured, CircuitState
@@ -32,7 +32,7 @@ from .base import WorkerFilter
 
 # Prometheus metrics
 try:
-    import prometheus_client  # presence only; constructors imported in _init_prometheus_metrics
+    import prometheus_client  # noqa: F401  (presence only; constructors imported in _init_prometheus_metrics)
 
     PROMETHEUS_AVAILABLE = True
 except ImportError:
@@ -351,7 +351,7 @@ class CircuitBreakerFilter(WorkerFilter):
         Returns:
             Dictionary with circuit breaker statistics
         """
-        current_time = time.time()
+        time.time()
         
         # Count workers by circuit breaker state
         state_counts = {

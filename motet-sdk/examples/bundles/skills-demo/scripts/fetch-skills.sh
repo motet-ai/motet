@@ -10,8 +10,9 @@
 #   ./scripts/fetch-skills.sh pdf            # subset
 #   ./scripts/fetch-skills.sh --ref main
 #
-# Then redeploy:
-#   motet-cli deploy dir-deploy motet-sdk/examples/bundles/skills-demo
+# Then redeploy both:
+#   motet deploy dir-deploy motet-sdk/examples/bundles/skills-demo
+#   motet deploy dir-deploy motet-sdk/examples/bundles/skills-demo-app
 #
 set -euo pipefail
 
@@ -70,7 +71,7 @@ vendor_args+=("${SLUGS[@]}")
 bash "${VENDOR}" "${vendor_args[@]}"
 
 # Sync agent skill_ids to every skills/*/SKILL.md present (committed + fetched).
-AGENTS="${BUNDLE_DIR}/agents/agents.yaml"
+AGENTS="${BUNDLE_DIR}/../skills-demo-app/agents/agents.yaml"
 if [[ ! -f "${AGENTS}" ]]; then
   echo "error: missing ${AGENTS}" >&2
   exit 1
@@ -94,7 +95,7 @@ slugs = sorted(
 if not slugs:
     raise SystemExit(f"error: no skills with SKILL.md under {skills_root}")
 
-agents_path = bundle / "agents" / "agents.yaml"
+agents_path = bundle.parent / "skills-demo-app" / "agents" / "agents.yaml"
 text = agents_path.read_text(encoding="utf-8")
 block = "\n".join(f'      - "{bundle_id}.{s}"' for s in slugs) + "\n"
 updated, n = re.subn(
@@ -104,12 +105,13 @@ updated, n = re.subn(
     count=1,
 )
 if n != 1:
-    raise SystemExit("error: could not locate skill_ids block in agents/agents.yaml")
+    raise SystemExit("error: could not locate skill_ids block in skills-demo-app/agents/agents.yaml")
 agents_path.write_text(updated, encoding="utf-8")
-print(f"Updated agents/agents.yaml skill_ids ({len(slugs)} skills): {', '.join(slugs)}")
+print(f"Updated skills-demo-app/agents/agents.yaml skill_ids ({len(slugs)} skills): {', '.join(slugs)}")
 PY
 
 echo ""
 echo "Fetched into ${BUNDLE_DIR}/skills/: ${SLUGS[*]}"
 echo "Redeploy with:"
-echo "  motet-cli deploy dir-deploy ${BUNDLE_DIR#"${REPO_ROOT}/"}"
+echo "  motet deploy dir-deploy ${BUNDLE_DIR#"${REPO_ROOT}/"}"
+echo "  motet deploy dir-deploy ${BUNDLE_DIR#"${REPO_ROOT}/"}-app"

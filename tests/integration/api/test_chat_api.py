@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-10-10
 
 Description:
     Lane B covers auth and validation for POST /api/v1/chat (no worker dispatch).
@@ -42,6 +42,7 @@ from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
 from motet.interfaces.http import create_app
 from tests.integration.conftest import sse_assembled_text, sse_event_names
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -67,11 +68,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_chat_api")
     sa_manager = ServiceAccountManager(redis_client)
 
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-chat-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1,
     )

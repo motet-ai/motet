@@ -1,27 +1,16 @@
 """
 Tests for Routing Strategies
 
-Tests all routing strategies including tenant-based, performance-based,
-and specialized routing algorithms.
+Tests the least_loaded, fastest_response and specific_worker routing
+strategies (seat_spread: tests/unit/workers/test_seat_spread_routing.py).
 """
 
 import pytest
-from unittest.mock import Mock
-from typing import Dict, Any, List, Set
 
 from motet.core.workers.routing.strategies.base import RoutingContext, RoutingPriority
-from motet.core.workers.routing.strategies.tenant import (
-    TenantAffinityStrategy, TenantIsolationStrategy, MultiTenantStrategy
-)
-from motet.core.workers.routing.strategies.load_based import (
-    LeastLoadedStrategy, RoundRobinStrategy, WeightedRoundRobinStrategy
-)
-from motet.core.workers.routing.strategies.performance import (
-    FastestResponseStrategy, StateAwareStrategy, AdaptiveStrategy
-)
-from motet.core.workers.routing.strategies.specific import (
-    SpecificWorkerStrategy, SessionAffinityStrategy, AffinityBasedStrategy
-)
+from motet.core.workers.routing.strategies.load_based import LeastLoadedStrategy
+from motet.core.workers.routing.strategies.performance import FastestResponseStrategy
+from motet.core.workers.routing.strategies.specific import SpecificWorkerStrategy
 
 
 @pytest.fixture
@@ -32,7 +21,7 @@ def sample_workers():
             'worker_id': 'worker-1',
             'state': 'READY',
             'current_load': 0.2,
-            'capabilities': ['model_inference', 'text_processing'],
+            'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime'],
             'active_commands': 1,
             'max_concurrency': 5,
             'region': 'us-east-1',
@@ -42,7 +31,7 @@ def sample_workers():
             'worker_id': 'worker-2',
             'state': 'READY',
             'current_load': 0.6,
-            'capabilities': ['model_inference', 'data_processing'],
+            'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime'],
             'active_commands': 3,
             'max_concurrency': 5,
             'region': 'us-west-1',
@@ -52,7 +41,7 @@ def sample_workers():
             'worker_id': 'worker-3',
             'state': 'READY',
             'current_load': 0.1,
-            'capabilities': ['specialized_task'],
+            'serves': ['core', 'mcp', 'core.media'], 'implements': ['core', 'core.media', 'mcp', 'runtime'],
             'active_commands': 0,
             'max_concurrency': 3,
             'region': 'eu-west-1',
@@ -66,70 +55,10 @@ def basic_context():
     """Basic routing context for testing"""
     return RoutingContext(
         command_type="TestCommand",
-        required_capabilities=set(),
+        component="core",
         priority=RoutingPriority.NORMAL,
         timeout_seconds=60
     )
-
-
-class TestTenantStrategies:
-    """Test tenant-based routing strategies"""
-    
-    def test_tenant_affinity_no_history(self, sample_workers, basic_context):
-        """Test tenant affinity with no existing history"""
-        strategy = TenantAffinityStrategy()
-        basic_context.tenant_id = "new-tenant"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert selected['worker_id'] in ['worker-1', 'worker-2', 'worker-3']
-        assert 'new_session_mapping' not in selected  # This is session affinity feature
-    
-    def test_tenant_affinity_with_mapping(self, sample_workers, basic_context):
-        """Test tenant affinity with pre-configured mapping"""
-        tenant_mapping = {"test-tenant": ["worker-2"]}
-        strategy = TenantAffinityStrategy(tenant_worker_map=tenant_mapping)
-        basic_context.tenant_id = "test-tenant"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert selected['worker_id'] == 'worker-2'
-        assert 'Tenant affinity mapping' in selected['selection_reason']
-    
-    def test_tenant_isolation_success(self, sample_workers, basic_context):
-        """Test tenant isolation with valid assignment"""
-        tenant_assignments = {"tenant-1": ["worker-1", "worker-2"]}
-        strategy = TenantIsolationStrategy(tenant_assignments)
-        basic_context.tenant_id = "tenant-1"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert selected['worker_id'] in ['worker-1', 'worker-2']
-        assert selected['tenant_isolation'] is True
-    
-    def test_tenant_isolation_no_assignment(self, sample_workers, basic_context):
-        """Test tenant isolation with no worker assignment"""
-        strategy = TenantIsolationStrategy({})
-        basic_context.tenant_id = "unassigned-tenant"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is None  # No workers assigned to tenant
-    
-    def test_multi_tenant_strategy(self, sample_workers, basic_context):
-        """Test multi-tenant strategy"""
-        tenant_priorities = {"high-priority-tenant": 9, "low-priority-tenant": 3}
-        strategy = MultiTenantStrategy(tenant_priorities=tenant_priorities)
-        basic_context.tenant_id = "high-priority-tenant"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert 'Multi-tenant optimization' in selected['selection_reason']
-        assert 'tenant_score' in selected
 
 
 class TestLoadBasedStrategies:
@@ -146,82 +75,19 @@ class TestLoadBasedStrategies:
         assert selected['worker_id'] == 'worker-3'
         assert 'Least loaded' in selected['selection_reason']
     
-    def test_round_robin_strategy(self, sample_workers, basic_context):
-        """Test round robin strategy"""
-        strategy = RoundRobinStrategy()
-        
-        # Make multiple selections to test round-robin behavior
-        selections = []
-        for _ in range(6):  # More than number of workers
-            selected = strategy.select_worker(sample_workers, basic_context)
-            selections.append(selected['worker_id'])
-        
-        # Should cycle through workers
-        assert len(set(selections)) == 3  # All workers selected
-        # Should repeat after cycling through all workers
-        assert selections[0] == selections[3]  # First and fourth should be same
-    
-    def test_weighted_round_robin_strategy(self, sample_workers, basic_context):
-        """Test weighted round robin strategy"""
-        strategy = WeightedRoundRobinStrategy()
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert 'assigned_weight' in selected
-        assert selected['assigned_weight'] > 0
-
-
 class TestPerformanceStrategies:
     """Test performance-based routing strategies"""
     
-    def test_fastest_response_no_history(self, sample_workers, basic_context):
-        """Test fastest response strategy with no history"""
+    def test_fastest_response_estimates_from_load(self, sample_workers, basic_context):
+        """The lowest current_load gives the lowest estimated response time."""
         strategy = FastestResponseStrategy()
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert 'Fastest response (estimated, no history)' in selected['selection_reason']
-    
-    def test_fastest_response_with_history(self, sample_workers, basic_context):
-        """Test fastest response strategy with performance history"""
-        strategy = FastestResponseStrategy()
-        
-        # Record some performance history
-        strategy.record_execution('worker-1', 2000.0)  # 2 seconds
-        strategy.record_execution('worker-2', 1000.0)  # 1 second
-        strategy.record_execution('worker-3', 3000.0)  # 3 seconds
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        # worker-2 should be selected (fastest average)
-        assert selected['worker_id'] == 'worker-2'
-        assert 'avg: 1000ms' in selected['selection_reason']
-    
-    def test_state_aware_strategy(self, sample_workers, basic_context):
-        """Test state-aware strategy"""
-        strategy = StateAwareStrategy()
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert 'State-aware selection' in selected['selection_reason']
-        assert 'state_score' in selected
-    
-    def test_adaptive_strategy(self, sample_workers, basic_context):
-        """Test adaptive strategy"""
-        strategy = AdaptiveStrategy()
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert 'Adaptive strategy using' in selected['selection_reason']
-        assert 'adaptive_strategy' in selected
-        assert 'adaptation_confidence' in selected
 
+        selected = strategy.select_worker(sample_workers, basic_context)
 
+        assert selected is not None
+        assert selected['worker_id'] == min(sample_workers, key=lambda w: w['current_load'])['worker_id']
+        assert selected['selection_reason'].startswith('Fastest response (estimated')
+    
 class TestSpecificWorkerStrategies:
     """Test specific worker routing strategies"""
     
@@ -259,47 +125,6 @@ class TestSpecificWorkerStrategies:
         assert selected['specific_worker_fallback'] is True
         assert selected['original_target'] == 'nonexistent-worker'
     
-    def test_session_affinity_new_session(self, sample_workers, basic_context):
-        """Test session affinity with new session"""
-        strategy = SessionAffinityStrategy()
-        basic_context.session_id = "new-session-123"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert selected['session_affinity'] is True
-        assert selected['session_id'] == "new-session-123"
-        assert selected['new_session_mapping'] is True
-    
-    def test_session_affinity_existing_session(self, sample_workers, basic_context):
-        """Test session affinity with existing session mapping"""
-        session_mapping = {"existing-session": "worker-2"}
-        strategy = SessionAffinityStrategy(session_worker_map=session_mapping)
-        basic_context.session_id = "existing-session"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert selected['worker_id'] == 'worker-2'
-        assert selected['session_affinity'] is True
-        assert 'new_session_mapping' not in selected
-    
-    def test_affinity_based_strategy(self, sample_workers, basic_context):
-        """Test affinity-based strategy"""
-        affinity_rules = {
-            'tenant_id': {'test-tenant': 'worker-1'},
-            'command_type': {'TestCommand': 'worker-2'}
-        }
-        strategy = AffinityBasedStrategy(affinity_rules=affinity_rules)
-        basic_context.tenant_id = "test-tenant"
-        
-        selected = strategy.select_worker(sample_workers, basic_context)
-        
-        assert selected is not None
-        assert 'affinity_score' in selected
-        assert 'Affinity-based selection' in selected['selection_reason']
-
-
 class TestStrategyScoring:
     """Test strategy scoring mechanisms"""
     
@@ -330,41 +155,33 @@ class TestStrategyScoring:
         assert metadata['type'] == 'LeastLoadedStrategy'
 
 
-class TestCapabilityFiltering:
-    """Test capability-based filtering in strategies"""
+class TestComponentFiltering:
+    """Strategies choose among the workers that serve the command's component"""
     
-    def test_capability_requirements(self, sample_workers, basic_context):
-        """Test strategies with capability requirements"""
-        basic_context.required_capabilities = {'specialized_task'}
+    def test_component_requirements(self, sample_workers, basic_context):
+        """Only a worker that serves the component is a candidate"""
+        basic_context.component = 'core.media'
         strategy = LeastLoadedStrategy()
         
-        # First filter workers by capabilities
-        capable_workers = []
-        for worker in sample_workers:
-            worker_capabilities = set(worker.get('capabilities', []))
-            if basic_context.required_capabilities.issubset(worker_capabilities):
-                capable_workers.append(worker)
+        # First filter workers by the component they serve
+        serving_workers = [w for w in sample_workers if basic_context.component in w.get('serves', [])]
         
-        selected = strategy.select_worker(capable_workers, basic_context)
+        selected = strategy.select_worker(serving_workers, basic_context)
         
         assert selected is not None
-        assert selected['worker_id'] == 'worker-3'  # Only worker with specialized_task
+        assert selected['worker_id'] == 'worker-3'  # Only worker that serves core.media
     
-    def test_no_capable_workers(self, sample_workers, basic_context):
-        """Test when no workers have required capabilities"""
-        basic_context.required_capabilities = {'nonexistent_capability'}
+    def test_no_serving_workers(self, sample_workers, basic_context):
+        """Test when no worker serves the component"""
+        basic_context.component = 'bundle:shop'
         strategy = LeastLoadedStrategy()
         
         # Filter workers (should result in empty list)
-        capable_workers = []
-        for worker in sample_workers:
-            worker_capabilities = set(worker.get('capabilities', []))
-            if basic_context.required_capabilities.issubset(worker_capabilities):
-                capable_workers.append(worker)
+        serving_workers = [w for w in sample_workers if basic_context.component in w.get('serves', [])]
         
-        selected = strategy.select_worker(capable_workers, basic_context)
+        selected = strategy.select_worker(serving_workers, basic_context)
         
-        assert selected is None  # No capable workers
+        assert selected is None  # No worker serves it
 
 
 class TestStrategyEdgeCases:
@@ -384,7 +201,7 @@ class TestStrategyEdgeCases:
             'worker_id': 'only-worker',
             'state': 'READY',
             'current_load': 0.5,
-            'capabilities': ['general']
+            'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime']
         }]
         
         strategy = LeastLoadedStrategy()
@@ -400,7 +217,7 @@ class TestStrategyEdgeCases:
                 'worker_id': f'worker-{i}',
                 'state': 'READY',
                 'current_load': 1.0,  # 100% load
-                'capabilities': ['general']
+                'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime']
             }
             for i in range(3)
         ]

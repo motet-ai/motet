@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
 Unit tests that verify `ocr_image_page` keeps supported OCR providers when invoking
@@ -39,7 +39,7 @@ class _FakeMotet:
     def __init__(self) -> None:
         self.tenant_id = "tenant-test"
         self.principal_id = "principal-test"
-        self.motet_id = "motet-test"
+        self.project_id = "motet-test"
         self.calls: List[Dict[str, Any]] = []
 
     def log_fields(self, **kwargs: Any) -> Dict[str, Any]:

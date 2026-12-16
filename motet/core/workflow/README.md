@@ -12,21 +12,23 @@ Workflow runtime package for. This package exposes a stable public API at
 
 ### Module Layout
 - `__init__.py`: public facade + model definitions + package-level exports
-- `builder.py`: author → validate → register/unregister/export pipeline
+- `builder.py`: author → validate → register/share/unregister/export pipeline
  (`run_workflow_builder`; shared by `core.workflow_builder` and HTTP).
- The tool description points at `core.docs_read` (`11-workflow-system`
+ The tool description points at `core.docs_read` (`workflow-system`
  YAML structure) rather than embedding the full YAML manual.
 - `user_catalog.py`: tenant-prefixed Redis durability for `user.*` workflows
- (`{tid}:user_wf:{id}`, `{tid}:user_wf:index`) + fan-out helpers. List / invoke
- filter fail-closed on caller `tenant_id` via `list_visible_workflows` and
- `resolve_visible_workflow`. Function-discovery docs are `workflow:{tid}:{id}`
- (issue #234).
+ (`{tid}:user_wf:{id}`, `{tid}:user_wf:index`) + fan-out helpers, and who sees
+ one: its author in any project, and everyone in its project once shared
+ (`user_workflow_visible` over a `WorkflowCaller`). List / invoke / export
+ filter fail-closed through `list_visible_workflows` and
+ `assert_user_workflow_invokable`; `find_user_workflow` is the tenant-level
+ lookup register, unregister and share decide on. Function-discovery docs are
+ `workflow:{tid}:{id}`, scoped to the author and the shared project.
 - `executor.py`: `WorkflowExecutor` facade (`execute_workflow`; composes mixins)
 - `executor_suspend.py`: enter-pause mixin (checkpoint, operator control, nested/OAuth)
 - `executor_resume.py`: leave-pause mixin (tagged resume, parent–child continue)
-- `executor_lifecycle.py`: thin compatibility shim (`WorkflowLifecycleMixin`)
 - `executor_steps.py`: level / step / foreach-until / events / conditions mixin. Independent levels use `portal_run_many`.
-- `checkpoint.py`: `WorkflowCheckpoint` Redis store for mid-graph suspension
+- `checkpoint.py`: `WorkflowCheckpoint` Redis store for mid-graph suspension (a sealed hash under the tenant's key, change-logged as stored; a run needs a tenant)
 - `registry.py`: `WorkflowRegistry` scoped registry and schema export
 - `utils.py`: command lookup, validation, and parameter substitution helpers
 - `builtins.py`: built-in workflow definitions and registration
@@ -38,6 +40,11 @@ detail and keep a single `self` surface.
 
 Workflows may pause mid-graph without holding a worker slot. Resume uses a
 claim (`resume_epoch`) so replayed payloads cannot re-run Motet side effects.
+A resume whose step waits suspend it re-enters from the steps it started from
+(`start_step_ids` on the run's record), so the calls it replays line up with
+the ones it recorded. A question's `prompt` takes the run's values
+(`{{topic}}`); a later step reads the answer as `{{<step>.answers.<field>}}`.
+A handed-back tool is the client's and need not be registered on the server.
 
 | Mechanism | How to author | Resume | Agent / OpenAI facade |
 |-----------|---------------|--------|------------------------|
@@ -53,12 +60,12 @@ and stay resumable via the command/HTTP surface. List paused runs with
 
 **Operator control:** `POST.../runs/{id}/pause` and `.../cancel` (or
 `workflow_run_control`) write a Redis sticky control signal for running runs
-and LPUSH-wake registered waiters (same `{waiter}:wake:cancel` lists as
+and LPUSH-wake registered waiters (same `{tenant}:wake:{waiter}:cancel` lists as
  task cancel). Cancel also writes the shared
 `task:control:{workflow_run_id}` scope key so communicator / dispatch honor
 via inherited `cancel_scopes`. The executor still honors at level boundaries.
 Task cancel bridges to durable workflow cancel via
-`workflow_runs:by_task:{task_id}`. Paused runs cancel immediately to terminal
+`{tenant}:workflow_runs:by_task:{task_id}`. Paused runs cancel immediately to terminal
 `cancelled`. Operator pause uses `suspend_reason=operator` and resumes with
 `kind=operator`.
 
@@ -72,7 +79,7 @@ with `child_workflow_run_id` / `blocked_step_id`; completing the leaf auto-conti
 parents. `foreach` / `until` + nested `workflow_execution` remains banned.
 
 ### Public API
-Import consumers should continue using:
+Import from the package:
 
 ```python
 from motet.core.workflow import (Workflow,
@@ -80,7 +87,6 @@ from motet.core.workflow import (Workflow,
  WorkflowExecutor,
  WorkflowRegistry,
  get_command_by_name,
- list_registered_commands,
  validate_workflow,
  validate_execution_context,
  substitute_parameters,)
@@ -96,6 +102,9 @@ graph TD
  E --> F["Substitute parameters for downstream steps"]
  F --> G["Emit workflow_step events (stream + event bus)"]
 ```
+
+### Failed steps
+A step fails when its command raises after retries or when its result has `stop_reason: "error"` (a `core.agent_turn` whose model call failed). Its dependents are skipped with `cause: dependency`, and that skip carries to theirs; a step skipped by its own `skip_condition` has `cause: condition` and its dependents run. A fallback runs in the failed step's place even when it depends on that step. After the last level, a run with a failed step that is not `continue_on_failure`, or a step skipped for one, raises `WorkflowStepsFailed` with the step results attached.
 
 ### Sequential foreach
 Optional fields on `WorkflowStep` run a command once per item in a context list:
@@ -174,10 +183,10 @@ implement:
 
 ### Notes
 - Core command names are canonical (`core.tool_execution`, `core.transform`, etc.).
-- MCP tool steps store an envelope at `{{step.result}}`. Unwrap with `core.transform` `mcp_text`; Playwright `browser_evaluate` reports also need `playwright_result` before `json_parse`. See `docs/developer_onboarding/11-workflow-system.md` (YAML structure).
+- MCP tool steps store an envelope at `{{step.result}}`. Unwrap with `core.transform` `mcp_text`; Playwright `browser_evaluate` reports also need `playwright_result` before `json_parse`. See `docs/developer_onboarding/workflow-system.md` (YAML structure).
 - Utility lookup also accepts unprefixed names where possible.
-- Built-in templates are registered during package import using `register_builtin_workflows(...)`.
-- `navigate_screenshot` declares discovery keywords (`browser`, `playwright`, `url`, …) so `core.tools_search` can surface the composed workflow instead of only the raw Playwright tools. It sets `conversation_scope: run` so each run gets its own browser; two parallel captures do not share the parent chat tab.
+- Core registers no workflows of its own: every workflow is an `app` bundle's, and one that calls an MCP server names it in `depends_on`.
+- A workflow declares discovery keywords (`browser`, `playwright`, `url`, …) so `core.tools_search` can surface the composed workflow instead of only the raw tools it calls. A browser workflow sets `conversation_scope: run` so each run gets its own browser; two parallel captures do not share the parent chat tab.
 - `conversation_scope` on a workflow is `inherit` (caller) or `run` (one child for the execution; all steps share it). On a step it is `inherit` or `step` (a child per invocation).
 - Workflow YAML may declare `presentation` metadata for agentic-loop fast-path:
  - `user_facing: true` and `requires_llm: false` allow streaming workflow output directly to the user.

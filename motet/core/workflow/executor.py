@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-14
 
 Description:
     Workflow execution facade. The executor instance holds no
@@ -34,6 +34,14 @@ Usage:
 
 Notes:
     - Mixins keep a single ``self`` surface; import WorkflowExecutor only.
+    - ``execute_workflow`` stamps the steps it starts from on the workflow
+      (``start_step_ids``) and writes a running record before the first level
+      whenever the run has an id and the command is not replaying.
+    - A run whose required steps failed (or were skipped because of one)
+      raises ``WorkflowStepsFailed`` naming them, after every level has run;
+      the run's record is FAILED with its step results. A step marked
+      ``continue_on_failure`` or skipped by its own ``skip_condition`` does
+      not fail the run.
     - See package README Module Layout for the split rationale.
 """
 
@@ -44,7 +52,7 @@ from typing import Any, Dict, List, Optional
 
 from ..workers.concurrency_primitives import worker_sleep  # noqa: F401 — test patch target
 from .executor_resume import WorkflowResumeMixin
-from .executor_steps import WorkflowStepsMixin
+from .executor_steps import WorkflowStepsFailed, WorkflowStepsMixin, required_step_failures
 from .executor_suspend import WorkflowSuspendMixin
 from .utils import substitute_parameters
 
@@ -145,23 +153,25 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                 if hasattr(motet, "push_cancel_scope"):
                     motet.push_cancel_scope(run_id)
 
+        # The steps this command starts from. Every record it writes carries them:
+        # a later slice of a resume starts here rather than from the progress an
+        # earlier slice wrote, so the step calls it replays line up with the
+        # journal.
+        workflow.start_step_ids = sorted(done)
+
         # Publish a running record as soon as we have a run id so operators can
         # pause/cancel before the first level completes. Skip while the
         # resumable body is fast-forwarding the journal — that write already
         # landed on an earlier slice.
-        if (
-            run_id
-            and not (completed_step_ids or step_results)
-            and getattr(motet, "replaying", False) is not True
-        ):
+        if run_id and getattr(motet, "replaying", False) is not True:
             self._persist_run_state(
                 workflow,
                 motet,
                 workflow_run_id=run_id,
                 status=WorkflowRunStatus.RUNNING,
-                completed_step_ids=[],
-                pending_step_ids=list(workflow.steps.keys()),
-                step_results={},
+                completed_step_ids=sorted(done),
+                pending_step_ids=[sid for sid in workflow.steps if sid not in done],
+                step_results=results,
                 resume_epoch=resume_epoch,
                 run_created_at=run_created_at,
                 parent_workflow_run_id=parent_run_id,
@@ -190,11 +200,14 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                     if control_result is not None:
                         return control_result
 
-                suspend_ids, suspend_reason = self._classify_level_suspend(workflow, remaining)
+                # A tool step the organization's policy says needs approval pauses like a confirmation step.
+                gate = self._policy_gate(workflow, remaining, motet)
+                gated = set(gate.ids)
+                suspend_ids, suspend_reason = self._classify_level_suspend(workflow, remaining, gated)
                 if suspend_ids and suspend_reason:
                     # Whole-level suspend: Motet siblings wait until resume (Phase E).
                     interactions = self._build_pending_interactions(
-                        workflow, suspend_ids, suspend_reason
+                        workflow, suspend_ids, suspend_reason, gated
                     )
                     # pending_step_ids = all remaining in level (handback + Motet siblings)
                     return self._suspend_workflow(
@@ -209,6 +222,7 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                         resume_epoch=resume_epoch,
                         run_created_at=run_created_at,
                         parent_workflow_run_id=parent_run_id,
+                        gate=gate,
                     )
 
                 if len(remaining) > 1:
@@ -248,9 +262,9 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                 if oauth_suspend is not None:
                     return oauth_suspend
 
-                for step_id, result in level_results.items():
-                    self._merge_step_result(workflow, step_id, result)
-                    results[step_id] = result
+                for step_id, step_result in level_results.items():
+                    self._merge_step_result(workflow, step_id, step_result)
+                    results[step_id] = step_result
                     done.add(step_id)
 
                 # Progress checkpoint: a crash or retry after this point resumes
@@ -270,6 +284,13 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                         run_created_at=run_created_at,
                         parent_workflow_run_id=parent_run_id,
                     )
+
+            failures = required_step_failures(workflow, results)
+            if failures:
+                raise WorkflowStepsFailed(
+                    f"Workflow '{workflow.workflow_id}' did not complete: " + "; ".join(failures),
+                    step_results=results,
+                )
 
             workflow.status = WorkflowStatus.COMPLETED
             workflow.completed_at = datetime.utcnow()

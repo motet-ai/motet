@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-11-11
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Chat Completions API** (`/v1/chat/completions`)
@@ -39,11 +39,13 @@ Notes:
     - LLMRequest.output_contract maps to `response_format` — strict
       `json_schema` when a schema is present, `json_object` (JSON mode) for bare
       format="json" — in both complete() and stream().
+    - A stream that fails ends with `provider_error_event`: a provider SDK's error
+      becomes a coded `ErrorEvent` (`provider_*` code, status, `retryable`), never the
+      SDK exception's text with its request and response.
 """
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional
@@ -52,7 +54,6 @@ import structlog
 
 from ....types import (
     CanonicalToolSchema,
-    ErrorEvent,
     LLMRequest,
     LLMResponse,
     LLMStreamEvent,
@@ -66,18 +67,16 @@ from ....types import (
     TextDeltaEvent,
     TextPart,
     ThinkingEvent,
-    ToolCallCompleteEvent,
-    ToolCallDeltaEvent,
     ToolCallRequest,
     UsageEvent,
-    normalize_reasoning_effort,
 )
 from ....observability.metrics import observe_model_latency, increment_model_errors
 from ....observability.tracing import get_tracer
-from ....config import Config
+from ....config import get_config
 from ....resilience import get_breaker_configured
+from ..provider_errors import provider_error_event
 from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
-from ..base import CapabilityDescriptor
+from ..base import CapabilityDescriptor, require_model_name
 from ..prompt_caching import apply_prompt_cache_key
 from ...registry import get_model_spec
 from ...rendering import get_renderer
@@ -93,6 +92,7 @@ from ....artifacts import get_artifact_store
 from ....workers.concurrency_primitives import worker_sleep
 from .message_history_sanitizer import sanitize_orphan_tool_call_messages
 from .chat_completions_deltas import ChatCompletionsToolCallAssembler
+from .openai_reasoning import is_openai_reasoning_model, openai_reasoning_effort
 from ..tool_call_codec import (
     tool_call_requests_to_openai_chat,
     tool_calls_from_message,
@@ -144,14 +144,8 @@ def _finish_reason_to_stop_reason(finish_reason: str, *, has_tool_calls: bool) -
 
 
 def _supports_temperature(model_name: str) -> bool:
-    """Return False for OpenAI models that reject temperature."""
-    model = (model_name or "").lower()
-    return not (
-        model.startswith("o1")
-        or model.startswith("o3")
-        or model.startswith("gpt-5")
-        or model.startswith("gpt-6")
-    )
+    """Return False for OpenAI models that reject temperature: the reasoning models."""
+    return not is_openai_reasoning_model(model_name)
 
 
 def _build_response_format(request: LLMRequest) -> Optional[Dict[str, Any]]:
@@ -200,7 +194,6 @@ def _format_messages_for_openai(
 ) -> List[Dict[str, Any]]:
     """
     Format canonical messages into OpenAI Chat Completions wire schema.
-    Mirrors the legacy OpenAIChatModel formatting behavior (ADR-0062).
     """
     enable_multimodal = bool(getattr(request_context, "enable_multimodal", False))
     has_parts = any(bool(getattr(m, "content_parts", None)) for m in messages)
@@ -233,7 +226,7 @@ def _format_messages_for_openai(
                 model_name=model_name,
                 tenant_id=str(request_context.tenant_id),
                 principal_id=str(request_context.principal_id),
-                motet_id=str(request_context.motet_id) if request_context.motet_id is not None else None,
+                project_id=str(request_context.project_id) if request_context.project_id is not None else None,
                 artifact_store=get_artifact_store(),
                 max_images=int(getattr(request_context, "max_images", 8)),
                 max_image_bytes=int(getattr(request_context, "max_image_bytes", 20 * 1024 * 1024)),
@@ -328,6 +321,8 @@ def _build_openai_client(credentials: Optional[Dict[str, Any]]) -> Any:
     return build_async_openai(
         api_key=creds.get("openai_api_key") or creds.get("api_key"),
         base_url=creds.get("base_url"),
+        organization=creds.get("organization"),
+        project=creds.get("project"),
     )
 
 
@@ -360,9 +355,7 @@ class OpenAIChatCompletionsAdapter:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for OpenAI chat_completions adapter")
+        model_name = require_model_name(request, adapter="OpenAI chat_completions")
 
         client = _build_openai_client(self.credentials)
         openai_tools = _canonical_tools_to_openai(request.tools)
@@ -389,7 +382,7 @@ class OpenAIChatCompletionsAdapter:
                 start = time.perf_counter()
                 tracer = get_tracer("imf.model")
                 with tracer.start_as_current_span(f"model:{self.provider}:{model_name}"):
-                    cfg = Config()
+                    cfg = get_config()
                     br = get_breaker_configured(
                         f"model:{self.provider}:{model_name}",
                         default_failure_threshold=int(getattr(cfg, "breaker_model_failure_threshold", 5) or 5),
@@ -432,14 +425,11 @@ class OpenAIChatCompletionsAdapter:
                                 model=model_name,
                                 mode=response_format.get("type"),
                             )
-                        # ADR-0064: Enable reasoning for gpt-5/gpt-6/o-series models.
-                        # Chat Completions rejects Motet ``max`` even on gpt-5.6
-                        # and gpt-6-astra (Responses-only); always clamp to ``xhigh``.
-                        if settings.get("enable_thinking"):
-                            params["reasoning_effort"] = normalize_reasoning_effort(
-                                settings.get("reasoning_effort"),
-                                default="medium",
-                                supported=("low", "medium", "high", "xhigh"),
+                        # The turn's effort on every reasoning-model call (Chat Completions
+                        # has no max: openai_reasoning clamps it to xhigh).
+                        if settings.get("enable_thinking") or is_openai_reasoning_model(model_name):
+                            params["reasoning_effort"] = openai_reasoning_effort(
+                                settings, model_name, responses=False
                             )
                         # ADR-0124: prompt_cache_key when enabled + capable.
                         apply_prompt_cache_key(params, request, provider=self.provider)
@@ -559,9 +549,7 @@ class OpenAIChatCompletionsAdapter:
 
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for OpenAI chat_completions adapter")
+        model_name = require_model_name(request, adapter="OpenAI chat_completions")
 
         client = _build_openai_client(self.credentials)
         openai_tools = _canonical_tools_to_openai(request.tools)
@@ -625,14 +613,11 @@ class OpenAIChatCompletionsAdapter:
                         mode=response_format.get("type"),
                     )
 
-                # ADR-0064: Enable reasoning for gpt-5/gpt-6/o-series models (Chat Completions uses reasoning_effort).
-                # Chat Completions rejects Motet ``max`` even on gpt-5.6
-                # and gpt-6-astra (Responses-only); always clamp to ``xhigh``.
-                if settings.get("enable_thinking"):
-                    stream_params["reasoning_effort"] = normalize_reasoning_effort(
-                        settings.get("reasoning_effort"),
-                        default="medium",
-                        supported=("low", "medium", "high", "xhigh"),
+                # The turn's effort on every reasoning-model call (Chat Completions
+                # has no max: openai_reasoning clamps it to xhigh).
+                if settings.get("enable_thinking") or is_openai_reasoning_model(model_name):
+                    stream_params["reasoning_effort"] = openai_reasoning_effort(
+                        settings, model_name, responses=False
                     )
 
                 # ADR-0124: prompt_cache_key when enabled + capable.
@@ -724,6 +709,6 @@ class OpenAIChatCompletionsAdapter:
             except Exception:
                 pass  # logging fallback; must not crash stream error path
 
-            yield ErrorEvent(error_type=error_type, message=error_msg)
+            yield provider_error_event(exc, self.provider)
             yield StopEvent(reason=StopReason.ERROR)
             return

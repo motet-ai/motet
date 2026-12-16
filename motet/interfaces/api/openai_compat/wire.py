@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-11
 
 Description:
     Inbound request models for the OpenAI-compatible facade, plus id
@@ -22,11 +22,11 @@ Dependencies:
     - motet.core.security.facade_policy: mode extension parsing
 
 Usage:
+    from motet.interfaces.api.openai_compat.translation import messages_to_canonical
     from motet.interfaces.api.openai_compat.wire import ChatCompletionRequest
 
     req = ChatCompletionRequest.model_validate(body)
-    if req.is_responses_shaped():
-        req = req.normalize_responses_shape()
+    messages = messages_to_canonical(req)  # `messages`, or a Responses-shaped `input`
 
 Notes:
     - Cursor may post Responses-shaped bodies to /chat/completions
@@ -88,7 +88,7 @@ class ChatCompletionRequest(_WireModel):
     """OpenAI Chat Completions request body.
 
     Also accepts Responses-shaped bodies (an ``input`` field instead of
-    ``messages``) because Cursor sends them to this path (ADR-0125 §9).
+    ``messages``) because Cursor sends them to this path.
     """
 
     model: str = Field(
@@ -217,10 +217,6 @@ class ChatCompletionRequest(_WireModel):
         description="Motet extension: agent id to run in agent mode.",
         json_schema_extra={"example": "core.default"},
     )
-
-    def is_responses_shaped(self) -> bool:
-        """Whether this body arrived in Responses API shape."""
-        return not self.messages and self.input is not None
 
     def effective_max_output_tokens(self) -> Optional[int]:
         """Resolve the output token cap across the three spellings clients use."""

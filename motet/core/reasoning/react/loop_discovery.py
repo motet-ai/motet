@@ -5,22 +5,24 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-07
 
 Description:
     Discovery and shortlist helpers for the agentic loop (issue #147).
     Context-query enrichment, discovery filters, keyword pin tables
-    for intent-critical core tools, sticky shortlist schema merge, and
-    exec/catalog parameter normalization used before tool execution.
-    Memory intent pins `core.memory_store` + `core.memory_recall` (issue #217).
-    Forget-intent phrases pin `core.memory_forget` separately; "don't forget"
-    stays on the store/recall list.
+    for intent-critical core tools, sticky shortlist schema merge, and the
+    bundle catalog's skill-id-to-bundle mapping used before tool execution.
+    Memory has no phrase pins: background extraction stores and forgets
+    facts in any language, and the turn's memory prompt section
+    (``motet.core.memory.prompt``) says how to reach core.conversation_search.
+    With ``memory_tools_starting`` (``MOTET_MEMORY_TOOLS_STARTING``) store and
+    recall are in every turn's tools.
 
 Dependencies:
     - structlog: Structured logging for distributed tracing
     - tool_shortlist: merge_sticky_tool_names for frozen meta-bag membership
     - ToolSchemaExporter / WorkflowRegistry: resolve schemas by name
-    - AgenticLoopData: skill_refs for exec/catalog parameter normalization
+    - AgenticLoopData: skill_refs for the bundle catalog's bundle_id mapping
     - Message: conversation history typing for context-query enrichment
 
 Usage:
@@ -56,7 +58,6 @@ Notes:
 
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, List, Optional
 
 import structlog
@@ -118,129 +119,34 @@ def build_context_query(
     return " | ".join(parts) if len(parts) > 1 else query
 
 
-def normalize_exec_and_catalog_parameters(
+def normalize_catalog_parameters(
     unique_tool_calls: List[Dict[str, Any]],
     data: AgenticLoopData,
 ) -> None:
     """
-    Normalize common skill-execution parameter mistakes before tool execution.
-
-    - If a tool call passes skill_id where bundle_id is required, map it via skill_refs
-      when available, else treat values with a dot as `bundle.skill` and use the prefix.
-    - Infer bundle_id from ``$MOTET_PLUGIN_ROOT/<slug>/`` paths in argv when needed, and
-      prefer that slug when it disagrees with a bogus ``bundle_id`` (e.g. skill folder name).
-    - Rewrite bundle script path entries (`/work/skills/...` and deployed absolute
-      paths) to bundle-relative ``skills/...``, including when the model omits the
-      ``skills/`` directory segment under the bundle root.
+    Map a skill id the model passed as ``motet_admin.get_bundle_catalog``'s
+    ``bundle_id`` to its bundle: through the turn's skill_refs when listed,
+    else the text before the first dot of a ``bundle.skill`` id.
     """
-    refs = list(data.skill_refs or [])
-
     skill_to_bundle: Dict[str, str] = {}
-    discovered_bundles: set[str] = set()
-    for ref in refs:
+    for ref in list(data.skill_refs or []):
         skill_id = str(getattr(ref, "skill_id", "") or "").strip()
         bundle_id = str(getattr(ref, "bundle_id", "") or "").strip()
-        if not skill_id:
-            continue
-        if not bundle_id and "." in skill_id:
-            bundle_id = skill_id.split(".", 1)[0].strip()
-        if bundle_id:
+        if skill_id and bundle_id:
             skill_to_bundle[skill_id] = bundle_id
-            discovered_bundles.add(bundle_id)
-
-    default_bundle_id: Optional[str] = None
-    if len(discovered_bundles) == 1:
-        default_bundle_id = next(iter(discovered_bundles))
-    plugin_root = (os.getenv("MOTET_PLUGIN_ROOT", "/tmp/imf_bundles") or "/tmp/imf_bundles").rstrip("/")
-
-    def _mapped_bundle_id(raw: Any) -> Optional[str]:
-        if not isinstance(raw, str):
-            return None
-        candidate = raw.strip()
-        if not candidate:
-            return None
-        if candidate in skill_to_bundle:
-            return skill_to_bundle[candidate]
-        # Conventional skill id `bundle_id.skill_name` when the model uses skill_id as bundle_id.
-        if "." in candidate:
-            prefix = candidate.split(".", 1)[0].strip()
-            if prefix:
-                return prefix
-        return candidate
-
-    exec_tool_names = {
-        "core.worker_exec",
-        "core.host_exec",
-    }
 
     for tool_call in unique_tool_calls:
-        tool_name = str(tool_call.get("tool_name") or "")
         params = tool_call.get("parameters")
-        if not isinstance(params, dict):
+        if str(tool_call.get("tool_name") or "") != "motet_admin.get_bundle_catalog" or not isinstance(params, dict):
             continue
-
-        if tool_name == "motet_admin.get_bundle_catalog":
-            bundle_id = _mapped_bundle_id(params.get("bundle_id"))
-            if bundle_id:
-                params["bundle_id"] = bundle_id
+        raw = params.get("bundle_id")
+        candidate = raw.strip() if isinstance(raw, str) else ""
+        if not candidate:
             continue
-
-        if tool_name not in exec_tool_names:
-            continue
-
-        argv = params.get("argv")
-        inferred_bundle: Optional[str] = None
-        if isinstance(argv, list):
-            pref = f"{plugin_root}/"
-            slug_tokens: List[str] = []
-            for a in argv:
-                if isinstance(a, str) and a.startswith(pref):
-                    rest = a[len(pref) :].lstrip("/")
-                    if rest:
-                        slug_tokens.append(rest.split("/", 1)[0])
-            uniq_slugs = {s for s in slug_tokens if s}
-            if len(uniq_slugs) == 1:
-                inferred_bundle = next(iter(uniq_slugs))
-
-        raw_bundle = params.get("bundle_id")
-        mapped = _mapped_bundle_id(raw_bundle)
-
-        # Resolution order: argv-derived slug overrides a wrong mapped value,
-        # mapped values not in discovered bundles fall back to the session default,
-        # otherwise first available of mapped / default / inferred.
-        if inferred_bundle and mapped and inferred_bundle != mapped:
-            bundle_id = inferred_bundle
-        elif mapped and discovered_bundles and mapped not in discovered_bundles and default_bundle_id:
-            bundle_id = default_bundle_id
-        else:
-            bundle_id = mapped or default_bundle_id or inferred_bundle
-
-        if not isinstance(argv, list):
-            if bundle_id:
-                params["bundle_id"] = bundle_id
-            continue
-
-        if bundle_id:
-            bundle_prefix = f"{plugin_root}/{bundle_id}/"
-            for idx, arg in enumerate(argv):
-                if not isinstance(arg, str):
-                    continue
-                token = arg.strip()
-                rel_script: Optional[str] = None
-                if token.startswith("/work/skills/"):
-                    rel_script = token[len("/work/") :]
-                elif token.startswith("skills/"):
-                    rel_script = token
-                elif token.startswith(bundle_prefix):
-                    rel_script = token[len(bundle_prefix) :]
-                if rel_script:
-                    if not (rel_script == "skills" or rel_script.startswith("skills/")):
-                        rel_script = f"skills/{rel_script}"
-                    argv[idx] = rel_script
-            params["argv"] = argv
-
-        if bundle_id:
-            params["bundle_id"] = bundle_id
+        mapped = skill_to_bundle.get(candidate)
+        if mapped is None and "." in candidate:
+            mapped = candidate.split(".", 1)[0].strip() or None
+        params["bundle_id"] = mapped or candidate
 
 
 def _apply_discovery_filters(
@@ -344,8 +250,11 @@ _OAUTH_PIN_KEYWORDS = (
     "authenticate",
     "authorize",
     "oauth",
+    "lockbox",
+    "token",
+    "credential",
 )
-_OAUTH_PIN_TOOLS = ("core.oauth_login", "core.oauth_logout", "core.oauth_list")
+_OAUTH_PIN_TOOLS = ("core.lockbox_ask", "core.lockbox_remove", "core.lockbox_list")
 
 _EXEC_PIN_KEYWORDS = (
     "run ",
@@ -358,7 +267,9 @@ _EXEC_PIN_KEYWORDS = (
     "sh ",
     "terminal",
 )
-_EXEC_PIN_TOOLS = ("core.worker_exec", "core.host_exec")
+# The conversation workspace's shell arrives with its file tools, its process tool and its preview tool.
+_EXEC_PIN_TOOLS = ("core.code_shell", "core.code_file_read", "core.code_file_write", "core.code_file_edit",
+                   "core.code_process", "core.code_preview", "core.device_shell")
 
 _TEMPORAL_PIN_KEYWORDS = (
     "current time",
@@ -400,29 +311,28 @@ _TEMPORAL_PIN_TOOLS = (
 )
 
 
-_MEMORY_PIN_KEYWORDS = (
-    "remember",
-    "recall",
-    "memorize",
-    "note that",
-    "keep track of",
-    "don't forget",
-    "do not forget",
-    "make a note",
-)
-_MEMORY_PIN_TOOLS = ("core.memory_store", "core.memory_recall")
+# Memory tools in every turn's tools when ``memory_tools_starting`` is on.
+_MEMORY_STARTING_TOOLS = ("core.memory_store", "core.memory_recall")
 
-# Separate from the default store/recall pin list. Negated "don't forget"
-# contains "forget that" as a substring, so forget pins are skipped then.
-_MEMORY_FORGET_PIN_KEYWORDS = (
-    "forget that",
-    "forget this",
-    "please forget",
-    "forget I said",
-    "forget I told",
-)
-_MEMORY_FORGET_PIN_TOOLS = ("core.memory_forget",)
-_MEMORY_FORGET_NEGATED = ("don't forget", "do not forget")
+
+def _memory_tools_starting(motet: Any) -> bool:
+    """``memory_tools_starting``: the turn's metadata (the API stamps it), the stack's Config, or the env."""
+    metadata = getattr(motet, "metadata", None)
+    if isinstance(metadata, dict) and isinstance(metadata.get("memory_tools_starting"), bool):
+        return bool(metadata["memory_tools_starting"])
+    cfg = getattr(getattr(motet, "stack", None), "config", None)
+    value = getattr(cfg, "memory_tools_starting", None)
+    if isinstance(value, bool):
+        return value
+    from motet.core.utils.env import env_flag
+
+    return env_flag("MOTET_MEMORY_TOOLS_STARTING", False)
+
+
+#: The largest group one keyword intent pins. An agent's ``max_tools`` at or above the permanent shortlist
+#: members plus this keeps a pinned group whole for the rest of the conversation.
+LARGEST_PIN_GROUP = max(len(_OAUTH_PIN_TOOLS), len(_EXEC_PIN_TOOLS), len(_TEMPORAL_PIN_TOOLS),
+                        len(_MEMORY_STARTING_TOOLS))
 
 
 def _keyword_pinned_tool_names(query: str) -> List[str]:
@@ -431,9 +341,8 @@ def _keyword_pinned_tool_names(query: str) -> List[str]:
     Used by the sticky-shortlist merge: pins are the only non-permanent names
     allowed to enter the frozen meta bag.
 
-    Memory tools are pinned here rather than left to residency: the frozen
-    meta bag does not include them, and catalog reachability is via
-    tools_search → tool_call (or an explicit pin on intent).
+    Memory has no phrase pins: background extraction stores and forgets, and
+    the turn's memory prompt section says how to reach core.conversation_search.
     """
     query_lower = (query or "").lower()
     pinned: List[str] = []
@@ -443,12 +352,6 @@ def _keyword_pinned_tool_names(query: str) -> List[str]:
         pinned.extend(_EXEC_PIN_TOOLS)
     if any(kw in query_lower for kw in _TEMPORAL_PIN_KEYWORDS):
         pinned.extend(_TEMPORAL_PIN_TOOLS)
-    if any(kw in query_lower for kw in _MEMORY_PIN_KEYWORDS):
-        pinned.extend(_MEMORY_PIN_TOOLS)
-    forget_intent = any(kw in query_lower for kw in _MEMORY_FORGET_PIN_KEYWORDS)
-    negated_forget = any(kw in query_lower for kw in _MEMORY_FORGET_NEGATED)
-    if forget_intent and not negated_forget:
-        pinned.extend(_MEMORY_FORGET_PIN_TOOLS)
     return pinned
 
 
@@ -484,8 +387,9 @@ def _resolve_tool_schemas_by_name(names: List[str], motet: Any) -> Dict[str, Any
                 for s in exporter.export_canonical(preselected_tools=[name], max_tools=1) or []:
                     if tool_schema_name(s) == name:
                         resolved[name] = s
-            except Exception as e:
-                logger.debug("agentic_loop_sticky_schema_resolve_failed", tool=name, error=str(e))
+            except Exception as e:  # the turn goes on without this tool's schema
+                logger.warning("agentic_loop_sticky_schema_resolve_failed", tool=name, error_type=type(e).__name__,
+                               error=str(e))
     return resolved
 
 
@@ -506,10 +410,13 @@ def merge_sticky_tool_schemas(
     """
     from .tool_shortlist import merge_sticky_tool_names
 
+    pinned = _keyword_pinned_tool_names(query)
+    if _memory_tools_starting(motet):
+        pinned = [*pinned, *(n for n in _MEMORY_STARTING_TOOLS if n not in pinned)]
     final_names = merge_sticky_tool_names(
         sticky_names,
         max_tools,
-        pinned_names=_keyword_pinned_tool_names(query),
+        pinned_names=pinned,
     )
     resolved = _resolve_tool_schemas_by_name(final_names, motet)
 
@@ -521,6 +428,10 @@ def merge_sticky_tool_schemas(
 
     if tool_filter_metadata:
         merged = _apply_discovery_filters(merged, tool_filter_metadata, motet)
+    from motet.core.devices.presence import drop_unoffered_for
+
+    # Device tools only when the person has a connected device that offers them.
+    merged = drop_unoffered_for(motet, merged, name_of=tool_schema_name)
 
     logger.debug(
         "agentic_loop_sticky_shortlist_merged",

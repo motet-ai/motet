@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-23
 
 Description:
     Unit tests for registry-resolved turn hooks: skip on None, Motet
@@ -46,7 +46,6 @@ def test_none_hook_skips() -> None:
 def test_motet_defaults_pass_load_validation() -> None:
     hooks = SimpleNamespace(
         conversation_analysis="core.conversation_analysis",
-        memory_reset="core.memory_reset",
         context_prepare="core.prepare_context",
         finalize="core.finalize_turn",
         context_inject=["core.page_context"],
@@ -82,7 +81,6 @@ def test_parse_nested_analysis_result() -> None:
         {
             "intent": {"primary": "question", "confidence": 0.9},
             "complexity": {"tool_requirements": "basic"},
-            "rag": {"wanted": True},
             "metadata": {"analysis_mode": "full"},
         }
     )
@@ -91,7 +89,6 @@ def test_parse_nested_analysis_result() -> None:
     assert parsed.intent_confidence == 0.9
     assert parsed.tool_requirements == "basic"
     assert parsed.analysis_mode == "full"
-    assert parsed.rag == {"wanted": True}
 
 
 def test_instantiate_hook_payload_mismatch() -> None:

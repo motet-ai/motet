@@ -36,8 +36,10 @@ def _current_task_id() -> Any:
 
 @motet.tool(
     description=(
-        "Greet someone by name. "
-        "Accepts 'name' (string, default 'World') and 'shout' (bool, default false)."
+        "Greet someone by name. Use when the user asks to be greeted or to try the "
+        "hello-world bundle. Do not use it to send a message to anyone. Accepts 'name' "
+        "(string, default 'World') and 'shout' (bool, default false). Returns the "
+        "greeting as message."
     ),
     name="hello_world_tool",
     schema=HelloWorldToolParams,

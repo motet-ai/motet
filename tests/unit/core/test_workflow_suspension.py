@@ -5,11 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-12-11
 
 Description:
     Unit tests for workflow step ownership and suspension (issue #149):
-    - WorkflowCheckpoint Redis store (TTL, index, non-consuming load)
+    - WorkflowCheckpoint Redis store (a sealed hash with a TTL, no step
+      text in clear; index, non-consuming load; a non-v1 or unsealed row
+      raises RecordUnreadable and is skipped by listing; a write is one
+      transaction with its change-log entries (the sealed mapping), the
+      paused set under the tenant, and a Valkey loss rebuilds the run and
+      its paused listing from the record; a run without a tenant is refused)
     - ownership=handback pause + resume_workflow observations
     - confirmation / elicitation / oauth suspend reasons
     - parallel multi-handback (Phase E)
@@ -22,20 +27,27 @@ Description:
     - operator resume, cancel cascade, cancel-over-pause precedence
     - ADR-0131 workflow push wake + task→workflow bridge index
 
+Dependencies:
+    - tests.fixtures.memory_redis: ``MemoryRedis``, pinned as every Redis the
+      redis_manager hands out for a test (``_stack``), so the store, its
+      indexes and its change stream are read back as written
+
 Usage:
     pytest tests/unit/core/test_workflow_suspension.py
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import json
+
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 # Ensure core.tool_execution is registered for executor step dispatch.
-import motet.core.commands.builtin.tool  # noqa: F401
-import motet.core.commands.builtin.workflow  # noqa: F401
+from motet.core.commands.builtin import tool as _builtin_tool, workflow as _builtin_workflow  # noqa: F401
 
 from motet.core.workflow import (
     Workflow,
@@ -53,13 +65,10 @@ from motet.core.workflow.checkpoint import (
     WorkflowSuspendNotConsumable,
     WorkflowSuspendReason,
     claim_workflow_run_for_resume,
-    clear_workflow_run_control,
     find_workflow_run_id_by_interaction,
-    is_workflow_cancelled,
     list_workflow_runs_for_task,
     load_workflow_checkpoint,
     peek_workflow_run_control,
-    register_workflow_control_waiter,
     request_workflow_run_control,
     store_workflow_checkpoint,
 )
@@ -68,107 +77,65 @@ from motet.core.checkpoints import TurnCheckpoint
 from motet.core.reasoning.react.agentic_loop import _suspend_for_nested_workflow
 from motet.core.reasoning.react.agentic_loop_data import AgenticLoopData
 
+from tests.fixtures.memory_redis import MemoryRedis
+
 REDIS_MANAGER = "motet.core.distributed.redis_manager"
 
 
-def _memory_redis(stored: Dict[str, Any]) -> MagicMock:
-    """Sync Redis client mock that keeps delete/zrem in sync with ``stored``."""
-    client = MagicMock()
+@pytest.fixture(autouse=True)
+def _no_approval_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A confirmation pause opens an approval request; these tests are about the pause itself."""
+    from datetime import datetime, timezone
 
-    def _delete(*keys: Any) -> int:
-        removed = 0
-        for key in keys:
-            k = key.decode() if isinstance(key, bytes) else str(key)
-            if stored.pop(k, None) is not None:
-                removed += 1
-        return removed
+    from motet.core.oversight.approvals import Approval
 
-    client.delete.side_effect = _delete
-    return client
+    def stub(motet: Any, *, checkpoint_id: str, calls: Any, **_kw: Any) -> Approval:
+        now = datetime.now(timezone.utc)
+        return Approval(approval_id="approval-stub", tenant_id=str(motet.tenant_id), principal_id="user-1",
+                        checkpoint_id=checkpoint_id, created_at=now, expires_at=now,
+                        tool_names=tuple(c.get("tool_name") or "" for c in calls))
 
-
-class _WakePipeline:
-    """Buffers ops and replays them against the fake client on execute()."""
-
-    def __init__(self, redis: "_WakeRedis") -> None:
-        self._redis = redis
-        self._ops: List[Any] = []
-
-    def __getattr__(self, name: str) -> Any:
-        def _queue(*args: Any, **kwargs: Any) -> "_WakePipeline":
-            self._ops.append((name, args, kwargs))
-            return self
-
-        return _queue
-
-    def execute(self) -> List[Any]:
-        return [getattr(self._redis, n)(*a, **k) for n, a, k in self._ops]
+    monkeypatch.setattr("motet.core.oversight.approvals.request_approval", stub)
 
 
-class _WakeRedis:
-    """Minimal Redis stand-in for workflow waiter registry + LPUSH wakes."""
+@contextmanager
+def _stack() -> Iterator[MemoryRedis]:
+    """One MemoryRedis as the only Redis the redis_manager hands out: the checkpoint store, its indexes and change log."""
+    from motet.core.distributed import redis_manager
+    from tests.fixtures.memory_redis import AsyncMemoryRedis
 
-    def __init__(self) -> None:
-        self.sets: Dict[str, set] = {}
-        self.lists: Dict[str, list] = {}
-        self.kv: Dict[str, Any] = {}
+    redis = MemoryRedis()
+    async_redis = AsyncMemoryRedis(redis)
+    with patch.object(redis_manager.UnifiedRedisManager, "get_sync_client", lambda self, client_id="default": redis), \
+         patch.object(redis_manager.UnifiedRedisManager, "get_client", lambda self, client_id="default": async_redis), \
+         patch(f"{REDIS_MANAGER}.get_sync_redis_client", lambda client_id="default": redis), \
+         patch(f"{REDIS_MANAGER}.get_redis_client", lambda client_id="default": async_redis):
+        yield redis
 
-    def pipeline(self) -> _WakePipeline:
-        return _WakePipeline(self)
 
-    def exists(self, *keys: str) -> int:
-        return sum(1 for key in keys if key in self.kv)
+@contextmanager
+def _stack_redis(redis: MemoryRedis) -> Iterator[MemoryRedis]:
+    """``_stack`` over an existing MemoryRedis (to read back what a store wrote after its own stack closed)."""
+    from motet.core.distributed import redis_manager
+    from tests.fixtures.memory_redis import AsyncMemoryRedis
 
-    def expire(self, key: str, ttl: int) -> bool:
-        return True
+    async_redis = AsyncMemoryRedis(redis)
+    with patch.object(redis_manager.UnifiedRedisManager, "get_sync_client", lambda self, client_id="default": redis), \
+         patch.object(redis_manager.UnifiedRedisManager, "get_client", lambda self, client_id="default": async_redis), \
+         patch(f"{REDIS_MANAGER}.get_sync_redis_client", lambda client_id="default": redis), \
+         patch(f"{REDIS_MANAGER}.get_redis_client", lambda client_id="default": async_redis):
+        yield redis
 
-    def sadd(self, key: str, *members: Any) -> int:
-        s = self.sets.setdefault(key, set())
-        before = len(s)
-        for m in members:
-            s.add(m)
-        return len(s) - before
 
-    def srem(self, key: str, *members: Any) -> int:
-        s = self.sets.get(key) or set()
-        n = 0
-        for m in members:
-            if m in s:
-                s.discard(m)
-                n += 1
-        return n
+def _changes(redis: MemoryRedis, tenant: str = "tenant-a") -> List[Dict[str, str]]:
+    from motet.core.records import change_log
 
-    def smembers(self, key: str) -> set:
-        return set(self.sets.get(key) or set())
-
-    def lpush(self, key: str, value: Any) -> int:
-        self.lists.setdefault(key, []).insert(0, value)
-        return len(self.lists[key])
-
-    def zadd(self, key: str, mapping: Dict[str, Any]) -> int:
-        return 0
-
-    def zrem(self, key: str, *members: Any) -> int:
-        return 0
-
-    def delete(self, *keys: str) -> int:
-        n = 0
-        for key in keys:
-            if key in self.kv:
-                del self.kv[key]
-                n += 1
-            if key in self.lists:
-                del self.lists[key]
-                n += 1
-            if key in self.sets:
-                del self.sets[key]
-                n += 1
-        return n
+    return [fields for _id, fields in redis.xrange(change_log.stream_key(tenant))]
 
 
 def _mock_motet(**overrides: Any) -> MagicMock:
     motet = MagicMock()
-    motet.motet_id = overrides.get("motet_id", "default")
+    motet.project_id = overrides.get("project_id", "default")
     motet.tenant_id = overrides.get("tenant_id", "tenant-a")
     motet.principal_id = overrides.get("principal_id", "user-1")
     motet.task_id = overrides.get("task_id", "task-1")
@@ -180,7 +147,7 @@ def _mock_motet(**overrides: Any) -> MagicMock:
 
 def _checkpoint(**overrides: Any) -> WorkflowCheckpoint:
     defaults: Dict[str, Any] = dict(
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-a",
         principal_id="user-1",
         conversation_id="conv-1",
@@ -221,51 +188,99 @@ def _checkpoint(**overrides: Any) -> WorkflowCheckpoint:
 
 class TestWorkflowCheckpointStore:
     def test_store_writes_checkpoint_and_index_with_ttl(self) -> None:
-        stored: Dict[str, Any] = {}
+        import json
 
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        client = MagicMock()
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=client):
+        with _stack() as redis:
             cp = _checkpoint()
             returned = store_workflow_checkpoint(cp)
 
         assert returned == cp.workflow_run_id
         key = f"tenant-a:workflow_checkpoint:tenant-a:default:{cp.workflow_run_id}"
-        assert key in stored
-        blob = stored[key]
-        assert blob["schema_version"] == 1
-        assert "identity" in blob and "run_state" in blob and "pending" in blob
+        row = redis.hgetall(key)
+        assert "_envelope" in row and row["tenant_id"] == "tenant-a" and row["principal_id"] == "user-1"
+        assert "ReadFile" not in json.dumps(row) and "schema_version" not in json.dumps(row)  # sealed, not in clear
+        with _stack_redis(redis):
+            blob = load_workflow_checkpoint(tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id)
+        assert blob is not None and blob.schema_version == 1 and blob.pending_interactions[0].tool_name == "ReadFile"
         idx = "tenant-a:workflow_checkpoint:index:tenant-a:default:call_1"
-        assert stored[idx]["workflow_run_id"] == cp.workflow_run_id
-        assert client.expire.call_count >= 2
-        client.expire.assert_any_call(key, WORKFLOW_CHECKPOINT_TTL_SECONDS)
+        assert json.loads(redis.get(idx))["workflow_run_id"] == cp.workflow_run_id
+        assert redis.ttl(key) == WORKFLOW_CHECKPOINT_TTL_SECONDS and redis.ttl(idx) == WORKFLOW_CHECKPOINT_TTL_SECONDS
+        paused = "tenant-a:workflow_checkpoint:paused:default"
+        assert redis.zscore(paused, cp.workflow_run_id) == cp.updated_at
+
+    def test_a_paused_checkpoint_is_one_transaction_with_its_change_log_entries(self) -> None:
+        """The checkpoint (carrying its paused-set entry), the interaction index and the by-task membership each
+        append a change the platform's record keeps, and a claim turns the index entries into tombstones."""
+        import json
+
+        with _stack() as redis, \
+             patch(f"{REDIS_MANAGER}.acquire_distributed_lock_sync", return_value=_lock_mock()):
+            cp = _checkpoint(task_id="task-1")
+            store_workflow_checkpoint(cp)
+            changes = _changes(redis)
+            by_key = {(c["key"], c["member"]): c for c in changes}
+            checkpoint_change = by_key[(f"workflow_checkpoint:tenant-a:default:{cp.workflow_run_id}", "")]
+            assert (checkpoint_change["family"], checkpoint_change["kind"], checkpoint_change["op"]) == ("workflow", "hash", "put")
+            logged = json.loads(checkpoint_change["value"])
+            assert "_envelope" in logged and logged["tenant_id"] == "tenant-a" and "ReadFile" not in checkpoint_change["value"]
+            assert json.loads(checkpoint_change["indexes"]) == [["workflow_checkpoint:paused:default", cp.workflow_run_id, cp.updated_at]]
+            assert float(checkpoint_change["expires_at"]) >= cp.updated_at + WORKFLOW_CHECKPOINT_TTL_SECONDS - 1
+            index_change = by_key[("workflow_checkpoint:index:tenant-a:default:call_1", "")]
+            assert (index_change["kind"], json.loads(json.loads(index_change["value"]))) == ("string", {"workflow_run_id": cp.workflow_run_id})
+            member = f"tenant-a|default|{cp.workflow_run_id}".replace("|", "\x1f")
+            assert by_key[("workflow_runs:by_task:task-1", member)]["kind"] == "member"
+
+            claim_workflow_run_for_resume(tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id)
+            later = _changes(redis)[len(changes):]
+            kinds = {(c["key"], c["op"]) for c in later}
+            assert (f"workflow_checkpoint:tenant-a:default:{cp.workflow_run_id}", "put") in kinds
+            assert ("workflow_checkpoint:index:tenant-a:default:call_1", "delete") in kinds
+            running = [c for c in later if c["key"] == f"workflow_checkpoint:tenant-a:default:{cp.workflow_run_id}"][-1]
+            assert json.loads(running["indexes"]) == []  # no longer paused: the record carries no paused-set entry
+
+    def test_a_run_without_a_tenant_is_refused(self) -> None:
+        """The checkpoint is sealed under the tenant's key: no tenant, no checkpoint, and nothing is written."""
+        with _stack() as redis:
+            cp = _checkpoint(tenant_id=None)
+            with pytest.raises(ValueError, match="needs a tenant"):
+                store_workflow_checkpoint(cp)
+            assert not list(redis.scan_iter("*"))
+
+    def test_a_valkey_loss_rebuilds_the_paused_run_and_its_index_from_the_record(self) -> None:
+        """What the record holds after a pause brings the run and the paused listing back on an empty Valkey."""
+        import json
+        from types import SimpleNamespace
+
+        from motet.core.records import change_log
+        from motet.core.workflow.checkpoint import list_paused_workflow_runs
+        from tests.unit.core.test_change_log import _Conn
+
+        with _stack() as redis:
+            cp = _checkpoint()
+            store_workflow_checkpoint(cp)
+            rows = []
+            for c in change_log.collapse([r for r in (change_log.row_from_change(f"{i}-0", f) for i, f in enumerate(_changes(redis), 1)) if r]):
+                rows.append((c["key"], c["member"], c["kind"], json.loads(c["value"]) if c["value"] else c["value"],
+                             c["b64"], json.loads(c["indexes"]) if c["indexes"] else None, None, c["family"],
+                             c["embedding"]))
+        with _stack() as lost, \
+             patch(f"{REDIS_MANAGER}.acquire_distributed_lock_sync", lambda **kw: SimpleNamespace(release_sync=lambda: True)):
+            assert change_log.rebuild_if_lost(lost, _Conn(rows, counters=[]), "tenant-a", before=lambda: None)["restored"] >= 2
+            assert [r["workflow_run_id"] for r in list_paused_workflow_runs(tenant_id="tenant-a", project_id="default")] == [cp.workflow_run_id]
+            assert find_workflow_run_id_by_interaction(tenant_id="tenant-a", project_id="default", interaction_id="call_1") == cp.workflow_run_id
 
     def test_load_round_trip_non_consuming(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        client = MagicMock()
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=client):
+        with _stack():
             cp = _checkpoint()
             store_workflow_checkpoint(cp)
             loaded1 = load_workflow_checkpoint(
-                tenant_id="tenant-a", motet_id="default", workflow_run_id=cp.workflow_run_id
+                tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id
             )
             loaded2 = load_workflow_checkpoint(
-                tenant_id="tenant-a", motet_id="default", workflow_run_id=cp.workflow_run_id
+                tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id
             )
             indexed = find_workflow_run_id_by_interaction(
-                tenant_id="tenant-a", motet_id="default", interaction_id="call_1"
+                tenant_id="tenant-a", project_id="default", interaction_id="call_1"
             )
 
         assert loaded1 is not None and loaded2 is not None
@@ -274,13 +289,67 @@ class TestWorkflowCheckpointStore:
         assert indexed == cp.workflow_run_id
 
     def test_load_missing_returns_none(self) -> None:
-        with patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", return_value=None):
+        with _stack():
             assert (
                 load_workflow_checkpoint(
-                    tenant_id="t", motet_id="default", workflow_run_id="missing"
+                    tenant_id="t", project_id="default", workflow_run_id="missing"
                 )
                 is None
             )
+
+    def test_load_rejects_flat_blob(self) -> None:
+        """A sealed row whose blob is not nested v1 is unreadable, not absent."""
+        from motet.core.checkpoints.redis_store import queue_sealed_blob
+        from motet.core.security.record_errors import RecordUnreadable
+
+        cp = _checkpoint()
+        key = f"tenant-a:workflow_checkpoint:tenant-a:default:{cp.workflow_run_id}"
+        with _stack() as redis:
+            pipe = redis.pipeline()
+            queue_sealed_blob(pipe, "workflow_checkpoint", key, cp.model_dump(mode="json"), None, context="workflow_checkpoint",
+                tenant_id="tenant-a", project_id="default", principal_id="user-1")
+            pipe.execute()
+            with pytest.raises(RecordUnreadable, match="'identity' section"):
+                load_workflow_checkpoint(
+                    tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id
+                )
+
+    def test_a_row_sealed_under_another_key_or_left_as_a_string_is_unreadable(self) -> None:
+        """What does not open is never absent: a wrong-AAD envelope and a string where the hash should be."""
+        from motet.core.checkpoints.redis_store import queue_sealed_blob
+        from motet.core.security.record_errors import RecordUnreadable
+
+        cp = _checkpoint()
+        key = f"tenant-a:workflow_checkpoint:tenant-a:default:{cp.workflow_run_id}"
+        with _stack() as redis:
+            # Sealed for a different key (a different AAD), then placed under this one.
+            pipe = redis.pipeline()
+            queue_sealed_blob(pipe, "workflow_checkpoint", key + "-other", cp.to_storage_dict(), None,
+                              context="workflow_checkpoint", tenant_id="tenant-a", project_id="default", principal_id="user-1")
+            pipe.execute()
+            redis.hset(key, mapping=redis.hgetall(key + "-other"))
+            with pytest.raises(RecordUnreadable):
+                load_workflow_checkpoint(tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id)
+            redis.delete(key)
+            redis.set(key, json.dumps(cp.to_storage_dict()))
+            with pytest.raises(RecordUnreadable):
+                load_workflow_checkpoint(tenant_id="tenant-a", project_id="default", workflow_run_id=cp.workflow_run_id)
+
+    def test_list_paused_skips_unreadable_run(self) -> None:
+        from motet.core.workflow.checkpoint import list_paused_workflow_runs
+
+        import json
+
+        good = _checkpoint(workflow_run_id="wfrun-good")
+        with _stack() as redis:
+            store_workflow_checkpoint(good)
+            paused = "tenant-a:workflow_checkpoint:paused:default"
+            redis.set("tenant-a:workflow_checkpoint:tenant-a:default:wfrun-bad",
+                      json.dumps({**good.to_storage_dict(), "schema_version": 0}))
+            redis.zadd(paused, {"wfrun-bad": good.updated_at + 1})
+            runs = list_paused_workflow_runs(tenant_id="tenant-a", project_id="default")
+            assert [r["workflow_run_id"] for r in runs] == ["wfrun-good"]
+            assert redis.zcard(paused) == 2  # an unreadable run is skipped, not pruned
 
 
 # --- Ownership validation -----------------------------------------------------
@@ -378,18 +447,12 @@ class TestExecutorSuspension:
         wf = self._handback_workflow()
         motet = _mock_motet()
         executor = WorkflowExecutor()
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
         def fake_call(cmd: Any, data: Any = None, **kwargs: Any) -> Dict[str, Any]:
             return {"status": "success", "data": {"echoed": True}}
 
         motet.do = MagicMock(side_effect=fake_call)
 
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             result = executor.execute_workflow(wf, motet)
 
         assert result["suspended"] is True
@@ -404,27 +467,17 @@ class TestExecutorSuspension:
         wf = self._handback_workflow()
         motet = _mock_motet()
         executor = WorkflowExecutor()
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
         def fake_call(cmd: Any, data: Any = None, **kwargs: Any) -> Dict[str, Any]:
             return {"status": "success", "data": {"ok": True}}
 
         motet.do = MagicMock(side_effect=fake_call)
 
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             paused = executor.execute_workflow(wf, motet)
             run_id = paused["workflow_run_id"]
             call_id = paused["pending_tool_calls"][0]["tool_call_id"]
             cp = load_workflow_checkpoint(
-                tenant_id="tenant-a", motet_id="default", workflow_run_id=run_id
+                tenant_id="tenant-a", project_id="default", workflow_run_id=run_id
             )
             assert cp is not None
             # Simulate a different worker resuming.
@@ -486,23 +539,13 @@ class TestConfirmationAndElicitation:
         motet = _mock_motet()
         motet.do = MagicMock(return_value={"status": "success", "data": {"deleted": True}})
         executor = WorkflowExecutor()
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             paused = executor.execute_workflow(wf, motet)
             assert paused["suspend_reason"] == "confirmation"
             assert motet.do.call_count == 0
             cp = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=paused["workflow_run_id"],
             )
             assert cp is not None
@@ -527,29 +570,21 @@ class TestConfirmationAndElicitation:
                         "type": "object",
                         "properties": {"section": {"type": "string"}},
                     },
-                    elicitation_prompt="Which section?",
+                    elicitation_prompt="Which section of {{doc}}?",
                 )
             },
+            context={"doc": "the brief"},
         )
         # Skip command_type registry check for empty elicitation.
         motet = _mock_motet()
         executor = WorkflowExecutor()
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             paused = executor.execute_workflow(wf, motet)
             assert paused["suspend_reason"] == "elicitation"
+            assert paused["pending_interactions"][0]["prompt"] == "Which section of the brief?"
             cp = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=paused["workflow_run_id"],
             )
             assert cp is not None
@@ -559,6 +594,110 @@ class TestConfirmationAndElicitation:
 
         assert result.get("status") == "completed"
         assert result["step_results"]["ask"]["data"]["answers"]["section"] == "intro"
+
+
+class TestResumeAcrossSlices:
+    """A resume whose step waits suspend it replays from where its first slice started."""
+
+    @staticmethod
+    def _workflow() -> Workflow:
+        from motet.core.commands.builtin import transform as _builtin_transform  # noqa: F401
+
+        return Workflow(
+            workflow_id="confirm_then_shout",
+            name="Confirm then shout",
+            steps={
+                "clock": WorkflowStep(
+                    step_id="clock",
+                    name="clock",
+                    command_type="core.tool_execution",
+                    command_data={"tool_name": "core.current_time", "parameters": {}},
+                    requires_confirmation=True,
+                ),
+                "shout": WorkflowStep(
+                    step_id="shout",
+                    name="shout",
+                    command_type="core.transform",
+                    command_data={"input": "teal", "operations": [{"type": "upper", "output_key": "colour"}]},
+                    dependencies=["clock"],
+                ),
+            },
+        )
+
+    def test_each_slice_replays_the_steps_the_first_slice_ran(self) -> None:
+        from motet.core.commands.context.composition import MotetCompositionMixin
+        from motet.core.commands.continuation import CommandSuspended
+
+        clock_result = {"tool_name": "core.current_time", "result": {"iso_utc": "2026-12-11T20:55:18Z"}}
+        shout_result = {"colour": "TEAL"}
+        recorded: List[Any] = []  # what each slice's step calls returned, in journal order
+
+        def slice_motet(replayed: int) -> MagicMock:
+            """A slice's context: its first ``replayed`` step calls come back from the journal."""
+            motet = _mock_motet()
+            motet.replaying = replayed > 0
+            calls: List[str] = []
+
+            def do(impl: Any, *, data: Any = None, **_kw: Any) -> Any:
+                calls.append(MotetCompositionMixin._journal_command_type(impl))
+                index = len(calls) - 1
+                if index < replayed:
+                    motet.replaying = index + 1 < replayed
+                    return recorded[index]
+                recorded.append(clock_result if calls[-1] == "core.tool_execution" else shout_result)
+                raise CommandSuspended()
+
+            motet.do = MagicMock(side_effect=do)
+            motet.calls = calls
+            return motet
+
+        executor = WorkflowExecutor()
+        with _stack(), patch(f"{REDIS_MANAGER}.acquire_distributed_lock_sync", return_value=_lock_mock()):
+            paused = executor.execute_workflow(self._workflow(), _mock_motet())
+            run_id = paused["workflow_run_id"]
+            claimed = claim_workflow_run_for_resume(
+                tenant_id="tenant-a", project_id="default", workflow_run_id=run_id, task_id="task-1"
+            )
+            assert claimed is not None and claimed.start_step_ids is None
+
+            # Slice 1: the approved step's call waits.
+            first = slice_motet(replayed=0)
+            with pytest.raises(CommandSuspended):
+                executor.resume_from_checkpoint(claimed, first, kind="confirmation", decision="approve")
+            assert first.calls == ["core.tool_execution"]
+
+            # Slice 2: the clock call replays, the run's record moves past it, the next step waits.
+            second = slice_motet(replayed=1)
+            with pytest.raises(CommandSuspended):
+                executor.resume_from_checkpoint(
+                    load_workflow_checkpoint(tenant_id="tenant-a", project_id="default", workflow_run_id=run_id),
+                    second, kind="confirmation", decision="approve",
+                )
+            record = load_workflow_checkpoint(tenant_id="tenant-a", project_id="default", workflow_run_id=run_id)
+            assert record is not None
+            assert record.completed_step_ids == ["clock"]
+            assert record.start_step_ids == []
+
+            # Slice 3: both calls replay in the order they were recorded.
+            third = slice_motet(replayed=2)
+            result = executor.resume_from_checkpoint(record, third, kind="confirmation", decision="approve")
+
+        assert third.calls == ["core.tool_execution", "core.transform"]
+        assert result["status"] == "completed"
+        assert result["step_results"]["shout"] == shout_result
+        assert result["step_results"]["clock"] == clock_result
+
+    def test_a_step_call_is_journaled_under_its_command_type(self) -> None:
+        """Two steps' calls have different journal labels, so a replay that lines up wrong fails."""
+        from motet.core.commands.builtin import transform as _builtin_transform  # noqa: F401
+        from motet.core.commands.context.composition import MotetCompositionMixin
+        from motet.core.workflow.utils import lookup_command_registration
+
+        labels = {
+            ct: MotetCompositionMixin._journal_command_type(lookup_command_registration(ct).implementation)
+            for ct in ("core.tool_execution", "core.transform")
+        }
+        assert labels == {"core.tool_execution": "core.tool_execution", "core.transform": "core.transform"}
 
 
 class TestParallelMultiHandback:
@@ -585,22 +724,12 @@ class TestParallelMultiHandback:
         )
         motet = _mock_motet()
         executor = WorkflowExecutor()
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             paused = executor.execute_workflow(wf, motet)
             assert len(paused["pending_tool_calls"]) == 2
             cp = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=paused["workflow_run_id"],
             )
             assert cp is not None
@@ -617,7 +746,7 @@ class TestParallelMultiHandback:
             # Reload fresh copy (previous call mutated checkpoint in memory).
             cp2 = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=paused["workflow_run_id"],
             )
             assert cp2 is not None
@@ -656,8 +785,7 @@ class TestParallelMultiHandback:
         motet = _mock_motet()
         motet.do = MagicMock(return_value={"status": "success", "data": {}})
         executor = WorkflowExecutor()
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync"), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             paused = executor.execute_workflow(wf, motet)
         assert paused["suspended"]
         assert motet.do.call_count == 0
@@ -678,7 +806,7 @@ class TestNestedTurnCheckpointFields:
         )
         blob = cp.to_storage_dict()
         assert blob["handback"]["workflow_run_id"] == "wfrun-abc"
-        restored = TurnCheckpoint.model_validate(blob)
+        restored = TurnCheckpoint.from_storage_dict(blob)
         assert restored.workflow_run_id == "wfrun-abc"
         assert restored.nested_workflow_tool_call_id == "call_wf"
 
@@ -689,17 +817,7 @@ class TestResumeWorkflowCommandPrincipal:
         from motet.core.commands.command_data_classes import ResumeWorkflowData
 
         cp = _checkpoint()
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             store_workflow_checkpoint(cp)
 
             motet = _mock_motet(principal_id="other-user")
@@ -719,6 +837,82 @@ class TestResumeWorkflowCommandPrincipal:
                     )
 
 
+    def test_a_later_slice_uses_its_own_claim(self) -> None:
+        """Re-entered after a step's wait, the command does not claim the run it already claimed."""
+        from motet.core.commands.builtin.workflow import resume_workflow
+        from motet.core.commands.command_data_classes import ResumeWorkflowData
+        from motet.core.workflow.checkpoint import WorkflowResumeConflict
+
+        cp = _checkpoint(status=WorkflowRunStatus.RUNNING, task_id="task-1")
+        with _stack():
+            store_workflow_checkpoint(cp)
+            motet = _mock_motet(task_id="task-1")
+            motet.replaying = True
+            data = ResumeWorkflowData(workflow_run_id=cp.workflow_run_id, kind="handback_tools",
+                                      observations=[{"tool_call_id": "call_1", "content": "x"}])
+            with patch("motet.core.commands.builtin.workflow.get_motet_context", return_value=motet), \
+                    patch("motet.core.workflow.checkpoint.claim_workflow_run_for_resume") as claim, \
+                    patch("motet.core.workflow.executor.WorkflowExecutor.resume_from_checkpoint",
+                          return_value={"status": "completed"}):
+                assert resume_workflow.__wrapped__(data)["status"] == "completed"
+                claim.assert_not_called()
+                motet.task_id = "task-2"  # another task claimed it meanwhile
+                with pytest.raises(WorkflowResumeConflict):
+                    resume_workflow.__wrapped__(data)
+
+
+class TestAFiresRunAcrossAResume:
+    def test_a_checkpoint_written_in_a_schedules_fire_names_it_and_keeps_it(self) -> None:
+        """Read from the command that writes it, so no place that builds a checkpoint can leave it out."""
+        from types import SimpleNamespace
+
+        fire = SimpleNamespace(cancel_scopes=["task-1", "the-fire", "schedule:s1:9f2c"])
+        with patch("motet.core.commands.context.get_motet_context_optional", return_value=fire):
+            made = _checkpoint()
+        assert made.fired_by == "s1:9f2c"
+        assert WorkflowCheckpoint.from_storage_dict(made.to_storage_dict()).fired_by == "s1:9f2c"
+        turn = SimpleNamespace(cancel_scopes=["task-1", "the-turn"])
+        with patch("motet.core.commands.context.get_motet_context_optional", return_value=turn):
+            assert _checkpoint().fired_by is None  # a person's own run
+            # Loaded in another command, a stored checkpoint keeps what it was written with.
+            assert WorkflowCheckpoint.from_storage_dict(made.to_storage_dict()).fired_by == "s1:9f2c"
+        assert _checkpoint().fired_by is None  # no command at all
+
+    def test_a_resumed_run_of_a_fire_carries_the_fires_scope_before_anything_runs(self) -> None:
+        """A resume is a new root command; what it dispatches is still the schedule's work."""
+        from types import SimpleNamespace
+
+        from motet.core.commands.builtin.workflow import resume_workflow
+        from motet.core.commands.command_data_classes import ResumeWorkflowData
+
+        seen: List[Any] = []
+
+        def run(context: Any, fired_by: Any) -> None:
+            cp = _checkpoint(status=WorkflowRunStatus.RUNNING, task_id="task-1", fired_by=fired_by)
+            with _stack():
+                store_workflow_checkpoint(cp)
+                motet = _mock_motet(task_id="task-1")
+                motet.replaying = True
+                motet._command = SimpleNamespace(distributed_context=context)
+                data = ResumeWorkflowData(workflow_run_id=cp.workflow_run_id, kind="handback_tools",
+                                          observations=[{"tool_call_id": "call_1", "content": "x"}])
+
+                def resumed(*_a: Any, **_k: Any) -> Dict[str, Any]:
+                    seen.append(list(context.cancel_scopes))
+                    return {"status": "completed"}
+
+                with patch("motet.core.commands.builtin.workflow.get_motet_context", return_value=motet), \
+                        patch("motet.core.workflow.checkpoint.claim_workflow_run_for_resume"), \
+                        patch("motet.core.workflow.executor.WorkflowExecutor.resume_from_checkpoint",
+                              side_effect=resumed):
+                    assert resume_workflow.__wrapped__(data)["status"] == "completed"
+
+        run(SimpleNamespace(cancel_scopes=["task-9", "the-resume"]), "s1:9f2c")
+        run(SimpleNamespace(cancel_scopes=["task-9", "the-resume"]), None)
+        assert seen == [["task-9", "the-resume", "schedule:s1:9f2c"],  # the fire's, before the run goes on
+                        ["task-9", "the-resume"]]                      # a person's own run, as it was
+
+
 def _lock_mock() -> MagicMock:
     lock = MagicMock()
     lock.release_sync = MagicMock()
@@ -727,17 +921,7 @@ def _lock_mock() -> MagicMock:
 
 class TestClaimAndEpoch:
     def test_claim_increments_epoch_and_rejects_replay(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -746,33 +930,25 @@ class TestClaimAndEpoch:
             store_workflow_checkpoint(cp)
             claimed = claim_workflow_run_for_resume(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 expected_epoch=0,
+                task_id="task-resume",
             )
             assert claimed is not None
             assert claimed.resume_epoch == 1
             assert claimed.status == WorkflowRunStatus.RUNNING
+            assert claimed.task_id == "task-resume"  # the run's task is the resume's now (the run stream follows it)
             with pytest.raises(WorkflowResumeConflict):
                 claim_workflow_run_for_resume(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=cp.workflow_run_id,
                     expected_epoch=0,
                 )
 
     def test_wrong_epoch_rejected(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -782,23 +958,13 @@ class TestClaimAndEpoch:
             with pytest.raises(WorkflowResumeConflict, match="resume epoch"):
                 claim_workflow_run_for_resume(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=cp.workflow_run_id,
                     expected_epoch=0,
                 )
 
     def test_terminal_blocks_resume(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -808,7 +974,7 @@ class TestClaimAndEpoch:
             with pytest.raises(WorkflowResumeConflict, match="not awaiting resume"):
                 claim_workflow_run_for_resume(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=cp.workflow_run_id,
                 )
 
@@ -878,8 +1044,7 @@ class TestBoundedNesting:
         motet.metadata = {}
         motet.do = MagicMock()
         executor = WorkflowExecutor()
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync"), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             with pytest.raises(ValueError, match="nesting depth"):
                 executor.execute_workflow(parent, motet)
         assert motet.do.call_count == 0
@@ -910,17 +1075,7 @@ class TestBoundedNesting:
 
 class TestOperatorPauseCancel:
     def test_cancel_paused_run_immediate(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -929,7 +1084,7 @@ class TestOperatorPauseCancel:
             store_workflow_checkpoint(cp)
             result = request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 action="cancel",
                 principal_id="user-1",
@@ -938,7 +1093,7 @@ class TestOperatorPauseCancel:
             assert result["applied"] is True
             loaded = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
             )
             assert loaded is not None
@@ -946,49 +1101,29 @@ class TestOperatorPauseCancel:
             with pytest.raises(WorkflowResumeConflict):
                 claim_workflow_run_for_resume(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=cp.workflow_run_id,
                 )
 
     def test_cancel_terminal_conflicts(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             cp = _checkpoint(status=WorkflowRunStatus.COMPLETED)
             store_workflow_checkpoint(cp)
             with pytest.raises(WorkflowRunControlConflict, match="terminal"):
                 request_workflow_run_control(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=cp.workflow_run_id,
                     action="cancel",
                 )
 
     def test_pause_running_writes_signal(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             cp = _checkpoint(status=WorkflowRunStatus.RUNNING, pending_interactions=[])
             store_workflow_checkpoint(cp)
             result = request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 action="pause",
                 reason="ops",
@@ -996,7 +1131,7 @@ class TestOperatorPauseCancel:
             assert result["status"] == "pause_requested"
             signal = peek_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
             )
             assert signal is not None
@@ -1012,7 +1147,7 @@ class TestOperatorPauseCancel:
             if call_count["n"] == 1:
                 request_workflow_run_control(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=motet.metadata["workflow_run_id"],
                     action="cancel",
                 )
@@ -1041,20 +1176,7 @@ class TestOperatorPauseCancel:
         motet = _mock_motet()
         motet.metadata = {}
         motet.do = MagicMock(side_effect=fake_call)
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(
-                 f"{REDIS_MANAGER}.get_sync_redis_client",
-                 return_value=_memory_redis(stored),
-             ), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -1070,7 +1192,7 @@ class TestOperatorPauseCancel:
         def fake_call(impl, data=None, **kwargs):
             request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=motet.metadata["workflow_run_id"],
                 action="pause",
             )
@@ -1099,20 +1221,7 @@ class TestOperatorPauseCancel:
         motet = _mock_motet()
         motet.metadata = {}
         motet.do = MagicMock(side_effect=fake_call)
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(
-                 f"{REDIS_MANAGER}.get_sync_redis_client",
-                 return_value=_memory_redis(stored),
-             ), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -1125,7 +1234,7 @@ class TestOperatorPauseCancel:
         assert (
             peek_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=result["workflow_run_id"],
             )
             is None
@@ -1134,14 +1243,12 @@ class TestOperatorPauseCancel:
     def test_resume_operator_pause_continues(self) -> None:
         """Operator pause then kind=operator resume runs remaining Motet steps."""
         call_count = {"n": 0}
-        stored: Dict[str, Any] = {}
-
         def fake_call(impl, data=None, **kwargs):
             call_count["n"] += 1
             if call_count["n"] == 1:
                 request_workflow_run_control(
                     tenant_id="tenant-a",
-                    motet_id="default",
+                    project_id="default",
                     workflow_run_id=motet.metadata["workflow_run_id"],
                     action="pause",
                 )
@@ -1171,18 +1278,7 @@ class TestOperatorPauseCancel:
         motet.metadata = {}
         motet.do = MagicMock(side_effect=fake_call)
 
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(
-                 f"{REDIS_MANAGER}.get_sync_redis_client",
-                 return_value=_memory_redis(stored),
-             ), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -1194,13 +1290,13 @@ class TestOperatorPauseCancel:
             # Control signal must be gone after the executor honors pause.
             assert (
                 peek_workflow_run_control(
-                    tenant_id="tenant-a", motet_id="default", workflow_run_id=run_id
+                    tenant_id="tenant-a", project_id="default", workflow_run_id=run_id
                 )
                 is None
             )
             claimed = claim_workflow_run_for_resume(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=run_id,
             )
             assert claimed is not None
@@ -1218,17 +1314,7 @@ class TestOperatorPauseCancel:
         assert motet2.do.call_count == 1
 
     def test_cancel_cascades_to_child(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -1248,7 +1334,7 @@ class TestOperatorPauseCancel:
             store_workflow_checkpoint(parent)
             result = request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id="wfrun-parent",
                 action="cancel",
             )
@@ -1256,12 +1342,12 @@ class TestOperatorPauseCancel:
             assert result["child"]["status"] == "cancelled"
             loaded_child = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id="wfrun-child",
             )
             loaded_parent = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id="wfrun-parent",
             )
             assert loaded_child is not None
@@ -1270,17 +1356,7 @@ class TestOperatorPauseCancel:
             assert loaded_parent.status == WorkflowRunStatus.CANCELLED
 
     def test_cancel_cascades_to_parent_blocked_on_child(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()), \
+        with _stack(), \
              patch(
                  f"{REDIS_MANAGER}.acquire_distributed_lock_sync",
                  return_value=_lock_mock(),
@@ -1299,7 +1375,7 @@ class TestOperatorPauseCancel:
             store_workflow_checkpoint(parent)
             result = request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id="wfrun-leaf",
                 action="cancel",
             )
@@ -1307,51 +1383,38 @@ class TestOperatorPauseCancel:
             assert result["parent"]["status"] == "cancelled"
             loaded_parent = load_workflow_checkpoint(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id="wfrun-outer",
             )
             assert loaded_parent is not None
             assert loaded_parent.status == WorkflowRunStatus.CANCELLED
 
     def test_cancel_wins_over_prior_pause_signal(self) -> None:
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(
-                 f"{REDIS_MANAGER}.get_sync_redis_client",
-                 return_value=_memory_redis(stored),
-             ):
+        with _stack():
             cp = _checkpoint(status=WorkflowRunStatus.RUNNING, pending_interactions=[])
             store_workflow_checkpoint(cp)
             request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 action="pause",
             )
             request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 action="cancel",
             )
             # A later pause must not overwrite cancel.
             request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 action="pause",
             )
             signal = peek_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
             )
             assert signal is not None
@@ -1360,72 +1423,46 @@ class TestOperatorPauseCancel:
     def test_cancel_running_wakes_registered_waiters(self) -> None:
         from motet.core.distributed.task_control import cancel_wake_key
 
-        stored: Dict[str, Any] = {}
-        wake = _WakeRedis()
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-            wake.kv[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=wake):
+        with _stack() as redis:
             cp = _checkpoint(
                 status=WorkflowRunStatus.RUNNING,
                 pending_interactions=[],
                 task_id="task-wake",
             )
             store_workflow_checkpoint(cp)
-            register_workflow_control_waiter(
-                tenant_id="tenant-a",
-                motet_id="default",
-                workflow_run_id=cp.workflow_run_id,
-                waiter_id="transport-wf-1",
-            )
+            from motet.core.distributed.task_control import register_command_waiter
+
+            # A waiter parked on the run (its cancel scope), under the run's tenant.
+            register_command_waiter(cp.workflow_run_id, "transport-wf-1", tenant_id="tenant-a")
             result = request_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
                 action="cancel",
             )
             assert result["status"] == "cancel_requested"
-            assert is_workflow_cancelled(
+            assert peek_workflow_run_control(
                 tenant_id="tenant-a",
-                motet_id="default",
+                project_id="default",
                 workflow_run_id=cp.workflow_run_id,
-            )
-            assert wake.lists.get(cancel_wake_key("transport-wf-1"))
+            )["action"] == "cancel"
+            assert redis.lrange(cancel_wake_key("transport-wf-1", "tenant-a"), 0, -1)
 
     def test_by_task_index_lists_active_run(self) -> None:
-        stored: Dict[str, Any] = {}
-        wake = _WakeRedis()
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-            wake.kv[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=wake):
+        with _stack():
             cp = _checkpoint(
                 status=WorkflowRunStatus.RUNNING,
                 pending_interactions=[],
                 task_id="task-bridge-1",
             )
             store_workflow_checkpoint(cp)
-            listed = list_workflow_runs_for_task("task-bridge-1")
+            listed = list_workflow_runs_for_task("task-bridge-1", cp.tenant_id)
             assert len(listed) == 1
             assert listed[0]["workflow_run_id"] == cp.workflow_run_id
 
             cp.status = WorkflowRunStatus.COMPLETED
             store_workflow_checkpoint(cp)
-            assert list_workflow_runs_for_task("task-bridge-1") == []
+            assert list_workflow_runs_for_task("task-bridge-1", cp.tenant_id) == []
 
 
 class TestWorkflowRunControlCommand:
@@ -1433,17 +1470,7 @@ class TestWorkflowRunControlCommand:
         from motet.core.commands.builtin.workflow import workflow_run_control
         from motet.core.commands.command_data_classes import WorkflowRunControlData
 
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             cp = _checkpoint(status=WorkflowRunStatus.RUNNING, pending_interactions=[])
             store_workflow_checkpoint(cp)
             motet = _mock_motet()
@@ -1465,17 +1492,7 @@ class TestWorkflowRunControlCommand:
         from motet.core.commands.builtin.workflow import workflow_run_control
         from motet.core.commands.command_data_classes import WorkflowRunControlData
 
-        stored: Dict[str, Any] = {}
-
-        def fake_store(service: str, key: str, data: Any, format_type: str = "hash") -> None:
-            stored[key] = data
-
-        def fake_load(service: str, key: str, format_type: str = "hash") -> Any:
-            return stored.get(key)
-
-        with patch(f"{REDIS_MANAGER}.store_structured_data_sync", side_effect=fake_store), \
-             patch(f"{REDIS_MANAGER}.retrieve_structured_data_sync", side_effect=fake_load), \
-             patch(f"{REDIS_MANAGER}.get_sync_redis_client", return_value=MagicMock()):
+        with _stack():
             cp = _checkpoint()
             store_workflow_checkpoint(cp)
             motet = _mock_motet(principal_id="other-user")

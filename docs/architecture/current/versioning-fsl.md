@@ -18,7 +18,7 @@ Do not live-mirror `main` into a public FSL repository. Do not publish a new pub
 
 `0.x` means no compatibility guarantee. Do not use calendar versioning as the product version.
 
-Runtime and SDK share `X.Y.Z` until a compatibility matrix exists.
+Runtime and SDK share `X.Y.Z` until a compatibility matrix exists. A hosted bundle carries the SDK of the release that built its image (the Python SDK as a wheel in its packages, `@motet/sdk` in its `node_modules`), frozen there: a later release serves that version through the bundle protocol and never swaps its SDK ([bundles.md](./bundles.md), Bundle images).
 
 ## One version string
 
@@ -42,9 +42,13 @@ For each published **runtime** snapshot:
 - Record both in `PUBLIC_RELEASE.md` on the exported tree and date the matching `CHANGELOG.md` section
 - Tag the **exported** repository `vX.Y.Z`
 
-The SDK is Apache 2.0 from first publication. It has no FSL conversion clock.
+The SDK and the two client packages an outside app installs (`@motet/client`, `@motet/react`) are Apache 2.0 from first publication, and so is the sample app that uses them (`motet/interfaces/frontend/examples/app-on-motet/`). They have no FSL conversion clock.
 
 HEAD on the private repository has no conversion date.
+
+## Licensor
+
+Cantina Consulting, Inc. is the licensor of every license Motet is published under, and the party to a commercial agreement. Each license file's copyright notice names it; source headers and package author fields say "Motet Contributors", which the root `LICENSE` ties to the same licensor. A published version keeps the notice it shipped with.
 
 ## Three date systems
 

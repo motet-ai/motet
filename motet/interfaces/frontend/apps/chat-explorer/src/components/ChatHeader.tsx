@@ -5,56 +5,95 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-11-20
  *
  * Description:
  *     Top application header bar providing authentication controls and settings.
  *
  *     Features:
  *     - SSO Login button (when not authenticated)
- *     - User menu (JWT): Person icon + display name; dropdown with Motet Settings, Auth Settings, Logout.
+ *     - Scope switcher (ScopeSwitcher) beside the logo: the organization and,
+ *       with more than one active project, the project ("Acme › Default");
+ *       its menu switches project in place or reloads the tab in another
+ *       organization. Plain text with nothing to switch.
+ *     - User menu (JWT): Person icon + display name (the organization is
+ *       the scope switcher's); dropdown with signed-in identity, Lockbox,
+ *       Motet Settings, Auth Settings, Logout.
  *     - Service Account / API Key menu: Motet Settings, Auth Settings, and Logout (clears SA/API key).
  *     - Unauthenticated: Motet Settings + Auth Settings icon buttons.
+ *     - Support button (signed in, a conversation open): opens Send to
+ *       support, to share turns of this conversation with the
+ *       organization's admins.
  *     - Theme: Moon/sun icon button for one-click dark/light toggle (same pattern as manage app).
- *     - Agent and surface Selects in the header (surface list filtered by agent allow-list).
- *     - Settings popup: Watch events, Show errors, cost display toggles.
+ *     - Agent Select in the header. An agent shows by its display name; its
+ *       id (core.default) is the hover title, matches a search, and joins the
+ *       name only when two listed agents share it. With no agent chosen it
+ *       names the default agent, core.default ("Motet Agent"). Which
+ *       surface's chats the list shows is the conversation list's choice.
+ *     - Width is CSS (App.css): below 1280 px the user label
+ *       (``header-label``) gives way to its icon and the selects narrow; below 1024 px the logo
+ *       (``header-logo``) goes too, so the account menu stays on screen.
+ *       A narrow window (``narrow``) only tightens the padding and spacing.
+ *       Support is an icon always.
+ *     - Settings popup: Watch events, Show errors, Show other channels (the
+ *       conversation list's "Chats from" choice), cost display toggles.
+ *     - Lockbox (signed-in menu): opens the right rail on the Lockbox
+ *       view, the accounts and tokens agents use for the person. Files
+ *       and Memory are views of the
+ *       right rail too, not header buttons.
  *
  * Dependencies:
  *     - Ant Design: Button, Dropdown, Flex, Layout, Modal, Select, Space, Switch, Tooltip, Typography
- *     - @ant-design/icons: LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined
- *     - ../types: AuthState, CostDisplayPrefs
+ *     - @ant-design/icons: CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined
+ *     - @motet/ui-common: AuthState, identity labels, the person's organizations
+ *     - ./ScopeSwitcher: organization and project
+ *     - ../utils/costDisplay: CostDisplayPrefs, cost toggles
  *
  * Usage:
  *     <ChatHeader
  *       auth={auth}
  *       userDisplayName={userDisplayName}
- *       onSsoLogin={handleSsoLogin}
  *       // ... other props
  *     />
  *
  * Notes:
  *     - Chat model, thinking, and reasoning effort are chosen below the composer.
+ *     - Every icon control has an accessible name; the account button's name
+ *       starts with the visible identity ("Acme User · Acme, account menu").
  */
-import React, { useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Button, Dropdown, Flex, Layout, Modal, Select, Space, Switch, Tooltip, Typography } from "antd";
-import { LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined } from "@ant-design/icons";
-import { type AuthState, type CostDisplayPrefs } from "../types";
-import { COST_DISPLAY_TOGGLES } from "../utils/costDisplay";
+import { CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined } from "@ant-design/icons";
+import {
+  formatSignedInAs,
+  formatUserIdentity,
+  useOwnOrganizations,
+  type AuthState,
+  type ProjectOption,
+} from "@motet/ui-common";
+import { COST_DISPLAY_TOGGLES, type CostDisplayPrefs } from "../utils/costDisplay";
+import { ScopeSwitcher } from "./ScopeSwitcher";
 
 const { Header } = Layout;
+
+// The agent a turn runs with when none is chosen.
+const DEFAULT_AGENT_ID = "core.default";
 const { Text } = Typography;
 
 type AgentInfo = {
   qualified_id: string;
   display_name?: string;
-  allowed_surface_ids?: string[] | null;
   selectable?: boolean;
 };
 
-type SurfaceInfo = {
-  id: string;
-  display_name?: string;
-};
+/** An agent select option; ``title`` is the agent's qualified id. */
+type AgentOption = { value: string; label: string; title: string };
+
+function agentOptionMatches(input: string, option?: AgentOption): boolean {
+  const q = input.trim().toLowerCase();
+  if (!q || !option) return true;
+  return option.label.toLowerCase().includes(q) || option.value.toLowerCase().includes(q);
+}
 
 /**
  * Props for the ChatHeader component.
@@ -66,8 +105,10 @@ interface ChatHeaderProps {
   auth: AuthState;
   /** User's display name from identity endpoint (null if not fetched) */
   userDisplayName: string | null;
-  /** Callback to initiate SSO login popup */
-  onSsoLogin: () => void;
+  /** Organization display name from identity (null if not fetched) */
+  userOrganizationName?: string | null;
+  /** Tenant id from identity (null if not fetched) */
+  userTenantId?: string | null;
   /** Callback to log out (clears JWT / IdP session) */
   onLogout: () => void;
   /** Callback to clear service account token and/or API key */
@@ -86,23 +127,35 @@ interface ChatHeaderProps {
   showErrors: boolean;
   /** Callback to toggle error visibility */
   setShowErrors: (checked: boolean) => void;
+  /** Whether the conversation list offers chats from other channels (surfaces) */
+  showSurfaces: boolean;
+  /** Callback to toggle the conversation list's surface choice */
+  setShowSurfaces: (checked: boolean) => void;
   /** Which priced cost lines to show */
   costDisplay: CostDisplayPrefs;
   /** Replace cost-display prefs */
   onCostDisplayChange: (next: CostDisplayPrefs) => void;
 
+  /** The organization's active projects for the scope switcher; it offers a project only with two or more. */
+  projects: ProjectOption[];
+  /** Project the requests work in */
+  selectedProjectId: string;
+  /** Callback when user selects a project */
+  onSelectProjectId: (projectId: string) => void;
+  /** Called when the scope switcher opens (re-reads the project list) */
+  onOpenScopeSwitcher?: () => void;
   /** Available agents from `/api/v1/agents` */
   availableAgents: AgentInfo[];
   /** Selected qualified agent ID (empty = backend default) */
   selectedAgentId: string;
   /** Callback when user selects an agent */
   onSelectAgentId: (agentId: string) => void;
-  /** Surfaces catalog from `/api/v1/surfaces` */
-  availableSurfaces: SurfaceInfo[];
-  /** Selected surface/channel id for conversation scope */
-  selectedSurfaceId: string;
-  /** Callback when user selects a surface */
-  onSelectSurfaceId: (surfaceId: string) => void;
+  /** Opens the rail's Lockbox view; omitted, the menu item is hidden (signed out). */
+  onOpenLockbox?: () => void;
+  /** Opens Send to support; omitted, the Support button is hidden (signed out or no conversation). */
+  onOpenSupport?: () => void;
+  /** A narrow window: tighter padding and spacing (labels and logo go by CSS) */
+  narrow?: boolean;
 }
 
 function SettingsSwitch({
@@ -117,7 +170,7 @@ function SettingsSwitch({
   return (
     <Flex justify="space-between" align="center">
       <Text>{label}</Text>
-      <Switch checked={checked} onChange={onChange} />
+      <Switch aria-label={label} checked={checked} onChange={onChange} />
     </Flex>
   );
 }
@@ -126,7 +179,8 @@ export function ChatHeader({
   token,
   auth,
   userDisplayName,
-  onSsoLogin,
+  userOrganizationName,
+  userTenantId,
   onLogout,
   onClearNonJwtAuth,
   onOpenAuthModal,
@@ -136,59 +190,45 @@ export function ChatHeader({
   setWatchEvents,
   showErrors,
   setShowErrors,
+  showSurfaces,
+  setShowSurfaces,
   costDisplay,
   onCostDisplayChange,
+  projects,
+  selectedProjectId,
+  onSelectProjectId,
+  onOpenScopeSwitcher,
+  onOpenLockbox,
+  onOpenSupport,
   availableAgents,
   selectedAgentId,
   onSelectAgentId,
-  availableSurfaces,
-  selectedSurfaceId,
-  onSelectSurfaceId,
+  narrow = false,
 }: ChatHeaderProps) {
+  // An agent shows by its display name; its id is the hover title, matches a search, and
+  // joins the name only when another listed agent has the same name.
   const agentOptions = useMemo(() => {
     const current = String(selectedAgentId || "").trim();
-    const options = (availableAgents || [])
-      .filter((a) => a.selectable !== false || a.qualified_id === current)
-      .map((a) => ({
-        value: String(a.qualified_id || ""),
-        label: a.display_name
-          ? `${a.display_name} (${a.qualified_id})`
-          : String(a.qualified_id || ""),
-      }));
+    const listed = (availableAgents || []).filter((a) => a.selectable !== false || a.qualified_id === current);
+    const nameCounts = new Map<string, number>();
+    for (const a of listed) {
+      const name = String(a.display_name || "").trim();
+      if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+    const options: AgentOption[] = listed.map((a) => {
+      const id = String(a.qualified_id || "");
+      const name = String(a.display_name || "").trim();
+      return {
+        value: id,
+        label: !name ? id : (nameCounts.get(name) ?? 0) > 1 ? `${name} (${id})` : name,
+        title: id,
+      };
+    });
     if (current && !options.some((o) => o.value === current)) {
-      options.unshift({ value: current, label: `${current} (current)` });
+      options.unshift({ value: current, label: `${current} (current)`, title: current });
     }
     return options;
   }, [availableAgents, selectedAgentId]);
-
-  const surfaceOptions = useMemo(() => {
-    const agentId = String(selectedAgentId || "").trim() || "core.default";
-    const agent =
-      (availableAgents || []).find((a) => a.qualified_id === agentId) ||
-      (availableAgents || []).find((a) => a.qualified_id === selectedAgentId);
-    const allowed = agent?.allowed_surface_ids;
-    const catalog = availableSurfaces || [];
-    const filtered =
-      allowed == null || allowed.length === 0
-        ? catalog
-        : catalog.filter((s) => allowed.includes(s.id));
-    const options = filtered.map((s) => {
-      const label = String(s.display_name || "").trim();
-      return {
-        value: s.id,
-        label: label && label !== s.id ? `${label} (${s.id})` : s.id,
-      };
-    });
-    // Keep current selection visible even if temporarily outside allow-list.
-    const current = String(selectedSurfaceId || "").trim() || "demo_chat";
-    if (current && !options.some((o) => o.value === current)) {
-      options.unshift({ value: current, label: `${current} (current)` });
-    }
-    if (options.length === 0) {
-      options.push({ value: "demo_chat", label: "demo_chat" });
-    }
-    return options;
-  }, [availableAgents, availableSurfaces, selectedAgentId, selectedSurfaceId]);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -212,7 +252,17 @@ export function ChatHeader({
     },
   ];
 
+  const organizations = useOwnOrganizations(auth.jwt);
   const userMenuItems = [
+    {
+      key: "identity",
+      disabled: true,
+      label: formatSignedInAs(userDisplayName, userOrganizationName, userTenantId),
+    },
+    { type: "divider" as const },
+    ...(onOpenLockbox
+      ? [{ key: "lockbox", icon: <LockOutlined />, label: "Lockbox", onClick: onOpenLockbox }]
+      : []),
     ...settingsMenuItems,
     { type: "divider" as const },
     {
@@ -237,6 +287,8 @@ export function ChatHeader({
   ];
 
   const nonJwtAuthLabel = hasServiceAccount ? "Service Account" : "API Key";
+  const identity = formatUserIdentity(userDisplayName, userOrganizationName, userTenantId);
+  const identityText = identity.organization ? `${identity.name} · ${identity.organization}` : identity.name;
 
   return (
     <Header
@@ -244,65 +296,80 @@ export function ChatHeader({
       style={{
         background: token.colorBgContainer,
         borderBottom: `1px solid ${token.colorBorder}`,
-        padding: "0 24px",
+        padding: narrow ? "0 8px" : "0 24px",
         height: 56,
         lineHeight: "56px",
       }}
     >
       <Flex justify="space-between" align="center" style={{ height: "100%" }}>
-        <img
-          src={`${import.meta.env.BASE_URL}images/Motet Identity Row - ${darkMode ? "KO" : "Black"}.svg`}
-          alt="Motet"
-          style={{ height: 24 }}
-        />
-        <Space size="middle" align="center">
+        <Flex align="center" gap={narrow ? 4 : 16} style={{ minWidth: 0 }}>
+          <img
+            src={`${import.meta.env.BASE_URL}images/Motet Identity Row - ${darkMode ? "KO" : "Black"}.svg`}
+            alt="Motet"
+            className="header-logo"
+            style={{ height: 24 }}
+          />
+          <ScopeSwitcher
+            organizationId={userTenantId}
+            organizationName={userOrganizationName}
+            organizations={organizations}
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={onSelectProjectId}
+            onOpen={onOpenScopeSwitcher}
+          />
+        </Flex>
+        <Space size={narrow ? 2 : "middle"} align="center">
           <Flex align="center" gap={8} className="header-scope-selects" style={{ height: 32 }}>
             <Select
               size="small"
               className="header-scope-select header-agent-select muted-until-hover-select"
               aria-label="Agent"
-              placeholder="Agent (default)"
-              allowClear
+              placeholder="Agent"
+              allowClear={Boolean(selectedAgentId) && selectedAgentId !== DEFAULT_AGENT_ID}
               showSearch
-              optionFilterProp="label"
+              filterOption={(input, option) => agentOptionMatches(input, option as AgentOption | undefined)}
               popupMatchSelectWidth={false}
               getPopupContainer={() => document.body}
-              value={selectedAgentId || undefined}
+              // No choice is the default agent: name it rather than show a placeholder.
+              value={selectedAgentId || (agentOptions.some((o) => o.value === DEFAULT_AGENT_ID) ? DEFAULT_AGENT_ID : undefined)}
               options={agentOptions}
               onChange={(v) => onSelectAgentId(String(v || ""))}
             />
-            <Text type="secondary">Surface</Text>
-            <Select
-              size="small"
-              className="header-scope-select header-surface-select muted-until-hover-select"
-              aria-label="Surface"
-              placeholder="Surface"
-              showSearch
-              optionFilterProp="label"
-              popupMatchSelectWidth={false}
-              getPopupContainer={() => document.body}
-              value={String(selectedSurfaceId || "").trim() || "demo_chat"}
-              options={surfaceOptions}
-              onChange={(v) => onSelectSurfaceId(String(v || "demo_chat"))}
-            />
           </Flex>
+          {onOpenSupport ? (
+            <Tooltip title="Send to support: share this conversation with your organization's admins">
+              <Button type="text" icon={<CustomerServiceOutlined />} onClick={onOpenSupport} aria-label="Send to support" />
+            </Tooltip>
+          ) : null}
           <Tooltip title={darkMode ? "Switch to light mode" : "Switch to dark mode"}>
             <Button
               type="text"
+              aria-label={darkMode ? "Switch to light mode" : "Switch to dark mode"}
               icon={darkMode ? <SunOutlined /> : <MoonOutlined />}
               onClick={() => setDarkMode(!darkMode)}
             />
           </Tooltip>
           {hasJwt && (
             <Dropdown menu={{ items: userMenuItems }} trigger={["click"]}>
-              <Button type="text" icon={<UserOutlined />}>
-                {userDisplayName || "User"}
+              <Button
+                type="text"
+                aria-label={`${identityText}, account menu`}
+                aria-haspopup="menu"
+                icon={<UserOutlined />}
+              >
+                <span className="header-label">{identity.name}</span>
               </Button>
             </Dropdown>
           )}
           {!hasJwt && hasNonJwtAuth && (
             <Dropdown menu={{ items: nonJwtMenuItems }} trigger={["click"]}>
-              <Button type="text" icon={<UserOutlined />}>
+              <Button
+                type="text"
+                aria-label={`${nonJwtAuthLabel}, account menu`}
+                aria-haspopup="menu"
+                icon={<UserOutlined />}
+              >
                 {nonJwtAuthLabel}
               </Button>
             </Dropdown>
@@ -310,10 +377,10 @@ export function ChatHeader({
           {!hasJwt && !hasNonJwtAuth && (
             <>
               <Tooltip title="Motet Settings">
-                <Button type="text" icon={<SlidersOutlined />} onClick={() => setSettingsOpen(true)} />
+                <Button type="text" aria-label="Motet Settings" icon={<SlidersOutlined />} onClick={() => setSettingsOpen(true)} />
               </Tooltip>
               <Tooltip title="Auth Settings">
-                <Button type="text" icon={<SettingOutlined />} onClick={onOpenAuthModal} />
+                <Button type="text" aria-label="Auth Settings" icon={<SettingOutlined />} onClick={onOpenAuthModal} />
               </Tooltip>
             </>
           )}
@@ -328,6 +395,7 @@ export function ChatHeader({
             <Space orientation="vertical" style={{ width: "100%" }} size="middle">
               <SettingsSwitch label="Watch events" checked={watchEvents} onChange={setWatchEvents} />
               <SettingsSwitch label="Show errors" checked={showErrors} onChange={setShowErrors} />
+              <SettingsSwitch label="Show other channels" checked={showSurfaces} onChange={setShowSurfaces} />
               {COST_DISPLAY_TOGGLES.map(({ key, label }) => (
                 <SettingsSwitch
                   key={key}

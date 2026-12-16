@@ -3,6 +3,19 @@
 These default terms apply to private invite-only access to Motet evaluation repositories,
 including `motet-eval`, unless a separate signed agreement says otherwise.
 
+These terms are between you and Cantina Consulting, Inc., a Massachusetts corporation and
+the licensor of Motet. "Motet", where these terms name a party, means
+Cantina Consulting, Inc.
+
+## Public Documentation
+
+The documentation under `docs/developer_onboarding/`, `docs/images/` and
+`docs/architecture/current/` is published at https://docs.motet.dev under the Creative
+Commons Attribution 4.0 International license (CC BY 4.0). Those files are not
+confidential, and the Confidentiality, No Redistribution and No AI/ML Training Or Model
+Distillation sections below do not apply to them. Everything else in the repository stays
+under these terms.
+
 ## Evaluation Use Only
 
 Access is provided only to evaluate Motet for a potential commercial relationship,

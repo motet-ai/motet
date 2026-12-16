@@ -9,7 +9,7 @@ import pytest
 from motet.interfaces.http import create_app
 from motet.core.workers import global_bus
 
-pytestmark = [pytest.mark.integration, pytest.mark.requires_external]
+pytestmark = [pytest.mark.integration, pytest.mark.requires_external, pytest.mark.usefixtures("catalog_test_tenants")]
 
 
 def test_events_stats_endpoint():

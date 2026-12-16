@@ -5,29 +5,53 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-15
 
 Description:
     Helpers for replaying canonical conversation_transcript memories into
     Message lists: get_conversation_history_from_transcripts (used by prepare_context
-    and conversation_get), merge_conversation_history (dedupe merge for prepare_context),
+    and conversation_get), get_conversation_turns_between (a range of turns by
+    sequence, for the earlier-turns summary), get_conversation_page (a page of
+    turns below a cursor, newest page first, for conversation_get), all rendered by
+    render_transcript_rows, merge_conversation_history (the stored history and the request's new turn, for prepare_context),
     and message_to_history_item (API history item shape for conversation_get).
-    Display-only ``thinking_text``, ``tool_summaries``, ``media``, ``cost_usd``,
-    and ``spawn_children`` on a transcript row are copied onto the last
-    assistant message metadata for GET. Rail steps come from that row's stored
+    Display-only ``thinking_text``, ``thinking_ms``, ``model_calls``, ``tool_summaries``, ``media``,
+    ``citations``, ``cost_usd``, ``history_sent`` and ``spawn_children`` on a transcript row
+    (``DISPLAY_METADATA_KEYS``) are copied onto the last assistant message
+    metadata for GET. Rail steps come from that row's stored
     ``tool_summaries`` (empty means this agent ran no tools). ``media`` is the
     same artifact-backed list the live end event already carries.
-    prepare_context strips these so the next model turn does not see them as
+    prepare_context strips these (``without_display_metadata``) so the next model turn does not see them as
     content or extra tool messages. Parent conversation GET skips ``core.subagent`` transcript
     rows (spawn-child briefs/replies). Isolated-child GET keeps those rows.
     Parentage comes from the lineage index, not the conversation id string.
+    message_to_history_item returns only user and assistant messages: system
+    prompts and skill text, and tool results (raw tool output, error text,
+    internal meta), never reach a client. A turn's tools show as the
+    assistant item's ``tool_summaries``. The model's context is rendered
+    from the same transcript rows by prepare_context, not from these items,
+    so it keeps the tool messages.
+
+    load_root_turn_tail reads, once per turn, the metadata the newest root
+    turn stored on its assistant message (the pending-action marker, the
+    active skill ids).
 
     Before rendering, offloaded tool-call arguments are hydrated from
     ArtifactStore so provider replay receives unmodified valid JSON.
 
+    Read failures: a store error (an arguments artifact that does not open,
+    Valkey or S3 unreachable) raises and fails the read, which can be retried.
+    One stored turn that does not decode is logged at warning
+    (``transcript_replay_turn_unreadable``, with its memory id) and replayed
+    as a short assistant placeholder (``UNREADABLE_TURN_TEXT``, metadata
+    ``unreadable_turn``), so one bad row neither vanishes silently nor makes
+    the conversation unusable.
+
     Ordering: transcripts are sorted by metadata.sequence (atomic per-conversation
     counter from transcript_storage); Redis is required so sequences are always
-    available. Rows without a sequence sort to position 0. User messages
+    available. A row without a valid sequence is skipped and logged. Each
+    rendered message carries its turn's sequence in ``TURN_SEQUENCE_KEY``,
+    from which prepare_context counts the turns left out. User messages
     are deduplicated only when identical duplicates are adjacent, so parallel
     agent turns don't produce repeated bubbles while preserving legitimate
     same-content user turns across time.
@@ -38,10 +62,12 @@ Description:
     messages glued during that reorder so providers never see orphan role=tool
     turns (Chat Completions / DeepSeek / Moonshot).
 
-    Merge dedupe (issue #138): assistant keys include agent_id so multi-agent
-    transcripts stay distinct. A missing agent_id on the *incoming* (current)
-    side is treated as a wildcard so client-echoed turns that cannot round-trip
-    provenance still collapse against the stored copy.
+    Merge: with stored turns, prepare_context's history is the stored
+    history, then the request's system messages and its new turn (from
+    after the last assistant message before its last user message, so a
+    trailing assistant prefill stays). A client's copy of earlier turns is dropped by
+    position, never matched by text, so a repeated message keeps its earlier
+    copy and the history's start, and the provider's cached prefix, stay put.
 
 Dependencies:
     -.transcript_codec: deserialize_transcript_items
@@ -61,9 +87,9 @@ Usage:
 
 from __future__ import annotations
 
-import json
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 import structlog
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple
 
 logger = structlog.get_logger(__name__)
 
@@ -71,6 +97,31 @@ if TYPE_CHECKING:
     from ..types import Message
 else:
     Message = Any
+
+# The roles conversation GET returns to a client.
+HISTORY_ROLES = frozenset({"user", "assistant"})
+
+
+# A stored turn that cannot be decoded (a bad item, a field of the wrong
+# type). Store and decrypt errors (RecordUnreadable, connection errors) are
+# not in this tuple: they raise.
+_TURN_DECODE_ERRORS = (TypeError, ValueError, KeyError, AttributeError)
+
+UNREADABLE_TURN_TEXT = "[One earlier turn could not be read.]"
+
+
+def _unreadable_turn(created_at: Any, memory_id: Any, error: BaseException) -> Tuple[Any, "Message", bool]:
+    """Log one stored turn that does not decode and return the short placeholder replayed in its place."""
+    from ..types import Message as _Message
+
+    logger.warning(
+        "transcript_replay_turn_unreadable",
+        memory_id=memory_id,
+        error=str(error),
+        error_type=type(error).__name__,
+    )
+    placeholder = _Message(role="assistant", content=UNREADABLE_TURN_TEXT, metadata={"unreadable_turn": True})
+    return (created_at, placeholder, False)
 
 
 def _display_thinking_text(msg: Any) -> str:
@@ -82,87 +133,18 @@ def _display_thinking_text(msg: Any) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
-def _stamp_thinking_on_assistant(msgs: List[Any], thinking_text: str) -> None:
-    """Attach display thinking to the last assistant message of one transcript row."""
-    if not thinking_text:
+def _stamp_thinking_on_assistant(msgs: List[Any], thinking_text: str, thinking_ms: Any = None) -> None:
+    """Attach display thinking (and how long it took) to the last assistant message of one transcript row."""
+    from motet.core.conversations.transcript_storage import display_thinking_fields
+
+    fields = display_thinking_fields(thinking_text, thinking_ms)
+    if not fields:
         return
     for msg in reversed(msgs):
         if getattr(msg, "role", None) != "assistant":
             continue
-        meta = dict(getattr(msg, "metadata", None) or {})
-        meta["thinking_text"] = thinking_text
-        msg.metadata = meta
+        msg.metadata = {**(getattr(msg, "metadata", None) or {}), **fields}
         return
-
-
-_TOOL_SUMMARY_PREVIEW_MAX = 160
-
-
-def _preview_from_tool_output(output: Any) -> Optional[str]:
-    """One-line preview from a stored tool result. No argument blobs."""
-    if isinstance(output, dict):
-        raw = output.get("preview")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
-        err = output.get("error")
-        if isinstance(err, str) and err.strip():
-            return err.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
-        return None
-    if isinstance(output, str) and output.strip():
-        return output.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
-    return None
-
-
-def project_tool_summaries_from_items(items: List[Any]) -> List[Dict[str, str]]:
-    """Short tool rows from stored ToolCallRequest / ToolCallResult items."""
-    from motet.core.types import ToolCallRequest, ToolCallResult
-
-    out: List[Dict[str, str]] = []
-    pending_names: Dict[str, str] = {}
-    for item in items or []:
-        if isinstance(item, ToolCallRequest):
-            pending_names[str(item.call_id)] = _display_name_from_tool_call_request(item)
-            continue
-        if not isinstance(item, ToolCallResult):
-            continue
-        name = str(item.tool_name or "").strip() or pending_names.get(str(item.call_id), "")
-        if name == "core.tool_call":
-            name = pending_names.get(str(item.call_id), name)
-        if not name:
-            continue
-        status = "error" if item.is_error else "success"
-        row: Dict[str, str] = {"tool_name": name, "status": status}
-        preview = None
-        if item.is_error:
-            preview = (item.error_message or "").strip()[:_TOOL_SUMMARY_PREVIEW_MAX] or None
-        if not preview:
-            preview = _preview_from_tool_output(item.output)
-        if preview:
-            row["preview"] = preview
-        out.append(row)
-    return out
-
-
-def _display_name_from_tool_call_request(item: Any) -> str:
-    """Prefer the tool ``core.tool_call`` dispatched, not the dispatcher name."""
-    outer = str(getattr(item, "tool_name", None) or "").strip()
-    if outer != "core.tool_call":
-        return outer
-    raw_args = getattr(item, "arguments", None)
-    if not isinstance(raw_args, dict):
-        raw_json = getattr(item, "arguments_json", None)
-        if isinstance(raw_json, str) and raw_json.strip():
-            try:
-                parsed = json.loads(raw_json)
-            except json.JSONDecodeError:
-                parsed = None
-            raw_args = parsed if isinstance(parsed, dict) else {}
-        else:
-            raw_args = {}
-    inner = raw_args.get("tool_name")
-    if isinstance(inner, str) and inner.strip():
-        return inner.strip()
-    return outer
 
 
 def _coerce_row_tool_summaries(value: Any) -> List[Dict[str, Any]]:
@@ -185,15 +167,34 @@ def _stamp_tool_summaries_on_assistant(msgs: List[Any], summaries: List[Dict[str
         return
 
 
-def _stamp_media_on_assistant(msgs: List[Any], media: List[Dict[str, Any]]) -> None:
-    """Attach display media parts to the last assistant of one transcript row."""
-    if not media:
+#: The metadata key on each history message holding its turn's ``metadata.sequence`` (the turn's number in its
+#: conversation); ``core.prepare_context`` counts the turns left out from it.
+TURN_SEQUENCE_KEY = "turn_sequence"
+
+#: Conversation-reload fields a transcript row puts on its assistant message's metadata.
+#: They are for clients; prepare_context strips them before the model sees the history.
+DISPLAY_METADATA_KEYS = (
+    "thinking_text", "thinking_ms", "model_calls", "tool_summaries", "media", "citations", "cost_usd",
+    "history_sent", "spawn_children",
+)
+
+
+def without_display_metadata(metadata: Any) -> Dict[str, Any]:
+    """A copy of message metadata without the conversation-reload fields."""
+    if not isinstance(metadata, dict):
+        return {}
+    return {key: value for key, value in metadata.items() if key not in DISPLAY_METADATA_KEYS}
+
+
+def _stamp_list_on_assistant(msgs: List[Any], key: str, values: List[Dict[str, Any]]) -> None:
+    """Attach a display list (model calls, media, citations) to the last assistant of one transcript row."""
+    if not values:
         return
     for msg in reversed(msgs):
         if getattr(msg, "role", None) != "assistant":
             continue
         meta = dict(getattr(msg, "metadata", None) or {})
-        meta["media"] = media
+        meta[key] = values
         msg.metadata = meta
         return
 
@@ -210,6 +211,22 @@ def _stamp_cost_on_assistant(msgs: List[Any], cost_usd: Optional[float]) -> None
             continue
         meta = dict(getattr(msg, "metadata", None) or {})
         meta["cost_usd"] = amount
+        msg.metadata = meta
+        return
+
+
+def _stamp_history_sent_on_assistant(msgs: List[Any], history_sent: Any) -> None:
+    """Attach the turn's history-sent record to the last assistant of one transcript row."""
+    from motet.core.conversations.history_sent import coerce_history_sent
+
+    record = coerce_history_sent(history_sent)
+    if record is None:
+        return
+    for msg in reversed(msgs):
+        if getattr(msg, "role", None) != "assistant":
+            continue
+        meta = dict(getattr(msg, "metadata", None) or {})
+        meta["history_sent"] = record
         msg.metadata = meta
         return
 
@@ -259,8 +276,8 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
     while i < n:
         role = getattr(out[i][1], "role", None)
         if role == "assistant" and not result:
-            # Legacy edge case: assistant-only sub-agent rows can precede the
-            # first user row. Attach them to that upcoming user turn.
+            # Assistant-only sub-agent rows can precede the first user row
+            # (their sequence is reserved first): attach them to that turn.
             pending_pre_user_assistants.append(out[i])
             i += 1
             continue
@@ -309,29 +326,54 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
     return result
 
 
+def _rows_by_sequence(rows: List[Any]) -> List[Any]:
+    """Transcript rows in ``metadata.sequence`` order; a row without a valid sequence is skipped and logged."""
+    sequenced = []
+    for row in rows:
+        seq: Any = (getattr(row, "metadata", {}) or {}).get("sequence")
+        try:
+            sequenced.append((int(seq), row))
+        except (TypeError, ValueError):
+            logger.warning("transcript_replay_row_without_sequence", memory_id=getattr(row, "id", None), sequence=seq)
+    return [row for _seq, row in sorted(sequenced, key=lambda pair: pair[0])]
+
+
+def _rows_from_block_start(rows: List[Any], turns: int, block: int) -> List[Any]:
+    """Rows (in sequence order) from a start that moves in blocks: the newest ``turns`` and fewer than ``block`` more.
+
+    The start is the newest sequence less ``turns`` - 1, rounded down to a
+    multiple of ``block``, so it stays the same for ``block`` turns in a row.
+    """
+    if not rows:
+        return rows
+    sequences = [int((getattr(row, "metadata", {}) or {})["sequence"]) for row in rows]
+    start = max(0, (sequences[-1] - turns + 1) // block * block)
+    return [row for row, seq in zip(rows, sequences) if seq >= start]
+
+
 def get_conversation_history_from_transcripts(
     motet: Any,
     conversation_id: str,
     *,
     limit: int = 250,
+    block_start_turns: Optional[int] = None,
 ) -> List[Tuple[Any, "Message"]]:
     """
     Recall and render canonical conversation_transcript memories to (created_at, Message) list.
 
     Each stored memory holds only this turn's delta (new user + tool calls + assistant);
-    the first memory includes system + first user + first assistant. Messages are
-    concatenated in order to form a single linear history.
+    system messages are never stored. Messages are concatenated in order to form
+    a single linear history.
 
     Returns chronological list of (created_at, message) where created_at is the
     transcript memory's created_at (same for all messages from that turn). Callers
     can use messages only (prepare_context) or format created_at for API (conversation_get).
-    """
-    from .transcript_codec import deserialize_transcript_items
-    from .transcript_rendering import render_transcript_items_to_messages
-    from ..tools.arguments_offload import hydrate_transcript_tool_arguments
 
-    # Internal shape: (created_at, message, root_assistant_candidate)
-    out: List[Tuple[Any, Message, bool]] = []
+    ``limit`` counts turns (transcript rows). With ``block_start_turns`` the
+    rows start where ``_rows_from_block_start`` puts it: at least that many
+    of the newest turns, from a start that moves in blocks of
+    ``HISTORY_START_BLOCK`` (``limit`` must reach the block's end).
+    """
     if not motet or not getattr(motet, "memory", None) or not hasattr(motet.memory, "recall_conversation"):
         return []
 
@@ -343,18 +385,99 @@ def get_conversation_history_from_transcripts(
     if not memories:
         return []
 
-    def _sequence_key(m: Any) -> int:
-        md = getattr(m, "metadata", {}) or {}
-        seq = md.get("sequence")
-        if seq is None:
-            return 0
-        try:
-            return int(seq)
-        except (TypeError, ValueError):
-            logger.warning("transcript_replay_invalid_sequence", sequence=seq)
-            return 0
+    memories = _rows_by_sequence(memories)
+    if block_start_turns:
+        memories = _rows_from_block_start(memories, block_start_turns, HISTORY_START_BLOCK)
+    return render_transcript_rows(motet, conversation_id, memories)
 
-    memories = sorted(memories, key=_sequence_key)
+
+def get_conversation_turns_between(motet: Any, conversation_id: str, first: int,
+                                   last: int) -> List[Tuple[Any, "Message"]]:
+    """The conversation's turns ``first`` to ``last`` (by sequence) rendered as the history renders them.
+
+    One read of the turns index's range (``conversation_turns_between``);
+    empty when the context has no memory or the range is empty.
+    """
+    memory = getattr(motet, "memory", None) if motet else None
+    if memory is None or last < first:
+        return []
+    rows = memory.conversation_turns_between(conversation_id=conversation_id, first=first, last=last,
+                                             motet_context=motet)
+    return render_transcript_rows(motet, conversation_id, _rows_by_sequence(list(rows or [])))
+
+
+#: Turns on a page of a conversation when the caller names none, and the most one page holds.
+DEFAULT_PAGE_TURNS = 50
+MAX_PAGE_TURNS = 200
+#: Rows read at a time when a page's edge falls on a sub-agent's row and reads back to its turn's own row.
+_PAGE_EDGE_TURNS = 10
+
+
+def parse_page_cursor(cursor: Optional[str]) -> Optional[int]:
+    """The sequence a page cursor names (the page holds turns below it), or None for the newest page.
+
+    Raises ``ValueError`` for a cursor no page returned.
+    """
+    if cursor is None or str(cursor).strip() == "":
+        return None
+    text = str(cursor).strip()
+    if not text.isdigit():
+        raise ValueError(f"Not a conversation page cursor: {text[:40]!r}")
+    return int(text)
+
+
+def get_conversation_page(motet: Any, conversation_id: str, *, cursor: Optional[str] = None,
+                          page_turns: int = DEFAULT_PAGE_TURNS) -> Tuple[List[Tuple[Any, "Message"]], Optional[str]]:
+    """A page of the conversation's turns, rendered, and the cursor of the page before it (None at its start).
+
+    The newest page when ``cursor`` is None; otherwise the ``page_turns``
+    turns before the turn the cursor names. One reverse range read of the
+    turns index. The cursor is the oldest turn's sequence on the page.
+    A page does not start on a sub-agent's row (``root_turn`` false: a
+    panel agent's reply, stored as a row of its own after the turn's row):
+    it reads back to the turn's own row, so a turn is never split between
+    two pages. A page can show fewer turns than it read: spawn-child rows
+    are left out of a parent conversation, as in every read.
+    """
+    memory = getattr(motet, "memory", None) if motet else None
+    if memory is None:
+        return [], None
+    before = parse_page_cursor(cursor)
+    count = max(1, min(int(page_turns), MAX_PAGE_TURNS))
+
+    def read(before_sequence: Optional[int], turns: int) -> Tuple[List[Any], bool]:
+        rows, more = memory.conversation_turns_page(conversation_id=conversation_id, before=before_sequence,
+                                                    count=turns, motet_context=motet)
+        return _rows_by_sequence(list(rows or [])), more
+
+    def sub_agent_row(row: Any) -> bool:
+        return (getattr(row, "metadata", {}) or {}).get("root_turn") is False
+
+    rows, more = read(before, count)
+    while more and rows and sub_agent_row(rows[0]):
+        older, older_more = read(int((getattr(rows[0], "metadata", {}) or {})["sequence"]), _PAGE_EDGE_TURNS)
+        if not older:
+            break
+        start = len(older) - 1
+        while start > 0 and sub_agent_row(older[start]):
+            start -= 1
+        rows = older[start:] + rows
+        more = older_more or start > 0
+    next_cursor = None
+    if more and rows:
+        next_cursor = str(int((getattr(rows[0], "metadata", {}) or {})["sequence"]))
+    return render_transcript_rows(motet, conversation_id, rows), next_cursor
+
+
+def render_transcript_rows(motet: Any, conversation_id: str, memories: List[Any]) -> List[Tuple[Any, "Message"]]:
+    """Transcript rows (in sequence order) rendered to ``(created_at, Message)``, in the order a model replays them."""
+    from .transcript_codec import deserialize_transcript_items
+    from .transcript_rendering import render_transcript_items_to_messages
+    from ..tools.arguments_offload import hydrate_transcript_tool_arguments
+
+    out: List[Tuple[Any, Message, bool]] = []
+    if not memories:
+        return []
     provider_name = "openai"
     if getattr(motet, "stack", None) and getattr(motet.stack, "config", None):
         provider_name = getattr(motet.stack.config, "model_provider", None) or provider_name
@@ -366,19 +489,16 @@ def get_conversation_history_from_transcripts(
 
     viewing_isolated_child = is_child_conversation_id(
         conversation_id,
-        tenant_id=str(getattr(motet, "tenant_id", None) or "").strip() or None,
+        tenant_id=normalize_tenant_id(getattr(motet, "tenant_id", None)) or None,
     )
 
     def _fetch_tool_arguments(artifact_id: str) -> Any:
         if artifact_store is None or not hasattr(artifact_store, "get"):
             return None
-        return artifact_store.get(
-            artifact_id,
-            tenant_id=getattr(motet, "tenant_id", None),
-            principal_id=getattr(motet, "principal_id", None),
-            motet_id=getattr(motet, "motet_id", None),
-        )
+        # The context's store is already bound to this tenant, principal and project.
+        return artifact_store.get(artifact_id)
 
+    unreadable_turns = 0
     for m in memories:
         created_at = getattr(m, "created_at", None)
         md = getattr(m, "metadata", {}) or {}
@@ -390,12 +510,22 @@ def get_conversation_history_from_transcripts(
             and str(md.get("agent_id") or "").strip() == CORE_SUBAGENT_ID
         ):
             continue
+        memory_id = getattr(m, "id", None)
         try:
             items = deserialize_transcript_items(raw_items)
-            items = hydrate_transcript_tool_arguments(
-                items,
-                fetch_arguments=_fetch_tool_arguments,
-            )
+        except _TURN_DECODE_ERRORS as e:
+            unreadable_turns += 1
+            out.append(_unreadable_turn(created_at, memory_id, e))
+            continue
+        # A store error (an arguments artifact that does not open, Valkey or
+        # S3 unreachable) raises here and fails this read, which can be
+        # retried; it is never read as a turn that is not there.
+        items = hydrate_transcript_tool_arguments(
+            items,
+            fetch_arguments=_fetch_tool_arguments,
+        )
+        turn_out: List[Tuple[Any, Message, bool]] = []
+        try:
             turn_aid = md.get("agent_id")
             turn_aid_str = str(turn_aid).strip() if turn_aid else None
             root_agent_id = str(md.get("root_agent_id") or "").strip()
@@ -407,21 +537,30 @@ def get_conversation_history_from_transcripts(
                 turn_agent_id=turn_aid_str or None,
             )
             row_thinking = str(md.get("thinking_text") or "").strip()
-            _stamp_thinking_on_assistant(msgs, row_thinking)
+            _stamp_thinking_on_assistant(msgs, row_thinking, md.get("thinking_ms"))
             row_summaries = (
                 _coerce_row_tool_summaries(md.get("tool_summaries"))
                 if "tool_summaries" in md
                 else []
             )
             _stamp_tool_summaries_on_assistant(msgs, row_summaries)
-            from motet.core.conversations.transcript_storage import coerce_display_media
+            from motet.core.conversations.transcript_storage import (
+                coerce_display_citations,
+                coerce_display_media,
+                coerce_model_calls,
+            )
 
-            _stamp_media_on_assistant(msgs, coerce_display_media(md.get("media")))
+            _stamp_list_on_assistant(msgs, "model_calls", coerce_model_calls(md.get("model_calls")))
+            _stamp_list_on_assistant(msgs, "media", coerce_display_media(md.get("media")))
+            _stamp_list_on_assistant(msgs, "citations", coerce_display_citations(md.get("citations")))
             _stamp_cost_on_assistant(msgs, md.get("cost_usd"))
+            _stamp_history_sent_on_assistant(msgs, md.get("history_sent"))
             from motet.core.conversations.transcript_storage import coerce_spawn_children
 
             _stamp_spawn_children_on_assistant(msgs, coerce_spawn_children(md.get("spawn_children")))
+            turn_sequence = int(md["sequence"])
             for msg in msgs:
+                msg.metadata = {**(getattr(msg, "metadata", None) or {}), TURN_SEQUENCE_KEY: turn_sequence}
                 role = getattr(msg, "role", None)
                 msg_agent_id = str(getattr(msg, "agent_id", "") or "").strip()
                 if not msg_agent_id:
@@ -437,110 +576,64 @@ def get_conversation_history_from_transcripts(
                     )
                 else:
                     root_assistant_candidate = bool(role == "assistant" and bool(root_turn_raw))
-                out.append((created_at, msg, root_assistant_candidate))
-        except Exception as e:
-            logger.debug("transcript_replay_entry_skipped", error=str(e))
+                turn_out.append((created_at, msg, root_assistant_candidate))
+        except _TURN_DECODE_ERRORS as e:
+            unreadable_turns += 1
+            out.append(_unreadable_turn(created_at, memory_id, e))
             continue
+        out.extend(turn_out)
 
+    if unreadable_turns:
+        logger.warning(
+            "transcript_replay_unreadable_turns",
+            conversation_id=conversation_id,
+            unreadable_turns=unreadable_turns,
+        )
     out = _order_turn_messages(out)
     return [(created_at, msg) for created_at, msg, _ in out]
-
-
-def _normalize_agent_id(msg: Any) -> Any:
-    """Return agent_id for keying; empty string is treated as missing (None)."""
-    aid = getattr(msg, "agent_id", None)
-    if aid is None:
-        return None
-    if isinstance(aid, str) and not aid.strip():
-        return None
-    return aid
-
-
-def _make_message_key(msg: Any) -> Tuple[Any, ...]:
-    """Create a stable key for message deduplication (role, content, name, tool_calls/tool_call_id)."""
-    from motet.core.models.adapters.tool_call_codec import tool_calls_from_message
-
-    tool_calls = tool_calls_from_message(msg)
-    tool_call_id = getattr(msg, "tool_call_id", None)
-    if getattr(msg, "role", None) == "assistant" and tool_calls:
-        tool_calls_repr = tuple((tc.call_id, tc.tool_name) for tc in tool_calls)
-        return (
-            getattr(msg, "role", None),
-            getattr(msg, "content", None),
-            getattr(msg, "name", None),
-            tool_calls_repr,
-            _normalize_agent_id(msg),
-        )
-    if getattr(msg, "role", None) == "tool" and tool_call_id:
-        return (getattr(msg, "role", None), getattr(msg, "content", None), getattr(msg, "name", None), tool_call_id)
-    if getattr(msg, "role", None) == "assistant":
-        return (
-            getattr(msg, "role", None),
-            getattr(msg, "content", None),
-            getattr(msg, "name", None),
-            _normalize_agent_id(msg),
-        )
-    return (getattr(msg, "role", None), getattr(msg, "content", None), getattr(msg, "name", None))
-
-
-def _message_keys_match(hist_key: Tuple[Any, ...], current_key: Tuple[Any, ...]) -> bool:
-    """True if hist_key matches current_key for merge dedupe.
-
-    Exact match always wins. For assistant keys, a missing ``agent_id`` on the
-    *current* (incoming) side is a wildcard: clients that echo history without
-    provenance still dedupe against the stored transcript copy, while two
-    stored assistants that both carry distinct agent_ids remain distinct.
-    """
-    if hist_key == current_key:
-        return True
-    if (
-        hist_key
-        and current_key
-        and hist_key[0] == "assistant"
-        and current_key[0] == "assistant"
-        and len(hist_key) == len(current_key)
-        and current_key[-1] is None
-        and hist_key[:-1] == current_key[:-1]
-    ):
-        return True
-    return False
 
 
 def merge_conversation_history(
     current_messages: List[Any],
     history_messages: List[Any],
 ) -> List[Any]:
-    """
-    Prepend history_messages to current_messages, skipping any history message that
-    is already present in current_messages (by role, content, name, tool_calls/tool_call_id,
-    and agent_id for assistant turns).
+    """The stored history, then the request's system messages and its new turn.
 
-    Used by prepare_context to merge replayed transcript history with the current turn.
-    Incoming assistant messages with no agent_id match a stored copy with the same
-    role/content/name (and tool_calls) regardless of stored agent_id; each incoming
-    key is consumed once so multi-agent same-content turns are not over-collapsed.
+    Used by prepare_context. When the conversation has stored turns they are
+    its history, whole and in order. From the request it keeps every system
+    message (system messages are never stored) and its new turn: the
+    messages after the last assistant message that comes before its last
+    user message. A request that ends with an assistant message (a reply the
+    client started, "prefill") keeps it after its user message. The
+    request's earlier user, assistant and tool messages are a client's copy
+    of turns already stored (an OpenAI-compatible client sends the whole
+    conversation each time) and are dropped; nothing is matched by text, so
+    a message the person repeats keeps its earlier copy and the history's
+    start stays the same from turn to turn. A client's edit or deletion of
+    an earlier message does not change the stored history. With no stored
+    history the request is the conversation and is used as sent.
     """
-    available_keys: List[Tuple[Any, ...]] = [_make_message_key(m) for m in current_messages]
-    to_prepend: List[Any] = []
-    for hist_msg in history_messages:
-        key = _make_message_key(hist_msg)
-        match_idx = next(
-            (i for i, ck in enumerate(available_keys) if _message_keys_match(key, ck)),
-            None,
-        )
-        if match_idx is not None:
-            available_keys.pop(match_idx)
-            continue
-        to_prepend.append(hist_msg)
-    return to_prepend + list(current_messages)
+    if not history_messages:
+        return list(current_messages)
+    roles = [getattr(msg, "role", None) for msg in current_messages]
+    last_user = max((i for i, role in enumerate(roles) if role == "user"), default=len(roles))
+    turn_start = max((i for i, role in enumerate(roles[:last_user]) if role == "assistant"), default=-1) + 1
+    new_turn = [
+        msg for i, msg in enumerate(current_messages)
+        if i >= turn_start or roles[i] == "system"
+    ]
+    return list(history_messages) + new_turn
 
 
 def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     """
-    Convert a Message and created_at to the API history item dict (content, role, created_at, attachments, agent_id, parent_agent_id, thinking_text, tool_summaries, media, cost_usd, spawn_children).
-    Returns None for assistant messages that are only tool-call placeholders (empty content + tool_calls)
-    and have no display thinking, so the UI can skip them.
+    Convert a Message and created_at to the API history item dict (content, role, created_at, attachments, agent_id, parent_agent_id, thinking_text, thinking_ms, model_calls, tool_summaries, media, cost_usd, history_sent, spawn_children, stopped).
+    Returns None for anything but user and assistant messages (system prompts, skill text and
+    tool results never reach a client) and for assistant messages that are only tool-call
+    placeholders (empty content + tool_calls) with no display thinking, so the UI can skip them.
     """
+    if getattr(msg, "role", None) not in HISTORY_ROLES:
+        return None
     created_str = (
         created_at.isoformat()
         if hasattr(created_at, "isoformat")
@@ -548,7 +641,7 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     )
     item: dict = {
         "content": getattr(msg, "content", "") or "",
-        "role": getattr(msg, "role", "user"),
+        "role": getattr(msg, "role"),
         "created_at": created_str,
     }
     attachments = []
@@ -593,10 +686,10 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
         if not isinstance(att, dict):
             continue
         aid = att.get("artifact_id")
-        ctype = att.get("content_type") or att.get("content-type")
+        ctype = str(att.get("content_type") or att.get("content-type") or "")
         if not aid or aid in seen_ids:
             continue
-        filename = att.get("filename") or "attachment"
+        filename = str(att.get("filename") or "attachment")
         bytes_val = _safe_int_bytes(att.get("bytes", 0))
         # Skip placeholder image entries (0 bytes, generic "image" name) when we already
         # have a real image for this message — avoids double render when backend stores
@@ -625,9 +718,15 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     if parent_aid:
         item["parent_agent_id"] = parent_aid
     thinking_text = _display_thinking_text(msg)
-    if thinking_text:
-        item["thinking_text"] = thinking_text
     meta = getattr(msg, "metadata", None) or {}
+    from motet.core.conversations.transcript_storage import display_thinking_fields
+
+    item.update(display_thinking_fields(thinking_text, meta.get("thinking_ms") if isinstance(meta, dict) else None))
+    from motet.core.conversations.transcript_storage import coerce_model_calls
+
+    model_calls = coerce_model_calls(meta.get("model_calls") if isinstance(meta, dict) else None)
+    if model_calls:
+        item["model_calls"] = model_calls
     summaries = _coerce_row_tool_summaries(meta.get("tool_summaries") if isinstance(meta, dict) else None)
     if summaries:
         item["tool_summaries"] = summaries
@@ -636,16 +735,28 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     media = coerce_display_media(meta.get("media") if isinstance(meta, dict) else None)
     if media:
         item["media"] = media
+    from motet.core.conversations.transcript_storage import coerce_display_citations
+
+    citations = coerce_display_citations(meta.get("citations") if isinstance(meta, dict) else None)
+    if citations:
+        item["citations"] = citations
     from motet.core.conversations.transcript_storage import coerce_cost_usd
 
     cost_usd = coerce_cost_usd(meta.get("cost_usd") if isinstance(meta, dict) else None)
     if cost_usd is not None:
         item["cost_usd"] = cost_usd
+    from motet.core.conversations.history_sent import coerce_history_sent
+
+    history_sent = coerce_history_sent(meta.get("history_sent") if isinstance(meta, dict) else None)
+    if history_sent is not None:
+        item["history_sent"] = history_sent
     from motet.core.conversations.transcript_storage import coerce_spawn_children
 
     spawn_children = coerce_spawn_children(meta.get("spawn_children") if isinstance(meta, dict) else None)
     if spawn_children:
         item["spawn_children"] = spawn_children
+    if item["role"] == "assistant" and isinstance(meta, dict) and meta.get("stopped") is True:
+        item["stopped"] = True  # the person stopped the turn; the reply is what had streamed
     if (
         item["role"] == "assistant"
         and not (item.get("content") or "").strip()
@@ -656,9 +767,101 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     return item
 
 
+class RootTurnTail(NamedTuple):
+    """What the conversation's newest root turn left for the next one.
+
+    ``assistant_metadata`` is the metadata stored on that turn's assistant
+    message (the pending-action marker, the active skill ids); ``timestamp``
+    is its transcript row's. Empty when there is no such turn.
+    """
+
+    assistant_metadata: Dict[str, Any]
+    timestamp: Optional[float]
+
+
+EMPTY_ROOT_TURN_TAIL = RootTurnTail({}, None)
+
+
+# The turns a turn's history starts from: at least the newest TURN_HISTORY_ENTRIES, from a start that moves in
+# blocks of HISTORY_START_BLOCK turns, so the history's start (a provider's cached prefix) stays put between blocks.
+TURN_HISTORY_ENTRIES = 100
+HISTORY_START_BLOCK = 20
+# What a turn reads for its history and its tail: enough turns for any start of the block.
+TURN_HISTORY_READ = TURN_HISTORY_ENTRIES + HISTORY_START_BLOCK - 1
+
+
+def warm_turn_history(motet: Any, conversation_id: Optional[str]) -> None:
+    """Read the conversation's newest ``TURN_HISTORY_READ`` turns once, for a turn's later reads to share.
+
+    Inside ``conversation_reads_once`` (the turn) the tail below and
+    prepare_context's history are served from this read. Best-effort, as the
+    tail is: a failed read logs a warning and the later reads read for
+    themselves.
+    """
+    memory = getattr(motet, "memory", None)
+    if not conversation_id or memory is None or not hasattr(memory, "recall_conversation"):
+        return
+    try:
+        memory.recall_conversation(conversation_id=conversation_id, types=["conversation_transcript"],
+                                   limit=TURN_HISTORY_READ)
+    except Exception as exc:
+        logger.warning("turn_history_warm_failed", conversation_id=conversation_id, error=str(exc),
+                       error_type=type(exc).__name__)
+
+
+def load_root_turn_tail(motet: Any, conversation_id: Optional[str]) -> RootTurnTail:
+    """The newest root-turn row's assistant metadata, read once at the start of a turn.
+
+    Reads the newest transcript rows, skips sub-agent rows (``root_turn``
+    False) and rows without an assistant message. Best-effort: a failed read
+    logs a warning and returns the empty tail, so the turn runs as one with
+    nothing carried forward.
+    """
+    memory = getattr(motet, "memory", None)
+    if not conversation_id or memory is None or not hasattr(memory, "recall_conversation"):
+        return EMPTY_ROOT_TURN_TAIL
+    try:
+        rows = memory.recall_conversation(
+            conversation_id=conversation_id,
+            types=["conversation_transcript"],
+            limit=25,
+        ) or []
+    except Exception as exc:
+        logger.warning(
+            "root_turn_tail_load_failed",
+            conversation_id=conversation_id,
+            error=str(exc),
+            error_type=type(exc).__name__,
+        )
+        return EMPTY_ROOT_TURN_TAIL
+    for row in reversed(_rows_by_sequence(list(rows))):
+        md = getattr(row, "metadata", {}) or {}
+        if not isinstance(md, dict) or md.get("root_turn") is False:
+            continue
+        items = md.get("items")
+        if not isinstance(items, list):
+            continue
+        for raw in reversed(items):
+            # Discriminator format from transcript_codec.serialize_transcript_item.
+            if isinstance(raw, dict) and raw.get("_type") == "message" and raw.get("role") == "assistant":
+                ts = md.get("timestamp")
+                return RootTurnTail(
+                    dict(raw.get("metadata") or {}),
+                    float(ts) if isinstance(ts, (int, float)) else None,
+                )
+    return EMPTY_ROOT_TURN_TAIL
+
+
 __all__ = [
+    "DEFAULT_PAGE_TURNS",
+    "HISTORY_ROLES",
+    "MAX_PAGE_TURNS",
+    "get_conversation_page",
+    "parse_page_cursor",
     "get_conversation_history_from_transcripts",
+    "EMPTY_ROOT_TURN_TAIL",
+    "RootTurnTail",
+    "load_root_turn_tail",
     "merge_conversation_history",
     "message_to_history_item",
-    "project_tool_summaries_from_items",
 ]

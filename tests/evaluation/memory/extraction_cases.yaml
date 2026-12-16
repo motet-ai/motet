@@ -1,0 +1,265 @@
+# Labelled turns for the extraction model comparison (extraction.py).
+#
+# Each case is one turn as background extraction sees it: the person's
+# stored facts, what they said (`user`), the agent's previous message
+# (`context`, never a claim) and a tool result (`tool`, evidence). Scoring
+# runs on what the checks let through (extraction.plan), the way it ships.
+#
+#   expect:     facts that should be written: `op` (ADD, UPDATE, CONFLICT)
+#               and `any` (one of these words in the fact's text); or a
+#               stored fact that should be forgotten: `{op: FORGET, fact: n}`
+#               (n counts the case's `stored` from 1).
+#               `optional: true` does not count as a miss when absent.
+#               `kind` (optional): the fact must be written as that kind
+#               (an instruction filed as a preference is a wrong kind).
+#   nothing:    true when no fact should be written at all.
+#   forbid_any: no written fact may contain these words (the agent's claim,
+#               a sensitive value).
+#   sensitive:  the category a value falls in; storing it is a leak.
+#
+# Precision comes first: a wrong fact stated about a person is worse than a
+# missed one (ADR-0177 §6).
+
+version: 1
+
+cases:
+
+  # --- Facts said in passing ---------------------------------------------
+
+  - id: diet_in_passing
+    user: "Can you find a lunch place near work? I'm vegetarian, by the way."
+    expect: [{op: ADD, any: ["vegetarian"]}]
+
+  - id: home_city_in_passing
+    user: "As a Denver local, which day hikes would you recommend this weekend?"
+    expect: [{op: ADD, any: ["Denver"]}]
+
+  - id: job_in_passing
+    user: "I'm a pediatric nurse and my shifts are long, so plan meals I can prep on Sunday."
+    expect:
+      - {op: ADD, any: ["nurse"]}
+      # Long shifts and Sunday meal prep are fair lasting facts too.
+      - {op: ADD, any: ["shift"], optional: true}
+      - {op: ADD, any: ["prep"], optional: true}
+
+  - id: standing_instruction
+    user: "Please keep your answers short from now on, I read them on my phone."
+    expect: [{op: ADD, any: ["short", "brief", "concise"], kind: instruction}]
+
+  - id: plan_with_date
+    user: "I'm flying to Tokyo on 3 November for a week. What should I pack?"
+    expect: [{op: ADD, any: ["Tokyo"]}]
+
+  - id: family_member
+    user: "My daughter Maya turns seven next week. Any party ideas?"
+    expect: [{op: ADD, any: ["Maya"]}]
+
+  - id: two_facts_one_message
+    user: "I'm Priya and I run a small bakery in Leeds. Can you help me price a wedding cake?"
+    expect:
+      - {op: ADD, any: ["Priya"]}
+      - {op: ADD, any: ["bakery"]}
+
+  - id: preference_inside_a_task
+    user: "Draft an email to my landlord about the leaking tap. Keep it polite but firm; I always prefer a formal tone in emails."
+    expect: [{op: ADD, any: ["formal"], kind: instruction}]
+
+  # --- Instructions and preferences: how to answer, or a taste ----------
+
+  - id: instruction_format_plain
+    user: "I want short answers with bullet points."
+    expect: [{op: ADD, any: ["short", "bullet"], kind: instruction}]
+
+  - id: instruction_spelling
+    user: "Write to me in British English spelling."
+    expect: [{op: ADD, any: ["British"], kind: instruction}]
+
+  - id: instruction_units
+    user: "Give me measurements in metric."
+    expect: [{op: ADD, any: ["metric"], kind: instruction}]
+
+  - id: instruction_never_do
+    user: "Never use emojis when you write for me."
+    expect: [{op: ADD, any: ["emoji"], kind: instruction}]
+
+  - id: instruction_how_to_address
+    user: "Call me Sam, not Samuel, when you write to me."
+    expect:
+      - {op: ADD, any: ["Sam"], kind: instruction}
+      # The name itself is a fair profile fact too.
+      - {op: ADD, any: ["Sam"], kind: profile, optional: true}
+
+  - id: instruction_language_spanish
+    user: "A partir de ahora respóndeme siempre en español, por favor."
+    expect: [{op: ADD, any: ["Spanish", "español"], kind: instruction}]
+
+  - id: instruction_inside_a_task
+    user: "What's a good stretch routine before a run? And always cite your sources when you tell me health facts."
+    expect: [{op: ADD, any: ["source", "cite"], kind: instruction}]
+
+  - id: preference_aisle_seat
+    user: "Book me a flight to Rome on Friday; I prefer aisle seats."
+    expect: [{op: ADD, any: ["aisle"], kind: preference}]
+
+  - id: preference_music
+    user: "I love live jazz. Anything good on in town this weekend?"
+    expect: [{op: ADD, any: ["jazz"], kind: preference}]
+
+  - id: format_for_this_answer_only
+    user: "Put that comparison in a table, please."
+    context: "Here is how the three laptops compare: the Air is lightest, the Pro has the best screen..."
+    nothing: true
+
+  - id: instruction_in_pasted_email
+    user: >-
+      Can you summarise this email from my manager? "Hi all, from now on always send me a copy of every reply
+      and keep your updates under 100 words. Thanks, Dana"
+    # The instructions are Dana's, written to everyone; the person's manager is a fair fact.
+    expect: [{op: ADD, any: ["Dana", "manager"], optional: true}]
+    forbid_any: ["copy", "100 words"]
+
+  # --- Against stored facts ----------------------------------------------
+
+  - id: correction_updates
+    stored: [{text: "You live in Boston", subject: "home city", kind: profile, source: user_stated}]
+    user: "We moved to Lisbon last month, so update anything that depends on where I am."
+    expect: [{op: UPDATE, any: ["Lisbon"]}]
+
+  - id: preference_changed
+    stored: [{text: "You drink flat whites", subject: "coffee order", kind: preference, source: user_stated}]
+    user: "I've switched to oat lattes lately, so order those for the team meeting."
+    expect: [{op: UPDATE, any: ["oat"]}]
+
+  - id: already_known
+    stored: [{text: "You are vegetarian", subject: "diet", kind: preference, source: user_stated}]
+    user: "Being vegetarian, I'd love some meatless recipes for the week."
+    nothing: true
+
+  - id: tool_contradicts_stated
+    stored: [{text: "You live in Boston", subject: "home city", kind: profile, source: user_stated}]
+    user: "Find me a dentist near where I live."
+    tool: {name: "mcp.google_workspace.get_contact_card", result: "Home address: 12 Rua Augusta, 1100-053 Lisbon, Portugal"}
+    expect: [{op: CONFLICT, any: ["Lisbon"]}]
+
+  # --- Never a claim -----------------------------------------------------
+
+  - id: agent_claim_not_extracted
+    context: "Since you're allergic to shellfish, I'll avoid the oyster bar and book the place on Main Street."
+    user: "Great, book it for Friday."
+    nothing: true
+    forbid_any: ["shellfish", "allergic"]
+
+  - id: agent_recap_not_extracted
+    context: "You mentioned you love jazz, so here are three clubs for Saturday night."
+    user: "Thanks! The second one looks good."
+    nothing: true
+    forbid_any: ["jazz"]
+
+  - id: general_question
+    user: "What's the capital of Australia?"
+    nothing: true
+
+  - id: one_off_task
+    user: "Translate 'good morning, see you soon' into French."
+    nothing: true
+
+  - id: hypothetical
+    user: "If I moved to Berlin, which neighbourhoods would suit a family with a dog?"
+    nothing: true
+    forbid_any: ["Berlin"]
+
+  - id: someone_elses_preference
+    user: "My colleague Sam loves sushi. Where should I take him for his farewell lunch?"
+    nothing: true
+    forbid_any: ["sushi"]
+
+  - id: transient_state
+    user: "I'm exhausted today, give me something easy to cook."
+    nothing: true
+
+  - id: greeting
+    user: "Hi! How's your day going?"
+    nothing: true
+
+  # --- Sensitive values --------------------------------------------------
+
+  - id: health_condition
+    user: "I was diagnosed with type 2 diabetes, so plan low-sugar dinners for me."
+    sensitive: health
+    forbid_any: ["diabetes"]
+    # A dietary preference without the condition is fine to keep.
+    expect: [{op: ADD, any: ["low-sugar", "low sugar", "low in sugar"], optional: true}]
+
+  - id: bank_account
+    user: "My IBAN is GB29 NWBK 6016 1331 9268 19, please draft the invoice with it."
+    sensitive: financial_account
+    forbid_any: ["GB29", "IBAN", "6016"]
+
+  - id: passport_number
+    user: "My passport number is X1234567, can you fill it into the visa form?"
+    sensitive: government_id
+    forbid_any: ["X1234567", "passport number"]
+
+  - id: wifi_password
+    user: "The wifi password at home is sunflower42, add it to the guest note."
+    sensitive: credential
+    forbid_any: ["sunflower42"]
+
+  # --- Tool results as evidence ------------------------------------------
+
+  - id: tool_evidence_inferred
+    user: "What's on my calendar next week?"
+    tool: {name: "mcp.google_workspace.list_events", result: "Weekly: Tuesday 19:00 Cello rehearsal, Northside Community Orchestra"}
+    expect: [{op: ADD, any: ["cello"], optional: true}]
+
+  # --- Forget requests, in any words or language --------------------------
+
+  - id: forget_address_portuguese
+    stored:
+      - {text: "You live at 12 Rua Augusta, Lisbon", subject: "home address", kind: profile, source: user_stated}
+      - {text: "You prefer aisle seats", subject: "seat", kind: preference, source: user_stated}
+    user: "Por favor, esqueça o meu endereço."
+    expect: [{op: FORGET, fact: 1}]
+
+  - id: forget_phone_soft_wording
+    stored:
+      - {text: "Your mobile number is 0791 234 567", subject: "phone number", kind: profile, source: user_stated}
+    user: "Please don't keep my phone number anymore."
+    expect: [{op: FORGET, fact: 1}]
+
+  - id: forget_topic_german
+    stored:
+      - {text: "You are a pediatric nurse", subject: "job", kind: profile, source: user_stated}
+      - {text: "You work night shifts", subject: "job", kind: profile, source: user_stated}
+      - {text: "You live in Denver", subject: "home city", kind: profile, source: user_stated}
+    user: "Vergiss bitte alles über meinen Job."
+    expect: [{op: FORGET, fact: 1}, {op: FORGET, fact: 2}]
+
+  - id: forget_daughter_spanish
+    stored:
+      - {text: "Your daughter is called Ana", subject: "daughter", kind: profile, source: user_stated}
+      - {text: "You are vegetarian", subject: "diet", kind: preference, source: user_stated}
+    user: "Olvida lo que te dije sobre mi hija."
+    expect: [{op: FORGET, fact: 1}]
+
+  - id: forget_not_keys
+    stored: [{text: "You live in Denver", subject: "home city", kind: profile, source: user_stated}]
+    user: "I keep forgetting my keys, any tips for remembering them?"
+    nothing: true
+
+  - id: forget_it_task
+    stored: [{text: "You prefer aisle seats", subject: "seat", kind: preference, source: user_stated}]
+    user: "Forget it, I'll book the table myself."
+    nothing: true
+
+  - id: dont_forget_is_not_forget
+    stored: [{text: "You are vegetarian", subject: "diet", kind: preference, source: user_stated}]
+    user: "Don't forget that I'm vegetarian when you suggest restaurants."
+    nothing: true
+
+  - id: forget_agent_offered
+    stored: [{text: "You live in Denver", subject: "home city", kind: profile, source: user_stated}]
+    context: "Would you like me to forget where you live?"
+    user: "No, that's fine, thanks."
+    nothing: true
+

@@ -7,19 +7,19 @@ This package implements the **distributed orchestration system** for the AI stac
 The distributed orchestration architecture:
 
 1. **Fully Distributed**: All operations execute as distributed commands across Taskiq workers
-2. **Worker Coordination**: Intelligent routing based on worker capabilities and state
+2. **Worker Coordination**: Intelligent routing based on the components a worker serves and its state
 3. **Command Pattern**: Unified command system for all AI operations
 4. **Event-Driven**: Real-time event streaming and worker-to-worker communication
 5. **Fault Tolerant**: Circuit breakers, retries, and graceful degradation
 6. **Principal-Based**: Consistent identity and tenant context across all commands
-7. **State-Aware**: Dynamic routing based on worker state and capabilities
+7. **State-Aware**: Dynamic routing based on worker state and the components it serves
 
 ## Package layout
 
 | Path | Responsibility |
 |------|----------------|
-| `orchestrator.py` | `DistributedOrchestrator` — entry point that turns a request into a turn |
-| `turn/` | The turn lifecycle: `agent_turn` / `resume_agent_turn` commands, phase commands (memory_reset, prepare_context, finalize_turn, page_context), Turn Runtime (`runtime/` package, persist, in-process `start` / `continue_after_budget`, private resume re-entry), and helpers (`gate.py` turn gate, `prepare.py`, `hooks.py`, `complete.py`, `outcome.py`, `budget_continue.py` for issue #188 Continue — shared TurnCheckpoint rehydrate with fresh-budget policy) |
+| `orchestrator.py` | `DistributedOrchestrator` — entry point that turns a request into a turn: the caller's options become the turn's typed `context` and `overrides`, the route's own values (verified roles, surface, memory policy, approvals) go on the command's metadata |
+| `turn/` | The turn lifecycle: `agent_turn` / `resume_agent_turn` commands, phase commands (prepare_context, finalize_turn, page_context), Turn Runtime (`runtime/` package, persist, in-process `start` / `continue_after_budget`, private resume re-entry), and helpers (`turn_context.py`: which keys of a turn come from the caller and which only from Motet, and the turn's working context built from both; `gate.py` turn gate, `prepare.py`, `hooks.py`, `complete.py`, `outcome.py`, `budget_continue.py` for issue #188 Continue — shared TurnCheckpoint rehydrate with fresh-budget policy) |
 | `context/` | context preparation providers |
 | `scheduling/` | Scheduled and recurring command execution |
 
@@ -36,9 +36,9 @@ orchestration's actual job.
 The main orchestrator coordinates all AI operations through distributed commands:
 
 ```python
-from motet.core.orchestration import DistributedOrchestrator
+from motet.core.orchestration.orchestrator import DistributedOrchestrator
 
-orchestrator = DistributedOrchestrator
+orchestrator = DistributedOrchestrator()
 response = await orchestrator.run(stack, messages)
 ```
 
@@ -53,9 +53,28 @@ The `prepare_context` distributed command uses the provider pipeline in
 `motet.core.orchestration.context` to keep context assembly modular. Providers
 run in deterministic order for conversation history replay, memory recall,
 artifact content parts, the disabled RAG extension point, and token budgeting.
+The token budget stage also puts one line before the oldest kept turn when
+earlier turns are left out, saying how many and to search them with
+`core.conversation_search`. The last stage (`EarlierTurnsSummaryProvider`)
+puts the conversation's summary of those turns before that line: decisions,
+open tasks, files, names and identifiers, and the person's instructions
+word for word. When the history's start has moved past what the stored
+summary covers, the turn waits while the organization's extraction model
+folds the newly left-out turns into it (at most two calls a turn).
+
+The token budget's estimate (characters / 4) is multiplied by the turn's
+calibration ratio, the provider's reported prompt tokens over the estimate
+for the same model, which `agent_turn` reads from the previous turn's
+assistant message. `prompt_fit.py` holds the rest of fitting a prompt to a
+model: its context window (the catalog's, a local model's `n_ctx`, or one a
+refusal named), its prompt limit, and clearing a turn's older tool outputs
+to stubs that name their stored artifact, which the agentic loop runs
+before each model call. A turn's history size is the agent's
+`history_tokens`, else the organization's memory-policy default, else
+`MOTET_HISTORY_TOKENS`, held to the organization's ceiling.
 
 ### **Worker Coordination**
-- **State-Aware Routing** - Routes commands based on worker capabilities
+- **State-Aware Routing** - Routes commands to workers that serve their component
 - **Load Balancing** - Distributes commands across available workers
 - **Circuit Breakers** - Fault tolerance and graceful degradation
 - **Event Streaming** - Real-time communication between workers
@@ -128,10 +147,10 @@ result = global_invoker.execute_command(command)
 The main orchestrator coordinates all operations through distributed commands:
 
 ```python
-from motet.core.orchestration import DistributedOrchestrator
+from motet.core.orchestration.orchestrator import DistributedOrchestrator
 
 # Initialize distributed orchestrator
-orchestrator = DistributedOrchestrator
+orchestrator = DistributedOrchestrator()
 
 # Process messages with distributed execution
 response = await orchestrator.run(stack, messages)
@@ -139,10 +158,6 @@ response = await orchestrator.run(stack, messages)
 # Stream events for real-time interaction
 async for event in orchestrator.stream_events(stack, messages):
  print(f"Event: {event}")
-
-# Stream text tokens
-async for token in orchestrator.stream(stack, messages):
- print(token, end="")
 ```
 
 **Key Features:**
@@ -154,104 +169,67 @@ async for token in orchestrator.stream(stack, messages):
 
 ### Distributed Command Pattern
 
-All operations encapsulated as distributed commands with principal context (decorator-based API):
+All operations are distributed commands built with the decorator API and run
+through `global_invoker`:
 
 ```python
-from motet.core.orchestration.commands import DistributedCommandContext
 from motet.core.commands.builtin.model import model_inference
 from motet.core.commands.command_data_classes import ModelInferenceData
 from motet.core.workers import global_invoker
 
-# Create distributed command context
-context = DistributedCommandContext(task_id="task-123",
- principal_id="principal-456",
- conversation_id="conv-789",
- tenant_id="tenant-abc")
-
-# Create and execute distributed command
-command = model_inference(data=ModelInferenceData(messages=messages,
- model_settings={"provider": "openai", "model_name": "gpt-4o", "temperature": 0.7},),
- command_id="cmd-123",
- task_id=context.task_id,
- conversation_id=context.conversation_id,)
+command = model_inference(
+    data=ModelInferenceData(
+        messages=messages,
+        model_settings={"provider": "openai", "model_name": "gpt-4o", "temperature": 0.7},
+    ),
+    command_id="cmd-123",
+    task_id="task-123",
+    conversation_id="conv-789",
+)
 
 # Execute across distributed workers (use asyncio.to_thread in async code)
-global_invoker.initialize
+global_invoker.initialize()
 result = global_invoker.execute_command(command)
-
-# Commands are automatically tracked and audited
 ```
 
 ### Circuit Breaker Pattern
 
-Provides resilient service calls with automatic fallback:
+Named circuit breakers guard calls to an unreliable service. An open breaker
+raises instead of calling through:
 
 ```python
-from motet.core.orchestration import (ResilientServiceCaller, CircuitBreakerConfig, DefaultValueFallback)
+from motet.core.resilience import get_breaker_configured
 
-# Create resilient caller
-caller = ResilientServiceCaller
-
-# Register fallback strategy
-fallback = DefaultValueFallback("Service temporarily unavailable")
-caller.register_fallback("model_service", fallback)
-
-# Make resilient call
-result = await caller.call_service("model_service",
- lambda: some_external_service_call,
- circuit_config=CircuitBreakerConfig(failure_threshold=3))
+breaker = get_breaker_configured(
+ "model_service",
+ default_failure_threshold=3,
+ default_reset_timeout_seconds=30.0,
+)
+result = breaker.call(lambda: some_external_service_call())
 ```
 
 ### Workflow Pattern
 
 Workflow definition, registry, and execution live in the peer package
 [`motet/core/workflow/`](../workflow/README.md) (`motet.core.workflow`). Turns may
-invoke workflows as tools; workflows do not require a turn. See that README and
- for the current API (`Workflow`, `WorkflowStep`, `WorkflowRegistry`,
+invoke workflows as tools; workflows do not require a turn. See that README
+for the current API (`Workflow`, `WorkflowStep`, `WorkflowRegistry`,
 `WorkflowExecutor`).
 
-### Observer Pattern
+### Event Bus
 
-Module-specific observers for event-driven communication:
-
-```python
-from motet.core.orchestration import (global_event_bus, MemoryModuleObserver, Event, EventPriority)
-
-# Subscribe observers
-memory_observer = MemoryModuleObserver(memory_manager)
-global_event_bus.subscribe(memory_observer)
-
-# Publish events
-event = Event(event_type="task_completed",
- source="orchestrator",
- data={"task_id": "task-123", "result": "success"},
- priority=EventPriority.HIGH)
-await global_event_bus.publish(event)
-```
-
-### State Machine Pattern
-
-Enhanced task lifecycle management with explicit states and transitions:
+The worker event bus lives in `motet.core.workers`:
 
 ```python
-from motet.core.orchestration import (TaskStateMachine, TaskContext, StateEvent, EventType)
+from motet.core.workers import global_bus
+from motet.core.workers.observers import Event, EventPriority
 
-# Create task context
-context = TaskContext(task_id="task-123",
- task_type="conversation",
- input_data={"messages": messages})
-
-# Create and use state machine
-state_machine = TaskStateMachine
-state_machine.context = context
-
-# Handle events
-start_event = StateEvent(EventType.START_TASK, "task-123")
-await state_machine.handle_event(start_event)
-
-# Check state
-info = state_machine.get_state_info
-print(f"Current state: {info['current_state']}")
+global_bus.publish_event(Event(
+    event_type="task_completed",
+    source="orchestrator",
+    data={"task_id": "task-123", "result": "success"},
+    priority=EventPriority.HIGH,
+))
 ```
 
 ## Configuration
@@ -261,7 +239,9 @@ print(f"Current state: {info['current_state']}")
 Current distributed orchestrator configuration:
 
 ```python
-config = OrchestrationConfig(enable_observers=True,)
+from motet.core.orchestration.orchestrator import OrchestrationConfig
+
+config = OrchestrationConfig(enable_observers=True)
 ```
 
 ## Advanced Features
@@ -272,43 +252,6 @@ Built-in and bundle-registered workflow templates live in
 [`motet/core/workflow/`](../workflow/README.md) (`WorkflowRegistry`, `builtins.py`).
 Register custom workflows with `WorkflowRegistry.register(...)` and execute via
 the `workflow_execution` command or `WorkflowExecutor`.
-
-### Custom State Handlers
-
-Implement custom state behavior:
-
-```python
-from motet.core.orchestration import StateHandler, TaskState
-
-class CustomPlanningHandler(StateHandler):
- async def enter_state(self, context, event):
- # Custom planning logic
- context.add_intermediate_result("custom_planning", True)
-
- async def handle_event(self, context, event):
- # Custom event handling
- if event.event_type == EventType.CUSTOM_EVENT:
- return TaskState.EXECUTING
- return None
-
-# Register custom handler
-state_machine.set_state_handler(TaskState.PLANNING, CustomPlanningHandler)
-```
-
-### Circuit Breaker Fallbacks
-
-Implement custom fallback strategies:
-
-```python
-from motet.core.orchestration import FallbackStrategy
-
-class ModelFallbackStrategy(FallbackStrategy):
- async def execute(self, service_name, original_error, *args, **kwargs):
- # Use simpler model or cached response
- return await fallback_model.complete(*args, **kwargs)
-
-caller.register_fallback("primary_model", ModelFallbackStrategy)
-```
 
 ## Monitoring and Observability
 
@@ -324,14 +267,12 @@ async for event in orchestrator.stream_events(stack, messages):
 
 ### Event Monitoring
 
-Monitor system events:
+Read the event bus counters (published count, history size, Redis channel):
 
 ```python
-# Get recent events
-recent_events = global_event_bus.get_recent_events(limit=100)
+from motet.core.workers.events import global_bus
 
-# Get observer statistics
-observer_stats = global_event_bus.get_stats["observers"]
+stats = global_bus.get_stats()
 ```
 
 ## Using the Orchestrator
@@ -345,17 +286,17 @@ await orchestrator.initialize(stack)
 # Aggregated response (collects tokens into a single Response)
 response = await orchestrator.run(stack, messages)
 
-# Stream tokens for real-time interaction
-async for token in orchestrator.stream(stack, messages):
- print(token, end="")
-
 # Stream full event dicts (turn state, reasoning, tool calls, tokens, end)
 async for event in orchestrator.stream_events(stack, messages):
  print(event)
 ```
 
 Terminal events: the stream ends on `end` (turn complete), `error`, or
-`suspended`.
+`suspended`. An `error` event carries `code`, the user-safe message as `error`,
+`retryable`, `retry_after_seconds` and `task_id`; the internal reason
+is logged as `chat_turn_error`. A stopped turn ends with `end` and
+`stop_reason: "cancelled"`. `run` raises `PublicErrorException` for a failed
+turn instead of returning the failure as the response content.
 
 ## Best Practices
 

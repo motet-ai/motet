@@ -5,17 +5,18 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-11-11
 
 Description:
     Models API for the Motet distributed framework.
     Provides REST API endpoint for listing available language models,
-    including whether each provider has an API key configured.
+    including whose key a call to each would use (the caller's
+    organization's own, the platform's, or none).
 
 Dependencies:
     - fastapi: Web framework for REST API
-    - motet.core.models: Model registry, specifications, and key-presence helpers
-    - motet.core.security.auth: Optional principal extraction for vault key checks
+    - motet.core.models: Model registry, specifications, and the provider key resolver
+    - motet.core.security.auth: Optional principal extraction for the caller's organization
 
 Usage:
     from motet.interfaces.api.v1.models import router
@@ -25,17 +26,20 @@ Usage:
 
 Notes:
     - List endpoint is metadata-only and does not require authentication
-    - When a principal is present, ``has_api_key`` also considers the vault
+    - ``key_source`` comes from the provider key resolver for the caller's
+      organization (signed out: the platform's key only), so the chat
+      picker matches what a call would do
     - List responses never include secret values
 """
 
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 import structlog
 
 from motet.core.types import Principal
-from motet.interfaces.api.shared.auth import get_current_principal
+from motet.interfaces.api.shared.auth import get_authenticated_principal
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 logger = structlog.get_logger(__name__)
 
@@ -64,11 +68,6 @@ class ModelInfo(BaseModel):
         description="Default adapter/protocol for this model.",
         json_schema_extra={"example": "responses"},
     )
-    fallback_adapters: List[str] = Field(
-        default_factory=list,
-        description="Fallback adapters in priority order.",
-        json_schema_extra={"example": ["chat_completions"]},
-    )
     supported_builtin_tools: List[str] = Field(
         default_factory=list,
         description="Supported provider-native built-in tool names for this model.",
@@ -81,8 +80,13 @@ class ModelInfo(BaseModel):
     )
     has_api_key: bool = Field(
         ...,
-        description="Whether an API key is configured for this provider (environment or vault). Always false for providers that do not use a cloud key.",
+        description="Whether a call to this model would have a key: the organization's own or the platform's. Always false for providers that do not use a cloud key.",
         json_schema_extra={"example": True},
+    )
+    key_source: Optional[str] = Field(
+        default=None,
+        description="Whose key a call would use: 'tenant' (your organization's), 'platform', or null (no key, or none needed).",
+        json_schema_extra={"example": "tenant"},
     )
 
 
@@ -104,61 +108,63 @@ class ModelProfileWrite(BaseModel):
 @router.get(
     "",
     summary="List available models",
-    description="Get list of all available language models with their capabilities and whether a provider API key is configured",
+    description="Get list of all available language models with their capabilities and whose provider key a call would use",
     response_model=List[ModelInfo],
     response_description="List of available models"
 )
-async def list_models(request: Request):
+async def list_models(
+    request: Request,
+    tenant_id: Optional[str] = Query(
+        None, description="Whose keys to report: another organization, for a platform admin only",
+        json_schema_extra={"example": "acme"},
+    ),
+):
     """
     List available models.
     
     Returns a list of all configured language models with their capabilities,
-    providers, token limits, and whether a provider API key is configured.
+    providers, token limits, and whose provider key a call would use.
     
     This endpoint does not require authentication as it only provides
     metadata about available models, not access to them. When the caller
-    is authenticated, ``has_api_key`` also checks the vault for that
-    principal and tenant.
+    is authenticated, ``key_source`` is for the caller's organization.
     
     Returns:
         List of model information dictionaries
     """
     try:
-        from motet.core.commands.base import CommandContext
-        from motet.core.config import Config
-        from motet.core.models.provider_credentials import (
-            provider_has_api_key,
-            provider_requires_api_key,
-        )
+        from motet.core.config import get_config
+        from motet.core.models.provider_keys import key_status, provider_requires_api_key
         from motet.core.security.auth import extract_principal
         from ....core.models.registry import list_models_with_keys
 
-        cfg = Config()
+        cfg = get_config()
         principal = extract_principal(cfg, request)
-        command_context: Optional[CommandContext] = None
-        if principal and principal.id:
-            command_context = CommandContext(
-                task_id="models_list",
-                tenant_id=principal.tenant_id or "",
-                principal_id=principal.id,
-                motet_id=principal.motet_id or "default",
-                conversation_id="",
-            )
+        own_tenant = (principal.tenant_id or None) if principal and principal.id else None
+        principal_id = principal.id if principal and principal.id else None
+        asked = normalize_tenant_id(tenant_id) or None
+        if asked and asked != own_tenant:
+            from motet.interfaces.api.shared.auth import is_platform_admin
 
-        has_key_by_provider: Dict[str, bool] = {}
+            if not (principal and is_platform_admin(principal)):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="Only a platform admin may ask about another organization's keys")
+            principal_id = None
+        tenant_id = asked or own_tenant
 
-        def has_key_for(provider: str) -> bool:
-            if provider not in has_key_by_provider:
-                has_key_by_provider[provider] = provider_has_api_key(
-                    provider,
-                    command_context=command_context,
-                    cfg=cfg,
-                )
-            return has_key_by_provider[provider]
+        source_by_provider: Dict[str, Optional[str]] = {}
+
+        def key_source_for(provider: str) -> Optional[str]:
+            if not provider_requires_api_key(provider):
+                return None
+            if provider not in source_by_provider:
+                source, _reason = key_status(tenant_id=tenant_id, principal_id=principal_id, provider=provider, cfg=cfg)
+                source_by_provider[provider] = source.value if source is not None else None
+            return source_by_provider[provider]
 
         items = []
         for prov, registry_key, spec in list_models_with_keys():
-            # Use registry_key as name so aliases (e.g. gpt-4o-mini-chat) have unique ids for UI keys.
+            # Use registry_key as name so aliases (e.g. claude-sonnet-4.5) have unique ids for UI keys.
             items.append({
                 "provider": prov,
                 "name": registry_key,
@@ -168,13 +174,15 @@ async def list_models(request: Request):
                 "max_output_tokens": spec.max_output_tokens,
                 "supported_adapters": list(getattr(spec, "supported_adapters", None) or []),
                 "default_adapter": str(getattr(spec, "default_adapter", "") or ""),
-                "fallback_adapters": list(getattr(spec, "fallback_adapters", None) or []),
                 "supported_builtin_tools": list(getattr(spec, "supported_builtin_tools", None) or []),
                 "requires_api_key": provider_requires_api_key(prov),
-                "has_api_key": has_key_for(prov),
+                "has_api_key": key_source_for(prov) is not None,
+                "key_source": key_source_for(prov),
             })
         return items
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Failed to list models", error=str(e), exc_info=True)
         # Return empty list rather than error - allows graceful degradation
@@ -194,7 +202,7 @@ async def list_models(request: Request):
 )
 async def get_model_profile(
     profile_name: str,
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ):
     """
     Get the current tenant's model profile by name.
@@ -224,7 +232,7 @@ async def get_model_profile(
 async def put_model_profile(
     profile_name: str,
     body: ModelProfileWrite,
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ):
     """
     Create or update a model profile for the current tenant.

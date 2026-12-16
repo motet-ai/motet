@@ -7,16 +7,14 @@ This module tests the hybrid JSON + Redis serialization approach described in AD
 import os
 import pytest
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 from typing import Dict, Any, List
 from pydantic import BaseModel, Field
 
 from motet.core.commands.distributed import (
-    DistributedCommand, DistributedCommandContext, WorkerCapability, DistributionStrategy
+    DistributedCommand, DistributedCommandContext
 )
 from motet.core.commands.command_data_classes import ModelInferenceData
-from motet.core.distributed import get_redis_command_data_manager
-from motet.core.workers.observers import EventPriority
 
 
 class TestCommandConfig(BaseModel):
@@ -37,7 +35,7 @@ class TestDistributedCommand(DistributedCommand):
         return 5  # EventPriority.NORMAL
     
     def _setup_command_specifics(self):
-        self.distributed_context.required_capabilities = {WorkerCapability.MODEL_INFERENCE}
+        pass
     
     @classmethod
     def _get_data_class(cls):
@@ -49,14 +47,6 @@ class TestDistributedCommand(DistributedCommand):
     def _do_execute(self, worker_context: Dict[str, Any]) -> Any:
         """Test implementation of _do_execute (sync)."""
         return {"result": "test_execution", "config": self.config.test_data}
-    
-    def can_undo(self) -> bool:
-        """Test implementation of can_undo."""
-        return False
-    
-    def undo(self) -> None:
-        """Test implementation of undo."""
-        pass
     
     @classmethod
     def _deserialize_from_data(cls, data: Dict[str, Any]) -> 'TestDistributedCommand':
@@ -74,19 +64,10 @@ class TestDistributedCommand(DistributedCommand):
             command_id=envelope.get("command_id"),
             conversation_id=envelope.get("conversation_id", ""),
             tenant_id=envelope.get("tenant_id", "default"),
-            motet_id=envelope.get("motet_id", "default"),
+            project_id=envelope.get("project_id", "default"),
             priority=envelope.get("priority", 5),  # EventPriority.NORMAL
             timeout_seconds=envelope.get("timeout_seconds", 60),
-            required_capabilities=envelope.get("required_capabilities", []),
         )
-        serialized_caps = set()
-        for cap in envelope.get("required_capabilities", []) or []:
-            try:
-                serialized_caps.add(WorkerCapability(str(cap)))
-            except Exception:
-                pass
-        if serialized_caps:
-            cmd.distributed_context.required_capabilities = serialized_caps
         return cmd
 
 
@@ -95,7 +76,7 @@ class TestDistributedCommandRedisSerialization:
     
     def test_should_use_redis_storage_small_data(self):
         """Test that small data doesn't trigger Redis storage when threshold > 0."""
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
@@ -162,7 +143,7 @@ class TestDistributedCommandRedisSerialization:
         complex_data = {"large_dict": {"key": "value" * 1000}}  # Make it larger to exceed threshold
         assert command._contains_complex_objects(complex_data)
     
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     @pytest.mark.asyncio
     async def test_store_command_data_in_redis(self, mock_get_manager):
         """Test storing command data in Redis."""
@@ -171,7 +152,7 @@ class TestDistributedCommandRedisSerialization:
         mock_manager.store_command_data = MagicMock(return_value="cmd:data:test-command-id")
         mock_get_manager.return_value = mock_manager
         
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
@@ -193,10 +174,10 @@ class TestDistributedCommandRedisSerialization:
         # Verify tenant_id is passed for encryption (ADR-0056 Phase 1B)
         assert call_args[1]['tenant_id'] == "test-tenant"
     
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     def test_create_command_data_instance(self, mock_get_manager):
         """Test creating CommandData instance from serialized data."""
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
@@ -224,26 +205,28 @@ class TestDistributedCommandRedisSerialization:
     @pytest.mark.asyncio
     async def test_serialize_for_transport_small_data(self):
         """Test serialization for small data (direct JSON)."""
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
         )
         config = TestCommandConfig(test_data="small", large_data=["item"])
-        command = TestDistributedCommand("test-task", config, use_redis_storage=False)
+        command = TestDistributedCommand("test-task", config)
 
-        # Serialize command
-        serialized = command.serialize_for_transport()
+        # Serialize command, inline (the size rule says Redis for everything by default)
+        with patch.object(command, "_should_use_redis_storage", return_value=False):
+            serialized = command.serialize_for_transport()
         data = json.loads(serialized)
         
         # Small data should be included directly
         assert data["payload"]["test_data"] == "small"
-        assert data["envelope"]["required_capabilities"] == ["model_inference"]
+        # The envelope names no routing requirement: the router reads the command's component.
+        assert "required_capabilities" not in data["envelope"]
         assert "_redis_data_key" not in data["envelope"]
         assert "_data_size" not in data["envelope"]
     
     @pytest.mark.asyncio
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     async def test_serialize_for_transport_large_data(self, mock_get_manager):
         """Test serialization for large data (Redis storage)."""
         # Mock Redis manager
@@ -251,7 +234,7 @@ class TestDistributedCommandRedisSerialization:
         mock_manager.store_command_data = MagicMock(return_value="cmd:data:test-command-id")
         mock_get_manager.return_value = mock_manager
 
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
@@ -271,12 +254,12 @@ class TestDistributedCommandRedisSerialization:
         assert "payload" not in data
     
     @pytest.mark.asyncio
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     async def test_deserialize_from_transport_with_redis_data(self, mock_get_manager):
         """Test deserialization from transport with Redis data."""
         # Mock Redis manager
         mock_manager = MagicMock()
-        mock_manager.retrieve_command_data = MagicMock(return_value={"test_data": "from_redis", "large_data": []})
+        mock_manager.retrieve_command_data_and_grant = MagicMock(return_value=({"test_data": "from_redis", "large_data": []}, None))
         mock_get_manager.return_value = mock_manager
         
         # Create transport data with Redis reference
@@ -287,7 +270,7 @@ class TestDistributedCommandRedisSerialization:
                 "task_id": "test-task",
                 "conversation_id": "test-conv",
                 "tenant_id": "test-tenant",
-                "motet_id": "default",
+                "project_id": "default",
                 "_redis_data_key": "cmd:data:test-command-id",
                 "_data_size": 2000,
             }
@@ -301,15 +284,15 @@ class TestDistributedCommandRedisSerialization:
         assert command.distributed_context.task_id == 'test-task'
         assert command.distributed_context.conversation_id == 'test-conv'
         
-        # Verify Redis data was retrieved (implementation passes motet_id)
-        mock_manager.retrieve_command_data.assert_called_once_with(
+        # Verify Redis data was retrieved (implementation passes project_id)
+        mock_manager.retrieve_command_data_and_grant.assert_called_once_with(
             'cmd:data:test-command-id',
             tenant_id='test-tenant',
-            motet_id='default'
+            project_id='default'
         )
     
     @pytest.mark.asyncio
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     async def test_deserialize_from_transport_without_redis_data(self, mock_get_manager):
         """Test deserialization from transport without Redis data."""
         # Create transport data without Redis reference
@@ -320,9 +303,8 @@ class TestDistributedCommandRedisSerialization:
                 "task_id": "test-task",
                 "conversation_id": "test-conv",
                 "tenant_id": "test-tenant",
-                "motet_id": "default",
+                "project_id": "default",
                 "timeout_seconds": 60,
-                "required_capabilities": ["edge_execution", "edge_clipboard", "tool_execution"],
             },
             "payload": {"test_data": "small", "large_data": []},
         }
@@ -334,17 +316,13 @@ class TestDistributedCommandRedisSerialization:
         assert command.command_id == 'test-command-id'
         assert command.distributed_context.task_id == 'test-task'
         assert command.distributed_context.conversation_id == 'test-conv'
-        assert command.distributed_context.required_capabilities == {
-            WorkerCapability.EDGE_EXECUTION,
-            WorkerCapability.EDGE_CLIPBOARD,
-            WorkerCapability.TOOL_EXECUTION,
-        }
+        assert command.data.test_data == "small"
         
         # Redis manager should not be called
         mock_get_manager.assert_not_called()
     
     @pytest.mark.asyncio
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     async def test_retrieve_command_data_from_redis_success(self, mock_get_manager):
         """Test successful retrieval of command data from Redis."""
         # Mock Redis manager
@@ -353,145 +331,57 @@ class TestDistributedCommandRedisSerialization:
             messages=[],
             model_settings={"temperature": 0.7}
         )
-        mock_manager.retrieve_command_data = MagicMock(return_value=mock_command_data)
+        mock_manager.retrieve_command_data_and_grant = MagicMock(return_value=(mock_command_data, None))
         mock_get_manager.return_value = mock_manager
         
         # Test retrieval
-        result = TestDistributedCommand._retrieve_command_data_from_redis("cmd:data:test-command-id")
+        result = TestDistributedCommand._retrieve_command_data_from_redis("cmd:data:test-command-id", tenant_id="acme", project_id="default")
         
-        assert result == mock_command_data
-        mock_manager.retrieve_command_data.assert_called_once_with(
+        assert result == (mock_command_data, None)
+        mock_manager.retrieve_command_data_and_grant.assert_called_once_with(
             'cmd:data:test-command-id',
-            tenant_id=None,
-            motet_id=None
+            tenant_id='acme',
+            project_id='default'
         )
     
     @pytest.mark.asyncio
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     async def test_retrieve_command_data_from_redis_failure(self, mock_get_manager):
-        """Test failure handling when retrieving command data from Redis."""
-        # Mock Redis manager to raise exception
+        """Absent command data is (None, None); an outage raises as itself, never "absent"."""
+        from motet.core.distributed.redis_command_data_manager import CommandDataMissing
+
         mock_manager = MagicMock()
-        mock_manager.retrieve_command_data = MagicMock(side_effect=Exception("Redis connection failed"))
+        mock_manager.retrieve_command_data_and_grant = MagicMock(side_effect=CommandDataMissing("not found"))
         mock_get_manager.return_value = mock_manager
-        
-        # Test retrieval with failure
-        result = TestDistributedCommand._retrieve_command_data_from_redis("cmd:data:test-command-id")
-        
-        assert result is None
-        mock_manager.retrieve_command_data.assert_called_once_with(
+        assert TestDistributedCommand._retrieve_command_data_from_redis("cmd:data:test-command-id", tenant_id="acme", project_id="default") == (None, None)
+
+        mock_manager.retrieve_command_data_and_grant = MagicMock(side_effect=ConnectionError("Redis connection failed"))
+        with pytest.raises(ConnectionError, match="Redis connection failed"):
+            TestDistributedCommand._retrieve_command_data_from_redis("cmd:data:test-command-id", tenant_id="acme", project_id="default")
+        mock_manager.retrieve_command_data_and_grant.assert_called_once_with(
             'cmd:data:test-command-id',
-            tenant_id=None,
-            motet_id=None
+            tenant_id='acme',
+            project_id='default'
         )
     
-    @patch('motet.core.distributed.get_redis_command_data_manager')
-    def test_store_result_in_redis(self, mock_get_manager):
-        """Test storing command result in Redis."""
-        # Mock Redis manager
-        mock_manager = MagicMock()
-        mock_manager.store_command_result.return_value = "cmd:result:test-command-id"
-        mock_get_manager.return_value = mock_manager
-        
-        context = DistributedCommandContext(
-            task_id="test-task",
-            conversation_id="test-conv",
-            tenant_id="test-tenant"
-        )
-        config = TestCommandConfig()
-        command = TestDistributedCommand("test-task", config)
-        
-        # Test storing result
-        test_result = {"output": "test result", "metadata": {"processing_time": 1.5}}
-        redis_key = command.store_result_in_redis(test_result)
-        
-        assert redis_key == "cmd:result:test-command-id"
-        mock_manager.store_command_result.assert_called_once()
-        
-        # Verify the call arguments
-        call_args = mock_manager.store_command_result.call_args
-        assert call_args[1]['command_id'] == command.command_id
-        assert call_args[1]['result'] == test_result
-        assert call_args[1]['command_timeout_seconds'] == 60
-        assert call_args[1]['tenant_id'] == command.distributed_context.tenant_id
-    
-    @patch('motet.core.distributed.get_redis_command_data_manager')
-    def test_retrieve_result_from_redis_success(self, mock_get_manager):
-        """Test successful retrieval of command result from Redis."""
-        # Mock Redis manager
-        mock_manager = MagicMock()
-        test_result = {"output": "test result", "metadata": {"processing_time": 1.5}}
-        mock_manager.retrieve_command_result.return_value = test_result
-        mock_get_manager.return_value = mock_manager
-        
-        context = DistributedCommandContext(
-            task_id="test-task",
-            conversation_id="test-conv",
-            tenant_id="test-tenant"
-        )
-        config = TestCommandConfig()
-        command = TestDistributedCommand("test-task", config)
-        
-        # Test retrieval
-        result = command.retrieve_result_from_redis()
-        
-        assert result == test_result
-        mock_manager.retrieve_command_result.assert_called_once_with(
-            command.command_id,
-            tenant_id=command.distributed_context.tenant_id,
-            motet_id=command.distributed_context.motet_id
-        )
-    
-    @patch('motet.core.distributed.get_redis_command_data_manager')
-    def test_retrieve_result_from_redis_failure(self, mock_get_manager):
-        """Test failure handling when retrieving command result from Redis."""
-        # Mock Redis manager to raise exception
-        mock_manager = MagicMock()
-        mock_manager.retrieve_command_result.side_effect = Exception("Redis connection failed")
-        mock_get_manager.return_value = mock_manager
-        
-        context = DistributedCommandContext(
-            task_id="test-task",
-            conversation_id="test-conv",
-            tenant_id="test-tenant"
-        )
-        config = TestCommandConfig()
-        command = TestDistributedCommand("test-task", config)
-        
-        # Test retrieval with failure
-        result = command.retrieve_result_from_redis()
-        
-        assert result is None
-        mock_manager.retrieve_command_result.assert_called_once_with(
-            command.command_id,
-            tenant_id=command.distributed_context.tenant_id,
-            motet_id=command.distributed_context.motet_id
-        )
-
-
 class TestDistributedCommandRedisSerializationIntegration:
     """Integration tests for Redis-based command serialization."""
     
     @pytest.mark.asyncio
-    @patch('motet.core.distributed.get_redis_command_data_manager')
+    @patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager')
     async def test_full_serialization_lifecycle(self, mock_get_manager):
         """Test complete serialization and deserialization lifecycle."""
         # Mock Redis manager
         mock_manager = MagicMock()
         mock_manager.store_command_data = MagicMock(return_value="cmd:data:test-command-id")
-        mock_manager.store_command_result = MagicMock(return_value="cmd:result:test-command-id")
         
         # Mock command data for retrieval (RedisCommandDataManager returns dicts)
-        mock_manager.retrieve_command_data = MagicMock(return_value={"test_data": "from_redis", "large_data": []})
-        
-        # Mock result for retrieval
-        test_result = {"output": "test result", "metadata": {"processing_time": 1.5}}
-        mock_manager.retrieve_command_result.return_value = test_result
+        mock_manager.retrieve_command_data_and_grant = MagicMock(return_value=({"test_data": "from_redis", "large_data": []}, None))
         
         mock_get_manager.return_value = mock_manager
         
         # Create original command
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
@@ -510,18 +400,9 @@ class TestDistributedCommandRedisSerializationIntegration:
         assert deserialized_command.distributed_context.task_id == original_command.distributed_context.task_id
         assert deserialized_command.distributed_context.conversation_id == original_command.distributed_context.conversation_id
         
-        # Store and retrieve result
-        result_key = deserialized_command.store_result_in_redis(test_result)
-        retrieved_result = deserialized_command.retrieve_result_from_redis()
-        
-        assert result_key == "cmd:result:test-command-id"
-        assert retrieved_result == test_result
-        
         # Verify all Redis operations were called
         mock_manager.store_command_data.assert_called_once()
-        mock_manager.retrieve_command_data.assert_called_once()
-        mock_manager.store_command_result.assert_called_once()
-        mock_manager.retrieve_command_result.assert_called_once()
+        mock_manager.retrieve_command_data_and_grant.assert_called_once()
     
     @pytest.mark.asyncio
     async def test_performance_comparison_small_vs_large_data(self):
@@ -529,7 +410,7 @@ class TestDistributedCommandRedisSerializationIntegration:
         import time
         from unittest.mock import MagicMock, patch
         
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             task_id="test-task",
             conversation_id="test-conv",
             tenant_id="test-tenant"
@@ -537,16 +418,17 @@ class TestDistributedCommandRedisSerializationIntegration:
         
         # Test small data serialization
         small_config = TestCommandConfig(test_data="small", large_data=["item"])
-        small_command = TestDistributedCommand("test-task", small_config, use_redis_storage=False)
+        small_command = TestDistributedCommand("test-task", small_config)
         
         start_time = time.time()
-        small_serialized = small_command.serialize_for_transport()
+        with patch.object(small_command, "_should_use_redis_storage", return_value=False):
+            small_serialized = small_command.serialize_for_transport()
         small_time = time.time() - start_time
         
         # Test large data serialization (mock Redis manager to avoid Vault/encryption dependencies)
         large_config = TestCommandConfig()  # Large data
         large_command = TestDistributedCommand("test-task", large_config)
-        with patch("motet.core.distributed.get_redis_command_data_manager") as mock_get_manager:
+        with patch("motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager") as mock_get_manager:
             mock_manager = MagicMock()
             mock_manager.store_command_data = MagicMock(return_value="cmd:data:test-command-id")
             mock_get_manager.return_value = mock_manager
@@ -572,57 +454,6 @@ class TestDistributedCommandRedisSerializationIntegration:
         # Large data should reference Redis
         assert "_redis_data_key" in large_data["envelope"]
         assert "payload" not in large_data
-
-
-class TestDistributedCommandRedisStorageFlag:
-    """Test the use_redis_storage flag functionality."""
-    
-    def test_use_redis_storage_flag_disabled(self):
-        """Test that Redis storage is disabled when flag is False."""
-        config = TestCommandConfig()
-        command = TestDistributedCommand(
-            "test-task", 
-            config,
-            conversation_id="test-conv",
-            tenant_id="test-tenant",
-            use_redis_storage=False  # Disable Redis storage
-        )
-        
-        # Even large data should not use Redis storage when flag is disabled
-        large_data = {"large_data": ["item"] * 1000}
-        assert not command._should_use_redis_storage(large_data)
-    
-    def test_use_redis_storage_flag_enabled(self):
-        """Test that Redis storage works when flag is True (default)."""
-        config = TestCommandConfig()
-        command = TestDistributedCommand(
-            "test-task", 
-            config,
-            conversation_id="test-conv",
-            tenant_id="test-tenant",
-            use_redis_storage=True  # Enable Redis storage (default)
-        )
-        
-        # Large data should use Redis storage when flag is enabled
-        large_data = {"large_data": ["item"] * 1000}
-        with patch('motet.core.config.Config') as mock_config:
-            mock_config.return_value.redis_command_size_threshold_bytes = 1024
-            mock_config.return_value.redis_command_complex_object_threshold = 500
-            assert command._should_use_redis_storage(large_data)
-    
-    def test_use_redis_storage_flag_default(self):
-        """Test that Redis storage is enabled by default."""
-        config = TestCommandConfig()
-        command = TestDistributedCommand(
-            "test-task", 
-            config,
-            conversation_id="test-conv",
-            tenant_id="test-tenant"
-            # use_redis_storage not specified - should default to True
-        )
-        
-        # Should default to True
-        assert command.distributed_context.use_redis_storage is True
 
 
 class TestDistributedCommandConfigOptions:

@@ -2,10 +2,10 @@
  * Motet - Motet UI Common - Auth Hook
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Central authentication management hook for Motet UI applications.
@@ -17,21 +17,51 @@
  *     3. API Key (X-API-Key header) - Simple key-based auth
  *     4. Dev Headers (X-Principal-Id, X-Tenant-Id) - Development mode fallback
  *
- *     Identity display-name fetch keys on the principal (JWT sub / API key),
- *     so token refresh does not refetch or re-render the shell.
+ *     Identity display-name fetch keys on the principal (JWT sub + tenant /
+ *     API key), so token refresh does not refetch or re-render the shell.
+ *     SSO tokens are stored under the app's own prefix so Chat Explorer
+ *     and Manage can keep independent Keycloak sessions. The app's SSO keys
+ *     win over the persisted auth blob from the first render, so a sign-in
+ *     that wrote new tokens replaces the previous person's session; a
+ *     sign-in or sign-out in another tab is picked up from storage events.
+ *     Logout clears the app's tokens.
+ *     Every API request goes through the app's auth session
+ *     (``authSession.ts``): a 401 refreshes once and retries once; when the
+ *     refresh fails the session has expired, the JWT is dropped, and the
+ *     person is sent to sign in. The hook follows the session's
+ *     ``refreshed`` and ``expired`` events and exposes ``sessionExpired``
+ *     so the signed-out page can say the session ended. It also refreshes a
+ *     token that is about to expire.
+ *     ``userProjectId`` is the project the identity endpoint reports for a
+ *     request that names none (the token's project, else ``default``).
+ *     ``buildHeaders`` sends ``X-Project-Id`` when ``auth.project`` is set.
  *
  * Dependencies:
  *     - React: useState, useEffect, useRef, useCallback, useMemo
  *     - conversationAuth: authIdentityKey for stable principal identity
+ *     - authSession: the token path every request takes (refresh, expiry)
+ *     - oauthPopup: the popup's ticket, tied to this page by a verifier the popup's page asks for
  *
  * Usage:
  *     import { useAuth, buildHeaders } from "@motet/ui-common/hooks";
- *     const { auth, setAuth, handleSsoLogin, userDisplayName } = useAuth();
+ *     const { auth, setAuth, handleSsoLogin, userDisplayName } = useAuth({
+ *       tokenStoragePrefix: SSO_TOKEN_PREFIX,
+ *     });
  */
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { AuthState, defaultAuthState } from "../types";
 import { debugLog } from "../utils";
 import { authIdentityKey } from "./conversationAuth";
+import {
+  clearSsoTokens,
+  preferredSsoAccessToken,
+  readSsoTokens,
+  ssoTokenKeys,
+  writeSsoTokens,
+} from "./ssoTokenStorage";
+import { installAuthSession } from "./authSession";
+import { openPopupWindow, signInThroughPopup } from "@motet/client";
+import { useActivityStamp } from "./useIdleSignOut";
 
 /**
  * Constructs HTTP headers for API requests based on current auth state.
@@ -56,6 +86,8 @@ export function buildHeaders(auth: AuthState): Record<string, string> {
   headers["X-Principal-Id"] = auth.principal || "demo-user";
   headers["X-Tenant-Id"] = auth.tenant || "default";
   if (auth.roles) headers["X-Roles"] = auth.roles;
+  const project = (auth.project || "").trim();
+  if (project) headers["X-Project-Id"] = project;
   return headers;
 }
 
@@ -74,6 +106,8 @@ export function buildAuthHeaders(auth: AuthState): Record<string, string> {
 export interface UseAuthOptions {
   /** localStorage key for persisting auth state */
   storageKey?: string;
+  /** Prefix for the SSO JWT localStorage keys (``SSO_TOKEN_PREFIX``, shared by both apps). */
+  tokenStoragePrefix: string;
   /** Redirect URI for SSO login */
   ssoRedirectUri?: string;
   /** Identity endpoint for fetching user info */
@@ -82,7 +116,7 @@ export interface UseAuthOptions {
   refreshEndpoint?: string;
 }
 
-const defaultOptions: UseAuthOptions = {
+const defaultOptions: Omit<UseAuthOptions, "tokenStoragePrefix"> = {
   storageKey: "motet_auth",
   ssoRedirectUri: "/",
   identityEndpoint: "/api/v1/identity/me",
@@ -93,9 +127,10 @@ const defaultOptions: UseAuthOptions = {
  * React hook for managing authentication state and flows.
  * Provides auth credentials, header builders, and OAuth popup handlers.
  */
-export function useAuth(options: UseAuthOptions = {}) {
+export function useAuth(options: UseAuthOptions) {
   const opts = { ...defaultOptions, ...options };
   const apiKeyStorageKey = `${opts.storageKey!}_api_key`;
+  const tokenPrefix = opts.tokenStoragePrefix;
 
   // Main auth state - restored from localStorage on mount
   const [auth, setAuth] = useState<AuthState>(() => {
@@ -108,11 +143,42 @@ export function useAuth(options: UseAuthOptions = {}) {
         base.apiKey = fallbackApiKey;
       }
     }
+    // The SSO keys hold the latest sign-in; the blob may hold an older one.
+    const ssoToken = preferredSsoAccessToken(readSsoTokens(tokenPrefix));
+    if (ssoToken) {
+      base.jwt = ssoToken;
+    }
     return base;
   });
 
-  // User display name fetched from identity endpoint
+  // User display name and tenant fetched from identity endpoint
   const [userDisplayName, setUserDisplayName] = useState<string | null>(null);
+  const [userOrganizationName, setUserOrganizationName] = useState<string | null>(null);
+  const [userTenantId, setUserTenantId] = useState<string | null>(null);
+  const [userProjectId, setUserProjectId] = useState<string | null>(null);
+
+  const clearIdentity = useCallback(() => {
+    setUserDisplayName(null);
+    setUserOrganizationName(null);
+    setUserTenantId(null);
+    setUserProjectId(null);
+  }, []);
+
+  const applyIdentity = useCallback((data: {
+    display_name?: string | null;
+    organization_name?: string | null;
+    tenant_id?: string | null;
+    project_id?: string | null;
+  }) => {
+    const nextName = data.display_name || null;
+    const nextOrg = data.organization_name || null;
+    const nextTenant = data.tenant_id || null;
+    const nextProject = data.project_id || null;
+    setUserDisplayName((prev) => (prev === nextName ? prev : nextName));
+    setUserOrganizationName((prev) => (prev === nextOrg ? prev : nextOrg));
+    setUserTenantId((prev) => (prev === nextTenant ? prev : nextTenant));
+    setUserProjectId((prev) => (prev === nextProject ? prev : nextProject));
+  }, []);
 
   // Tracks messages that triggered OAuth and were successfully authorized
   const [authorizedMessages, setAuthorizedMessages] = useState<Map<string, { serviceId: string; displayName: string }>>(new Map());
@@ -122,9 +188,18 @@ export function useAuth(options: UseAuthOptions = {}) {
   
   // Refs for mutable state
   const pendingAuthMessagesRef = useRef<Map<string, string>>(new Map());
-  const refreshLockRef = useRef<boolean>(false);
   const lastRefreshTimeRef = useRef<number>(0);
   const REFRESH_COOLDOWN_MS = 60 * 1000;
+
+  // Every API request goes through the app's auth session (refresh once on
+  // a 401, sign-in when that fails). The app installs it before rendering;
+  // this returns that session, or installs one.
+  const session = useMemo(
+    () => installAuthSession({ tokenStoragePrefix: tokenPrefix, refreshEndpoint: opts.refreshEndpoint }),
+    [tokenPrefix, opts.refreshEndpoint]
+  );
+  // True once a refresh failed and the person has been sent to sign in.
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
 
   // Principal identity (JWT sub / API key), not the raw token string.
   const identityKey = useMemo(
@@ -153,34 +228,55 @@ export function useAuth(options: UseAuthOptions = {}) {
     }
   }, [auth, opts.storageKey, apiKeyStorageKey]);
 
-  // Check for tokens from SSO on mount
+  // Check for this app's SSO tokens on mount
   useEffect(() => {
-    const accessToken = localStorage.getItem("motet_access_token");
-    const legacyJwt = localStorage.getItem("motet_jwt_token");
-    const token = (accessToken && accessToken.length > 20) ? accessToken : legacyJwt;
-    if (token && token.length > 20) {
+    const token = preferredSsoAccessToken(readSsoTokens(tokenPrefix));
+    if (token) {
       setAuth((prev) => {
         if (prev.jwt === token) return prev;
         return { ...prev, jwt: token };
       });
     }
-  }, []);
+  }, [tokenPrefix]);
+
+  // Another tab signed this app in, refreshed, or signed out.
+  useEffect(() => {
+    const keys = ssoTokenKeys(tokenPrefix);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== keys.access && event.key !== keys.jwt) return;
+      const token = preferredSsoAccessToken(readSsoTokens(tokenPrefix));
+      setAuth((prev) => {
+        if (token) return prev.jwt === token ? prev : { ...prev, jwt: token };
+        // Only drop a JWT that came from these keys, not one pasted by hand.
+        const removed = (event.oldValue || "").trim();
+        return removed && prev.jwt === removed ? { ...prev, jwt: "" } : prev;
+      });
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [tokenPrefix]);
 
   // Listen for OAuth success messages (SSO)
   useEffect(() => {
     const messageHandler = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (event.data && event.data.type === "oauth_success") {
-        const accessToken = event.data.access_token || event.data.token;
+        // Only the sign-in this app started (same storage prefix).
+        if (String(event.data.storage_prefix || "").trim() !== tokenPrefix) {
+          return;
+        }
+        const accessToken = event.data.access_token;
         const idToken = event.data.id_token;
         if (accessToken) {
           setAuth((prev) => ({ ...prev, jwt: accessToken }));
-          localStorage.setItem("motet_jwt_token", accessToken);
-          localStorage.setItem("motet_access_token", accessToken);
+          writeSsoTokens(tokenPrefix, {
+            jwt: accessToken,
+            access: accessToken,
+            id: idToken || undefined,
+          });
           lastRefreshTimeRef.current = Date.now();
-        }
-        if (idToken) {
-          localStorage.setItem("motet_id_token", idToken);
+        } else if (idToken) {
+          writeSsoTokens(tokenPrefix, { id: idToken });
         }
         try {
           const decode = (token: string) => {
@@ -200,7 +296,7 @@ export function useAuth(options: UseAuthOptions = {}) {
     };
     window.addEventListener("message", messageHandler);
     return () => window.removeEventListener("message", messageHandler);
-  }, []);
+  }, [tokenPrefix]);
 
   // Listen for OAuth completion messages from popup (Service Authorization)
   useEffect(() => {
@@ -255,71 +351,38 @@ export function useAuth(options: UseAuthOptions = {}) {
     return (exp - Date.now()) < 5 * 60 * 1000;
   }, [getTokenExpiration]);
 
-  // Refresh JWT token
+  // The session refreshed the token or expired; follow it.
+  useEffect(() => {
+    return session.subscribe((event) => {
+      if (event.type === "refreshed") {
+        lastRefreshTimeRef.current = Date.now();
+        setAuth((prev) => (prev.jwt === event.previousToken ? { ...prev, jwt: event.token } : prev));
+        debugLog("✅ Token refreshed successfully");
+        return;
+      }
+      setAuth((prev) => (prev.jwt === event.token ? { ...prev, jwt: "" } : prev));
+      clearIdentity();
+      setSessionExpired(true);
+    });
+  }, [session, clearIdentity]);
+
+  // A new sign-in (popup, another tab, a pasted token) ends the expired state.
+  useEffect(() => {
+    if (auth.jwt && !session.isExpired(auth.jwt)) setSessionExpired(false);
+  }, [auth.jwt, session]);
+
+  // Refresh a token that is about to expire. A refused proactive refresh
+  // leaves the token in use; the API's 401 later ends the session.
   const refreshJwtToken = useCallback(async (): Promise<boolean> => {
     if (!auth.jwt) return false;
-    if (refreshLockRef.current) {
-      debugLog("Token refresh already in progress, skipping...");
-      return false;
-    }
-
     const timeSinceLastRefresh = Date.now() - lastRefreshTimeRef.current;
     if (timeSinceLastRefresh < REFRESH_COOLDOWN_MS) {
       debugLog(`Token refresh on cooldown (${Math.round((REFRESH_COOLDOWN_MS - timeSinceLastRefresh) / 1000)}s remaining)`);
       return false;
     }
-
-    refreshLockRef.current = true;
-
-    try {
-      const headers = buildHeaders(auth);
-      delete headers["Accept"];
-      headers["Content-Type"] = "application/json";
-
-      const response = await fetch(opts.refreshEndpoint!, {
-        method: "POST",
-        headers,
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        const accessToken = data.access_token || data.token;
-        const idToken = data.id_token;
-        const newToken = accessToken || idToken;
-
-        if (newToken) {
-          setAuth((prev) => ({ ...prev, jwt: newToken }));
-          localStorage.setItem("motet_jwt_token", newToken);
-          if (accessToken) {
-            localStorage.setItem("motet_access_token", accessToken);
-          }
-          if (idToken) {
-            localStorage.setItem("motet_id_token", idToken);
-          }
-          lastRefreshTimeRef.current = Date.now();
-          debugLog("✅ Token refreshed successfully");
-          refreshLockRef.current = false;
-          return true;
-        }
-      } else if (response.status === 401) {
-        console.warn("Token refresh failed - refresh token expired");
-        setAuth((prev) => ({ ...prev, jwt: "" }));
-        localStorage.removeItem("motet_jwt_token");
-        localStorage.removeItem("motet_access_token");
-        localStorage.removeItem("motet_id_token");
-        setUserDisplayName(null);
-        refreshLockRef.current = false;
-        return false;
-      }
-    } catch (err) {
-      console.error("Token refresh error:", err);
-    }
-    refreshLockRef.current = false;
-    return false;
-  }, [auth, opts.refreshEndpoint, REFRESH_COOLDOWN_MS]);
-
-  const refreshJwtTokenRef = useRef(refreshJwtToken);
-  refreshJwtTokenRef.current = refreshJwtToken;
+    const next = await session.refresh(auth.jwt, { proactive: true });
+    return !!next;
+  }, [auth.jwt, session, REFRESH_COOLDOWN_MS]);
 
   // Fetch user identity information. JWT rotation for the same principal
   // does not retrigger this (identityKey uses JWT sub, not the raw token).
@@ -327,7 +390,7 @@ export function useAuth(options: UseAuthOptions = {}) {
     const fetchUserInfo = async () => {
       const currentAuth = authRef.current;
       if (!currentAuth.jwt && !currentAuth.serviceAccountToken && !currentAuth.apiKey) {
-        setUserDisplayName(null);
+        clearIdentity();
         return;
       }
 
@@ -336,49 +399,28 @@ export function useAuth(options: UseAuthOptions = {}) {
         delete headers["Accept"];
         headers["Content-Type"] = "application/json";
         
+        // A 401 here has already been refreshed and retried by the session.
         const response = await fetch(opts.identityEndpoint!, { headers });
         if (response.ok) {
           const data = await response.json();
-          const nextName = data.display_name || null;
-          setUserDisplayName((prev) => (prev === nextName ? prev : nextName));
-        } else if (response.status === 401) {
-          const timeSinceLastRefresh = Date.now() - lastRefreshTimeRef.current;
-          if (timeSinceLastRefresh >= REFRESH_COOLDOWN_MS && !refreshLockRef.current) {
-            const refreshed = await refreshJwtTokenRef.current();
-            if (refreshed) {
-              const newHeaders = buildHeaders({
-                ...authRef.current,
-                jwt: localStorage.getItem("motet_jwt_token") || "",
-              });
-              delete newHeaders["Accept"];
-              newHeaders["Content-Type"] = "application/json";
-              const retryResponse = await fetch(opts.identityEndpoint!, { headers: newHeaders });
-              if (retryResponse.ok) {
-                const retryData = await retryResponse.json();
-                const nextName = retryData.display_name || null;
-                setUserDisplayName((prev) => (prev === nextName ? prev : nextName));
-              }
-            }
-          }
+          applyIdentity(data);
         } else {
-          setUserDisplayName(null);
+          clearIdentity();
         }
       } catch (err) {
         console.error("Failed to fetch user info:", err);
-        setUserDisplayName(null);
+        clearIdentity();
       }
     };
 
     fetchUserInfo();
-  }, [identityKey, opts.identityEndpoint, REFRESH_COOLDOWN_MS]);
+  }, [identityKey, opts.identityEndpoint, applyIdentity, clearIdentity]);
 
   // Proactive token refresh
   useEffect(() => {
     if (!auth.jwt) return;
 
     const checkAndRefresh = async () => {
-      if (refreshLockRef.current) return;
-      
       const timeSinceLastRefresh = Date.now() - lastRefreshTimeRef.current;
       if (timeSinceLastRefresh < REFRESH_COOLDOWN_MS) return;
 
@@ -398,84 +440,88 @@ export function useAuth(options: UseAuthOptions = {}) {
     const height = 700;
     const left = (screen.width - width) / 2;
     const top = (screen.height - height) / 2;
+    const params = new URLSearchParams({
+      redirect_uri: opts.ssoRedirectUri || "/",
+      prompt: "login",
+      storage_prefix: tokenPrefix,
+    });
     const popup = window.open(
-      `/api/v1/auth/login?redirect_uri=${encodeURIComponent(opts.ssoRedirectUri!)}`,
-      "oauth_login",
+      `/api/v1/auth/login?${params.toString()}`,
+      `oauth_login_${tokenPrefix}`,
       `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
     );
     if (!popup || popup.closed || typeof popup.closed === "undefined") {
       alert("Popup blocked. Please allow popups for this site and try again.");
     }
-  }, [opts.ssoRedirectUri]);
+  }, [opts.ssoRedirectUri, tokenPrefix]);
 
   // Handle OAuth authorization for services
   const openOAuthPopup = useCallback((authEndpoint: string, serviceId: string, messageId: string, conversationId?: string) => {
     debugLog("Opening OAuth popup for:", serviceId, authEndpoint);
     pendingAuthMessagesRef.current.set(serviceId, messageId);
-    
-    let popupUrl = authEndpoint;
-      const storedJwt = localStorage.getItem("motet_access_token") || localStorage.getItem("motet_jwt_token");
-    const authParams = new URLSearchParams();
-    
-    if (storedJwt && storedJwt.length > 20) {
-      authParams.set("token", storedJwt);
-    } else if (auth.jwt) {
-      authParams.set("token", auth.jwt);
-    } else if (auth.serviceAccountToken) {
-      authParams.set("token", auth.serviceAccountToken);
-    } else if (auth.apiKey) {
-      authParams.set("api_key", auth.apiKey);
-    } else {
-      authParams.set("principal_id", auth.principal || "demo-user");
-      authParams.set("tenant_id", auth.tenant || "demo-org");
-    }
-    
-    if (conversationId) {
-      authParams.set("conversation_id", conversationId);
-    }
-    
-    const separator = authEndpoint.includes("?") ? "&" : "?";
-    popupUrl = authEndpoint + separator + authParams.toString();
-    
-    const width = 600;
-    const height = 700;
-    const left = (screen.width - width) / 2;
-    const top = (screen.height - height) / 2;
-    
-    const oauthPopup = window.open(
-      popupUrl,
-      `oauth_${serviceId}`,
-      `width=${width},height=${height},left=${left},top=${top},scrollbars=yes,resizable=yes`
-    );
-    
+
+    // The popup must open inside the click, before any await, or the browser blocks it.
+    const oauthPopup = openPopupWindow("oauth_popup");
     if (!oauthPopup) {
-      alert("Popup was blocked. Please allow popups for this site to authorize services.");
+      alert("Popup blocked. Please allow popups for this site and try again.");
       return;
     }
-    
-    oauthPopup.focus();
-  }, [auth]);
+    const params: Record<string, string> = conversationId ? { conversation_id: conversationId } : {};
+
+    // The popup cannot send this page's credentials, and a token in a URL lands in proxy logs and
+    // history, so the page mints a one-time ticket with its own headers and the popup presents that.
+    const headers = buildAuthHeaders(auth);
+    const storedJwt = preferredSsoAccessToken(readSsoTokens(tokenPrefix));
+    if (storedJwt && storedJwt.length > 20) headers.Authorization = `Bearer ${storedJwt}`;
+    const hasCredential = Boolean(headers.Authorization || headers["X-API-Key"]);
+    if (!hasCredential) {
+      // Insecure-header development mode: the dev principal rides the query.
+      const address = new URL(authEndpoint, window.location.href);
+      Object.entries({ ...params, principal_id: auth.principal || "demo-user", tenant_id: auth.tenant || "demo-org" })
+        .forEach(([name, value]) => address.searchParams.set(name, value));
+      oauthPopup.location.href = address.toString();
+      return;
+    }
+    // The ticket is tied to this page by a verifier it keeps: the popup's page asks for it before the
+    // sign-in starts, so a ticket link opened anywhere else starts nothing.
+    signInThroughPopup({ headers }, oauthPopup, authEndpoint, params).catch((error: unknown) => {
+      console.error("oauth_popup_ticket_failed", error);
+      try {
+        oauthPopup.close();
+      } catch {
+        // The popup may already be gone.
+      }
+      alert("Could not start the authorization. Sign in again and retry.");
+    });
+  }, [auth, tokenPrefix]);
 
   // Check if user is authenticated
   const isAuthenticated = useMemo(() => {
     return !!(auth.jwt || auth.serviceAccountToken || auth.apiKey);
   }, [auth.jwt, auth.serviceAccountToken, auth.apiKey]);
 
-  // Logout function
+  // A signed-in person's input is stamped for every Motet tab, so an app
+  // that signs idle people out sees work done in another app's tab.
+  useActivityStamp(isAuthenticated);
+
+  // Logout clears this app's tokens, so no signed-out credential is left
+  // in the browser.
   const logout = useCallback(() => {
     setAuth(defaultAuthState);
-    setUserDisplayName(null);
-    localStorage.removeItem("motet_jwt_token");
-    localStorage.removeItem("motet_access_token");
-    localStorage.removeItem("motet_id_token");
+    clearIdentity();
+    clearSsoTokens(tokenPrefix);
     localStorage.removeItem(opts.storageKey!);
-  }, [opts.storageKey]);
+  }, [opts.storageKey, tokenPrefix, clearIdentity]);
 
   return {
     auth,
     setAuth,
     userDisplayName,
     setUserDisplayName,
+    userOrganizationName,
+    userTenantId,
+    userProjectId,
+    tokenStoragePrefix: tokenPrefix,
     authorizedMessages,
     setAuthorizedMessages,
     showAuthModal,
@@ -483,6 +529,7 @@ export function useAuth(options: UseAuthOptions = {}) {
     handleSsoLogin,
     openOAuthPopup,
     isAuthenticated,
+    sessionExpired,
     logout,
     buildHeaders: () => buildHeaders(auth),
     buildAuthHeaders: () => buildAuthHeaders(auth)

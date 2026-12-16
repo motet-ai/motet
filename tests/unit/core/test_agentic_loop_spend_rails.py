@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-10-28
 
 Description:
     Unit coverage for the dollar, prompt-token, and tool-time ceilings.
@@ -13,6 +13,7 @@ Description:
     before max_iterations fired; spawn children also burned minutes of
     Playwright join time. These rails stop that earlier and do not write
     a Continue checkpoint. Tool time is 0 (off) unless AgentData sets it.
+    The prompt-token rail counts prompt tokens not read from cache.
 
 Usage:
     pytest tests/unit/core/test_agentic_loop_spend_rails.py
@@ -83,6 +84,37 @@ def test_prompt_token_ceiling_stops_the_turn() -> None:
     assert result is not None
     assert result["stop_reason"] == "max_prompt_tokens"
     assert "200000" in result["final_response"]
+
+
+def test_prompt_token_ceiling_leaves_out_cache_reads() -> None:
+    """A skill turn resent 268k prompt tokens, 187k of them from cache: it was not near the rail."""
+    motet = _FakeMotet()
+    result = _maybe_stop_for_spend(
+        motet,
+        _loop_data(max_prompt_tokens=200_000),
+        iterations_used=9,
+        accumulated_usage={"cost_usd": 0.31, "prompt_tokens": 230_402, "cache_read_tokens": 186_240},
+        accumulated_media=[],
+    )
+
+    assert result is None
+    assert motet.events == []
+
+
+def test_prompt_token_ceiling_counts_uncached_tokens() -> None:
+    motet = _FakeMotet()
+    result = _maybe_stop_for_spend(
+        motet,
+        _loop_data(max_prompt_tokens=200_000),
+        iterations_used=12,
+        accumulated_usage={"cost_usd": 0.40, "prompt_tokens": 400_000, "cache_read_tokens": 150_000},
+        accumulated_media=[],
+    )
+
+    assert result is not None
+    assert result["stop_reason"] == "max_prompt_tokens"
+    assert "250000 uncached of 200000" in result["final_response"]
+    assert motet.events[0]["uncached_prompt_tokens"] == 250_000
 
 
 def test_tool_time_ceiling_stops_the_turn() -> None:

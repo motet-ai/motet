@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-08
 
 Description:
-    Unit tests for ``motet-cli version`` (GET /api/v1/version). Distinct
-    from ``motet-cli --version``, which prints the local package version.
+    Unit tests for ``motet version`` (GET /api/v1/version). Distinct
+    from ``motet --version``, which prints the local package version.
 
 Dependencies:
     - pytest: Test framework

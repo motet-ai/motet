@@ -3,8 +3,8 @@ motet-python-office Third-Party Notices
 
 This image is a curated base for document/PDF skill scripts. It contains no
 Motet source code. It aggregates unmodified packages from Debian (bookworm),
-PyPI, and npm; each component remains under its own license. Aggregation in
-this image does not change any component's license.
+PyPI, npm, and the official uv image; each component remains under its own
+license. Aggregation in this image does not change any component's license.
 
 Exact installed versions are recorded in this directory:
 
@@ -23,6 +23,7 @@ Principal components and licenses
 | pandoc | GPL-2.0-or-later |
 | OpenJDK JRE (default-jre-headless) | GPL-2.0 with Classpath exception |
 | Node.js / npm | MIT (and component licenses) |
+| uv, uvx (ghcr.io/astral-sh/uv) | MIT or Apache-2.0 |
 | docx (npm, /opt/motet/npm) | MIT |
 | DejaVu fonts | Bitstream Vera license (free) |
 | Liberation fonts | SIL OFL 1.1 |

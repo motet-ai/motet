@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-04
 
 Description:
     Unit tests for motet.core.conversations.lineage: opaque isolated
@@ -87,6 +87,11 @@ class FakeRedis:
         self.sets: Dict[str, Set[str]] = {}
         self.hashes: Dict[str, Dict[str, str]] = {}
         self.ttls: Dict[str, int] = {}
+        self.changes: list = []
+
+    def xadd(self, key: str, fields: Dict[str, str], **_kwargs: Any) -> str:
+        self.changes.append((key, dict(fields)))
+        return f"{len(self.changes)}-0"
 
     def pipeline(self) -> "FakeRedis":
         return self
@@ -168,10 +173,17 @@ def test_record_ignores_incomplete(fake_redis: FakeRedis) -> None:
     assert fake_redis.sets == {}
 
 
-def test_record_sets_ttl(fake_redis: FakeRedis) -> None:
+def test_lineage_is_durable_and_logged(fake_redis: FakeRedis) -> None:
+    """Lineage never expires (conversations do not); each write and forget is in the change log."""
     iso = lineage.mint_isolated_conversation("p", tenant_id="t1")
-    assert fake_redis.ttls[f"t1:conv:children:p"] == lineage._LINEAGE_TTL_SECONDS
-    assert fake_redis.ttls[f"t1:conv:parentage:{iso.conversation_id}"] == lineage._LINEAGE_TTL_SECONDS
+    assert fake_redis.ttls == {}
+    logged = [(f["key"], f["member"], f["op"]) for _k, f in fake_redis.changes]
+    assert (f"conv:parentage:{iso.conversation_id}", "", "put") in logged
+    assert ("conv:children:p", iso.conversation_id, "put") in logged
+    lineage.forget_conversation_lineage_sync(tenant_id="t1", conversation_id=iso.conversation_id)
+    logged = [(f["key"], f["member"], f["op"]) for _k, f in fake_redis.changes]
+    assert (f"conv:parentage:{iso.conversation_id}", "", "delete") in logged
+    assert ("conv:children:p", iso.conversation_id, "delete") in logged
 
 
 def test_record_and_list_swallow_redis_failures(monkeypatch: pytest.MonkeyPatch) -> None:

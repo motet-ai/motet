@@ -6,26 +6,27 @@ The command framework, and the built-in command library written on top of it.
 
 | Path | Contents |
 |------|----------|
-| `base.py`, `capabilities.py`, `base_command_data.py`, `response_models.py` | The vocabulary: `Command`, `WorkerCapability`, `BaseCommandData`, command envelopes and typed errors |
+| `base.py`, `base_command_data.py`, `response_models.py` | The vocabulary: `Command`, `BaseCommandData`, command envelopes and typed errors |
 | `command_data_registry.py`, `command_type_registry.py` | Command type → payload class, and type registration |
-| `decorator.py` | `@distributed_command` / `@motet.command` (`on_loop` opts a bundle command onto the Taskiq portal; `resumable` opts into journaled re-entry — see `continuation.py`); re-exports `MotetContext` |
-| `motet_context.py` | Compatibility shim. Implementation is `context/` (`core`, `helpers`, `composition`, `streaming`, `observers`). `join` unwraps child envelopes on both the success path and `GatherExecutionError.partial_results`. Helpers raise on infrastructure failure; `tools.execute` returns the tool observation dict. `motet.vault` binds this command's identity — do not pass a context argument. |
+| `decorator.py` | `@motet.command` (`resumable` opts into journaled re-entry — see `continuation.py`); re-exports `MotetContext`. Calling a decorated command inside a running one builds a child instance with the caller's ids, cancel scopes and a copy of its metadata, the same context a `(command, data)` child of `do` / `join` gets; an explicit `metadata=` replaces the caller's; `activity="..."` gives the command a row in a client's activity view |
+| `activity.py` | `write_activity`: the `activity` frame the decorator writes for a labelled command (`running` on the body's first entry, then `done` or `failed`, never on a resumed slice), to the command's stream when it is a task response stream and otherwise to the task's; a failure carries the public code, a fixed message and `error_ref`, never the error's text |
+| `context/` | MotetContext (`core`, `helpers`, `descriptors`, `state`, `composition`, `streaming`, `observers`). `motet.state` is the running bundle's key-value state, keyed by the command's identity and scope; values are sealed under the tenant's key, at most 256 KB, and every write is logged to the tenant's change log. `motet.commands.get` returns a `CommandHandle`, which composition accepts where it accepts a command function. `join` unwraps child envelopes on both the success path and `GatherExecutionError.partial_results`. Helpers raise on infrastructure failure; `tools.execute` returns the tool observation dict. `motet.vault` binds this command's identity — do not pass a context argument — and refuses platform credentials and tenant encryption keys (reads and writes); runtime code that reads a platform provider key uses `runtime_vault_client`. |
 | `distributed.py` | `DistributedCommand` base, routing, registry, execute |
-| `distributed_types.py` | `DistributionStrategy`, `ScheduleType`, `WorkerAssignment`, `DistributedCommandContext` |
+| `distributed_types.py` | `ScheduleType`, `DistributedCommandContext` |
 | `distributed_serialization.py` | Redis / msgpack transport mixin |
 | `distributed_streaming.py` | Task/command stream helpers mixin |
 | `distributed_responses.py` | Success/error response mixin |
 | `command_data_classes.py` | Payload models for the built-in commands |
-| `concurrency.py` | Composition primitives: gather / dispatch / map. Gather/map fan-in loads Motet `cmd:outcome` first and BLPOP-waits only leftovers (#242); a missed result wake cannot hide a stored envelope. Join wait limits inherit remaining parent time and cover child max + 30s. EventBus events are observability. Dispatch stays fire-and-forget. |
-| `continuation.py` | Journaled re-entry for `@motet.command(resumable=True)`: `suspend=True` waits on `do`/`join`/`apply`/`maybe` release the worker slot; a Redis continuation node (barrier + resume metadata, tenant-prefixed) and a journal of composition results let the body re-enter from the top when children complete. Resume slices reuse the first slice's transport waiter id; an epoch guard drops stale duplicates; the sweeper (run from the parent-coordinator cleanup thread) fails expired nodes closed and re-enqueues resumes lost to worker death. `dispatch` is journaled in resumable bodies so replay does not re-fire it. |
-| `suspend_policy.py` | Shared wait policy: env flag AND an active continuation journal. Turn and workflow wrappers keep their own flag names. |
+| `concurrency.py` | Composition primitives: gather and map commands, and the child routing `motet.dispatch` runs in the caller (`_route_children`; dispatch has no coordinator command). Gather/map fan-in loads Motet `cmd:outcome` first and BLPOP-waits only leftovers (#242); a missed result wake cannot hide a stored envelope. An absent outcome is the normal answer to that first look, so the join reads through the manager's `find_command_wait_outcome` (None, no log line) rather than `retrieve_command_wait_outcome` (raises `CommandResultMissing`); a stored outcome that does not decrypt (`RecordUnreadable`) fails the gather or map with that error instead of waiting for a child that already ran, an outage on that read fails it as itself, and a child whose wake said finished with nothing stored warns. Join wait limits inherit remaining parent time and cover child max + 30s. EventBus events are observability. Dispatch stays fire-and-forget and raises only when no child can be routed. A child with no eligible worker fails alone and its siblings run; a product tenant's child first wakes its released seat (the parked dispatch's wake, once per tenant and bundle) and is routed again. |
+| `continuation.py` | Journaled re-entry for `@motet.command(resumable=True)`: `suspend=True` waits on `do`/`join`/`apply`/`maybe` release the worker slot; a Redis continuation node (barrier + resume metadata, tenant-prefixed, clear) and a journal of composition results (a parked call's response sealed under the tenant's key, opened at replay; an awaiting entry holds child ids) let the body re-enter from the top when children complete. Resume slices reuse the first slice's transport waiter id; an epoch guard drops stale duplicates; the sweeper (run from the parent-coordinator cleanup thread) fails expired nodes closed and re-enqueues resumes lost to worker death. `dispatch` is journaled in resumable bodies so replay does not re-fire it. Children are routed before the node is written; a child with no worker wakes a released seat once, the same wake a parked dispatch runs. A resume slice is routed the same way: a resumed command whose seat is released (its tenant's, or its hosted bundle's) wakes it once and is routed again, and one still unroutable or whose wake failed fails closed; a bundle command's resume never falls back to another worker. The sweeper only requests a wake and routes on a later sweep. |
+| `suspend_policy.py` | Wait policy: env flag AND an active continuation journal. `suspend_turn_waits` (`MOTET_TURN_SUSPEND_WAITS`) and `suspend_workflow_waits` (`MOTET_WORKFLOW_SUSPEND_WAITS`) flip independently. |
 | `once.py` | Allocate-once string cache (`cmd:wf_run:`, isolate mint, spawn child ids) so journal re-entry reuses the same identities. |
-| `builtin/` | The built-in command library: memory, model, tool, rag, artifacts, conversation, derivation, schedule, reasoning, agent, workflow, transform, worker_lifecycle |
+| `builtin/` | The built-in command library: memory, model, tool, rag, artifacts, conversation, derivation, schedule, reasoning, agent, workflow, transform, worker_lifecycle, tenancy, devices, previews (`core.preview_wake`: wakes a sleeping preview's workspace for its owner) |
 
 ## Why this is one package
 
 Reasoning, tools, memory, artifacts, and workers all *write* commands, so they
-all need the `Command` base, `WorkerCapability`, `BaseCommandData`, and the
+all need the `Command` base, `BaseCommandData`, and the
 response models. They are peers that share a framework.
 
 The built-in commands live here too, in `builtin/`, rather than being scattered
@@ -52,8 +53,13 @@ scope. **Keep it that way.**
 
 ## Registration is explicit
 
-`@distributed_command` registers a command when its module is imported, and
-those imports live in `DistributedCommand._ensure_commands_registered`.
+`@motet.command` registers a command when its module is imported, and
+those modules are listed in `COMMAND_MODULES` (`command_modules.py`).
+`DistributedCommand._ensure_commands_registered` imports them one at a time:
+a module that fails to import is logged at error
+(`command_module_import_failed`) and costs only its own commands. A worker
+asked for a type it does not hold raises `UnknownCommandTypeError` with its
+registry size and boot id, and the task layer answers the caller at once.
 
 **Adding a command module means adding it to that list.** Package `__init__`
 does not import every sibling as a backstop, so an unlisted module is an
@@ -79,11 +85,11 @@ graph LR
 
 ### Base Infrastructure
 
-> Import `Command` / `CommandContext` / `CommandStatus`, `WorkerCapability`,
+> Import `Command` / `CommandContext` / `CommandStatus`,
 > `BaseCommandData`, the response models, and both registries from
 > `motet.core.commands`. Prefer
 > `from motet.core.commands.decorator import MotetContext`
-> or `from motet.core.commands.motet_context import MotetContext`.
+> or `from motet.core.commands.context import MotetContext`.
 
 #### Command Execution Engine (Distributed)
 - Use `DistributedCommandInvoker` for distributed command execution with routing
@@ -93,16 +99,13 @@ graph LR
 
 #### `distributed.py` - Distributed Command Infrastructure
 - **`DistributedCommand`**: Base class for commands that can be distributed across workers (mixins for serialization, streaming, and response envelopes; types in `distributed_types.py`)
-- **`DistributionStrategy`**: Strategies for distributing commands (single_worker, parallel_fanout, etc.)
 - **`DistributedCommandContext`**: Enhanced context for distributed execution
 - Public import path: `from motet.core.commands.distributed import …`
 
-**Worker Capabilities Include:**
-- `REASONING`, `MODEL_INFERENCE`, `TOOL_EXECUTION`
-- `MEMORY_OPERATIONS`, `BROWSER_OPERATIONS`
-- `DEPLOYMENT` (bundle deploy pipeline — deployer worker only)
-- `MCP_INTEGRATION`, `EMBEDDINGS`, `FILE_OPERATIONS`
-- And many more specialized capabilities
+**Where a command runs:** every command belongs to one component
+(`motet.core.workers.components.component_of`), computed from its name and
+data; the router sends it to a worker that serves that component. Commands
+declare no routing requirements.
 
 #### `utils.py` - Utility Functions
 - **`format_tool_observation_text`**: Formats tool results for display
@@ -125,7 +128,7 @@ validate_command_data("core.agent_turn", {"messages": [{"role": "user", "content
 validate_command_data("core.agent_turn", {"message": "hi"})
 # 'unknown command_data field(s) for core.agent_turn: message. Valid fields:...
 # Did you mean "messages": [{"role": "user", "content": "..."}]?'
-validate_command_data("core.tool_execution", {"tool": "core.note"})
+validate_command_data("core.tool_execution", {"tool": "core.web_search"})
 # "unknown command_data field(s) for core.tool_execution: tool. Valid fields:..."
 ```
 
@@ -139,7 +142,10 @@ without this check a payload like `{"message": "hi"}` for `core.agent_turn` is
 accepted, `messages` stays empty, and the turn runs with no user input — surfacing
 much later as a provider error. Callers that create schedules (`core.schedule_command`
 and `POST /api/v1/schedules`) validate at creation time, because a schedule is
-immutable and may be recurring. Every other entry point gets warning-mode visibility:
+immutable and may be recurring. A schedule's core target must also be a member command
+(`api_exposure.schedule_target_refusal`, the groups the execute route holds callers
+to): `core.schedule` refuses a platform command or a runtime step as its target, and
+a fire refuses one too. Every other entry point gets warning-mode visibility:
 `DistributedCommand._deserialize_command_data` logs `command_data_unknown_fields_dropped`
 whenever a payload carries keys the data class discards.
 
@@ -147,7 +153,7 @@ whenever a payload carries keys the data class discards.
 
 ### 1. Conversation Analysis (incl. Intent) (`conversation_analysis/`)
 
-Intent classification is handled by the conversation analysis system (no standalone `IntentClassificationCommand`).
+Intent classification is handled by the conversation analysis system (`core.intent_analysis`).
 
 #### `conversation_analysis` (decorator-based)
 Orchestrates multi-dimension analysis. **No dimension runs by default**: `intent`, `context`, `complexity`, `tone`, and `user_profile` are all opt-in. They remain available for callers that want the labels for their own purposes. Use `ConversationAnalysisData` for the payload.
@@ -156,7 +162,7 @@ Routing tiers: trivial turns (closed allowlist of greetings/acks/thanks) skip an
 
 Lightweight analysis still emits an `intent` label, but nothing routes on it. A turn that genuinely needs parallel work calls `core.spawn_agents` mid-loop, once it knows — as an ordinary tool, keeping its history and its control of the turn.
 
-On a turn, analysis inherits that turn's provider and model — the same pair `core.spawn_agents` sub-agents inherit — unless `MOTET_ANALYSIS_MODEL` is set. A model pin without a provider keeps the turn's vendor; set `MOTET_ANALYSIS_PROVIDER` only to send analysis elsewhere. Direct calls with both unset still let `model_inference` resolve the stack defaults. Pin `analysis_model` / `analysis_provider` on the data to override a single call. Each dimension attaches an `OutputContract` built from its `*Result` model, so adapters that can constrain generation do — JSON Schema on OpenAI and Gemini, GBNF grammar locally, a forced tool on Anthropic — and the rest degrade to the prompt plus the dimension's heuristic fallback. Because those result models are the schema source, `Complexity` from `motet.core.reasoning.constants` is literally what the model is asked to emit, and editing it changes the contract.
+On a turn, analysis inherits that turn's provider and model — the same pair `core.spawn_agents` sub-agents inherit — unless `MOTET_ANALYSIS_MODEL` is set. A model pin without a provider keeps the turn's vendor; set `MOTET_ANALYSIS_PROVIDER` only to send analysis elsewhere. Direct calls with both unset still let `model_inference` resolve the stack defaults. Pin `analysis_model` / `analysis_provider` on the data to override a single call. Each dimension attaches an `OutputContract` built from its `*Result` model, so adapters that can constrain generation do — JSON Schema on OpenAI and Gemini, GBNF grammar locally, a forced tool on Anthropic — and the rest degrade to the prompt plus the dimension's heuristic fallback. Because those result models are the schema source, `Complexity` from `motet.core.reasoning.constants` is literally what the model is asked to emit, and editing it changes the contract. The five dimensions share one body, `conversation_analysis/classifier.py` (`run_classifier`: messages, settings at temperature 0.1 with no provider built-in tools, the output contract, code-fence stripping, JSON parse, the heuristic fallback; `history_block`: the last 10 messages of history); each dimension module keeps its prompt, result model, token cap and fallback.
 
 #### `intent_analysis` (decorator-based)
 Focused intent-only analysis. Use `IntentAnalysisData` for the payload. Classifies user intent (greeting, question, task_request, etc.), confidence levels, and strategy hints.
@@ -170,18 +176,16 @@ Focused intent-only analysis. Use `IntentAnalysisData` for the payload. Classifi
 ### 2. Memory Commands (`memory.py`)
 
 #### `memory_store` (decorator-based)
-Stores content in distributed memory systems. Use `MemoryStoreData` for the payload.
+Stores one row in the caller's tenant and project. Use `MemoryStoreData` for the payload. A principal or global row (`long_term`, or `scope_type` `principal`) is a fact with `source`, `kind`, `subject`, `entities`, `confidence`, `pinned`, `safety_critical` and `evidence_span` (`pinned=True` is an explicit pin; `safety_critical` pins; omitted, a stated or confirmed profile fact is pinned automatically); a current fact with the same subject is superseded. Other rows are conversation episodes and turn scratch, written by the runtime. Long-term rows queue `memory_vector_index`.
 
-**Features:**
-- Content storage with metadata and tags
-- Automatic embedding generation
-- Tenant isolation support
+#### `memory_vector_index` (decorator-based)
+Embeds one stored long-term row into the tenant's vector index (embedding and retrieval fields, never text).
 
-#### `memory_consolidation` (decorator-based)
-Consolidates short-term memories into long-term storage. Use `MemoryConsolidationData` for the payload.
+#### `conversation_search` (decorator-based)
+Passages from the caller's own conversations in the project (`ConversationSearchData`: `query`, `limit`, `since`, `until`, `include_current`, `include_older`): exchanges and summaries by meaning, keywords and date, never injected into a turn; `include_older` (or nothing else matching) also runs the detailed search over the caller's shelved conversations on the platform (`core.conversation_older_search`). Command code calls it as `motet.conversations.search(...)`; bundle code needs `conversations: read`, also when it reaches the tool. `core.memory_index_exchange` (`builtin/memory_extraction.py`, `MemoryIndexExchangeData`) writes the exchange row a turn adds, dispatched by `after_turn`.
 
-#### `memory_tag`, `memory_recall`, & `memory_forget` (decorator-based)
-Tag-based memory operations, recall, and targeted delete. Use `MemoryTagData`, `MemoryRecallData`, and `MemoryForgetData` for the payload.
+#### `memory_recall` & `memory_forget` (decorator-based)
+Recall of the caller's and the project's facts (`MemoryRecallData`: `query`, `limit`, `include_superseded`; by meaning for a query, newest first without one) and forget of the caller's facts (`MemoryForgetData`: `memory_ids`, `description`, `subject`). `description` forgets the facts that match it by meaning, and `subject` the current facts stored under a subject; they come back under `forgotten`, or the closest current facts under `candidates` when nothing matched. A forgotten fact takes the facts it superseded with it (`cascaded`).
 
 **Worker Requirements:** `MEMORY_OPERATIONS`, `VECTOR_OPERATIONS`, `EMBEDDINGS`
 
@@ -208,22 +212,20 @@ Generates embeddings for text content. Use `EmbeddingData` for the payload.
 
 **Worker Requirements:** `MODEL_INFERENCE`, `MODEL_STREAMING`, `EMBEDDINGS`
 
-### 4. Orchestration Commands (`orchestration.py`, `turn/` package)
+### 4. Orchestration Commands (`motet/core/orchestration/turn/`)
 
-The orchestration commands are split across modules (GitHub issues #146 / #147). The `turn/` package owns the agent-turn surface:
+The `motet/core/orchestration/turn/` package owns the agent-turn surface:
 
-- `turn/command.py` — `@distributed_command` `agent_turn` entry (prepare → hooks → reason → complete) and turn-lifecycle helpers
+- `turn/agent_turn.py` — `@motet.command` `agent_turn` entry (prepare → hooks → reason → complete) and turn-lifecycle helpers
 - `turn/prepare.py` — message / model-policy / input / tool-schema helpers
 - `turn/complete.py` — media collection + the terminal stream/return path
 - `turn/outcome.py` — `TurnOutcome` / `HandedBackToolCall` classifier + suspended/auth gates (shared finalize policy)
-- `turn/resume_agent_turn.py` — `@distributed_command` `resume_agent_turn` (orchestration-owned resume: calls Turn Runtime `resume_turn`, then the same outcome gate + finalize + complete path)
+- `turn/resume_agent_turn.py` — `@motet.command` `resume_agent_turn` (orchestration-owned resume: calls Turn Runtime `resume_turn`, then the same outcome gate + finalize + complete path)
 - `turn/runtime/` — Turn Runtime: `persist.py` checkpoint writes, `resume.py` private re-entry, `start.py` / `resume_turn` / `continue_after_budget` return `TurnResult`
-- `turn/__init__.py` — re-exports the public API so `from.turn import...` keeps working
+- `turn/phases.py` — the surrounding commands (`prepare_context`, `finalize_turn`, `page_context`)
+- `turn/__init__.py` — re-exports the public API
 
-`orchestration.py` owns the surrounding commands (`memory_reset`, `prepare_context`, `finalize_turn`, `page_context`) while re-exporting `agent_turn`, `resume_agent_turn`, and turn-lifecycle helpers. Hooks remain inline in `agent_turn` for this slice.
-
-#### `memory_reset` (decorator-based)
-Resets working and conversation memory. Use `MemoryResetData` for the payload.
+Hooks run inline in `agent_turn`.
 
 **Features:**
 - Selective memory clearing
@@ -241,12 +243,21 @@ Prepares execution context for reasoning. Use `PrepareContextData` for the paylo
 #### `finalize_turn` (decorator-based)
 Finalizes conversation turns and cleanup. Use `FinalizeTurnData` for the payload. When the assistant response ends with a question, a heuristic `pending_action` marker (question text + this turn's tool shortlist) is attached to the root assistant message in the canonical transcript; `FinalizeTurnData.pending_action_carry` re-attaches an unconsumed deferred proposal (capped carry-forward).
 
+The transcript row is written inline on the worker (`motet.memory.store_row` runs `core.memory_store`'s checks without a command round trip). Then, on a completed root turn, `after_turn` (`builtin/memory_extraction.py`) dispatches one `core.memory_after_turn` (`motet.dispatch` routes and enqueues it in the caller, no wait), which applies the organization's memory policy: it indexes the exchange, dispatches `core.memory_extract` (chat agents by default; never a sub-agent turn, a "don't remember this chat" conversation or a trivial message) and reschedules the conversation's summary, dispatching the person's own due `core.memory_summarize` commands. It never fails the turn.
+
 **Worker Requirements:** `MEMORY_OPERATIONS`, `TASK_SCHEDULING`
+
+#### `memory_extract` and `memory_summarize` (decorator-based)
+Background memory (`builtin/memory_extraction.py`). `core.memory_extract` (`MemoryExtractData`: the turn's user messages, the agent's previous message as context, tool previews as evidence, the turn id and agent) re-checks the policy, the conversation's switch and the monthly extraction budget, then makes one call to the organization's extraction model through `core.model_inference` and writes the checked ADD / UPDATE / NOOP / CONFLICT operations (`motet.core.memory.extraction`). `core.memory_summarize` (`MemorySummarizeData`) writes or refreshes a quiet conversation's summary. Both return an `outcome` and ids and counts, never fact text; a refusal or malformed answer writes nothing and is not retried. A failed model call completes the command with `outcome: "model_failed"`, the failure's `error_code`, message and `retryable`, logs `memory_extraction_failed` and counts toward the organization's extraction health (`motet.core.memory.extraction_health`); it is not retried. `extract_turn(motet, data, call_model=...)` is the extraction body with an injected model (the memory evaluation replays recorded answers through it).
+
+**Worker Requirements:** `MEMORY_OPERATIONS`
 
 #### Turn outcome gate + resume (issue #147)
 `classify_loop_outcome` maps loop payloads to `complete` / `suspended` / `auth_required` with an explicit `should_finalize` bit. Suspended and auth_required skip the completed-turn finalize. `agent_turn` and `resume_agent_turn` branch on `TurnResult.kind`; a `suspended` kind emits a terminal `suspended` stream event (or nested `agent_turn_suspended`) carrying typed `handed_back_tool_calls` and returns `suspended: true`.
 
 A second bit, `history_only_finalize`, distinguishes the two incomplete outcomes. Suspension writes nothing because its resume writes the single transcript for the logical turn. `auth_required` has no checkpoint and no resume handle — the user authorizes out of band and starts a new turn — so it stores conversation history with `update_memory=False`; otherwise the question and the authorization prompt would both be lost. The gate decides *when* to persist; the caller supplies a `persist_history` callback because only it has the turn's messages and transcript sequence.
+
+An `auth_required` answer carries what the thread's card reads: the entry's `state`, the `action` that fixes it, the `entry`, its `kind` (`sign_in` or `token`), the `consumer`, a `reason` and the endpoints. `builtin/auth_handler.py` names those fields once (`AUTH_CARD_FIELDS`) and fills them with one function (`auth_card_fields`), which the tool's answer, the sign-in tools' answers, the loop's `auth_required` frame, the turn's `end` frame and result, and a paused workflow's challenge all use. The turn's stored text (`to_user_message`) names the action for the state, since a reloaded conversation shows the text and not the card.
 
 Gate and completion responses still carry `stop_reason` / `suspended` / `outcome` on the public command dict. In-process callers and the OpenAI facade resume mapper consume `TurnResult.kind`.
 
@@ -261,9 +272,9 @@ By default `agent_turn` prepends the agent’s configured `system_prompt` (motet
 **The primary command for executing any tool through distributed workers.**
 
 **Supported Tools:**
-- **Built-in tools**: `web_search`, `http_get`, `file_read`, `math_eval`
+- **Built-in tools**: `core.web_search`, `core.http_get`, `core.device_file_read`, `math_eval`
 - **MCP tools**: `mcp.playwright.*`, `mcp.weather.*`
-- **Memory tools**: `memory_tag`, `memory_recall`, `memory_forget`
+- **Memory tools**: `core.memory_store`, `core.memory_recall`, `core.memory_forget`
 - **Custom tools**: Any registered tool
 
 **Features:**
@@ -273,6 +284,7 @@ By default `agent_turn` prepends the agent’s configured `system_prompt` (motet
 - Memory storage of observations
 - Metrics collection (execution time, success/failure rates)
 - Resumable: long-wait tools such as `core.spawn_agents` may `join(..., suspend=True)` so the tool slot is released while child agents run
+- One outcome per call: right after the tool runs it decides `success`, `auth_required`, or `error` (the tool raised, or returned an MCP `isError` / `status: "error"` result) with `tool_failure`'s code. The invocation record, the client stream frame and the agent loop all use it: the result carries it as `tool_outcome`, and a raised exception carries it into the error envelope's `details.tool_outcome`
 
 #### `tool_list` (decorator-based)
 Lists all available tools from worker registries.
@@ -287,7 +299,7 @@ Discovers relevant tools based on content and context.
 Distributed commands for the Conversations API: list, get, clear, register, rename.
 
 - **`conversations_list`** — List conversations for the principal in the tenant (from motet context); returns id, title, created_at, updated_at.
-- **`conversation_get`** — Get one conversation: history (from canonical `conversation_transcript` replay) plus memory/vector counts. Memory count is the conversation index size (no decrypt). When the index has rows but replay is empty, `warning` explains that stored messages cannot be decrypted. Uses shared helper in `motet.core.conversations.transcript_replay`.
+- **`conversation_get`** — Get one conversation: a page of its history (from canonical `conversation_transcript` replay; the newest `page_size` turns, 50 unless set, or with `cursor` the turns before the page that returned it, and `next_cursor` for the page before), memory/vector counts, and `summary` (the conversation's summary row for its owner: `text`, `sentences` with `fact_ids`, `summarized_at`; None until it has gone quiet). Memory count is the conversation index size (no decrypt). When the index has rows but replay is empty, `warning` explains that stored messages cannot be decrypted. Uses shared helper in `motet.core.conversations.transcript_replay`.
 - **`conversation_clear`** — Remove from registry and clear memory/vector by session tag, including isolated descendants.
 - **`conversation_register`** — Register or touch a conversation in the registry (ensure it exists, update updated_at).
 - **`conversation_rename`** — Update a conversation's display title in the registry.
@@ -312,34 +324,15 @@ Resumable: step waits suspend when `MOTET_WORKFLOW_SUSPEND_WAITS` is on.
 - Data extraction → Processing → Storage
 - Multi-step research workflows
 
-#### `full_workflow_execution` (decorator-based)
-Comprehensive workflow execution with orchestrator integration.
-
-**Worker Requirements:** Dynamically inferred from workflow modules (MODEL_INFERENCE, MEMORY_OPERATIONS, TOOL_EXECUTION, REASONING, TASK_SCHEDULING)
-
-**Usage:**
-```python
-from motet.core.commands.builtin.workflow import full_workflow_execution, FullWorkflowData
-
-# Inside decorated command:
-try:
- result = motet.do(full_workflow_execution, data=FullWorkflowData(workflow=workflow_obj))
- # result is the workflow domain payload (status, step_results,...)
-except CommandExecutionError as e:
- logger.error("Workflow execution failed", error=str(e))
- raise
-```
-
 ## Command Relationships
 
 ### Execution Flow
 ```
 1. Intent Classification → Determines routing strategy
-2. Memory Reset → Clears working memory
-3. Context Preparation → Gathers relevant context
-4. Reasoning/Planning → Determines execution approach
-5. Tool/Workflow Execution → Performs actual work
-6. Memory Storage → Stores results and observations
+2. Context Preparation → Gathers relevant context
+3. Reasoning/Planning → Determines execution approach
+4. Tool/Workflow Execution → Performs actual work
+5. Memory Storage → Stores results and observations
 7. Turn Finalization → Cleanup and response formatting
 ```
 
@@ -347,7 +340,7 @@ except CommandExecutionError as e:
 ```
 conversation_analysis (intent / context)
  ↓
-memory_reset → prepare_context
+prepare_context
  ↓
 reasoning (agentic_loop)
  ↓
@@ -356,38 +349,18 @@ tool_execution ←→ workflow_execution
 memory_store → finalize_turn
 ```
 
-### Worker Capability Mapping
-```
-REASONING workers:
-- reasoning
-- complexity_analysis
+### Component Mapping
+The name tables in `motet/core/workers/components.py` place every command:
 
-MODEL_INFERENCE workers:
-- model_inference
-- model_stream
-- embedding_generation
-
-TOOL_EXECUTION workers:
-- tool_execution
-- tool_list
-- tool_discovery
-
-MEMORY_OPERATIONS workers:
-- memory_store
-- memory_consolidation
-- memory_tag
-- memory_recall
-- memory_forget
-- memory_reset
-
-BROWSER_OPERATIONS workers:
-- workflow_execution (for browser workflows)
-- tool_execution (for MCP Playwright tools)
-
-DEPLOYMENT workers (deployer worker only):
-- core.deploy_bundle, core.validate_bundle, core.publish_bundle
-- core.propagate_bundle, core.rollback_bundle, core.undeploy_bundle
-```
+| Component | Commands | Served by |
+|---|---|---|
+| `core` | Every core command not listed below: `agent_turn`, `model_inference`, `model_stream`, `tool_execution` of core tools, memory, conversation, workflow | The tenant's Core seat |
+| `core.media` | `core.derive_video_visuals`, `core.derive_video_transcript` | The tenant's media seat |
+| `core.device` | `core.tool_execution` of a device tool (`core.device_file_*`, clipboard, `core.device_shell`, `core.device_process_control`) | The tenant's device broker seat, which runs each call's leaf on the person's device |
+| `mcp` | `core.tool_execution` of an `mcp.<server>.<tool>` | The tenant's Core seat |
+| `platform` | Seat lifecycle, `core.deploy_bundle` / `core.publish_bundle` and the rest of the deploy pipeline, schedules, `core.admin_read` (a platform admin's reads) | Platform workers |
+| `bundle:<id>` | A hosted bundle's commands, tools and `core.event_handler_invoke` of its handlers | That bundle's seat |
+| `runtime` | `core.gather`, `core.map` | Pinned to the calling worker |
 
 ## Usage Patterns
 
@@ -419,8 +392,7 @@ command = model_inference(data=ModelInferenceData(messages=[{"role": "user", "co
  task_id="task_456",
  conversation_id="conv_789",)
 
-# Command automatically routes to appropriate worker
-# based on MODEL_INFERENCE capability
+# Command routes to a worker that serves its component (core)
 global_invoker.initialize
 result = global_invoker.execute_command(command)
 ```
@@ -451,7 +423,7 @@ Commands automatically track parent-child relationships for task flow visualizat
 # agent_turn (decorator-based) creates sub-commands during execution.
 # When a command creates sub-commands (e.g. via motet.do), the parent
 # relationship is automatically detected from execution context.
-# Example: agent_turn runs conversation_analysis, memory_reset, prepare_context,
+# Example: agent_turn runs conversation_analysis, prepare_context,
 # reasoning, finalize_turn — each child gets parent_command_id from context.
 ```
 
@@ -471,7 +443,6 @@ Commands automatically track parent-child relationships for task flow visualizat
 agent_turn (parent)
  ├── conversation_analysis (child)
  │ └── model_inference (grandchild)
- ├── memory_reset (child)
  ├── prepare_context (child)
  ├── reasoning (child)
  │ └── model_stream (grandchild)
@@ -479,23 +450,6 @@ agent_turn (parent)
 ```
 
 This enables powerful debugging, tracing, and visualization of complex command execution flows.
-
-## Command Services
-
-Each command category includes a corresponding service class that provides high-level orchestration:
-
-- **`IntentCommandService`**: Intent classification orchestration
-- **`ModelCommandService`**: Model operation orchestration
-- **`OrchestrationCommandService`**: Core orchestration flow
-- **`PlanningCommandService`**: Planning operation orchestration
-- **`ReasoningCommandService`**: Reasoning strategy orchestration
-- **`workflow_execution` / `full_workflow_execution`**: Decorated workflow commands
-
-These services handle:
-- Command creation and configuration
-- Error handling and retries
-- Result aggregation and formatting
-- Integration with the broader orchestration system
 
 ## Error Handling & Resilience
 
@@ -505,8 +459,10 @@ These services handle:
 - **Timeout Management**: Per-command timeout configuration
 - **Graceful Degradation**: Fallback strategies for failed commands
 
+### Errors callers see
+`public_errors.py` holds the contract: `DispatchErrorCode` (why a dispatch returned no result, on executor results as `error_code`), `CommandDispatchError` (what the invoker raises, a `RuntimeError` whose text is `Command execution failed: <reason>`), and `public_error_for`, which maps any exception or message to a `PublicError` (`code`, user-safe `message`, `retryable`, `retry_after_seconds`, HTTP status). `envelope_error(result)` reads a command's error envelope, also inside the invoker's wait-outcome wrapper. `tool_failure(tool_name, error)` is the failure one tool call shows a client: `tool_failed` or a recognised cause such as `timeout`, with the fixed text "The tool '<name>' failed."
+
 ### Error Recovery
-- **Undo Operations**: Commands support undo with stored undo_data
 - **Compensation Actions**: Failed workflows can trigger compensation
 - **State Rollback**: Memory and context can be restored on failures
 
@@ -519,7 +475,7 @@ These services handle:
 
 ### Metrics Collection
 - Command execution times and success rates
-- Worker utilization and capability usage
+- Worker utilization and the component each command ran in (`CommandMetadata.component`)
 - Tool execution metrics (via ToolExecutionCommand)
 - Memory operation performance
 
@@ -535,31 +491,30 @@ Bundle build, deploy, propagate, rollback, and hot-reload live in
 They are distributed commands, but nothing about them is orchestration, so they
 are documented with the rest of the bundle lifecycle rather than here.
 
-Note that `motet.core.orchestration.commands` deliberately does **not**
-re-export them; import from `motet.core.bundles.deploy` /
-`motet.core.bundles.bundle_reload` directly.
+Import them from `motet.core.bundles.deploy` /
+`motet.core.bundles.bundle_reload`.
 
 ## Extension Points
 
 ### Adding New Commands (Traditional)
 1. Inherit from `DistributedCommand`
-2. Define required worker capabilities
-3. Implement serialization/deserialization
-4. Add to `__init__.py` exports
-5. Create corresponding service class if needed
+2. Implement serialization/deserialization
+3. Add to `__init__.py` exports
+4. Create corresponding service class if needed
+5. If it is not `core` work (it runs `ffmpeg`, needs platform authority, or acts on a person's device), add its name to the matching table in `motet/core/workers/components.py`
 
 ### Adding New Commands via Bundles ✅ **RECOMMENDED**
-1. Use `@motet.command` or `@distributed_command` decorator in a bundle’s `commands/*.py`
+1. Use the `@motet.command` decorator in a bundle’s `commands/*.py`
 2. Define Pydantic data class for input; use `motet` for tools, memory, etc.
-3. Deploy the bundle via **POST /api/v1/deploy** or **`motet-cli deploy git-deploy`** / **`motet-cli deploy dir-deploy`**
+3. Deploy the bundle via **POST /api/v1/deploy** or **`motet deploy git-deploy`** / **`motet deploy dir-deploy`**
 4. Commands are namespaced as `bundle_id.command_type` and available on targeted workers after reload
-5. No worker image rebuild for code-only changes; validate with **POST /api/v1/deploy/validate** or **`motet-cli bundle lint`**
+5. No worker image rebuild for code-only changes; validate with **POST /api/v1/deploy/validate** or **`motet bundle lint`**
 
-### Custom Worker Capabilities
-1. Add to the `WorkerCapability` enum in `motet/core/commands/capabilities.py` (and mirror it in `motet_sdk.capabilities`)
-2. Update worker registration
-3. Implement capability-specific logic
-4. Update routing and distribution logic
+### New Components
+1. Add the component and its commands to the name tables in `motet/core/workers/components.py`
+2. Add it to the image targets that implement it (`IMAGE_TARGETS`) and to the worker kinds that serve it (`serves`)
+3. Add its build-time requirements (`REQUIRED_MODULES` / `REQUIRED_PROGRAMS`) so `python -m motet.core.workers.components check` fails an image that lacks them
+4. If a seat should wake for it, add it to `WAKES`
 
 ### Integration with External Systems
 - Commands can integrate with external APIs
@@ -571,14 +526,12 @@ re-export them; import from `motet.core.bundles.deploy` /
 
 ### Command Design
 - Keep commands focused and single-purpose
-- Use appropriate worker capabilities
 - Include comprehensive error handling
 - Support serialization for distributed execution
 
 ### Performance Optimization
 - Use appropriate timeout values
 - Configure retry policies based on operation type
-- Leverage worker capabilities for optimal routing
 - Monitor and optimize command execution patterns
 
 ### Security Considerations

@@ -2,10 +2,10 @@
  * Motet - Motet UI Common - Request Context Storage Tests
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-07
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Unit tests for per-conversation composer override persistence.
@@ -49,7 +49,6 @@ const storage = new MemoryStorage();
 (globalThis as unknown as { localStorage: MemoryStorage }).localStorage = storage;
 
 const MAP_KEY = "overrides_by_conversation";
-const LEGACY_KEY = "overrides";
 const defaults = defaultRequestOverrides();
 
 test("parseOverridesMap ignores a single Overrides blob", () => {
@@ -151,25 +150,6 @@ test("seedConversationFromLastUsed falls back to the current composer when last-
   assert.equal(seeded.model_name, "gpt-5");
   assert.equal(seeded.enable_thinking, true);
   assert.equal(readLastUsedOverrides(MAP_KEY, defaults)?.reasoning_effort, "low");
-});
-
-test("legacy single-object key seeds only the first conversation when the map is empty", () => {
-  storage.clear();
-  storage.setItem(LEGACY_KEY, JSON.stringify({
-    model_provider: "openai",
-    model_name: "gpt-5",
-    enable_thinking: true,
-    reasoning_effort: "low",
-  }));
-
-  const seeded = loadOverridesForConversation(MAP_KEY, "open-now", defaults, LEGACY_KEY);
-  assert.equal(seeded.model_name, "gpt-5");
-  assert.equal(seeded.enable_thinking, true);
-  assert.equal(seeded.reasoning_effort, "low");
-
-  const other = loadOverridesForConversation(MAP_KEY, "other-chat", defaults, LEGACY_KEY);
-  assert.deepEqual(other, defaults);
-  assert.equal(readOverridesMap(MAP_KEY)["other-chat"], undefined);
 });
 
 test("removeOverridesMapEntries drops deleted conversations", () => {

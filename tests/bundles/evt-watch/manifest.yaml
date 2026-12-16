@@ -1,0 +1,15 @@
+format_version: "1"
+type: tools
+namespace: "evt-watch"
+name: "evt-watch"
+version: "1.1.0"
+description: "Event handler check: reacts to hello-world tool runs, its own events, a failing handler and a loop."
+run_as: ["evt-watch/bot"]
+permissions:
+  events:
+    publish: true
+    observe: ["core.tool_execution_*", "evt-watch.*", "webhook.e2e-orders.*"]
+    observe_scope: tenant
+    publishes:
+      - kind: tool_seen
+        schema: schemas/tool_seen.json

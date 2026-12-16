@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-18
 
 Description:
     Unit tests for the Taskiq loop-lag watchdog: running-command stack,
@@ -91,7 +91,7 @@ def test_check_stall_logs_warning() -> None:
         lw._last_beat_s = time.monotonic() - 2.0
         lw._stall_open = False
     with (
-        patch.object(lw, "_format_loop_stack", return_value="requests/sessions.py:589"),
+        patch.object(lw, "_format_loop_stack", return_value=("requests/sessions.py:589", "scrape.py:12 in fetch")),
         patch.object(lw, "_threshold_seconds", return_value=0.2),
         patch.object(lw.logger, "warning") as warn,
     ):
@@ -100,6 +100,8 @@ def test_check_stall_logs_warning() -> None:
         assert warn.call_args.args[0] == "command_blocked_loop"
         assert warn.call_args.kwargs["command"] == "acme.scrape"
         assert warn.call_args.kwargs["command_id"] == "c1"
+        # The line of the application's own code the loop is in, beside the stack that ends in a library.
+        assert warn.call_args.kwargs["caller"] == "scrape.py:12 in fetch"
     lw.pop_running_command(token)
 
 
@@ -114,7 +116,7 @@ def test_check_stall_process_allowlist_is_debug() -> None:
         lw._last_beat_s = time.monotonic() - 2.0
         lw._stall_open = False
     with (
-        patch.object(lw, "_format_loop_stack", return_value="cpu.py:1"),
+        patch.object(lw, "_format_loop_stack", return_value=("cpu.py:1", "")),
         patch.object(lw, "_threshold_seconds", return_value=0.2),
         patch.object(lw.logger, "warning") as warn,
         patch.object(lw.logger, "debug") as debug,
@@ -124,3 +126,20 @@ def test_check_stall_process_allowlist_is_debug() -> None:
         debug.assert_called_once()
         assert debug.call_args.args[0] == "command_blocked_loop_process_allowlist"
     lw.pop_running_command(token)
+
+
+def test_a_stalls_caller_is_the_application_line_under_the_librarys_frames() -> None:
+    """A stall inside a blocking call ends in the library's frames; ``caller`` names whose call it is."""
+    from motet.core.workers.loop_blocking import app_site
+
+    # This thread's own stack: a test file, none of Motet's code, so there is a stack and no caller.
+    stack, caller = lw._format_loop_stack(threading.get_ident())
+    assert "test_loop_watchdog.py" in stack and caller == ""
+    # Innermost first, as the watchdog reads them: the library, the files that pass a call along, then whose it is.
+    frames = [("/venv/site-packages/redis/connection.py", 600, "read_response"),
+              ("/app/motet/core/distributed/plane_router.py", 480, "_call"),
+              ("/app/motet/core/bundles/bundle_registry.py", 1067, "shared_seen"),
+              ("/app/motet/core/distributed/seats/tenant.py", 2431, "_ensure_shared_bundles")]
+    assert app_site(frames) == ("bundle_registry.py:1067 in shared_seen",
+                                "tenant.py:2431 in _ensure_shared_bundles")
+    assert app_site(frames[:2]) == ("", "")

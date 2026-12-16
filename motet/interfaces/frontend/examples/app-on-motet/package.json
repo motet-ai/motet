@@ -1,0 +1,27 @@
+{
+  "name": "motet-sample-app",
+  "version": "0.5.0",
+  "description": "A small app with its own sign-in that puts a Motet agent in a page: @motet/client and @motet/react, no UI library.",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "keys": "node scripts/make-keys.mjs",
+    "server": "node server.mjs",
+    "dev": "vite",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@motet/client": "0.5.0",
+    "@motet/react": "0.5.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.8"
+  }
+}

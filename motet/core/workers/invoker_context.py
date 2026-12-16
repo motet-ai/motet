@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-14
 
 Description:
     Worker-local context management and principal identity resolution for
@@ -14,7 +14,7 @@ Description:
     across nested command composition.
 
     Key types and helpers:
-    - IdentityContext: Frozen dataclass carrying tenant_id, motet_id,
+    - IdentityContext: Frozen dataclass carrying tenant_id, project_id,
     principal_id through nested command chains.
     - resolve_current_identity: Canonical identity resolution helper used by builtin tools and bundle @motet.tool functions.
     - InvokerContextManager: Context manager for scoped worker context
@@ -34,26 +34,25 @@ Usage:
         get_worker_context,
     )
 
-    # Resolve identity inside a tool function (ADR-0090)
+    # Resolve identity inside a tool function
     identity = resolve_current_identity()
-    # identity.tenant_id, identity.motet_id, identity.principal_id
+    # identity.tenant_id, identity.project_id, identity.principal_id
 
     # Propagate identity to nested commands
     set_current_identity_context(IdentityContext(
-        tenant_id="t1", motet_id="m1", principal_id="u1",
+        tenant_id="t1", project_id="m1", principal_id="u1",
     ))
 
 Notes:
-    - resolve_current_identity is the canonical entry point for identity
-      resolution in builtin tools and bundle tools.  It is re-exported
-      from motet.core.commands.decorator for backward
-      compatibility and exposed in the SDK (motet_sdk.command).
+    - resolve_current_identity is the entry point for identity resolution
+      in builtin tools. Bundle code resolves its identity through the SDK
+      (``motet_sdk.resolve_current_identity``) in its bundle process.
     - IdentityContext is intentionally a frozen dataclass (not Pydantic)
       to keep it lightweight with no runtime dependencies beyond stdlib.
 """
 
 
-import asyncio
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, Mapping
 from contextvars import ContextVar
@@ -75,7 +74,7 @@ class IdentityContext:
     """Immutable identity context used for nested command composition."""
 
     tenant_id: str
-    motet_id: str
+    project_id: str
     principal_id: str
 
 
@@ -110,14 +109,14 @@ def set_current_identity_context(identity_context: Mapping[str, Any] | IdentityC
     """
     Set immutable identity context for nested command creation.
 
-    Only tenant_id/motet_id/principal_id are retained and normalized to strings.
+    Only tenant_id/project_id/principal_id are retained and normalized to strings.
     """
     if isinstance(identity_context, IdentityContext):
         normalized = identity_context
     else:
         normalized = IdentityContext(
-            tenant_id=str((identity_context or {}).get("tenant_id") or "").strip(),
-            motet_id=str((identity_context or {}).get("motet_id") or "").strip(),
+            tenant_id=normalize_tenant_id((identity_context or {}).get("tenant_id")),
+            project_id=str((identity_context or {}).get("project_id") or "").strip(),
             principal_id=str((identity_context or {}).get("principal_id") or "").strip(),
         )
     _current_identity_context.set(normalized)
@@ -133,6 +132,25 @@ def clear_current_identity_context() -> None:
     _current_identity_context.set(None)
 
 
+# The executing command's user grant, copied onto the commands it creates.
+# Deliberately separate from IdentityContext: resolve_current_identity hands
+# identity to tools and bundle code, which must never see the grant.
+_current_user_grant: ContextVar[Optional[Any]] = ContextVar("current_user_grant", default=None)
+
+
+def set_current_user_grant(grant: Optional[Any]) -> Any:
+    """Bind the executing command's grant; returns the token for ``reset_current_user_grant``."""
+    return _current_user_grant.set(grant)
+
+
+def get_current_user_grant() -> Optional[Any]:
+    return _current_user_grant.get()
+
+
+def reset_current_user_grant(token: Any) -> None:
+    _current_user_grant.reset(token)
+
+
 def resolve_current_identity(
     *,
     system_defaults: Optional[IdentityContext] = None,
@@ -146,7 +164,7 @@ def resolve_current_identity(
     3. If *system_defaults* is provided, return those defaults.
     4. Otherwise raise ValueError — missing identity is a bug, not a default.
 
-    Returns an ``IdentityContext`` (frozen dataclass with tenant_id, motet_id,
+    Returns an ``IdentityContext`` (frozen dataclass with tenant_id, project_id,
     principal_id).
 
     User-scoped tools call without arguments and get a hard failure when identity
@@ -157,10 +175,10 @@ def resolve_current_identity(
         from motet.core.commands.decorator import get_motet_context
         ctx = get_motet_context()
         pid = str(getattr(ctx, "principal_id", "") or "").strip()
-        tid = str(getattr(ctx, "tenant_id", "") or "").strip()
-        mid = str(getattr(ctx, "motet_id", "") or "").strip()
+        tid = normalize_tenant_id(getattr(ctx, "tenant_id", ""))
+        mid = str(getattr(ctx, "project_id", "") or "").strip()
         if pid and tid and mid:
-            return IdentityContext(tenant_id=tid, motet_id=mid, principal_id=pid)
+            return IdentityContext(tenant_id=tid, project_id=mid, principal_id=pid)
     except Exception:
         pass  # context unavailable; fall through to invoker
 
@@ -212,15 +230,6 @@ class InvokerContextManager:
         if self.token:
             _current_worker_context.reset(self.token)
 
-def with_worker_context(worker_context: Dict[str, Any]):
-    """Decorator to set worker context for a function."""
-    def decorator(func):
-        async def wrapper(*args, **kwargs):
-            with InvokerContextManager(worker_context):
-                return await func(*args, **kwargs)
-        return wrapper
-    return decorator
-
 __all__ = [
     "IdentityContext",
     "set_worker_context",
@@ -234,5 +243,4 @@ __all__ = [
     "resolve_current_identity",
     "get_distributed_invoker",
     "InvokerContextManager",
-    "with_worker_context"
 ]

@@ -19,8 +19,9 @@ The routing system is the core component responsible for intelligently distribut
 
 The routing system follows a **filter-then-select** pattern that ensures both correctness and optimality:
 
-```
-Command → Filters → Strategies → Selected Worker
+```mermaid
+graph LR
+ A[Command] --> B[Filters] --> C[Strategy] --> D[Selected Worker]
 ```
 
 ### Core Components
@@ -28,7 +29,7 @@ Command → Filters → Strategies → Selected Worker
 - **WorkerRouter**: Central routing engine that orchestrates the entire process
 - **Filters**: Remove unsuitable workers based on hard constraints
 - **Strategies**: Select the optimal worker from remaining candidates
-- **RoutingContext**: Contains command requirements and routing preferences
+- **RoutingContext**: Contains the command's component (`motet.core.workers.components.component_of`) and routing preferences
 
 ## Routing Pipeline
 
@@ -75,20 +76,16 @@ return RoutingDecision(selected_worker=selected_worker,
 | **Input** | All available workers | Filtered workers only |
 | **Output** | Subset of workers | Single selected worker |
 | **Timing** | Applied first | Applied after filtering |
-| **Examples** | Readiness, Capability, Circuit Breaker | Least Loaded, Tenant Affinity, Round Robin |
+| **Examples** | Readiness, Component, Circuit Breaker | Least Loaded, Tenant Affinity, Specific Worker |
 
 ### Filter-Strategy Relationship
 
-```
-Available Workers: [W1, W2, W3, W4, W5]
- ↓
-ReadinessFilter: [W1, W2, W3, W5] (W4 not ready)
- ↓
-CapabilityFilter: [W1, W3, W5] (W2 lacks capabilities)
- ↓
-CircuitBreakerFilter: [W1, W3] (W5 has open circuit breaker)
- ↓
-Strategy (least_loaded): W1 (load: 0.3 vs 0.7)
+```mermaid
+flowchart TD
+ A["Available workers: W1, W2, W3, W4, W5"] -->|ReadinessFilter: W4 not ready| B["W1, W2, W3, W5"]
+ B -->|ComponentFilter: W2 does not serve the component| C["W1, W3, W5"]
+ C -->|CircuitBreakerFilter: W5 breaker open| D["W1, W3"]
+ D -->|least_loaded: load 0.3 vs 0.7| E["W1"]
 ```
 
 ## Available Filters
@@ -99,23 +96,18 @@ Strategy (least_loaded): W1 (load: 0.3 vs 0.7)
 - **Purpose**: Ensures commands only route to ready workers
 - **Criteria**: Worker state = 'ready' AND warmup_completed = true
 - **Location**: `filters/readiness.py`
+- **A leaving seat's own children**: when no worker passes the filters and the command is not pinned, a Firecracker worker seat that is leaving (`terminating`) is offered the command if it was routed from that seat's own process and its row passes every other filter (`WorkerRouter._own_leaving_seat`). The seat keeps reading its stream until its own commands finish, so a child of a command it runs does not wait on a wake while the seat leaves.
 
-#### CapabilityFilter
-- **Purpose**: Ensures workers have required capabilities
-- **Criteria**: Worker capabilities ⊇ required capabilities
-- **Location**: `filters/capability.py`
+#### ComponentFilter
+- **Purpose**: Sends a command only to a worker that can and should run its code
+- **Criteria**: An unpinned command keeps the workers whose `serves` list holds its component; a pinned command (`require_specific_worker` with a `target_worker_id`) keeps the workers whose `implements` list holds it. `implements` comes from the worker's image target, `serves` from its kind (`motet.core.workers.components`)
+- **Location**: `filters/component.py`
 
 #### CircuitBreakerFilter
 - **Purpose**: Excludes workers with open circuit breakers
 - **Criteria**: Circuit state ≠ 'OPEN'
 - **Features**: Half-open traffic limiting, Prometheus metrics
 - **Location**: `filters/circuit_breaker.py`
-
-#### EdgeWorkerAffinityFilter
-- **Purpose**: Prevents cross-principal/cross-tenant dispatch to edge workers (`edge_*` worker IDs)
-- **Criteria**: For `command_scope="principal"` edges, command `principal_id` must match the worker's `owner_principal_id`; for `"tenant"` scope, `tenant_id` must match `owner_tenant_id`. Cloud workers always pass.
-- **Data source**: `owner_principal_id` / `owner_tenant_id` / `command_scope` are copied from `WorkerInfo` into the router's worker dicts in `_get_all_workers` — required for this filter to be effective
-- **Location**: `filters/edge_worker_affinity.py`
 
 ### Specialized Filters
 
@@ -124,9 +116,8 @@ Strategy (least_loaded): W1 (load: 0.3 vs 0.7)
 - **Criteria**: current_load ≤ max_load_threshold
 - **Location**: `filters/load.py`
 
-#### TenantFilter
-- **Purpose**: Handles tenant isolation and affinity
-- **Modes**: Strict isolation vs soft affinity
+#### TenantDomainFilter
+- **Purpose**: Tenant compute domain isolation (a tenant's commands reach only its workers)
 - **Location**: `filters/tenant.py`
 
 #### GeographicFilter
@@ -141,131 +132,27 @@ Strategy (least_loaded): W1 (load: 0.3 vs 0.7)
 
 ## Available Strategies
 
-### Load-Based Strategies
+`STRATEGY_REGISTRY` in `strategies/__init__.py` holds six strategies. The
+router picks one per command from the routing context, in this order:
 
-#### LeastLoadedStrategy
-- **Purpose**: Route to worker with lowest current load
-- **Best for**: General load balancing
-- **Key**: `least_loaded`
+| Key | Class | Selected when | Behavior |
+|-----|-------|---------------|----------|
+| `specific_worker` | `SpecificWorkerStrategy` (`strategies/specific.py`) | The command names a target worker or requires a specific worker | Routes to that worker if it is in the filtered set and ready |
+| `seat_spread` | `SeatSpreadStrategy` (`strategies/spread.py`) | The command carries a tenant id (or names a bundle's component) | Least `current_load` among the tenant's seats that passed the filters; seats tied at the lowest load taken in turn per tenant and component |
+| `fastest_response` | `FastestResponseStrategy` (`strategies/performance.py`) | Priority is `CRITICAL` | Lowest estimated response time, estimated from `current_load` |
+| `geographic_proximity` | `GeographicProximityStrategy` (`strategies/geographic.py`) | The context names a preferred region | Least loaded worker in that region, else least loaded overall |
+| `cost_optimized` | `CostOptimizedStrategy` (`strategies/cost.py`) | The context sets a max cost | Lowest `cost_per_hour` |
+| `least_loaded` | `LeastLoadedStrategy` (`strategies/load_based.py`) | Otherwise (the default) | Lowest `current_load` |
 
-#### RoundRobinStrategy
-- **Purpose**: Cycle through workers evenly
-- **Best for**: Simple load distribution
-- **Key**: `round_robin`
-
-#### WeightedRoundRobinStrategy
-- **Purpose**: Round robin with load-based weights
-- **Best for**: Heterogeneous worker capacities
-- **Key**: `weighted_round_robin`
-
-### Performance Strategies
-
-#### FastestResponseStrategy
-- **Purpose**: Route to historically fastest worker
-- **Best for**: Latency-sensitive commands
-- **Key**: `fastest_response`
-
-#### StateAwareStrategy
-- **Purpose**: Consider worker state for optimal routing
-- **Best for**: Stateful operations
-- **Key**: `state_aware`
-
-#### AdaptiveStrategy
-- **Purpose**: Dynamically adjust based on conditions
-- **Best for**: Variable workloads
-- **Key**: `adaptive`
-
-### Capability Strategies
-
-#### CapabilityOptimizedStrategy
-- **Purpose**: Prefer workers with exact capabilities
-- **Best for**: Specialized workloads
-- **Key**: `capability_optimized`
-
-#### SpecializedWorkerStrategy
-- **Purpose**: Route to most specialized worker
-- **Best for**: Complex capability requirements
-- **Key**: `specialized_worker`
-
-#### MultiCapabilityStrategy
-- **Purpose**: Balance multiple capability requirements
-- **Best for**: Multi-faceted commands
-- **Key**: `multi_capability`
-
-### Geographic Strategies
-
-#### GeographicProximityStrategy
-- **Purpose**: Route to nearest region
-- **Best for**: Latency optimization
-- **Key**: `geographic_proximity`
-
-#### DataLocalityStrategy
-- **Purpose**: Consider data location
-- **Best for**: Data-intensive operations
-- **Key**: `data_locality`
-
-#### RegionalStrategy
-- **Purpose**: Route within specific regions
-- **Best for**: Compliance requirements
-- **Key**: `regional`
-
-### Cost Strategies
-
-#### CostOptimizedStrategy
-- **Purpose**: Minimize execution cost
-- **Best for**: Budget-conscious operations
-- **Key**: `cost_optimized`
-
-#### BudgetAwareStrategy
-- **Purpose**: Stay within budget constraints
-- **Best for**: Cost-controlled environments
-- **Key**: `budget_aware`
-
-#### SpotInstanceStrategy
-- **Purpose**: Prefer cheaper spot instances
-- **Best for**: Fault-tolerant workloads
-- **Key**: `spot_instance`
-
-### Tenant Strategies
-
-#### TenantAffinityStrategy
-- **Purpose**: Prefer workers with tenant history
-- **Best for**: Multi-tenant environments
-- **Key**: `tenant_affinity`
-
-#### TenantIsolationStrategy
-- **Purpose**: Strict tenant separation
-- **Best for**: Security-critical tenants
-- **Key**: `tenant_isolation`
-
-#### MultiTenantStrategy
-- **Purpose**: Optimize for multi-tenant scenarios
-- **Best for**: Shared infrastructure
-- **Key**: `multi_tenant`
-
-### Specific Worker Strategies
-
-#### SpecificWorkerStrategy
-- **Purpose**: Route to designated worker
-- **Best for**: Debugging, testing, affinity
-- **Key**: `specific_worker`
-
-#### SessionAffinityStrategy
-- **Purpose**: Maintain session consistency
-- **Best for**: Stateful sessions
-- **Key**: `session_affinity`
-
-#### AffinityBasedStrategy
-- **Purpose**: Route based on affinity rules
-- **Best for**: Custom routing logic
-- **Key**: `affinity_based`
+When a strategy other than the default selects no worker and the command is
+not pinned, the router tries `least_loaded` on the same filtered set.
 
 ## Usage Examples
 
 ### Basic Routing
 
 ```python
-from motet.core.eventing.routing import WorkerRouter
+from motet.core.workers.routing import WorkerRouter
 
 # Initialize router
 router = WorkerRouter
@@ -285,19 +172,17 @@ else:
 
 ```python
 import asyncio
-from motet.core.eventing.routing import WorkerRouter
+from motet.core.workers.routing import WorkerRouter
 from motet.core.commands.distributed import DistributedCommand
 
 async def route_ai_command:
  # Initialize router with custom configuration
- router = WorkerRouter(default_strategy="tenant_affinity",
- enable_caching=True,
- cache_ttl_seconds=30)
+ router = WorkerRouter(readiness_service=get_readiness_service(),
+ default_strategy="least_loaded")
 
- # Create a command with tenant context
+ # Create a command with tenant context; its component (core) comes from its type
  command = DistributedCommand(command_id="ai-inference-123",
  tenant_id="enterprise-customer-a",
- required_capabilities={"gpu", "high_memory", "ai_inference"},
  priority=8, # High priority
  timeout_seconds=120)
 
@@ -315,10 +200,6 @@ async def route_ai_command:
  print(f" Selection reason: {decision.selection_reason}")
 
  # Check worker metadata
- if worker.get('tenant_affinity'):
- print(f" ✅ Tenant affinity: {worker.get('tenant_preference_score', 0):.2f}")
- if worker.get('capability_check_passed'):
- print(f" ✅ Capability score: {worker.get('capability_match_score', 0):.2f}")
  if worker.get('load_check_passed'):
  print(f" ✅ Load headroom: {worker.get('load_headroom', 0):.2f}")
 
@@ -334,9 +215,9 @@ asyncio.run(route_ai_command)
 ### Advanced: Custom Filter and Strategy
 
 ```python
-from motet.core.eventing.routing import WorkerRouter
-from motet.core.eventing.routing.filters import CompositeFilter, LoadFilter
-from motet.core.eventing.routing.strategies import get_strategy
+from motet.core.workers.routing import WorkerRouter
+from motet.core.workers.routing.filters import CompositeFilter, LoadFilter
+from motet.core.workers.routing.strategies import get_strategy
 
 async def advanced_routing_example:
  # Create custom composite filter
@@ -345,8 +226,8 @@ async def advanced_routing_example:
  # Add other custom filters here
  ])
 
- # Get custom strategy
- custom_strategy = get_strategy("capability_optimized")
+ # Get a strategy instance by key
+ strategy = get_strategy("fastest_response")
 
  # Initialize router
  router = WorkerRouter
@@ -356,7 +237,7 @@ async def advanced_routing_example:
 
  # Route with custom strategy
  decision = await router.route_command(command,
- strategy_override="capability_optimized")
+ strategy_override="fastest_response")
 
  return decision
 ```
@@ -366,7 +247,7 @@ async def advanced_routing_example:
 ```python
 # Force specific strategy
 decision = await router.route_command(command,
- strategy_override="tenant_affinity")
+ strategy_override="least_loaded")
 ```
 
 ### Specific Worker Targeting
@@ -382,10 +263,9 @@ decision = await router.route_command(command,
 ```python
 # Command with tenant context
 command.tenant_id = "tenant-abc"
-command.required_capabilities = {"gpu", "high_memory"}
 
 decision = await router.route_command(command)
-# Will automatically use tenant_affinity strategy
+# Uses seat_spread: the tenant's seats share its work
 ```
 
 ## Configuration
@@ -393,10 +273,8 @@ decision = await router.route_command(command)
 ### WorkerRouter Configuration
 
 ```python
-router = WorkerRouter(default_strategy="least_loaded",
- enable_caching=True,
- cache_ttl_seconds=30,
- max_retries=3)
+router = WorkerRouter(readiness_service=get_readiness_service(),
+ default_strategy="least_loaded")
 ```
 
 ### Filter Configuration
@@ -409,16 +287,6 @@ circuit_breaker_filter = CircuitBreakerFilter(default_failure_threshold=5,
 
 # Custom load filter
 load_filter = LoadFilter(max_load_threshold=0.8)
-```
-
-### Strategy Configuration
-
-```python
-# Tenant affinity strategy with custom mapping
-tenant_strategy = TenantAffinityStrategy(tenant_worker_map={
- "tenant-a": ["worker-1", "worker-2"],
- "tenant-b": ["worker-3", "worker-4"]
- })
 ```
 
 ## Monitoring & Observability
@@ -444,24 +312,36 @@ print(f"Cache size: {cb_stats['cache_size']}")
 
 The system exposes Prometheus metrics for monitoring:
 
-- `motet_routing_requests_total` - Total routing requests
-- `motet_routing_decision_time_seconds` - Decision time histogram
 - `motet_circuit_breaker_workers_by_state` - Circuit breaker states
 - `motet_circuit_breaker_filtered_workers_total` - Filtered workers count
 
 ## Performance Considerations
 
+### Worker lists
+
+Each route reads the workers of the command's scope through
+`readiness_service.routing_workers(tenant_id)`: the published roster groups
+for the command's tenant, the platform and the shared (tenantless) pool.
+The reader checks each group's version on every route (one MGET) and
+re-reads a group only when its version moved or its copy is older than
+`MOTET_ROSTER_MAX_AGE_SECONDS` (5, for load figures). A roster change is
+visible to the next route once the platform republishes: at once on a
+fleet process's roster write or a seat wake or park, and every 5 s
+otherwise. A command pinned to a worker outside its scope (a blank seat's
+claim) reads that worker's row directly. A seat reads only its tenant's
+and the platform's groups.
+
 ### Caching
 
 - **Strategy instances** are cached to avoid recreation overhead
-- **Worker readiness** information is cached for 10 seconds
+- **Roster groups** are re-read when their version moves (see Worker lists)
 - **Circuit breaker states** are cached for 10 seconds
 
 ### Filtering Order
 
 Filters are applied in order of selectivity:
 1. **ReadinessFilter** - Removes non-ready workers (usually few)
-2. **CapabilityFilter** - Removes workers without capabilities (moderate)
+2. **ComponentFilter** - Removes workers that do not serve the command's component (moderate)
 3. **CircuitBreakerFilter** - Removes workers with open breakers (usually few)
 
 ### Strategy Selection
@@ -574,7 +454,7 @@ sequenceDiagram
 
  WR->>F: apply_filters(workers)
  F->>F: ReadinessFilter: [W1, W2, W3, W5]
- F->>F: CapabilityFilter: [W1, W3, W5]
+ F->>F: ComponentFilter: [W1, W3, W5]
  F->>F: CircuitBreakerFilter: [W1, W3]
  F-->>WR: filtered_workers: [W1, W3]
 
@@ -596,7 +476,7 @@ flowchart TD
  D --> E[3. Filtering Phase]
 
  E --> F[ReadinessFilter<br/>• Remove non-ready workers<br/>• Check warmup status]
- F --> G[CapabilityFilter<br/>• Remove workers without capabilities<br/>• Calculate capability scores]
+ F --> G[ComponentFilter<br/>• Keep workers that serve the component<br/>• Implements, when pinned]
  G --> H[CircuitBreakerFilter<br/>• Remove workers with open breakers<br/>• Apply half-open traffic limiting]
 
  H --> I[4. Strategy Selection<br/>• Determine strategy from context<br/>• Score/rank remaining workers<br/>• Select optimal worker]
@@ -620,8 +500,8 @@ flowchart TD
 flowchart LR
  A[All Workers<br/>W1, W2, W3, W4, W5] --> B[ReadinessFilter<br/>Remove non-ready workers]
  B --> C[Ready Workers<br/>W1, W2, W3, W5]
- C --> D[CapabilityFilter<br/>Remove workers without capabilities]
- D --> E[Capable Workers<br/>W1, W3, W5]
+ C --> D[ComponentFilter<br/>Remove workers that do not serve the component]
+ D --> E[Serving Workers<br/>W1, W3, W5]
  E --> F[CircuitBreakerFilter<br/>Remove workers with open breakers]
  F --> G[Available Workers<br/>W1, W3]
 
@@ -638,22 +518,17 @@ flowchart LR
 
 ```mermaid
 flowchart TD
- A[Routing Context] --> B{Has Tenant?}
- B -->|Yes| C[tenant_affinity]
- B -->|No| D{Has Region?}
- D -->|Yes| E[geographic_proximity]
- D -->|No| F{Specific Worker?}
- F -->|Yes| G[specific_worker]
- F -->|No| H[least_loaded<br/>default]
-
- style A fill:#e1f5fe
- style B fill:#fff3e0
- style C fill:#e8f5e8
- style D fill:#fff3e0
- style E fill:#e8f5e8
- style F fill:#fff3e0
- style G fill:#e8f5e8
- style H fill:#fce4ec
+ A[Routing Context] --> B{Target worker?}
+ B -->|Yes| C[specific_worker]
+ B -->|No| D{Tenant id?}
+ D -->|Yes| E[seat_spread]
+ D -->|No| F{CRITICAL priority?}
+ F -->|Yes| G[fastest_response]
+ F -->|No| H{Preferred region?}
+ H -->|Yes| I[geographic_proximity]
+ H -->|No| J{Max cost?}
+ J -->|Yes| K[cost_optimized]
+ J -->|No| L[least_loaded<br/>default]
 ```
 
 ### Component Relationships
@@ -665,18 +540,17 @@ graph TB
  WR --> WC[WorkerCommunicator]
 
  F --> RF[ReadinessFilter]
- F --> CF[CapabilityFilter]
+ F --> CF[ComponentFilter]
  F --> CBF[CircuitBreakerFilter]
  F --> LF[LoadFilter]
- F --> TF[TenantFilter]
+ F --> TF[TenantDomainFilter]
  F --> GF[GeographicFilter]
 
- S --> LB[Load-Based<br/>least_loaded, round_robin]
- S --> P[Performance<br/>fastest_response, adaptive]
- S --> C[Capability<br/>capability_optimized]
+ S --> LB[Load-Based<br/>least_loaded]
+ S --> P[Performance<br/>fastest_response]
  S --> G[Geographic<br/>geographic_proximity]
  S --> CO[Cost<br/>cost_optimized]
- S --> T[Tenant<br/>tenant_affinity]
+ S --> T[Spread<br/>seat_spread]
  S --> SP[Specific<br/>specific_worker]
 
  style WR fill:#f3e5f5
@@ -711,7 +585,7 @@ graph TB
 
 **No workers available after filtering:**
 - Check worker readiness states
-- Verify capability requirements
+- Verify a worker of the tenant serves the command's component (the error names it)
 - Check circuit breaker states
 - Review filter configurations
 
@@ -732,7 +606,7 @@ Enable debug logging:
 
 ```python
 import logging
-logging.getLogger('motet.core.eventing.routing').setLevel(logging.DEBUG)
+logging.getLogger('motet.core.workers.routing').setLevel(logging.DEBUG)
 ```
 
 Check routing statistics:
@@ -745,4 +619,4 @@ print(f"Tenant usage: {stats['tenant_usage']}")
 
 ---
 
-For more information, see the [main documentation](../../../docs/).
+For more information, see the [main documentation](../../../../docs/).

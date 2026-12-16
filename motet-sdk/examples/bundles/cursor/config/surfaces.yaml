@@ -1,5 +1,5 @@
-# Conversation surfaces introduced by this bundle (global ids).
-# Deploy registers missing ids; existing ids are left unchanged.
+# Conversation surfaces introduced by this bundle. Each organization that
+# installs it holds them as cursor.<id> (here cursor.cursor_ide).
 surfaces:
   - id: cursor_ide
     display_name: Cursor IDE

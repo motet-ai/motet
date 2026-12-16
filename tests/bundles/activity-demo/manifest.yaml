@@ -1,0 +1,11 @@
+format_version: "1"
+type: tools
+namespace: "activity-demo"
+name: "activity-demo"
+version: "1.1.0"
+description: "Activity frames test: a labelled command shows a row in the client's activity view; an unlabelled one does not; Motet's own frame names are refused; a tool shows live output on its card."
+load_order:
+  - commands
+  - tools
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

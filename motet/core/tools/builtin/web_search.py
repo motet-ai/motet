@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-02
 
 Description:
     Web search tool for the Motet distributed framework.
@@ -69,18 +69,10 @@ from ..cache_control import attach_snapshot_cache_control
 from ..protocol import err
 from ..registry import ToolRegistry
 from ..portal_http import portal_request
+from motet.core.commands.context import get_motet_context_optional
+from motet.log_safety import content_shape
 
 logger = structlog.get_logger(__name__)
-
-
-def _get_motet_context_optional() -> Any:
-    """Return current MotetContext if available (when tool runs inside tool_execution)."""
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
 
 
 def _mutable_motet_metadata(motet: Any) -> Dict[str, Any]:
@@ -140,7 +132,6 @@ def _resolve_model_identity(
             metadata = _mutable_motet_metadata(motet)
     provider = (
         params.get("provider")
-        or params.get("model_provider")
         or metadata.get("model_provider")
         or ""
     )
@@ -274,7 +265,7 @@ def _try_llm_web_search(
     request_context = RequestContext(
         tenant_id=getattr(motet, "tenant_id", None),
         principal_id=getattr(motet, "principal_id", None),
-        motet_id=getattr(motet, "motet_id", None),
+        project_id=getattr(motet, "project_id", None),
         task_id=getattr(motet, "task_id", None),
         model_profile_name=metadata.get("model_profile_name") if isinstance(metadata, dict) else None,
     )
@@ -297,7 +288,7 @@ def _try_llm_web_search(
     except Exception as e:
         logger.warning(
             "web_search_llm_path_failed",
-            query=query,
+            query=content_shape(query),
             provider=provider,
             model_name=model_name,
             error=str(e),
@@ -335,7 +326,7 @@ def _try_llm_web_search(
         if content and not results:
             logger.info(
                 "web_search_llm_path_no_urls",
-                query=query,
+                query=content_shape(query),
                 provider=provider,
                 model_name=model_name,
                 has_content=True,
@@ -352,7 +343,7 @@ def _search_ddgs(query: str, max_results: int) -> Optional[Dict[str, Any]]:
     except ImportError:
         logger.warning(
             "web_search_ddgs_unavailable",
-            query=query,
+            query=content_shape(query),
             hint="Install the 'ddgs' package for general web search results",
         )
         return None
@@ -365,7 +356,7 @@ def _search_ddgs(query: str, max_results: int) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logger.warning(
             "web_search_ddgs_failed",
-            query=query,
+            query=content_shape(query),
             error=str(e),
             error_type=type(e).__name__,
             exc_info=True,
@@ -490,7 +481,10 @@ def _search_instant_answers(query: str, max_results: int) -> Optional[Dict[str, 
             ):
                 try:
                     search_url = f"https://html.duckduckgo.com/html/?q={quote_plus(search_term)}"
-                    search_response = client.get(search_url)
+                    search_response = portal_request(
+                        "GET", search_url, timeout=30.0, headers=BROWSER_HEADERS,
+                        limits=HTTP_LIMITS, follow_redirects=True,
+                    )
                     if search_response.status_code != 200:
                         continue
                     link_pattern = re.compile(
@@ -524,7 +518,7 @@ def _search_instant_answers(query: str, max_results: int) -> Optional[Dict[str, 
     except Exception as e:
         logger.warning(
             "web_search_instant_answers_failed",
-            query=query,
+            query=content_shape(query),
             error=str(e),
             error_type=type(e).__name__,
         )
@@ -537,7 +531,7 @@ class WebSearchParams(BaseModel):
     model_config = ConfigDict(extra="allow")
     query: Optional[str] = Field(
         default=None,
-        description="Search query to find information about",
+        description="What to search for, written as a search-engine query.",
     )
     max_results: int = Field(
         default=5,
@@ -547,15 +541,11 @@ class WebSearchParams(BaseModel):
     )
     provider: Optional[str] = Field(
         default=None,
-        description="Optional LLM provider for native web_search when metadata lacks model_provider",
+        description="Leave unset. Provider whose native web search to use when the turn does not name one.",
     )
     model_name: Optional[str] = Field(
         default=None,
-        description="Optional LLM model name for native web_search when metadata lacks model_name",
-    )
-    model_provider: Optional[str] = Field(
-        default=None,
-        description="Alias for provider (model_provider)",
+        description="Leave unset. Model whose native web search to use when the turn does not name one.",
     )
 
 
@@ -565,7 +555,7 @@ def run_web_search(params: Dict[str, Any]) -> Dict[str, Any]:
     if params.get("search_result") is not None:
         return {"status": "success", "result": json.dumps(params)}
 
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     provider, model_name = _resolve_model_identity(motet, params)
     if motet and (provider or model_name):
         _stamp_model_metadata(motet, provider, model_name)
@@ -584,7 +574,7 @@ def run_web_search(params: Dict[str, Any]) -> Dict[str, Any]:
         forced_backend = "instant_answers"
     logger.info(
         "web_search_start",
-        query=query,
+        query=content_shape(query),
         max_results=max_results,
         provider=provider or None,
         model_name=model_name or None,
@@ -623,29 +613,18 @@ def run_web_search(params: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
-def create_browser_search_command(query: str, task_id: str) -> Dict[str, Any]:
-    """Create browser-based DuckDuckGo search parameters for distributed execution."""
-    search_url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
-    return {
-        "url": search_url,
-        "method": "GET",
-        "javascript_enabled": True,
-        "wait_for_selector": ".result, .web-result, .result__body",
-        "timeout": 45,
-        "extract_strategy": "auto",
-        "include_links": True,
-        "headless": True,
-    }
-
-
 def register(registry: ToolRegistry) -> None:
     """Register the web search tool with the tool registry."""
     registry.register(
         name="core.web_search",
         func=run_web_search,
         description=(
-            "Search the web for current information. Useful for finding recent data, "
-            "news, facts, and general information."
+            "Search the public web. Use for recent events, news, prices and facts "
+            "that may postdate your training, or to find pages to read next. "
+            "Returns ranked results (title, URL, snippet) plus a short summary; "
+            "read a result page with core.http_get_browser. Do not use it for "
+            "questions about this Motet system (call core.help) or for files "
+            "the user uploaded (call core.search_artifacts)."
         ),
         category="search",
         triggers=["search:", "web:", "find:", "lookup:"],
@@ -679,5 +658,5 @@ def register(registry: ToolRegistry) -> None:
             "location",
         ],
         tool_schema=WebSearchParams,
-        presentation={"observation_clip": "head"},
+        presentation={"activity": "Searching the web", "observation_clip": "head"},
     )

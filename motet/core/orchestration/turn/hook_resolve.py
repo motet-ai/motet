@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-20
 
 Description:
     Every TurnHooks slot resolves through command_type_registry. None skips
@@ -66,7 +66,6 @@ DEFAULT_FINALIZE_COMMAND = "core.finalize_turn"
 MOTE_DEFAULT_HOOK_COMMANDS = frozenset(
     {
         "core.conversation_analysis",
-        "core.memory_reset",
         "core.prepare_context",
         DEFAULT_FINALIZE_COMMAND,
         "core.page_context",
@@ -75,7 +74,6 @@ MOTE_DEFAULT_HOOK_COMMANDS = frozenset(
 
 _SINGLE_SLOTS = (
     "conversation_analysis",
-    "memory_reset",
     "context_prepare",
     "finalize",
 )

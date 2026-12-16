@@ -5,12 +5,12 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-02
 
 Description:
     Schedule command tool for the Motet distributed framework.
     Provides the ability to schedule distributed commands for future execution
-    with support for delayed, recurring (cron), and conditional schedules.
+    with support for immediate, delayed and recurring (cron or interval) schedules.
     Enables LLMs to autonomously schedule commands during reasoning.
     
     IMPORTANT: This tool manages Motet scheduled commands (time-based command execution),
@@ -56,29 +56,46 @@ Usage:
         "command_type": "core.agent_turn",
         "command_data": {"messages": [{"role": "user", "content": "hi"}]},
         "schedule_type": "recurring",
-        "interval_seconds": 30,
-        "name": "Agent turn every 30s"
+        "interval_seconds": 300,
+        "name": "Agent turn every 5 minutes"
     })
     
-    # Schedule a recurring command
+    # Schedule a recurring command that stops after 5 runs or at year end
     result = run({
         "command_type": "core.tool_execution",
         "command_data": {"tool_name": "core.web_search", "parameters": {"query": "news"}},
         "schedule_type": "recurring",
         "cron_expression": "0 9 * * *",
+        "max_executions": 5,
+        "recurring_until": "2026-12-31T00:00:00Z",
         "name": "Daily news check"
     })
 
 Notes:
+    - Registered with ``asks_person``: each call waits for the person's
+      approval (``oversight.call_gate``) and is refused where nothing can
+      wait for them, unless the organization's tool policy allows the tool
+      by name. A person's own schedule through Automations, the API or the
+      CLI, and a bundle's schedules, do not go through this tool
     - Creates scheduled commands for future execution
-    - Supports delayed (one-time), recurring (cron), and conditional schedules
+    - Supports immediate, delayed (one-time) and recurring (cron or interval) schedules;
+      conditional schedules are refused
     - Delayed schedules accept scheduled_at (absolute ISO 8601) or delay_seconds (relative)
+    - max_executions and recurring_until end a schedule after that many runs or
+      after that time; recurring_until must be a future ISO 8601 time (no offset
+      means UTC)
     - command_data is validated against the target command's data class before the
       schedule is created; unknown fields are rejected rather than silently dropped,
       so a recurring schedule can never be created against a payload that fails on
       every firing
     - Automatically extracts tenant/principal from identity and schedule
       fields from MotetContext (task-local)
+    - No roles are stored with the schedule (roles in the turn's or the
+      model's ``context`` are dropped): each run carries the roles the
+      person holds when it fires
+    - A new schedule's result names the accounts its runs would need the user to
+      allow: those the chat's code holds and those the skills of a scheduled agent
+      turn act with (``accounts_waiting``, ``turn_skill_entries``)
     - Executes ScheduleCommand via distributed invoker
     - Returns schedule_id for later management
     - Integrates with distributed command system
@@ -87,20 +104,22 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
-from datetime import datetime
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from ..registry import ToolRegistry, get_runtime_stack, get_tool_execution_context
 
+AGENT_TURN_COMMAND = "core.agent_turn"
+
 
 class ScheduleCommandParams(BaseModel):
     """Parameters for scheduling a command."""
     command_type: str = Field(..., description="Type of command to schedule (e.g., 'core.agent_turn', 'core.tool_execution')")
     command_data: Dict[str, Any] = Field(..., description="Command data/parameters as a dictionary")
-    schedule_type: str = Field(..., description="Schedule type: 'immediate', 'delayed', 'recurring', or 'conditional'")
+    schedule_type: str = Field(..., description="Schedule type: 'immediate', 'delayed' or 'recurring'")
     name: Optional[str] = Field(default=None, description="Optional human-readable name for the schedule")
     model_profile_name: Optional[str] = Field(
         default=None,
@@ -118,8 +137,9 @@ class ScheduleCommandParams(BaseModel):
         default=None,
         description=(
             "Optional execution context override for scheduled runs "
-            "(e.g., agent_id, surface_id, principal_roles, enable_thinking, reasoning_effort). "
-            "When provided, values override inherited runtime context."
+            "(e.g., agent_id, surface_id, enable_thinking, reasoning_effort). "
+            "When provided, values override inherited runtime context. "
+            "Roles cannot be set here: each run carries the roles the user holds when it runs."
         ),
     )
     # Scheduling parameters
@@ -138,9 +158,21 @@ class ScheduleCommandParams(BaseModel):
             "For delayed schedules provide scheduled_at OR delay_seconds (not both)."
         ),
     )
-    cron_expression: Optional[str] = Field(default=None, description="Cron expression for recurring schedules (required for 'recurring')")
-    interval_seconds: Optional[int] = Field(default=None, description="Interval in seconds for recurring schedules (alternative to cron)")
-    condition_expression: Optional[str] = Field(default=None, description="Condition expression for conditional schedules")
+    cron_expression: Optional[str] = Field(default=None, description="Cron expression of five fields (minute hour day-of-month month day-of-week) for recurring schedules; six fields are refused")
+    timezone: Optional[str] = Field(default=None, description="The IANA time zone the cron expression is read in (for example America/New_York, the person's own for 'every weekday at 9'); UTC when omitted")
+    interval_seconds: Optional[int] = Field(default=None, description="Interval in seconds for recurring schedules, at least 60 (alternative to cron)")
+    max_executions: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Stop after this many runs (e.g. 3 for 'three times'). Omit for no limit.",
+    )
+    recurring_until: Optional[str] = Field(
+        default=None,
+        description=(
+            "Stop running after this ISO 8601 time (e.g. '2026-12-31T00:00:00Z'; no offset means UTC). "
+            "Must be in the future. Omit for no end."
+        ),
+    )
     # Command parameters
     timeout_seconds: int = Field(default=300, description="Command timeout in seconds")
     priority: int = Field(default=5, ge=1, le=10, description="Command priority (1-10, higher is more important)")
@@ -163,7 +195,8 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     
     # Import here to avoid circular dependencies at module level
     from motet.core.commands.distributed import ScheduleType
-    
+    from motet.core.commands.distributed_types import parse_schedule_type
+
     try:
         # Parse parameters
         parsed = ScheduleCommandParams(**(params or {}))
@@ -241,9 +274,9 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
 
     # Validate schedule_type
     try:
-        schedule_type_enum = ScheduleType(parsed.schedule_type.lower())
-    except ValueError:
-        return err(f"invalid schedule_type: {parsed.schedule_type}. Must be one of: immediate, delayed, recurring, conditional")
+        schedule_type_enum = parse_schedule_type(parsed.schedule_type)
+    except ValueError as exc:
+        return err(str(exc))
     
     # Validate schedule parameters based on type
     if schedule_type_enum == ScheduleType.DELAYED:
@@ -269,10 +302,20 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     elif schedule_type_enum == ScheduleType.RECURRING:
         if not parsed.cron_expression and not parsed.interval_seconds:
             return err("cron_expression or interval_seconds is required for recurring schedules")
-    elif schedule_type_enum == ScheduleType.CONDITIONAL:
-        if not parsed.condition_expression:
-            return err("condition_expression is required for conditional schedules")
     
+    recurring_until_dt = None
+    if parsed.recurring_until:
+        try:
+            recurring_until_dt = datetime.fromisoformat(parsed.recurring_until.replace("Z", "+00:00"))
+        except ValueError as e:
+            return err(
+                f"invalid recurring_until format: {e}. Use ISO 8601 format (e.g., '2026-12-31T00:00:00Z')"
+            )
+        if recurring_until_dt.tzinfo is None:
+            recurring_until_dt = recurring_until_dt.replace(tzinfo=timezone.utc)
+        if recurring_until_dt <= datetime.now(timezone.utc):
+            return err("recurring_until must be in the future")
+
     # Parse scheduled_at if provided
     scheduled_at_dt = None
     if parsed.scheduled_at:
@@ -298,8 +341,10 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             scheduled_at=scheduled_at_dt,
             delay_seconds=parsed.delay_seconds,
             cron_expression=parsed.cron_expression,
+            timezone=parsed.timezone,
             interval_seconds=parsed.interval_seconds,
-            condition_expression=parsed.condition_expression,
+            max_executions=parsed.max_executions,
+            recurring_until=recurring_until_dt,
             timeout_seconds=parsed.timeout_seconds,
             priority=parsed.priority,
             max_retries=parsed.max_retries,
@@ -310,7 +355,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             schedule_context=schedule_context,
             conversation_id=conversation_id,
             tenant_id=tenant_id,
-            principal_id=principal_id
+            principal_id=principal_id,
         )
         
         # Execute the schedule command (synchronous)
@@ -370,49 +415,129 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             logger = structlog.get_logger(__name__)
             logger.error("Schedule command executed but no schedule_id returned",
                         result_type=type(result).__name__,
-                        result_keys=list(result.keys()) if isinstance(result, dict) else None,
-                        result_preview=str(result)[:500] if result else None,
-                        result_str=str(result))
+                        result_keys=list(result.keys()) if isinstance(result, dict) else None)
             return err(f"Schedule command executed but no schedule_id returned. Result type: {type(result).__name__}, keys: {list(result.keys()) if isinstance(result, dict) else 'N/A'}, preview: {str(result)[:500]}")
         
-        return ok({
+        made = {
             "schedule_id": schedule_id,
             "command_type": parsed.command_type,
             "schedule_type": parsed.schedule_type,
             "name": parsed.name,
-            "message": f"Command scheduled successfully with ID: {schedule_id}"
-        })
-        
+            "max_executions": parsed.max_executions,
+            "recurring_until": recurring_until_dt.isoformat() if recurring_until_dt else None,
+            "message": f"Command scheduled successfully with ID: {schedule_id}",
+        }
     except Exception as exc:
         return err(f"failed to schedule command: {str(exc)}")
+    # The schedule is made: nothing that fails from here on may report it as not made, or the agent makes another.
+    return ok({**made, **_accounts_hint(str(schedule_id), tenant_id, conversation_id, principal_id,
+                                        command_type=parsed.command_type, command_data=parsed.command_data,
+                                        schedule_context=schedule_context, identity=identity)})
 
 
-def _parse(ln: str, trig: str) -> Dict[str, Any]:
-    """Parse natural language input into structured parameters."""
-    text = ln[len(trig):].strip()
-    params: Dict[str, Any] = {}
-    
-    # Simple parsing: extract key=value pairs
-    # For complex scheduling, users should use structured parameters
-    if "command_type=" in text:
-        parts = text.split()
-        for part in parts:
-            if "=" in part:
-                k, v = part.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k == "command_type":
-                    params["command_type"] = v
-                elif k == "schedule_type":
-                    params["schedule_type"] = v
-                elif k == "cron":
-                    params["cron_expression"] = v
-                elif k == "at":
-                    params["scheduled_at"] = v
-                elif k == "name":
-                    params["name"] = v
-    
-    return params
+def _accounts_hint(schedule_id: str, tenant_id: Optional[str], conversation_id: str, principal_id: Optional[str], *,
+                   command_type: str = "", command_data: Optional[Mapping[str, Any]] = None,
+                   schedule_context: Optional[Mapping[str, Any]] = None, identity: Any = None) -> Dict[str, Any]:
+    """``accounts_waiting`` for a schedule that was just made; ``{}`` when it cannot be read, whatever the cause.
+    Skills that cannot be read leave the chat's own accounts to be named."""
+    import structlog
+
+    logger = structlog.get_logger(__name__)
+    skills: List[str] = []
+    try:
+        if command_type == AGENT_TURN_COMMAND:
+            skills = turn_skill_entries(command_type, command_data, schedule_context, tenant_id, identity.project_id)
+    except Exception as exc:
+        logger.warning("schedule_skill_accounts_not_read", schedule_id=schedule_id, tenant_id=tenant_id,
+                       command_type=command_type, error=str(exc), error_type=type(exc).__name__, exc_info=True)
+    try:
+        return accounts_waiting(schedule_id, tenant_id, conversation_id, principal_id, skill_entries=skills)
+    except Exception as exc:
+        logger.warning("schedule_accounts_not_read", schedule_id=schedule_id, tenant_id=tenant_id,
+                       conversation_id=conversation_id, error=str(exc), error_type=type(exc).__name__, exc_info=True)
+        return {}
+
+
+def turn_skill_entries(command_type: str, command_data: Optional[Mapping[str, Any]],
+                       schedule_context: Optional[Mapping[str, Any]], tenant_id: Optional[str],
+                       project_id: Optional[str]) -> List[str]:
+    """The Lockbox entries a scheduled agent turn's skills act with for the call's person, by name.
+
+    The turn's skills are its agent's: the agent the turn names, else the
+    one in the schedule's context, as the turn itself resolves it. An
+    entry counts when a skill's bundle names it and the person's Lockbox
+    answers that the bundle may use it now. A skill the person never
+    allowed adds nothing, and neither does one the schedule's approval
+    would not make work, such as a sign-in that lacks a scope the skill
+    needs (``needs_scopes``). Anything but an agent turn has no skills.
+    """
+    if command_type != AGENT_TURN_COMMAND or not tenant_id:
+        return []
+    from motet_sdk.exec_config import EntryCredential
+
+    from motet.core.agents import get_agent_registry, resolve_agent_id
+    from motet.core.bundles.exec_approval import skill_credentials
+    from motet.core.execution.workspace_entries import STATE_READY, skill_entry_states
+    from motet.core.skills.turn_skills import build_turn_skills
+
+    named_agent = (command_data or {}).get("agent_id") or (schedule_context or {}).get("agent_id")
+    agent = get_agent_registry().get(resolve_agent_id(named_agent))
+    if agent is None:
+        return []
+    turn = build_turn_skills(
+        getattr(agent, "skill_ids", None) or [],
+        discovery_mode=str(getattr(agent, "skill_mode", "allowlist") or "").strip().lower() == "discovery",
+        tenant_id=tenant_id, project_id=project_id)
+    found: List[str] = []
+    for bundle_id, skill in {rec.bundle_id: rec for rec in turn.skills if rec.bundle_id}.items():
+        credentials = skill_credentials(tenant_id, skill)
+        states = skill_entry_states(tenant_id, bundle_id, credentials)
+        found.extend(c.entry for c in credentials
+                     if isinstance(c, EntryCredential) and states[c.name].state == STATE_READY)
+    return list(dict.fromkeys(found))
+
+
+def accounts_waiting(schedule_id: str, tenant_id: Optional[str], conversation_id: str,
+                     principal_id: Optional[str], *, skill_entries: Sequence[str] = ()) -> Dict[str, Any]:
+    """What a new schedule's result says of the user's accounts: ``accounts_wait`` and ``accounts_note``, or {}.
+
+    Code in a schedule's runs uses no account of a person until that
+    person allows the schedule. When the chat the schedule was made in
+    lets its code use an account, or a skill the runs may use acts with
+    one (``skill_entries``), the agent is told the schedule's runs will
+    not have it and how to ask (``core.lockbox_ask`` with
+    ``for_schedule``), so it asks only when the schedule's work needs it.
+    A chat with no account and no such skill, or one whose accounts
+    cannot be read, adds nothing: the schedule is made either way.
+    """
+    if not (tenant_id and conversation_id and principal_id):
+        return {}
+    from motet.core.execution.workspace_entries import reaches
+    from motet.core.execution.workspace_exec import WorkspaceRefused, conversation_workspace
+    from motet.core.security.lockbox_services import proxy_parts
+    from motet.core.tools.name_hints import model_tool_name
+
+    held: List[str] = []
+    try:
+        held = [entry for entry, _access in conversation_workspace(tenant_id, conversation_id, principal_id).entries]
+    except WorkspaceRefused as exc:
+        import structlog
+
+        structlog.get_logger(__name__).warning("schedule_accounts_not_read", schedule_id=schedule_id,
+                                               tenant_id=tenant_id, conversation_id=conversation_id, error=str(exc))
+    parts = proxy_parts(tenant_id)
+    waiting = [entry for entry in dict.fromkeys([*held, *skill_entries]) if entry in parts]
+    if not waiting:
+        return {}
+    what = "; ".join(reaches(parts[entry]) for entry in waiting)
+    return {
+        "accounts_wait": waiting,
+        "accounts_note": (
+            f"Runs of this schedule use no account of the user: {what} act as nobody there until the user allows "
+            f"this schedule. If the schedule's work needs that, ask now with {model_tool_name('core.lockbox_ask')} "
+            f"(service_id {waiting[0]!r}, for_schedule {schedule_id!r}); the user answers on a prompt in this chat. "
+            "If its work does not need it, say nothing about it."),
+    }
 
 
 def _fmt(res: Dict[str, Any]) -> str:
@@ -429,25 +554,35 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.schedule_command",
         description=(
-            "Schedule a Motet command to run later (delayed one-time, recurring, or conditional). "
-            "This is Motet time-based command scheduling, NOT Google Workspace tasks. "
+            "Schedule a Motet command to run later (immediate, delayed one-time, or recurring). "
+            "Use when the user asks for something to happen at a time, after a delay or on "
+            "a repeat. This is Motet time-based command scheduling, NOT Google Workspace tasks. "
             "Required: command_type (string), command_data (object — always include it), schedule_type (string). "
             "command_data must match the target command's schema; unknown fields are rejected. "
             "To schedule a chat-style agent turn, set command_type='core.agent_turn' and "
             "command_data={'messages': [{'role': 'user', 'content': '<text>'}]} (a list — not a bare 'message' string). "
             "For delayed schedules: provide delay_seconds (relative, preferred for 'in N seconds/minutes') "
             "OR scheduled_at (absolute ISO 8601), not both. "
-            "Optional: context (object) and, for recurring schedules, interval_seconds. "
-            "To schedule a tool, set command_type='core.tool_execution' and command_data with a canonical dotted tool_name plus its parameters. "
+            "Optional: context (object) and, for recurring schedules, interval_seconds (at least 60). "
+            "A cron_expression has five fields (minute resolution); a schedule fires at most once a minute. "
+            "A person has at most a set number of schedules (50 unless their organization says other): "
+            "past it the call is refused, and an old schedule must be deleted first. "
+            "To stop a recurring schedule on its own, set max_executions (run count) and/or "
+            "recurring_until (ISO 8601 end time); it stops firing when either is reached. "
+            "To schedule a tool, set command_type='core.tool_execution' and command_data with a canonical dotted "
+            "tool_name (e.g. 'core.web_search', as core.tools_search returns it) plus its parameters. "
             "To schedule a workflow_* tool, set command_type='core.workflow_execution' and command_data with workflow_id (the name without the 'workflow_' prefix) plus a context object. "
-            "Schedules are immutable once created: to change one, delete it via manage_schedule and create a new one. "
-            "If unsure of the command_data shape for a command_type, call command_describe first to get its schema."
+            "Schedules are immutable once created: to change one, delete it via core.manage_schedule and create a new one. "
+            "If unsure of the command_data shape for a command_type, call core.command_describe first to get its schema. "
+            "Each call waits for the user's approval in this chat before the schedule exists (unless their "
+            "organization allows the tool); where it cannot wait (inside a scheduled run, a client that runs its own "
+            "tools) it is refused, and the user makes the schedule from a chat or Automations. "
+            "Returns the new schedule_id with its type, name and limits."
         ),
         func=run,
         tool_schema=ScheduleCommandParams,
-        triggers=["schedule:", "schedule_command:", "schedule_task:"],  # Keep schedule_task: for backward compatibility
+        triggers=["schedule:", "schedule_command:"],
         priority=5,
-        parse_params=_parse,
         observation_formatter=_fmt,
         category="system",
         default_timeout_seconds=10.0,
@@ -467,6 +602,9 @@ def register(registry: ToolRegistry) -> None:
             "time-based",
             "in N seconds",
         ],
+        presentation={"activity": "Scheduling a task"},
+        # A schedule keeps acting as the person after the chat ends: the person says yes to each one.
+        asks_person=True,
     )
 
 

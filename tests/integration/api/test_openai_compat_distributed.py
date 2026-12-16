@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-28
+Last Modified: 2026-10-10
 
 Description:
     Lane C coverage for the OpenAI-compatible facade (ADR-0125): the facade
@@ -57,6 +57,7 @@ import pytest
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 pytestmark = [
     pytest.mark.integration,
@@ -91,11 +92,11 @@ def _mint_token(*, facade_mode: str | None = None) -> Any:
     allowed = [MOCK_MODEL]
     if facade_mode == "agent":
         allowed.append(f"{MOCK_MODEL}:agent")
-    return manager.create_service_account(
+    return create_catalogued_service_account(manager,
         name=f"facade-distributed-{uuid.uuid4().hex[:8]}",
         tenant_id=f"tenant-facade-dist-{uuid.uuid4().hex[:12]}",
-        motet_id="production",
-        roles=["admin", "user", "operator"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1,
         facade_mode=facade_mode,

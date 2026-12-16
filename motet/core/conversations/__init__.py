@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-10-12
 
 Description:
     Conversation-related helpers: canonical transcript codec, rendering, replay,
@@ -18,7 +18,7 @@ Description:
 
 Usage:
     from motet.core.conversations import get_conversation_history_from_transcripts, load_history, append_turn
-    from motet.core.conversations.registry import list_conversations, register_or_touch_conversation
+    from motet.core.conversations.registry import list_conversations_sync, register_or_touch_conversation_sync
     from motet.core.conversations.ownership import authorize_conversation_access_sync
     from motet.core.conversations.transcript_storage import store_turn_transcript
     from motet.core.conversations.lineage import mint_isolated_conversation, root_conversation_id_of

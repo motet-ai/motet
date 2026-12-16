@@ -1,17 +1,19 @@
 """
 Motet - Memory long_term Flag Threading Tests
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-21
+Last Modified: 2026-10-20
 
 Description:
 Tests that the ``long_term`` parameter flows end-to-end from
-``motet.memory.store(long_term=True)`` through the delegation chain
-(MotetMemoryHelper -> MemoryStoreData -> memory_store command -> MemoryManager)
-so that custom memory types can opt into LTM vector indexing (ADR-0092).
+``motet.memory.store_row(long_term=True)`` (the runtime's row writer)
+through the delegation chain (MotetMemoryHelper -> MemoryStoreData ->
+memory_store command -> MemoryManager.store_memory) so that a row of any
+type can opt into long-term vector indexing, and that ``motet.memory.store``
+(the person's fact) is always long-term.
 
 Dependencies:
 - motet.core.commands.command_data_classes (MemoryStoreData)
@@ -24,6 +26,7 @@ Usage:
 
 Notes:
 - Covers the data-class, command, helper-delegation, helper-direct, and manager layers.
+- The stack doubles set ``vector_error = None`` (vector memory on and working).
 """
 
 from __future__ import annotations
@@ -31,7 +34,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-import pytest
 
 from motet.core.commands.command_data_classes import MemoryStoreData
 
@@ -71,7 +73,7 @@ class TestMemoryStoreCommandLongTerm:
         from motet.core.commands.builtin.memory import memory_store
 
         mock_motet = Mock()
-        mock_motet.memory.store.return_value = {"id": "m1", "stored_in": ["memory", "vector_pending"]}
+        mock_motet.memory.store_memory.return_value = {"id": "m1", "stored_in": ["memory", "vector_pending"]}
 
         with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
             cmd = memory_store(
@@ -80,16 +82,16 @@ class TestMemoryStoreCommandLongTerm:
                 conversation_id="c",  # type: ignore[call-arg]
                 tenant_id="tenant",  # type: ignore[call-arg]
             )
-            raw = cmd._do_execute({})
+            cmd._do_execute({})
 
-        call_kwargs = mock_motet.memory.store.call_args
+        call_kwargs = mock_motet.memory.store_memory.call_args
         assert call_kwargs.kwargs.get("long_term") is True
 
     def test_long_term_none_when_omitted(self):
         from motet.core.commands.builtin.memory import memory_store
 
         mock_motet = Mock()
-        mock_motet.memory.store.return_value = {"id": "m2", "stored_in": ["memory"]}
+        mock_motet.memory.store_memory.return_value = {"id": "m2", "stored_in": ["memory"]}
 
         with patch("motet.core.commands.builtin.memory.get_motet_context", return_value=mock_motet):
             cmd = memory_store(
@@ -98,9 +100,9 @@ class TestMemoryStoreCommandLongTerm:
                 conversation_id="c",  # type: ignore[call-arg]
                 tenant_id="tenant",  # type: ignore[call-arg]
             )
-            raw = cmd._do_execute({})
+            cmd._do_execute({})
 
-        call_kwargs = mock_motet.memory.store.call_args
+        call_kwargs = mock_motet.memory.store_memory.call_args
         assert call_kwargs.kwargs.get("long_term") is None
 
 
@@ -109,7 +111,7 @@ class TestMemoryStoreCommandLongTerm:
 # ---------------------------------------------------------------------------
 
 class TestMotetMemoryHelperLongTermDelegation:
-    """When delegating via motet.do(memory_store, ...), long_term must appear in MemoryStoreData."""
+    """Inside a resumable body store_row is motet.do(memory_store, ...); long_term must appear in MemoryStoreData."""
 
     def test_long_term_included_in_delegated_data(self):
         from motet.core.commands.decorator import MotetContext
@@ -117,8 +119,9 @@ class TestMotetMemoryHelperLongTermDelegation:
         mock_mgr = Mock()
         motet = MotetContext(task_id="task-1", worker_context={"memory_manager": mock_mgr})
         motet.do = Mock(return_value={"memory_id": "m3", "stored": True})
+        motet._continuation_state = lambda: object()  # a resumable body: the write is a journaled command
 
-        motet.memory.store(content="panel", type="panel_analysis", long_term=True)
+        motet.memory.store_row("panel", "panel_analysis", long_term=True)
 
         motet.do.assert_called_once()
         data_arg = motet.do.call_args[1].get("data") or motet.do.call_args[0][1]
@@ -131,11 +134,23 @@ class TestMotetMemoryHelperLongTermDelegation:
         mock_mgr = Mock()
         motet = MotetContext(task_id="task-1", worker_context={"memory_manager": mock_mgr})
         motet.do = Mock(return_value={"memory_id": "m4", "stored": True})
+        motet._continuation_state = lambda: object()
 
-        motet.memory.store(content="note", type="note")
+        motet.memory.store_row("note", "note")
 
         data_arg = motet.do.call_args[1].get("data") or motet.do.call_args[0][1]
         assert data_arg.long_term is None
+
+    def test_a_fact_is_always_long_term(self):
+        from motet.core.commands.decorator import MotetContext
+
+        motet = MotetContext(task_id="task-1", worker_context={"memory_manager": Mock()})
+        motet.do = Mock(return_value={"memory_id": "m5", "stored": True, "status": "current"})
+
+        motet.memory.store("You keep bees")
+
+        data_arg = motet.do.call_args[1].get("data") or motet.do.call_args[0][1]
+        assert (data_arg.long_term, data_arg.scope_type, data_arg.type) == (True, "principal", "fact")
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +158,7 @@ class TestMotetMemoryHelperLongTermDelegation:
 # ---------------------------------------------------------------------------
 
 class TestMotetMemoryHelperLongTermDirect:
-    """When inside a memory command (no delegation), long_term must be forwarded via **kwargs."""
+    """When inside a memory command (no delegation), long_term must be forwarded to the manager."""
 
     def test_long_term_forwarded_to_manager_directly(self):
         from motet.core.commands.decorator import MotetContext
@@ -153,7 +168,7 @@ class TestMotetMemoryHelperLongTermDirect:
         motet = MotetContext(worker_context={"memory_manager": mock_mgr})
         motet._command = Mock(get_command_type=Mock(return_value="core.memory_store"))
 
-        motet.memory.store(content="direct", type="note", long_term=True)
+        motet.memory.store_row("direct", "note", long_term=True)
 
         mock_mgr.store_memory.assert_called_once()
         call_kwargs = mock_mgr.store_memory.call_args
@@ -171,13 +186,12 @@ class TestMemoryManagerLongTermDispatch:
         from motet.core.memory.manager import MemoryManager
 
         mock_stack = MagicMock()
-        mock_stack.config.memory_long_term_tag = "ltm"
         mock_stack.config.memory_short_term_tag = "stm"
-        mock_stack.config.memory_working_tag = "wm"
         mock_stack.vector = MagicMock()
+        mock_stack.vector_error = None
 
         identity = SimpleNamespace(
-            motet_id="m1", tenant_id="t1", principal_id="p1",
+            project_id="m1", tenant_id="t1", principal_id="p1",
             conversation_id=None, agent_id=None,
         )
         kv = MagicMock()
@@ -185,14 +199,12 @@ class TestMemoryManagerLongTermDispatch:
         mgr = MemoryManager(mock_stack)
         with patch.object(mgr, "_scoped_kv_store", return_value=kv), \
              patch.object(mgr, "_resolve_identity_context", return_value=identity), \
-             patch.object(mgr, "_try_dispatch_vector_index", return_value=True) as mock_dispatch:
+             patch.object(mgr, "_dispatch_vector_index", return_value=None) as mock_dispatch:
             out = mgr.store_memory(
                 content="panel insight",
                 type="panel_analysis",
-                tags=["panel"],
                 metadata={},
                 long_term=True,
-                working=False,
                 motet_context=identity,
             )
 
@@ -203,13 +215,12 @@ class TestMemoryManagerLongTermDispatch:
         from motet.core.memory.manager import MemoryManager
 
         mock_stack = MagicMock()
-        mock_stack.config.memory_long_term_tag = "ltm"
         mock_stack.config.memory_short_term_tag = "stm"
-        mock_stack.config.memory_working_tag = "wm"
         mock_stack.vector = MagicMock()
+        mock_stack.vector_error = None
 
         identity = SimpleNamespace(
-            motet_id="m1", tenant_id="t1", principal_id="p1",
+            project_id="m1", tenant_id="t1", principal_id="p1",
             conversation_id=None, agent_id=None,
         )
         kv = MagicMock()
@@ -217,11 +228,10 @@ class TestMemoryManagerLongTermDispatch:
         mgr = MemoryManager(mock_stack)
         with patch.object(mgr, "_scoped_kv_store", return_value=kv), \
              patch.object(mgr, "_resolve_identity_context", return_value=identity), \
-             patch.object(mgr, "_try_dispatch_vector_index", return_value=True) as mock_dispatch:
+             patch.object(mgr, "_dispatch_vector_index", return_value=None) as mock_dispatch:
             out = mgr.store_memory(
                 content="panel insight",
                 type="panel_analysis",
-                tags=["panel"],
                 metadata={},
                 motet_context=identity,
             )

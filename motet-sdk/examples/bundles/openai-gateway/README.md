@@ -37,7 +37,7 @@ traffic is not a dark hole.
 | **Correlation headers** | `X-Motet-Task-Id`, `X-Motet-Conversation-Id`, `X-Motet-Facade-Mode`, `X-Motet-Model` on every response |
 | **Vault-held provider keys** | Clients auth to Motet with `sa_*`; Motet calls upstream — not a BYOK credential relay |
 | **Deny-by-default allowlists** | Per-credential `provider/model` (or `provider/*`) policy; empty allowlist grants nothing |
-| **Tenancy** | Traffic is scoped to the service account’s tenant / Motet environment |
+| **Tenancy** | Traffic is scoped to the service account’s tenant / project environment |
 
 **Not in this cookbook (yet):** cost/complexity **auto-routing** (agent mode,
 unbuilt). In passthrough the client’s `model` is binding. Memory,
@@ -95,12 +95,15 @@ openai-gateway/
 
 ### 1. Enable the OpenAI-compat facade
 
+Set these in the stack's `.env` (they configure the API, not your shell), then
+recreate the stack's containers (`motet local recreate` on a local stack):
+
 ```bash
-export MOTET_OPENAI_COMPAT_ENABLED=true
-export MOTET_OPENAI_COMPAT_PREFIX=/v1
+MOTET_OPENAI_COMPAT_ENABLED=true
+MOTET_OPENAI_COMPAT_PREFIX=/v1
 ```
 
-Restart the API so the env takes effect. Process-wide fallbacks
+Process-wide fallbacks
 (`MOTET_OPENAI_COMPAT_DEFAULT_MODE`,
 `MOTET_OPENAI_COMPAT_DEFAULT_ALLOWED_MODELS`) exist, but prefer binding policy
 on the service account so each credential is self-contained.
@@ -114,10 +117,11 @@ calls for that `provider/model` fail the same way Motet-native calls would.
 ### 3. Create a passthrough service account
 
 ```bash
-motet-cli service-account create \
+motet service-account create \
  --name openai-gateway \
- --tenant motet-global \
- --motet default \
+ --scope api \
+ --tenant acme \
+ --project default \
  --roles member \
  --facade-mode passthrough \
  --allowed-models 'openai/*,anthropic/*,deepseek/*,moonshot/*'
@@ -125,6 +129,8 @@ motet-cli service-account create \
 
 | Flag | Why |
 |------|-----|
+| `--scope api` | Lets the token call `/v1`; the default scope reaches only the deploy routes |
+| `--tenant acme` | Your organization (`acme` on the local stack) |
 | `--facade-mode passthrough` | Models + metering only; ceiling for this credential |
 | `--allowed-models` | Deny-by-default allowlist (`provider/model` or `provider/*`) |
 
@@ -191,7 +197,7 @@ A leaked passthrough token cannot escalate into `agent` / `hosted_tools`
 ## Optional: deploy this example identity
 
 ```bash
-motet-cli bundles deploy./motet-sdk/examples/bundles/openai-gateway
+motet deploy dir-deploy ./motet-sdk/examples/bundles/openai-gateway
 ```
 
 Optional only — no agents or tools are registered. Skip unless you want the

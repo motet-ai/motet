@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
     Canonical multimodal rendering layer for model messages.
@@ -45,7 +45,7 @@ Notes:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol
+from typing import List, Optional, Protocol
 
 from ...artifacts.protocol import ArtifactStoreProtocol
 from ...types import Message
@@ -68,7 +68,7 @@ class RenderingContext:
     # Isolation context for artifact fetches (fail-closed if missing)
     tenant_id: Optional[str]
     principal_id: Optional[str]
-    motet_id: Optional[str]
+    project_id: Optional[str]
     artifact_store: ArtifactStoreProtocol
     # Optional rendering budgets (defaults are provider-specific)
     max_images: int = 8

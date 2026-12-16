@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-24
 
 Description:
     Defines retrieval-side models used by artifact RAG indexing and retrieval.
@@ -38,7 +38,7 @@ class ArtifactRetrievalScope(str, Enum):
 
     CONVERSATION = "conversation"
     PRINCIPAL = "principal"
-    MOTET = "motet"
+    PROJECT = "project"
 
 
 class ArtifactChunkSearchResult(PreparedArtifactChunk):
@@ -50,9 +50,21 @@ class ArtifactChunkSearchResult(PreparedArtifactChunk):
     hybrid_score: float = Field(default=0.0, description="Combined retrieval score where higher is better")
 
 
+class IndexedFile(BaseModel):
+    """An indexed file a person can use (their own or one shared with the project), from the chunk index's
+    clear fields (no name: names are sealed)."""
+
+    source_artifact_id: str = Field(..., description="The uploaded file's artifact ID")
+    conversation_id: str = Field(default="", description="The conversation the file was uploaded in")
+    content_type: str = Field(default="", description="The file's content type")
+    principal_id: str = Field(default="", description="Who uploaded the file")
+    shared: bool = Field(default=False, description="The file is shared with the project")
+    pages: int = Field(default=0, description="The last page a chunk is on; 0 for a file without pages")
+    created_at: float = Field(default=0.0, description="When the file was uploaded (Unix time)")
+
+
 class ArtifactRagSelection(BaseModel):
-    """Selected chunks and formatted context for injection into a model turn."""
+    """The chunks a retrieval selected for a question."""
 
     chunks: list[ArtifactChunkSearchResult] = Field(default_factory=list, description="Retrieved chunks")
-    context_text: str = Field(default="", description="Citation-ready formatted context")
     token_budget: int = Field(default=0, description="Approximate token budget applied during selection")

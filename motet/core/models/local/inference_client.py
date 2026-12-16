@@ -5,16 +5,16 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-15
 
 Description:
     Lightweight local inference client for Taskiq workers. Uses Redis Streams
     for request/response communication with local inference process pool. Pure I/O
-    operation that works with ANY worker pool type (fork, threads, eventlet, gevent).
+    operation that works on every worker pool type (asyncio, threads, fork).
     Supports CPU, NVIDIA GPU, and Apple Silicon inference.
 
-    Follows the same pattern as MotetMCPClient. Per the sibling
-    LocalInferenceManager is hoisted out of the worker lifecycle; the client routes on
+    Follows the same pattern as MotetMCPClient. The sibling
+    LocalInferenceManager runs outside the worker lifecycle; the client routes on
     a shared ``manager_id`` (MOTET_LOCAL_INFERENCE_MANAGER_ID) rather than per-worker
     ``worker_id`` so one long-lived manager serves all workers in an orchestrated unit.
 
@@ -49,7 +49,7 @@ import os
 import json
 import time
 from uuid import uuid4
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -61,7 +61,7 @@ class LocalInferenceClient:
     
     This client makes local inference a pure I/O operation that works on
     ANY worker pool type. The actual inference processing happens in a separate
-    process pool managed by LocalInferenceManager (like MCPInstanceManager).
+    process pool managed by LocalInferenceManager.
     Supports CPU, NVIDIA GPU, and Apple Silicon.
     """
     
@@ -74,7 +74,7 @@ class LocalInferenceClient:
         """
         self.redis = redis_client
         # worker_id is observability-only: it rides in the request body so the manager
-        # can attribute a call to its originating worker. It is NO LONGER part of the
+        # can attribute a call to its originating worker. It is not part of the
         # bus address (ADR-0105 §R2).
         self.worker_id = os.getenv("MOTET_WORKER_ID", "unknown")
         # manager_id is the Redis Streams routing prefix shared with the sibling
@@ -125,7 +125,7 @@ class LocalInferenceClient:
         2. Wait for response on dedicated stream
         3. Return result
         
-        Works on ANY worker pool type (fork, threads, eventlet, gevent).
+        Works on every worker pool type (asyncio, threads, fork).
         
         Args:
             model_id: Model identifier (HuggingFace model ID or local path)
@@ -267,15 +267,6 @@ class LocalInferenceClient:
                 exc_info=True
             )
             raise RuntimeError(f"Local inference request failed: {e}") from e
-    
-    def infer_sync(self, *args, **kwargs) -> Dict[str, Any]:
-        """
-        Synchronous version of infer() for non-async contexts.
-        Same as infer(); Redis waits await the Taskiq loop on a command portal.
-        
-        This is an alias for infer() to maintain API consistency.
-        """
-        return self.infer(*args, **kwargs)
     
     def infer_stream(
         self,
@@ -426,7 +417,7 @@ class LocalInferenceClient:
                         yield response_data
                         continue
 
-                    # Legacy path: bare token string (vLLM/transformers engines).
+                    # Bare token string (vLLM/transformers engines).
                     token = response_data.get('token')
                     if token:
                         yield token
@@ -462,119 +453,3 @@ class LocalInferenceClient:
             except Exception:
                 pass  # best-effort cleanup on client cancel
             raise
-    
-    async def infer_async(
-        self,
-        model_id: str,
-        messages: List[Dict[str, str]],
-        temperature: float = 0.7,
-        max_tokens: int = 1000,
-        timeout: float = 30.0,
-        **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Async version of infer() for async contexts.
-        
-        Note: This requires an async Redis client to be passed during initialization.
-        For most Taskiq workers, use infer() or infer_sync() instead.
-        """
-        import asyncio
-        
-        request_id = str(uuid4())
-        
-        # Prepare request
-        request = {
-            'request_id': request_id,
-            'model_id': model_id,
-            'messages': messages,
-            'temperature': temperature,
-            'max_tokens': max_tokens,
-            'worker_id': self.worker_id,
-            'timestamp': time.time(),
-            **kwargs
-        }
-        
-        logger.info(
-            "Sending local inference request (async)",
-            request_id=request_id,
-            model_id=model_id,
-            message_count=len(messages)
-        )
-        
-        try:
-            # Publish request to the manager-keyed stream (ADR-0105 §R2)
-            request_stream = f'local-inference:{self.manager_id}:requests'
-            await self.redis.xadd(
-                request_stream,
-                {'data': json.dumps(request)}
-            )
-            
-            # Wait for response
-            start_time = time.time()
-            response_stream = f'local-inference:{self.manager_id}:responses:{request_id}'
-            
-            while time.time() - start_time < timeout:
-                # Non-blocking async read
-                result = await self.redis.xread(
-                    {response_stream: '0'},
-                    count=1,
-                    block=100
-                )
-                
-                if result and len(result) > 0:
-                    # Extract response
-                    stream_data = result[0][1][0]
-                    response_bytes = stream_data[1].get(b'data') or stream_data[1].get('data')
-                    
-                    if isinstance(response_bytes, bytes):
-                        response_data = json.loads(response_bytes.decode('utf-8'))
-                    else:
-                        response_data = json.loads(response_bytes)
-                    
-                    # Cleanup
-                    try:
-                        await self.redis.delete(response_stream)
-                    except Exception as e:
-                        logger.warning("Failed to cleanup response stream", error=str(e))
-                    
-                    elapsed = time.time() - start_time
-                    
-                    if not response_data.get('success', False):
-                        error_msg = response_data.get('error', 'Unknown error')
-                        logger.error(
-                            "Local inference failed (async)",
-                            request_id=request_id,
-                            error=error_msg
-                        )
-                        raise RuntimeError(f"Local inference failed: {error_msg}")
-                    
-                    logger.info(
-                        "Local inference completed (async)",
-                        request_id=request_id,
-                        elapsed_seconds=round(elapsed, 3)
-                    )
-                    
-                    return response_data
-                
-                # Yield to event loop
-                await asyncio.sleep(0.01)
-            
-            # Timeout
-            logger.error("Local inference timeout (async)", request_id=request_id)
-            try:
-                await self.redis.delete(response_stream)
-            except Exception:
-                pass  # best-effort cleanup on async timeout
-            raise TimeoutError(f"Local inference timeout after {timeout}s")
-            
-        except (TimeoutError, RuntimeError):
-            raise
-        except Exception as e:
-            logger.error(
-                "Local inference request failed (async)",
-                request_id=request_id,
-                error=str(e),
-                exc_info=True
-            )
-            raise RuntimeError(f"Local inference request failed: {e}") from e
-

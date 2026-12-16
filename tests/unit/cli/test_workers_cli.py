@@ -5,15 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-06
+Last Modified: 2026-11-08
 
 Description:
-Unit tests for `motet-cli workers` operator commands.
+Unit tests for `motet workers` operator commands.
 
 Dependencies:
 - pytest: Test framework
 - click.testing: CliRunner
-- motet.cli.workers: workers_group
+- motet_sdk.cli.workers: workers_group
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Any, Dict
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.workers import workers_group
+from motet_sdk.cli.workers import workers_group
 
 
 class _Resp:
@@ -36,10 +36,10 @@ class _Resp:
         return self._payload
 
 
-def test_workers_skill_workspaces_calls_workspace_containers_api(
+def test_workers_skill_workspaces_calls_workspaces_api(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """workers skill-workspaces prints the workspace container snapshot."""
+    """workers skill-workspaces prints the workspaces snapshot."""
     captured: Dict[str, Any] = {}
     payload = {
         "status": "success",
@@ -76,7 +76,7 @@ def test_workers_skill_workspaces_calls_workspace_containers_api(
     )
 
     assert result.exit_code == 0, result.output
-    assert captured["args"][:2] == ("GET", "http://localhost:8000/api/v1/workspace-containers")
+    assert captured["args"][:2] == ("GET", "http://localhost:8000/api/v1/workspaces")
     assert captured["kwargs"]["params"] == {"tenant_id": "default"}
     assert '"skill_name": "pdf"' in result.output
     assert '"container_id_short": "abc123"' in result.output

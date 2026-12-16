@@ -5,11 +5,29 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-11-30
 
 Description:
-    Workflow registry and schema export service extracted from workflow package
-    initialization module.
+    ``WorkflowRegistry``: the process's scoped registry of workflows (built-in,
+    bundle and user workflows), with scope-filtered listing and the export of
+    tool-facing workflows as ``workflow_<id>`` tool schemas.
+
+Dependencies:
+    - motet.core.registry: ScopedRegistry and scope resolution
+    - motet.core.workflow.user_catalog: scopes for user workflows
+
+Usage:
+    from motet.core.workflow import WorkflowRegistry
+
+    WorkflowRegistry.register(workflow)
+    WorkflowRegistry.get("web_research")
+
+Notes:
+    - ``user.*`` workflows are listed, exported and run only for a caller
+      who may see them (``user_catalog.user_workflow_visible``); the export
+      reads the running command's caller unless given one.
+    - Discovery documents are written by source publishers, not by
+      registration; registering or unregistering touches only this process.
 """
 
 from __future__ import annotations
@@ -21,24 +39,20 @@ from ..registry import RegistryScope, ScopedRegistry, ScopeFilter, RegistryEntry
 if TYPE_CHECKING:
     from ..types import CanonicalToolSchema
     from . import Workflow
+    from .user_catalog import WorkflowCaller
+
+
+def _described(workflow: "Workflow", shared_note: str) -> str:
+    """A workflow tool's description: the author's text, its size, and who shared it when someone else did."""
+    text = f"{workflow.description} (multi-step workflow with {len(workflow.steps)} steps)"
+    return f"{text}.{shared_note}" if shared_note else text
 
 
 class WorkflowRegistry:
     _registry: ScopedRegistry["Workflow"] = ScopedRegistry(registry_name="workflow_registry")
-    _on_workflow_registered_callback: Optional[Any] = None
-    _on_workflow_unregistered_callback: Optional[Any] = None
-
-    @classmethod
-    def set_on_registered_callback(cls, callback: Any) -> None:
-        cls._on_workflow_registered_callback = callback
-
-    @classmethod
-    def set_on_unregistered_callback(cls, callback: Any) -> None:
-        cls._on_workflow_unregistered_callback = callback
 
     @classmethod
     def register(cls, workflow: "Workflow", *, scope: Optional[RegistryScope] = None) -> None:
-        is_new = cls._registry.get(workflow.workflow_id) is None
         resolved_scope = scope
         if resolved_scope is None:
             from motet.core.workflow.user_catalog import (
@@ -50,11 +64,6 @@ class WorkflowRegistry:
                 resolved_scope = scope_for_user_workflow(workflow)
         resolved_scope = resolved_scope or scope_from_qualified_name(workflow.workflow_id)
         cls._registry.register(workflow.workflow_id, workflow, scope=resolved_scope)
-        if is_new and cls._on_workflow_registered_callback is not None:
-            try:
-                cls._on_workflow_registered_callback(workflow.workflow_id)
-            except Exception:
-                pass  # callback must not crash registration
 
     @classmethod
     def get(cls, workflow_id: str) -> Optional["Workflow"]:
@@ -67,13 +76,7 @@ class WorkflowRegistry:
 
     @classmethod
     def unregister(cls, workflow_id: str) -> bool:
-        removed = cls._registry.unregister(workflow_id)
-        if removed and cls._on_workflow_unregistered_callback is not None:
-            try:
-                cls._on_workflow_unregistered_callback(workflow_id)
-            except Exception:
-                pass  # callback must not crash unregister
-        return removed
+        return cls._registry.unregister(workflow_id)
 
     @classmethod
     def list_all(cls) -> List["Workflow"]:
@@ -112,21 +115,17 @@ class WorkflowRegistry:
         motet: Optional[Any] = None,
         conversation_history: Optional[List] = None,
         reasoning_task: Optional[Any] = None,
-        tenant_id: Optional[str] = None,
     ) -> Any:
-        from motet.core.commands.command_data_classes import WorkflowExecutionData
 
         workflow = cls.get(workflow_id)
         from motet.core.workflow.user_catalog import (
             assert_user_workflow_invokable,
+            caller_of,
             is_user_workflow_id,
         )
 
         if is_user_workflow_id(str(workflow_id or "")):
-            caller = tenant_id
-            if not caller and motet is not None:
-                caller = getattr(motet, "tenant_id", None)
-            workflow = assert_user_workflow_invokable(workflow_id, caller)
+            workflow = assert_user_workflow_invokable(workflow_id, caller_of(motet))
         if not workflow:
             raise ValueError(f"Workflow '{workflow_id}' not found in registry")
 
@@ -139,21 +138,20 @@ class WorkflowRegistry:
 
     @classmethod
     def export_canonical_schemas(
-        cls, *, tenant_id: Optional[str] = None
+        cls, *, caller: Optional["WorkflowCaller"] = None
     ) -> List["CanonicalToolSchema"]:
+        """The workflows *caller* (default: the running command's) may run, as tool schemas; a workflow another
+        member shared says who shared it."""
         import structlog
         from ..types import CanonicalToolSchema
-        from motet.core.workflow.user_catalog import (
-            caller_tenant_id,
-            list_visible_workflows,
-        )
+        from motet.core.workflow.user_catalog import caller_of, list_visible_workflows, shared_by_note
 
         logger = structlog.get_logger(__name__)
         workflow_schemas: List[CanonicalToolSchema] = []
-        tid = (tenant_id or caller_tenant_id() or "").strip()
+        who = caller if caller is not None else caller_of()
         emitted: set[str] = set()
 
-        for workflow in list_visible_workflows(tid):
+        for workflow in list_visible_workflows(who):
             if not workflow.is_used_for_tool():
                 continue
             if workflow.workflow_id in emitted:
@@ -191,7 +189,7 @@ class WorkflowRegistry:
             workflow_schemas.append(
                 CanonicalToolSchema(
                     name=f"workflow_{workflow.workflow_id}",
-                    description=f"{workflow.description} (multi-step workflow with {len(workflow.steps)} steps)",
+                    description=_described(workflow, shared_by_note(workflow, who)),
                     json_schema={
                         "type": "object",
                         "properties": properties,

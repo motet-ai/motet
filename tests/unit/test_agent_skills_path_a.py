@@ -1,5 +1,33 @@
 """
-Unit tests for ADR-0073 Path A: bundle skills, catalog, registry, assembly, LLMRequest.skill_refs.
+Motet - Agent Skills Unit Tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-22
+
+Description:
+    Unit tests for agent skills: SKILL.md parsing, the skill registry,
+    bundle skill catalog extraction, a declarative bundle load registering
+    a code-free bundle's skills, per-turn skill catalog assembly,
+    filesystem skills and ``LLMRequest.skill_refs``. ``core.skill_shell``
+    has its own tests in ``tests/unit/tools/builtin/test_skill_shell.py``.
+
+Dependencies:
+    - pytest: test framework
+    - motet.core.skills: parser, registry and catalog assembly
+    - motet.core.bundles.bundle_reload / bundle_catalog: bundle skill loading
+
+Usage:
+    pytest tests/unit/test_agent_skills_path_a.py -q
+
+Notes:
+    - Skill slugs are unique per test because discovery lists every skill in
+      the process-wide registry.
+    - Skill tools read the turn's skill ids from command metadata
+      (``turn_skill_ids``); the per-turn list's own tests live in
+      ``tests/unit/core/skills/test_turn_skills.py``.
 """
 
 from __future__ import annotations
@@ -16,6 +44,15 @@ def _clear_image_stack_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith("MOTET_IMAGE_STACK_"):
             monkeypatch.delenv(key, raising=False)
+
+class _TurnMotet:
+    """A command context whose metadata carries a turn's skill ids."""
+
+    def __init__(self, skill_ids, *, tenant_id="tenant-a", project_id="motet-a"):  # noqa: ANN001
+        self.metadata = {"turn_skill_ids": list(skill_ids)}
+        self.tenant_id = tenant_id
+        self.project_id = project_id
+
 
 SKILL_MD = """---
 name: demo-skill
@@ -46,35 +83,38 @@ def test_parse_skill_markdown_text_roundtrip() -> None:
     assert "potassium" in doc.body.lower()
 
 
-def test_parse_skill_markdown_text_rejects_invalid_name_slug() -> None:
+def test_parse_skill_markdown_text_loads_a_non_slug_name_with_an_issue() -> None:
     from motet.core.skills.parser import parse_skill_markdown_text
 
-    bad = """---
-name: Demo Skill
-description: Valid description text.
----
-
-# Skill
-"""
-    with pytest.raises(ValueError, match="field 'name' must use lowercase letters"):
-        parse_skill_markdown_text(bad, source_hint="inline")
+    doc = parse_skill_markdown_text(
+        "---\nname: Demo_Skill\ndescription: Valid description text.\n---\n\n# Skill\n",
+        source_hint="inline",
+    )
+    assert doc.name == "Demo_Skill"
+    assert any("field 'name' must use lowercase letters" in issue for issue in doc.issues)
 
 
-def test_parse_skill_markdown_text_rejects_non_string_metadata() -> None:
+def test_parse_skill_markdown_text_coerces_scalar_metadata() -> None:
     from motet.core.skills.parser import parse_skill_markdown_text
 
-    bad = """---
+    doc = parse_skill_markdown_text(
+        """---
 name: demo-skill
 description: Valid description text.
 metadata:
   team: core
+  version: 1.0
   retries: 3
+  beta: true
+  tags: [a, b]
 ---
 
 # Skill
-"""
-    with pytest.raises(ValueError, match="field 'metadata' must be string-to-string"):
-        parse_skill_markdown_text(bad, source_hint="inline")
+""",
+        source_hint="inline",
+    )
+    assert doc.metadata == {"team": "core", "version": "1.0", "retries": "3", "beta": "true"}
+    assert any("field 'metadata' must be string-to-string" in issue for issue in doc.issues)
 
 
 def test_collect_lint_errors_rejects_skill_name_dir_mismatch() -> None:
@@ -108,6 +148,7 @@ description: {long_description}
 def test_build_skill_catalog_for_turn_discloses_metadata_without_body() -> None:
     from motet.core.skills.registry import RegisteredSkill, get_skill_registry
     from motet.core.skills.assembly import build_skill_catalog_for_turn
+    from motet.core.skills.turn_skills import build_turn_skills
 
     reg = get_skill_registry()
     reg.unregister_bundle("test-bundle")
@@ -125,9 +166,8 @@ def test_build_skill_catalog_for_turn_discloses_metadata_without_body() -> None:
                 bundle_version="abc123",
             )
         )
-        msgs, refs, candidates = build_skill_catalog_for_turn(
-            ["test-bundle.demo-skill"],
-        )
+        turn = build_turn_skills(["test-bundle.demo-skill"], tenant_id=None, project_id=None)
+        msgs, refs = build_skill_catalog_for_turn(turn)
         assert len(msgs) == 1
         assert msgs[0].role == "system"
         assert "demo-skill" in msgs[0].content
@@ -138,13 +178,14 @@ def test_build_skill_catalog_for_turn_discloses_metadata_without_body() -> None:
         assert refs[0].skill_id == "test-bundle.demo-skill"
         assert refs[0].bundle_id == "test-bundle"
         assert refs[0].content_fingerprint is None
-        assert [rec.skill_id for rec in candidates] == ["test-bundle.demo-skill"]
+        assert turn.ids == ("test-bundle.demo-skill",)
     reg.unregister_bundle("test-bundle")
 
 
 def test_assemble_skills_only_activates_direct_skill_mentions() -> None:
     from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.skills.assembly import assemble_skills_for_turn
+    from motet.core.skills.assembly import active_skills_for_turn
+    from motet.core.skills.turn_skills import build_turn_skills
 
     reg = get_skill_registry()
     bundle_id = "rank-bundle"
@@ -176,20 +217,21 @@ def test_assemble_skills_only_activates_direct_skill_mentions() -> None:
                 )
             )
 
-        generic_msgs, generic_refs = assemble_skills_for_turn(
+        turn = build_turn_skills([f"{bundle_id}.{name}" for name in skills], tenant_id=None, project_id=None)
+        generic_msgs, generic_refs = active_skills_for_turn(
             "Inspect this PDF form and fill it out.",
-            [f"{bundle_id}.{name}" for name in skills],
+            turn,
             max_skills=3,
         )
         assert generic_msgs == []
         assert generic_refs == []
 
-        msgs, refs = assemble_skills_for_turn(
-            (
-                "Use the PDF skill to inspect this PDF form and fill it out. "
-                "First check whether it has fillable form fields."
-            ),
-            [f"{bundle_id}.{name}" for name in skills],
+        prose_msgs, _ = active_skills_for_turn("Use the PDF skill to inspect this form; the pdf skill broke last time.", turn)
+        assert prose_msgs == []
+
+        msgs, refs = active_skills_for_turn(
+            "/pdf inspect this PDF form and fill it out. First check whether it has fillable form fields.",
+            turn,
             max_skills=3,
         )
 
@@ -201,15 +243,17 @@ def test_assemble_skills_only_activates_direct_skill_mentions() -> None:
 
 
 def test_assemble_skills_no_allowlist() -> None:
-    from motet.core.skills.assembly import assemble_skills_for_turn
+    from motet.core.skills.assembly import active_skills_for_turn
+    from motet.core.skills.turn_skills import build_turn_skills
 
-    msgs, refs = assemble_skills_for_turn("bananas", None)
+    msgs, refs = active_skills_for_turn("bananas", build_turn_skills(None, tenant_id=None, project_id=None))
     assert msgs == [] and refs == []
 
 
 def test_assemble_skills_discovery_mode_without_allowlist() -> None:
     from motet.core.skills.assembly import build_skill_catalog_for_turn
     from motet.core.skills.registry import RegisteredSkill, get_skill_registry
+    from motet.core.skills.turn_skills import build_turn_skills
 
     reg = get_skill_registry()
     reg.unregister_bundle("discover-bundle")
@@ -227,10 +271,8 @@ def test_assemble_skills_discovery_mode_without_allowlist() -> None:
                 bundle_version="sha-discover",
             )
         )
-        msgs, refs, candidates = build_skill_catalog_for_turn(
-            None,
-            discovery_mode=True,
-        )
+        turn = build_turn_skills(None, discovery_mode=True, tenant_id=None, project_id=None)
+        msgs, refs = build_skill_catalog_for_turn(turn)
         our_skill_id = "discover-bundle.discover-no-allowlist-skill"
         assert len(msgs) == 1
         ref_by_id = {r.skill_id: r for r in refs}
@@ -238,24 +280,20 @@ def test_assemble_skills_discovery_mode_without_allowlist() -> None:
         assert ref_by_id[our_skill_id].bundle_id == "discover-bundle"
         assert ref_by_id[our_skill_id].bundle_version == "sha-discover"
         assert our_skill_id in msgs[0].content
-        candidate_ids = [rec.skill_id for rec in candidates]
-        assert our_skill_id in candidate_ids
+        assert our_skill_id in turn.ids
         # Discovery lists every registered skill; the full suite may preload other bundles.
         assert len(refs) >= 1
-        assert len(candidates) >= 1
     reg.unregister_bundle("discover-bundle")
 
 
-def test_activate_skill_tool_returns_content_and_resources() -> None:
+def test_activate_skill_tool_returns_content_and_resources(monkeypatch) -> None:
     from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools import registry as tool_registry
+    from motet.core.tools.builtin import activate_skill
     from motet.core.tools.builtin.activate_skill import run
 
     reg = get_skill_registry()
     bundle_id = "activate-bundle"
-    runner_tool_name = f"{bundle_id}.pdf.check_fillable_fields"
     reg.unregister_bundle(bundle_id)
-    tool_registry.unregister(runner_tool_name)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "pdf"
         root.mkdir()
@@ -264,7 +302,7 @@ def test_activate_skill_tool_returns_content_and_resources() -> None:
             "---\n"
             "name: pdf\n"
             "description: Use this skill for PDFs.\n"
-            "allowed-tools: core.workspace_shell_exec\n"
+            "allowed-tools: core.skill_shell\n"
             "---\n\n"
             "## Steps\nUse the PDF workflow.\n",
             encoding="utf-8",
@@ -277,28 +315,8 @@ def test_activate_skill_tool_returns_content_and_resources() -> None:
         (root / "references" / "fields.md").write_text("# Fields\n", encoding="utf-8")
         (root / "assets").mkdir()
         (root / "assets" / "sample.txt").write_text("sample\n", encoding="utf-8")
-        (root / "scripts.yaml").write_text(
-            """
-scripts:
-  - name: inspect
-    path: scripts/inspect.py
-    description: Inspect a PDF for fillable fields.
-    command: python /scratch/skills/pdf/scripts/inspect.py /scratch/input.pdf /scratch/fields.json
-    inputs:
-      - name: input_pdf
-        type: artifact
-        content_types:
-          - application/pdf
-        recommended_path: /scratch/input.pdf
-    outputs:
-      - name: field_info
-        type: artifact
-        content_types:
-          - application/json
-        recommended_path: /scratch/fields.json
-""".lstrip(),
-            encoding="utf-8",
-        )
+        # A skill's own file by this name is a resource, not command usage.
+        (root / "scripts.yaml").write_text("scripts:\n  - name: inspect\n", encoding="utf-8")
         reg.register(
             RegisteredSkill(
                 skill_id=f"{bundle_id}.pdf",
@@ -310,17 +328,31 @@ scripts:
                 bundle_version="activate-sha",
             )
         )
-        tool_registry.register(
-            runner_tool_name,
-            description="Check whether a PDF has fillable fields.",
-            func=lambda _params: {"status": "success", "result": "ok"},
-            category="shell",
+        monkeypatch.setattr(
+            activate_skill, "get_motet_context_optional", lambda: _TurnMotet([f"{bundle_id}.pdf"])
         )
+        # The skill's network and credentials are its bundle install's; the card's output lines say them.
+        from motet_sdk.exec_config import NetworkPolicy, UpstreamCredential
 
+        asked = []
+        monkeypatch.setattr(activate_skill, "skill_network", lambda tenant, rec: asked.append((tenant, rec.bundle_id))
+                            or NetworkPolicy("hosts", ("api.deepl.com",)))
+        deepl = UpstreamCredential("deepl", "api.deepl.com", "Authorization", "DeepL-Auth-Key")
+        monkeypatch.setattr(activate_skill, "skill_credentials", lambda tenant, rec: (deepl,))
+        shown = []
+        monkeypatch.setattr(activate_skill, "tool_output_sink", lambda: lambda stream, text: shown.append((stream, text)))
         result = run({"name": "pdf"})
         assert result["status"] == "success"
         payload = result["result"]
         assert payload["skill_id"] == f"{bundle_id}.pdf"
+        assert asked == [("tenant-a", bundle_id)]
+        assert payload["network"] == {
+            "mode": "hosts", "hosts": ["api.deepl.com"], "text": "only api.deepl.com",
+            "credentials": [{**deepl.as_dict(), "text": "api.deepl.com with the secret deepl (in Authorization)"}]}
+        assert shown == [("stdout", "Network: only api.deepl.com\n"
+                                    "Uses api.deepl.com with the secret deepl (in Authorization)\n")]
+        assert payload["workspace_note"] == activate_skill.workspace_note(payload["network"])
+        assert "can reach only api.deepl.com" in payload["workspace_note"]
         assert "Use the PDF workflow" in payload["content"]
         assert set(payload["resources"]) == {
             "assets/sample.txt",
@@ -332,53 +364,27 @@ scripts:
         assert payload["resource_groups"]["scripts"] == ["scripts/inspect.py"]
         assert payload["resource_groups"]["references"] == ["references/fields.md"]
         assert payload["resource_groups"]["assets"] == ["assets/sample.txt"]
-        assert payload["allowed_tools"] == "core.workspace_shell_exec"
-        assert "does not grant tool access" in payload["allowed_tools_guidance"]
-        assert payload["script_usage"] == [
-            {
-                "name": "inspect",
-                "path": "scripts/inspect.py",
-                "description": "Inspect a PDF for fillable fields.",
-                "command": "python /scratch/skills/pdf/scripts/inspect.py /scratch/input.pdf /scratch/fields.json",
-                "inputs": [
-                    {
-                        "name": "input_pdf",
-                        "type": "artifact",
-                        "content_types": ["application/pdf"],
-                        "recommended_path": "/scratch/input.pdf",
-                    }
-                ],
-                "outputs": [
-                    {
-                        "name": "field_info",
-                        "type": "artifact",
-                        "content_types": ["application/json"],
-                        "recommended_path": "/scratch/fields.json",
-                    }
-                ],
-            }
-        ]
-        assert "<script_usage>" in payload["content"]
-        assert payload["execution"]["tool"] == "core.workspace_shell_exec"
+        assert payload["content_kind"] == "agent_skill"
+        assert "allowed_tools" not in payload
+        assert "script_usage" not in payload and "<script_usage>" not in payload["content"]
+        assert "tools" not in payload
+        assert payload["execution"]["tool"] == "core.skill_shell"
+        # Every skill_shell and skill file call names the skill: the turn may hold many.
+        assert payload["execution"]["skill_id"] == f"{bundle_id}.pdf"
+        assert f"Pass skill_id {bundle_id}.pdf on every core.skill_shell" in payload["execution"]["guidance"]
+        assert f"<skill_id>{bundle_id}.pdf</skill_id>" in payload["content"]
+        assert f"with core.skill_shell and skill_id {bundle_id}.pdf" in payload["content"]
         assert payload["execution"]["skill_directory"] == "/scratch/skills/pdf"
+        assert payload["execution"]["working_directory"] == "/scratch/skills/pdf"
         assert payload["execution"]["result_contract"]["process_status"] == "succeeded | failed | timed_out"
         assert payload["execution"]["fail_fast_shell_prelude"] == "set -euo pipefail"
-        assert "prefer output_paths" in payload["execution"]["guidance"].lower()
+        assert "/scratch/outputs" in payload["execution"]["guidance"]
+        assert payload["execution"]["outputs_dir"] == "/scratch/outputs"
         assert "set -euo pipefail" in payload["execution"]["guidance"]
         assert "set -euo pipefail" in payload["content"]
-        assert payload["tools"] == [
-            {
-                "name": runner_tool_name,
-                "description": "Check whether a PDF has fillable fields.",
-                "category": "shell",
-            }
-        ]
-        assert runner_tool_name in payload["content"]
-
         missing = run({"name": "missing"})
         assert missing["status"] == "error"
     reg.unregister_bundle(bundle_id)
-    tool_registry.unregister(runner_tool_name)
 
 
 def test_collect_lint_errors_warns_on_skill_portability_issues() -> None:
@@ -389,7 +395,7 @@ def test_collect_lint_errors_warns_on_skill_portability_issues() -> None:
             "---\n"
             "name: pdf\n"
             "description: Use this skill for PDFs.\n"
-            "allowed-tools: core.workspace_shell_exec\n"
+            "allowed-tools: core.skill_shell\n"
             "---\n\n"
             "Read [missing reference](references/missing.md).\n"
             "Run scripts/missing.py, not /Users/example/local.py.\n"
@@ -400,33 +406,12 @@ def test_collect_lint_errors_warns_on_skill_portability_issues() -> None:
     errors = _collect_lint_errors(files)
     messages = [err.message for err in errors]
 
-    assert any("allowed-tools" in message and "guidance only" in message for message in messages)
+    assert any("allowed-tools" in message and "ignored" in message for message in messages)
     assert any("host-style absolute path" in message for message in messages)
     assert any("Markdown link target" in message and "not found" in message for message in messages)
     assert any("references script 'scripts/missing.py'" in message for message in messages)
     assert any("possible third-party modules ['pypdf']" in message for message in messages)
     assert all(err.severity == "warning" for err in errors)
-
-
-def test_collect_lint_errors_validates_script_usage_paths() -> None:
-    from motet.core.bundles.deploy import _collect_lint_errors
-
-    files = {
-        "skills/pdf/SKILL.md": (
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\n"
-        ).encode("utf-8"),
-        "skills/pdf/scripts.yaml": (
-            "scripts:\n"
-            "  - name: missing\n"
-            "    path: scripts/missing.py\n"
-            "    description: Missing script.\n"
-            "    command: python /scratch/skills/pdf/scripts/missing.py\n"
-        ).encode("utf-8"),
-    }
-
-    errors = _collect_lint_errors(files)
-    assert any("script usage entry 'missing' path" in err.message for err in errors)
-    assert any(err.severity == "error" for err in errors)
 
 
 def test_collect_lint_errors_validates_runtime_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -436,7 +421,7 @@ def test_collect_lint_errors_validates_runtime_capabilities(monkeypatch: pytest.
     files = {
         "config/exec.yaml": (
             "runtime_capabilities:\n"
-            "  - libreoffice\n"
+            "  - cuda\n"
             "bootstrap_command: apt-get update\n"
         ).encode("utf-8"),
     }
@@ -445,578 +430,23 @@ def test_collect_lint_errors_validates_runtime_capabilities(monkeypatch: pytest.
     messages = [err.message for err in errors]
 
     assert any("No pinned image stack satisfies runtime_capabilities" in message for message in messages)
-    assert any("bootstrap_command is dev-only" in message for message in messages)
+    assert any("Unknown key 'bootstrap_command'" in message for message in messages)
 
 
 def test_activate_skill_registered_as_builtin_tool() -> None:
     from motet.core.tools import registry
 
     assert registry.get("core.activate_skill") is not None
-    assert registry.get("core.workspace_shell_exec") is not None
+    assert registry.get("core.skill_shell") is not None
 
 
-def test_workspace_shell_exec_resolves_image_stack_from_runtime_capabilities(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Store:
-        pass
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-        metadata = {"skill_refs": [{"skill_id": "cap-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "cap-bundle"
-    reg.unregister_bundle(bundle_id)
-    monkeypatch.setenv(
-        "MOTET_IMAGE_STACK_PDF_TOOLS",
-        "registry.example.com/motet/pdf-tools@sha256:" + "a" * 64,
-    )
-    monkeypatch.setenv("MOTET_IMAGE_STACK_PDF_TOOLS_CAPABILITIES", "python,pdf,poppler")
-    with tempfile.TemporaryDirectory() as tmp:
-        bundle_root = Path(tmp)
-        root = bundle_root / "skills" / "pdf"
-        (root / "scripts").mkdir(parents=True)
-        (bundle_root / "config").mkdir()
-        (bundle_root / "config" / "exec.yaml").write_text(
-            "runtime_capabilities:\n  - python\n  - poppler\n",
-            encoding="utf-8",
-        )
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        (root / "scripts" / "inspect.py").write_text("print('ok')\n", encoding="utf-8")
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-
-        captured = {}
-
-        def fake_worker_exec(params):  # noqa: ANN001
-            captured.update(params)
-            return {"returncode": 0, "stdout": "ok\n", "stderr": "", "timed_out": False}
-
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-        monkeypatch.setattr("motet.core.tools.builtin.worker_exec.run", fake_worker_exec)
-
-        result = workspace_shell_exec.run({"command": "python3 /scratch/skills/pdf/scripts/inspect.py"})
-
-        assert result["status"] == "success"
-        assert captured["workspace_image_stack"] == "pdf-tools"
-        assert result["result"]["runtime_resolution"]["source"] == "config/exec.yaml:runtime_capabilities"
-        assert result["result"]["runtime_resolution"]["image_stack"] == "pdf-tools"
-    reg.unregister_bundle(bundle_id)
-
-
-def test_workspace_shell_exec_fails_when_runtime_capabilities_unresolved(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    _clear_image_stack_env(monkeypatch)
-
-    class _Store:
-        pass
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-        metadata = {"skill_refs": [{"skill_id": "missing-cap-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "missing-cap-bundle"
-    reg.unregister_bundle(bundle_id)
-    with tempfile.TemporaryDirectory() as tmp:
-        bundle_root = Path(tmp)
-        root = bundle_root / "skills" / "pdf"
-        root.mkdir(parents=True)
-        (bundle_root / "config").mkdir()
-        (bundle_root / "config" / "exec.yaml").write_text(
-            "runtime_capabilities:\n  - libreoffice\n",
-            encoding="utf-8",
-        )
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-
-        result = workspace_shell_exec.run({"command": "true"})
-
-        assert result["status"] == "error"
-        assert "No pinned image stack satisfies runtime_capabilities" in result["error"]
-    reg.unregister_bundle(bundle_id)
-
-
-def test_workspace_shell_exec_runs_dev_bootstrap_when_enabled(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Store:
-        pass
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-        metadata = {"skill_refs": [{"skill_id": "bootstrap-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "bootstrap-bundle"
-    reg.unregister_bundle(bundle_id)
-    monkeypatch.setenv("MOTET_WORKSPACE_SHELL_BOOTSTRAP_ENABLED", "true")
-    with tempfile.TemporaryDirectory() as tmp:
-        bundle_root = Path(tmp)
-        root = bundle_root / "skills" / "pdf"
-        root.mkdir(parents=True)
-        (bundle_root / "config").mkdir()
-        (bundle_root / "config" / "exec.yaml").write_text(
-            "base_image_stack: python-minimal\nbootstrap_command: echo bootstrap-ok\n",
-            encoding="utf-8",
-        )
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-
-        captured = {}
-
-        def fake_worker_exec(params):  # noqa: ANN001
-            captured.update(params)
-            return {"returncode": 0, "stdout": "ok\n", "stderr": "", "timed_out": False}
-
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-        monkeypatch.setattr("motet.core.tools.builtin.worker_exec.run", fake_worker_exec)
-
-        result = workspace_shell_exec.run({"command": "echo done"})
-
-        assert result["status"] == "success"
-        shell_command = captured["argv"][2]
-        assert "running dev-only bootstrap_command" in shell_command
-        assert "( echo bootstrap-ok )" in shell_command
-        assert result["result"]["bootstrap"]["enabled"] is True
-    reg.unregister_bundle(bundle_id)
-
-
-def test_workspace_shell_exec_materializes_skill_files_and_artifacts(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Meta:
-        content_type = "application/pdf"
-
-    class _Store:
-        def get_metadata(self, artifact_id: str):  # noqa: ANN001
-            assert artifact_id == "art_pdf"
-            return _Meta()
-
-        def get(self, artifact_id: str):  # noqa: ANN001
-            assert artifact_id == "art_pdf"
-            return b"%PDF-1.7"
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-        metadata = {"skill_refs": [{"skill_id": "shell-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "shell-bundle"
-    reg.unregister_bundle(bundle_id)
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "pdf"
-        (root / "scripts").mkdir(parents=True)
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        (root / "scripts" / "inspect.py").write_text("print('ok')\n", encoding="utf-8")
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-
-        captured = {}
-
-        def fake_worker_exec(params):  # noqa: ANN001
-            captured.update(params)
-            return {"returncode": 0, "stdout": "ok\n", "stderr": "", "timed_out": False}
-
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-        monkeypatch.setattr("motet.core.tools.builtin.worker_exec.run", fake_worker_exec)
-
-        result = workspace_shell_exec.run(
-            {
-                "command": "python3 skills/pdf/scripts/inspect.py /scratch/form.pdf",
-                "input_artifacts": [
-                    {"artifact_id": "art_pdf", "filename": "form.pdf"}
-                ],
-            }
-        )
-
-        assert result["status"] == "success"
-        payload = result["result"]
-        assert payload["skill_id"] == "shell-bundle.pdf"
-        assert payload["process_status"] == "succeeded"
-        assert payload["skill_directory"] == "/scratch/skills/pdf"
-        assert payload["materialized_inputs"][0]["artifact_id"] == "art_pdf"
-        assert captured["argv"] == [
-            "bash",
-            "-lc",
-            "python3 skills/pdf/scripts/inspect.py /scratch/form.pdf",
-        ]
-        assert captured["workspace_bundle_id"] == "shell-bundle"
-        assert captured["workspace_skill_name"] == "pdf"
-        staged_paths = {item["path"] for item in captured["workspace_materialized_files"]}
-        assert "/scratch/skills/pdf/scripts/inspect.py" in staged_paths
-        assert "/scratch/form.pdf" in staged_paths
-    reg.unregister_bundle(bundle_id)
-
-
-def test_workspace_shell_exec_installs_bundle_requirements(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Store:
-        pass
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-        metadata = {"skill_refs": [{"skill_id": "requirements-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "requirements-bundle"
-    reg.unregister_bundle(bundle_id)
-    with tempfile.TemporaryDirectory() as tmp:
-        bundle_root = Path(tmp)
-        root = bundle_root / "skills" / "pdf"
-        (root / "scripts").mkdir(parents=True)
-        (bundle_root / "config").mkdir()
-        (bundle_root / "exec").mkdir()
-        (bundle_root / "config" / "exec.yaml").write_text(
-            "base_image_stack: python-minimal\nrequirements_path: exec/requirements.txt\n",
-            encoding="utf-8",
-        )
-        (bundle_root / "exec" / "requirements.txt").write_text("pypdf>=4\n", encoding="utf-8")
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        (root / "scripts" / "inspect.py").write_text("print('ok')\n", encoding="utf-8")
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-
-        captured = {}
-
-        def fake_worker_exec(params):  # noqa: ANN001
-            captured.update(params)
-            return {"returncode": 0, "stdout": "ok\n", "stderr": "", "timed_out": False}
-
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-        monkeypatch.setattr("motet.core.tools.builtin.worker_exec.run", fake_worker_exec)
-
-        result = workspace_shell_exec.run({"command": "python3 skills/pdf/scripts/inspect.py"})
-
-        assert result["status"] == "success"
-        assert result["result"]["requirements_path"] == "/scratch/exec/requirements.txt"
-        assert result["result"]["setup"]["type"] == "python_requirements"
-        assert result["result"]["setup"]["log_path"].startswith("/scratch/.motet/requirements-")
-        shell_command = captured["argv"][2]
-        assert "python3 -m pip install --disable-pip-version-check -r '/scratch/exec/requirements.txt'" in shell_command
-        assert "> '/scratch/.motet/requirements-" in shell_command
-        assert "pip log follows" in shell_command
-        assert shell_command.endswith("&& python3 skills/pdf/scripts/inspect.py")
-        staged_paths = {item["path"] for item in captured["workspace_materialized_files"]}
-        assert "/scratch/exec/requirements.txt" in staged_paths
-    reg.unregister_bundle(bundle_id)
-
-
-def test_workspace_shell_exec_marks_failed_process_status(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Store:
-        pass
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-        metadata = {"skill_refs": [{"skill_id": "failed-shell-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "failed-shell-bundle"
-    reg.unregister_bundle(bundle_id)
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "pdf"
-        root.mkdir(parents=True)
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-
-        def fake_worker_exec(_params):  # noqa: ANN001
-            return {"returncode": 2, "stdout": "", "stderr": "Usage: inspect.py input\n", "timed_out": False}
-
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-        monkeypatch.setattr("motet.core.tools.builtin.worker_exec.run", fake_worker_exec)
-
-        result = workspace_shell_exec.run({"command": "python3 skills/pdf/scripts/inspect.py"})
-
-        assert result["status"] == "success"
-        assert result["result"]["process_status"] == "failed"
-        assert result["result"]["returncode"] == 2
-    reg.unregister_bundle(bundle_id)
-
-
-def test_workspace_shell_exec_output_artifacts_include_text_preview(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Store:
-        def put(self, **kwargs):  # noqa: ANN003
-            self.kwargs = kwargs
-            return "art_output"
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-a"
-
-    rec = RegisteredSkill(
-        skill_id="preview-bundle.pdf",
-        bundle_id="preview-bundle",
-        name="pdf",
-        description="Use this skill for PDFs.",
-        skill_md_path=Path("/tmp/preview/SKILL.md"),
-        source="bundle",
-    )
-
-    monkeypatch.setattr(
-        workspace_shell_exec,
-        "_read_output_from_workspace",
-        lambda **_kwargs: (b'{"fields": ["Name"]}\n', None),
-    )
-
-    output_artifacts, output_errors = workspace_shell_exec._capture_output_artifacts(
-        artifact_store=_Store(),
-        output_paths=["/scratch/field_info.json"],
-        params_inputs=[],
-        rec=rec,
-        image_stack="python-minimal",
-        motet=_Motet(),
-    )
-
-    assert output_errors == []
-    assert output_artifacts == [
-        {
-            "artifact_id": "art_output",
-            "path": "/scratch/field_info.json",
-            "content_type": "application/json",
-            "bytes": 21,
-            "preview": '{"fields": ["Name"]}\n',
-            "preview_truncated": False,
-        }
-    ]
-
-
-def test_workspace_shell_exec_stateful_routes_through_warm_workspace(monkeypatch) -> None:
-    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.tools.builtin import workspace_shell_exec
-
-    class _Meta:
-        content_type = "text/plain"
-
-    class _Store:
-        def get_metadata(self, artifact_id: str):  # noqa: ANN001
-            assert artifact_id == "art_input"
-            return _Meta()
-
-        def get(self, artifact_id: str):  # noqa: ANN001
-            assert artifact_id == "art_input"
-            return "hello"
-
-    class _Motet:
-        tenant_id = "tenant-a"
-        principal_id = "user-a"
-        motet_id = "motet-a"
-        conversation_id = "conv-a"
-        command_id = "cmd-stateful"
-        metadata = {"skill_refs": [{"skill_id": "stateful-shell-bundle.pdf"}]}
-        artifact_store = _Store()
-
-    reg = get_skill_registry()
-    bundle_id = "stateful-shell-bundle"
-    reg.unregister_bundle(bundle_id)
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "pdf"
-        (root / "scripts").mkdir(parents=True)
-        md = root / "SKILL.md"
-        md.write_text(
-            "---\nname: pdf\ndescription: Use this skill for PDFs.\n---\n\nRun scripts.\n",
-            encoding="utf-8",
-        )
-        (root / "scripts" / "inspect.py").write_text("print('ok')\n", encoding="utf-8")
-        reg.register(
-            RegisteredSkill(
-                skill_id=f"{bundle_id}.pdf",
-                bundle_id=bundle_id,
-                name="pdf",
-                description="Use this skill for PDFs.",
-                skill_md_path=md,
-                source="bundle",
-            )
-        )
-
-        captured = {}
-
-        def fake_stateful(**kwargs):  # noqa: ANN003
-            captured.update(kwargs)
-            return {
-                "ok": True,
-                "workspace_mode": "stateful",
-                "container_id": "container-123",
-                "result": {
-                    "returncode": 0,
-                    "stdout": "ok\n",
-                    "stderr": "",
-                    "timed_out": False,
-                    "stateful_call_count": 1,
-                },
-            }
-
-        def fake_worker_exec(_params):  # noqa: ANN001
-            raise AssertionError("stateful workspace_shell_exec must not call worker_exec")
-
-        monkeypatch.setattr(workspace_shell_exec, "_get_motet_context_optional", lambda: _Motet())
-        monkeypatch.setattr(workspace_shell_exec, "run_stateful_in_workspace", fake_stateful)
-        monkeypatch.setattr(workspace_shell_exec, "_resolve_workspace_image", lambda _stack: "python:3.11@sha256:test")
-        monkeypatch.setattr("motet.core.tools.builtin.worker_exec.run", fake_worker_exec)
-
-        result = workspace_shell_exec.run(
-            {
-                "command": "python3 skills/pdf/scripts/inspect.py /scratch/inputs/data.txt",
-                "lifetime": "stateful",
-                "input_artifacts": [
-                    {"artifact_id": "art_input", "path": "/scratch/inputs/data.txt"}
-                ],
-                "timeout_seconds": 12,
-            }
-        )
-
-        assert result["status"] == "success"
-        payload = result["result"]
-        assert payload["returncode"] == 0
-        assert payload["workspace_mode"] == "stateful"
-        assert payload["effective_lifetime"] == "stateful"
-        assert payload["backend_ref"] == "container-123"
-        assert captured["tenant_id"] == "tenant-a"
-        assert captured["conversation_id"] == "conv-a"
-        assert captured["bundle_id"] == bundle_id
-        assert captured["skill_name"] == "pdf"
-        assert captured["timeout_seconds"] == 12
-        assert captured["request_id"] == "cmd-stateful"
-        assert captured["oci_image_ref"] == "python:3.11@sha256:test"
-        assert b"def handle(params):" in captured["script_source"]
-        assert captured["script_logical_name"] == "motet_workspace_shell_dispatcher.py"
-        params = captured["params"]
-        assert params["command"].startswith("python3 skills/pdf/scripts/inspect.py")
-        staged_paths = {item["path"] for item in params["workspace_materialized_files"]}
-        assert "/scratch/skills/pdf/scripts/inspect.py" in staged_paths
-        assert "/scratch/inputs/data.txt" in staged_paths
-    reg.unregister_bundle(bundle_id)
-
-
-def test_refresh_filesystem_skills_loads_project_skills() -> None:
+def test_filesystem_skills_scan_the_configured_project_root() -> None:
     from motet.core.config import Config
-    from motet.core.skills.assembly import build_skill_catalog_for_turn, find_skill_by_name_or_id
-    from motet.core.skills.filesystem import refresh_filesystem_skills
+    from motet.core.skills.assembly import build_skill_catalog_for_turn
+    from motet.core.skills.filesystem import filesystem_skills
     from motet.core.skills.registry import get_skill_registry
+    from motet.core.skills.turn_skills import build_turn_skills
 
-    reg = get_skill_registry()
-    reg.unregister_source("project")
-    reg.unregister_source("user")
     with tempfile.TemporaryDirectory() as tmp:
         project_root = Path(tmp) / "project"
         project_skill = project_root / ".agents" / "skills" / "pdf"
@@ -1025,25 +455,37 @@ def test_refresh_filesystem_skills_loads_project_skills() -> None:
             "---\nname: pdf\ndescription: Project PDF skill.\n---\n\nProject body.\n",
             encoding="utf-8",
         )
+        cfg = Config(enable_filesystem_skills=True, skill_paths=None, project_root=str(project_root))
 
-        registered = refresh_filesystem_skills(
-            project_root=project_root,
-            include_user=False,
-            config=Config(enable_filesystem_skills=True, skill_paths=None, project_root=None),
-        )
+        found = filesystem_skills(cfg)
 
-        assert [rec.skill_id for rec in registered] == ["project.pdf"]
-        msgs, refs, _candidates = build_skill_catalog_for_turn(None, discovery_mode=True)
+        assert "project.pdf" in [rec.skill_id for rec in found]
+        assert get_skill_registry().get("project.pdf") is None  # the scan registers nothing
+        turn = build_turn_skills(None, discovery_mode=True, tenant_id=None, project_id=None, config=cfg)
+        msgs, refs = build_skill_catalog_for_turn(turn)
         assert any(ref.skill_id == "project.pdf" for ref in refs)
         assert "Project PDF skill" in msgs[0].content
-        assert find_skill_by_name_or_id(name="pdf").skill_id == "project.pdf"  # type: ignore[union-attr]
-    reg.unregister_source("project")
+        assert turn.resolve("pdf").skill_id == "project.pdf"
+
+
+def test_filesystem_skills_off_by_default(tmp_path, monkeypatch) -> None:
+    from motet.core.config import Config
+    from motet.core.skills.filesystem import filesystem_skills
+
+    monkeypatch.delenv("MOTET_ENABLE_FILESYSTEM_SKILLS", raising=False)
+    skill = tmp_path / ".agents" / "skills" / "probe"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: probe\ndescription: Probe.\n---\n", encoding="utf-8")
+
+    assert Config().enable_filesystem_skills is False
+    assert filesystem_skills(Config(project_root=str(tmp_path))) == []
 
 
 def test_extract_bundle_catalog_includes_skills() -> None:
-    from motet.core.bundles.deploy import _extract_bundle_catalog
+    from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
     files = {
+        "manifest.yaml": b"format_version: '1'\ntype: skills\nnamespace: my-bundle\nname: my-bundle\nversion: '1'\n",
         "skills/demo-skill/SKILL.md": SKILL_MD.encode("utf-8"),
     }
     catalog = _extract_bundle_catalog("my-bundle", files)
@@ -1058,6 +500,7 @@ def test_load_bundle_registers_skills_on_worker() -> None:
     import shutil
 
     from motet.core.bundles.bundle_reload import _load_bundle
+    from motet.core.bundles.hosting import LOAD_DECLARATIVE
     from motet.core.skills import get_skill_registry
 
     reg = get_skill_registry()
@@ -1069,9 +512,12 @@ def test_load_bundle_registers_skills_on_worker() -> None:
         skill_dir = bundle_dir / "skills" / "demo-skill"
         skill_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
-        loaded = _load_bundle(bundle_id, bundle_dir, None, "ver1")
+        (bundle_dir / "manifest.yaml").write_text(
+            f"format_version: '1'\ntype: skills\nnamespace: {bundle_id}\nname: {bundle_id}\nversion: '1'\n")
+        loaded = _load_bundle(bundle_id, bundle_dir, None, "ver1", mode=LOAD_DECLARATIVE)
         sid = f"{bundle_id}.demo-skill"
-        assert sid in loaded.get("skills", [])
+        assert loaded["skills"] == [sid]
+        assert loaded["commands"] == [] and loaded["tools"] == []
         rec = reg.get(sid)
         assert rec is not None
         assert rec.bundle_version == "ver1"
@@ -1089,3 +535,21 @@ def test_llm_request_accepts_skill_refs() -> None:
     )
     dumped = req.model_dump(mode="json", exclude_none=True)
     assert dumped["skill_refs"][0]["skill_id"] == "b.s"
+
+
+@pytest.mark.parametrize("network, says", [
+    ({"mode": "none", "hosts": []}, "no internet access, so nothing can be downloaded"),
+    ({"mode": "hosts", "hosts": []}, "no internet access, so nothing can be downloaded"),
+    ({"mode": "hosts", "hosts": ["registry.npmjs.org"]}, "can reach only registry.npmjs.org"),
+    ({"mode": "open", "hosts": []}, "can reach the internet"),
+])
+def test_the_workspace_note_says_what_the_skills_workspace_can_reach_and_how_to_use_it(network, says) -> None:
+    """One note for every skill: a skill written for a laptop says to install what it uses; its workspace already
+    has it, and a library is used from a script, not run as a command."""
+    from motet.core.tools.builtin import activate_skill
+
+    note = activate_skill.workspace_note(network)
+    assert says in note
+    assert "preinstalled" in note and "pip list" in note and "npm ls -g" in note
+    assert "Read the files this skill's SKILL.md refers to" in note
+    assert "not run as a command" in note

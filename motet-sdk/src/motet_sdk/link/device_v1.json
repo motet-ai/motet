@@ -1,0 +1,854 @@
+{
+  "protocol": "motet.device",
+  "version": 3,
+  "doc": "The link between a person's device and its tenant's device broker seat: JSON-RPC 2.0 in the bundle process wire's frames (motet_sdk.process.wire), each frame inside a Noise IK session (motet_sdk.link.session). The device runs leaf calls; it holds nothing of the tenant. There are no upcalls: nothing the device sends asks the platform for state, memory, the vault or a command.",
+  "frame": {
+    "header": ">II (json length, attachments length)",
+    "max_bytes": 67108864,
+    "bytes_marker": "$bytes",
+    "noise": "Noise_IK_25519_ChaChaPoly_BLAKE2s",
+    "noise_message_max": 65535
+  },
+  "definitions": {
+    "bytes": {
+      "type": "object",
+      "required": [
+        "$bytes"
+      ],
+      "properties": {
+        "$bytes": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "additionalProperties": false
+    },
+    "tool_name": {
+      "enum": [
+        "device_file_read",
+        "device_file_write",
+        "device_file_edit",
+        "device_file_search",
+        "device_file_grep",
+        "device_clipboard_read",
+        "device_clipboard_write",
+        "device_shell",
+        "device_process_control"
+      ]
+    },
+    "args.device_file_read": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "length": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    },
+    "result.device_file_read": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "content": {
+          "$ref": "#/definitions/bytes"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "eof": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "content",
+        "size",
+        "offset",
+        "eof"
+      ]
+    },
+    "args.device_file_write": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "$ref": "#/definitions/bytes"
+        },
+        "mode": {
+          "enum": [
+            "overwrite",
+            "append",
+            "create"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "content"
+      ]
+    },
+    "result.device_file_write": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "written": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "written"
+      ]
+    },
+    "args.device_file_edit": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "old": {
+          "type": "string",
+          "minLength": 1
+        },
+        "new": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Replace every occurrence (at least one); count is then not checked."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "old",
+        "new"
+      ]
+    },
+    "result.device_file_edit": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "replacements": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "replacements"
+      ]
+    },
+    "args.device_file_search": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_results": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "pattern"
+      ]
+    },
+    "result.device_file_search": {
+      "type": "object",
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "is_dir": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "is_dir"
+            ]
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "matches",
+        "truncated"
+      ]
+    },
+    "args.device_file_grep": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "regex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "glob": {
+          "type": "string"
+        },
+        "case_sensitive": {
+          "type": "boolean"
+        },
+        "max_results": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "regex"
+      ]
+    },
+    "result.device_file_grep": {
+      "type": "object",
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "line",
+              "text"
+            ]
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "matches",
+        "truncated"
+      ]
+    },
+    "args.device_clipboard_read": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false,
+      "required": []
+    },
+    "result.device_clipboard_read": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "text",
+            "image",
+            "empty"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/definitions/bytes"
+        },
+        "mime": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "args.device_clipboard_write": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/definitions/bytes"
+        },
+        "mime": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": []
+    },
+    "result.device_clipboard_write": {
+      "type": "object",
+      "properties": {
+        "written": {
+          "const": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "written"
+      ]
+    },
+    "args.device_shell": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A shell command line, run with bash -c (zsh -c where bash is missing), not a login shell."
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "type": "number"
+        },
+        "stdin": {
+          "type": "string"
+        },
+        "escalate": {
+          "type": "boolean",
+          "description": "Run outside the device's sandbox: only for a call the person approved, and only when the device's exec_escalation is on."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why the command needs to run outside the sandbox (an escalation)."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "command"
+      ]
+    },
+    "result.device_shell": {
+      "type": "object",
+      "properties": {
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "exit_code",
+        "stdout",
+        "stderr",
+        "timed_out",
+        "truncated"
+      ]
+    },
+    "args.device_process_control": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "enum": [
+            "list",
+            "terminate"
+          ]
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ]
+    },
+    "result.device_process_control": {
+      "type": "object",
+      "properties": {
+        "processes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pid": {
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "cmdline": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "pid",
+              "name"
+            ]
+          }
+        },
+        "terminated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": []
+    }
+  },
+  "errors": {
+    "motet.device.Protocol": {
+      "code": -32100,
+      "doc": "a frame, method, version or parameter the receiver does not accept"
+    },
+    "motet.device.Refused": {
+      "code": -32101,
+      "doc": "the device's own allowlists or consent refuse this call (a folder not shared, exec or the clipboard not enabled)"
+    },
+    "motet.device.NotFound": {
+      "code": -32102,
+      "doc": "no such tool on this device, or the path it names does not exist"
+    },
+    "motet.device.CallFailed": {
+      "code": -32103,
+      "doc": "the tool ran and failed (an OS error, a regex that does not compile, an edit that matched no text)"
+    },
+    "motet.device.Timeout": {
+      "code": -32104,
+      "doc": "the call ran past its deadline"
+    },
+    "motet.device.Cancelled": {
+      "code": -32105,
+      "doc": "the broker cancelled the call"
+    },
+    "motet.device.Busy": {
+      "code": -32106,
+      "doc": "the device already runs as many calls as it takes at once"
+    }
+  },
+  "methods": {
+    "ready": {
+      "direction": "device>broker",
+      "kind": "request",
+      "doc": "The first request on a link, from the device after the Noise handshake. The broker refuses a protocol or interface version it does not serve, with the cause and a message to update motet-device.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "protocol": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ]
+          },
+          "interface": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "integer"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "version"
+            ]
+          },
+          "runtime": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ]
+          },
+          "device_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "platform": {
+            "type": "object",
+            "properties": {
+              "os": {
+                "type": "string"
+              },
+              "arch": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "os",
+              "arch"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "protocol",
+          "interface",
+          "runtime",
+          "device_id",
+          "platform"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "const": true
+          },
+          "protocol_version": {
+            "type": "integer"
+          },
+          "interface_version": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "accepted",
+          "protocol_version",
+          "interface_version"
+        ]
+      },
+      "errors": [
+        "motet.device.Protocol"
+      ]
+    },
+    "describe": {
+      "direction": "broker>device",
+      "kind": "request",
+      "doc": "What this device offers now: the tools whose leaf it can run, the folders it shares, how many calls it runs at once, how it runs commands (shell: sandboxed or not, whether it runs a command the person approved outside the sandbox, the command patterns it refuses itself), and warnings the person and the organization should see (commands run without a sandbox, or are refused because none starts).",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false,
+        "required": []
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/tool_name"
+            }
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_calls": {
+            "type": "integer"
+          },
+          "runtime_version": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shell": {
+            "type": "object",
+            "properties": {
+              "sandboxed": {
+                "type": "boolean",
+                "description": "Commands run in the device's OS sandbox (false with exec_unsandboxed)."
+              },
+              "escalation": {
+                "type": "boolean",
+                "description": "A command the person approves may run outside the sandbox (exec_escalation)."
+              },
+              "deny": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Command patterns the device refuses whatever the platform sends (exec_deny)."
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "sandboxed",
+              "escalation",
+              "deny"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "tools",
+          "folders",
+          "max_calls",
+          "runtime_version"
+        ]
+      },
+      "errors": []
+    },
+    "call": {
+      "direction": "broker>device",
+      "kind": "request",
+      "doc": "Run one tool's leaf. `args` are the leaf's arguments (definitions args.<tool>); the result is the leaf's raw output (definitions result.<tool>). The broker validated the tool's own parameters and presents the result; the device checks its allowlists. `principal_id` is who the call is for, shown to the person; the device acts on nothing else of the tenant.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tool": {
+            "$ref": "#/definitions/tool_name"
+          },
+          "args": {
+            "type": "object"
+          },
+          "deadline_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "principal_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "tool",
+          "args",
+          "principal_id"
+        ]
+      },
+      "result": {
+        "type": "object"
+      },
+      "errors": [
+        "motet.device.Refused",
+        "motet.device.NotFound",
+        "motet.device.CallFailed",
+        "motet.device.Timeout",
+        "motet.device.Cancelled",
+        "motet.device.Busy",
+        "motet.device.Protocol"
+      ]
+    },
+    "cancel": {
+      "direction": "broker>device",
+      "kind": "notification",
+      "doc": "Stop a call: past its deadline or its turn was cancelled. The device answers the call Cancelled, or drops the reply if it already sent one.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      }
+    },
+    "notify": {
+      "direction": "broker>device",
+      "kind": "notification",
+      "doc": "Tell the person something on this device (a desktop notification): a command of theirs waits for their approval and no client of theirs is showing it. The device shows it when it can and drops it otherwise.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "title"
+        ]
+      }
+    },
+    "ping": {
+      "direction": "broker>device",
+      "kind": "request",
+      "doc": "Liveness through the relay.",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false,
+        "required": []
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "pong": {
+            "const": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "pong"
+        ]
+      },
+      "errors": []
+    },
+    "progress": {
+      "direction": "device>broker",
+      "kind": "notification",
+      "doc": "A long call's progress, shown to the person.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "string"
+          },
+          "fraction": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "message"
+        ]
+      }
+    },
+    "log": {
+      "direction": "device>broker",
+      "kind": "notification",
+      "doc": "A line for the tenant's seat logs (the broker writes it with the device id).",
+      "params": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "enum": [
+              "debug",
+              "info",
+              "warning",
+              "error"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "call": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "level",
+          "message"
+        ]
+      }
+    }
+  }
+}

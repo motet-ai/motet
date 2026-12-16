@@ -5,7 +5,6 @@ Tests the command execution lifecycle and integration with routing.
 """
 
 import pytest
-from unittest.mock import Mock, patch
 from typing import Dict, Any
 
 from motet.core.workers.command_executor import CommandExecutor
@@ -24,7 +23,7 @@ class MockWorkerRouter:
                 'worker_id': 'test-worker-1',
                 'state': 'READY',
                 'current_load': 0.2,
-                'capabilities': ['model_inference']
+                'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime']
             },
             strategy_used='least_loaded',
             decision_time_ms=5.0,
@@ -96,12 +95,6 @@ class MockDistributedCommand(DistributedCommand):
     def _do_execute(self, worker_context: Dict[str, Any]) -> Any:
         return {"result": "mock execution"}
 
-    def can_undo(self) -> bool:
-        return False
-
-    def undo(self, stack=None):
-        return {"result": "mock undo"}
-    
     def serialize_for_transport(self):
         return {
             "command_id": self.command_id,
@@ -165,11 +158,11 @@ class TestCommandExecutor:
         """Test command execution with strategy override"""
         result = command_executor.execute_command(
             mock_command,
-            strategy_override="tenant_affinity"
+            strategy_override="seat_spread"
         )
         assert result['status'] == 'completed'
         route_call = command_executor.worker_router.route_calls[0]
-        assert route_call['strategy_override'] == "tenant_affinity"
+        assert route_call['strategy_override'] == "seat_spread"
 
     def test_routing_failure(self, command_executor, mock_command):
         """Test handling of routing failure"""
@@ -197,51 +190,16 @@ class TestCommandExecutor:
         assert 'Worker communication failed' in result['error']
         assert mock_command.status == CommandStatus.FAILED
 
-    def test_execute_on_specific_worker(self, command_executor, mock_command):
-        """Test execute_on_specific_worker method"""
-        result = command_executor.execute_on_specific_worker(
+    def test_execute_with_target_worker(self, command_executor, mock_command):
+        """A target_worker_id reaches the router"""
+        result = command_executor.execute_command(
             mock_command,
-            "target-worker-456"
+            target_worker_id="target-worker-456",
         )
         assert result['status'] == 'completed'
         route_call = command_executor.worker_router.route_calls[0]
         assert route_call['target_worker_id'] == "target-worker-456"
 
-    def test_batch_execution(self, command_executor):
-        """Test batch command execution"""
-        commands = [MockDistributedCommand(f"cmd-{i}") for i in range(3)]
-
-        results = command_executor.execute_batch(commands, max_concurrent=2)
-
-        assert len(results) == 3
-        for result in results:
-            assert result['status'] == 'completed'
-        assert len(command_executor.worker_router.route_calls) == 3
-
-    def test_batch_execution_with_exception(self, command_executor):
-        """Test batch execution with some commands failing"""
-        commands = [MockDistributedCommand(f"cmd-{i}") for i in range(3)]
-
-        call_count = 0
-        original_send = command_executor.worker_communicator.send_command
-
-        def mock_send(worker, command):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 2:
-                raise Exception("Communication error")
-            return original_send(worker, command)
-
-        command_executor.worker_communicator.send_command = mock_send
-
-        results = command_executor.execute_batch(commands)
-
-        assert len(results) == 3
-        success_count = sum(1 for r in results if r['status'] == 'completed')
-        error_count = sum(1 for r in results if r['status'] == 'error')
-        assert success_count == 2
-        assert error_count == 1
-    
     def test_get_execution_stats(self, command_executor):
         """Test getting execution statistics"""
         stats = command_executor.get_execution_stats()
@@ -249,27 +207,8 @@ class TestCommandExecutor:
         assert 'total_executions' in stats
         assert 'successful_executions' in stats
         assert 'failed_executions' in stats
-        assert 'circuit_breaker' in stats
+        assert 'circuit_breakers' in stats
         assert 'command_history_size' in stats
-    
-    def test_get_command_history(self, command_executor):
-        """Test getting command history"""
-        history = command_executor.get_command_history()
-        
-        assert isinstance(history, list)
-        # Initially empty
-        assert len(history) == 0
-    
-    def test_reset_stats(self, command_executor):
-        """Test resetting execution statistics"""
-        # Set some stats
-        command_executor.execution_stats['total_executions'] = 10
-        command_executor.command_history.append({'test': 'data'})
-        
-        command_executor.reset_stats()
-        
-        assert command_executor.execution_stats['total_executions'] == 0
-        assert len(command_executor.command_history) == 0
 
 
 class TestCircuitBreaker:
@@ -281,10 +220,10 @@ class TestCircuitBreaker:
             'status': 'error',
             'error': 'Simulated failure'
         }
-        threshold = command_executor.circuit_breaker["failure_threshold"]
-        for _ in range(threshold):
+        breakers = command_executor.circuit_breakers
+        for _ in range(breakers.failure_threshold):
             command_executor.execute_command(mock_command)
-        assert command_executor.circuit_breaker['state'] == 'open'
+        assert breakers.snapshot()["test-tenant"]["state"] == "open"
         result = command_executor.execute_command(mock_command)
         assert result['status'] == 'error'
         assert 'Circuit breaker is open' in result['error']
@@ -293,29 +232,32 @@ class TestCircuitBreaker:
         self, command_executor, mock_command
     ):
         """task_cancelled and workflow_cancelled must not trip the breaker."""
-        threshold = command_executor.circuit_breaker["failure_threshold"]
+        breakers = command_executor.circuit_breakers
         command_executor.worker_communicator.mock_result = {
             "status": "error",
             "error": "Workflow cancelled (wait)",
             "error_code": "workflow_cancelled",
         }
-        for _ in range(threshold + 2):
+        for _ in range(breakers.failure_threshold + 2):
             result = command_executor.execute_command(mock_command)
             assert result.get("error_code") == "workflow_cancelled"
-        assert command_executor.circuit_breaker["state"] == "closed"
+        assert breakers.snapshot()["test-tenant"]["state"] == "closed"
         assert mock_command.status == CommandStatus.CANCELLED
 
     def test_circuit_breaker_recovery(self, command_executor, mock_command):
         """Test circuit breaker recovery"""
-        command_executor.circuit_breaker['state'] = 'open'
-        command_executor.circuit_breaker['last_failure_time'] = 0
+        breakers = command_executor.circuit_breakers
+        for _ in range(breakers.failure_threshold):
+            breakers.record_failure("test-tenant")
+        assert not breakers.allow("test-tenant")
+        breakers.recovery_timeout = -1  # the open period has passed
         command_executor.worker_communicator.mock_result = {
             'status': 'completed',
             'result': {'content': 'Success after recovery'}
         }
         result = command_executor.execute_command(mock_command)
         assert result['status'] == 'completed'
-        assert command_executor.circuit_breaker['state'] == 'closed'
+        assert breakers.snapshot()["test-tenant"]["state"] == "closed"
 
 
 class TestMetrics:
@@ -374,9 +316,8 @@ class TestIntegration:
         assert stats['successful_executions'] == 1
         
         # Verify history was recorded
-        history = command_executor.get_command_history()
-        assert len(history) == 1
-        assert history[0]['command_id'] == 'test-cmd-123'
+        assert len(command_executor.command_history) == 1
+        assert command_executor.command_history[0]['command_id'] == 'test-cmd-123'
 
 
 if __name__ == "__main__":

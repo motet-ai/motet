@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-11
+Last Modified: 2026-10-20
 
 Description:
     Unit tests ensuring video transcript create/reuse always dispatches
@@ -42,7 +42,7 @@ class _MotetStub:
     conversation_id = "conv-1"
     tenant_id = "tenant-1"
     principal_id = "principal-1"
-    motet_id = "motet-1"
+    project_id = "motet-1"
     command_id = "cmd-1"
 
     def __init__(
@@ -60,8 +60,6 @@ class _MotetStub:
                 video_transcription_backend=transcription_backend,
                 artifact_rag_chunk_size=3200,
                 artifact_rag_chunk_overlap=400,
-                artifact_prep_json_max_depth=3,
-                artifact_rag_native_text_mode="auto",
             )
         )
         self.dispatched: list[Any] = []

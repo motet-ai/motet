@@ -2,16 +2,24 @@
  * Motet UI Common - Mermaid Diagram Rendering
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-06-02
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Components for rendering Mermaid diagrams within markdown content.
  *
  *     Components:
- *     1. MermaidBlock: Renders a single Mermaid diagram with Image/Code toggle.
+ *     1. MermaidBlock: Renders a single Mermaid diagram with Image/Code toggle,
+ *        at its real width (shrinking only to fit the column, never
+ *        stretched). One shrunk below 70% of its real width offers Expand:
+ *        a large dialog with the diagram at Fit or 100%, scrolling both ways.
+ *        The box is as tall as the diagram, the text is in the app's font, and
+ *        the mouse wheel scrolls the page. In dark mode a diagram is drawn in
+ *        Mermaid's dark theme on the page's background; one whose source sets
+ *        colours of its own is drawn as written on a white panel.
+ *        The sizing and theme rules are in ./mermaidSizing.
  *     2. renderMarkdownWithMermaid: Parses markdown and extracts ```mermaid```
  *        fenced blocks, rendering them with MermaidBlock while rendering the
  *        rest with standard Markdown. Optionally resolves `artifact:<id>` image
@@ -21,7 +29,10 @@
  * Dependencies:
  *     - @ant-design/x: Mermaid component for diagram rendering
  *     - @ant-design/x-markdown: Markdown component for text rendering
- *     - antd: Segmented for mode toggle
+ *     - antd: Segmented for the mode and zoom toggles, Button and Modal for Expand,
+ *       the theme token for the diagram font
+ *     - @ant-design/icons: ExpandOutlined
+ *     - ./mermaidSizing: a diagram's real size, how far it shrank, its theme
  *
  * Usage:
  *     import { MermaidBlock, renderMarkdownWithMermaid } from "@motet/ui-common/components";
@@ -29,11 +40,13 @@
  *     <MermaidBlock code="graph LR; A-->B" />
  *     {renderMarkdownWithMermaid(content)}
  */
-import React, { useState, useRef, useEffect } from "react";
-import { Segmented } from "antd";
+import React, { useCallback, useMemo, useState, useRef, useEffect } from "react";
+import { Button, Modal, Segmented, theme } from "antd";
+import { ExpandOutlined } from "@ant-design/icons";
 import { Mermaid } from "@ant-design/x";
 import Markdown from "@ant-design/x-markdown";
 import { MediaRenderer } from "../MediaRenderer";
+import { MERMAID_EXPAND_BELOW, diagramScale, pageDiagramTheme, svgNaturalSize, themedDiagram } from "./mermaidSizing";
 
 /**
  * Options for {@link renderMarkdownWithMermaid} that enable resolving
@@ -116,89 +129,99 @@ function renderTextWithArtifactMedia(
 
 /**
  * Renders a Mermaid diagram with a toggle to switch between visual and code view.
+ * The diagram is drawn at its real width and never stretched past it; one too
+ * wide for the column shrinks to fit, and below MERMAID_EXPAND_BELOW of its real
+ * width it offers Expand (the button, or a click on the diagram): a large dialog
+ * with the diagram at Fit or 100%, scrolling both ways. It follows light and dark
+ * mode (themedDiagram), and its box is as tall as the diagram.
  */
+// The wheel scrolls the page and a drag selects text: Expand is how a reader looks closer.
+const DIAGRAM_ACTIONS = { enableZoom: false };
+
 export function MermaidBlock({ code, darkMode = false }: { code: string; darkMode?: boolean }): React.ReactNode {
   const [mode, setMode] = useState<"image" | "code">("image");
+  const [scale, setScale] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [zoom, setZoom] = useState<"fit" | "actual">("fit");
   const containerRef = useRef<HTMLDivElement>(null);
   const trimmed = (code || "").trim();
-  if (!trimmed) return null;
+  const { token } = theme.useToken();
+  const { source, whitePanel } = useMemo(() => themedDiagram(trimmed, darkMode), [trimmed, darkMode]);
+  // One config for every diagram on the page, so the order they draw in does not matter.
+  const config = useMemo(
+    () => ({ theme: pageDiagramTheme(darkMode), fontFamily: token.fontFamily }),
+    [darkMode, token.fontFamily],
+  );
+  const diagramStyles = useMemo(
+    () => ({
+      graph: {
+        height: "auto",
+        border: "none",
+        padding: 0,
+        background: whitePanel ? "#ffffff" : "transparent",
+      },
+    }),
+    [whitePanel],
+  );
 
-  // Force white background on SVG in dark mode after render.
-  // MutationObserver catches SVG when it's rendered asynchronously.
+  // Draw the diagram at its real width (shrinking only to fit) and keep track of
+  // how far it shrank. Mermaid renders asynchronously, so a MutationObserver
+  // catches the SVG when it lands.
   useEffect(() => {
-    if (!darkMode || mode !== "image" || !containerRef.current) return;
-
-    const fixSvgBackground = () => {
-      const svg = containerRef.current?.querySelector("svg");
-      if (svg) {
-        svg.style.backgroundColor = "#ffffff";
-        svg.style.background = "#ffffff";
-
-        const viewBox = svg.getAttribute("viewBox");
-        if (viewBox) {
-          const [x, y, width, height] = viewBox.split(" ").map(Number);
-          let bgRect = svg.querySelector("rect.mermaid-bg-override");
-          if (!bgRect) {
-            bgRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-            bgRect.setAttribute("class", "mermaid-bg-override");
-            bgRect.setAttribute("fill", "#ffffff");
-            svg.insertBefore(bgRect, svg.firstChild);
-          }
-          bgRect.setAttribute("x", String(x));
-          bgRect.setAttribute("y", String(y));
-          bgRect.setAttribute("width", String(width));
-          bgRect.setAttribute("height", String(height));
-          bgRect.setAttribute("fill", "#ffffff");
-        }
-
-        const rects = svg.querySelectorAll("rect:not(.mermaid-bg-override)");
-        rects.forEach((rect) => {
-          const fill = rect.getAttribute("fill");
-          if (fill && (fill === "#000000" || fill === "#1e1e1e" || fill === "#141414" || fill === "rgb(0, 0, 0)" || fill === "rgb(30, 30, 30)" || fill.startsWith("rgb(0,") || fill.startsWith("rgb(30,"))) {
-            rect.setAttribute("fill", "#ffffff");
-          }
-          const w = rect.getAttribute("width");
-          const h = rect.getAttribute("height");
-          if (w && h) {
-            const wN = parseFloat(w);
-            const hN = parseFloat(h);
-            if ((w === "100%" || wN > 100) && (h === "100%" || hN > 100)) {
-              rect.setAttribute("fill", "#ffffff");
-            }
-          }
-        });
-        return true;
-      }
-      return false;
+    const container = containerRef.current;
+    if (mode !== "image" || !container) return;
+    const measure = () => {
+      const svg = container.querySelector("svg");
+      setScale(diagramScale(svgNaturalSize(svg?.getAttribute("viewBox")), container.clientWidth));
     };
-
-    if (fixSvgBackground()) return;
-
-    const observer = new MutationObserver(() => {
-      if (fixSvgBackground()) {
-        observer.disconnect();
+    const place = () => {
+      const svg = container.querySelector("svg");
+      if (!svg) return;
+      const natural = svgNaturalSize(svg.getAttribute("viewBox"));
+      if (natural) {
+        svg.style.width = `${natural.width}px`;
+        svg.style.maxWidth = "100%";
+        svg.style.height = "auto";
       }
-    });
-
-    observer.observe(containerRef.current, {
-      childList: true,
-      subtree: true,
-    });
-
-    const timeout = setTimeout(() => {
-      fixSvgBackground();
-      observer.disconnect();
-    }, 500);
-
+      measure();
+    };
+    place();
+    const observer = new MutationObserver(place);
+    observer.observe(container, { childList: true, subtree: true });
+    const resize = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    resize?.observe(container);
     return () => {
       observer.disconnect();
-      clearTimeout(timeout);
+      resize?.disconnect();
     };
-  }, [darkMode, mode, trimmed]);
+  }, [mode, source, config]);
+
+  // The dialog shows a copy of the drawn diagram, in the theme it was drawn in.
+  const placeExpanded = useCallback(
+    (node: HTMLDivElement | null) => {
+      const svg = containerRef.current?.querySelector("svg");
+      if (!node || !svg) return;
+      const copy = svg.cloneNode(true) as SVGSVGElement;
+      const natural = svgNaturalSize(svg.getAttribute("viewBox"));
+      copy.style.width = zoom === "actual" && natural ? `${natural.width}px` : "100%";
+      copy.style.maxWidth = zoom === "actual" ? "none" : "100%";
+      copy.style.height = "auto";
+      node.replaceChildren(copy);
+    },
+    [zoom],
+  );
+
+  if (!trimmed) return null;
+  const shrunk = mode === "image" && scale !== null && scale < MERMAID_EXPAND_BELOW;
 
   return (
     <div className="mermaid-block" style={{ margin: "8px 0" }}>
-      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6, marginBottom: 6 }}>
+        {shrunk ? (
+          <Button size="small" type="text" icon={<ExpandOutlined />} onClick={() => setExpanded(true)}>
+            Expand
+          </Button>
+        ) : null}
         <Segmented
           size="small"
           options={[
@@ -212,17 +235,57 @@ export function MermaidBlock({ code, darkMode = false }: { code: string; darkMod
       {mode === "image" ? (
         <div
           ref={containerRef}
-          className={`mermaid-block-render ${darkMode ? "mermaid-dark-mode" : ""}`}
+          className={`mermaid-block-render ${whitePanel ? "mermaid-white-panel" : ""}`}
+          title={shrunk ? "Expand diagram" : undefined}
+          onClick={shrunk ? () => setExpanded(true) : undefined}
+          onMouseDownCapture={(event) => event.stopPropagation()}
           style={{
-            backgroundColor: darkMode ? "#ffffff" : "transparent",
-            overflow: "visible"
+            backgroundColor: whitePanel ? "#ffffff" : "transparent",
+            borderRadius: whitePanel ? 6 : undefined,
+            overflow: "visible",
+            cursor: shrunk ? "zoom-in" : undefined,
           }}
         >
-          <Mermaid header={null}>{trimmed}</Mermaid>
+          <Mermaid header={null} config={config} actions={DIAGRAM_ACTIONS} styles={diagramStyles}>
+            {source}
+          </Mermaid>
         </div>
       ) : (
         <Markdown>{`\`\`\`mermaid\n${trimmed}\n\`\`\``}</Markdown>
       )}
+      <Modal
+        open={expanded}
+        onCancel={() => setExpanded(false)}
+        footer={null}
+        width="90vw"
+        centered
+        destroyOnHidden
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <span>Diagram</span>
+            <Segmented
+              size="small"
+              options={[
+                { label: "Fit", value: "fit" },
+                { label: "100%", value: "actual" },
+              ]}
+              value={zoom}
+              onChange={(v) => setZoom(v as "fit" | "actual")}
+            />
+          </div>
+        }
+      >
+        <div
+          ref={placeExpanded}
+          style={{
+            overflow: "auto",
+            maxHeight: "75vh",
+            background: whitePanel ? "#ffffff" : "transparent",
+            borderRadius: 6,
+            padding: 12,
+          }}
+        />
+      </Modal>
     </div>
   );
 }

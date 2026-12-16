@@ -5,11 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-09
+Last Modified: 2026-10-14
 
 Description:
-    Covers catalog-sourced ``description`` on GET /api/v1/commands bundle rows
-    and soft fallback to the shared function-discovery manifest.
+    Covers catalog-sourced ``description`` and ``data_schema`` on
+    GET /api/v1/commands bundle rows, read from the command's descriptor in
+    the catalog's ``hosted_descriptors``. A command without a descriptor is
+    listed with no description; the function-discovery manifest is not
+    consulted.
 
 Dependencies:
     - pytest
@@ -27,16 +30,14 @@ from motet.interfaces.api.v1 import commands as commands_api
 
 
 class _FakeRedis:
-    def __init__(self, catalogs: Dict[str, Dict[str, Any]], *, manifest: Any = None) -> None:
+    """Records every key read so a test can pin that nothing else is consulted."""
+
+    def __init__(self, catalogs: Dict[str, Dict[str, Any]]) -> None:
         self._catalogs = catalogs
-        self._manifest = manifest
+        self.reads: list[str] = []
 
     def get(self, key: str) -> Any:
-        if key in {
-            "motet:function_discovery:manifest",
-            "imf:function_discovery:manifest",
-        }:
-            return self._manifest
+        self.reads.append(key)
         return None
 
 
@@ -46,13 +47,14 @@ def test_bundle_catalog_commands_include_stored_descriptions(monkeypatch) -> Non
             "bundle_version": "abc",
             "targeting": {},
             "commands": ["hello-world.hello_world"],
-            "command_descriptions": {
-                "hello-world.hello_world": "Return a greeting message.",
-            },
+            "hosted_descriptors": [
+                {"kind": "command", "name": "hello-world.hello_world", "description": "Return a greeting message."},
+                {"kind": "tool", "name": "hello-world.hello_world", "description": "A tool of the same name."},
+            ],
         }
     }
     monkeypatch.setattr(
-        "motet.core.bundles.deploy._list_all_catalogs",
+        "motet.core.bundles.bundle_catalog._list_all_catalogs",
         lambda _redis: catalogs,
     )
     items = commands_api._get_bundle_catalog_commands(_FakeRedis(catalogs))
@@ -72,41 +74,32 @@ def test_bundle_catalog_commands_include_stored_schemas(monkeypatch) -> None:
             "bundle_version": "abc",
             "targeting": {},
             "commands": ["hello-world.hello_world"],
-            "command_descriptions": {
-                "hello-world.hello_world": "Return a greeting message.",
-            },
-            "command_schemas": {
-                "hello-world.hello_world": schema,
-            },
+            "hosted_descriptors": [{"kind": "command", "name": "hello-world.hello_world",
+                                    "description": "Return a greeting message.", "schema": schema}],
         }
     }
     monkeypatch.setattr(
-        "motet.core.bundles.deploy._list_all_catalogs",
+        "motet.core.bundles.bundle_catalog._list_all_catalogs",
         lambda _redis: catalogs,
     )
     items = commands_api._get_bundle_catalog_commands(_FakeRedis(catalogs))
     assert items[0]["data_schema"] == schema
 
 
-def test_bundle_catalog_commands_fallback_to_discovery_manifest(monkeypatch) -> None:
+def test_bundle_catalog_commands_without_descriptions_have_none(monkeypatch) -> None:
     catalogs = {
         "memo": {
             "bundle_version": "def",
             "targeting": {},
             "commands": ["memo.health_check"],
-            # Pre-command_descriptions catalog shape
         }
     }
     monkeypatch.setattr(
-        "motet.core.bundles.deploy._list_all_catalogs",
+        "motet.core.bundles.bundle_catalog._list_all_catalogs",
         lambda _redis: catalogs,
     )
-    monkeypatch.setattr(
-        commands_api,
-        "_command_descriptions_from_discovery_manifest",
-        lambda _redis: {
-            "memo.health_check": "Return bundle identity for deploy verification.",
-        },
-    )
-    items = commands_api._get_bundle_catalog_commands(_FakeRedis(catalogs))
-    assert items[0]["description"] == "Return bundle identity for deploy verification."
+    redis = _FakeRedis(catalogs)
+    items = commands_api._get_bundle_catalog_commands(redis)
+    assert items[0]["command_type"] == "memo.health_check"
+    assert items[0]["description"] is None
+    assert redis.reads == []

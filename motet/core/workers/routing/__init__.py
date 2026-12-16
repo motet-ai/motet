@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-16
 
 Description:
     Command routing system for the Motet distributed framework.
@@ -14,17 +14,15 @@ Description:
 Dependencies:
     - Worker router and communication
     - Routing strategies and filters
-    - Worker capability management
+    - Component routing (motet.core.workers.components)
     - Load balancing and optimization
 
 Usage:
-    from motet.core.workers.routing import WorkerRouter, ReadinessFilter
-    
-    # Create router
-    router = WorkerRouter()
-    
-    # Add filters
-    router.add_filter(ReadinessFilter())
+    from motet.core.distributed.worker_readiness import get_readiness_service
+    from motet.core.workers.routing import WorkerRouter
+
+    router = WorkerRouter(get_readiness_service())
+    decision = router.route_command(command)
 
 Notes:
     - Supports multiple routing strategies
@@ -34,7 +32,7 @@ Notes:
 """
 
 from .worker_router import WorkerRouter
-from .filters import ReadinessFilter, CapabilityFilter
+from .filters import ReadinessFilter, ComponentFilter
 from .filters.circuit_breaker import CircuitBreakerFilter
 from .worker_communicator import WorkerCommunicator
 from .filter_trace import FilterTrace, FilterStep
@@ -42,7 +40,7 @@ from .filter_trace import FilterTrace, FilterStep
 __all__ = [
     'WorkerRouter',
     'ReadinessFilter', 
-    'CapabilityFilter',
+    'ComponentFilter',
     'CircuitBreakerFilter',
     'WorkerCommunicator',
     'FilterTrace',

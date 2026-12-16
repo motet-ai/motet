@@ -1,0 +1,2 @@
+# The Langfuse API client's HTTP library. The SDK and its dependencies come with the bundle.
+httpx>=0.27

@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-14
+Last Modified: 2026-10-12
 
 Description:
     After a native chat turn dispatched to a Taskiq worker, the shared Redis
-    memory store should contain an assistant_response the HTTP process can
-    inspect. Vector inspect remains a shape check (indexing is optional).
+    memory store holds the turn's episodes (its transcript row), which the
+    HTTP process reads back through the conversation GET.
 
 Dependencies:
     - tests.integration.conftest: native_chat_client, ready workers, Redis reset
@@ -22,7 +22,7 @@ Usage:
         python -m pytest tests/integration/memory/test_memory_integration.py -v -m distributed
 
 Notes:
-    - Uses a unique conversation_id so inspect is not polluted by other tests
+    - Uses a unique conversation_id so the history holds this turn only
     - mock-small echoes ``You said: <prompt>``
 """
 
@@ -41,7 +41,7 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def _async_redis(isolated_async_redis):
-    """Chat + inspect both talk to Redis on this test's loop."""
+    """Chat and the conversation GET both talk to Redis on this test's loop."""
 
 
 @pytest.fixture(autouse=True)
@@ -49,8 +49,8 @@ def _workers(ready_workers):
     """Skip unless a Taskiq worker is ready."""
 
 
-async def test_assistant_memory_stored(native_chat_client) -> None:
-    """A completed worker chat turn stores an assistant_response memory."""
+async def test_a_worker_turn_stores_its_episodes(native_chat_client) -> None:
+    """A completed worker chat turn stores its transcript row, which the HTTP process reads back."""
     conversation_id = f"dist-mem-{uuid.uuid4().hex[:12]}"
     prompt = "hello there from distributed memory"
     chat = await native_chat_client.post(
@@ -65,21 +65,9 @@ async def test_assistant_memory_stored(native_chat_client) -> None:
     body = chat.json()
     assert prompt in (body.get("content") or ""), body
 
-    inspect = await native_chat_client.get("/api/v1/memories/inspect")
-    assert inspect.status_code == 200, inspect.text
-    data = inspect.json()
-    counts = (data.get("memory") or {}).get("counts_by_type") or {}
-    assert counts.get("assistant_response", 0) >= 1, data
-
-    examples = (data.get("memory") or {}).get("recent_examples") or []
-    texts = " ".join(str(item.get("text") or item.get("content") or "") for item in examples)
-    assert prompt in texts or "You said:" in texts, examples
-
-
-async def test_memory_inspect_includes_vector_section(native_chat_client) -> None:
-    """Inspect always returns a vector section, even when indexing is off."""
-    response = await native_chat_client.get("/api/v1/memories/inspect")
-    assert response.status_code == 200, response.text
-    data = response.json()
-    assert "vector" in data
-    assert isinstance(data["vector"], dict)
+    got = await native_chat_client.get(f"/api/v1/conversations/{conversation_id}")
+    assert got.status_code == 200, got.text
+    history = got.json().get("history") or []
+    assert [item["role"] for item in history] == ["user", "assistant"], history
+    assert history[0]["content"] == prompt
+    assert prompt in history[1]["content"] or "You said:" in history[1]["content"], history

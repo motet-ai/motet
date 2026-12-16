@@ -1,46 +1,78 @@
 # Skills
 
-A skill is a folder with a `SKILL.md` (public Agent Skills format) and, optionally, scripts. The model sees a compact catalog of names and descriptions until it calls `core.activate_skill`, which loads the full body. Dozens of skills cost a couple of lines each until one is relevant.
+A skill is a folder with a `SKILL.md` (public Agent Skills format) and, optionally, scripts; a bundle skill also has its bundle's `config/exec.yaml`, which names the image its scripts run on. `SKILL.md` is the only place a skill describes its commands. The model finds a skill in a compact catalog of names and descriptions in its prompt, or past the catalog cut-off through `core.tools_search`, and calls `core.activate_skill`, which loads the full body.
 
-Skill ids are `{bundle_id}.{name}`, where `name` is the `SKILL.md` frontmatter slug.
+Skill ids are `{namespace}.{name}`, the bundle's namespace and the skill's name, where `name` is the `SKILL.md` frontmatter slug.
+
+**A skill's network.** A bundle skill's scripts may reach what its install's policy allows: its bundle's `config/exec.yaml` `network`, else `none` from another publisher and `open` from the tenant's own ([bundles.md](./bundles.md), A skills bundle's network); a disk skill's is `open` (`exec_approval.skill_network`). `core.activate_skill` answers it as `network` (`mode`, `hosts`, `text`: "no network", "only api.deepl.com", "the internet"), already-active included, and sends `Network: <text>` as the call's output line, so the activation's row in chat shows the person the skill's reach. The answer also carries `workspace_note` (`activate_skill.workspace_note`), one note for every skill that differs only by its network: whether the workspace can download anything, that what the skill needs is preinstalled with its image (look with `pip list` or `npm ls -g --depth=0` before installing), and to read the files `SKILL.md` refers to before running commands, since a library is imported from a script, not run as a command. A skill written for a laptop says to install what it uses; its workspace already has it. A skill workspace holds the skill's calls and managed processes to it: on Firecracker in a network namespace of its own behind the link server's proxy, on Docker on `--network none` behind a gate container's proxy ([execution-workspaces.md](./execution-workspaces.md), A skill's network). A skill's credentialed upstreams (`exec_approval.skill_credentials`) are on the answer's `network` as `credentials`, one output line each ("Uses api.deepl.com with the secret deepl (in Authorization)"); its scripts reach each at `$MOTET_UPSTREAM_<NAME>`, and the proxy adds the secret on the way to that host, so no script, output or tool record holds it ([bundles.md](./bundles.md), A skills bundle's credentials). A credential that names each person's Lockbox entry is on the answer too, with its `state` for the person the turn runs as (`ready`, or what the person has to do first), and when one is not ready the answer carries `accounts_note`, which tells the agent to ask with `core.lockbox_ask` and `for_skill` when the person's request needs the account ([auth-oauth.md](./auth-oauth.md#a-skills-bundle-as-a-consumer)). The skill is activated either way.
 
 ## Where they load from
 
-- Bundles: `skills/<name>/SKILL.md`
-- Disk: `.agents/skills` (on by default)
+- Bundles: `skills/<name>/SKILL.md`, registered in the worker's `SkillRegistry` when the bundle loads. Each record keeps its install's targeting (tenants and projects). A standard worker registers a `skills` bundle from its catalog (name, description, folder) and fetches the bundle's files the first time a skill's files are read (`RegisteredSkill.files_ready`), so a claim does not fetch or unpack them ([bundles.md](./bundles.md)).
+- Disk: `.agents/skills` folders on the server, only when `MOTET_ENABLE_FILESYSTEM_SKILLS` is true. It is off by default; local compose turns it on for its workers. Hosted stacks and seats leave it off and take skills as bundles: publishing is the provisioning, and it lints. The roots are server configuration only: `MOTET_PROJECT_ROOT` (else the process's working directory), the server user's `~/.agents/skills`, and `MOTET_SKILL_PATHS`. Ids are `project.<name>`, `user.<name>` and `configuredN.<name>`. The scan returns records and registers nothing.
+
+## The turn's skill list
+
+The turn hook builds one list per turn (`motet/core/skills/turn_skills.py`), and every skill surface reads it: the catalog, skill search in `core.tools_search`, explicit activation from the user's message, `core.activate_skill`, `core.skill_shell`, the skill file tools (`core.skill_file_read` / `_write` / `_edit`) and the loop's tool schemas. The model can activate only a skill it could have found.
+
+- **Scope.** Bundle skills whose install targeting allows the turn's tenant and project, plus the disk scan when it is on. A request's context (`project_root`, `workspace_path`, `cwd`) never chooses a root.
+- **Selection.** The agent's `skill_ids`; with none, `skill_mode: discovery` takes every skill in scope, and allowlist mode takes none. One skill per name: project, configured, user, then bundle wins a clash.
+- **Carried to the tools.** The hook writes the list's ids to the command metadata as `turn_skill_ids` on every turn, empty included, so a child turn never keeps its parent's. The loop copies it, with `turn_skill_catalog_listed` and `active_skill_ids`, onto each tool call it makes (the call's explicit metadata replaces the parent's, so a key it does not copy is lost). A skill tool rebuilds the list from the ids for its own tenant and project, so a stamped id for a skill not installed there drops out. A suspended turn's checkpoint keeps the ids, and resume stamps them back, since a resume re-enters the loop without the turn hooks.
+- **Refusals.** A name outside the list is refused with the cause: not in this agent's skill catalog, not installed for this tenant or project, or not installed at all. The refusal lists the turn's skills.
+- **Schemas.** Each loop iteration offers `core.activate_skill` with `name` as an enum of the list's names while the prompt lists the catalog; past the cut-off `name` is free text and the tool refuses a name outside the list. A turn with no list is offered no skill tool; a declared tool list of only skill tools that this would empty (a sub-agent's cage) logs `skill_tools_withheld_no_turn_skills` at warning. A `core.spawn_agents` child's loop runs with a copy of the spawning call's metadata, so its list is the parent turn's and the skill tools its task declared are offered ([commands.md](./commands.md), Public composition).
+
+## Finding a skill: the catalog and search
+
+- **The catalog.** The turn's list as one protected system message of names, ids and descriptions (`build_skill_catalog_for_turn`). An agent with a `skill_ids` allowlist always gets the whole catalog: its author chose those skills. A `skill_mode: discovery` agent with no allowlist gets it while the list holds at most `MOTET_SKILL_CATALOG_MAX_LISTED` skills (default 40). `build_turn_skills` decides this once (`TurnSkills.catalog_listed`), and the hook stamps it as `turn_skill_catalog_listed` beside the ids; a suspended turn's checkpoint keeps it.
+- **The note.** Past the cut-off the catalog is one line: how many skills are available, to find one with `core.tools_search` and load it with `core.activate_skill`. `core.tools_search` is in every turn's sticky tools. `/name` and `$name` still load a skill directly.
+- **Search.** At deploy, a bundle version's discovery descriptors include one of kind `skill` per `SKILL.md` (`catalog_descriptors.skill_descriptors`): the skill id as its name, the frontmatter `name` as its title, and the frontmatter `description` as the embedded text, in the same per-tenant discovery catalog as tools and workflows (`skill:{skill_id}`, [tools.md](./tools.md)). `core.tools_search` ranks skills as their own group, beside tools and workflows, and returns only skills in the turn's list.
+- **A skill result** carries its `name`, `skill_id`, description and a note to load it with `core.activate_skill`, and no schema: a skill is not callable. Tool policy rules govern tools, not skills.
+- **Disk skills** are not in the discovery catalog, so the semantic search never ranks them. They are in the prompt catalog while it is listed, the search's lexical path, and `/name`; past the cut-off a disk skill is found only by those last two.
+- **Limits.** Both halves of the ranking pool every kind, so in a large tenant a skill outside the nearest 60 documents and the keyword matches is not found. The note assumes `core.tools_search` is offered; an agent whose tool filter excludes it should list its skills with `skill_ids`.
+- **How the cut-off was chosen.** `tests/evaluation/tools_search/` measures skill recall in the search's skill group and runs the prompt catalog against search at several catalog sizes with real models. Search was never more accurate than the catalog, since its skill group finds the right skill about 80% of the time. The catalog held (0.98 or better, no false activations) for Claude Haiku 5.5 and gpt-4o-mini up to 40 skills; at 80, gpt-4o-mini activated a skill on a quarter of the questions no skill answers. A catalog of 40 costs about 3,500 to 6,000 prompt tokens per turn.
 
 `motet-cli skills list` shows what is loaded. `motet-cli bundle lint` checks a `SKILL.md` against the public constraints before deploy.
+
+## Parsing
+
+Loading is lenient, as the public client guide advises, so skills written for other clients load. Bundle lint is strict: every issue below is a lint error at publish, except four warnings, since published skill sets run past them: non-string `metadata` values (sets nest `metadata.openclaw.requires.bins`), a description over 1024 characters, `compatibility` over 500, and a value holding an unquoted `: ` that loads on the retry below (the warning asks for it quoted so the skill reads as YAML outside Motet; the skills importer takes such a folder, so it publishes). A long description loads whole and activation shows it whole; the prompt catalog, search and discovery descriptors use its first 1024 characters, cut at a word with an ellipsis (`parser.catalog_description`).
+
+- **Warn and load:** a name over 64 characters, outside lowercase letters, digits and single hyphens, or different from its folder; a description over 1024 characters; `compatibility` over 500 characters; non-string `metadata` values (scalars become strings, lists and mappings are dropped); a non-string `compatibility` or `allowed-tools` (dropped).
+- **Retry:** YAML that fails to parse is parsed again with each top-level plain value holding `: ` double-quoted (`description: Use this when: …`). A skill that loads this way warns.
+- **Skip:** no frontmatter, YAML that still does not parse, no description, or a name that is missing or cannot be an id or folder name (a dot, a slash, whitespace or other punctuation).
 
 Vendor skill folders (`pdf`, `xlsx`, `pptx`, `docx`, `mcp-builder`, …) are used unmodified as a test fixture. Compatibility with the public format is intentional.
 
 ## Activation and scripts
 
-`core.activate_skill` is the only activation path. Provider-native skill hosting is not wired — a skill does not get handed to a vendor that hosts skills itself.
+A skill activates two ways, both from the turn's list: the model calls `core.activate_skill` with the skill's `name`, or the user's message names it with `/name` or `$name` (`/pdf`, `$pdf`; at most `skill_max_per_turn`). A skill named in prose ("the pdf skill broke") does not activate; the model decides from the catalog. Provider-native skill hosting is not wired — a skill does not get handed to a vendor that hosts skills itself.
 
-Script-backed skills, after activation, force-include `core.workspace_shell_exec`. That tool:
+The activation text is the `SKILL.md` body, the frontmatter `compatibility` when present, the skill folder in its workspace (`/scratch/skills/<name>`, where `core.skill_shell` commands start, so the skill's relative paths work as written) a capped resource listing (resources are listed, not read), the skill's scripts that declare packages in a `# /// script` block (`uv_run_scripts`, read from the skill's files), which it says to run with `uv run`, and the sibling skills it links to (`linked_skills`), whose instructions it does not load. It names `core.skill_shell` for the skill's commands, the skill file tools (with the skill's `skill_id`; relative paths start in its folder) for reading or changing one file in its workspace, and `core.code_shell` for the agent's own code. `allowed-tools` is not shown to the model and grants nothing; lint warns on it.
 
-- Materializes the skill files into a workspace container under `/scratch/skills/<skill>/`
-- Installs Python requirements the bundle declares
-- Bridges artifacts in and out
-- Returns exit status plus files the script produced
+### Active skills
 
-Script-backed skills need Docker. Text-only skills run on a bare worker.
+A skill stays active for the rest of the conversation.
 
-Optional `scripts.yaml` / `usage.yaml` beside `SKILL.md` is guidance for the model. `SKILL.md` remains the canonical document.
+- **In the turn.** `core.activate_skill` returns the full text (`content_kind: agent_skill`); like any result, only the loop's observation clip can cut it. The loop adds the skill's id to the command metadata `active_skill_ids`; a later call for the same skill answers `status: already_active` and loads nothing.
+- **Across turns.** Finalize stores `active_skill_ids` in the turn's `assistant_metadata`, on its root assistant message in the transcript. The next root turn reads the latest root turn once (`load_root_turn_tail`, shared with the pending-action read), loads each carried skill in its list plus the skills the user names as a system message with `content_kind: agent_skill`, and keeps carried ids outside its list active for a later turn (another agent's turn, or a worker still loading the bundle). A sub-agent turn carries none. Those messages are added after the token budget, which never trims that kind. A tool result from an earlier turn replays only as a short preview, so these messages are what keep the instructions in context.
+- **Resume.** A suspended turn's checkpoint keeps `active_skill_ids` with `turn_skill_ids`.
 
-## Runners
+Script-backed skills, after activation, force-include `core.skill_shell`, the skill file tools and `core.skill_process` (`SKILL_WORKSPACE_TOOLS`), whether the skill is active when the turn starts or `core.activate_skill` loads it during the turn (`loop_skills.expose_activated_skill_tools` pins the same set for the next iteration); with no skill in the turn's list none of them is offered. The file tools and `core.skill_process` always take a `skill_id` in the list; they never fall back to the list's only skill. A skill that keeps a server or a model loaded between calls says so in its `SKILL.md`: the model starts it with `core.skill_process` and calls it from `core.skill_shell` on `localhost`. Its `skill_id` must be in the turn's list; without one it runs the list's only skill and refuses when the list holds several. That tool:
 
-A skill may also declare **runners** in `runners.yaml` beside `SKILL.md`: named entrypoints that register as first-class tools when the skill loads, named `{bundle_id}.{skill_name}.{runner_name}`. Each runner points at a script exposing `handle(params)` and declares a `lifetime`:
+- Runs `bash -lc <command>` from the skill's folder `/scratch/skills/<name>` in the skill's workspace (one per conversation and skill, on the bundle's stack), or in a fresh workspace with `workspace: fresh` or when the call has no conversation; `workspace: skill` with no conversation is refused with the cause
+- Places the skill's files in that folder on every call, and the folders of the sibling skills it links to by relative path (`../<sibling>/...` in its `SKILL.md` or other text files, transitively, at most 16; `linked_skill_folders`, `skill_files_with_links`), each in its own folder beside it, so a published set's relative paths work as written; the skill file tools place the same files
+- Installs nothing: the skill's packages are in its bundle's exec image (`requirements_path`, built at publish), and a script with inline dependencies (a PEP 723 `# /// script` block) runs with `uv run`, which installs the packages publish resolved into the image and fetches nothing, whatever the skill's network ([bundles.md](./bundles.md), Bundle images). A publish that could not build the image (deployer builds off) warns that the declared requirements will be missing
+- Bridges artifacts in (`input_artifacts`) and out: files written into `/scratch/outputs` go to the user with the reply, and `output_paths` keeps other files
+- Returns `process_status`, the exit code, stdout and stderr, and the files the script produced
 
-- `ephemeral` — fresh execution per call
-- `workspace` — persistent `/scratch` shared across the conversation
-- `stateful` — warm supervisor keeps module-level state alive between calls
+Every skill command runs in a workspace seat, Firecracker or Docker ([execution-workspaces.md](./execution-workspaces.md)). The agent's own code, outside any skill, goes to `core.code_shell` in the conversation workspace. Text-only skills run on any worker.
 
-Registration is idempotent. Runner execution rides on workspace containers — see [execution-workspaces.md](./execution-workspaces.md).
+A skill registers no tools of its own: `SKILL.md` is the only place it describes its commands, and any other file in its folder is one of its files. A bundle that wants a typed tool for a script writes a `@motet.tool` that calls `core.skill_shell` with a fixed command.
 
 ## Paths
 
-- Package: `motet/core/skills/` (`parser.py`, `registry.py`, `assembly.py`, `filesystem.py`)
+- Package: `motet/core/skills/` (`parser.py`, `registry.py`, `turn_skills.py`, `assembly.py`, `filesystem.py`)
 - Tool: `core.activate_skill`
-- Workspace exec: `core.workspace_shell_exec`
-- Onboarding inventory: `docs/developer_onboarding/03-what-motet-can-do.md` (Skills)
+- Search: `core.tools_search` (`motet/core/tools/builtin/tools_search.py`); descriptors from `motet/core/bundles/catalog_descriptors.py`
+- Workspace exec: `core.skill_shell` (`motet/core/tools/builtin/skill_shell.py`); its file tools in `workspace_files.py`; `core.skill_process` in `workspace_processes.py`
+- Onboarding: `docs/developer_onboarding/write-a-skill.md`

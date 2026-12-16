@@ -1,0 +1,12 @@
+# The skill reaches only Google's APIs; the google_workspace template adds the hosts its proxy part names.
+base_image_stack: python-minimal
+network:
+  hosts: []
+credentials:
+  - name: google
+    entry: google_workspace
+    from: person
+    access: read
+    scopes_needed:
+      - https://www.googleapis.com/auth/drive
+    description: "Your Google account, to list a few of your Drive files"

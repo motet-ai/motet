@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-06
 
 Description:
     Observation formatting helpers for the agentic loop: workflow step
@@ -13,16 +13,24 @@ Description:
     per-tool observation clip applied before tool messages enter
     conversation history. Clip side comes from
     RegisteredTool.presentation.observation_clip (head or tail; default
-    tail). Tail uses MOTET_AGENTIC_TOOL_OBSERVATION_MAX_CHARS (8k) for
-    CLI / exec / click. Head uses MOTET_AGENTIC_SNAPSHOT_OBSERVATION_MAX_CHARS
-    (48k, matching http_get_browser preferred_tokens=12000) so page-text
-    tools can write up without a default artifact_read hop.
+    head). Head keeps the start of a result, where page text, lists and
+    ranked results put what matters, within
+    MOTET_AGENTIC_SNAPSHOT_OBSERVATION_MAX_CHARS (48k, matching
+    http_get_browser preferred_tokens=12000). Tail is declared by the tools
+    whose verdict comes last (the shells and process control)
+    and keeps MOTET_AGENTIC_TOOL_OBSERVATION_MAX_CHARS (8k). Both budgets
+    come from motet.core.tools.observation_budget. A tool whose output is
+    already bounded sets presentation.observation_max_chars as its own
+    ceiling (core.artifact_read: one head budget plus its footer), so a
+    window the model asked for arrives whole. ``dispatched_tool_name``
+    names the tool a result belongs to (a ``core.tool_call`` call's target),
+    which owns its clip policy, its sources and its summary row.
     Image tools opt in with presentation.observation_media=image; in-band
     pixels are redacted here and attached as a MediaPart sidecar in
     loop_skills. Transcript-wide compaction is not here.
 
 Dependencies:
-    - os: Read clip-budget environment variables
+    - motet.core.tools.observation_budget: The head and tail budgets
     - motet.core.tools.result_formatting: Shared MCP text unwrap
 
 Usage:
@@ -30,21 +38,29 @@ Usage:
         format_workflow_steps,
         extract_text_from_mcp_result,
         clip_observation,
-        resolve_clip_tool_name,
+        dispatched_tool_name,
         observation_clip_from_presentation,
+        observation_limit_from_presentation,
         observation_media_from_presentation,
         _TOOL_OBSERVATION_MAX_CHARS,
     )
 
     text = format_workflow_steps(workflow_result)
-    subject = resolve_clip_tool_name(tool_name, tool_call=tool_call)
+    subject = dispatched_tool_name(tool_name, tool_call=tool_call)
     clip = observation_clip_from_presentation(presentation)
-    clipped = clip_observation(text, artifact_id=artifact_id, observation_clip=clip)
+    clipped = clip_observation(
+        text,
+        limit=observation_limit_from_presentation(presentation),
+        artifact_id=artifact_id,
+        observation_clip=clip,
+    )
 
 Notes:
-    - Clip policy stays local here; tools with contextualize_observation=False
-      (e.g. core.worker_exec / core.edge_exec) skip ContextManager summarization,
-      so this is the only guard between a large capture and the model context.
+    - Clip policy stays local here: this is the only cut between a tool's
+      result and the model context. The full result is a tool artifact that
+      core.artifact_read pages from the offset the clip marker names. A
+      result that crossed the queue as a view is clipped to no more than the
+      view's own head and tail, so its one marker names true offsets.
     - MCP text unwrap lives in motet.core.tools.result_formatting and is
       re-exported here so loop_execution / tests keep a stable import path.
     - Naming: the helpers are public (no leading underscore) because they
@@ -55,24 +71,41 @@ Notes:
       these helpers directly. Import and patch them here.
     - core.tool_call unwraps to the target name so catalog fetches read the
       target tool's presentation.observation_clip, not the dispatcher's.
-    - Built-ins set observation_clip on register(); MCP YAML merges a
-      service default with per-tool overrides. Missing or unknown values
-      are tail. HTTP same-turn freshness stays on SNAPSHOT_TOOL_NAMES.
+    - A tool declares tail on register() (or MCP YAML: a service default with
+      per-tool overrides); anything else, missing or unknown, is head. HTTP
+      same-turn freshness stays on SNAPSHOT_TOOL_NAMES.
+    - presentation.observation_max_chars (positive int) replaces the head or
+      tail default budget for that tool. Missing, zero, or malformed values
+      keep the default. The artifact_read pointer is appended only when the
+      clip actually discarded text, so a tool under its own ceiling never
+      invites a re-read of itself.
     - Image tools set presentation.observation_media=image. The loop attaches
       a vision sidecar from artifact ids; extract_text never dumps pixels.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, Optional
 
-from motet.core.tools.observation_media import observation_media_from_presentation
-from motet.core.tools.result_formatting import extract_text_from_mcp_result
+from motet.core.tools.observation_budget import (
+    HEAD_OBSERVATION_MAX_CHARS,
+    TAIL_OBSERVATION_MAX_CHARS,
+)
+from motet.core.tools.presentation import (
+    DISPATCH_TOOL_NAME,
+    dispatch_target_name,
+    normalize_tool_name,
+)
+from motet.core.tools.name_hints import model_tool_name
+from motet.core.tools.result_formatting import (
+    cut_back_to_line,
+    cut_forward_to_line,
+    extract_text_from_mcp_result,
+)
 
-_DISPATCH_TOOL_NAME = "core.tool_call"
 _HEAD_CLIP = "head"
 _TAIL_CLIP = "tail"
+_OBSERVATION_MAX_CHARS_KEY = "observation_max_chars"
 
 
 def format_workflow_steps(workflow_result: Dict[str, Any]) -> str:
@@ -127,8 +160,15 @@ def format_workflow_steps(workflow_result: Dict[str, Any]) -> str:
         if not isinstance(step_result, dict):
             continue
 
-        step_status = step_result.get("status", "unknown")
-        step_data = step_result.get("data") or {}
+        if "status" not in step_result and ("tool_outcome" in step_result or "executed" in step_result):
+            # A resumed run keeps a tool step's unwrapped result; its outcome says how it went.
+            raw_outcome = step_result.get("tool_outcome")
+            outcome: Dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+            step_status = str(outcome.get("status") or ("success" if step_result.get("executed") else "unknown"))
+            step_data = step_result
+        else:
+            step_status = step_result.get("status", "unknown")
+            step_data = step_result.get("data") or {}
 
         step_name = step_data.get("name", step_id) if isinstance(step_data, dict) else step_id
         tool_name = step_data.get("tool_name", "") if isinstance(step_data, dict) else ""
@@ -174,70 +214,80 @@ def format_workflow_steps(workflow_result: Dict[str, Any]) -> str:
 # core.transform mcp_text). Re-exported so loop_execution and tests keep this path.
 
 
-#: Max characters of a single CLI / exec tool result surfaced to the LLM.
-#: Tools registered with ``contextualize_observation=False`` (e.g. core.worker_exec /
-#: core.edge_exec) skip ContextManager summarization, so this is the only
-#: guard between a large capture (default 1 MiB) and the model context window.
+#: Max characters of a single tool result surfaced to the LLM. This clip is
+#: the only guard between a large result (a 1 MiB shell capture, a whole book)
+#: and the model context window.
 #: Default 8k to keep multi-tool implement chunks from ballooning prompt tokens;
 #: full results may still be in TOOL_ARTIFACT for artifact_read.
-_TOOL_OBSERVATION_MAX_CHARS = int(
-    os.getenv("MOTET_AGENTIC_TOOL_OBSERVATION_MAX_CHARS", "8000")
-)
+_TOOL_OBSERVATION_MAX_CHARS = TAIL_OBSERVATION_MAX_CHARS
 
 #: Snapshot fetches already paid for the page body. Keep the article start so
 #: the next model step can write up without a default artifact_read hop.
-#: Still clipped — 80k in every tool message is expensive on multi-fetch turns.
-_SNAPSHOT_OBSERVATION_MAX_CHARS = int(
-    os.getenv("MOTET_AGENTIC_SNAPSHOT_OBSERVATION_MAX_CHARS", "48000")
-)
-
-#: Invite artifact_read on a snapshot only when the discarded remainder is
-#: large enough that a follow-up window is plausible.
-_SNAPSHOT_ARTIFACT_POINTER_MIN_DISCARDED = 4000
+#: Still clipped — a whole page in every tool message is expensive on multi-fetch turns.
+_SNAPSHOT_OBSERVATION_MAX_CHARS = HEAD_OBSERVATION_MAX_CHARS
 
 
-def resolve_clip_tool_name(
+def dispatched_tool_name(
     tool_name: Optional[str],
     *,
     tool_call: Optional[Dict[str, Any]] = None,
     result: Any = None,
 ) -> str:
-    """Name that owns clip policy for this observation.
+    """The tool a call's result belongs to: the target of a ``core.tool_call`` call, else the tool itself.
 
-    Catalog fetches go through ``core.tool_call``; the live observation is the
-    target payload, so clip policy follows the target (``http_get_browser``),
-    not the dispatcher.
+    ``core.tool_call`` returns the target's payload, so the target's name owns
+    the observation's clip policy (``http_get_browser``), the sources the
+    model is shown and cited for, and the call's summary row. What the
+    dispatcher reports it ran (a workflow's ``meta.tool_name``) wins over
+    what the call asked for; both are canonical (``core__web_search`` reads
+    ``core.web_search``).
     """
     name = (tool_name or "").strip()
-    if name != _DISPATCH_TOOL_NAME:
+    if name != DISPATCH_TOOL_NAME:
         return name
 
-    target = ""
-    if isinstance(result, dict):
-        meta = result.get("meta")
-        if isinstance(meta, dict) and isinstance(meta.get("tool_name"), str):
-            target = str(meta["tool_name"]).strip()
-    if not target and isinstance(tool_call, dict):
-        params = tool_call.get("parameters")
-        if not isinstance(params, dict):
-            params = tool_call.get("arguments")
-        if isinstance(params, dict) and isinstance(params.get("tool_name"), str):
-            target = str(params["tool_name"]).strip()
-    return target or name
+    # What the dispatcher reports it ran wins; otherwise what the call asked for.
+    meta = result.get("meta") if isinstance(result, dict) else None
+    if isinstance(meta, dict) and isinstance(meta.get("tool_name"), str):
+        reported = normalize_tool_name(meta["tool_name"])
+        if reported:
+            return reported
+    call = tool_call if isinstance(tool_call, dict) else {}
+    params = call.get("parameters")
+    if not isinstance(params, dict):
+        params = call.get("arguments")
+    return dispatch_target_name(name, params)
 
 
 def normalize_observation_clip(value: Any) -> str:
-    """Return ``head`` or ``tail``. Unknown or missing values are ``tail``."""
-    if isinstance(value, str) and value.strip().lower() == _HEAD_CLIP:
-        return _HEAD_CLIP
-    return _TAIL_CLIP
+    """Return ``head`` or ``tail``. Only an explicit ``tail`` is tail; anything else is ``head``."""
+    if isinstance(value, str) and value.strip().lower() == _TAIL_CLIP:
+        return _TAIL_CLIP
+    return _HEAD_CLIP
 
 
 def observation_clip_from_presentation(presentation: Optional[Dict[str, Any]]) -> str:
-    """Read ``presentation.observation_clip``; default ``tail``."""
+    """Read ``presentation.observation_clip``; default ``head``."""
     if not isinstance(presentation, dict):
-        return _TAIL_CLIP
+        return _HEAD_CLIP
     return normalize_observation_clip(presentation.get("observation_clip"))
+
+
+def observation_limit_from_presentation(presentation: Optional[Dict[str, Any]]) -> int:
+    """Read ``presentation.observation_max_chars``; ``0`` means the clip-side default.
+
+    A tool whose output is already bounded (``core.artifact_read`` caps its
+    window at ``max_chars``) declares that bound here so the loop does not
+    clip a window the model explicitly asked for. Only a positive integer
+    counts; booleans, strings, and non-positive values fall back to the
+    head or tail default.
+    """
+    if not isinstance(presentation, dict):
+        return 0
+    raw = presentation.get(_OBSERVATION_MAX_CHARS_KEY)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return raw if raw > 0 else 0
 
 
 def clip_observation(
@@ -246,39 +296,66 @@ def clip_observation(
     *,
     artifact_id: Optional[str] = None,
     observation_clip: Optional[str] = None,
+    total_chars: Optional[int] = None,
+    head_chars: Optional[int] = None,
+    tail_chars: Optional[int] = None,
+    prefix_chars: int = 0,
 ) -> str:
-    """Clip an observation string to ``limit`` chars.
+    """Clip an observation string to ``limit`` chars, on line boundaries.
 
-    CLI tools (pytest, compose, git) put the verdict at the end, so keep a
-    short head and the remainder as tail — mirroring
-    ``motet.core.execution.capture.truncate_output_pair``. Head-clip tools keep
-    the article start. When truncated and an ``artifact_id`` is available,
-    append a pointer so the model can fetch the rest via ``core.artifact_read``
-    if needed. Head-clip pointers are omitted when the discarded tail is small.
+    ``limit`` of ``0`` selects the clip-side default (48k head, 8k tail);
+    a tool's ``presentation.observation_max_chars`` arrives here as a
+    positive ``limit`` and replaces that default. ``observation_clip`` None
+    is head, the default side. Tail tools (pytest, compose, git) put the
+    verdict at the end, so keep a short head and the remainder as tail.
+
+    A cut lands just after a newline when one is in the last tenth of the
+    kept part. The marker says which characters were cut and, with an
+    ``artifact_id``, the ``core.artifact_read`` call that reads on from the
+    first of them (named with ``model_tool_name``, as the model's tool list
+    shows it); without one, that the rest was not stored.
+
+    When ``text`` is a view (``result_view``: the head and tail of a result
+    too large to carry), ``total_chars`` is the result text's full length
+    and ``head_chars`` / ``tail_chars`` how much of each end the view
+    holds. The kept part then never reaches past the view's head or into
+    its tail's start, whatever ``limit`` is, so the model reads one marker
+    (this one) and every offset in it is an offset in the result text.
+    ``prefix_chars`` is the length of what the loop put before the result
+    text (its Sources block). Offsets the marker names are the ones
+    ``core.artifact_read`` pages by.
     """
     snapshot = normalize_observation_clip(observation_clip) == _HEAD_CLIP
     if limit == 0:
         limit = (
             _SNAPSHOT_OBSERVATION_MAX_CHARS if snapshot else _TOOL_OBSERVATION_MAX_CHARS
         )
-    if limit <= 0 or len(text) <= limit:
+    # A view that left text out: clip it even under the limit, and only inside the ends it holds.
+    view_cut = (total_chars is not None and head_chars is not None
+                and head_chars + (tail_chars or 0) < total_chars)
+    if limit <= 0 or (len(text) <= limit and not view_cut):
         return text
-    pointer = ""
+    full = (total_chars + prefix_chars) if view_cut and total_chars is not None else len(text)
+    head_cap = prefix_chars + (head_chars or 0) if view_cut else len(text)
+    tail_cap = (tail_chars or 0) if view_cut else len(text)
     aid = (artifact_id or "").strip()
-    discarded = len(text) - limit
-    if aid and (
-        not snapshot or discarded >= _SNAPSHOT_ARTIFACT_POINTER_MIN_DISCARDED
-    ):
-        pointer = f"\n[full result in artifact_id={aid}; use core.artifact_read if needed]"
-    marker = "\n...[observation truncated]...\n"
-    budget = max(limit - len(pointer), 64)
+    read = model_tool_name("core.artifact_read")
+    result_chars = full - prefix_chars
+
+    def marker(first: int, last: int) -> str:
+        start = max(first - prefix_chars, 0)
+        span = f"characters {start:,}-{last - prefix_chars:,} of {result_chars:,} not shown"
+        if aid:
+            return f"...[{span}; read on with {read} artifact_id={aid} offset_chars={start}]..."
+        return f"...[{span}; they were not stored]..."
+
+    budget = max(limit - len(marker(full, full)) - 2, 64)
     if snapshot:
-        keep_head = budget - len(marker)
-        if keep_head <= 0:
-            return text[:budget] + pointer
-        return text[:keep_head] + marker + pointer
-    keep_head = max((budget - len(marker)) // 4, 0)
-    keep_tail = budget - len(marker) - keep_head
-    if keep_tail <= 0:
-        return text[-budget:] + pointer
-    return text[:keep_head] + marker + text[-keep_tail:] + pointer
+        head_end = cut_back_to_line(text, min(budget, head_cap))
+        head = text[:head_end]
+        return head + ("" if head.endswith("\n") else "\n") + marker(head_end, full)
+    head_end = cut_back_to_line(text, min(budget // 4, head_cap))
+    tail_start = cut_forward_to_line(text, max(len(text) - min(budget - budget // 4, tail_cap), head_end))
+    head, tail = text[:head_end], text[tail_start:]
+    gap_end = full - len(tail)
+    return head + ("" if head.endswith("\n") else "\n") + marker(head_end, gap_end) + "\n" + tail

@@ -1,7 +1,8 @@
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
-from motet.core import MotetStack, Message
+from motet.core.stack import MotetStack
+from motet.core.types import Message
 from motet.core.types import Response
 
 

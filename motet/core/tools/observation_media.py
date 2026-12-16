@@ -5,14 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-29
 
 Description:
     Helpers for attaching tool-produced images to the next model step.
     Observations never carry in-band pixels. Bytes go to a tool artifact;
-    the model sees a short text pointer plus an optional MediaPart sidecar
-    when RegisteredTool.presentation.observation_media is ``image`` or the
-    result already declares ``media`` / ``sidecar_required``. Do not sniff
+    the model sees a short text pointer plus a MediaPart sidecar when
+    RegisteredTool.presentation.observation_media is ``image`` or the
+    result declares ``staged_media`` (shown to the model only) or ``media``
+    (handed to the user, its images shown to the model too). Every part is
+    a ``MediaPart`` dict (``media_part_dict``). Do not sniff
     every ``image/*`` download — only MCP image content parts, an explicit
     screenshot field, or a tool that already returned artifact-backed media.
 
@@ -26,18 +28,19 @@ Usage:
         collect_observation_media_refs,
         offload_inband_observation_images,
         redact_inband_image_payloads,
-        should_attach_observation_media,
+        wants_observation_media,
     )
 
     refs = offload_inband_observation_images(result)
-    if should_attach_observation_media(
-        result, observation_media="image", supports_vision=True
-    ):
+    if wants_observation_media(result, observation_media="image"):
         ...
 
 Notes:
     - Fleet clip ceilings stay on observation_clip. This module only decides
       whether an image artifact is the product of the tool.
+    - A tool image (a screenshot included) is the person's file from a
+      chat: kept until they delete it, alone, with every chat file or with
+      the conversation it came from.
     - store_observation_image_bytes is best-effort: missing identity skips
       the write and still strips pixels from the result dict. Bytes go
       through create_artifact (filename, conversation scope, image
@@ -48,11 +51,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
+
+from motet.core.types import MediaPart
 
 _IMAGE_MEDIA = "image"
 _MCP_IMAGE_DATA_KEYS = ("data", "base64", "blob")
-_DEFAULT_IMAGE_TTL_SECONDS = 604800
 
 
 def observation_media_from_presentation(presentation: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -89,30 +93,32 @@ def _decode_base64_image(raw: Any) -> Optional[bytes]:
     return payload or None
 
 
-def media_part_dict(artifact_id: str, mime_type: str) -> Dict[str, Any]:
-    """Canonical artifact-backed image dict used on tool results."""
-    return {
-        "type": "media",
-        "media_type": "image",
-        "mime_type": mime_type or "image/png",
-        "artifact_id": artifact_id,
-    }
+def media_part_dict(artifact_id: str, mime_type: str, *, filename: Optional[str] = None) -> Dict[str, Any]:
+    """An artifact-backed ``MediaPart`` as the dict a tool result carries (``media`` or ``staged_media``)."""
+    return MediaPart.for_artifact(artifact_id, mime_type or "image/png", filename=filename).model_dump(exclude_none=True)
+
+
+def latest_media(parts: Iterable[Any]) -> List[Dict[str, Any]]:
+    """Media parts in order, each artifact once, and of the parts naming the same ``filename`` only the last.
+
+    A file a turn writes again (a deck rebuilt after a fix) reaches the
+    reply once, as its latest version, at the place it was last written.
+    Parts without a filename are kept by artifact id alone.
+    """
+    out: List[Dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, dict) or not str(part.get("artifact_id") or "").strip():
+            continue
+        artifact_id, filename = str(part["artifact_id"]), part.get("filename")
+        out = [kept for kept in out
+               if str(kept["artifact_id"]) != artifact_id and not (filename and kept.get("filename") == filename)]
+        out.append(dict(part))
+    return out
 
 
 def _merge_media_list(result: Dict[str, Any], parts: List[Dict[str, Any]]) -> None:
     existing = result.get("media")
-    merged: List[Dict[str, Any]] = list(existing) if isinstance(existing, list) else []
-    seen = {
-        str(item.get("artifact_id"))
-        for item in merged
-        if isinstance(item, dict) and item.get("artifact_id")
-    }
-    for part in parts:
-        artifact_id = str(part.get("artifact_id") or "").strip()
-        if not artifact_id or artifact_id in seen:
-            continue
-        seen.add(artifact_id)
-        merged.append(part)
+    merged = latest_media([*(existing if isinstance(existing, list) else []), *parts])
     if merged:
         result["media"] = merged
 
@@ -122,16 +128,20 @@ def _add_ref(
     seen: set[str],
     artifact_id: Any,
     mime_type: Any,
+    filename: Any = None,
 ) -> None:
     aid = str(artifact_id or "").strip()
     if not aid or aid in seen:
         return
     seen.add(aid)
-    refs.append({"artifact_id": aid, "mime_type": _image_mime(mime_type)})
+    ref = {"artifact_id": aid, "mime_type": _image_mime(mime_type)}
+    if isinstance(filename, str) and filename.strip():
+        ref["filename"] = filename.strip()
+    refs.append(ref)
 
 
 def collect_observation_media_refs(result: Any) -> List[Dict[str, str]]:
-    """Collect artifact-backed image refs from a tool result dict."""
+    """Collect artifact-backed image refs (``artifact_id``, ``mime_type``, ``filename`` when known) from a tool result."""
     if not isinstance(result, dict):
         return []
     refs: List[Dict[str, str]] = []
@@ -142,7 +152,7 @@ def collect_observation_media_refs(result: Any) -> List[Dict[str, str]]:
         for item in staged:
             if not isinstance(item, dict):
                 continue
-            _add_ref(refs, seen, item.get("artifact_id"), item.get("mime_type"))
+            _add_ref(refs, seen, item.get("artifact_id"), item.get("mime_type"), item.get("filename"))
 
     media = result.get("media")
     if isinstance(media, list):
@@ -154,7 +164,7 @@ def collect_observation_media_refs(result: Any) -> List[Dict[str, str]]:
             mime = item.get("mime_type") or item.get("mimeType")
             if mime and not _is_image_mime(mime):
                 continue
-            _add_ref(refs, seen, item.get("artifact_id"), mime)
+            _add_ref(refs, seen, item.get("artifact_id"), mime, item.get("filename"))
 
     screenshot = result.get("screenshot")
     if isinstance(screenshot, dict):
@@ -186,22 +196,18 @@ def collect_observation_media_refs(result: Any) -> List[Dict[str, str]]:
     return refs
 
 
-def should_attach_observation_media(
-    result: Any,
-    *,
-    observation_media: Optional[str] = None,
-    supports_vision: bool,
-) -> bool:
-    """True when the next model step should receive a MediaPart sidecar."""
-    if not supports_vision:
+def wants_observation_media(result: Any, *, observation_media: Optional[str] = None) -> bool:
+    """True when the result's images go to the model's next step.
+
+    A result asks with ``staged_media`` (model only) or a ``media`` list
+    (the reply, its images shown to the model too); an image tool
+    (``presentation.observation_media=image``) asks for the refs found in
+    its result. The loop decides how: images for a model with vision, a
+    note that they were not shown for one without.
+    """
+    if not collect_observation_media_refs(result):
         return False
-    refs = collect_observation_media_refs(result)
-    if not refs:
-        return False
-    if isinstance(result, dict) and (
-        result.get("sidecar_required")
-        or (isinstance(result.get("media"), list) and bool(result.get("media")))
-    ):
+    if isinstance(result, dict) and (result.get("staged_media") or result.get("media")):
         return True
     return observation_media == _IMAGE_MEDIA
 
@@ -248,7 +254,6 @@ def store_observation_image_bytes(
     source: str,
     tool_name: str = "",
     extra_metadata: Optional[Dict[str, Any]] = None,
-    ttl_seconds: Optional[int] = None,
 ) -> Optional[str]:
     """Persist image bytes via create_artifact when MotetContext has identity."""
     if not payload:
@@ -288,7 +293,6 @@ def store_observation_image_bytes(
                 filename=observation_image_filename(tool_name, content_type),
                 conversation_id=getattr(motet, "conversation_id", None),
                 metadata=metadata,
-                ttl_seconds=ttl_seconds if ttl_seconds is not None else _DEFAULT_IMAGE_TTL_SECONDS,
                 trigger_derivations=True,
                 include_text_derivation_for_json=False,
             ),
@@ -402,11 +406,12 @@ def offload_inband_observation_images(
 
 __all__ = [
     "collect_observation_media_refs",
+    "latest_media",
     "media_part_dict",
     "observation_image_filename",
     "observation_media_from_presentation",
     "offload_inband_observation_images",
     "redact_inband_image_payloads",
-    "should_attach_observation_media",
+    "wants_observation_media",
     "store_observation_image_bytes",
 ]

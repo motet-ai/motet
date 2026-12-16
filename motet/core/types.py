@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-12-09
 
 Description:
     Core type definitions for the Motet distributed framework.
@@ -17,8 +17,10 @@ Description:
     from `model_settings`, which is reserved for model tuning like temperature/max_tokens).
 
     additions:
+    - `DEFAULT_MODEL_PROVIDER` / `DEFAULT_MODEL_NAME`: the stack's default chat model (Config's defaults and
+    the fallback when a turn names no model).
     - `ReasoningEffort` / `REASONING_EFFORT_LADDER` / `normalize_reasoning_effort`: the canonical
-    reasoning-effort vocabulary (`low < medium < high < xhigh < max`) shared by orchestration and
+    reasoning-effort vocabulary (`none < low < medium < high < xhigh < max`) shared by orchestration and
     every provider adapter, plus the clamping used to map it onto provider-supported subsets.
 
 Dependencies:
@@ -34,12 +36,16 @@ Usage:
     message = Message(role="user", content="Hello")
 
     # Provide request-scoped context for secure artifact access (multimodal, tools, etc.)
-    ctx = RequestContext(tenant_id="default", principal_id="user-123", enable_multimodal=True)
+    ctx = RequestContext(tenant_id="acme", principal_id="user-123", enable_multimodal=True)
     
     # Create tool
     tool = Tool(name="calculator", description="Performs calculations")
 
     rows = serialize_memory_items([MemoryItem(id="m1", type="note", content="hello")])
+
+    # A fact: a principal-scope row with its provenance and validity
+    fact = MemoryItem(id="f1", type="fact", content="You live in Lisbon", scope_type="principal",
+                      fact=FactRecord(kind=FactKind.PROFILE, source=FactSource.USER_STATED, subject="home city"))
 
     # Clamp a canonical reasoning effort onto what a provider actually accepts
     effort = normalize_reasoning_effort("max", supported=("low", "medium", "high", "xhigh"))  # -> "xhigh"
@@ -49,15 +55,20 @@ Notes:
     - Includes pydantic models for validation
     - Supports protocol definitions
     - Integrates across the entire framework
+    - ``AUTHORED_PROMPT_KEY`` in ``Message.metadata`` marks an authored system
+      prompt, whose tool names ``model.py`` converts for the model
+    - ``FactRecord`` (``FactKind``, ``FactSource``, ``FactEvidence``,
+      ``FactSensitivity``) is sealed inside a fact's ``MemoryItem``; the
+      memory manager writes and supersedes it (``motet.core.memory.facts``)
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Callable, Tuple, TypeVar, Union, Literal, Iterator, cast
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Callable, Tuple, TypeVar, Union, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Role(str, Enum):
@@ -65,6 +76,14 @@ class Role(str, Enum):
     user = "user"
     assistant = "assistant"
     tool = "tool"
+
+
+#: ``Message.metadata`` key marking a system prompt Motet or a bundle author
+#: wrote (an agent's ``system_prompt``, Motet's own prompts), as opposed to
+#: data such as injected memories or a client's system message. Tool names in
+#: a marked message are written canonically; ``model.py`` shows the model each
+#: known one in wire form, as it does for tool descriptions.
+AUTHORED_PROMPT_KEY = "authored_prompt"
 
 
 class Message(BaseModel):
@@ -91,7 +110,7 @@ class Message(BaseModel):
     #
     # Precedence rule (required):
     # - If content_parts is present and non-empty, renderers MUST use content_parts as model input
-    #   and SHOULD treat `content` as a text-only fallback/summary for legacy consumers/logging.
+    #   and SHOULD treat `content` as a text-only fallback/summary for text-only consumers/logging.
     # - Avoid double-injection: do not duplicate injected attachment text in both content and parts.
     content_parts: Optional[List["ContentPart"]] = Field(
         default=None,
@@ -102,19 +121,11 @@ class Message(BaseModel):
     tool_calls_canonical: Optional[List["ToolCallRequest"]] = Field(
         default=None,
         description=(
-            'Assistant tool-call proposals as ToolCallRequest. Leftover ChatCompletions ``tool_calls`` keys are discarded, not lifted (issue #225).'
+            'Assistant tool-call proposals as ToolCallRequest. Unknown keys such as a ChatCompletions ``tool_calls`` list are ignored.'
         ),
     )
     tool_call_id: Optional[str] = None  # For tool messages (response to a tool call)
 
-    @model_validator(mode="before")
-    @classmethod
-    def _drop_legacy_tool_calls(cls, data: Any) -> Any:
-        """Issue #225: leftover ``tool_calls`` keys are discarded, not lifted."""
-        if isinstance(data, dict) and "tool_calls" in data:
-            data = dict(data)
-            data.pop("tool_calls", None)
-        return data
     attachments: Optional[List[Dict[str, Any]]] = Field(default=None, description="List of UploadAttachment objects")
     # ADR-0064 R10: Canonical reasoning storage for multi-turn replay
     reasoning_content: Optional[str] = Field(
@@ -160,6 +171,22 @@ class MediaPart(BaseModel):
         default=None,
         description="Optional fidelity/cost hint. Intended for images; providers may ignore for other media.",
     )
+    filename: Optional[str] = Field(
+        default=None,
+        description="The file's name as the person sees it, when the media is a file handed to them.",
+    )
+
+    @staticmethod
+    def media_type_for(mime_type: str) -> Literal["image", "audio", "video", "file"]:
+        """The media category a MIME type renders as: image, audio or video by its prefix, else file."""
+        prefix = (mime_type or "").lower().split("/", 1)[0]
+        return prefix if prefix in ("image", "audio", "video") else "file"  # type: ignore[return-value]
+
+    @classmethod
+    def for_artifact(cls, artifact_id: str, mime_type: str, *, filename: Optional[str] = None) -> "MediaPart":
+        """An artifact-backed part, its media type read from ``mime_type``."""
+        return cls(media_type=cls.media_type_for(mime_type), mime_type=mime_type, artifact_id=artifact_id,
+                   filename=filename)
 
 
 # Discriminated union-like type alias (Pydantic v2 can validate unions by matching fields).
@@ -184,7 +211,7 @@ class RequestContext(BaseModel):
     # Identity / tenancy
     tenant_id: Optional[str] = Field(default=None, description="Tenant identifier for multi-tenancy isolation")
     principal_id: Optional[str] = Field(default=None, description="Principal/user identifier for access control")
-    motet_id: Optional[str] = Field(default=None, description="Motet/environment identifier (deployment/env)")
+    project_id: Optional[str] = Field(default=None, description="The project inside the organization the command runs in")
     conversation_id: Optional[str] = Field(
         default=None,
         description=(
@@ -221,15 +248,10 @@ class Principal(BaseModel):
     id: str
     roles: List[str] = Field(default_factory=list)
     tenant_id: Optional[str] = None
-    motet_id: Optional[str] = None  # Motet/environment identifier for multi-environment deployments
+    project_id: Optional[str] = None  # the project inside the organization the request works in
     display_name: Optional[str] = None
     email: Optional[str] = None
     claims: Dict[str, Any] = Field(default_factory=dict)
-
-
-class Tenant(BaseModel):
-    id: str
-    name: Optional[str] = None
 
 
 class Response(BaseModel):
@@ -264,20 +286,28 @@ class FallbackPolicy(str, Enum):
     FAIL = "fail"
 
 
+# The stack's default chat model: Config's ``model_provider`` / ``model_name`` and the fallback when a turn names
+# no model. Claude Haiku 5.5 had the memory evaluation's best pass rate at the lowest cost and latency.
+DEFAULT_MODEL_PROVIDER = "anthropic"
+DEFAULT_MODEL_NAME = "claude-haiku-5-5"
+
+
 # Canonical reasoning-effort vocabulary (ADR-0064), ordered cheapest to deepest.
 #
 # Providers accept different subsets of this ladder, so adapters own the mapping
 # onto provider values rather than passing the canonical value through blindly.
-# Verified against live APIs / provider docs (2026-07-27):
+# ``none`` asks for no reasoning; a provider without it degrades to its cheapest rung.
+# Verified against live APIs / provider docs (2026-07-27; OpenAI ``none`` 2026-10-23):
 #   anthropic  low|medium|high|xhigh|max   (Opus 5 caps at high when thinking is disabled)
-#   openai     low|medium|high|xhigh       (+ max on gpt-5.6 / gpt-6 Responses; else clamp to xhigh)
+#   openai     low|medium|high|xhigh       (+ max on gpt-5.6 / gpt-6 Responses; else clamp to xhigh;
+#                                           + none on gpt-5.1 and later and gpt-6-luna)
 #   xai        low|medium|high|xhigh       (no max)
 #   meta       minimal|low|medium|high|xhigh  (no none/max; thinking-off → minimal)
 #   deepseek   high|max                    (low/medium collapse up to high)
 #   moonshot   low|high|max on K3 (medium→low, xhigh→high)
-ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max"]
+ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
 
-REASONING_EFFORT_LADDER: Tuple[ReasoningEffort, ...] = ("low", "medium", "high", "xhigh", "max")
+REASONING_EFFORT_LADDER: Tuple[ReasoningEffort, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 
 
 def normalize_reasoning_effort(
@@ -427,6 +457,7 @@ class LLMUsage(BaseModel):
     - total_tokens: Sum of prompt + output (convenience)
     - cache_read_tokens: Tokens read from cache (Anthropic, future OpenAI)
     - cache_creation_tokens: Tokens written to cache
+    - cache_creation_1h_tokens: The part of cache_creation_tokens written to a 1-hour cache
     - reasoning_tokens: Internal reasoning tokens (OpenAI o1/o3, Anthropic thinking)
     - tool_time_ms: Time spent on tool execution (orchestration-level)
 
@@ -442,6 +473,11 @@ class LLMUsage(BaseModel):
     # Cache metrics (Anthropic prompt caching, future OpenAI)
     cache_read_tokens: Optional[int] = Field(default=None, description="Tokens read from prompt cache.")
     cache_creation_tokens: Optional[int] = Field(default=None, description="Tokens written to prompt cache.")
+    cache_creation_1h_tokens: Optional[int] = Field(
+        default=None,
+        description="Of cache_creation_tokens, those written to a 1-hour cache (the rest use the "
+        "provider's default lifetime). Unset when the provider does not split writes by lifetime.",
+    )
 
     # Reasoning/thinking metrics (OpenAI o1/o3, Anthropic extended thinking)
     reasoning_tokens: Optional[int] = Field(default=None, description="Internal reasoning/thinking tokens.")
@@ -540,9 +576,18 @@ class UsageEvent(BaseModel):
 
 
 class ErrorEvent(BaseModel):
+    """A stream's terminal error. A provider's refusal also carries its code, status and retry hint."""
+
     type: Literal["error"] = "error"
     error_type: str = Field(..., description="Short error type identifier.")
     message: str = Field(..., description="Error message.")
+    code: Optional[str] = Field(
+        default=None, description="Provider error code (provider_billing, provider_rate_limited, ...) when a provider refused the call."
+    )
+    provider: Optional[str] = Field(default=None, description="Provider that refused the call.")
+    status_code: Optional[int] = Field(default=None, description="The provider's HTTP status, when it answered.")
+    retryable: Optional[bool] = Field(default=None, description="Whether the same request may succeed later.")
+    request_id: Optional[str] = Field(default=None, description="The provider's request id, for its support.")
 
 
 class CitationsEvent(BaseModel):
@@ -595,6 +640,12 @@ OutputItem = Union[TextPart, MediaPart, ToolCallRequest]
 TranscriptItem = Union[Message, ToolCallRequest, ToolCallResult]
 
 
+# Message metadata ``content_kind`` values for skill text in model context.
+# The token budget never trims either kind.
+AGENT_SKILL_CONTENT_KIND = "agent_skill"
+AGENT_SKILL_CATALOG_CONTENT_KIND = "agent_skill_catalog"
+
+
 class SkillRef(BaseModel):
     """
     Canonical record for one skill applied on a turn.
@@ -604,7 +655,7 @@ class SkillRef(BaseModel):
 
     model_config = cast(ConfigDict, {"ser_json_exclude_none": True})
 
-    skill_id: str = Field(..., description="Canonical id, typically {bundle_id}.{skill_slug}.")
+    skill_id: str = Field(..., description="Canonical id, {namespace}.{skill_slug} for a bundle skill.")
     name: Optional[str] = Field(default=None, description="SKILL.md frontmatter name (slug).")
     bundle_id: Optional[str] = Field(default=None, description="Source bundle manifest name when from a bundle.")
     bundle_version: Optional[str] = Field(
@@ -669,7 +720,11 @@ class ImageGenerationRequest(BaseModel):
         default=None,
         description="Requested size as WIDTHxHEIGHT or 'auto' (provider-dependent, e.g. '1024x1024').",
     )
-    quality: Optional[str] = Field(default=None, description="Provider-specific quality hint (e.g. 'high').")
+    quality: Optional[str] = Field(default=None, description="Rendering quality: 'low', 'medium', 'high' or 'auto' on every image model; gpt-image-2.6 also takes 'xhigh' and 'max'.")
+    complexity: Optional[str] = Field(
+        default=None,
+        description="How much the model plans the image before drawing it ('low', 'medium' or 'high'), where the model supports it.",
+    )
     background: Optional[str] = Field(default=None, description="Provider-specific background hint (e.g. 'transparent').")
     input_images: Optional[List[MediaPart]] = Field(
         default=None,
@@ -712,15 +767,167 @@ class Tool(BaseModel):
     parameters: Dict[str, Any] = Field(default_factory=dict)
 
 
+class FactKind(str, Enum):
+    """What a fact is about: a preference, the person's profile, a standing instruction, a plan, an event, or knowledge."""
+
+    PREFERENCE = "preference"
+    PROFILE = "profile"
+    INSTRUCTION = "instruction"
+    PLAN = "plan"
+    EVENT = "event"
+    KNOWLEDGE = "knowledge"
+
+
+class FactSource(str, Enum):
+    """Where a fact came from.
+
+    ``user_stated`` (the person said it or asked to remember it),
+    ``user_confirmed`` (the person confirmed an inferred fact), ``admin``
+    (an organization admin wrote it in Manage) are injected as true.
+    ``inferred`` (the agent or code concluded it) and ``tool_result`` (taken
+    from a tool's output) are offered with their status. ``bundle`` is a
+    project fact a bundle wrote (``FactRecord.bundle_id`` names it), set by
+    the runtime from the calling bundle and offered as that bundle's claim.
+    """
+
+    USER_STATED = "user_stated"
+    USER_CONFIRMED = "user_confirmed"
+    ADMIN = "admin"
+    TOOL_RESULT = "tool_result"
+    INFERRED = "inferred"
+    BUNDLE = "bundle"
+
+
+class FactSensitivity(str, Enum):
+    """Whether a fact falls in a sensitive category (health, financial accounts, government ids, credentials)."""
+
+    NORMAL = "normal"
+    SENSITIVE = "sensitive"
+
+
+class SensitiveCategory(str, Enum):
+    """The categories memory does not store by default: health, financial accounts, government ids, credentials."""
+
+    HEALTH = "health"
+    FINANCIAL_ACCOUNT = "financial_account"
+    GOVERNMENT_ID = "government_id"
+    CREDENTIAL = "credential"
+
+
+class FactEvidence(BaseModel):
+    """Where a fact was learned: the conversation, the turn and the words, when known."""
+
+    conversation_id: Optional[str] = Field(default=None, description="Conversation the fact was learned in")
+    turn_id: Optional[str] = Field(default=None, description="Turn (task id) the fact was learned in")
+    span: Optional[str] = Field(default=None, description="The words the fact was taken from, quoted")
+
+
+class FactRecord(BaseModel):
+    """A fact's provenance and validity, sealed with its memory row.
+
+    A fact is current while ``valid_to`` and ``superseded_by`` are unset and
+    it is not held. A newer fact about the same ``subject`` supersedes it:
+    the old fact keeps its text and gets ``valid_to`` and ``superseded_by``;
+    the new one lists it in ``supersedes``. A fact background extraction
+    found to contradict a current fact is held (``conflicts_with``) until
+    the person confirms or forgets it. A bundle's project fact waiting for
+    an admin's approval is held too (``pending_review``).
+    """
+
+    kind: FactKind = Field(default=FactKind.KNOWLEDGE, description="What the fact is about")
+    source: FactSource = Field(..., description="Where the fact came from")
+    subject: Optional[str] = Field(
+        default=None,
+        description="What the fact is about, normalized (e.g. 'home city'); a newer fact with the same subject supersedes it",
+    )
+    entities: List[str] = Field(default_factory=list, description="Normalized names the fact mentions")
+    evidence: Optional[FactEvidence] = Field(default=None, description="Where the fact was learned")
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="How sure the writer was, 0 to 1")
+    valid_from: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc), description="When the fact became true"
+    )
+    valid_to: Optional[datetime] = Field(default=None, description="When the fact stopped being true")
+    superseded_by: Optional[str] = Field(default=None, description="Id of the fact that replaced this one")
+    supersedes: List[str] = Field(default_factory=list, description="Ids of the facts this one replaced")
+    sensitivity: FactSensitivity = Field(default=FactSensitivity.NORMAL, description="Sensitive category or not")
+    sensitive_category: Optional[SensitiveCategory] = Field(
+        default=None, description="Which sensitive category, when an organization lets memory keep one"
+    )
+    conflicts_with: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Ids of the current facts this one contradicts. A fact with conflicts is held for the person's "
+            "review: never injected or recalled until confirmed (it then supersedes them) or forgotten"
+        ),
+    )
+    pending_review: bool = Field(
+        default=False,
+        description=(
+            "A bundle's project fact waiting for an admin's approval: held, never injected or recalled until "
+            "approved (it then becomes current) or rejected (it is deleted)"
+        ),
+    )
+    bundle_id: Optional[str] = Field(
+        default=None,
+        description="The bundle that wrote a project fact (source bundle), set by the runtime from the caller",
+    )
+    created_by: str = Field(default="", description="What wrote the fact (a tool, command, route or migration)")
+    pinned: bool = Field(default=False, description="Injected into every turn, within the pinned budget")
+    pinned_explicitly: bool = Field(
+        default=False,
+        description=(
+            "Pinned because a person or an admin asked, not for its kind: injected before automatic pins. "
+            "False for an automatic pin (a stated, confirmed or admin profile fact)"
+        ),
+    )
+    safety_critical: bool = Field(
+        default=False,
+        description=(
+            "An allergy, or a dietary restriction kept for a health or religious reason: pinned when written, "
+            "and injected before other pinned facts"
+        ),
+    )
+    updated_at: Optional[datetime] = Field(default=None, description="Last change to the fact's fields")
+
+    @property
+    def current(self) -> bool:
+        """True while the fact has not been superseded or ended and is not held for review."""
+        return (self.valid_to is None and self.superseded_by is None and not self.conflicts_with
+                and not self.pending_review)
+
+    @property
+    def held(self) -> bool:
+        """True for a fact held for review: it contradicts a current fact, or waits for an admin's approval."""
+        return (bool(self.conflicts_with) or self.pending_review) and self.valid_to is None and self.superseded_by is None
+
+    @property
+    def trusted(self) -> bool:
+        """True for sources that are injected as true about a person."""
+        return self.source in (FactSource.USER_STATED, FactSource.USER_CONFIRMED, FactSource.ADMIN)
+
+    @property
+    def standing_pin(self) -> bool:
+        """True for a current pinned fact from a trusted source: every turn of its owner gets it as pinned."""
+        return self.current and self.pinned and self.trusted
+
+    @property
+    def standing_instruction(self) -> bool:
+        """True for a current instruction from a trusted source: every turn of its owner gets it."""
+        return self.kind == FactKind.INSTRUCTION and self.current and self.trusted
+
+
 class MemoryItem(BaseModel):
     """
-    Memory item with multi-motet and multi-tenant isolation.
+    Memory item with multi-tenant and multi-project isolation.
 
     Supports hierarchical scoping for proper data isolation across:
-    - Multiple motet deployments (production, staging, customer-specific)
-    - Multiple tenants within a motet
+    - Multiple tenants (organizations)
+    - Multiple projects within a tenant
     - Multiple principals (users) within a tenant
     - Multiple conversations/tasks within a session
+
+    A row in principal or global scope that is not an episode is a fact and
+    carries ``fact`` (kind, source, validity). Every other row has none.
 """
     id: str
     type: str
@@ -729,10 +936,10 @@ class MemoryItem(BaseModel):
     tags: List[str] = Field(default_factory=list)
     metadata: Dict[str, Any] = Field(default_factory=dict)
     
-    # Multi-motet/multi-tenant isolation (ADR-0027)
-    motet_id: Optional[str] = Field(
+    # Multi-tenant / multi-project isolation (ADR-0027)
+    project_id: Optional[str] = Field(
         default=None, 
-        description="Motet deployment ID (production, staging, customer_xyz)"
+        description="The project inside the organization that owns the memory"
     )
     tenant_id: Optional[str] = Field(
         default=None, 
@@ -749,12 +956,16 @@ class MemoryItem(BaseModel):
     
     # Memory scoping (ADR-0027)
     scope_type: Optional[str] = Field(
-        default="working", 
-        description="Memory scope: working, conversation, task, principal, collective"
+        default="conversation",
+        description="Memory scope: conversation, task, principal, global"
     )
     scope_id: Optional[str] = Field(
-        default=None, 
+        default=None,
         description="ID for scoped memory (conversation_id, task_id, principal_id, etc.)"
+    )
+    fact: Optional[FactRecord] = Field(
+        default=None,
+        description="The fact record (kind, source, validity) of a principal- or global-scope row",
     )
 
 
@@ -794,7 +1005,7 @@ class PoolType(str, Enum):
     Used as hints for routing commands to optimal worker pools.
     Commands work on ALL pool types - this is just a performance preference.
 """
-    HIGH_CONCURRENCY = "high_concurrency"  # eventlet/gevent/threads (50-100+ concurrent I/O)
+    HIGH_CONCURRENCY = "high_concurrency"  # asyncio/threads (50-100+ concurrent I/O)
     PROCESS = "process"  # fork pool (process isolation, CPU-heavy)
 
 
@@ -803,14 +1014,14 @@ class MemoryScopeType(str, Enum):
     Memory scope types for access patterns and retention policies.
 
     Scope types define HOW memories are accessed and retained, not isolation boundaries.
-    Motet/tenant/principal isolation is handled automatically via MemoryItem fields:
-    - motet_id: Isolates memories across deployment environments (prod/staging/dev)
+    Project/tenant/principal isolation is handled automatically via MemoryItem fields:
+    - project_id: Isolates memories across the projects inside an organization
     - tenant_id: Isolates memories across organizations/customers
     - principal_id: Isolates memories across users within a tenant
 
     Scope Type Definitions:
-    - GLOBAL: Tenant-wide shared knowledge (within current motet)
-    Accessible to all users/conversations in this tenant+motet
+    - GLOBAL: Tenant-wide shared knowledge (within the current project)
+    Accessible to all users/conversations in this tenant+project
     Example: "Company policy: vacation requests require 2 weeks notice"
 
     - PRINCIPAL: User-specific memories that follow the user across conversations
@@ -833,9 +1044,9 @@ class MemoryScopeType(str, Enum):
     Example: "Pattern detected: users struggle with onboarding step 3"
 
     Access Hierarchy (broadest to narrowest):
-    GLOBAL (tenant-wide, motet-specific)
+    GLOBAL (tenant-wide, project-specific)
     ↓
-    PRINCIPAL (user-specific within tenant+motet)
+    PRINCIPAL (user-specific within tenant+project)
     ↓
     CONVERSATION (conversation-specific)
     ↓
@@ -845,7 +1056,7 @@ class MemoryScopeType(str, Enum):
 
     Each scope type has different retention policies and access patterns.
 """
-    GLOBAL = "global"                    # Tenant-wide shared knowledge (motet-specific)
+    GLOBAL = "global"                    # Tenant-wide shared knowledge (project-specific)
     PRINCIPAL = "principal"              # User-specific memories
     CONVERSATION = "conversation"        # Conversation-specific ephemeral
     TASK = "task"                       # Task-specific ephemeral
@@ -914,6 +1125,6 @@ class BaseRegistry(Protocol[T]):
 __all__.append("BaseRegistry")
 
 # Export identity types
-__all__.extend(["Principal", "Tenant"])
+__all__.extend(["Principal"])
 
 

@@ -55,7 +55,7 @@ class _StubLocalClient:
         self.messages: List[dict[str, Any]] = []
         self.last_kwargs: dict[str, Any] = {}
 
-    def infer_sync(self, *, model_id: str, messages: List[dict[str, Any]], temperature: float, max_tokens: int, **kwargs: Any) -> dict:
+    def infer(self, *, model_id: str, messages: List[dict[str, Any]], temperature: float, max_tokens: int, **kwargs: Any) -> dict:
         self.messages = messages
         self.last_kwargs = kwargs
         return {"success": True, "text": "local ok", "elapsed_seconds": 0.01}

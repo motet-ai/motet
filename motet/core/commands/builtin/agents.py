@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-17
 
 Description:
     Distributed command support for agent discovery. This module
@@ -25,6 +25,9 @@ Usage:
 
 Notes:
     - Returned `qualified_id` values follow `core.<id>` or `<bundle>.<id>`.
+    - Listing is a registry read. It does not require `tool_execution`, so
+      the platform lifecycle worker can serve catalog reads of the
+      `platform` tenant after product workers are assigned.
     - Plural on purpose. This is the *agents domain* — it wraps
       `motet.core.agents` and backs the `motet.agents` helper. The singular
       `core.agent_loop` command is a different
@@ -44,7 +47,6 @@ import structlog
 from motet import motet
 from motet.core.commands.command_data_classes import AgentListData
 from motet.core.commands.decorator import get_motet_context
-from motet.core.commands.capabilities import WorkerCapability
 from motet.core.agents.discovery import list_visible_agents
 
 logger = structlog.get_logger(__name__)
@@ -53,12 +55,13 @@ logger = structlog.get_logger(__name__)
 @motet.command(
     description="List available agents the current user can see, with ids, names, and config summaries for agent selection and routing.",
     timeout_seconds=30,
-    required_capabilities=[WorkerCapability.TOOL_EXECUTION],
 )
 def agent_list(data: AgentListData) -> Dict[str, Any]:
     """List visible agent configs from synchronized local registry state."""
     motet = get_motet_context()
-    agents = list_visible_agents(principal_roles=list(data.principal_roles or []))
+    agents = list_visible_agents(
+        principal_roles=list(data.principal_roles or []), tenant_id=getattr(motet, "tenant_id", None)
+    )
     logger.info(
         "agent_list_success",
         total_agents=len(agents),

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-11
 
 Description:
     HTTP routes for the OpenAI-compatible facade: ``/models``,
@@ -40,7 +40,7 @@ Usage:
 Notes:
     - Mode selection precedence is service account, then model alias, then request
     - Header-derived dev-mode principals are rejected on all facade routes (§11e)
-    - Every response carries correlation headers joining client ids to Motet ids
+    - Every response carries correlation headers joining client ids to Project ids
     - Streaming bodies emit keepalives and a documented mid-stream error frame
     - Tool-call arguments stream as they are generated on both endpoints: as
       `delta.tool_calls` fragments on chat.completions (dropped from the terminal
@@ -57,14 +57,13 @@ Notes:
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import structlog
 from fastapi import APIRouter, Body, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ....core.config import Config
+from ....core.config import get_config, own_config
 from ....core.orchestration.turn.budget_continue import (
     STOP_REASON_HEADER,
     budget_continue_tip,
@@ -214,7 +213,7 @@ async def _prepare(
     header_conversation_id: Optional[str],
 ) -> execution.FacadeContext:
     """Validate, authorize, and translate one facade request."""
-    cfg = Config()
+    cfg = own_config()
     _reject_insecure_principal(principal)
     policy = resolve_facade_policy(principal, cfg)
 
@@ -301,7 +300,7 @@ def _correlation_headers(
     *,
     stop_reason: Optional[str] = None,
 ) -> Dict[str, str]:
-    """Headers that let an operator join a client request to Motet records."""
+    """Headers that let an operator join a client request to Project records."""
     headers = {
         "X-Motet-Task-Id": ctx.task_id,
         "X-Motet-Conversation-Id": ctx.conversation_id,
@@ -446,7 +445,7 @@ def _facade_error_response(exc: FacadeError, *, route: str) -> JSONResponse:
 )
 async def list_models(principal: Principal = Depends(get_current_principal)) -> Any:
     """List allowlisted models in OpenAI format."""
-    cfg = Config()
+    cfg = get_config()
     try:
         _reject_insecure_principal(principal)
     except FacadeError as exc:
@@ -480,7 +479,7 @@ async def retrieve_model(
     principal: Principal = Depends(get_current_principal),
 ) -> Any:
     """Retrieve a single model card."""
-    cfg = Config()
+    cfg = get_config()
     try:
         _reject_insecure_principal(principal)
         policy = resolve_facade_policy(principal, cfg)

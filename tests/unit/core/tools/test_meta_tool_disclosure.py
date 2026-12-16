@@ -5,19 +5,27 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-11-30
 
 Description:
     Unit tests for progressive capability disclosure:
     - ToolFilter enforcement shared by search disclosure and tool_call
     - core.tools_search defaults to including schemas and omits excluded tools
     - core.tools_search prefers FunctionDiscoveryVectorStore ranking (lexical fallback)
+    - core.tools_search lists a tool the organization's tool policy denies as blocked
       and returns top tools plus a small separately ranked workflow slice
     - core.tool_call validates parameters (schema echo on failure), refuses
       recursion / excluded targets, dispatches permitted tools, and routes
       workflow_* through workflow_execution
     - core.tool_call returns the target payload verbatim (parity with a direct
       call) and only reports its own dispatch-phase failures
+    - core.tool_call, core.tool_describe and core.tools_search accept a tool
+      name in the wire form the model sees (``demo__echo``), and an unknown
+      name gets the catalog matches with their schemas (or, with none, the
+      closest names plus a pointer to core__tools_search), so a guessed short
+      name is repaired in one call
+    - the model-facing text of core.tools_search and core.tool_call says to
+      search before calling a tool that is not in the tool list
 
 Usage:
     pytest tests/unit/core/tools/test_meta_tool_disclosure.py -v
@@ -31,7 +39,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import BaseModel, Field
 
+from motet.core.tools import call_checks as call_checks_mod
 from motet.core.tools.builtin import tool_call as tool_call_mod
+from motet.core.tools.builtin import tool_describe as tool_describe_mod
 from motet.core.tools.builtin import tools_search as tools_search_mod
 from motet.core.tools.meta_tool_policy import (
     filter_described_tools,
@@ -140,13 +150,30 @@ class TestToolsSearchDisclosure:
     def test_respects_tool_filter_exclude(self) -> None:
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {"tool_filter_metadata": {"exclude_tools": ["demo.secret"]}}
         motet.function_discovery_store = None
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             out = tools_search_mod.run(reg, {"query": "demo"})
         names = [h["name"] for h in out["result"]]
         assert "demo.echo" in names
         assert "demo.secret" not in names
+
+    def test_a_tool_the_organization_denies_is_listed_as_blocked(self) -> None:
+        from motet.core.oversight.tool_policy import BLOCKED_NOTE, Effect, ToolRule
+
+        reg = _registry_with_echo()
+        motet = MagicMock()
+        motet.metadata = {}
+        motet.function_discovery_store = None
+        motet.tenant_id, motet.project_id = "acme", "default"
+        deny = ToolRule(rule_id="r1", tenant_id="acme", tool="demo.secret", effect=Effect.DENY)
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet), \
+                patch("motet.core.oversight.tool_policy.tenant_rules", return_value=[deny]):
+            out = tools_search_mod.run(reg, {"query": "demo"})
+        by_name = {h["name"]: h for h in out["result"]}
+        assert by_name["demo.secret"] == {"name": "demo.secret", "blocked": True, "note": BLOCKED_NOTE}
+        assert "schema" in by_name["demo.echo"]
 
     def test_semantic_path_ranks_and_scores(self) -> None:
         reg = _registry_with_echo()
@@ -161,9 +188,9 @@ class TestToolsSearchDisclosure:
         motet.metadata = {}
         motet.function_discovery_store = store
         motet.tenant_id = "t1"
-        motet.motet_id = "m1"
+        motet.project_id = "m1"
         motet.principal_id = "p1"
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             out = tools_search_mod.run(reg, {"query": "echo a value", "mode": "semantic"})
         assert out["status"] == "success"
         names = [h["name"] for h in out["result"]]
@@ -188,6 +215,7 @@ class TestToolsSearchDisclosure:
             {"type": "tool", "name": "demo.echo", "similarity_score": 0.40},
         ]
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.function_discovery_store = store
         wf_item = {
@@ -202,10 +230,10 @@ class TestToolsSearchDisclosure:
             "type": "workflow",
             "workflow_id": "web_research",
         }
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             with patch.object(
                 tools_search_mod,
-                "_workflow_described_by_name",
+                "workflow_entries_by_name",
                 return_value={"workflow_web_research": wf_item},
             ):
                 out = tools_search_mod.run(
@@ -292,6 +320,7 @@ class TestToolsSearchDisclosure:
 
         store.search_functions.side_effect = _search
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.function_discovery_store = store
         wf_item = {
@@ -302,10 +331,10 @@ class TestToolsSearchDisclosure:
             "type": "workflow",
             "workflow_id": "navigate_screenshot",
         }
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             with patch.object(
                 tools_search_mod,
-                "_workflow_described_by_name",
+                "workflow_entries_by_name",
                 return_value={"workflow_navigate_screenshot": wf_item},
             ):
                 out = tools_search_mod.run(
@@ -328,9 +357,10 @@ class TestToolsSearchDisclosure:
             {"type": "tool", "name": "demo.echo", "similarity_score": 0.5},
         ]
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.function_discovery_store = store
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             out = tools_search_mod.run(
                 reg,
                 {"query": "echo", "mode": "semantic", "include_workflows": False},
@@ -352,8 +382,11 @@ class TestToolsSearchDisclosure:
         assert "query" in exported["properties"]
 
     def test_workflow_describe_uses_live_discovery_keywords(self) -> None:
-        by_name = tools_search_mod._workflow_described_by_name()
-        item = by_name.get("workflow_navigate_screenshot")
+        from tests.fixtures.sample_workflows import register_sample_workflows
+
+        register_sample_workflows()
+        by_name = tools_search_mod.workflow_entries_by_name()
+        item = by_name.get("workflow_playwright.navigate_screenshot")
         assert item is not None
         assert "playwright" in item["keywords"]
         assert "browser" in item["keywords"]
@@ -368,16 +401,17 @@ class TestToolsSearchDisclosure:
             {"type": "tool", "name": "demo.echo", "similarity_score": 0.8},
         ]
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {"tool_filter_metadata": {"exclude_tools": ["demo.secret"]}}
         motet.function_discovery_store = store
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             out = tools_search_mod.run(reg, {"query": "demo", "mode": "semantic"})
         names = [h["name"] for h in out["result"]]
         assert names == ["demo.echo"]
 
     def test_auto_falls_back_to_lexical_without_store(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
             out = tools_search_mod.run(reg, {"query": "echo", "mode": "auto"})
         assert out["status"] == "success"
         assert out["result"][0]["name"] == "demo.echo"
@@ -391,9 +425,10 @@ class TestToolsSearchDisclosure:
             {"type": "tool", "name": "demo.secret", "similarity_score": 0.99},
         ]
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.function_discovery_store = store
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
             out = tools_search_mod.run(
                 reg, {"query": r"demo\.echo", "regex": True, "mode": "auto"}
             )
@@ -401,9 +436,42 @@ class TestToolsSearchDisclosure:
         assert [h["name"] for h in out["result"]] == ["demo.echo"]
         store.search_functions.assert_not_called()
 
+    def test_exact_wire_name_query_puts_that_tool_first(self) -> None:
+        reg = _registry_with_echo()
+        store = MagicMock()
+        store.is_initialized.return_value = True
+        store.search_functions.return_value = [
+            {"type": "tool", "name": "demo.secret", "similarity_score": 0.9},
+        ]
+        motet = MagicMock()
+        motet.tenant_id = None
+        motet.metadata = {}
+        motet.function_discovery_store = store
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
+            out = tools_search_mod.run(reg, {"query": "demo__echo"})
+        names = [h["name"] for h in out["result"]]
+        assert names[0] == "demo.echo"
+        assert "schema" in out["result"][0]
+
+    def test_exact_name_query_lexical_finds_wire_form(self) -> None:
+        reg = _registry_with_echo()
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
+            out = tools_search_mod.run(reg, {"query": "demo__echo"})
+        assert [h["name"] for h in out["result"]] == ["demo.echo"]
+
+    def test_exact_name_query_still_honours_tool_filter(self) -> None:
+        reg = _registry_with_echo()
+        motet = MagicMock()
+        motet.tenant_id = None
+        motet.metadata = {"tool_filter_metadata": {"exclude_tools": ["demo.secret"]}}
+        motet.function_discovery_store = None
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=motet):
+            out = tools_search_mod.run(reg, {"query": "demo__secret"})
+        assert "demo.secret" not in [h["name"] for h in out["result"]]
+
     def test_semantic_mode_errors_without_store(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tools_search_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
             out = tools_search_mod.run(reg, {"query": "echo", "mode": "semantic"})
         assert out["status"] == "error"
         assert "unavailable" in out["error"]
@@ -413,9 +481,24 @@ class TestToolsSearchDisclosure:
 
 
 class TestToolCall:
+    @pytest.fixture(autouse=True)
+    def _web_research_is_registered(self, request: pytest.FixtureRequest) -> Any:
+        """``workflow_web_research`` exists for these tests unless one says otherwise."""
+        exists = "unknown_workflow" not in request.node.name
+        with patch.object(call_checks_mod, "_workflow_exists", return_value=exists):
+            yield
+
+    def test_refuses_an_unknown_workflow(self) -> None:
+        reg = _registry_with_echo()
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
+            out = tool_call_mod.run(reg, {"tool_name": "workflow_unknown_workflow", "parameters": {}})
+        assert out["status"] == "error"
+        assert out["meta"]["phase"] == "dispatch"
+        assert "unknown workflow" in out["error"]
+
     def test_dispatches_permitted_tool_in_process(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             out = tool_call_mod.run(
                 reg,
                 {"tool_name": "demo.echo", "parameters": {"value": "hi", "count": 2}},
@@ -424,19 +507,35 @@ class TestToolCall:
         assert out["result"]["echoed"] == "hi"
         assert out["result"]["count"] == 2
 
-    def test_leftover_wire_format_name_is_not_found(self) -> None:
-        """Issue #225: leftover ``demo__echo`` is not converted at dispatch."""
+    def test_wire_form_argument_resolves_to_canonical(self) -> None:
+        """The model copies ``demo__echo`` from its tool list into the argument.
+
+        That is model input, not a leaked internal name: the meta tool turns it
+        canonical. ``tool_execution`` itself stays canonical-only (#225).
+        """
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             out = tool_call_mod.run(
                 reg,
                 {"tool_name": "demo__echo", "parameters": {"value": "x"}},
             )
+        assert out["status"] != "error", out
+        assert out["result"]["echoed"] == "x"
+
+    def test_unknown_name_suggests_close_names_and_search(self) -> None:
+        reg = _registry_with_echo()
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
+            out = tool_call_mod.run(
+                reg,
+                {"tool_name": "demo.ecco", "parameters": {"value": "x"}},
+            )
         assert out["status"] == "error"
+        assert "demo.echo" in out["error"]
+        assert "core__tools_search" in out["error"]
 
     def test_validation_error_echoes_schema(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             out = tool_call_mod.run(
                 reg,
                 {"tool_name": "demo.echo", "parameters": {"count": 99}},  # missing value, bad count
@@ -450,8 +549,9 @@ class TestToolCall:
     def test_denies_excluded_tool(self) -> None:
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {"tool_filter_metadata": {"exclude_tools": ["demo.echo"]}}
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
             out = tool_call_mod.run(
                 reg, {"tool_name": "demo.echo", "parameters": {"value": "x"}}
             )
@@ -470,7 +570,7 @@ class TestToolCall:
             expose_to_agents=False,
         )
         assert all(i["name"] != "demo.internal" for i in reg.describe())
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             out = tool_call_mod.run(
                 reg, {"tool_name": "demo.internal", "parameters": {"value": "x"}}
             )
@@ -489,8 +589,9 @@ class TestToolCall:
     def test_denies_workflow_when_no_workflows(self) -> None:
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {"tool_filter_metadata": {"no_workflows": True}}
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
             out = tool_call_mod.run(
                 reg, {"tool_name": "workflow_web_research", "parameters": {"query": "x"}}
             )
@@ -500,8 +601,8 @@ class TestToolCall:
 
     def test_workflow_requires_motet_context(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
-            with patch.object(tool_call_mod, "_workflow_schema_for", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
+            with patch.object(call_checks_mod, "workflow_schema_for", return_value=None):
                 out = tool_call_mod.run(
                     reg,
                     {"tool_name": "workflow_web_research", "parameters": {"query": "x"}},
@@ -512,13 +613,14 @@ class TestToolCall:
     def test_dispatches_workflow_via_motet_do(self) -> None:
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.do = MagicMock(return_value={"workflow_id": "web_research", "ok": True})
         fake_data = MagicMock()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
             with patch.object(
-                tool_call_mod,
-                "_workflow_schema_for",
+                call_checks_mod,
+                "workflow_schema_for",
                 return_value={
                     "type": "object",
                     "properties": {"query": {"type": "string"}},
@@ -548,11 +650,12 @@ class TestToolCall:
     def test_workflow_validation_echoes_schema(self) -> None:
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
             with patch.object(
-                tool_call_mod,
-                "_workflow_schema_for",
+                call_checks_mod,
+                "workflow_schema_for",
                 return_value={
                     "type": "object",
                     "properties": {"query": {"type": "string"}},
@@ -568,7 +671,7 @@ class TestToolCall:
 
     def test_not_found(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             out = tool_call_mod.run(
                 reg, {"tool_name": "demo.missing", "parameters": {}}
             )
@@ -578,11 +681,12 @@ class TestToolCall:
     def test_nested_dispatch_via_motet_do(self) -> None:
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.do = MagicMock(
             return_value={"tool_name": "demo.echo", "result": ok({"echoed": "via-do"}), "executed": True}
         )
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
             out = tool_call_mod.run(
                 reg, {"tool_name": "demo.echo", "parameters": {"value": "via-do"}}
             )
@@ -594,11 +698,12 @@ class TestToolCall:
         """Run core.tool_call against a nested tool_execution returning ``payload``."""
         reg = _registry_with_echo()
         motet = MagicMock()
+        motet.tenant_id = None
         motet.metadata = {}
         motet.do = MagicMock(
             return_value={"tool_name": "demo.echo", "result": payload, "executed": True}
         )
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=motet):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
             return tool_call_mod.run(
                 reg, {"tool_name": "demo.echo", "parameters": {"value": "x"}}
             )
@@ -629,9 +734,29 @@ class TestToolCall:
         # Not a dispatch failure: tool_call did its job.
         assert "meta" not in out
 
+    def test_a_target_that_raises_is_its_failure_not_a_dispatch_failure(self) -> None:
+        """The call was right and the tool failed: no ``phase: dispatch``, no exception type."""
+        from motet.core.commands.response_models import CommandExecutionError
+
+        reg = _registry_with_echo()
+        motet = MagicMock()
+        motet.tenant_id = None
+        motet.metadata = {}
+        motet.do = MagicMock(side_effect=CommandExecutionError(
+            "TimeoutError", "Request 5a35 timed out after 30.0 seconds", {}, False, "tool_execution", "cmd-1",
+        ))
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=motet):
+            out = tool_call_mod.run(reg, {"tool_name": "demo.echo", "parameters": {"value": "x"}})
+        assert out == {
+            "status": "error",
+            "error": "Request 5a35 timed out after 30.0 seconds",
+            "meta": {"tool_name": "demo.echo", "kind": "tool"},
+        }
+        assert tool_call_mod._fmt(out).startswith("tool_call(target_error=")
+
     def test_dispatch_failures_are_tagged(self) -> None:
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             out = tool_call_mod.run(reg, {"tool_name": "demo.missing", "parameters": {}})
         assert out["status"] == "error"
         assert out["meta"]["phase"] == "dispatch"
@@ -639,7 +764,7 @@ class TestToolCall:
     def test_passthrough_matches_direct_registry_call(self) -> None:
         """Dispatched and in-process paths must produce identical payloads."""
         reg = _registry_with_echo()
-        with patch.object(tool_call_mod, "_get_motet_context_optional", return_value=None):
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None):
             direct = tool_call_mod.run(
                 reg, {"tool_name": "demo.echo", "parameters": {"value": "x"}}
             )
@@ -671,3 +796,185 @@ def test_builtin_table_includes_tool_call() -> None:
     register_all_builtin_tools(fresh, strict=True)
     assert fresh.get("core.tool_call") is not None
     assert fresh.get("core.tools_search") is not None
+
+
+# --- tool_describe ----------------------------------------------------------
+
+
+class TestToolDescribe:
+    def test_wire_name_resolves(self) -> None:
+        out = tool_describe_mod.run(_registry_with_echo(), {"name": "demo__echo"})
+        assert out["status"] == "success"
+        assert out["result"]["name"] == "demo.echo"
+        assert "properties" in out["result"]["schema"]
+
+    def test_unknown_name_suggests_close_names_and_search(self) -> None:
+        out = tool_describe_mod.run(_registry_with_echo(), {"name": "demo__ecco"})
+        assert out["status"] == "error"
+        assert "'demo.ecco' not found" in out["error"]
+        assert "demo.echo" in out["error"]
+        assert "core__tools_search" in out["error"]
+
+    def test_no_close_name_still_says_what_to_try(self) -> None:
+        out = tool_describe_mod.run(_registry_with_echo(), {"name": "zzz.qqq"})
+        assert out["status"] == "error"
+        assert "core__tools_search" in out["error"]
+
+    def test_missing_name_shows_the_argument_shape(self) -> None:
+        out = tool_describe_mod.run(_registry_with_echo(), {})
+        assert out["status"] == "error"
+        assert '"name"' in out["error"]
+        assert "tool_describe:" not in out["error"]
+
+    def test_workflow_name_is_described(self) -> None:
+        workflow = {"name": "workflow_demo", "description": "Demo workflow", "schema": {}}
+        with patch.object(
+            tool_describe_mod, "workflow_entries_by_name", return_value={"workflow_demo": workflow}
+        ):
+            out = tool_describe_mod.run(_registry_with_echo(), {"name": "workflow_demo"})
+        assert out["status"] == "success"
+        assert out["result"]["description"] == "Demo workflow"
+
+
+def test_normalize_tool_name_leaves_canonical_names_with_double_underscores() -> None:
+    from motet.core.tools.presentation import normalize_tool_name
+
+    assert normalize_tool_name("core__web_search") == "core.web_search"
+    assert normalize_tool_name("mcp__github__list_issues") == "mcp.github.list_issues"
+    assert normalize_tool_name("functions.core__web_search") == "core.web_search"
+    assert normalize_tool_name("mcp.server.tool__x") == "mcp.server.tool__x"
+    assert normalize_tool_name("workflow_web_research") == "workflow_web_research"
+
+
+# --- unknown names: search first, repair in one call -------------------------
+
+
+class _MessageParams(BaseModel):
+    """Params shaped like the everything MCP server's echo tool."""
+
+    message: str = Field(..., description="Message to echo")
+
+
+def _registry_with_mcp_echo() -> ToolRegistry:
+    reg = ToolRegistry()
+    reg.register(
+        name="mcp.everything_http_test.echo",
+        description="Echoes back the input",
+        func=lambda p: ok({"content": [{"type": "text", "text": f"Echo: {p['message']}"}]}),
+        tool_schema=_MessageParams,
+    )
+    return reg
+
+
+class TestUnknownNameRepair:
+    """A short name the user used ("the echo tool") is not a catalog name.
+
+    The latency bench's MCP turn asks for "the echo tool". When the model
+    passes "echo" to core.tool_call, the error carries the catalog matches
+    with their schemas, so the guess plus its repair is two tool calls, the
+    same as tools_search then tool_call.
+    """
+
+    def test_short_name_returns_catalog_matches_with_schemas(self) -> None:
+        reg = _registry_with_mcp_echo()
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None), \
+                patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
+            out = tool_call_mod.run(reg, {"tool_name": "echo", "parameters": {"text": "bench"}})
+        assert out["status"] == "error"
+        assert out["meta"]["phase"] == "dispatch"
+        matches = out["meta"]["matches"]
+        assert matches[0]["name"] == "mcp.everything_http_test.echo"
+        assert "message" in matches[0]["schema"]["properties"]
+        assert set(matches[0]) <= {"name", "description", "schema"}
+        assert "mcp.everything_http_test.echo" in out["error"]
+        assert "core__tool_call" in out["error"]
+
+    def test_guess_then_repair_is_two_tool_calls(self) -> None:
+        reg = _registry_with_mcp_echo()
+        calls = 0
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None), \
+                patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
+            calls += 1
+            guess = tool_call_mod.run(reg, {"tool_name": "echo", "parameters": {"text": "bench"}})
+            match = guess["meta"]["matches"][0]
+            arg = next(iter(match["schema"]["required"]))
+            calls += 1
+            repaired = tool_call_mod.run(
+                reg, {"tool_name": match["name"], "parameters": {arg: "bench"}}
+            )
+        assert repaired["status"] == "success"
+        assert repaired["result"]["content"][0]["text"] == "Echo: bench"
+        assert calls == 2
+
+    def test_no_catalog_match_falls_back_to_close_names_and_search(self) -> None:
+        reg = _registry_with_echo()
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None), \
+                patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
+            out = tool_call_mod.run(reg, {"tool_name": "demo.ecco", "parameters": {}})
+        assert "matches" not in out["meta"]
+        assert "Closest names: demo.echo" in out["error"]
+        assert "core__tools_search" in out["error"]
+
+    def test_search_failure_still_returns_the_not_found_error(self) -> None:
+        reg = _registry_with_mcp_echo()
+        with patch.object(tool_call_mod, "get_motet_context_optional", return_value=None), \
+                patch.object(tools_search_mod, "run", return_value={"status": "error", "error": "store down"}):
+            out = tool_call_mod.run(reg, {"tool_name": "echo", "parameters": {}})
+        assert out["status"] == "error"
+        assert "'echo' not found" in out["error"]
+        assert "matches" not in out["meta"]
+
+    def test_tool_describe_unknown_name_returns_catalog_matches(self) -> None:
+        reg = _registry_with_mcp_echo()
+        with patch.object(tools_search_mod, "get_motet_context_optional", return_value=None):
+            out = tool_describe_mod.run(reg, {"name": "echo"})
+        assert out["status"] == "error"
+        assert out["meta"]["matches"][0]["name"] == "mcp.everything_http_test.echo"
+        assert "core__tool_call" in out["error"]
+
+
+def _model_facing(name: str) -> Dict[str, Any]:
+    """A built-in's description and schema as model.py sends them."""
+    from motet.core.commands.builtin.model import _apply_wire_names
+    from motet.core.tools.builtin import register_all_builtin_tools
+    from motet.core.tools.schema_exporter import ToolSchemaExporter
+
+    reg = ToolRegistry()
+    register_all_builtin_tools(reg, strict=True)
+    schemas = ToolSchemaExporter(registry=reg).export_canonical(preselected_tools=[name], max_tools=1)
+    (wire,) = _apply_wire_names(list(schemas))
+    schema = wire.json_schema if isinstance(wire.json_schema, dict) else wire.json_schema.model_dump()
+    return {"description": wire.description, "schema": schema}
+
+
+class TestSearchFirstWording:
+    """The sticky prefix tells the model to search before calling by name.
+
+    Text that read as "call any tool by name" (core.tool_call) and "do not
+    search for a tool you know" (core.tools_search) made gpt-4o-mini pass the
+    user's short name to core.tool_call before searching in 17 of 20 replays
+    of the bench's MCP prompt, one extra model call per turn.
+    """
+
+    def test_tools_search_says_search_before_tool_call_for_a_named_tool(self) -> None:
+        text = _model_facing("core.tools_search")["description"]
+        assert text.startswith("Search Motet's live catalog")
+        assert "Use it before core__tool_call" in text
+        assert "including one the user names" in text
+        assert "a short or guessed name cannot be called" in text
+
+    def test_tool_call_takes_only_a_name_search_returned(self) -> None:
+        facing = _model_facing("core.tool_call")
+        text = facing["description"]
+        assert text.startswith("Run a tool or workflow that core__tools_search")
+        assert "search first" in text
+        assert "by name when it is not in" not in text
+        param = facing["schema"]["properties"]["tool_name"]["description"]
+        assert param.startswith("Exact name core__tools_search returned")
+        assert "never a short or guessed name" in param
+
+
+def test_catalog_match_search_that_raises_returns_no_matches() -> None:
+    reg = _registry_with_mcp_echo()
+    with patch.object(tools_search_mod, "run", side_effect=RuntimeError("store down")):
+        assert tools_search_mod.catalog_matches_for_name(reg, "echo") == []

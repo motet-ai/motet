@@ -5,48 +5,79 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-08
 
 Description:
-    Chat API for the Motet distributed framework.
-    Provides REST API endpoint for chat completions with streaming support,
-    including deterministic artifact RAG scope/source controls.
-    Also provides WebSocket endpoint for real-time bidirectional chat communication.
-    Budget-stop Continue (issue #188): ``stop_reason`` on non-stream responses and
-    SSE ``end``; optional ``continue_after_budget`` starts a fresh-budget new turn.
-    SSE disconnect cancels the live task only when the stream did not
-    reach a clean terminal (``end`` or ``suspended``).
+    The chat API: ``POST /api/v1/chat`` (JSON, or Server-Sent Events with
+    ``stream: true``) and ``WS /api/v1/chat/ws``, which run the same turns.
+    Both authenticate the same way, prepare a turn with ``_prepare_turn`` and
+    send the frames ``_turn_frames`` yields: ``task_created`` (the turn's
+    task id) first, then the turn's frames to ``end`` or ``suspended``. A
+    turn whose client leaves runs on; Stop is
+    ``POST /api/v1/tasks/{task_id}/cancel``.
 
 Dependencies:
-    - fastapi: Web framework for REST API
-    - motet.core: MotetStack and chat functionality
+    - fastapi: routes, WebSocket, StreamingResponse
+    - motet.core: MotetStack and its orchestrator (stream_events)
+    - motet.core.commands.public_errors: the error contract for refusals and frames
 
 Usage:
     from motet.interfaces.api.v1.chat import router
-    
-    # Include in FastAPI app
+
     app.include_router(router)
 
 Notes:
-    - Provides chat completion endpoint with streaming support (SSE)
-    - Provides WebSocket endpoint for real-time bidirectional communication
-    - Supports conversation history and session management
-    - Uses unified authentication (JWT, service accounts, headers)
-    - Part of Phase 2: API Organization and URL Standardization
-    - Streaming (SSE and WebSocket): event JSON may include optional ``agent_id`` (qualified
-      registry id for the turn, e.g. ``core.default``) on tokens, lifecycle, tool/reasoning,
-      thinking, usage, and error frames. Nested loops also carry ``parent_agent_id``.
+    - ``_prepare_turn`` refuses another principal's conversation before any
+      stack is built, applies Continue (``continue_after_budget``), resolves
+      the agent for the caller's organization (``agent_for_tenant``: a core
+      agent or one of a bundle the organization has installed, by qualified
+      id or alias; ``agent_not_found`` otherwise), stamps the caller's
+      verified roles (``X-Role`` only selects a held role), validates the
+      surface against the agent's own surface list (when the organization's
+      agents cannot be read, a turn with a surface answers ``unavailable``
+      and a turn without one goes on for the worker to decide), and
+      carries ``prefilled_tool_calls``, the caller's ``context`` keys
+      (``REQUEST_CONTEXT_KEYS``; any other key is dropped and logged) and
+      ``overrides`` (model choice, ``temperature`` and the turn limits, which
+      must be positive and only lower the agent's) into the turn's context.
+      Refusals are
+      ``PublicErrorException``: an HTTP status on POST, an ``error`` frame on
+      the WebSocket (which stays open).
+    - Each WebSocket message is a POST body; the socket always streams. The
+      handshake authenticates with ``principal_for_connection``.
+    - ``_client_frame`` (``shared.client_frames.client_frame``, which the
+      task stream route uses too) builds every client frame from an
+      orchestrator event; each frame carries its task stream entry id (SSE
+      ``id:``, WebSocket ``id``), so a client can reattach to the turn
+      through ``GET /api/v1/tasks/{task_id}/events`` with ``Last-Event-ID``;
+      SSE writes it as ``event: <name>`` / ``data: <json>``, the WebSocket as
+      ``{"event": <name>, "data": <json>}``, so both send the same frames and
+      fields. Event JSON may include ``agent_id`` (qualified registry id, e.g.
+      ``core.default``); nested loops also carry ``parent_agent_id``.
+    - Client frames carry no internal ids (``tenant_id``, ``project_id``,
+      ``command_id``) and no exception text. A tool or workflow-step failure
+      frame has ``code``, a fixed ``error`` message, ``retryable`` and
+      ``error_ref``, which finds the full error in the logs.
     - ``usage`` is the running loop token envelope after each model call, with
       top-level ``cost_usd`` when priced (unknown if absent).
     - Inbound messages may include optional per-message ``agent_id`` so Motet-aware
       clients can round-trip transcript provenance into prepare_context merge (issue #138)
+    - Errors follow the public error contract (``api/shared/errors.py``). An
+      unknown agent is 404 before any stream starts. A failure during a
+      stream is an SSE ``error`` frame: the user-safe message as ``error``,
+      ``code``, ``retryable`` and ``retry_after_seconds``; the
+      non-streaming path answers with the matching HTTP status and body. A
+      failure is never sent as the agent's reply. A stopped turn ends with
+      ``end`` and ``stop_reason: "cancelled"``.
 """
 
+import asyncio
 import json
-from typing import List, Optional, Any, Dict, AsyncGenerator, Callable, Union, cast
+from contextlib import aclosing, contextmanager
+from typing import List, Optional, Any, Dict, AsyncGenerator, Iterator, Tuple, Union
 from fastapi import APIRouter, HTTPException, Header, Body, Request, Depends, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 import structlog
 
 from ..shared import (
@@ -54,15 +85,25 @@ from ..shared import (
     attach_principal_to_stack,
     get_current_principal,
 )
+from ..shared.auth import held_role, principal_for_connection, verified_principal_roles
+from ..shared.errors import PublicHTTPException
 from ..shared.identity import get_principal_context
+from ....core.commands.command_data_classes import TurnOverrides
+from ....core.orchestration.turn.turn_context import REQUEST_CONTEXT_KEYS, TURN_OVERRIDE_KEYS
 from ....core.conversations.ownership import (
-    ACCESS_DENIED_MESSAGE,
     is_conversation_access_denied,
     require_not_owned_by_other_sync,
 )
 from ....core.orchestration.turn.budget_continue import (
     CONTINUE_AFTER_BUDGET_USER_MESSAGE,
 )
+from ....core.commands.public_errors import (
+    PublicErrorCode,
+    PublicErrorException,
+    public_error,
+    public_error_for,
+)
+from ....core.orchestration.orchestrator import turn_error_event
 from ....core.types import Principal, Message as CoreMessage
 
 logger = structlog.get_logger(__name__)
@@ -70,92 +111,36 @@ logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
 
-_STREAM_AGENT_FIELD_KEYS = ("agent_id", "parent_agent_id")
+# One frame builder for chat (SSE and WebSocket) and the task stream route.
+from ..shared.models import TurnCitation  # noqa: E402
+from ..shared.client_frames import client_frame as _client_frame, note_shown, sse_line as _sse_line  # noqa: E402
+from ..shared.provider_people import provider_surface, refuse_turn_overrides  # noqa: E402
 
 
-def _attach_stream_agent_fields(ev: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy orchestrator task-stream agent_id / parent_agent_id onto a JSON body."""
-    out = dict(body)
-    for key in _STREAM_AGENT_FIELD_KEYS:
-        val = ev.get(key)
-        if val:
-            out[key] = val
-    return out
+async def _ws_send_frame(ws: WebSocket, name: str, body: Dict[str, Any], entry_id: Optional[str] = None) -> None:
+    """A WebSocket message: the SSE frame as ``{"event": <name>, "data": <body>}``, with ``id`` when the frame has an entry id."""
+    message: Dict[str, Any] = {"event": name, "data": json.loads(json.dumps(body, default=str))}
+    if entry_id:
+        message["id"] = entry_id
+    await ws.send_json(message)
 
 
-def _stream_event_body_with_agent_id(ev: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
-    """Attach orchestrator task-stream agent ids to JSON bodies when present."""
-    return _attach_stream_agent_fields(ev, body)
+def _chat_agent(raw_id: Optional[str], tenant_id: str) -> Tuple[str, Any, bool]:
+    """The agent a chat request names: its qualified id, its config, and whether the organization's agents were read.
 
+    Read and no config is an unknown agent. Not read (its registries did not
+    answer): the id as sent and no config, and the caller lets the turn
+    decide, which reports an unknown agent as agent_not_found.
+    """
+    from ....core.agents import agent_for_tenant
 
-def _orchestrator_data_with_agent_id(ev: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge top-level agent ids into the `data` object for tool/reasoning SSE frames."""
-    raw = ev.get("data")
-    out: Dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
-    return _attach_stream_agent_fields(ev, out)
-
-
-# Orchestrator stream events whose SSE/WS payload is `ev["data"]` plus top-level agent_id (ADR-0083).
-_ORCHESTRATOR_DATA_EVENTS = frozenset(
-    {
-        "reasoning_step",
-        "workflow_step",
-        "reasoning_meta",
-        "reasoning",
-        "conversation_analyzed",
-        "tool_execution_started",
-        "tool_execution_completed",
-        "tool_execution_failed",
-    }
-)
-
-# Orchestrator lifecycle events forwarded as flat JSON body (+ optional agent_id).
-_ORCHESTRATOR_LIFECYCLE_EVENTS = frozenset(
-    {
-        "agent_turn_start",
-        "agent_turn_complete",
-    }
-)
-
-
-def _sse_line(event: str, data: Dict[str, Any]) -> bytes:
-    """Single Server-Sent Event frame (event + JSON data line)."""
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
-
-
-def _sse_orchestrator_line(ev: Dict[str, Any], sse_event: str) -> bytes:
-    """SSE frame for orchestrator events backed by merged `data` + agent_id."""
     try:
-        return _sse_line(sse_event, _orchestrator_data_with_agent_id(ev))
-    except Exception:
-        return _sse_line(sse_event, {})
-
-
-def _flat_stream_event_body(ev: Dict[str, Any]) -> Dict[str, Any]:
-    """Top-level stream fields minus event/agent keys (thinking, usage, lifecycle)."""
-    return {
-        key: value
-        for key, value in ev.items()
-        if key not in {"event", "agent_id", "parent_agent_id"}
-    }
-
-
-def _sse_stream_body_line(ev: Dict[str, Any], sse_event: str, body: Dict[str, Any]) -> bytes:
-    """SSE frame using `_stream_event_body_with_agent_id` (flat JSON body)."""
-    try:
-        return _sse_line(sse_event, _stream_event_body_with_agent_id(ev, body))
-    except Exception:
-        return _sse_line(sse_event, {})
-
-
-async def _ws_send_with_agent(ws: WebSocket, ev: Dict[str, Any], payload: Dict[str, Any]) -> None:
-    """WebSocket JSON with optional top-level agent_id merged from the orchestrator event."""
-    await ws.send_json(_stream_event_body_with_agent_id(ev, payload))
-
-
-async def _ws_send_orchestrator_event(ws: WebSocket, ev: Dict[str, Any], name: str) -> None:
-    """WebSocket message shaped like ``{event, data, agent_id?}`` for tool/reasoning frames."""
-    await _ws_send_with_agent(ws, ev, {"event": name, "data": ev.get("data")})
+        qualified_id, config = agent_for_tenant(raw_id, tenant_id)
+        return qualified_id, config, True
+    except Exception as e:
+        logger.warning("chat_agent_catalog_unavailable", agent_id=raw_id, tenant_id=tenant_id, error=str(e),
+                       error_type=type(e).__name__)
+        return (raw_id or "").strip(), None, False
 
 
 class Message(BaseModel):
@@ -216,32 +201,28 @@ class ChatRequest(BaseModel):
         ),
     )
     stream: bool = Field(default=False, description="Enable streaming response via SSE", json_schema_extra={"example": False})
-    overrides: Optional[Dict[str, Any]] = Field(None, description="Config overrides for this request")
+    overrides: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "Model choice and limits for this request's turn: model_provider, model_name, model_profile_name, "
+            "enable_thinking, reasoning_effort, temperature, and the limits max_cost_usd, max_prompt_tokens and "
+            "max_model_calls. A limit must be a positive number and only lowers the agent's own; a higher value "
+            "leaves the agent's limit. Other keys are ignored."
+        ),
+        json_schema_extra={"example": {"model_name": "claude-haiku-5-5", "max_cost_usd": 0.25}},
+    )
     conversation_id: Optional[str] = Field(None, description="Conversation ID for session history", json_schema_extra={"example": "conv-123"})
-    context: Optional[Dict[str, Any]] = Field(None, description="Additional context for the chat", json_schema_extra={"example": {"user_id": "user123"}})
-    artifact_rag_scope: Optional[str] = Field(
-        default=None,
-        description="Optional RAG retrieval scope: conversation, principal, or motet. Broader scopes require authorization.",
-    )
-    artifact_ids: Optional[List[str]] = Field(
-        default=None,
-        description="Optional artifact IDs to restrict artifact RAG retrieval to.",
-    )
-    artifact_tags: Optional[List[str]] = Field(
-        default=None,
-        description="Optional artifact tags to narrow artifact RAG retrieval within the selected scope.",
-    )
-    artifact_collection_id: Optional[str] = Field(
-        default=None,
-        description="Optional artifact collection identifier for future collection-scoped RAG retrieval.",
-    )
-    allow_broader_artifact_rag_scope: bool = Field(
-        default=False,
-        description="Server/UI-authorized flag allowing principal or motet RAG scope for this request.",
+    context: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "Per-request turn options: mode (auto, no_tools, agentic), page_context, handback_tools, "
+            "handback_tool_names, output_contract and max_tools. Any other key is dropped; model choice and "
+            "limits go in overrides."
+        ),
+        json_schema_extra={"example": {"mode": "no_tools"}},
     )
     agent_id: Optional[str] = Field(
         default=None,
-        validation_alias=AliasChoices("agent_id", "persona"),
         description="Agent to use (e.g. 'default', 'motet_admin'). Resolved via registry; unknown IDs return 404.",
         json_schema_extra={"example": "default"},
     )
@@ -253,7 +234,7 @@ class ChatRequest(BaseModel):
     prefilled_tool_calls: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = Field(
         default=None,
         description=(
-            "Caller-supplied first tool call(s) for a deterministic turn. When set, the agent loop synthesizes and executes these tool call(s) as the turn's first action instead of a planning model call, then continues normally. Each entry is {tool_name, arguments}; multiple entries execute in parallel. A single object is accepted and coerced to a one-element list. Must respect the agent's tool filter; unknown or excluded tools fail the turn."
+            "Caller-supplied first tool call(s) for a deterministic turn. When set, the agent loop synthesizes and executes these tool call(s) as the turn's first action instead of a planning model call, then continues normally. Each entry is {tool_name, arguments}; multiple entries execute in parallel. A single object is accepted and coerced to a one-element list. Each call passes the checks a call through core.tool_call passes (one of the agent's tools, offered to the person, arguments valid for the tool's schema); any failure fails the turn."
         ),
         json_schema_extra={
             "example": [
@@ -280,31 +261,293 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     """Response model for chat completion."""
     content: str = Field(..., description="Chat completion content", json_schema_extra={"example": "AI stands for Artificial Intelligence..."})
-    citations: Optional[List[Dict[str, Any]]] = Field(
-        default=None,
-        description="Optional artifact RAG citation metadata for retrieved chunks used during the turn",
+    citations: List[TurnCitation] = Field(
+        default_factory=list,
+        description=(
+            "Sources the turn's tools showed the model: places in the person's files (core.search_artifacts, "
+            "core.artifact_read), one per file, page and section, and links from core.web_search, bundle tools' "
+            "sources and MCP resource links, one per URL or record; empty when no tool gave any"
+        ),
     )
     stop_reason: Optional[str] = Field(
         default=None,
         description=(
-            'How the agent turn ended (issue #188). Budget stops use max_iterations or max_model_calls — clients should offer Continue (continue_after_budget or the typed continue message). Suspended is a handback (same budget on resume), not Continue.'
+            'How the agent turn ended (issue #188). Budget stops use max_iterations or max_model_calls — clients should offer Continue (continue_after_budget or the typed continue message). Suspended is a handback (same budget on resume), not Continue. Cancelled means the turn was stopped; it is not an error.'
         ),
         json_schema_extra={"example": "max_iterations"},
     )
+
+
+# Config fields a request's ``overrides`` may set for its turn.
+_CONFIG_OVERRIDE_KEYS = frozenset(
+    {"model_provider", "model_name", "model_profile_name", "enable_thinking", "reasoning_effort"}
+)
+def _caller_overrides(overrides: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The turn keys a request's ``overrides`` sets (``TurnOverrides``); refuses a value it does not accept,
+    such as a limit that is not a positive number. Other keys are ignored."""
+    picked = {key: overrides[key] for key in TURN_OVERRIDE_KEYS if overrides and overrides.get(key) is not None}
+    try:
+        return TurnOverrides(**picked).model_dump(exclude_none=True)
+    except ValidationError as e:
+        problem = e.errors()[0]
+        raise PublicErrorException(
+            public_error(
+                PublicErrorCode.INVALID_REQUEST,
+                message=f"overrides.{problem['loc'][0]}: {problem['msg']}; a request can only lower a limit.",
+            )
+        ) from e
+
+
+def _caller_context(raw: Optional[Dict[str, Any]], agent_id: str) -> Dict[str, Any]:
+    """The keys of a request's ``context`` a caller may set (``REQUEST_CONTEXT_KEYS``)."""
+    kept = {key: value for key, value in (raw or {}).items() if key in REQUEST_CONTEXT_KEYS}
+    dropped = sorted(key for key in (raw or {}) if key not in REQUEST_CONTEXT_KEYS)
+    if dropped:
+        logger.warning("chat_context_keys_dropped", agent_id=agent_id, keys=dropped)
+    return kept
+
+
+@contextmanager
+def _config_overrides(stack: Any, overrides: Optional[Dict[str, Any]]) -> Iterator[None]:
+    """Apply a request's config overrides to the stack for one turn, then restore them."""
+    previous: Dict[str, Any] = {}
+    try:
+        for key, value in (overrides or {}).items():
+            if key in _CONFIG_OVERRIDE_KEYS and hasattr(stack.config, key):
+                current = getattr(stack.config, key)
+                setattr(stack.config, key, value)
+                previous[key] = current
+    except (TypeError, ValueError) as e:
+        for key, value in previous.items():
+            setattr(stack.config, key, value)
+        raise PublicErrorException(
+            public_error(PublicErrorCode.INVALID_REQUEST, message="An override has a value that is not valid.")
+        ) from e
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            setattr(stack.config, key, value)
+
+
+async def _require_own_conversation(principal: Principal, conversation_id: Optional[str]) -> None:
+    """Refuse another principal's conversation before any work (a conversation id is a capability)."""
+    if not conversation_id:
+        return
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    try:
+        await asyncio.to_thread(
+            require_not_owned_by_other_sync,
+            project_id=project_id,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            conversation_id=conversation_id,
+        )
+    except Exception as e:
+        if is_conversation_access_denied(e):
+            raise PublicErrorException(public_error_for(e)) from e
+        raise
+
+
+def _with_continue_message(msgs: List[CoreMessage]) -> List[CoreMessage]:
+    """Messages ending with the typed Continue text (issue #188: a new turn with a fresh budget)."""
+    last = msgs[-1] if msgs else None
+    if (
+        last is not None
+        and getattr(last, "role", None) == "user"
+        and str(getattr(last, "content", "") or "").strip() == CONTINUE_AFTER_BUDGET_USER_MESSAGE
+    ):
+        return msgs
+    return list(msgs) + [CoreMessage(role="user", content=CONTINUE_AFTER_BUDGET_USER_MESSAGE)]
+
+
+def _require_surface(surface_id: str, agent_id: str, agent_config: Any, tenant_id: str) -> str:
+    """The surface id in ``tenant_id``'s catalog when the agent may use it; raises ``PublicErrorException`` otherwise."""
+    from ....core.surfaces import SurfaceRegistryError, agent_surface
+
+    try:
+        return agent_surface(surface_id, qualified_agent_id=agent_id, agent_config=agent_config, tenant_id=tenant_id)
+    except SurfaceRegistryError as e:
+        raise PublicErrorException(public_error(PublicErrorCode.INVALID_REQUEST, message=str(e))) from e
+    except Exception as e:
+        logger.error("chat_surface_check_failed", surface_id=surface_id, agent_id=agent_id, error=str(e),
+                     error_type=type(e).__name__, exc_info=True)
+        raise PublicErrorException(public_error(PublicErrorCode.INTERNAL_ERROR)) from e
+
+
+async def _turn_frames(
+    stack: Any,
+    msgs: List[CoreMessage],
+    context: Dict[str, Any],
+    overrides: Optional[Dict[str, Any]],
+    principal: Principal,
+    *,
+    source: str,
+) -> AsyncGenerator[Tuple[str, Dict[str, Any], Optional[str]], None]:
+    """The client frames of one turn, for SSE and the WebSocket alike: ``(name, body, entry id)``.
+
+    The entry id is the task stream entry the frame came from (the SSE
+    ``id:`` line; a client reattaches to the turn through
+    ``GET /api/v1/tasks/{task_id}/events`` with ``Last-Event-ID``), or None
+    for a frame the route made itself. A failure after the turn started is
+    an ``error`` frame. A client that leaves does not end the turn: it runs
+    to its ``end`` (or ``suspended``), its reply lands in the conversation,
+    and the client reattaches or reads the history. Stop is an explicit
+    ``POST /api/v1/tasks/{task_id}/cancel``.
+    """
+    task_id: Optional[str] = None
+    try:
+        with _config_overrides(stack, overrides):
+            async for ev in stack.orchestrator.stream_events(stack, msgs, context=context):
+                if ev.get("event") == "task_created" and ev.get("task_id"):
+                    # The route's own first frame: the turn's task, so a client can Stop or reattach
+                    # before any other frame (the orchestrator's event is not a stream record).
+                    task_id = ev.get("task_id")
+                    yield "task_created", {"task_id": task_id}, None
+                    continue
+                frame = _client_frame(ev, task_id)
+                if frame is None:
+                    continue
+                yield frame[0], frame[1], ev.get("_entry_id")
+                await note_shown(frame[0], frame[1], get_principal_context(principal)[1])
+    except Exception as e:
+        logger.error("chat_stream_failed", source=source, task_id=task_id, error=str(e), exc_info=True)
+        error_frame = _client_frame(turn_error_event(e, task_id=task_id), task_id)
+        if error_frame is not None:
+            yield error_frame[0], error_frame[1], None
+
+
+async def _prepare_turn(
+    req: ChatRequest,
+    principal: Principal,
+    requested_role: Optional[str],
+    cfg: Any,
+) -> Tuple[List[CoreMessage], Dict[str, Any]]:
+    """The messages and context of the turn a chat request asks for.
+
+    ``POST /api/v1/chat`` and the WebSocket both call it, so a turn runs the
+    same checks either way. Raises ``PublicErrorException`` when the request
+    cannot run: another principal's conversation, Continue without a
+    conversation, an unknown agent, a surface the agent may not use.
+    """
+    from ....core.distributed.tenant_keys import is_platform_tenant_id
+
+    if is_platform_tenant_id(principal.tenant_id):
+        raise PublicErrorException(
+            public_error(
+                PublicErrorCode.ACCESS_DENIED,
+                message="Chat runs in an organization; the 'platform' tenant holds no conversations. "
+                        "Platform staff sign in to the 'operator' organization.",
+            )
+        )
+    await _require_own_conversation(principal, req.conversation_id)
+
+    # Canonical messages keep per-message agent ids for prepare_context merge (issue #138).
+    msgs = _to_core_messages(req.messages)
+    if req.continue_after_budget:
+        if not (req.conversation_id or "").strip():
+            raise PublicErrorException(
+                public_error(
+                    PublicErrorCode.INVALID_REQUEST,
+                    message="continue_after_budget requires conversation_id so the new turn continues the same conversation.",
+                )
+            )
+        msgs = _with_continue_message(msgs)
+
+    # Resolve aliases / empty (None/"default" → core.default) so the turn and the
+    # conversation registry always name a concrete agent; unknown is agent_not_found.
+    tenant_id = get_principal_context(principal)[1]
+    agent_id, agent_config, agents_read = await asyncio.to_thread(_chat_agent, req.agent_id, tenant_id)
+    if agents_read and agent_config is None:
+        raise PublicErrorException(
+            public_error(PublicErrorCode.AGENT_NOT_FOUND, message=f"Agent '{agent_id}' was not found.")
+        )
+
+    # X-Role can only select a role the principal holds; it never adds one.
+    context: Dict[str, Any] = {
+        "agent_id": agent_id,
+        "conversation_id": req.conversation_id,
+        "principal_roles": verified_principal_roles(principal, requested_role),
+        "role": held_role(principal, requested_role),
+        # Workers boot with their own MOTET_MEMORY_AGENT_SCOPE_MODE; stamp the
+        # API Config mode so prepare_context / hybrid_retrieve honor caller policy.
+        "memory_agent_scope_mode": str(getattr(cfg, "memory_agent_scope_mode", "prefer") or "prefer"),
+        # Same for MOTET_MEMORY_TOOLS_STARTING (store and recall in every turn's tools).
+        "memory_tools_starting": bool(getattr(cfg, "memory_tools_starting", False)),
+    }
+    if req.continue_after_budget:
+        # agent_turn rehydrates the budget_continue checkpoint (fresh budget).
+        context["continue_after_budget"] = True
+    # A person an identity provider signed in runs on that provider's surfaces and sets no overrides.
+    refuse_turn_overrides(principal, req.overrides)
+    surface_id = await asyncio.to_thread(provider_surface, principal, req.surface_id)
+    if surface_id:
+        if not agents_read:
+            # The agent's surface list could not be read, and the turn would drop a surface it may not use.
+            raise PublicErrorException(public_error(PublicErrorCode.UNAVAILABLE))
+        context["surface_id"] = await asyncio.to_thread(_require_surface, surface_id, agent_id, agent_config, tenant_id)
+    if req.prefilled_tool_calls:
+        # ADR-0111: caller-supplied first tool call(s); a single object is a one-element list.
+        prefilled = req.prefilled_tool_calls
+        context["prefilled_tool_calls"] = prefilled if isinstance(prefilled, list) else [prefilled]
+    context.update(_caller_context(req.context, agent_id))
+    context.update(_caller_overrides(req.overrides))
+    return msgs, context
+
+
+_SSE_EVENT_NAMES = (
+    "token, thinking, turn, usage, agent_turn_start, agent_turn_complete, "
+    "reasoning_step, conversation_analyzed, workflow_step, "
+    "tool_execution_started, tool_execution_completed, tool_execution_failed, "
+    "auth_required, mcp_not_installed, seat_budget_full, keep_awake_offer, and one terminal frame: end, suspended or error"
+)
 
 
 @router.post(
     "",
     summary="Chat completion",
     description=(
-        'Chat completion with optional Server-Sent Events (SSE) when ``stream=true``. Each inbound message may include optional **agent_id** (qualified registry id) to round-trip assistant provenance from conversation history. Stream event JSON bodies may include an optional **agent_id** field (qualified agent id, e.g. ``core.default``) on turn, token, end, tool, reasoning, thinking, and error events, matching the orchestrator task stream. Nested loops also include ``parent_agent_id``.'
+        "Runs one agent turn. With `stream: false` the reply is a JSON `ChatResponse`. "
+        "With `stream: true` it is a Server-Sent Events stream (`text/event-stream`): each frame "
+        "is `event: <name>` and one `data:` line of JSON. Events: "
+        f"{_SSE_EVENT_NAMES}. Frames may carry `agent_id` (qualified agent id, e.g. "
+        "`core.default`) and, in nested loops, `parent_agent_id`. A failure during the stream is "
+        "an `error` frame with a user-safe message, `code`, `retryable` and `retry_after_seconds`. "
+        "The developer guide's Chat stream reference (Streaming Responses) lists every field of "
+        "every frame. Each inbound message may include `agent_id` to round-trip assistant "
+        "provenance from conversation history."
     ),
-    response_description="Chat completion or SSE stream",
+    response_model=ChatResponse,
+    response_description="The reply as JSON, or an SSE stream of chat frames when stream is true",
+    responses={
+        200: {
+            "description": (
+                "`application/json`: the reply (`stream: false`). `text/event-stream`: the turn's "
+                f"frames (`stream: true`): {_SSE_EVENT_NAMES}. Failures during a stream arrive as "
+                "an `error` frame."
+            ),
+            "content": {
+                "text/event-stream": {
+                    "schema": {"type": "string"},
+                    "example": (
+                        'event: turn\ndata: {"state": "THINKING", "agent_id": "core.default"}\n\n'
+                        'event: token\ndata: {"t": "Hello", "agent_id": "core.default"}\n\n'
+                        'event: end\ndata: {"content": "Hello", "stop_reason": "stop", '
+                        '"agent_id": "core.default", "task_id": "task-xyz789"}\n\n'
+                    ),
+                }
+            },
+        },
+        403: {"description": "Conversation owned by another principal, or agent not allowed for the caller's role"},
+        404: {"description": "Unknown agent (code agent_not_found)"},
+        500: {"description": "The turn failed (code turn_failed or internal_error)"},
+        503: {"description": "Tenant waking, no worker available, or service recovering; retry after Retry-After seconds"},
+        504: {"description": "The turn timed out (code timeout)"},
+    },
 )
 async def chat(
     request: Request,
     req: ChatRequest = Body(...),
-    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     role: Optional[str] = Header(default=None, alias="X-Role"),
     principal: Principal = Depends(get_current_principal)
 ):
@@ -317,19 +560,18 @@ async def chat(
     - Conversation history via conversation_id
     - Planner mode for complex multi-step reasoning
     - Config overrides for request-specific settings
-    - Role-based access control via X-Role header
+    - X-Role selects one of the caller's own roles; it never adds one
     
     **Streaming Mode:**
-    When stream=true, returns an SSE stream with real-time updates including:
-    - Token generation events
-    - Reasoning step events (if planner mode enabled)
-    - Tool execution events
-    
-    Stream **data** lines are JSON. When the server attributes the underlying task stream, frames
-    may include **agent_id**: the resolved qualified registry id for the agent handling the turn
-    (e.g. ``core.default``, ``core.motet_admin``). It appears in the JSON for ``turn`` (with
-    ``state``), ``token`` (with ``t``), ``thinking``, ``error``, ``end``, and inside the payload
-    for tool/reasoning-style events that carry a ``data`` object. Omitted when unknown.
+    When stream=true, returns an SSE stream: tokens, thinking, turn state,
+    usage, reasoning and workflow steps, tool calls, lifecycle frames, and one
+    terminal frame (``end``, ``suspended`` or ``error``).
+
+    Stream **data** lines are JSON. Frames may include **agent_id**, the
+    qualified registry id of the agent the frame belongs to (e.g.
+    ``core.default``); omitted when unknown. Frames never carry internal ids
+    or exception text: a failed tool call or workflow step has ``code``, a
+    user-safe ``error``, ``retryable`` and ``error_ref``.
     
     **Session Management:**
     Provide conversation_id to:
@@ -340,468 +582,77 @@ async def chat(
     Args:
         req: Chat request with messages and options
         request: FastAPI request object for identity/tenant info
-        x_api_key: API key for authentication (optional, JWT/service account can be used instead)
-        role: Optional role for RBAC (from X-Role header)
+        role: X-Role header; used only when the caller holds that role
         principal: Authenticated principal (from JWT, service account, or headers)
         
     Returns:
         ChatResponse with content (non-streaming) or StreamingResponse (streaming)
         
+    **Errors:**
+    Failures carry ``code``, a user-safe message and a retry hint: an HTTP
+    error body (``detail``, ``code``, ``retryable``, ``retry_after_seconds``)
+    on the non-streaming path, an SSE ``error`` frame once a stream started.
+
     Raises:
-        HTTPException: 401 if authentication fails, 500 if chat fails
+        HTTPException: 401 if authentication fails, 404 for an unknown agent,
+            503/504 when the turn cannot run, 500 if it fails
     """
     
     try:
-        from ....core import MotetStack
-        from ....core.config import Config
+        from ....core.stack import MotetStack
+        from ....core.config import own_config
         from ....core.observability import trace_store as tracing
         import time as _t
-        import asyncio
 
-        # Issue #139: a conversation_id is a capability. Reject one owned by a
-        # different principal before doing any work, because the streaming
-        # branch below returns a StreamingResponse whose status cannot change
-        # once headers are sent. The command layer still binds and re-checks.
-        if req.conversation_id:
-            _motet_id, _tenant_id, _principal_id = get_principal_context(principal)
-            try:
-                await asyncio.to_thread(
-                    require_not_owned_by_other_sync,
-                    motet_id=_motet_id,
-                    tenant_id=_tenant_id,
-                    principal_id=_principal_id,
-                    conversation_id=req.conversation_id,
-                )
-            except Exception as e:
-                if is_conversation_access_denied(e):
-                    raise HTTPException(status_code=403, detail=ACCESS_DENIED_MESSAGE)
-                raise
-
-        cfg = Config()
-        apply_principal_to_config(cfg, principal)
-        stack = MotetStack(cfg)
-        attach_principal_to_stack(stack, principal)
-        
         logger.info(
             "chat_request",
             stream=req.stream,
             num_messages=len(req.messages),
             continue_after_budget=bool(req.continue_after_budget),
         )
-
-        # Keep API as thin dispatcher: root command resolves agent config/tools/auth.
-        # Map to canonical Message so optional per-message agent_id survives into
-        # prepare_context merge / worker command payloads (issue #138).
-        msgs = _to_core_messages(req.messages)
-        if req.continue_after_budget:
-            # Issue #188: structured Continue = new turn + fresh budget (not resume).
-            if not (req.conversation_id or "").strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "continue_after_budget requires conversation_id so the "
-                        "new turn continues the same conversation"
-                    ),
-                )
-            last = msgs[-1] if msgs else None
-            last_content = (
-                str(getattr(last, "content", "") or "").strip() if last else ""
-            )
-            if (
-                last is None
-                or getattr(last, "role", None) != "user"
-                or last_content != CONTINUE_AFTER_BUDGET_USER_MESSAGE
-            ):
-                msgs = list(msgs) + [
-                    CoreMessage(
-                        role="user",
-                        content=CONTINUE_AFTER_BUDGET_USER_MESSAGE,
-                    )
-                ]
-        principal_roles = list(getattr(principal, "roles", []) or [])
-        if role:
-            principal_roles.append(role)
-        # Preserve order while de-duplicating.
-        principal_roles = list(dict.fromkeys([r for r in principal_roles if r]))
-
-        # Resolve aliases / empty → qualified id (e.g. None/"default" → core.default)
-        # so agent_turn Inputs and conversation registry always show a concrete agent.
-        from ....core.agents import resolve_agent_id
-
-        raw_agent_id = getattr(req, "agent_id", None)
-        resolved_agent_id = resolve_agent_id(raw_agent_id)
-        conv_id = req.conversation_id
-        chat_context = {
-            "agent_id": resolved_agent_id,
-            "conversation_id": conv_id,
-            "principal_roles": principal_roles,
-            "role": role,
-            # Workers boot with their own MOTET_MEMORY_AGENT_SCOPE_MODE; stamp the
-            # API Config mode so prepare_context / hybrid_retrieve honor caller policy.
-            "memory_agent_scope_mode": str(
-                getattr(cfg, "memory_agent_scope_mode", "prefer") or "prefer"
-            ),
-        }
-        if req.continue_after_budget:
-            # Issue #188: agent_turn rehydrates budget_continue checkpoint (fresh budget).
-            chat_context["continue_after_budget"] = True
-        if req.surface_id:
-            # ADR-0083 / surfaces catalog: validate surface exists and agent may use it.
-            # Explicit register only — chat does not auto-create catalog entries.
-            try:
-                from ....core.surfaces import SurfaceRegistry, agent_may_use_surface
-                from ..shared.surfaces import require_catalog_surface
-
-                surface_reg = SurfaceRegistry()
-                surface_id = require_catalog_surface(
-                    req.surface_id, registry=surface_reg
-                )
-
-                config_surfaces = None
-                try:
-                    from ....core.agents import get_agent_registry
-
-                    cfg = get_agent_registry().get(resolved_agent_id)
-                    if cfg is not None:
-                        raw_surfaces = getattr(cfg, "allowed_surface_ids", None)
-                        if isinstance(raw_surfaces, list):
-                            config_surfaces = list(raw_surfaces)
-                except Exception as e:
-                    logger.warning(
-                        "chat_surface_agent_config_lookup_failed",
-                        agent_id=resolved_agent_id,
-                        error=str(e),
-                    )
-
-                if not agent_may_use_surface(
-                    qualified_agent_id=resolved_agent_id,
-                    surface_id=surface_id,
-                    config_allowed_surface_ids=config_surfaces,
-                    registry=surface_reg,
-                ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            f"Agent {resolved_agent_id} is not allowed on surface "
-                            f"{surface_id}"
-                        ),
-                    )
-                chat_context["surface_id"] = surface_id
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.error(
-                    "chat_surface_validation_failed",
-                    surface_id=req.surface_id,
-                    error=str(e),
-                    exc_info=True,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Surface validation failed: {e}",
-                ) from e
-        if req.artifact_rag_scope:
-            chat_context["artifact_rag_scope"] = req.artifact_rag_scope
-        if req.artifact_ids:
-            chat_context["artifact_ids"] = list(req.artifact_ids)
-        if req.artifact_tags:
-            chat_context["artifact_tags"] = list(req.artifact_tags)
-        if req.artifact_collection_id:
-            chat_context["artifact_collection_id"] = req.artifact_collection_id
-        if req.allow_broader_artifact_rag_scope:
-            chat_context["allow_broader_artifact_rag_scope"] = True
-        if req.prefilled_tool_calls:
-            # ADR-0111: forward caller-supplied first tool call(s) so the agent loop can
-            # skip the planning model call on deterministic turns. Normalize a single
-            # object to a one-element list for the downstream context contract.
-            prefilled = req.prefilled_tool_calls
-            chat_context["prefilled_tool_calls"] = (
-                prefilled if isinstance(prefilled, list) else [prefilled]
-            )
-        if req.context:
-            for key, value in req.context.items():
-                chat_context.setdefault(key, value)
-        if req.overrides:
-            # Ensure agent_turn receives UI-selected model routing/tuning values.
-            for key in (
-                "model_provider",
-                "model_name",
-                "model_profile_name",
-                "enable_thinking",
-                "reasoning_effort",
-            ):
-                if key in req.overrides:
-                    chat_context[key] = req.overrides.get(key)
-        
-        # Get trace ID from request
+        cfg = own_config()
+        apply_principal_to_config(cfg, principal)
+        # Before any stack or stream: a refusal is still an HTTP status.
+        msgs, chat_context = await _prepare_turn(req, principal, role, cfg)
+        stack = MotetStack(cfg)
+        attach_principal_to_stack(stack, principal)
         trace_id = getattr(request.state, "trace_id", None) if request else None
-        
-        # Set role on orchestrator for this request
-        if getattr(stack, "orchestrator", None) and role:
-            stack.orchestrator.set_role(role)
-        
-        # Non-streaming response
+
         if not req.stream:
             _t0 = _t.perf_counter()
-
-            # Apply config overrides if provided (keep parity with streaming path).
-            _restore: Optional[Callable[[], None]] = None
-            if req.overrides:
-                try:
-                    allowed = {
-                        "pii_allowlist",
-                        "model_provider",
-                        "model_name",
-                        "model_profile_name",
-                        "enable_thinking",
-                        "reasoning_effort",
-                    }
-                    prev = {}
-                    for k, v in req.overrides.items():
-                        if k in allowed and hasattr(stack.config, k):
-                            prev[k] = getattr(stack.config, k, None)
-                            setattr(stack.config, k, v)
-
-                    def _undo_config_overrides() -> None:
-                        for k, val in prev.items():
-                            if hasattr(stack.config, k):
-                                setattr(stack.config, k, val)
-
-                    _restore = _undo_config_overrides
-                except Exception as e:
-                    logger.debug("Config override failed", error=str(e))
-            
-            try:
-                setattr(stack, "_current_conversation_id", conv_id)
-            except Exception as e:
-                logger.debug("Conversation ID hint failed", error=str(e))
-            
-            _t1 = _t.perf_counter()
-            logger.info("chat_prepared", ms=round((_t1 - _t0)*1000, 2), num_msgs=len(msgs))
-            
-            try:
+            with _config_overrides(stack, req.overrides):
                 resp = await stack.chat(msgs, context=chat_context)
-            finally:
-                if _restore:
-                    try:
-                        _restore()
-                    except Exception:
-                        pass  # best-effort config restore
-
-            _t2 = _t.perf_counter()
-            logger.info("chat_model_done", ms=round((_t2 - _t1)*1000, 2), total_ms=round((_t2 - _t0)*1000, 2))
-            logger.info("chat_response", content_len=len(resp.content))
-            
-            # Record trace event
+            logger.info(
+                "chat_model_done",
+                total_ms=round((_t.perf_counter() - _t0) * 1000, 2),
+                content_len=len(resp.content),
+            )
             try:
                 if trace_id:
                     tracing.record_event(trace_id, {"kind": "chat_final", "content_len": len(resp.content)})
             except Exception as e:
                 logger.debug("Tracing failed", error=str(e))
-            
-            # Note: Session history persistence would require app.state access
-            # This is simplified for the standalone API
-            
+
             raw_response = resp.raw if isinstance(resp.raw, dict) else {}
-            citations = raw_response.get("artifact_rag_citations")
             stop_reason = raw_response.get("stop_reason")
+            citations = raw_response.get("citations")
             return ChatResponse(
                 content=resp.content,
-                citations=citations if isinstance(citations, list) else None,
+                citations=citations if isinstance(citations, list) else [],
                 stop_reason=str(stop_reason) if stop_reason else None,
             )
-        
-        # Streaming response via SSE
-        try:
-            setattr(stack, "_current_conversation_id", conv_id)
-        except Exception as e:
-            logger.debug("Conversation ID hint failed for streaming", error=str(e))
-        
+
+        # The task id is the request's trace id.
+        setattr(stack, "_current_trace_id", trace_id)
+
         async def event_stream() -> AsyncGenerator[bytes, None]:
-            """Generate SSE stream for chat response using orchestrator streaming."""
-            # Apply config overrides if provided (matching old endpoint behavior)
-            _restore: Optional[Callable[[], None]] = None
-            if req.overrides:
-                try:
-                    allowed = {
-                        "pii_allowlist",
-                        "model_provider",
-                        "model_name",
-                        "model_profile_name",
-                        "enable_thinking",
-                        "reasoning_effort",
-                    }
-                    prev = {}
-                    for k, v in req.overrides.items():
-                        if k in allowed and hasattr(stack.config, k):
-                            prev[k] = getattr(stack.config, k, None)
-                            setattr(stack.config, k, v)
-                    
-                    def _undo_config_overrides() -> None:
-                        for k, val in prev.items():
-                            if hasattr(stack.config, k):
-                                setattr(stack.config, k, val)
+            """The turn's frames as Server-Sent Events."""
+            async with aclosing(
+                _turn_frames(stack, msgs, chat_context, req.overrides, principal, source="sse")
+            ) as frames:
+                async for name, body, entry_id in frames:
+                    yield _sse_line(name, body, entry_id=entry_id)
 
-                    _restore = _undo_config_overrides
-                except Exception as e:
-                    logger.debug("Config override failed", error=str(e))
-            
-            task_ref: Dict[str, Any] = {"id": None}
-            # Clean terminal: end (success) or suspended (ADR-0127 handback).
-            # error leaves this False so finally cancels orphans; disconnect too.
-            stream_clean_terminal = False
-            try:
-                if getattr(stack, "orchestrator", None):
-                    # Propagate identity and trace (use verified principal from JWT)
-                    try:
-                        attach_principal_to_stack(stack, principal)
-                        setattr(
-                            stack,
-                            "_current_trace_id",
-                            getattr(request.state, "trace_id", None) if request else None
-                        )
-                    except Exception as e:
-                        logger.debug("Identity/trace propagation failed", error=str(e))
-                    
-                    stream_iter = stack.orchestrator.stream_events(stack, msgs, context=chat_context)
-                    
-                    assistant_buf_parts: list[str] = []
-                    
-                    async for ev in stream_iter:
-                        # Capture task_id for filtering
-                        try:
-                            if ev.get("event") == "task_created" and ev.get("task_id"):
-                                task_ref["id"] = ev.get("task_id")
-                        except Exception:
-                            pass  # non-critical task_id capture
-                        
-                        # SSE framing - match old endpoint format
-                        if ev.get("event") == "turn":
-                            try:
-                                yield _sse_stream_body_line(ev, "turn", {"state": ev.get("state")})
-                            except Exception:
-                                pass  # non-critical SSE frame; skip turn event
-                        elif ev.get("event") == "step":
-                            yield f"event: step\ndata: {ev.get('data')}\n\n".encode("utf-8")
-                        elif ev.get("event") in _ORCHESTRATOR_DATA_EVENTS:
-                            yield _sse_orchestrator_line(ev, ev["event"])
-                        elif ev.get("event") in _ORCHESTRATOR_LIFECYCLE_EVENTS:
-                            yield _sse_stream_body_line(ev, ev["event"], _flat_stream_event_body(ev))
-                        elif ev.get("event") == "thinking":
-                            # ADR-0064: Model reasoning/thinking traces (o1/o3, Claude extended thinking, etc.)
-                            yield _sse_stream_body_line(
-                                ev,
-                                "thinking",
-                                {"text": ev.get("text", ""), "is_complete": ev.get("is_complete", False)},
-                            )
-                        elif ev.get("event") == "usage":
-                            yield _sse_stream_body_line(ev, "usage", _flat_stream_event_body(ev))
-                        elif ev.get("event") == "auth_required":
-                            # ADR-0057: OAuth authorization required for MCP service
-                            try:
-                                # Extract auth data from event (keys are at top level, not in 'data')
-                                auth_data = {k: v for k, v in ev.items() if k != "event"}
-                                yield f"event: auth_required\ndata: {json.dumps(auth_data)}\n\n".encode("utf-8")
-                            except Exception:
-                                yield f"event: auth_required\ndata: {{}}\n\n".encode("utf-8")
-                        elif ev.get("event") == "token":
-                            tok = ev.get('data')
-                            if isinstance(tok, str):
-                                try:
-                                    assistant_buf_parts.append(tok)
-                                except Exception:
-                                    pass  # buffer append optional; stream continues
-                            try:
-                                yield _sse_line("token", _stream_event_body_with_agent_id(ev, {"t": tok}))
-                            except Exception:
-                                yield f"event: token\ndata: {tok}\n\n".encode("utf-8")
-                        elif ev.get("event") == "error":
-                            # Surface orchestrator/worker errors to the client (previously dropped, causing empty SSE body).
-                            try:
-                                err_payload = _stream_event_body_with_agent_id(
-                                    ev,
-                                    {
-                                        "error": ev.get("error")
-                                        or (ev.get("data") or {}).get("error")
-                                        or (ev.get("data") or {}).get("message")
-                                        or "unknown error"
-                                    },
-                                )
-                                yield _sse_line("error", err_payload)
-                            except Exception:
-                                yield _sse_line("error", {"error": "unknown error"})
-                            # Not a clean terminal — finally may cancel orphans.
-                        elif ev.get("event") == "suspended":
-                            # ADR-0127: handback / external wait — terminal for this
-                            # stream but the task must stay alive for resume.
-                            try:
-                                suspend_body = {
-                                    k: v
-                                    for k, v in ev.items()
-                                    if k not in {"event", "agent_id", "parent_agent_id"}
-                                }
-                                if task_ref["id"]:
-                                    suspend_body["task_id"] = task_ref["id"]
-                                yield _sse_stream_body_line(ev, "suspended", suspend_body)
-                            except Exception:
-                                yield b"event: suspended\ndata: {}\n\n"
-                            stream_clean_terminal = True
-                        elif ev.get("event") == "end":
-                            stream_clean_terminal = True
-                            # Include optional metadata on end
-                            try:
-                                payload = {k: v for k, v in ev.items() if k != "event"}
-                                if task_ref["id"]:
-                                    payload["task_id"] = task_ref["id"]
-                                yield f"event: end\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
-                            except Exception:
-                                yield b"event: end\n\n"
-                else:
-                    # No orchestrator - fall back to simple response
-                    resp = await stack.chat(msgs, context=chat_context)
-                    
-                    payload = {"content": resp.content, "done": True}
-                    yield f"event: message\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
-                    
-                    # Send end event to signal completion
-                    end_payload = {"task_id": getattr(request.state, "trace_id", None) if request else None}
-                    yield f"event: end\ndata: {json.dumps(end_payload)}\n\n".encode("utf-8")
-                    stream_clean_terminal = True
-                    
-            except Exception as e:
-                logger.error("Streaming failed", error=str(e), exc_info=True)
-                error_payload = {"error": str(e)}
-                yield f"event: error\ndata: {json.dumps(error_payload)}\n\n".encode("utf-8")
-            finally:
-                # ADR-0131: client disconnect / aborted or error stream → cancel.
-                # Do not cancel after clean end or ADR-0127 suspended (resume).
-                if task_ref.get("id") and not stream_clean_terminal:
-                    try:
-                        from motet.core.distributed.task_control import request_task_cancel
-
-                        _cancel_tenant = (
-                            get_principal_context(principal)[1] if principal else None
-                        )
-                        request_task_cancel(
-                            task_ref["id"],
-                            reason="client_disconnect",
-                            principal_id=getattr(principal, "id", None) if principal else None,
-                            source="sse_disconnect",
-                            tenant_id=_cancel_tenant,
-                        )
-                    except Exception as cancel_err:
-                        logger.warning(
-                            "chat_sse_disconnect_cancel_failed",
-                            task_id=task_ref.get("id"),
-                            error=str(cancel_err),
-                        )
-                # Restore config overrides
-                if _restore:
-                    try:
-                        _restore()
-                    except Exception as e:
-                        logger.debug("Config restore failed", error=str(e))
-        
         return StreamingResponse(
             event_stream(),
             media_type="text/event-stream",
@@ -814,17 +665,12 @@ async def chat(
         
     except HTTPException:
         raise
+    except PublicErrorException as e:
+        raise PublicHTTPException(e.error) from e
     except Exception as e:
-        msg = str(e)
-        if "Unknown agent:" in msg:
-            raise HTTPException(status_code=404, detail=msg)
-        if "Role not authorized for agent" in msg:
-            raise HTTPException(status_code=403, detail=msg)
-        if is_conversation_access_denied(e):
-            # Issue #139: cross-principal conversation_id must not succeed.
-            raise HTTPException(status_code=403, detail=ACCESS_DENIED_MESSAGE)
-        logger.error("Chat failed", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+        # A cross-principal conversation_id (issue #139) maps to 403 here too.
+        logger.error("Chat failed", error=str(e), error_type=type(e).__name__, exc_info=True)
+        raise PublicHTTPException(public_error_for(e, default=PublicErrorCode.TURN_FAILED)) from e
 
 
 @router.websocket("/ws")
@@ -832,214 +678,94 @@ async def ws_chat(ws: WebSocket):
     """
     WebSocket endpoint for real-time chat.
 
-    Provides bidirectional communication for chat completions with streaming support.
-    Supports the same features as the REST chat endpoint but via WebSocket protocol.
-
-    **Authentication:**
-    - Supports JWT (Bearer token in Authorization header)
-    - Supports service account tokens (sa_* prefix)
-    - Supports header-based auth in dev mode (X-Principal-Id, X-Tenant-Id)
-    - Legacy: API key in message payload (deprecated, use headers instead)
+    The same turns as ``POST /api/v1/chat``, over one socket: authenticated
+    the same way, from the handshake headers (``Authorization``: a JWT, an
+    ``sa_*`` service account token or the configured API key; ``X-Role``
+    selects one of the caller's own roles), with each request message the
+    REST request body.
 
     **Message Format:**
     ```json
     {
     "messages": [{"role": "user", "content": "Hello"}],
-    "stream": true,
-    "role": "assistant",
-    "conversation_id": "conv-123"
+    "conversation_id": "conv-123",
+    "agent_id": "core.default"
     }
     ```
+    Every field of the REST body applies (``agent_id``, ``conversation_id``,
+    ``surface_id``, ``context``, ``overrides``, artifact RAG options,
+    ``prefilled_tool_calls``, ``continue_after_budget``). The socket always
+    streams, so ``stream`` is ignored.
 
-    **Response Events:**
-    - `{"event": "step", "data": {...}}` - Reasoning step (optional top-level `agent_id`)
-    - `{"token": "..."}` - Streaming token (optional top-level `agent_id`)
-    - `{"event": "agent_turn_start",...}` - Agent turn lifecycle start (optional `agent_id`)
-    - `{"event": "agent_turn_complete",...}` - Agent turn lifecycle complete (optional `agent_id`)
-    - `{"event": "end"}` - Completion (optional `agent_id`)
-    - `{"content": "..."}` - Non-streaming response
-    - `{"error": "..."}` - Error message
-    - When streaming, messages may include **agent_id** (qualified id) on any of the above shapes
-    for turn/tool/reasoning/thinking events, same semantics as the HTTP SSE stream.
+    **Messages sent:**
+    Every message is ``{"event": <name>, "data": {...}}``: the same frames,
+    names and bodies as the SSE stream of ``POST /api/v1/chat``. A request
+    the REST route would refuse (an unknown agent, another principal's
+    conversation, an invalid body) is one ``error`` message and the socket
+    stays open. A socket that closes before a turn's ``end`` or
+    ``suspended`` cancels that turn.
 
     Args:
         ws: WebSocket connection
-
-    Raises:
-        WebSocketDisconnect: When client disconnects
     """
-    from ....core import MotetStack
-    from ....core.config import Config
-    from ....core.security import extract_principal, require_api_key
-    from ....core.security import RateLimiter
-    
+    from ....core.stack import MotetStack
+    from ....core.config import own_config
+    from ....core.security.ratelimit import RateLimiter
+
     await ws.accept()
-    
     try:
-        cfg = Config()
-        
-        # Extract principal from WebSocket headers
-        # WebSocket headers are accessed via ws.headers (case-insensitive dict-like)
-        # Create a Request-like object for extract_principal
-        class WebSocketRequest:
-            def __init__(self, ws_headers):
-                # Convert WebSocket headers to dict with get method
-                # extract_principal uses request.headers.get(), so headers must be a dict-like object
-                self.headers = {}
-                for key, value in ws_headers.items():
-                    # Store both original case and lowercase for compatibility
-                    self.headers[key] = value
-                    self.headers[key.lower()] = value
-        
-        # Get headers from WebSocket
-        ws_headers_dict = {}
-        for key, value in ws.headers.items():
-            ws_headers_dict[key] = value
-        
-        ws_request = WebSocketRequest(ws_headers_dict)
-        # Shim only provides .headers; cast for extract_principal (same header access path as HTTP).
-        principal = extract_principal(cfg, cast(Request, ws_request))
-        if principal:
-            apply_principal_to_config(cfg, principal)
-        
-        # If no principal and API key is configured, check for API key in headers
-        api_key = None
-        if not principal and cfg.api_key:
-            api_key = ws.headers.get("X-API-Key") or ws.headers.get("x-api-key")
-            if not api_key:
-                # Try Authorization header
-                auth_header = ws.headers.get("Authorization") or ws.headers.get("authorization", "")
-                if auth_header.startswith("Bearer "):
-                    # For API key in Bearer format, we'll check it in the message payload
-                    pass
-                else:
-                    api_key = auth_header
-            
-            if api_key and api_key != cfg.api_key:
-                await ws.send_json({"error": "invalid api key"})
-                await ws.close(code=4401)
-                return
-            if api_key:
-                require_api_key(cfg, api_key)
-        
-        # Rate limiting
-        rate_limiter = RateLimiter(
+        principal = await principal_for_connection(ws)
+    except HTTPException as e:
+        await _ws_send_frame(
+            ws, "error", public_error(PublicErrorCode.ACCESS_DENIED, message=str(e.detail)).sse_body()
+        )
+        await ws.close(code=4401 if e.status_code == 401 else 4403)
+        return
+
+    try:
+        cfg = own_config()
+        apply_principal_to_config(cfg, principal)
+        RateLimiter(
             backend=cfg.rate_limit_backend,
             redis_url=cfg.redis_url if cfg.rate_limit_backend == "redis" else None,
             limit_per_minute=cfg.rate_limit_per_minute,
-        )
-        rate_limiter.rate_limit(principal.id if principal else (api_key or "public"))
-        
-        # Initialize stack
+        ).check(principal.id)
         stack = MotetStack(cfg)
-        if principal:
-            attach_principal_to_stack(stack, principal)
-        
+        attach_principal_to_stack(stack, principal)
+        requested_role = ws.headers.get("X-Role")
+
         while True:
-            data = await ws.receive_json()
-            
-            # Legacy: Check API key in message payload (deprecated)
-            if cfg.api_key and data.get("api_key"):
-                if data.get("api_key") != cfg.api_key:
-                    await ws.send_json({"error": "invalid api key"})
-                    await ws.close(code=4401)
-                    return
-                rate_limiter.rate_limit(data.get("api_key") or "public")
-            
-            # Parse messages
-            messages = []
-            for m in data.get("messages", []):
-                msg = CoreMessage(**m)
-                # Ensure attachments are preserved in metadata if present in message payload but not in metadata
-                if "attachments" in m and m["attachments"]:
-                    if not msg.metadata:
-                        msg.metadata = {}
-                    msg.metadata["attachments"] = m["attachments"]
-                messages.append(msg)
-            
-            stream = bool(data.get("stream", True))
-            
-            # Set role on orchestrator for this websocket session
-            if getattr(stack, "orchestrator", None):
-                stack.orchestrator.set_role(data.get("role"))
-            
-            # Handle streaming mode
-            if getattr(stack, "orchestrator", None) and stream:
-                async for ev in stack.orchestrator.stream_events(stack, messages):
-                    ev_name = ev.get("event")
-                    if ev_name == "step":
-                        await _ws_send_with_agent(ws, ev, {"event": "step", "data": ev.get("data")})
-                    elif ev_name == "token":
-                        await _ws_send_with_agent(ws, ev, {"token": ev.get("data")})
-                    elif ev_name == "end":
-                        await _ws_send_with_agent(ws, ev, {"event": "end"})
-                    elif ev_name == "suspended":
-                        # ADR-0127 handback — terminal for this stream; no cancel here.
-                        suspend_payload = {
-                            k: v
-                            for k, v in ev.items()
-                            if k not in {"event", "agent_id", "parent_agent_id"}
-                        }
-                        await _ws_send_with_agent(
-                            ws,
-                            ev,
-                            {"event": "suspended", "data": suspend_payload},
-                        )
-                    elif ev_name == "plan":
-                        await _ws_send_with_agent(ws, ev, {"event": "plan", "names": ev.get("names", [])})
-                    elif ev_name in _ORCHESTRATOR_DATA_EVENTS:
-                        await _ws_send_orchestrator_event(ws, ev, ev["event"])
-                    elif ev_name in _ORCHESTRATOR_LIFECYCLE_EVENTS:
-                        await _ws_send_with_agent(
-                            ws,
-                            ev,
-                            {"event": ev_name, "data": _flat_stream_event_body(ev)},
-                        )
-                    elif ev_name == "thinking":
-                        await _ws_send_with_agent(
-                            ws,
-                            ev,
-                            {
-                                "event": "thinking",
-                                "data": {"text": ev.get("text", ""), "is_complete": ev.get("is_complete", False)},
-                            },
-                        )
-                    elif ev_name == "usage":
-                        await _ws_send_with_agent(
-                            ws,
-                            ev,
-                            {"event": "usage", "data": _flat_stream_event_body(ev)},
-                        )
-                    elif ev_name == "error":
-                        data_obj = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-                        await _ws_send_with_agent(
-                            ws,
-                            ev,
-                            {
-                                "event": "error",
-                                "error": ev.get("error")
-                                or data_obj.get("error")
-                                or data_obj.get("message")
-                                or "unknown error",
-                            },
-                        )
-            elif stream:
-                # Orchestrator is mandatory for streaming
-                await ws.send_json({"event": "error", "error": "orchestrator disabled"})
-            else:
-                # Non-streaming mode
-                resp = await stack.chat(messages)
-                await ws.send_json({"content": resp.content})
-                
+            try:
+                req = ChatRequest.model_validate(await ws.receive_json())
+                msgs, context = await _prepare_turn(req, principal, requested_role, cfg)
+            except ValidationError as e:
+                fields = ", ".join(".".join(str(part) for part in err["loc"]) for err in e.errors())
+                await _ws_send_frame(
+                    ws,
+                    "error",
+                    public_error(PublicErrorCode.INVALID_REQUEST, message=f"The request is not valid: {fields}.").sse_body(),
+                )
+                continue
+            except PublicErrorException as e:
+                await _ws_send_frame(ws, "error", e.error.sse_body())
+                continue
+
+            async with aclosing(
+                _turn_frames(stack, msgs, context, req.overrides, principal, source="ws")
+            ) as frames:
+                async for frame in frames:
+                    await _ws_send_frame(ws, *frame)
+
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected")
         return
     except Exception as e:
         logger.error("WebSocket chat error", error=str(e), exc_info=True)
         try:
-            await ws.send_json({"error": str(e)})
+            await _ws_send_frame(
+                ws, "error", public_error_for(e, default=PublicErrorCode.TURN_FAILED).sse_body()
+            )
             await ws.close(code=1011)  # Internal error
         except Exception:
             pass  # best-effort error send; client may be gone
         return
-

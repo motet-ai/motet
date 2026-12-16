@@ -1,446 +1,258 @@
 """
-Unit tests for service account token management.
+Motet - Service account token tests
 
-Tests service account creation, verification, revocation, and listing.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-30
+
+Description:
+    Creation, verification, revocation and listing of service account
+    tokens against an in-memory Redis (``MemoryRedis``) and the per-test
+    in-memory record. Pins that the token appears nowhere after creation:
+    the record, key names, the metadata ``id`` and listings carry the
+    reference (``sah_*``), and a reference never authenticates. The record
+    is the source: a lost Valkey loses no account and revives no revoked
+    one, and verification stays in Valkey once the copy is filled. An
+    account is ``deploy`` scope and 90 days unless asked otherwise, 365
+    days at most; a stored row without a scope is refused.
+
+Dependencies:
+    - tests.fixtures.memory_redis: in-memory Redis with TTLs and SCAN
+    - tests.fixtures.memory_catalog: the record (installed by the unit conftest)
+    - motet.core.security.service_accounts: the manager under test
+
+Usage:
+    pytest tests/unit/core/security/test_service_accounts.py -q
+
+Notes:
+    - The client decodes responses, like the runtime's sync client.
 """
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timedelta, timezone
+
 import pytest
-from datetime import datetime, timedelta
-from unittest.mock import Mock, MagicMock
+
+from tests.fixtures.memory_redis import MemoryRedis
 
 from motet.core.security.service_accounts import (
+    REF_PREFIX,
     ServiceAccountManager,
-    ServiceAccountToken
+    scope_allows,
+    token_ref,
 )
 
-
-@pytest.fixture
-def mock_redis():
-    """Create a mock Redis client."""
-    redis = Mock()
-    redis.hset = Mock()
-    redis.hgetall = Mock(return_value={})
-    redis.expire = Mock()
-    redis.sismember = Mock(return_value=False)
-    redis.sadd = Mock()
-    redis.delete = Mock()
-    redis.scan_iter = Mock(return_value=iter([]))
-    redis.exists = Mock(return_value=True)
-    redis.scan = Mock(return_value=(0, []))
-    redis.get = Mock(return_value=None)
-    redis.set = Mock()
-    return redis
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
-def sa_manager(mock_redis):
-    """Create a ServiceAccountManager with mock Redis."""
-    return ServiceAccountManager(mock_redis)
+def redis():
+    return MemoryRedis()
 
 
-@pytest.mark.unit
-def test_create_service_account(sa_manager, mock_redis):
-    """Test service account creation."""
-    token = sa_manager.create_service_account(
-        name="ci-pipeline",
-        tenant_id="acme-corp",
-        motet_id="production",
-        roles=["admin", "ci"],
-        created_by="alice@acme.com",
-        expires_days=365
+@pytest.fixture
+def sa(redis) -> ServiceAccountManager:
+    return ServiceAccountManager(redis)
+
+
+def _create(sa: ServiceAccountManager, name: str = "ci-pipeline", tenant: str = "acme-corp", **kwargs) -> str:
+    return sa.create_service_account(
+        name=name, tenant_id=tenant, project_id="production", roles=["admin", "ci"],
+        created_by="alice@acme.com", **kwargs,
     )
-    
-    # Verify token format
-    assert token.startswith("sa_")
-    assert "ci-pipeline" in token.lower()
-    
-    # Verify Redis operations
-    assert mock_redis.hset.called
-    assert mock_redis.expire.called
-    
-    # Get the stored data
-    call_args = mock_redis.hset.call_args
-    assert call_args is not None
-    
-    # hset can be called with (key, mapping=dict) or (key, name, value)
-    if len(call_args[0]) >= 2:
-        redis_key = call_args[0][0]
-        stored_data = call_args[0][1] if isinstance(call_args[0][1], dict) else call_args.kwargs.get("mapping", {})
-    else:
-        redis_key = call_args[0][0]
-        stored_data = call_args.kwargs.get("mapping", {})
-    
-    assert redis_key.endswith(redis_key.split("auth:service_account:", 1)[-1])
-    assert "auth:service_account:sa_" in redis_key
-    assert redis_key.startswith("acme-corp:auth:service_account:sa_")
-    mock_redis.set.assert_called()
-    locator_key, locator_tenant = mock_redis.set.call_args[0][:2]
-    assert locator_key == f"motet:auth:service_account:{token}"
-    assert locator_tenant == "acme-corp"
-    assert stored_data["name"] == "ci-pipeline"
-    assert stored_data["tenant_id"] == "acme-corp"
-    assert stored_data["motet_id"] == "production"
-    assert "admin" in stored_data["roles"] or '"admin"' in stored_data["roles"]
 
 
-@pytest.mark.unit
-def test_create_service_account_validation(sa_manager):
-    """Test service account creation validation."""
-    with pytest.raises(ValueError, match="name cannot be empty"):
-        sa_manager.create_service_account(
-            name="",
-            tenant_id="acme-corp",
-            motet_id="production",
-            roles=["admin"],
-            created_by="alice@acme.com"
-        )
-    
-    with pytest.raises(ValueError, match="Tenant ID cannot be empty"):
-        sa_manager.create_service_account(
-            name="ci-pipeline",
-            tenant_id="",
-            motet_id="production",
-            roles=["admin"],
-            created_by="alice@acme.com"
-        )
-
-    with pytest.raises(ValueError, match="Motet ID cannot be empty"):
-        sa_manager.create_service_account(
-            name="ci-pipeline",
-            tenant_id="acme-corp",
-            motet_id="",
-            roles=["admin"],
-            created_by="alice@acme.com"
-        )
+def _everything(redis) -> str:
+    """Every key name, hash field, string and set member in the store, as one string."""
+    parts = []
+    for key in redis.scan_iter("*"):
+        parts.append(key)
+        kind = redis.type(key)
+        if kind == "hash":
+            parts += [f"{k}={v}" for k, v in redis.hgetall(key).items()]
+        elif kind == "string":
+            parts.append(redis.get(key) or "")
+        elif kind == "set":
+            parts += list(redis.smembers(key))
+    return "\n".join(parts)
 
 
-@pytest.mark.unit
-def test_verify_service_account_valid(sa_manager, mock_redis):
-    """Test service account verification with valid token."""
-    import json
-    
-    now = datetime.utcnow()
-    expires_at = now + timedelta(days=365)
-    
-    # Setup mock Redis to return token data
-    mock_redis.hgetall.return_value = {
-        "id": "sa_20251122_abc123_ci-pipeline",
-        "name": "ci-pipeline",
-        "principal_id": "service-account:ci-pipeline",
-        "tenant_id": "acme-corp",
-        "motet_id": "production",
-        "roles": json.dumps(["admin", "ci"]),
-        "created_at": now.isoformat(),
-        "expires_at": expires_at.isoformat(),
-        "created_by": "alice@acme.com",
-        "last_used_at": None
-    }
-    mock_redis.get.return_value = "acme-corp"
-    
-    token_meta = sa_manager.verify_service_account("sa_20251122_abc123_ci-pipeline")
-    
-    assert token_meta is not None
-    assert token_meta.name == "ci-pipeline"
-    assert token_meta.tenant_id == "acme-corp"
-    assert "admin" in token_meta.roles
-    assert "ci" in token_meta.roles
-    
-    # Verify last_used_at was updated
-    assert mock_redis.hset.called
-    last_call = mock_redis.hset.call_args
-    assert "last_used_at" in last_call[0][1]
+def _everything_stored(redis, record) -> str:
+    """Everything in Valkey and in the record, as one string."""
+    rows = [json.dumps({"ref": r.ref, "tenant": r.tenant_id, "fields": r.fields}) for r in record.rows.values()]
+    return _everything(redis) + "\n" + "\n".join(rows)
 
 
-@pytest.mark.unit
-def test_verify_service_account_force_thinking(sa_manager, mock_redis):
-    """force_thinking bool/effort round-trip from Redis string storage."""
-    import json
-
-    now = datetime.utcnow()
-    expires_at = now + timedelta(days=365)
-
-    mock_redis.hgetall.return_value = {
-        "id": "sa_20260729_abc123_cursor",
-        "name": "cursor",
-        "principal_id": "service-account:cursor",
-        "tenant_id": "default",
-        "motet_id": "default",
-        "roles": json.dumps(["member"]),
-        "created_at": now.isoformat(),
-        "expires_at": expires_at.isoformat(),
-        "created_by": "alice@acme.com",
-        "last_used_at": None,
-        "facade_mode": "agent",
-        "allowed_models": json.dumps(["deepseek/*"]),
-        "force_thinking": "True",
-        "force_thinking_effort": "high",
-        "agent_id": "cursor.backend",
-    }
-    mock_redis.get.return_value = "default"
-
-    token_meta = sa_manager.verify_service_account("sa_20260729_abc123_cursor")
-
-    assert token_meta is not None
-    assert token_meta.force_thinking is True
-    assert token_meta.force_thinking_effort == "high"
-    assert token_meta.agent_id == "cursor.backend"
-    assert token_meta.facade_mode == "agent"
+def test_create_stores_the_reference_and_never_the_token(sa, redis, memory_service_account_record) -> None:
+    token = _create(sa, facade_mode="passthrough", allowed_models=["openai/gpt-4o-mini"])
+    assert token.startswith("sa_") and "ci-pipeline" in token
+    ref = token_ref(token)
+    assert ref.startswith(REF_PREFIX) and len(ref) == len(REF_PREFIX) + 32
+    row = memory_service_account_record.rows[ref]
+    assert row.tenant_id == "acme-corp" and row.project_id == "production" and row.fields["id"] == ref
+    assert "last_used_at" not in row.fields
+    assert not redis.exists(f"motet:auth:service_account_row:{ref}")  # the copy fills on first read
+    assert sa.verify_service_account(token) is not None
+    assert redis.hget(f"motet:auth:service_account_row:{ref}", "id") == ref
+    assert redis.get(f"motet:auth:service_account:{ref}") == "acme-corp"
+    assert 0 < redis.ttl(f"motet:auth:service_account_row:{ref}") <= 3600  # the backstop
+    assert token not in _everything_stored(redis, memory_service_account_record)
 
 
-@pytest.mark.unit
-def test_verify_service_account_expired(sa_manager, mock_redis):
-    """Test service account verification with expired token."""
-    import json
-    
-    now = datetime.utcnow()
-    expires_at = now - timedelta(days=1)  # Expired yesterday
-    
-    mock_redis.hgetall.return_value = {
-        "id": "sa_20251122_abc123_ci-pipeline",
-        "name": "ci-pipeline",
-        "principal_id": "service-account:ci-pipeline",
-        "tenant_id": "acme-corp",
-        "motet_id": "production",
-        "roles": json.dumps(["admin"]),
-        "created_at": (now - timedelta(days=366)).isoformat(),
-        "expires_at": expires_at.isoformat(),
-        "created_by": "alice@acme.com"
-    }
-    mock_redis.get.return_value = "acme-corp"
-    
-    token_meta = sa_manager.verify_service_account("sa_20251122_abc123_ci-pipeline")
-    
-    assert token_meta is None
+def test_create_validation(sa) -> None:
+    for kwargs in ({"name": ""}, {"name": "  "}, {"tenant": ""}):
+        with pytest.raises(ValueError):
+            _create(sa, **kwargs)
+    with pytest.raises(ValueError):
+        sa.create_service_account(name="x", tenant_id="t", project_id="", roles=[], created_by="a")
 
 
-@pytest.mark.unit
-def test_verify_service_account_revoked(sa_manager, mock_redis):
-    """Test service account verification with revoked token."""
-    mock_redis.sismember.return_value = True  # Token is revoked
-    
-    token_meta = sa_manager.verify_service_account("sa_20251122_abc123_ci-pipeline")
-    
-    assert token_meta is None
+def test_verify_authenticates_the_token_and_reports_the_reference(sa, redis, memory_service_account_record) -> None:
+    token = _create(sa, force_thinking=True, force_thinking_effort="high", agent_id="cursor.backend")
+    meta = sa.verify_service_account(token)
+    assert meta is not None
+    assert meta.id == token_ref(token)
+    assert meta.tenant_id == "acme-corp" and meta.roles == ["admin", "ci"]
+    assert meta.force_thinking is True and meta.force_thinking_effort == "high" and meta.agent_id == "cursor.backend"
+    assert meta.last_used_at is not None
+    assert redis.get(f"motet:auth:service_account_used:{meta.id}")  # Valkey only
+    reads = memory_service_account_record.calls["get"]
+    assert sa.verify_service_account(token) is not None
+    assert memory_service_account_record.calls["get"] == reads  # the second verify stays in Valkey
 
 
-@pytest.mark.unit
-def test_verify_service_account_not_found(sa_manager, mock_redis):
-    """Test service account verification with non-existent token."""
-    mock_redis.hgetall.return_value = {}  # Token not found
-    
-    token_meta = sa_manager.verify_service_account("sa_20251122_abc123_ci-pipeline")
-    
-    assert token_meta is None
+def test_a_reference_never_authenticates(sa) -> None:
+    token = _create(sa)
+    ref = token_ref(token)
+    assert sa.verify_service_account(ref) is None
+    assert sa.verify_service_account("sa_not_a_token") is None
+    assert sa.verify_service_account("") is None
+    assert sa.verify_service_account("jwt.like.token") is None
+    # Management may read by reference, and that does not count as a use.
+    meta = sa.get_service_account(ref)
+    assert meta is not None and meta.id == ref and meta.last_used_at is None
 
 
-@pytest.mark.unit
-def test_verify_service_account_invalid_format(sa_manager):
-    """Test service account verification with invalid token format."""
-    token_meta = sa_manager.verify_service_account("invalid-token")
-    
-    assert token_meta is None
+def test_expired_token_is_refused(sa, redis, memory_service_account_record) -> None:
+    import dataclasses
+
+    token = _create(sa)
+    ref = token_ref(token)
+    past = datetime.now(timezone.utc) - timedelta(days=1)
+    memory_service_account_record.rows[ref] = dataclasses.replace(memory_service_account_record.rows[ref], expires_at=past)
+    assert sa.verify_service_account(token) is None
+    assert sa.get_service_account(ref) is None
+    # A cached copy past its expiry is refused too.
+    fresh = _create(sa, name="fresh")
+    assert sa.verify_service_account(fresh) is not None
+    redis.hset(f"motet:auth:service_account_row:{token_ref(fresh)}", "expires_at",
+               (datetime.utcnow() - timedelta(days=1)).isoformat())
+    assert sa.verify_service_account(fresh) is None
 
 
-@pytest.mark.unit
-def test_revoke_service_account(sa_manager, mock_redis):
-    """Test service account revocation."""
-    import json
-    
-    now = datetime.utcnow()
-    expires_at = now + timedelta(days=365)
-    
-    # Setup mock to return valid token first
-    mock_redis.hgetall.return_value = {
-        "id": "sa_20251122_abc123_ci-pipeline",
-        "name": "ci-pipeline",
-        "principal_id": "service-account:ci-pipeline",
-        "tenant_id": "acme-corp",
-        "motet_id": "production",
-        "roles": json.dumps(["admin"]),
-        "created_at": now.isoformat(),
-        "expires_at": expires_at.isoformat(),
-        "created_by": "alice@acme.com"
-    }
-    mock_redis.get.return_value = "acme-corp"
-    
-    result = sa_manager.revoke_service_account("sa_20251122_abc123_ci-pipeline")
-    
-    assert result is True
-    assert mock_redis.sadd.called  # Added to revocation list
-    assert mock_redis.delete.called  # Deleted from storage
+def test_an_unknown_token_is_answered_from_valkey_after_its_first_lookup(sa, redis, memory_service_account_record) -> None:
+    unknown = "sa_20261003_nothing_here"
+    assert sa.verify_service_account(unknown) is None
+    reads = memory_service_account_record.calls["get"]
+    assert sa.verify_service_account(unknown) is None
+    assert memory_service_account_record.calls["get"] == reads
+    assert redis.get(f"motet:auth:service_account:{token_ref(unknown)}") == "-"
 
 
-@pytest.mark.unit
-def test_revoke_service_account_not_found(sa_manager, mock_redis):
-    """Test revocation of non-existent service account."""
-    mock_redis.hgetall.return_value = {}  # Token not found
-    
-    result = sa_manager.revoke_service_account("sa_20251122_abc123_ci-pipeline")
-    
-    assert result is False
+def test_revoke_by_reference_or_token(sa, redis, memory_service_account_record) -> None:
+    first, second = _create(sa, name="one"), _create(sa, name="two")
+    assert sa.verify_service_account(first) is not None  # cached
+    assert sa.revoke_service_account(token_ref(first)) is True
+    assert sa.verify_service_account(first) is None
+    assert sa.revoke_service_account(second) is True
+    assert sa.verify_service_account(second) is None
+    assert memory_service_account_record.rows[token_ref(first)].revoked_at is not None
+    assert memory_service_account_record.rows[token_ref(second)].revoked_at is not None
+    assert sa.revoke_service_account(token_ref(first)) is False
+    assert sa.revoke_service_account("sah_" + "0" * 32) is False
+    assert first not in _everything_stored(redis, memory_service_account_record)
+    assert second not in _everything_stored(redis, memory_service_account_record)
 
 
-@pytest.mark.unit
-def test_list_service_accounts(sa_manager, mock_redis):
-    """Test listing service accounts."""
-    import json
-    
-    now = datetime.utcnow()
-    expires_at = now + timedelta(days=365)
-    
-    # Setup mock to return token keys
-    _sa_keys = [
-        "acme-corp:auth:service_account:sa_20251122_abc123_ci-pipeline",
-        "acme-corp:auth:service_account:sa_20251122_def456_deploy",
-    ]
-    mock_redis.scan_iter.side_effect = lambda match=None: iter(_sa_keys)
-    
-    # Setup mock to return token data
-    def hgetall_side_effect(key):
-        if "ci-pipeline" in key:
-            return {
-                "id": "sa_20251122_abc123_ci-pipeline",
-                "name": "ci-pipeline",
-                "principal_id": "service-account:ci-pipeline",
-                "tenant_id": "acme-corp",
-                "motet_id": "production",
-                "roles": json.dumps(["admin"]),
-                "created_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
-                "created_by": "alice@acme.com"
-            }
-        elif "deploy" in key:
-            return {
-                "id": "sa_20251122_def456_deploy",
-                "name": "deploy",
-                "principal_id": "service-account:deploy",
-                "tenant_id": "acme-corp",
-                "motet_id": "production",
-                "roles": json.dumps(["deploy"]),
-                "created_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
-                "created_by": "bob@acme.com"
-            }
-        return {}
-    
-    mock_redis.hgetall.side_effect = hgetall_side_effect
-    
-    accounts = sa_manager.list_service_accounts()
-    
-    assert len(accounts) == 2
-    assert any(acc.name == "ci-pipeline" for acc in accounts)
-    assert any(acc.name == "deploy" for acc in accounts)
+def test_a_revocation_survives_the_loss_of_valkey(sa, redis) -> None:
+    token = _create(sa)
+    assert sa.verify_service_account(token) is not None
+    assert sa.revoke_service_account(token) is True
+    redis._data.clear()
+    redis._expires.clear()
+    assert sa.verify_service_account(token) is None
 
 
-@pytest.mark.unit
-def test_list_service_accounts_filtered_by_tenant(sa_manager, mock_redis):
-    """Test listing service accounts filtered by tenant."""
-    import json
-    
-    now = datetime.utcnow()
-    expires_at = now + timedelta(days=365)
-    
-    _sa_keys = [
-        "acme-corp:auth:service_account:sa_20251122_abc123_ci-pipeline",
-        "acme-corp:auth:service_account:sa_20251122_def456_deploy",
-    ]
-    mock_redis.scan_iter.side_effect = lambda match=None: iter(_sa_keys)
-    
-    def hgetall_side_effect(key):
-        if "ci-pipeline" in key:
-            return {
-                "id": "sa_20251122_abc123_ci-pipeline",
-                "name": "ci-pipeline",
-                "principal_id": "service-account:ci-pipeline",
-                "tenant_id": "acme-corp",
-                "motet_id": "production",
-                "roles": json.dumps(["admin"]),
-                "created_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
-                "created_by": "alice@acme.com"
-            }
-        elif "deploy" in key:
-            return {
-                "id": "sa_20251122_def456_deploy",
-                "name": "deploy",
-                "principal_id": "service-account:deploy",
-                "tenant_id": "other-tenant",
-                "motet_id": "sandbox",
-                "roles": json.dumps(["deploy"]),
-                "created_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
-                "created_by": "bob@other.com"
-            }
-        return {}
-    
-    mock_redis.hgetall.side_effect = hgetall_side_effect
-    
-    accounts = sa_manager.list_service_accounts(tenant_id="acme-corp")
-    
-    assert len(accounts) == 1
-    assert accounts[0].name == "ci-pipeline"
-    assert accounts[0].tenant_id == "acme-corp"
+def test_every_account_is_still_verifiable_after_the_loss_of_valkey(sa, redis) -> None:
+    tokens = [_create(sa, name=f"n{i}", tenant=t) for i, t in enumerate(("acme-corp", "acme-corp", "globex"))]
+    for token in tokens:
+        assert sa.verify_service_account(token) is not None
+    redis._data.clear()
+    redis._expires.clear()
+    for token in tokens:
+        assert sa.verify_service_account(token) is not None
 
 
-@pytest.mark.unit
-def test_list_service_accounts_filtered_by_motet(sa_manager, mock_redis):
-    """Test listing service accounts filtered by motet."""
-    import json
-    
-    now = datetime.utcnow()
-    expires_at = now + timedelta(days=365)
-    
-    _sa_keys = [
-        "acme-corp:auth:service_account:sa_20251122_abc123_ci-pipeline",
-        "acme-corp:auth:service_account:sa_20251122_def456_deploy",
-    ]
-    mock_redis.scan_iter.side_effect = lambda match=None: iter(_sa_keys)
-    
-    def hgetall_side_effect(key):
-        if "ci-pipeline" in key:
-            return {
-                "id": "sa_20251122_abc123_ci-pipeline",
-                "name": "ci-pipeline",
-                "principal_id": "service-account:ci-pipeline",
-                "tenant_id": "acme-corp",
-                "motet_id": "production",
-                "roles": json.dumps(["admin"]),
-                "created_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
-                "created_by": "alice@acme.com"
-            }
-        elif "deploy" in key:
-            return {
-                "id": "sa_20251122_def456_deploy",
-                "name": "deploy",
-                "principal_id": "service-account:deploy",
-                "tenant_id": "acme-corp",
-                "motet_id": "staging",
-                "roles": json.dumps(["deploy"]),
-                "created_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
-                "created_by": "bob@acme.com"
-            }
-        return {}
-    
-    mock_redis.hgetall.side_effect = hgetall_side_effect
-    
-    accounts = sa_manager.list_service_accounts(motet_id="production")
-    
-    assert len(accounts) == 1
-    assert accounts[0].name == "ci-pipeline"
-    assert accounts[0].motet_id == "production"
+def test_a_token_from_another_tenant_is_refused_when_a_tenant_is_named(sa) -> None:
+    token = _create(sa, tenant="globex")
+    assert sa.verify_service_account(token, tenant_id="acme-corp") is None
+    assert sa.verify_service_account(token, tenant_id="globex") is not None
+    assert sa.verify_service_account(token, tenant_id="acme-corp") is None  # from the cached copy too
 
 
-@pytest.mark.unit
-def test_list_service_accounts_ignores_leftover_imf_keys(sa_manager, mock_redis):
-    """Leftover imf: keys must not appear as live tokens."""
-    mock_redis.scan_iter.side_effect = lambda match=None: iter(
-        ["imf:auth:service_account:sa_20251122_abc123_ci-pipeline"]
-    )
-    mock_redis.hgetall.return_value = {}
+def test_list_returns_references_filtered_by_tenant_and_project(sa, redis) -> None:
+    a = _create(sa, name="a", tenant="acme-corp")
+    b = _create(sa, name="b", tenant="acme-corp")
+    c = _create(sa, name="c", tenant="globex")
+    assert sa.verify_service_account(a) is not None
+    assert {m.id for m in sa.list_service_accounts()} == {token_ref(a), token_ref(b), token_ref(c)}
+    assert {m.id for m in sa.list_service_accounts(tenant_id="acme-corp")} == {token_ref(a), token_ref(b)}
+    assert sa.list_service_accounts(tenant_id="acme-corp", project_id="staging") == []
+    used = {m.id: m.last_used_at for m in sa.list_service_accounts()}
+    assert used[token_ref(a)] is not None and used[token_ref(b)] is None
+    listed = json.dumps([m.model_dump(mode="json") for m in sa.list_service_accounts()])
+    for token in (a, b, c):
+        assert token not in listed
 
-    assert sa_manager.list_service_accounts() == []
+
+def test_revoked_accounts_are_not_listed(sa) -> None:
+    keep, drop = _create(sa, name="keep"), _create(sa, name="drop")
+    assert sa.revoke_service_account(drop) is True
+    assert {m.id for m in sa.list_service_accounts()} == {token_ref(keep)}
+
+
+def test_an_account_is_deploy_scope_and_90_days_unless_asked(sa) -> None:
+    meta = sa.verify_service_account(_create(sa))
+    assert meta.scope == "deploy"
+    assert timedelta(days=89, hours=23) < meta.expires_at - meta.created_at <= timedelta(days=90)
+    longest = sa.verify_service_account(_create(sa, name="api", scope="api", expires_days=365))
+    assert longest.scope == "api" and longest.expires_at - longest.created_at == timedelta(days=365)
+
+
+@pytest.mark.parametrize("kwargs", [{"scope": "admin"}, {"scope": ""}, {"expires_days": 366}, {"expires_days": 0}])
+def test_an_unknown_scope_or_a_lifetime_past_365_days_is_refused(sa, kwargs) -> None:
+    with pytest.raises(ValueError):
+        _create(sa, **kwargs)
+
+
+def test_a_stored_account_without_a_scope_is_refused(sa, redis, memory_service_account_record) -> None:
+    token = _create(sa)
+    row = memory_service_account_record.rows[token_ref(token)]
+    row.fields.pop("scope")
+    assert sa.verify_service_account(token) is None
+
+
+@pytest.mark.parametrize("scope, path, allowed", [
+    ("deploy", "/api/v1/deploy", True), ("deploy", "/api/v1/deploy/", True),
+    ("deploy", "/api/v1/deploy/acme.tools/install", True), ("deploy", "/api/v1/identity/me", True),
+    ("deploy", "/api/v1/deployx", False), ("deploy", "/api/v1/chat", False), ("deploy", "/v1/chat/completions", False),
+    ("deploy", "/api/v1/identity/organizations", False),
+    ("api", "/api/v1/chat", True), ("unknown", "/api/v1/deploy", False),
+])
+def test_scope_allows(scope, path, allowed) -> None:
+    assert scope_allows(scope, path) is allowed
 

@@ -5,10 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-03
+Last Modified: 2026-10-29
 
 Description:
     Task/command stream helper mixin for DistributedCommand (issue #158).
+    ``_apply_stream_config`` is the one rule for the stream a command
+    declared ``streaming_enabled`` writes to: the runtime decorator's
+    commands and a bundle command's stand-ins (``hosted_proxies``) both
+    apply it. A stream it names that is not a task response stream is
+    ``{tenant}:stream:…`` (``tenant_keys.task_stream_key``).
 
 Usage:
     Mixed into DistributedCommand; not used standalone.
@@ -17,7 +22,7 @@ Usage:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Optional
 
 import structlog
 
@@ -45,17 +50,51 @@ class DistributedCommandStreamingMixin:
         Get the Redis stream key for this command.
         
         Commands can override this to customize the stream key pattern.
-        Default pattern: {command_type}_stream:{task_id}:events
+        Default pattern: {tenant}:stream:{command_type}_stream:{task_id}:events
         
         Returns:
             str: Redis stream key
         """
         if self.stream_key:
             return self.stream_key
-        
-        command_type = self.get_command_type()
-        return f"{command_type}_stream:{self.distributed_context.task_id}:events"
 
+        from motet.core.distributed.tenant_keys import task_stream_key
+
+        command_type = self.get_command_type()
+        return task_stream_key(self.distributed_context.tenant_id,
+                               f"{command_type}_stream:{self.distributed_context.task_id}:events")
+
+
+    def _apply_stream_config(self, *, streaming_enabled: bool, stream_key: Optional[str]) -> None:
+        """Turn on streaming for a command declared ``streaming_enabled``, on the stream it names.
+
+        In priority order: ``data.stream_key``, then the declared
+        ``stream_key`` (``"auto"`` is the command's own stream; a
+        ``{task_id}`` placeholder is filled in), then the task's unified
+        stream. Every one is under the command's tenant, a named one under
+        ``{tenant}:stream:`` (``task_stream_key``). A command not declared streaming is left as
+        it is.
+        """
+        if not streaming_enabled:
+            return
+        from motet.core.distributed.tenant_keys import task_stream_key
+
+        tenant_id = self.distributed_context.tenant_id
+        data = getattr(self, "data", None)
+        from_data = data.get("stream_key") if isinstance(data, dict) else getattr(data, "stream_key", None)
+        if from_data:
+            self._enable_streaming(stream_key=task_stream_key(tenant_id, from_data))
+        elif stream_key == "auto":
+            self._enable_streaming()  # {tenant}:stream:{command_type}_stream:{task_id}:events
+        elif stream_key:
+            task_id = self.distributed_context.task_id
+            declared = stream_key.replace("{task_id}", task_id) if task_id else stream_key
+            self._enable_streaming(stream_key=task_stream_key(tenant_id, declared))
+        else:
+            from motet.core.distributed.tenant_keys import task_response_stream
+
+            self._enable_streaming(stream_key=task_response_stream(self.distributed_context.tenant_id,
+                                                                   self.distributed_context.task_id))
 
     def _enable_streaming(self, stream_key: Optional[str] = None, ttl_seconds: int = 3600):
         """
@@ -77,255 +116,6 @@ class DistributedCommandStreamingMixin:
             command_id=self.command_id,
             command_type=self.get_command_type(),
             stream_key=self.stream_key,
-        )
-
-
-    def _stream_event(self, redis_client, event_type: str, **data):
-        """
-        Write an event to the Redis stream (if streaming is enabled).
-        
-        This is a sync method that should be called from within _do_execute (worker context).
-        
-        Args:
-            redis_client: Synchronous Redis client instance
-            event_type: Type of event (e.g., "token", "turn", "progress", "end", "error")
-            **data: Additional event data to include in the stream
-        """
-        if not self._stream_enabled:
-            return
-        
-        import time
-        event_data = {
-            "event": event_type,
-            "timestamp": str(time.time()),
-            "command_id": self.command_id,
-            "command_type": self.get_command_type(),
-            **data
-        }
-        
-        try:
-            redis_client.xadd(self.stream_key, event_data)
-            self._stream_event_counter += 1  # Track events for metadata (ADR-0029)
-            logger.debug(
-                "command_stream_event_sent",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                event_type=event_type,
-                stream_key=self.stream_key,
-            )
-        except Exception as e:
-            logger.warning(
-                "command_stream_event_failed",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                event_type=event_type,
-                stream_key=self.stream_key,
-                error=str(e),
-                exc_info=True,
-            )
-
-
-    def _reset_stream(self, redis_client):
-        """
-        Reset (delete) the Redis stream (clears all existing data).
-        
-        WARNING: This deletes the stream and all existing events. Only use for
-        command-specific streams, not unified task streams.
-        
-        Call this at the start of _do_execute for streaming commands that need
-        a fresh stream.
-        
-        Args:
-            redis_client: Synchronous Redis client instance
-        """
-        if not self._stream_enabled:
-            return
-        
-        try:
-            redis_client.delete(self.stream_key)
-            logger.debug(
-                "command_stream_reset",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                stream_key=self.stream_key,
-            )
-        except Exception as e:
-            logger.warning(
-                "command_stream_reset_failed",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                stream_key=self.stream_key,
-                error=str(e),
-                exc_info=True,
-            )
-
-
-    def _finalize_stream(self, redis_client, ttl_seconds: int = 3600):
-        """
-        Finalize the Redis stream (set expiration).
-        
-        Call this at the end of _do_execute for streaming commands.
-        
-        Args:
-            redis_client: Synchronous Redis client instance
-            ttl_seconds: Time-to-live in seconds (default: 1 hour)
-        """
-        if not self._stream_enabled:
-            return
-        
-        try:
-            redis_client.expire(self.stream_key, ttl_seconds)
-            logger.debug(
-                "command_stream_ttl_set",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                stream_key=self.stream_key,
-                ttl_seconds=ttl_seconds,
-            )
-        except Exception as e:
-            logger.warning(
-                "command_stream_ttl_set_failed",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                stream_key=self.stream_key,
-                ttl_seconds=ttl_seconds,
-                error=str(e),
-                exc_info=True,
-            )
-
-
-    def _cleanup_stream(self, redis_client):
-        """
-        Clean up the Redis stream (delete immediately).
-        
-        Call this in error handling or cleanup code.
-        
-        Args:
-            redis_client: Synchronous Redis client instance
-        """
-        if not self._stream_enabled:
-            return
-        
-        try:
-            redis_client.delete(self.stream_key)
-            logger.debug(
-                "command_stream_cleanup",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                stream_key=self.stream_key,
-            )
-        except Exception as e:
-            logger.warning(
-                "command_stream_cleanup_failed",
-                command_id=self.command_id,
-                command_type=self.get_command_type(),
-                stream_key=self.stream_key,
-                error=str(e),
-                exc_info=True,
-            )
-
-
-    def _forward_stream_events(self, redis_client, source_stream_key: str, event_mapping: Optional[Dict[str, str]] = None):
-        """
-        Forward events from another stream to this command's stream.
-        
-        Useful for composing commands that delegate to other streaming commands.
-        This is a blocking operation that reads until the source stream ends.
-        
-        Args:
-            redis_client: Synchronous Redis client instance
-            source_stream_key: The stream key to read events from
-            event_mapping: Optional mapping of source event types to target event types
-                         Example: {"token": "sub_token", "end": "sub_complete"}
-        """
-        if not self._stream_enabled:
-            return
-        
-        event_mapping = event_mapping or {}
-        last_id = "0"
-        stream_ended = False
-        
-        logger.debug(
-            "command_stream_forwarding_started",
-            command_id=self.command_id,
-            command_type=self.get_command_type(),
-            source_stream_key=source_stream_key,
-            destination_stream_key=self.stream_key,
-        )
-        
-        while not stream_ended:
-            try:
-                # Read from source stream with timeout
-                streams = redis_client.xread({source_stream_key: last_id}, count=10, block=1000)
-                
-                if not streams:
-                    continue
-                
-                for stream_name, messages in streams:
-                    for message_id, fields in messages:
-                        last_id = message_id
-                        
-                        # Extract event type
-                        event = fields.get('event', b'').decode('utf-8') if isinstance(fields.get('event'), bytes) else fields.get('event', '')
-                        
-                        # Map event type if needed
-                        mapped_event = event_mapping.get(event, event)
-                        
-                        # Skip events mapped to None (allows filtering out specific events)
-                        if mapped_event is None:
-                            logger.debug(
-                                "command_stream_forwarding_skipped",
-                                command_id=self.command_id,
-                                command_type=self.get_command_type(),
-                                event=event,
-                                source_stream_key=source_stream_key,
-                                destination_stream_key=self.stream_key,
-                            )
-                            # Still stop if we hit end or error, even if skipped
-                            if event in ["end", "error"]:
-                                stream_ended = True
-                                break
-                            continue
-                        
-                        # Forward the event
-                        forward_data = {}
-                        for k, v in fields.items():
-                            if k == 'event':
-                                continue  # Skip event field, we'll use mapped_event
-                            
-                            # Decode bytes
-                            key = k.decode('utf-8') if isinstance(k, bytes) else k
-                            value = v.decode('utf-8') if isinstance(v, bytes) else v
-                            forward_data[key] = value
-                        
-                        self._stream_event(redis_client, mapped_event, **forward_data)
-                        
-                        # Stop if we hit end or error
-                        if event in ["end", "error"]:
-                            stream_ended = True
-                            break
-                    
-                    if stream_ended:
-                        break
-                        
-            except Exception as e:
-                logger.warning(
-                    "command_stream_forwarding_failed",
-                    command_id=self.command_id,
-                    command_type=self.get_command_type(),
-                    source_stream_key=source_stream_key,
-                    destination_stream_key=self.stream_key,
-                    error=str(e),
-                    exc_info=True,
-                )
-                break
-        
-        logger.debug(
-            "command_stream_forwarding_finished",
-            command_id=self.command_id,
-            command_type=self.get_command_type(),
-            source_stream_key=source_stream_key,
-            destination_stream_key=self.stream_key,
         )
 
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-06
 
 Description:
     Shared helpers for formatting tool results into small, human-readable previews
@@ -15,9 +15,24 @@ Description:
     - ToolInvocation.preview_observation (UI/debugging)
     - Provider-specific tool transcript rendering fallbacks (optional future use)
 
+    ``TOOL_OUTCOME_KEY`` names the outcome ``core.tool_execution`` decides
+    for one call (``{"status": ..., "code"?: ...}``): on its result, and on
+    its error details when it raises. The agent loop records that outcome
+    on its tool result entry; ``FAILED_TOOL_STATUSES`` are the statuses of
+    a failed call, whose history row shows a fixed failure message, never
+    the result's text.
+
     ``extract_text_from_mcp_result`` is the shared MCP unwrap used by:
     - Agentic-loop observation formatting
+    - ``core.artifact_read`` of a stored tool result
     - ``core.transform`` ``mcp_text`` (workflow authoring)
+
+    ``result_view`` builds the bounded stand-in ``core.tool_execution``
+    carries for a result too large to cross the queue, and the view's
+    record (``total_chars``, ``head_chars``, ``tail_chars``,
+    ``artifact_id``). The command puts the record beside the result under
+    ``RESULT_VIEW_KEY``; ``view_record`` reads it back from a response and
+    ``tool_result_payload`` gives a response's tool payload.
 
     Key safety goals:
     - Never echo large base64/binary payloads in previews
@@ -26,6 +41,7 @@ Description:
 
 Dependencies:
     - json: Safe serialization for dict/list results
+    - structlog: a warning when a view leaves out part of a kept field
     - typing: Type hints
 
 Usage:
@@ -35,7 +51,7 @@ Usage:
     )
 
     preview = format_tool_result_preview(
-        tool_name="oauth_download_url_with_token",
+        tool_name="mcp.files.download_file",
         result={"status": 200, "content_type": "text/vtt", "bytes": 1234, "text": "..."},
         max_chars=200,
     )
@@ -55,7 +71,12 @@ Notes:
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+import sys
+from typing import Any, Dict, Optional, Tuple
+
+import structlog
+
+logger = structlog.get_logger(__name__)
 
 
 def _cap_chars(text: str, max_chars: int) -> str:
@@ -72,7 +93,9 @@ def _extract_text_from_mcp_content(result: Dict[str, Any]) -> Optional[str]:
     """
     Extract text from MCP-style responses:
       {"content": [{"type": "text", "text": "..."}]}
-    Image parts become an artifact pointer, never the pixel payload.
+    An embedded resource gives its text; image parts become an artifact
+    pointer, never the pixel payload. Resource links are shown by the loop's
+    ``Sources:`` block (``citations.source_lines``).
     """
     content_items = result.get("content")
     if not isinstance(content_items, list):
@@ -89,6 +112,11 @@ def _extract_text_from_mcp_content(result: Dict[str, Any]) -> Optional[str]:
                     parts.append("[image omitted]")
             elif item.get("type") == "text" and "text" in item:
                 parts.append(str(item.get("text") or ""))
+            elif item.get("type") == "resource" and isinstance(item.get("resource"), dict):
+                # An embedded resource's text is content the server returned; a blob is not shown.
+                text = item["resource"].get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
             elif "text" in item:
                 parts.append(str(item.get("text") or ""))
         elif isinstance(item, str):
@@ -152,6 +180,146 @@ def extract_text_from_mcp_result(result: Any) -> str:
     return str(result)
 
 
+def tool_result_payload(response: Any) -> Any:
+    """The tool's own payload from a ``core.tool_execution`` response: its ``result``.
+
+    The response also carries ``tool_name``, ``executed``, ``duration_ms``,
+    ``tool_outcome`` and sometimes ``artifact_id`` and ``result_view``; a
+    caller that runs a tool for its output reads only this. Storage, the
+    view and ``motet.tools.execute`` all read the payload here, so the
+    stored copy is the payload a caller gets.
+    """
+    return response["result"] if isinstance(response, dict) and "result" in response else response
+
+
+#: Key of a result view: the text's full length, the head and tail it keeps and the artifact with all of it.
+RESULT_VIEW_KEY = "result_view"  # on the tool_execution response, beside ``result``
+
+#: Keys ``extract_text_from_mcp_result`` reads before ``text``; a view drops them so its ``text`` is what is read.
+_TEXT_SOURCE_KEYS = ("structuredContent", "content", "main_content", "result", "text")
+
+#: A field of the result a view keeps beside its text: at most this many characters of JSON.
+_VIEW_FIELD_MAX_CHARS = 2000
+
+#: Fields a view keeps even when long, up to a quarter of the view: ``meta`` (a fan-out's child cards and
+#: fetched-page keys) and the media references the loop attaches to the reply or the next step.
+_VIEW_KEPT_KEYS = ("meta", "media", "staged_media")
+_VIEW_KEPT_SHARE = 4
+
+
+def result_view(
+    result: Dict[str, Any], *, max_chars: int, artifact_id: Optional[str]
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """A bounded stand-in for a tool result too large to carry whole, and what it stands in for.
+
+    The view's ``text`` is the head (three quarters of what the kept fields
+    leave of ``max_chars``) and the tail (the rest) of the result's text as
+    ``extract_text_from_mcp_result`` renders it, cut on line boundaries,
+    with a line between them in the loop's own marker form: the
+    characters left out and the ``core.artifact_read`` call that reads them. Small fields of the result (its status, its
+    ``cache_control``, a short ``sources`` list) are kept, and so are its
+    ``meta`` (a fan-out's child cards and fetched-page keys) and its media
+    references, up to a quarter of ``max_chars``; the text fields it was
+    rendered from are not.
+
+    The second value is the view's record: ``total_chars`` (the full
+    text's length), ``head_chars`` and ``tail_chars`` (how much of each end
+    the view's text holds) and ``artifact_id``. ``core.tool_execution``
+    puts it on its response under ``RESULT_VIEW_KEY``, beside the result
+    and never inside it, so nothing a tool returns can pass for one. An
+    offset into the view's head or tail is the same offset in the artifact
+    as ``core.artifact_read`` renders it.
+    """
+    view: Dict[str, Any] = {}
+    for key, value in result.items():
+        if key in _TEXT_SOURCE_KEYS:
+            continue
+        if key in _VIEW_KEPT_KEYS:
+            field = _view_kept(key, value, max_chars=max(max_chars // _VIEW_KEPT_SHARE, _VIEW_FIELD_MAX_CHARS))
+            if field is not None:
+                view[key] = field
+        elif _json_chars(value) <= _VIEW_FIELD_MAX_CHARS:
+            view[key] = value
+    # The text gets what the kept fields leave, so the whole view stays near ``max_chars``.
+    budget = max(max_chars - _json_chars(view), max_chars // 2, 1)
+    text = extract_text_from_mcp_result(result)
+    head_end = cut_back_to_line(text, max(budget * 3 // 4, 1))
+    tail_start = cut_forward_to_line(text, max(len(text) - max(budget // 4, 1), head_end))
+    left_out = f"characters {head_end:,}-{tail_start:,} of {len(text):,} not shown"
+    if artifact_id:
+        from motet.core.tools.name_hints import model_tool_name
+
+        stored = f"read on with {model_tool_name('core.artifact_read')} artifact_id={artifact_id} offset_chars={head_end}"
+    else:
+        stored = "they were not stored"
+    if len(text) <= budget:  # the bulk was in fields the text leaves out (an image's bytes)
+        head_end = tail_start = len(text)
+        view["text"] = text
+    else:
+        head = text[:head_end]
+        joint = "" if head.endswith("\n") else "\n"
+        view["text"] = f"{head}{joint}...[{left_out}; {stored}]...\n{text[tail_start:]}"
+    return view, {"total_chars": len(text), "head_chars": head_end, "tail_chars": len(text) - tail_start,
+                  "artifact_id": artifact_id}
+
+
+def view_record(response: Any) -> Optional[Dict[str, Any]]:
+    """The view record on a ``core.tool_execution`` response, or None when its result crossed whole.
+
+    Only the response's own ``RESULT_VIEW_KEY`` counts, and only with whole
+    numbers for its three lengths: the command sets it, a tool cannot.
+    """
+    record = response.get(RESULT_VIEW_KEY) if isinstance(response, dict) else None
+    if not isinstance(record, dict):
+        return None
+    lengths = [record.get(key) for key in ("total_chars", "head_chars", "tail_chars")]
+    if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in lengths):
+        return None
+    return record
+
+
+def _json_chars(value: Any) -> int:
+    """Characters of ``value`` as JSON; past any limit when it does not serialize."""
+    try:
+        return len(json.dumps(value, default=str))
+    except (TypeError, ValueError):
+        return sys.maxsize
+
+
+def _view_kept(key: str, value: Any, *, max_chars: int) -> Any:
+    """A kept field for a view: whole when it fits ``max_chars``; a dict keeps each field that does.
+
+    The loop reads a fan-out's child cards and fetched-page keys from
+    ``meta`` and the media it attaches from ``media`` / ``staged_media``.
+    What does not fit (a long fetched-page list) is left out and logged.
+    """
+    if _json_chars(value) <= max_chars:
+        return value
+    if isinstance(value, dict):
+        kept = {name: field for name, field in value.items() if _json_chars(field) <= max_chars}
+        logger.warning("result_view_field_cut", field=key, left_out=sorted(set(value) - set(kept)),
+                       max_chars=max_chars)
+        return kept
+    logger.warning("result_view_field_cut", field=key, left_out=[key], max_chars=max_chars)
+    return None
+
+
+def cut_back_to_line(text: str, end: int) -> int:
+    """``end``, moved back to just after a newline in the last tenth before it when there is one."""
+    if end >= len(text):
+        return len(text)
+    newline = text.rfind("\n", end - end // 10, end)
+    return newline + 1 if newline >= 0 else end
+
+
+def cut_forward_to_line(text: str, start: int) -> int:
+    """``start``, moved forward to the start of a line in the next tenth of what follows when there is one."""
+    if start <= 0:
+        return 0
+    newline = text.find("\n", start - 1, start + (len(text) - start) // 10)
+    return newline + 1 if newline >= 0 else start
+
+
 def _looks_like_binary_payload(result: Dict[str, Any]) -> bool:
     """
     Heuristic: if the tool returned base64 or bytes-ish payload, avoid emitting it.
@@ -169,7 +337,7 @@ def _looks_like_binary_payload(result: Dict[str, Any]) -> bool:
 
 def _format_download_preview(tool_name: str, result: Dict[str, Any], max_chars: int) -> str:
     """
-    Special-case for download-style tools (e.g., oauth_download_url_with_token).
+    Special-case for download-style tools (a tool whose name says "download").
     Never echo base64 content; only show text preview when present.
     """
     url = str(result.get("url") or "")
@@ -262,6 +430,16 @@ def _format_http_preview(tool_name: str, result: Dict[str, Any], max_chars: int)
     return _cap_chars(head, max_chars=max_chars)
 
 
+# Tool-call statuses that mean the call failed (a tool summary row, a loop tool result).
+FAILED_TOOL_STATUSES = frozenset({"error", "failed"})
+
+# Where core.tool_execution puts the outcome it decided for one call:
+# {"status": "success" | "error" | "auth_required", "code": <public error code, on error>}.
+# It is a key of the command's result, and an attribute of the exception it
+# raises (so it lands in the error envelope's details).
+TOOL_OUTCOME_KEY = "tool_outcome"
+
+
 def format_tool_result_preview(tool_name: str, result: Any, *, max_chars: int = 200) -> str:
     """
     Format a tool result into a small, readable preview suitable for ToolInvocation.preview_observation.
@@ -280,7 +458,7 @@ def format_tool_result_preview(tool_name: str, result: Any, *, max_chars: int = 
 
         # Download tool special-casing (never show base64).
         tl = tool_name.lower().strip()
-        if "download" in tl or tl in {"oauth_download_url_with_token", "core.oauth_download_url_with_token"}:
+        if "download" in tl:
             return _format_download_preview(tool_name, result, max_chars=max_chars)
 
         # Web search summary
@@ -318,6 +496,15 @@ def format_tool_result_preview(tool_name: str, result: Any, *, max_chars: int = 
         return _cap_chars(str(result), max_chars=max_chars)
 
 
-__all__ = ["format_tool_result_preview", "extract_text_from_mcp_result"]
+__all__ = [
+    "FAILED_TOOL_STATUSES",
+    "RESULT_VIEW_KEY",
+    "TOOL_OUTCOME_KEY",
+    "extract_text_from_mcp_result",
+    "format_tool_result_preview",
+    "result_view",
+    "tool_result_payload",
+    "view_record",
+]
 
 

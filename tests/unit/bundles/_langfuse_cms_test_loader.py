@@ -5,11 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-05
+Last Modified: 2026-12-13
 
 Description:
-Loads langfuse-cms bundle modules under their canonical package
-names for unit tests, mirroring the runtime bundle loader hierarchy.
+Loads langfuse-cms-tools bundle modules under the package names the
+bundle process gives them (``bundle.langfuse-cms-tools.<section>``), so
+relative imports between commands and tools resolve as on a seat.
 
 Dependencies:
 - importlib.util / types / sys / pathlib
@@ -30,15 +31,15 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
-BUNDLE_ROOT = ROOT / "motet-sdk" / "examples" / "bundles" / "langfuse-cms"
+BUNDLE_ROOT = ROOT / "motet-sdk" / "examples" / "bundles" / "langfuse-cms-tools"
 BUNDLE_COMMANDS = BUNDLE_ROOT / "commands"
 BUNDLE_TOOLS = BUNDLE_ROOT / "tools"
 
 _PACKAGES = (
     ("bundle", None),
-    ("bundle.langfuse-cms", None),
-    ("bundle.langfuse-cms.commands", str(BUNDLE_COMMANDS)),
-    ("bundle.langfuse-cms.tools", str(BUNDLE_TOOLS)),
+    ("bundle.langfuse-cms-tools", None),
+    ("bundle.langfuse-cms-tools.commands", str(BUNDLE_COMMANDS)),
+    ("bundle.langfuse-cms-tools.tools", str(BUNDLE_TOOLS)),
 )
 
 
@@ -69,16 +70,16 @@ def _load(package: str, directory: Path, stem: str) -> Any:
 
 def load_helper_module() -> Any:
     """Load commands/_langfuse.py under its canonical package name."""
-    return _load("bundle.langfuse-cms.commands", BUNDLE_COMMANDS, "_langfuse")
+    return _load("bundle.langfuse-cms-tools.commands", BUNDLE_COMMANDS, "_langfuse")
 
 
 def load_command_module(stem: str) -> Any:
     """Load a command module; ensures the shared helper is available first."""
     load_helper_module()
-    return _load("bundle.langfuse-cms.commands", BUNDLE_COMMANDS, stem)
+    return _load("bundle.langfuse-cms-tools.commands", BUNDLE_COMMANDS, stem)
 
 
 def load_tool_module(stem: str) -> Any:
     """Load a tool module; ensures the shared helper is available first."""
     load_helper_module()
-    return _load("bundle.langfuse-cms.tools", BUNDLE_TOOLS, stem)
+    return _load("bundle.langfuse-cms-tools.tools", BUNDLE_TOOLS, stem)

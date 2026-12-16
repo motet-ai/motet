@@ -5,11 +5,15 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-17
+ * Last Modified: 2026-10-29
  *
  * Description:
  *     Header using Ant Design Layout.Header with Motet mark, Administration
- *     label, scope selector, theme toggle, and user menu.
+ *     label, the role-shaped organization / project controls
+ *     (ScopeSelector), theme toggle, a help menu (API reference and
+ *     Documentation) and the user menu. The user control shows display
+ *     name plus organization. Someone without an administrator role (an
+ *     approver or reviewer) gets no organization or project control.
  */
 import { Layout, Space, Button, Dropdown, Flex, Typography } from "antd";
 import {
@@ -18,7 +22,17 @@ import {
   LogoutOutlined,
   SunOutlined,
   MoonOutlined,
+  QuestionCircleOutlined,
+  ApiOutlined,
+  BookOutlined,
 } from "@ant-design/icons";
+import {
+  formatSignedInAs,
+  organizationMenuItems,
+  UserIdentityLabel,
+  type Authority,
+  type OwnOrganization,
+} from "@motet/ui-common";
 import { ScopeSelector } from "../components/ScopeSelector";
 import type { Scope } from "../hooks/useScope";
 
@@ -29,26 +43,49 @@ interface HeaderBarProps {
   token: any;
   scope: Scope;
   onScopeChange: (scope: Partial<Scope>) => void;
+  authority: Authority;
   isAuthenticated: boolean;
   userDisplayName: string | null;
+  userOrganizationName?: string | null;
+  userTenantId?: string | null;
+  /** The person's organizations; with more than one the account menu can switch the tab's. */
+  organizations?: OwnOrganization[];
   isDarkMode: boolean;
   onToggleDarkMode: () => void;
   onOpenAuthModal: () => void;
   onLogout: () => void;
+  /** Opens an in-app page (the help menu's), keeping the scope. */
+  onOpenPage: (path: string) => void;
 }
 
 export function HeaderBar({
   token,
   scope,
   onScopeChange,
+  authority,
   isAuthenticated,
   userDisplayName,
+  userOrganizationName,
+  userTenantId,
+  organizations = [],
   isDarkMode,
   onToggleDarkMode,
   onOpenAuthModal,
   onLogout,
+  onOpenPage,
 }: HeaderBarProps) {
+  const helpMenuItems = [
+    { key: "/api-docs", icon: <ApiOutlined />, label: "API reference" },
+    { key: "/developer-docs", icon: <BookOutlined />, label: "Documentation" },
+  ];
   const userMenuItems = [
+    {
+      key: "identity",
+      disabled: true,
+      label: formatSignedInAs(userDisplayName, userOrganizationName, userTenantId),
+    },
+    { type: "divider" as const },
+    ...organizationMenuItems(organizations, userTenantId),
     {
       key: "settings",
       icon: <SettingOutlined />,
@@ -106,6 +143,9 @@ export function HeaderBar({
           <ScopeSelector
             scope={scope}
             onChange={onScopeChange}
+            authority={authority}
+            organizationName={userOrganizationName}
+            organizationId={userTenantId}
             enabled={isAuthenticated}
           />
         </Space>
@@ -117,9 +157,18 @@ export function HeaderBar({
             onClick={onToggleDarkMode}
             aria-label={isDarkMode ? "Switch to light mode" : "Switch to dark mode"}
           />
+          <Dropdown menu={{ items: helpMenuItems, onClick: ({ key }) => onOpenPage(key) }} trigger={["click"]}>
+            <Button type="text" icon={<QuestionCircleOutlined />} aria-label="Help">
+              Help
+            </Button>
+          </Dropdown>
           <Dropdown menu={{ items: userMenuItems }} trigger={["click"]}>
             <Button type="text" icon={<UserOutlined />}>
-              {userDisplayName || "User"}
+              <UserIdentityLabel
+                displayName={userDisplayName}
+                organizationName={userOrganizationName}
+                tenantId={userTenantId}
+              />
             </Button>
           </Dropdown>
         </Space>

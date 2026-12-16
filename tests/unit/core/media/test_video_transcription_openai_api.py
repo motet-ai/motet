@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the hosted OpenAI /v1/audio/transcriptions backend:
@@ -46,6 +46,28 @@ def wav_file() -> Any:
         os.unlink(path)
     except OSError:
         pass
+
+
+@pytest.fixture(autouse=True)
+def _no_vault(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No vault in these tests: the platform's key comes from the config below."""
+    from motet.core.models import provider_keys
+
+    monkeypatch.setattr(provider_keys, "_vault_client", lambda client: client)
+
+
+class _TenantKeyVault:
+    """A vault client holding one tenant's OpenAI key document."""
+
+    def __init__(self, document: dict) -> None:
+        self.document = document
+        self.reads: list[str] = []
+
+    def read_as_runtime(self, credential_key: str, *, tenant_id: Any, project_id: Any = None) -> Any:
+        self.reads.append(credential_key)
+        if credential_key == "provider:openai" and tenant_id == "acme":
+            return dict(self.document), ""
+        return None, ""
 
 
 def _config(**overrides: Any) -> SimpleNamespace:
@@ -250,10 +272,36 @@ def test_render_transcript_includes_speaker_labels() -> None:
 
 def test_transcribe_wav_routes_openai_api_backend(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
     sentinel = [vp.TranscriptSegment(start_ms=0, end_ms=1000, text="routed")]
-    monkeypatch.setattr(vp, "_transcribe_openai_api", lambda path, config: sentinel)
+    monkeypatch.setattr(vp, "_transcribe_openai_api", lambda path, config, **kwargs: sentinel)
 
     assert vp._transcribe_wav(wav_file, _config()) == sentinel
 
 
 def test_transcribe_wav_backend_none_skips(wav_file: str) -> None:
     assert vp._transcribe_wav(wav_file, _config(video_transcription_backend="none")) == []
+
+
+def test_the_organizations_own_key_and_endpoint_are_used(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:
+    from motet.core.models import provider_keys
+
+    vault = _TenantKeyVault({"kind": "api_key", "api_key": "sk-acme-own", "base_url": "https://gw.example.com/v1",
+                             "organization": "org-acme"})
+    monkeypatch.setattr(provider_keys, "_vault_client", lambda client: vault)
+    monkeypatch.setattr(provider_keys, "tenant_bound_process", lambda: True)
+    monkeypatch.setattr(provider_keys, "validate_base_url", lambda url, **kw: None)
+    captured: dict[str, Any] = {}
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
+        captured["url"] = url
+        captured["headers"] = kwargs.get("headers")
+        return _FakeResponse(payload={"text": "hi", "segments": [{"start": 0.0, "end": 1.0, "text": "hi"}]})
+
+    monkeypatch.setattr(vp, "portal_request", fake_request)
+
+    segments = vp._transcribe_openai_api(wav_file, _config(), tenant_id="acme", principal_id="u1")
+
+    assert [seg.text for seg in segments] == ["hi"]
+    assert captured["url"] == "https://gw.example.com/v1/audio/transcriptions"
+    assert captured["headers"]["Authorization"] == "Bearer sk-acme-own"
+    assert captured["headers"]["OpenAI-Organization"] == "org-acme"
+    assert "openai_api_key" not in vault.reads  # the platform's key is never read when the organization has one

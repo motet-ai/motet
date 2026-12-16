@@ -5,30 +5,36 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-14
 
 Description:
-    REST API for the conversation surfaces catalog. Powers Chat
-    Explorer surface pickers and the manage-app Surfaces page. Surfaces are
-    created explicitly (POST); chat requests do not auto-create catalog entries.
+    REST API for a tenant's catalog of conversation surfaces. Powers Chat
+    Explorer surface pickers and the manage-app Surfaces page. A tenant's
+    catalog is the built-in surfaces, the surfaces its admin created, and
+    those its installed bundles declare (``<bundle>.<id>``). Surfaces are
+    created explicitly (POST); chat requests do not add catalog entries.
 
 Dependencies:
     - fastapi: Router and HTTP exceptions
     - motet.core.surfaces: SurfaceRegistry
-    - motet.interfaces.api.shared.auth: get_current_principal,
-      require_can_access_all_tenants
+    - motet.interfaces.api.shared.auth: require_tenant_access, require_tenant_admin, is_tenant_admin
+    - motet.interfaces.api.shared.scope: the manage-app tenant selector (``tenant_id`` query)
 
 Usage:
     from motet.interfaces.api.v1.surfaces import router
 
 Notes:
-    - List/get require authentication
-    - Mutations require admin (``admin`` / ``motet-admin``) or ops_dashboard principal
-    - Builtin surfaces cannot be deleted
+    - The tenant is the ``tenant_id`` query, or the caller's own; another
+      tenant's catalog needs the platform role
+    - Listing and reading need a member of the tenant; creating, editing
+      and deleting need the tenant's admin
+    - Built-in and bundle surfaces are read-only here (a bundle's follow
+      its install)
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -36,13 +42,16 @@ from pydantic import BaseModel, Field
 import structlog
 
 from ..shared.auth import (
-    can_access_all_tenants,
-    get_current_principal,
-    require_can_access_all_tenants,
+    get_authenticated_principal,
+    is_tenant_admin,
+    require_tenant_access,
+    require_tenant_admin,
 )
+from ..shared.scope import ManageAppScope, get_manage_app_scope
 from ....core.surfaces import (
     SurfaceConflictError,
     SurfaceNotFoundError,
+    SurfaceReadOnlyError,
     SurfaceRecord,
     SurfaceRegistry,
     SurfaceRegistryError,
@@ -55,14 +64,8 @@ logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/surfaces", tags=["surfaces"])
 
 
-def _registry() -> SurfaceRegistry:
-    return SurfaceRegistry()
-
-
-def _require_admin(principal: Principal) -> None:
-    require_can_access_all_tenants(
-        principal, detail="Admin role required for surface catalog mutations"
-    )
+def _registry(tenant_id: str) -> SurfaceRegistry:
+    return SurfaceRegistry(tenant_id)
 
 
 class SurfaceCreateRequest(BaseModel):
@@ -72,7 +75,7 @@ class SurfaceCreateRequest(BaseModel):
         ...,
         description=(
             "Stable surface id slug (lowercase; letters, digits, underscores, "
-            "hyphens; 2-63 chars)"
+            "hyphens; 2-63 chars). Not a built-in's id; no dot (a dotted id is a bundle's)"
         ),
         json_schema_extra={"example": "partner_portal"},
     )
@@ -119,8 +122,18 @@ class SurfaceResponse(BaseModel):
     )
     builtin: bool = Field(
         ...,
-        description="True for Motet-seeded surfaces that cannot be deleted",
+        description="True for the built-in surfaces every tenant has; they cannot be changed",
         json_schema_extra={"example": True},
+    )
+    source: str = Field(
+        ...,
+        description="Where the surface comes from: builtin, tenant (its admin created it) or bundle:<id>",
+        json_schema_extra={"example": "tenant"},
+    )
+    bundle_id: Optional[str] = Field(
+        None,
+        description="The bundle that declares it, for a bundle's surface (changed only by its install)",
+        json_schema_extra={"example": "cursor"},
     )
     created_at: str = Field(
         ...,
@@ -134,7 +147,7 @@ class SurfaceResponse(BaseModel):
     )
     created_by: Optional[str] = Field(
         None,
-        description="Principal or system that created the entry",
+        description="Principal, bundle install or system that created the entry",
         json_schema_extra={"example": "system"},
     )
 
@@ -151,9 +164,10 @@ class SurfaceListResponse(BaseModel):
         description="Number of surfaces returned",
         json_schema_extra={"example": 4},
     )
+    tenant_id: str = Field(..., description="The tenant whose catalog this is", json_schema_extra={"example": "acme"})
     can_manage: bool = Field(
         ...,
-        description="True when the caller may create/update/delete surfaces",
+        description="True when the caller may create, update and delete the tenant's own surfaces",
     )
 
 
@@ -166,7 +180,7 @@ def _http_from_registry(exc: Exception) -> HTTPException:
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, SurfaceConflictError):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-    if isinstance(exc, SurfaceValidationError):
+    if isinstance(exc, (SurfaceValidationError, SurfaceReadOnlyError)):
         return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     if isinstance(exc, SurfaceRegistryError):
         return HTTPException(
@@ -182,7 +196,7 @@ def _http_from_registry(exc: Exception) -> HTTPException:
 @router.get(
     "",
     summary="List surfaces",
-    description="List conversation surfaces in the catalog. Seeds builtins on first read.",
+    description="List the tenant's conversation surfaces: the built-ins, its own and its bundles'.",
     response_model=SurfaceListResponse,
     responses={
         200: {"description": "Surface catalog list"},
@@ -190,50 +204,52 @@ def _http_from_registry(exc: Exception) -> HTTPException:
     },
 )
 async def list_surfaces(
-    principal: Principal = Depends(get_current_principal),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> SurfaceListResponse:
-    """Return all catalog surfaces (builtins ensured)."""
+    """Return every surface in the tenant's catalog."""
+    tenant_id = require_tenant_access(principal, scope.tenant_id)
     try:
-        reg = _registry()
-        reg.ensure_builtins()
-        records = reg.list_surfaces()
+        records = await asyncio.to_thread(lambda: _registry(tenant_id).list_surfaces())
     except Exception as e:
         logger.error("surface_list_failed", error=str(e), exc_info=True)
         raise _http_from_registry(e) from e
     return SurfaceListResponse(
         surfaces=[_surface_response(r) for r in records],
         total=len(records),
-        can_manage=can_access_all_tenants(principal),
+        tenant_id=tenant_id,
+        can_manage=is_tenant_admin(principal, tenant_id),
     )
 
 
 @router.post(
     "",
     summary="Create surface",
-    description="Register a new surface in the catalog (admin).",
+    description="Add a surface to the tenant's catalog (tenant admin).",
     response_model=SurfaceResponse,
     status_code=status.HTTP_201_CREATED,
     responses={
         201: {"description": "Surface created"},
         400: {"description": "Invalid surface id"},
-        403: {"description": "Admin required"},
+        403: {"description": "Tenant admin required"},
         409: {"description": "Surface already exists"},
     },
 )
 async def create_surface(
     body: SurfaceCreateRequest,
-    principal: Principal = Depends(get_current_principal),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> SurfaceResponse:
-    """Create a catalog surface explicitly (no auto-create on chat)."""
-    _require_admin(principal)
+    """Create one of the tenant's own surfaces (a chat request never adds one)."""
+    tenant_id = require_tenant_admin(principal, scope.tenant_id)
     try:
-        reg = _registry()
-        reg.ensure_builtins()
-        record = reg.create(
-            surface_id=body.id,
-            display_name=body.display_name,
-            description=body.description,
-            created_by=getattr(principal, "id", None) or None,
+        record = await asyncio.to_thread(
+            lambda: _registry(tenant_id).create(
+                surface_id=body.id,
+                display_name=body.display_name,
+                description=body.description,
+                created_by=str(principal.id),
+            )
         )
     except Exception as e:
         logger.error("surface_create_failed", error=str(e), exc_info=True)
@@ -244,7 +260,7 @@ async def create_surface(
 @router.get(
     "/{surface_id}",
     summary="Get surface",
-    description="Get a single surface catalog entry.",
+    description="Get one surface in the tenant's catalog.",
     response_model=SurfaceResponse,
     responses={
         200: {"description": "Surface found"},
@@ -253,13 +269,13 @@ async def create_surface(
 )
 async def get_surface(
     surface_id: str,
-    _principal: Principal = Depends(get_current_principal),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> SurfaceResponse:
     """Return one surface by id."""
+    tenant_id = require_tenant_access(principal, scope.tenant_id)
     try:
-        reg = _registry()
-        reg.ensure_builtins()
-        record = reg.get(surface_id)
+        record = await asyncio.to_thread(lambda: _registry(tenant_id).get(surface_id))
     except Exception as e:
         raise _http_from_registry(e) from e
     return _surface_response(record)
@@ -268,26 +284,31 @@ async def get_surface(
 @router.patch(
     "/{surface_id}",
     summary="Update surface",
-    description="Update display name / description (admin).",
+    description="Update one of the tenant's own surfaces' display name and description (tenant admin).",
     response_model=SurfaceResponse,
     responses={
         200: {"description": "Surface updated"},
-        403: {"description": "Admin required"},
+        400: {"description": "A built-in or a bundle's surface"},
+        403: {"description": "Tenant admin required"},
         404: {"description": "Surface not found"},
     },
 )
 async def update_surface(
     surface_id: str,
     body: SurfaceUpdateRequest,
-    principal: Principal = Depends(get_current_principal),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> SurfaceResponse:
-    """Update mutable surface metadata."""
-    _require_admin(principal)
+    """Update one of the tenant's own surfaces."""
+    tenant_id = require_tenant_admin(principal, scope.tenant_id)
     try:
-        record = _registry().update(
-            surface_id,
-            display_name=body.display_name,
-            description=body.description,
+        record = await asyncio.to_thread(
+            lambda: _registry(tenant_id).update(
+                surface_id,
+                display_name=body.display_name,
+                description=body.description,
+                actor=str(principal.id),
+            )
         )
     except Exception as e:
         raise _http_from_registry(e) from e
@@ -297,23 +318,24 @@ async def update_surface(
 @router.delete(
     "/{surface_id}",
     summary="Delete surface",
-    description="Delete a non-builtin surface (admin).",
+    description="Delete one of the tenant's own surfaces (tenant admin).",
     status_code=status.HTTP_204_NO_CONTENT,
     responses={
         204: {"description": "Surface deleted"},
-        400: {"description": "Builtin surfaces cannot be deleted"},
-        403: {"description": "Admin required"},
+        400: {"description": "A built-in or a bundle's surface"},
+        403: {"description": "Tenant admin required"},
         404: {"description": "Surface not found"},
     },
 )
 async def delete_surface(
     surface_id: str,
-    principal: Principal = Depends(get_current_principal),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> Response:
-    """Delete a catalog surface (builtins rejected)."""
-    _require_admin(principal)
+    """Delete one of the tenant's own surfaces (built-in and bundle surfaces are refused)."""
+    tenant_id = require_tenant_admin(principal, scope.tenant_id)
     try:
-        _registry().delete(surface_id)
+        await asyncio.to_thread(lambda: _registry(tenant_id).delete(surface_id, actor=str(principal.id)))
     except Exception as e:
         raise _http_from_registry(e) from e
     return Response(status_code=status.HTTP_204_NO_CONTENT)

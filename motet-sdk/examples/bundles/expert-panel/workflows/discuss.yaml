@@ -1,10 +1,11 @@
-# discuss — expert panel workflow: parallel agent turns → synthesis.
+# discuss — expert panel workflow: parallel agent turns → synthesis → record.
 #
 # Demonstrates:
 #   1. Parallel agent turns: optimist and skeptic run as full agents simultaneously
-#   2. Agent-scoped memory: each agent's response is stored with its identity
-#   3. Cross-agent synthesis: synthesizer reads both analyses and recalls prior panels
-#   4. Full agent lifecycle: system prompts, turn hooks, tool access, memory finalize
+#   2. Cross-agent synthesis: synthesizer reads both analyses and recalls prior panels
+#   3. Full agent lifecycle: system prompts, turn hooks, tool access
+#   4. A bundle command step that keeps the finished panel in motet.state
+#      (user scope) for recall_discussion, passing the synthesis through
 
 workflow_id: discuss
 name: Expert Panel Discussion
@@ -22,16 +23,18 @@ description: >
   Run an expert panel discussion on a topic.  An Optimist and Skeptic
   agent each take a full turn analyzing the topic in parallel from
   opposing perspectives.  A Synthesizer agent then integrates both
-  viewpoints (plus any prior panel discussions recalled from memory)
+  viewpoints (plus any prior panel discussions recalled with
+  expert-panel.recall_discussion)
   into a balanced assessment.  Use for requests like "run an expert
   panel on X", "debate Y", "what are the pros and cons of Z", or any
   ask for a balanced multi-perspective assessment.
 
-  Each step runs core.agent_turn, so agents get their system prompts,
-  turn hooks (prepare_context, finalize_turn), tool access, and
-  automatic agent-scoped memory storage.
+  Each panel step runs core.agent_turn, so agents get their system
+  prompts, turn hooks (prepare_context, finalize_turn) and tool access.
+  A last record step keeps the three responses for later recall.
 
-  RESULT: The synthesize step's final_response contains a balanced
+  RESULT: The final_response (the synthesizer's, passed through by the
+  record step) contains a balanced
   markdown assessment.  Present it directly to the user.  Do NOT answer
   from your own knowledge or web search instead — the panel output is
   the deliverable.  Takes roughly a minute (three agent turns).
@@ -52,7 +55,7 @@ input_parameters:
   model_name:
     type: string
     description: Thinking-capable model for the three panel turns.
-    default: "o3-mini"
+    default: "gpt-5.4-mini"
 
 steps:
   analyze_optimist:
@@ -63,7 +66,7 @@ steps:
       messages:
         - role: user
           content: "Analyze the following topic from your perspective: {{topic}}"
-      context:
+      overrides:
         model_provider: "{{provider}}"
         model_name: "{{model_name}}"
         enable_thinking: true
@@ -77,7 +80,7 @@ steps:
       messages:
         - role: user
           content: "Analyze the following topic from your perspective: {{topic}}"
-      context:
+      overrides:
         model_provider: "{{provider}}"
         model_name: "{{model_name}}"
         enable_thinking: true
@@ -102,10 +105,21 @@ steps:
             Produce a balanced assessment integrating both perspectives.
             Before synthesizing, check for any prior panel discussions on
             this topic or related topics using the recall_discussion tool.
-      context:
+      overrides:
         model_provider: "{{provider}}"
         model_name: "{{model_name}}"
         enable_thinking: true
     dependencies:
       - analyze_optimist
       - analyze_skeptic
+
+  record:
+    command_type: expert-panel.record_discussion
+    description: "Keep the finished panel for recall_discussion and pass the synthesis through."
+    parameters:
+      topic: "{{topic}}"
+      optimist: "{{analyze_optimist.final_response}}"
+      skeptic: "{{analyze_skeptic.final_response}}"
+      synthesizer: "{{synthesize.final_response}}"
+    dependencies:
+      - synthesize

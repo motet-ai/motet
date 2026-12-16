@@ -1,0 +1,84 @@
+workflow_id: web_to_workspace
+name: Web Data to Google Workspace
+description: Extract data from web pages and create Google Workspace documents. Only use when a request is to save
+  the data to a Google Document.
+required_inputs:
+- source_url
+input_parameters:
+  source_url:
+    type: string
+    description: URL of the web page to extract data from
+    examples:
+    - https://www.cnn.com
+    - https://news.ycombinator.com
+  document_title:
+    type: string
+    description: Title for the Google Doc to create
+    default_expression: 'Web Extract: {source_url}'
+conversation_scope: inherit
+steps:
+  fetch_page:
+    step_id: fetch_page
+    name: Fetch Page Content
+    command_type: core.tool_execution
+    command_data:
+      tool_name: core.http_get_browser
+      parameters:
+        url: '{source_url}'
+    execution_context:
+      timeout_seconds: 45
+  create_doc:
+    step_id: create_doc
+    name: Create Google Document
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.google_workspace.create_doc
+      parameters:
+        title: '{document_title}'
+    execution_context:
+      timeout_seconds: 10
+    dependencies:
+    - fetch_page
+  extract_doc_id:
+    step_id: extract_doc_id
+    name: Extract Document ID
+    command_type: core.transform
+    command_data:
+      input: '{create_doc.result.content[0].text}'
+      operations:
+      - type: regex_extract
+        pattern: 'ID: ([\w-]+)'
+        group: 1
+        output_key: document_id
+      - type: regex_extract
+        pattern: 'Link: (https://[^\s]+)'
+        group: 1
+        output_key: document_url
+    dependencies:
+    - create_doc
+  add_content:
+    step_id: add_content
+    name: Add Content to Document
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.google_workspace.modify_doc_text
+      parameters:
+        document_id: '{extract_doc_id.document_id}'
+        start_index: 1
+        text: '{fetch_page.result.main_content}'
+    execution_context:
+      timeout_seconds: 30
+    dependencies:
+    - extract_doc_id
+  share_doc:
+    step_id: share_doc
+    name: Share Document
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.google_workspace.get_drive_file_permissions
+      parameters:
+        file_id: '{extract_doc_id.document_id}'
+    execution_context:
+      timeout_seconds: 10
+    dependencies:
+    - add_content

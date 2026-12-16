@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-10-13
 
 Description:
     End-to-end coverage for OpenAI-compat ``agent`` mode (ADR-0125 §5c Phase 3).
@@ -50,6 +50,7 @@ import pytest
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_redis]
 
@@ -78,22 +79,6 @@ class NestedInProcessInvoker:
     ) -> Dict[str, Any]:
         self.commands.append(command)
         command_type = command.get_command_type()
-        if command_type == "core.dispatch":
-            children = command._deserialize_child_commands(self._worker_context())
-            dispatched: List[str] = []
-            for child in children:
-                dispatched.append(child.command_id)
-                self.execute_command(child)
-            return {
-                "status": "completed",
-                "result": {
-                    "status": "success",
-                    "data": {
-                        "dispatched": dispatched,
-                        "total_commands": len(dispatched),
-                    },
-                },
-            }
         if command_type == "core.gather":
             children = command._deserialize_child_commands(self._worker_context())
             child_envelopes: List[Any] = []
@@ -143,6 +128,11 @@ def invoker(monkeypatch) -> NestedInProcessInvoker:
         "motet.core.workers.global_invoker.execute_command",
         in_process.execute_command,
     )
+    # motet.dispatch routes and enqueues its children in the caller: run them here instead.
+    monkeypatch.setattr(
+        "motet.core.commands.context.MotetContext._route_and_enqueue",
+        lambda self, children: [in_process.execute_command(child) and str(child.command_id) for child in children],
+    )
     return in_process
 
 
@@ -155,11 +145,11 @@ def tenant_id() -> str:
 def token(tenant_id: str) -> Any:
     """Service account bound to agent mode for the mock model."""
     manager = ServiceAccountManager(get_sync_redis_client("test_openai_compat_agent_sa"))
-    issued = manager.create_service_account(
+    issued = create_catalogued_service_account(manager,
         name=f"facade-agent-{uuid.uuid4().hex[:8]}",
         tenant_id=tenant_id,
-        motet_id="production",
-        roles=["admin", "user", "operator"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1,
         facade_mode="agent",

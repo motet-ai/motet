@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-24
 
 Description:
-    Coordinates query-time artifact RAG retrieval for. It embeds the
-    current user query, searches tenant-scoped artifact chunks, performs
-    application-layer vector/keyword fusion, applies score and budget filters,
-    and formats citation-ready context text for the orchestration context
-    pipeline.
+    Query-time artifact retrieval for the agent's file search: it embeds
+    the question, searches the tenant's chunk index in the asker's scope,
+    fuses vector and keyword ranks in application code, and selects the
+    chunks that fit ``top_k`` and the token budget (the search tool turns
+    them into passages).
 
 Dependencies:
     - ArtifactChunkRepository for Valkey Search access
@@ -25,9 +25,15 @@ Usage:
 Notes:
     - Token budgeting uses a lightweight character approximation to avoid
       adding tokenizer dependencies to the worker image.
-    - Hybrid retrieval intentionally runs in application code so the MVP remains
-      compatible with Valkey Search runtimes that support VECTOR/TAG/NUMERIC but
-      not native TEXT fields.
+    - Hybrid retrieval runs in application code over the opened text of the
+      candidates: the index holds vectors and filter fields, never text, so
+      the lexical half is the term index's candidates scored here.
+    - Outside conversation scope the current conversation's chunks within
+      ``CONVERSATION_CLOSE_FRACTION`` of the best fused score come first
+      (hybrid retrieval only); a clearly better passage elsewhere keeps its place.
+    - A chunk whose text (``content_hash``) is already selected is skipped:
+      several copies of one file, or a paragraph repeated in it, give one
+      passage, the best-ranked copy.
 """
 
 from __future__ import annotations
@@ -38,6 +44,15 @@ from typing import Any, Optional
 
 from .repository import ArtifactChunkRepository
 from .types import ArtifactChunkSearchResult, ArtifactRagSelection, ArtifactRetrievalScope
+
+# How many lexical candidates the term index names per result wanted (opened and scored before fusion).
+LEXICAL_CANDIDATES_PER_RESULT = 4
+# Reciprocal-rank fusion's constant: how much a rank-1 hit outweighs rank 2 (60 is the usual choice).
+RRF_K = 60.0
+# Outside conversation scope, a chunk of the current conversation's files whose fused score is within this
+# fraction of the best comes first: the conversation's files lead among close matches, never over a clearly
+# better passage elsewhere. Relative, because reciprocal-rank scores of the first few ranks differ by about 0.001.
+CONVERSATION_CLOSE_FRACTION = 0.9
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 _HEADING_PREFIX_RE = re.compile(r"^\s*(?:#{1,6}\s+|(?:section|article|chapter|part)\s+[\w.-]+[:.)]?\s+|\d+(?:\.\d+)*[:.)]?\s+)", re.IGNORECASE)
@@ -298,7 +313,7 @@ class ArtifactRagRetriever:
         vector_weight: float,
         lexical_weight: float,
     ) -> list[ArtifactChunkSearchResult]:
-        """Merge vector and lexical candidates with weighted normalized scores."""
+        """Merge vector and lexical candidates by reciprocal rank, the lexical side discounted by term coverage."""
 
         candidates: dict[tuple[str, str, int], ArtifactChunkSearchResult] = {}
         vector_ranks: dict[tuple[str, str, int], int] = {}
@@ -329,124 +344,44 @@ class ArtifactRagRetriever:
         total_weight = max(0.0001, vector_weight + lexical_weight)
         normalized_vector_weight = max(0.0, vector_weight) / total_weight
         normalized_lexical_weight = max(0.0, lexical_weight) / total_weight
+        # Reciprocal-rank fusion: a candidate's score is its rank in each list, never a raw cosine, so where an
+        # embedding model's cosines sit on the scale cannot bury the chunk only the term index found. The
+        # lexical contribution is discounted by the chunk's coverage of the question's terms (1.0: every term
+        # is there and it competes with the best vector hit; 0.3: a chunk that shares a few words barely
+        # counts), and the phrase and heading boosts decide ties. Equal weights by default; the two weights
+        # scale the lists (``artifact_rag_vector_weight`` / ``_lexical_weight``).
         fused: list[ArtifactChunkSearchResult] = []
         for key, chunk in candidates.items():
             chunk.lexical_score = max(chunk.lexical_score, self.lexical_score(query_text, chunk))
             boost = self.rerank_boost(query_text, chunk)
-            rank_bonus = 0.0
+            score = 0.0
             if key in vector_ranks:
-                rank_bonus += 1.0 / (60.0 + vector_ranks[key])
+                score += 2.0 * normalized_vector_weight / (RRF_K + vector_ranks[key])
             if key in lexical_ranks:
-                rank_bonus += 1.0 / (60.0 + lexical_ranks[key])
-            chunk.hybrid_score = (
-                normalized_vector_weight * max(0.0, min(1.0, chunk.similarity))
-                + normalized_lexical_weight * max(0.0, min(1.0, chunk.lexical_score))
-                + rank_bonus
-                + boost
-            )
+                coverage = max(0.0, min(1.0, chunk.lexical_score))
+                score += 2.0 * normalized_lexical_weight * coverage / (RRF_K + lexical_ranks[key])
+            chunk.hybrid_score = score + boost
             fused.append(chunk)
-        fused.sort(key=lambda item: (item.hybrid_score, item.similarity, item.lexical_score), reverse=True)
+        # At equal rank evidence the chunk that holds the question's words comes first.
+        fused.sort(key=lambda item: (item.hybrid_score, item.lexical_score, item.similarity), reverse=True)
         return fused
 
     @staticmethod
-    def _position_sort_key(chunk: ArtifactChunkSearchResult) -> tuple[str, float, int, str]:
-        timestamp = 0.0
-        coordinates = getattr(chunk, "coordinates", None)
-        if coordinates is not None:
-            raw_ts = getattr(coordinates, "timestamp_start", None)
-            if raw_ts is not None:
-                try:
-                    timestamp = float(raw_ts)
-                except (TypeError, ValueError):
-                    timestamp = 0.0
-        return (
-            str(chunk.source_artifact_id or ""),
-            timestamp,
-            int(chunk.chunk_index or 0),
-            str(chunk.chunk_kind or ""),
-        )
-
-    def _retrieve_position_ordered(
-        self,
-        *,
-        tenant_id: str,
-        motet_id: str,
-        principal_id: Optional[str],
-        role: str,
-        conversation_id: Optional[str],
-        scope: ArtifactRetrievalScope,
-        artifact_ids: list[str],
-        artifact_tags: Optional[list[str]],
-        top_k: int,
-        token_budget: int,
-    ) -> ArtifactRagSelection:
-        """Return artifact-scoped chunks in source position/timestamp order."""
-
-        final_top_k = max(1, int(top_k or 5))
-        max_tokens = max(1, int(token_budget or 4000))
-        candidates = self._repository.list_scoped_chunks(
-            tenant_id=tenant_id,
-            motet_id=motet_id,
-            principal_id=principal_id,
-            role=role,
-            conversation_id=conversation_id,
-            scope=scope,
-            artifact_ids=artifact_ids,
-            artifact_tags=artifact_tags,
-            max_candidates=max(final_top_k * 20, 200),
-        )
-        candidates.sort(key=self._position_sort_key)
-        selected: list[ArtifactChunkSearchResult] = []
-        context_parts: list[str] = []
-        used_tokens = 0
-        for result in candidates:
-            formatted = self.format_chunk(result)
-            chunk_tokens = self._approx_tokens(formatted)
-            if used_tokens + chunk_tokens > max_tokens and selected:
-                break
-            if chunk_tokens > max_tokens:
-                max_chars = max_tokens * 4
-                formatted = formatted[:max_chars] + "\n[Chunk truncated to fit artifact RAG budget]"
-                chunk_tokens = self._approx_tokens(formatted)
-            selected.append(result)
-            context_parts.append(formatted)
-            used_tokens += chunk_tokens
-            if len(selected) >= final_top_k:
-                break
-
-        context_text = ""
-        if context_parts:
-            context_text = (
-                "Relevant artifact context. Cite sources using the Source metadata when answering.\n\n"
-                + "\n\n---\n\n".join(context_parts)
-            )
-        return ArtifactRagSelection(chunks=selected, context_text=context_text, token_budget=max_tokens)
-
-    @staticmethod
-    def format_chunk(chunk: ArtifactChunkSearchResult) -> str:
-        """Format one chunk with citation metadata."""
-
-        filename = chunk.filename or chunk.source_artifact_id
-        page_number = getattr(chunk.coordinates, "page_number", None) or getattr(chunk.coordinates, "page", None)
-        page = f", page {page_number}" if page_number else ""
-        heading_path = getattr(chunk.coordinates, "heading_path", None) or []
-        heading_label = " > ".join(str(part) for part in heading_path if str(part).strip())
-        section = f", section {heading_label}" if heading_label else ""
-        table_range = getattr(chunk.coordinates, "range", None)
-        table = f", table {table_range}" if table_range else ""
-        return (
-            f"[Source: {filename}{page}{section}{table}; source_artifact_id={chunk.source_artifact_id}; "
-            f"derived_artifact_id={chunk.derived_artifact_id}; chunk={chunk.chunk_index}; "
-            f"kind={chunk.chunk_kind}; strategy={chunk.prep_strategy_id}; similarity={chunk.similarity:.3f}]\n"
-            f"{chunk.content_text}"
-        )
+    def _conversation_first(results: list[ArtifactChunkSearchResult],
+                            conversation_id: str) -> list[ArtifactChunkSearchResult]:
+        """The current conversation's close matches (``CONVERSATION_CLOSE_FRACTION`` of the best) first."""
+        if not results:
+            return results
+        floor = CONVERSATION_CLOSE_FRACTION * max(chunk.hybrid_score for chunk in results)
+        close = [c for c in results if c.conversation_id == conversation_id and c.hybrid_score >= floor]
+        return close + [c for c in results if not any(c is k for k in close)]
 
     def retrieve(
         self,
         *,
         query_text: str,
         tenant_id: str,
-        motet_id: str,
+        project_id: str,
         principal_id: Optional[str],
         role: str,
         conversation_id: Optional[str],
@@ -457,30 +392,15 @@ class ArtifactRagRetriever:
         similarity_threshold: Optional[float] = None,
         token_budget: int = 4000,
         hybrid_enabled: bool = True,
-        vector_weight: float = 0.7,
-        lexical_weight: float = 0.3,
+        vector_weight: float = 0.5,
+        lexical_weight: float = 0.5,
         candidate_multiplier: int = 4,
-        position_ordered: bool = False,
     ) -> ArtifactRagSelection:
-        """Retrieve and format artifact chunks for a user query."""
+        """The chunks that answer a question best, within ``top_k`` and the token budget."""
 
         query = (query_text or "").strip()
         if not query:
-            return ArtifactRagSelection(chunks=[], context_text="", token_budget=token_budget)
-
-        if position_ordered and artifact_ids:
-            return self._retrieve_position_ordered(
-                tenant_id=tenant_id,
-                motet_id=motet_id,
-                principal_id=principal_id,
-                role=role,
-                conversation_id=conversation_id,
-                scope=scope,
-                artifact_ids=artifact_ids,
-                artifact_tags=artifact_tags,
-                top_k=top_k,
-                token_budget=token_budget,
-            )
+            return ArtifactRagSelection(chunks=[], token_budget=token_budget)
 
         raw_embedding = self._embedding_fn(query)
         query_embedding = raw_embedding.tolist() if hasattr(raw_embedding, "tolist") else list(raw_embedding)
@@ -491,7 +411,7 @@ class ArtifactRagRetriever:
         results = self._repository.search(
             query_embedding=query_embedding,
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             principal_id=principal_id,
             role=role,
             conversation_id=conversation_id,
@@ -501,16 +421,18 @@ class ArtifactRagRetriever:
             top_k=vector_top_k,
         )
         if hybrid_enabled:
-            lexical_candidates = self._repository.list_scoped_chunks(
+            # The sealed term index names the lexical candidates over the whole project (BM25 before decrypt).
+            lexical_candidates = self._repository.lexical_candidates(
+                query_text=query,
                 tenant_id=tenant_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 principal_id=principal_id,
                 role=role,
                 conversation_id=conversation_id,
                 scope=scope,
                 artifact_ids=artifact_ids,
                 artifact_tags=artifact_tags,
-                max_candidates=max(vector_top_k, final_top_k * max(1, int(candidate_multiplier or 4))),
+                limit=final_top_k * LEXICAL_CANDIDATES_PER_RESULT,
             )
             results = self._hybrid_candidates(
                 query_text=query,
@@ -519,36 +441,31 @@ class ArtifactRagRetriever:
                 vector_weight=vector_weight,
                 lexical_weight=lexical_weight,
             )
+            if scope is not ArtifactRetrievalScope.CONVERSATION and conversation_id:
+                results = self._conversation_first(results, str(conversation_id))
         else:
             for result in results:
                 result.hybrid_score = result.similarity
 
         threshold = similarity_threshold if similarity_threshold is not None else 0.0
         selected: list[ArtifactChunkSearchResult] = []
-        context_parts: list[str] = []
         used_tokens = 0
         max_tokens = max(1, int(token_budget or 4000))
+        seen_text: set[str] = set()
         for result in results:
             if result.similarity < threshold:
                 continue
-            formatted = self.format_chunk(result)
-            chunk_tokens = self._approx_tokens(formatted)
+            # The same text from another copy of a file (or repeated in one) is said once: the best-ranked copy,
+            # this conversation's first when there is one.
+            text_key = result.content_hash or result.content_text
+            if text_key in seen_text:
+                continue
+            seen_text.add(text_key)
+            chunk_tokens = self._approx_tokens(result.content_text)
             if used_tokens + chunk_tokens > max_tokens and selected:
                 break
-            if chunk_tokens > max_tokens:
-                max_chars = max_tokens * 4
-                formatted = formatted[:max_chars] + "\n[Chunk truncated to fit artifact RAG budget]"
-                chunk_tokens = self._approx_tokens(formatted)
             selected.append(result)
-            context_parts.append(formatted)
             used_tokens += chunk_tokens
             if len(selected) >= final_top_k:
                 break
-
-        context_text = ""
-        if context_parts:
-            context_text = (
-                "Relevant artifact context. Cite sources using the Source metadata when answering.\n\n"
-                + "\n\n---\n\n".join(context_parts)
-            )
-        return ArtifactRagSelection(chunks=selected, context_text=context_text, token_budget=max_tokens)
+        return ArtifactRagSelection(chunks=selected, token_budget=max_tokens)

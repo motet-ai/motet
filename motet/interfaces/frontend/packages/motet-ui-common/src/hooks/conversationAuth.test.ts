@@ -2,10 +2,10 @@
  * Motet - Motet UI Common - Conversation Auth Identity Tests
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Unit tests for principal identity and conversation-list sync planning.
@@ -16,6 +16,7 @@ import { test } from "node:test";
 import {
   authIdentityKey,
   jwtSubject,
+  jwtTenant,
   planConversationListSync,
 } from "./conversationAuth";
 import { defaultAuthState, type AuthState } from "../types";
@@ -50,6 +51,18 @@ test("authIdentityKey changes when JWT sub changes", () => {
   const alice = auth({ jwt: makeJwt({ sub: "alice" }) });
   const bob = auth({ jwt: makeJwt({ sub: "bob" }) });
   assert.notEqual(authIdentityKey(alice), authIdentityKey(bob));
+});
+
+test("jwtTenant reads string tenant claims and skips object org claims", () => {
+  assert.equal(jwtTenant(makeJwt({ sub: "alice", tenant_id: "acme" })), "acme");
+  assert.equal(jwtTenant(makeJwt({ sub: "alice", organization: { acme: {} } })), null);
+});
+
+test("authIdentityKey includes tenant so the same user in two orgs is distinct", () => {
+  const acme = auth({ jwt: makeJwt({ sub: "alice", tenant_id: "acme" }) });
+  const demo = auth({ jwt: makeJwt({ sub: "alice", tenant_id: "demo-org" }) });
+  assert.equal(authIdentityKey(acme), "jwt:alice:acme");
+  assert.notEqual(authIdentityKey(acme), authIdentityKey(demo));
 });
 
 test("authIdentityKey uses API key when no JWT is present", () => {

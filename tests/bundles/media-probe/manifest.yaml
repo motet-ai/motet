@@ -1,0 +1,14 @@
+format_version: "1"
+type: tools
+namespace: "media-probe"
+name: "media-probe"
+version: "0.1.0"
+description: "Media routing test: stores a video as the bundle's own artifact and runs core.derive_video_visuals by name, so a bundle seat's call reaches the tenant's media seat; reports which worker and component ran it."
+load_order:
+  - commands
+  - tools
+# The one core command it calls, and its own artifacts.
+permissions:
+  commands:
+    - core.derive_video_visuals
+  artifacts: own

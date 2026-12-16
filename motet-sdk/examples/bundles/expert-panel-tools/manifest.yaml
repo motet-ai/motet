@@ -1,0 +1,17 @@
+format_version: "1"
+type: tools
+namespace: "expert-panel"
+name: "expert-panel-tools"
+version: "0.1.0"
+description: "The commands and tools of the expert-panel bundle."
+# Its code reaches the agents and workflows of the expert-panel bundle.
+depends_on:
+  - expert-panel
+load_order:
+  - config
+  - commands
+  - tools
+  - workflows
+# What the code may reach through MotetContext (nothing it does not name).
+# Its own state, commands and tools need no declaration.
+permissions: {}

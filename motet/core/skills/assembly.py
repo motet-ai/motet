@@ -1,24 +1,48 @@
 """
-Motet — skill relevance + turn assembly
+Motet — skill turn assembly
 
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-09
 
 Description:
-    Builds skill catalogs from the worker registry, detects explicit user
-    activations, loads SKILL.md bodies on demand, and returns system Messages
-    plus SkillRef rows.
+    Builds the skill catalog message from the turn's skill list (the whole
+    list, or past the cut-off a one-line pointer to ``core.tools_search``),
+    loads the
+    turn's active skills (carried from earlier turns, plus the ones the user
+    names with ``/name`` or ``$name``) as protected system messages, and
+    builds the activation text and payload ``core.activate_skill`` returns.
 
 Dependencies:
     - hashlib, re, structlog, typing
     - motet.core.types.Message, SkillRef
     - motet.core.skills.parser, motet.core.skills.registry
+    - motet.core.skills.turn_skills: the per-turn skill list every function here reads
 
 Usage:
-    from motet.core.skills.assembly import assemble_skills_for_turn
+    from motet.core.skills.assembly import active_skills_for_turn, build_skill_catalog_for_turn
+
+    messages, refs = build_skill_catalog_for_turn(turn_skills)
+    skill_messages, skill_refs = active_skills_for_turn(user_text, turn_skills, carried_ids=["acme.pdf"])
+
+Notes:
+    - Only ``/name`` and ``$name`` activate a skill from the user's message; a
+      skill named in prose is left to the model, which has the catalog.
+    - Activation text carries the SKILL.md body, the frontmatter
+      ``compatibility`` when present, and the skill's resource listing.
+      ``allowed-tools`` is not shown to the model.
+    - Activation messages and payloads carry ``content_kind: agent_skill``.
+    - The catalog reads names and descriptions only; activation and the
+      bundle's ``config/exec.yaml`` read the skill's files through
+      ``RegisteredSkill.files_ready()``, which fetches a skills bundle's
+      files the first time on a worker that registered it from its catalog.
+    - A discovery-mode agent with more than ``Config.skill_catalog_max_listed``
+      skills gets the one-line note instead of the catalog
+      (``TurnSkills.catalog_listed``); ``core.tools_search``, which every turn
+      offers, ranks the turn's skills, and ``/name`` and ``$name`` still load a
+      skill directly.
 """
 
 from __future__ import annotations
@@ -27,210 +51,66 @@ import hashlib
 import re
 from html import escape
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import structlog
 
-from motet.core.skills.parser import parse_skill_markdown
-from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-from motet.core.skills.script_usage import parse_script_usage_yaml
-from motet.core.types import Message, SkillRef
+from motet.core.skills.parser import ParsedSkillDoc, parse_skill_markdown
+from motet.core.skills.registry import RegisteredSkill
+from motet.core.skills.turn_skills import ACTIVATE_SKILL_TOOL as _ACTIVATE_SKILL_TOOL
+from motet.core.skills.turn_skills import SKILL_SHELL_TOOL as _SKILL_SHELL_TOOL
+from motet.core.skills.turn_skills import TurnSkills
+from motet.core.types import AGENT_SKILL_CATALOG_CONTENT_KIND, AGENT_SKILL_CONTENT_KIND, Message, SkillRef
 
 logger = structlog.get_logger(__name__)
 
-_ACTIVATE_SKILL_TOOL = "core.activate_skill"
-_WORKSPACE_SHELL_TOOL = "core.workspace_shell_exec"
 _FAIL_FAST_SHELL_PRELUDE = "set -euo pipefail"
 
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+-]*")
-_STOPWORDS = {
-    "about",
-    "after",
-    "also",
-    "and",
-    "any",
-    "are",
-    "ask",
-    "asks",
-    "can",
-    "check",
-    "does",
-    "file",
-    "first",
-    "for",
-    "from",
-    "has",
-    "have",
-    "into",
-    "its",
-    "make",
-    "out",
-    "please",
-    "produce",
-    "save",
-    "skill",
-    "that",
-    "the",
-    "then",
-    "this",
-    "use",
-    "user",
-    "want",
-    "wants",
-    "what",
-    "when",
-    "with",
-}
-
-
-def _normalize_allowlist(skill_ids: Optional[Sequence[str]]) -> Set[str]:
-    if not skill_ids:
-        return set()
-    return {str(s).strip() for s in skill_ids if str(s).strip()}
-
-
-def _source_priority(source: str) -> int:
-    """Lower numbers win when several skills share the same visible name."""
-    order = {
-        "project": 0,
-        "configured": 1,
-        "user": 2,
-        "bundle": 3,
-        "core": 4,
-    }
-    return order.get(str(source or "").strip().lower(), 50)
-
-
-def _tokens(text: str, *, include_stopwords: bool = False) -> Set[str]:
-    tokens = {m.group(0) for m in _TOKEN_RE.finditer(text.lower())}
-    if include_stopwords:
-        return tokens
-    return {token for token in tokens if len(token) >= 3 and token not in _STOPWORDS}
-
-
-def _skill_relevance_score(user_text: str, rec: RegisteredSkill) -> int:
-    """Score skill relevance so strong name/id hits survive the max-skills cap."""
-    if not user_text.strip():
-        return 0
-
-    user_all_tokens = _tokens(user_text, include_stopwords=True)
-    user_terms = _tokens(user_text)
-    if not user_terms and not user_all_tokens:
-        return 0
-
-    skill_id_tail = rec.skill_id.rsplit(".", 1)[-1].lower()
-    name_tokens = _tokens(rec.name.replace("-", " "), include_stopwords=True)
-    id_tokens = _tokens(skill_id_tail.replace("-", " "), include_stopwords=True)
-    description_tokens = _tokens(rec.description)
-
-    score = 0
-
-    # The strongest signal is the user naming the skill directly: "Use the PDF skill".
-    if rec.name.lower() in user_all_tokens or skill_id_tail in user_all_tokens:
-        score += 100
-    if name_tokens & user_all_tokens:
-        score += 60 * len(name_tokens & user_all_tokens)
-    if id_tokens & user_all_tokens:
-        score += 50 * len(id_tokens & user_all_tokens)
-
-    description_hits = user_terms & description_tokens
-    score += 10 * len(description_hits)
-
-    # Preserve a small amount of phrase/sub-string recall without letting common
-    # words such as "this" or "skill" make unrelated skills look equivalent.
-    haystack = f"{rec.name}\n{skill_id_tail}\n{rec.description}".lower()
-    for term in user_terms:
-        if term in haystack and term not in description_hits:
-            score += 2
-
-    return score
-
-
-def _skill_relevant(user_text: str, rec: RegisteredSkill) -> bool:
-    """Return whether a skill has any positive relevance signal."""
-    return _skill_relevance_score(user_text, rec) > 0
-
-
-def _rank_relevant_skills(user_text: str, candidates: Sequence[RegisteredSkill]) -> List[RegisteredSkill]:
-    scored = [
-        (score, rec)
-        for rec in candidates
-        if (score := _skill_relevance_score(user_text, rec)) > 0
-    ]
-    scored.sort(key=lambda item: (-item[0], item[1].skill_id))
-    return [rec for _, rec in scored]
-
-
-def _candidate_skills(
-    skill_allowlist: Optional[Sequence[str]],
-    *,
-    discovery_mode: bool = False,
-) -> List[RegisteredSkill]:
-    allow = _normalize_allowlist(skill_allowlist)
-    if not allow and not discovery_mode:
-        return []
-
-    reg = get_skill_registry()
-    candidates: List[RegisteredSkill] = []
-    if discovery_mode:
-        discovered = sorted(reg.list_all(), key=lambda r: r.skill_id)
-        if allow:
-            allow_set = set(allow)
-            candidates = [rec for rec in discovered if rec.skill_id in allow_set]
-        else:
-            candidates = discovered
-    else:
-        for sid in sorted(allow):
-            rec = reg.get(sid)
-            if rec:
-                candidates.append(rec)
-    return candidates
-
-
-def _catalog_visible_skills(candidates: Sequence[RegisteredSkill]) -> List[RegisteredSkill]:
-    by_name: Dict[str, RegisteredSkill] = {}
-    for rec in candidates:
-        key = rec.name.strip().lower()
-        existing = by_name.get(key)
-        if existing is None:
-            by_name[key] = rec
-            continue
-        current_key = (_source_priority(rec.source), rec.skill_id)
-        existing_key = (_source_priority(existing.source), existing.skill_id)
-        if current_key < existing_key:
-            by_name[key] = rec
-    return sorted(by_name.values(), key=lambda r: (_source_priority(r.source), r.name, r.skill_id))
-
-
-def _skill_ref_for_record(rec: RegisteredSkill, *, bundle_version_by_id: Optional[dict] = None) -> SkillRef:
-    bv_map = bundle_version_by_id or {}
+def _skill_ref_for_record(rec: RegisteredSkill) -> SkillRef:
     return SkillRef(
         skill_id=rec.skill_id,
         name=rec.name,
         bundle_id=rec.bundle_id,
-        bundle_version=bv_map.get(rec.bundle_id) or rec.bundle_version,
+        bundle_version=rec.bundle_version,
         source=rec.source,
     )
 
 
-def build_skill_catalog_for_turn(
-    skill_allowlist: Optional[Sequence[str]],
-    *,
-    discovery_mode: bool = False,
-    bundle_version_by_id: Optional[dict] = None,
-) -> Tuple[List[Message], List[SkillRef], List[RegisteredSkill]]:
-    """Build a compact Agent Skills catalog without loading full SKILL.md bodies."""
-    candidates = _candidate_skills(skill_allowlist, discovery_mode=discovery_mode)
-    visible = _catalog_visible_skills(candidates)
+_TOOLS_SEARCH_TOOL = "core.tools_search"
+
+
+def build_skill_catalog_for_turn(turn: TurnSkills) -> Tuple[List[Message], List[SkillRef]]:
+    """Build a compact Agent Skills catalog of the turn's list without loading full SKILL.md bodies.
+
+    Past the cut-off (``TurnSkills.catalog_listed`` false) the catalog is one
+    line pointing at ``core.tools_search`` and lists no skills.
+    """
+    visible = list(turn.skills)
     if not visible:
-        return [], [], []
+        return [], []
+    if not turn.catalog_listed:
+        note = (
+            f"{len(visible)} Agent Skills are available: find one for a task with `{_TOOLS_SEARCH_TOOL}` "
+            f"(skills come back with type `skill`), then load it with `{_ACTIVATE_SKILL_TOOL}` before proceeding."
+        )
+        return [
+            Message(
+                role="system",
+                content=note,
+                metadata={
+                    "content_kind": AGENT_SKILL_CATALOG_CONTENT_KIND,
+                    "skill_ids": [],
+                    "activation_tool": _ACTIVATE_SKILL_TOOL,
+                },
+            )
+        ], []
 
     lines = [
         "# Available Agent Skills",
         "",
         "The following skills provide specialized instructions for matching tasks.",
-        f"When a task matches a skill description, call `{_ACTIVATE_SKILL_TOOL}` with the skill's `name` or `skill_id` before proceeding.",
+        f"When a task matches a skill description, call `{_ACTIVATE_SKILL_TOOL}` with the skill's `name` before proceeding.",
         "Do not assume the full workflow until the skill has been activated.",
         "",
         "<available_skills>",
@@ -247,21 +127,27 @@ def build_skill_catalog_for_turn(
             ]
         )
     lines.append("</available_skills>")
-    refs = [_skill_ref_for_record(rec, bundle_version_by_id=bundle_version_by_id) for rec in visible]
+    refs = [_skill_ref_for_record(rec) for rec in visible]
     return [
         Message(
             role="system",
             content="\n".join(lines),
             metadata={
-                "content_kind": "agent_skill_catalog",
+                "content_kind": AGENT_SKILL_CATALOG_CONTENT_KIND,
                 "skill_ids": [rec.skill_id for rec in visible],
                 "activation_tool": _ACTIVATE_SKILL_TOOL,
             },
         )
-    ], refs, visible
+    ], refs
 
 
-def _is_hidden_runtime_resource(path: str) -> bool:
+def skill_workspace_folder(name: str) -> str:
+    """Where a skill's files sit in its workspace, and where ``core.skill_shell`` commands start."""
+    return f"/scratch/skills/{name}"
+
+
+def is_hidden_runtime_resource(path: str) -> bool:
+    """A Python cache file under a skill folder: never listed, never placed in a workspace."""
     parts = path.split("/")
     return "__pycache__" in parts or path.endswith((".pyc", ".pyo"))
 
@@ -276,13 +162,13 @@ def _safe_resource_paths(skill_dir: Path, *, limit: int = 50) -> List[str]:
                 rel = path.relative_to(skill_dir).as_posix()
             except ValueError:
                 continue
-            if _is_hidden_runtime_resource(rel):
+            if is_hidden_runtime_resource(rel):
                 continue
             resources.append(rel)
             if len(resources) >= limit:
                 break
-    except Exception as e:
-        logger.debug("skill_resource_listing_failed", skill_dir=str(skill_dir), error=str(e))
+    except OSError as e:
+        logger.warning("skill_resource_listing_failed", skill_dir=str(skill_dir), error=str(e))
     return resources
 
 
@@ -317,33 +203,19 @@ def _resource_groups_block(resource_groups: Dict[str, List[str]]) -> str:
     return "\n<skill_resource_groups>\n" + "\n".join(lines) + "\n</skill_resource_groups>"
 
 
-def _load_script_usage(skill_dir: Path) -> Tuple[List[Dict[str, object]], Optional[str]]:
-    """Load optional script usage metadata from scripts.yaml or usage.yaml."""
-    for filename in ("scripts.yaml", "scripts.yml", "usage.yaml", "usage.yml"):
-        path = skill_dir / filename
-        if not path.is_file():
-            continue
-        try:
-            return [item for item in parse_script_usage_yaml(path).to_list()], None
-        except Exception as e:
-            logger.warning(
-                "skill_script_usage_parse_failed",
-                path=str(path),
-                error=str(e),
-            )
-            return [], str(e)
-    return [], None
+def skill_bundle_root(rec: RegisteredSkill) -> Optional[Path]:
+    """The bundle folder holding a bundle skill's ``skills/<name>/`` (its files fetched first); None for any other skill."""
+    skills_dir = rec.files_ready().parent.parent
+    if rec.source != "bundle" or skills_dir.name != "skills":
+        return None
+    return skills_dir.parent
 
 
-def _bundle_exec_config_for_skill(rec: RegisteredSkill) -> Dict[str, object]:
-    """Read bundle config/exec.yaml for activation-time execution hints."""
-    if rec.source != "bundle":
+def bundle_exec_config(rec: RegisteredSkill) -> Dict[str, Any]:
+    """The skill's bundle ``config/exec.yaml``; empty for a non-bundle skill, a bundle without one, or a bad file."""
+    bundle_root = skill_bundle_root(rec)
+    if bundle_root is None:
         return {}
-    skill_dir = rec.skill_md_path.parent
-    skills_dir = skill_dir.parent
-    if skills_dir.name != "skills":
-        return {}
-    bundle_root = skills_dir.parent
     for filename in ("exec.yaml", "exec.yml"):
         path = bundle_root / "config" / filename
         if not path.is_file():
@@ -352,13 +224,14 @@ def _bundle_exec_config_for_skill(rec: RegisteredSkill) -> Dict[str, object]:
             import yaml  # type: ignore[import]
 
             loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except Exception:
+        except Exception as e:
+            logger.warning("skill_exec_config_unreadable", skill_id=rec.skill_id, path=str(path), error=str(e))
             return {}
         return loaded if isinstance(loaded, dict) else {}
     return {}
 
 
-def _runtime_capabilities_from_config(exec_config: Dict[str, object]) -> List[str]:
+def runtime_capabilities_from_config(exec_config: Dict[str, object]) -> List[str]:
     raw = exec_config.get("runtime_capabilities")
     if not isinstance(raw, list):
         return []
@@ -369,149 +242,94 @@ def _runtime_capabilities_from_config(exec_config: Dict[str, object]) -> List[st
     return out
 
 
-def _script_usage_block(scripts: Sequence[Dict[str, object]]) -> str:
-    if not scripts:
-        return ""
-    lines = [
-        "\n<script_usage>",
-        "  <guidance>Use these commands as examples. When combining multiple shell steps, start "
-        f"the command with `{_FAIL_FAST_SHELL_PRELUDE}` so validation or setup failures produce "
-        "a failed process_status instead of being hidden by a later successful command.</guidance>",
-    ]
-    for script in scripts:
-        lines.extend(
-            [
-                "  <script>",
-                f"    <name>{escape(str(script.get('name', '') or ''))}</name>",
-                f"    <path>{escape(str(script.get('path', '') or ''))}</path>",
-                f"    <description>{escape(str(script.get('description', '') or ''))}</description>",
-                f"    <command>{escape(str(script.get('command', '') or ''))}</command>",
-            ]
-        )
-        inputs = script.get("inputs")
-        if isinstance(inputs, list) and inputs:
-            lines.append("    <inputs>")
-            for item in inputs:
-                if isinstance(item, dict):
-                    lines.append(
-                        "      <input"
-                        f" name=\"{escape(str(item.get('name', '') or ''))}\""
-                        f" type=\"{escape(str(item.get('type', '') or ''))}\""
-                        f" recommended_path=\"{escape(str(item.get('recommended_path', '') or ''))}\""
-                        " />"
-                    )
-            lines.append("    </inputs>")
-        outputs = script.get("outputs")
-        if isinstance(outputs, list) and outputs:
-            lines.append("    <outputs>")
-            for item in outputs:
-                if isinstance(item, dict):
-                    lines.append(
-                        "      <output"
-                        f" name=\"{escape(str(item.get('name', '') or ''))}\""
-                        f" type=\"{escape(str(item.get('type', '') or ''))}\""
-                        f" recommended_path=\"{escape(str(item.get('recommended_path', '') or ''))}\""
-                        " />"
-                    )
-            lines.append("    </outputs>")
-        lines.append("  </script>")
-    lines.append("</script_usage>")
-    return "\n".join(lines)
+def linked_skill_folders(skill_dir: Path) -> List[Path]:
+    """The sibling skill folders this skill links to by relative path, transitively (at most 16).
 
+    Read from the skill's own text files and each sibling's
+    (``motet_sdk.skill_links``): a ``../<sibling>/...`` link to a folder
+    beside this one that holds a ``SKILL.md``. The workspace places them
+    beside the skill, so a published set's relative paths work as written.
+    """
+    from motet_sdk.skill_links import MAX_LINKED, TEXT_SUFFIXES, skill_links
 
-def _runner_tools_for_skill(rec: RegisteredSkill) -> List[Dict[str, str]]:
-    """Return bundle-declared runner tools already registered for this skill."""
-    if rec.source != "bundle" or not rec.bundle_id or not rec.name:
-        return []
+    root = skill_dir.parent
 
-    try:
-        from motet.core.tools import registry as tool_registry
-    except Exception as e:
-        logger.debug(
-            "skill_runner_tool_listing_registry_unavailable",
-            skill_id=rec.skill_id,
-            error=str(e),
-        )
-        return []
+    def _direct(folder: Path) -> List[str]:
+        files: Dict[str, bytes] = {}
+        for path in folder.rglob("*"):
+            if path.is_file() and not path.is_symlink() and path.name.lower().endswith(TEXT_SUFFIXES):
+                try:
+                    files[f"skills/{folder.name}/{path.relative_to(folder).as_posix()}"] = path.read_bytes()
+                except OSError:
+                    continue
+        names, _broken = skill_links(_SiblingView(root, files), f"skills/{folder.name}")
+        return [str(name) for name in names]
 
-    prefix = f"{rec.bundle_id}.{rec.name}."
-    try:
-        items = tool_registry.list_items() or {}
-    except Exception as e:
-        logger.debug(
-            "skill_runner_tool_listing_failed",
-            skill_id=rec.skill_id,
-            prefix=prefix,
-            error=str(e),
-        )
-        return []
-
-    out: List[Dict[str, str]] = []
-    for name in sorted(n for n in items if n.startswith(prefix)):
-        tool = items.get(name)
-        out.append(
-            {
-                "name": name,
-                "description": str(getattr(tool, "description", "") or ""),
-                "category": str(getattr(tool, "category", "") or ""),
-            }
-        )
+    out: List[Path] = []
+    queue = _direct(skill_dir)
+    while queue and len(out) < MAX_LINKED:
+        name = queue.pop(0)
+        sibling = root / name
+        if sibling == skill_dir or sibling in out or not (sibling / "SKILL.md").is_file():
+            continue
+        out.append(sibling)
+        queue.extend(_direct(sibling))
     return out
 
 
-def _activated_skill_content(
+class _SiblingView(dict):  # type: ignore[type-arg]
+    """A skill's text files, answering ``skills/<name>/SKILL.md in view`` for any sibling on disk."""
+
+    def __init__(self, root: Path, files: Dict[str, bytes]) -> None:
+        super().__init__(files)
+        self._root = root
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        parts = str(key).split("/")
+        return len(parts) == 3 and parts[0] == "skills" and parts[2] == "SKILL.md" and (self._root / parts[1] / "SKILL.md").is_file()
+
+
+def uv_run_scripts(skill_dir: Path) -> List[str]:
+    """The skill's scripts that declare packages in a ``# /// script`` block (PEP 723), relative to its folder.
+
+    Publish resolved their packages into the exec image; ``uv run`` installs
+    them from there, so these are the scripts to run with ``uv run``.
+    """
+    from motet_sdk.inline_script import is_script, read_block
+
+    out: List[str] = []
+    for path in sorted(p for p in skill_dir.rglob("*") if p.is_file() and not p.is_symlink()):
+        rel = path.relative_to(skill_dir).as_posix()
+        if is_hidden_runtime_resource(rel):
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if is_script(rel, data) and read_block(rel, data.decode("utf-8", errors="replace")) is not None:
+            out.append(rel)
+    return out
+
+
+def _activation_text(
     rec: RegisteredSkill,
+    doc: ParsedSkillDoc,
     *,
-    runner_tools: Optional[Sequence[Dict[str, str]]] = None,
-) -> Tuple[
-    str,
-    str,
-    List[str],
-    str,
-    Dict[str, List[str]],
-    List[Dict[str, object]],
-    Optional[str],
-    Optional[str],
-]:
-    doc = parse_skill_markdown(rec.skill_md_path)
+    resources: Sequence[str],
+    resource_groups: Dict[str, List[str]],
+    runtime_capabilities: Sequence[str],
+    uv_scripts: Sequence[str] = (),
+    linked: Sequence[str] = (),
+) -> str:
+    """The ``<skill_content>`` block the model reads for one activated skill."""
     material = doc.body.strip() or doc.description
-    skill_dir = rec.skill_md_path.parent
-    resources = _safe_resource_paths(skill_dir)
-    resource_groups = _categorized_resource_paths(resources)
     resource_lines = "\n".join(f"  <file>{path}</file>" for path in resources)
     resources_block = f"\n<skill_resources>\n{resource_lines}\n</skill_resources>" if resources else ""
     resource_groups_block = _resource_groups_block(resource_groups)
-    script_usage, script_usage_error = _load_script_usage(skill_dir)
-    script_usage_block = _script_usage_block(script_usage)
-    exec_config = _bundle_exec_config_for_skill(rec)
-    runtime_capabilities = _runtime_capabilities_from_config(exec_config)
-    allowed_tools = doc.raw_frontmatter.get("allowed-tools")
-    allowed_tools_value = allowed_tools.strip() if isinstance(allowed_tools, str) and allowed_tools.strip() else None
-    allowed_tools_block = (
-        "\n<allowed_tools_guidance>"
-        f"{escape(allowed_tools_value)}"
-        "</allowed_tools_guidance>\n"
-        "The allowed-tools frontmatter is portability guidance only; Motet does not grant tool access from it."
-        if allowed_tools_value
-        else ""
-    )
-    tools = list(runner_tools or [])
-    tool_lines = "\n".join(
-        (
-            "  <tool>"
-            f"<name>{tool.get('name', '')}</name>"
-            f"<description>{tool.get('description', '')}</description>"
-            "</tool>"
-        )
-        for tool in tools
-    )
-    tools_block = (
-        "\n<skill_runner_tools>\n"
-        f"{tool_lines}\n"
-        "</skill_runner_tools>\n"
-        "Use these callable tools for this skill when their typed entrypoints match the task."
-        if tools
-        else ""
+    compatibility_block = (
+        f"\n<compatibility>{escape(doc.compatibility)}</compatibility>" if doc.compatibility else ""
     )
     runtime_block = (
         "\n  <runtime_capabilities>"
@@ -520,109 +338,133 @@ def _activated_skill_content(
         if runtime_capabilities
         else ""
     )
+    uv_block = (
+        "\n  <uv_run_scripts>"
+        + "".join(f"<script>{escape(s)}</script>" for s in uv_scripts)
+        + "</uv_run_scripts>\n"
+        f"  <uv_run_note>Run these with `uv run <script>` (for example `uv run {escape(uv_scripts[0])}`): each "
+        "declares its packages in a '# /// script' block, and uv installs them from the skill's image with no "
+        "download. Plain python3 does not see them.</uv_run_note>"
+        if uv_scripts
+        else ""
+    )
+    linked_block = (
+        "\n  <linked_skills>"
+        + "".join(f"<skill>{escape(name)}</skill>" for name in linked)
+        + "</linked_skills>\n"
+        "  <linked_skills_note>This skill reads these sibling skills by relative path (../<name>/...); their "
+        "folders are placed beside it in the workspace. Their instructions are not loaded: read a sibling's "
+        "SKILL.md when this skill says to.</linked_skills_note>"
+        if linked
+        else ""
+    )
     execution_block = (
         "\n<skill_execution>\n"
-        f"  <tool>{_WORKSPACE_SHELL_TOOL}</tool>\n"
-        "  <working_directory>/scratch</working_directory>\n"
-        f"  <skill_directory>/scratch/skills/{rec.name}</skill_directory>\n"
-        f"{runtime_block}\n"
-        "  <notes>Use this activation-gated shell tool to run commands documented by this skill. "
-        "Materialize user files with input_artifacts and persist generated files with output_paths. "
+        f"  <tool>{_SKILL_SHELL_TOOL}</tool>\n"
+        f"  <skill_id>{rec.skill_id}</skill_id>\n"
+        f"  <working_directory>{skill_workspace_folder(rec.name)}</working_directory>\n"
+        f"  <skill_directory>{skill_workspace_folder(rec.name)}</skill_directory>\n"
+        f"{runtime_block}{uv_block}{linked_block}\n"
+        f"  <notes>Run the commands this skill documents with {_SKILL_SHELL_TOOL} and skill_id {rec.skill_id}. "
+        "Commands start in the skill's folder, so its relative paths (scripts/..., references/...) work as written. "
+        "Your own code that is not this skill's goes in core.code_shell. "
+        "To read, write or edit one file in this skill's workspace, use core.skill_file_read, core.skill_file_write "
+        f"or core.skill_file_edit with skill_id {rec.skill_id}; relative paths start in the skill's folder. "
+        "core.skill_file_read on a PNG, JPEG, GIF or WebP shows you the image, so you can check what you rendered. "
+        "Materialize user files with input_artifacts. Write the files the user should get into /scratch/outputs: "
+        "each file a call writes there is kept and goes to the user with your reply. output_paths keeps other "
+        "files without sending them. "
         "When a document attachment has both an extracted-text artifact and a source_artifact_id, "
         "pass the source_artifact_id to input_artifacts for binary file operations. "
-        "Prefer writing generated files under /scratch and declaring output_paths so the tool returns artifact ids "
-        "and previews instead of using cat for file transfer. After each call, inspect process_status and returncode; "
+        "After each call, inspect process_status and returncode; "
         "if process_status is failed, use stdout/stderr to correct the command or script arguments. "
         f"When running more than one shell step, begin with `{_FAIL_FAST_SHELL_PRELUDE}` so earlier failures "
         "are reflected in process_status.</notes>\n"
         "</skill_execution>"
     )
-    full_text = (
+    return (
         f"<skill_content name=\"{doc.name}\" skill_id=\"{rec.skill_id}\">\n"
         f"# Skill: {doc.name}\n\n"
-        f"{doc.description}\n\n"
+        f"{doc.description}\n"
+        f"{compatibility_block}\n"
         f"{material}\n\n"
-        f"Skill directory: {skill_dir}\n"
-        "Relative paths in this skill are relative to the skill directory."
+        f"Skill directory: {skill_workspace_folder(rec.name)}\n"
+        f"Relative paths in this skill are relative to the skill directory, where {_SKILL_SHELL_TOOL} commands start."
         f"{resources_block}\n"
         f"{resource_groups_block}\n"
-        f"{script_usage_block}\n"
-        f"{allowed_tools_block}\n"
-        f"{tools_block}\n"
         f"{execution_block}\n"
         "</skill_content>"
     )
-    fp = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
-    return (
-        full_text,
-        str(skill_dir),
-        resources,
-        fp,
-        resource_groups,
-        script_usage,
-        script_usage_error,
-        allowed_tools_value,
-    )
 
 
-def activate_skill_record(
-    rec: RegisteredSkill,
-    *,
-    bundle_version_by_id: Optional[dict] = None,
-) -> Tuple[Message, SkillRef, Dict[str, object]]:
+def activate_skill_record(rec: RegisteredSkill) -> Tuple[Message, SkillRef, Dict[str, object]]:
     """Load one full skill body and wrap it for model context or tool results."""
-    runner_tools = _runner_tools_for_skill(rec)
-    (
-        full_text,
-        skill_dir,
-        resources,
-        fp,
-        resource_groups,
-        script_usage,
-        script_usage_error,
-        allowed_tools,
-    ) = _activated_skill_content(
+    skill_md = rec.files_ready()
+    doc = parse_skill_markdown(skill_md)
+    skill_dir = str(skill_md.parent)
+    resources = _safe_resource_paths(skill_md.parent)
+    resource_groups = _categorized_resource_paths(resources)
+    exec_config = bundle_exec_config(rec)
+    runtime_capabilities = runtime_capabilities_from_config(exec_config)
+    uv_scripts = uv_run_scripts(skill_md.parent)
+    linked = [folder.name for folder in linked_skill_folders(skill_md.parent)]
+    full_text = _activation_text(
         rec,
-        runner_tools=runner_tools,
+        doc,
+        resources=resources,
+        resource_groups=resource_groups,
+        runtime_capabilities=runtime_capabilities,
+        uv_scripts=uv_scripts,
+        linked=linked,
     )
-    ref = _skill_ref_for_record(rec, bundle_version_by_id=bundle_version_by_id)
+    fp = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+    ref = _skill_ref_for_record(rec)
     ref.content_fingerprint = fp
-    exec_config = _bundle_exec_config_for_skill(rec)
-    runtime_capabilities = _runtime_capabilities_from_config(exec_config)
     message = Message(
         role="system",
         content=full_text,
         metadata={
             "skill_id": rec.skill_id,
             "source": rec.source,
-            "content_kind": "agent_skill",
+            "content_kind": AGENT_SKILL_CONTENT_KIND,
             "skill_directory": skill_dir,
         },
     )
     execution_payload: Dict[str, object] = {
-        "tool": _WORKSPACE_SHELL_TOOL,
-        "lifetime": "workspace",
-        "workspace_mode": "workspace",
-        "working_directory": "/scratch",
-        "skill_directory": f"/scratch/skills/{rec.name}",
+        "tool": _SKILL_SHELL_TOOL,
+        "skill_id": rec.skill_id,
+        "workspace": "skill",
+        "working_directory": skill_workspace_folder(rec.name),
+        "skill_directory": skill_workspace_folder(rec.name),
         "input_artifacts_param": "input_artifacts",
         "output_paths_param": "output_paths",
+        "outputs_dir": "/scratch/outputs",
         "result_contract": {
             "process_status": "succeeded | failed | timed_out",
             "returncode": "process exit code; 0 means the command succeeded",
-            "output_artifacts": "declared output_paths persisted as Artifact Store artifacts, with previews for text-like files",
+            "output_artifacts": (
+                "files kept as artifacts: those under /scratch/outputs (sent to the user with your reply) and the "
+                "declared output_paths, with previews for text-like files"
+            ),
+            "unkept_files": "files the command wrote elsewhere, which the user cannot open",
         },
         "fail_fast_shell_prelude": _FAIL_FAST_SHELL_PRELUDE,
         "guidance": (
-            "Run scripts from skill_directory (for example /scratch/skills/<skill>/scripts/name.py), "
-            "materialize user files with input_artifacts, "
-            "and prefer output_paths for generated files. For multi-step commands, start with "
+            f"Pass skill_id {rec.skill_id} on every {_SKILL_SHELL_TOOL} and skill file tool call. "
+            "Commands start in skill_directory, so run scripts by their relative path (for example "
+            "python3 scripts/name.py), materialize user files with input_artifacts, "
+            "and write the files the user should get into /scratch/outputs. For multi-step commands, start with "
             f"`{_FAIL_FAST_SHELL_PRELUDE}` so setup or validation failures make process_status fail. "
             "If a script invocation fails, "
-            "use stdout/stderr to adjust arguments and retry. Do not run package-manager "
-            "installation commands unless workspace_shell_exec reports bootstrap is enabled."
+            "use stdout/stderr to adjust arguments and retry. The skill's image has its packages: "
+            "do not pip-install them; a script that declares inline dependencies runs with uv run, "
+            "which installs them from the image with no download."
         ),
     }
+    if uv_scripts:
+        execution_payload["uv_run_scripts"] = list(uv_scripts)
+    if linked:
+        execution_payload["linked_skills"] = list(linked)
     if runtime_capabilities:
         execution_payload["runtime_capabilities"] = runtime_capabilities
     base_image_stack = exec_config.get("base_image_stack")
@@ -630,6 +472,7 @@ def activate_skill_record(
         execution_payload["base_image_stack"] = base_image_stack.strip()
 
     payload: Dict[str, object] = {
+        "content_kind": AGENT_SKILL_CONTENT_KIND,
         "skill_id": rec.skill_id,
         "name": rec.name,
         "description": rec.description,
@@ -639,49 +482,11 @@ def activate_skill_record(
         "content": full_text,
         "resources": resources,
         "resource_groups": resource_groups,
-        "script_usage": script_usage,
-        "tools": runner_tools,
         "content_fingerprint": fp,
     }
-    if script_usage_error:
-        payload["script_usage_error"] = script_usage_error
-    if allowed_tools:
-        payload["allowed_tools"] = allowed_tools
-        payload["allowed_tools_guidance"] = (
-            "Portability guidance from SKILL.md frontmatter only; Motet does not grant tool access from allowed-tools."
-        )
+    if doc.compatibility:
+        payload["compatibility"] = doc.compatibility
     return message, ref, payload
-
-
-def find_skill_by_name_or_id(
-    name: Optional[str] = None,
-    skill_id: Optional[str] = None,
-    *,
-    candidates: Optional[Sequence[RegisteredSkill]] = None,
-) -> Optional[RegisteredSkill]:
-    """Resolve an exact skill id first, then a visible skill name with source precedence."""
-    reg = get_skill_registry()
-    sid = str(skill_id or "").strip()
-    if sid:
-        rec = reg.get(sid)
-        if rec:
-            return rec
-
-    raw_name = str(name or "").strip().lower()
-    if not raw_name:
-        return None
-    pool = list(candidates) if candidates is not None else reg.list_all()
-    matches = [
-        rec
-        for rec in pool
-        if rec.name.lower() == raw_name
-        or rec.skill_id.lower() == raw_name
-        or rec.skill_id.rsplit(".", 1)[-1].lower() == raw_name
-    ]
-    if not matches:
-        return None
-    matches.sort(key=lambda r: (_source_priority(r.source), r.skill_id))
-    return matches[0]
 
 
 def detect_explicit_skill_activations(
@@ -690,55 +495,48 @@ def detect_explicit_skill_activations(
     *,
     max_skills: int = 3,
 ) -> List[RegisteredSkill]:
-    """Detect direct user requests such as `/pdf`, `$pdf`, or `use the pdf skill`."""
+    """The skills the user names with ``/name`` or ``$name`` (a skill's name or id), at most ``max_skills``."""
     lower = (user_text or "").lower()
     if not lower.strip():
         return []
 
     matched: List[RegisteredSkill] = []
-    seen: Set[str] = set()
-    for rec in _catalog_visible_skills(candidates):
-        names = {rec.name.lower(), rec.skill_id.lower(), rec.skill_id.rsplit(".", 1)[-1].lower()}
-        for name in names:
-            mention_patterns = [
-                rf"(?<!\w)[/$]{re.escape(name)}(?![\w-])",
-                rf"\b(?:use|activate|load|open)\s+(?:the\s+)?{re.escape(name)}\s+skill\b",
-                rf"\b{re.escape(name)}\s+skill\b",
-            ]
-            if any(re.search(pattern, lower) for pattern in mention_patterns):
-                if rec.skill_id not in seen:
-                    matched.append(rec)
-                    seen.add(rec.skill_id)
+    for rec in candidates:
+        for name in {rec.name.lower(), rec.skill_id.lower()}:
+            if re.search(rf"(?<!\w)[/$]{re.escape(name)}(?![\w-])", lower):
+                matched.append(rec)
                 break
     return matched[: max(1, int(max_skills or 1))]
 
 
-def activate_explicit_skills_for_turn(
+def active_skills_for_turn(
     user_message: str,
-    skill_allowlist: Optional[Sequence[str]],
+    turn: TurnSkills,
     *,
-    discovery_mode: bool = False,
+    carried_ids: Sequence[str] = (),
     max_skills: int = 3,
-    bundle_version_by_id: Optional[dict] = None,
 ) -> Tuple[List[Message], List[SkillRef]]:
-    """Load full skill content only when the user explicitly names a skill."""
-    candidates = _candidate_skills(skill_allowlist, discovery_mode=discovery_mode)
-    selected = detect_explicit_skill_activations(
-        user_message,
-        candidates,
-        max_skills=max_skills,
-    )
+    """The turn's active skills as ``agent_skill`` system messages, one per skill.
+
+    Active means carried from earlier turns (``carried_ids`` still in the
+    turn's list, in activation order), then the skills the user names this
+    turn that are not already active. A skill whose SKILL.md no longer loads
+    is logged and left out. The refs' ids are the conversation's active
+    skills after this turn's start.
+    """
+    by_id = {rec.skill_id: rec for rec in turn.skills}
+    selected = [by_id[sid] for sid in dict.fromkeys(carried_ids) if sid in by_id]
+    for rec in detect_explicit_skill_activations(user_message, turn.skills, max_skills=max_skills):
+        if rec not in selected:
+            selected.append(rec)
     messages: List[Message] = []
     refs: List[SkillRef] = []
     for rec in selected:
         try:
-            message, ref, _payload = activate_skill_record(
-                rec,
-                bundle_version_by_id=bundle_version_by_id,
-            )
+            message, ref, _payload = activate_skill_record(rec)
         except Exception as e:
             logger.warning(
-                "activate_explicit_skill_failed",
+                "activate_turn_skill_failed",
                 skill_id=rec.skill_id,
                 path=str(rec.skill_md_path),
                 error=str(e),
@@ -747,35 +545,3 @@ def activate_explicit_skills_for_turn(
         messages.append(message)
         refs.append(ref)
     return messages, refs
-
-
-
-def assemble_skills_for_turn(
-    user_message: str,
-    skill_allowlist: Optional[Sequence[str]],
-    *,
-    discovery_mode: bool = False,
-    max_skills: int = 3,
-    bundle_version_by_id: Optional[dict] = None,
-) -> Tuple[List[Message], List[SkillRef]]:
-    """
-    Backward-compatible wrapper for explicit skill activation only.
-
-    Args:
-        user_message: Latest user text for relevance heuristics.
-        skill_allowlist: Explicit skill ids (``bundle.slug``).
-        discovery_mode: When True, evaluate all locally-registered skills (optionally
-            intersected with skill_allowlist when provided).
-        max_skills: Upper bound for explicit skill activations.
-        bundle_version_by_id: Optional ``{bundle_id: version_sha}`` for SkillRef enrichment.
-
-    Returns:
-        (system_messages, skill_refs) — full skill bodies only for explicit requests.
-    """
-    return activate_explicit_skills_for_turn(
-        user_message,
-        skill_allowlist,
-        discovery_mode=discovery_mode,
-        max_skills=max_skills,
-        bundle_version_by_id=bundle_version_by_id,
-    )

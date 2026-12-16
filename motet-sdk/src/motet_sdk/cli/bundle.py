@@ -5,22 +5,53 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-11
 
 Description:
-    Developer experience for bundles: init (scaffold), lint (run linter locally),
-    and hot deploy for local Docker iteration. Use motet-cli deploy dir-deploy
-    or deploy git-deploy for deployment. Respects optional ``.bundleignore``
-    (host-only paths such as product ``cli/`` / ``deploy/``).
+    Developer experience for bundles: init (scaffolds a bundle of one type;
+    for tools: manifest with permissions,
+    config/exec.yaml, an example command and tool, tests; for skills with
+    ``--from``, imports Agent Skills folders unchanged from a git
+    repository, a zip archive or a local folder, ``motet_sdk.skills_import``), lint (the platform's linter, locally, plus the
+    SDK's contract checks: manifest schema and name, names imported from
+    motet_sdk, @motet.tool with a description), check (lint, permissions,
+    and for a tools bundle the image built as publish builds it, describe
+    inside it, the content key), run (one
+    call in the bundle's image against a local runtime stand-in:
+    ``--in-process`` runs it in this interpreter), test (the bundle's pytest
+    inside its image), and hot deploy for local Docker iteration; secrets
+    sets, lists and clears the values an admin sets on an installed bundle.
+    lint, check, run, test and secrets take ``--json`` and exit non-zero on
+    failure, for CI. Use motet deploy dir-deploy or deploy git-deploy for
+    deployment. Respects optional ``.bundleignore`` (host-only paths such as
+    product ``cli/`` / ``deploy/``).
 
 Dependencies:
     - click: CLI framework
+    - motet_sdk.bundle_build: lint, check, run and test
+    - motet_sdk.cli._scaffold: the files init writes
+    - motet_sdk.cli._output: --json and the failure contract
 
 Usage:
-    motet-cli bundle init [PATH]     # Scaffold a new bundle directory
-    motet-cli bundle lint [PATH]     # Run the bundle linter locally
-    motet-cli bundle hot-deploy [PATH] [--no-watch]
-                                    # Dev-only hot deploy via Mutagen sync (default: watch)
+    motet bundle init [PATH] [--type tools|skills|app|mcp] [--namespace NS]
+                                    # Scaffold a bundle of one type (tools: command, tool, tests)
+    motet bundle init PATH --type skills --from GIT_URL[#PATH] [--ref REF] [--network none|open|hosts:a,b]
+                                    # Import skill folders unchanged, pinned to the commit (or --from x.zip[#PATH] / a folder)
+    motet bundle lint [PATH] [--json]
+                                    # The platform's linter and the SDK's contract checks
+    motet bundle check [PATH] [--json]
+                                    # Everything publish would refuse, with Docker and no platform
+    motet bundle run NAME [PATH] [--data JSON] [--fresh] [--in-process | --no-container]
+                                    # One call in the bundle's image against a local runtime stand-in
+    motet bundle test [PATH] [PYTEST ARGS...] [--json]
+                                    # The bundle's own tests inside its image (nobody, read-only, no network)
+    motet bundle secrets list BUNDLE [--tenant T] [--json]
+    motet bundle secrets set BUNDLE NAME [VALUE | --from-file F] [--tenant T]
+    motet bundle secrets clear BUNDLE NAME [--tenant T]
+                                    # The values an admin sets on an installed bundle (its manifest's
+                                    # secrets:), over /api/v1/bundles/{bundle}/secrets; never printed
+    motet bundle hot-deploy [PATH] [--no-watch]
+                                    # Dev-only hot deploy (local stack: copied into the mounted /tmp/imf_dev; else Mutagen sync)
                                     #   --containers: cached auto-discovery (or live discovery)
                                     #   --remote-path: /tmp/imf_dev/<user>/<bundle_name>
                                     #   --disable-discovered-container-caching to ignore cache
@@ -34,9 +65,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import click
 
@@ -45,19 +77,13 @@ from ._config import (
     get_cli_config,
     set_cli_config_value,
 )
+from ._output import CliError, emit_json, json_option
 
 
 @click.group("bundle")
 def bundle_group() -> None:
-    """Bundle developer experience: init, lint, hot-deploy (sync)."""
+    """Bundle developer experience: init, lint, check, run, test, secrets, hot-deploy."""
     pass
-
-
-_BUNDLE_MANIFEST = """format_version: "1"
-name: "{name}"
-version: "0.1.0"
-description: "{description}"
-"""
 
 
 @bundle_group.command("init")
@@ -66,80 +92,176 @@ description: "{description}"
     type=click.Path(exists=False, file_okay=False, dir_okay=True),
     default=".",
 )
-@click.option("--name", "-n", help="Bundle name (slug); default from directory name")
+@click.option("--name", "-n", help="Bundle name (lowercase letters, digits, hyphens; an mcp bundle's: letters, digits, "
+              "underscores); default from directory name")
+@click.option("--type", "kind", type=click.Choice(["tools", "skills", "app", "mcp"]), default="tools",
+              show_default=True,
+              help="tools: commands, tools and event handlers; skills: a set of skills; app: agents, workflows, "
+                   "surfaces; mcp: one MCP server")
+@click.option("--namespace", default=None,
+              help="The namespace every name in the bundle is under (default: the bundle's name)")
 @click.option("--description", "-d", default="My bundle", help="Short description")
-def init_cmd(path: str, name: Optional[str], description: str) -> None:
-    """Scaffold a new bundle directory (manifest.yaml, commands/, tools/, agents/, workflows/, config/)."""
+@click.option("--from", "source", default=None,
+              help="skills only: import Agent Skills folders unchanged from a git URL, a .zip archive or a local "
+                   "folder, each with #PATH for a folder in it; a folder with a SKILL.md is one skill, else every "
+                   "skill below it")
+@click.option("--ref", default=None, help="With --from GIT_URL: the branch or tag to clone (default: the repository's default)")
+@click.option("--version", "bundle_version", default="1.0.0", show_default=True,
+              help="With --from: the bundle's version")
+@click.option("--network", default="none", show_default=True,
+              help="With --from: what the skills' scripts may reach: none, open, or hosts:a.example.com,b.example.com")
+@json_option(help="With --from: print the import's preview as JSON")
+def init_cmd(path: str, name: Optional[str], kind: str, namespace: Optional[str], description: str,
+             source: Optional[str], ref: Optional[str], bundle_version: str, network: str, as_json: bool) -> None:
+    """Scaffold a bundle of one type: tools (manifest.yaml with permissions, config/exec.yaml,
+    worker/requirements.txt, an example command and tool, and tests/), skills (one skill folder), app (one
+    agent) or mcp (server.yaml: one MCP server; only the platform publishes these). A skills bundle with --from
+    imports existing Agent Skills folders instead, unchanged, with where they came from in config/source.yaml."""
+    from motet_sdk.bundle_types import TYPE_MCP, mcp_server_id_problem, name_problem, namespace_problem
+    from motet_sdk.skills_import import slug as _slug
+
+    from ._scaffold import scaffold_files
+
     root = Path(path).resolve()
     if root.exists() and any(root.iterdir()):
-        click.echo(f"❌ Directory is not empty: {root}", err=True)
-        raise SystemExit(1)
-    slug = name or root.name.replace(" ", "-").lower()
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "manifest.yaml").write_text(
-        _BUNDLE_MANIFEST.format(name=slug, description=description),
-        encoding="utf-8",
-    )
-    for dirname in ("commands", "tools", "agents", "workflows", "config"):
-        (root / dirname).mkdir(exist_ok=True)
-        (root / dirname / ".gitkeep").touch()
+        raise CliError(f"Directory is not empty: {root}", kind="input",
+                       hint="Pass a new or empty directory, e.g. motet bundle init my-bundle")
+    if source is not None:
+        if kind != "skills":
+            raise CliError("--from imports skills: pass --type skills", kind="input")
+        _import_skills_into(root, source, ref=ref, name=name, namespace=namespace,
+                            description=description if description != "My bundle" else "",
+                            version=bundle_version, network=network, as_json=as_json)
+        return
+    slug = name or (_slug(root.name).replace("-", "_") if kind == TYPE_MCP else _slug(root.name))
+    problem = name_problem({"name": slug, "type": kind})
+    if problem:
+        raise CliError(problem, kind="input", hint="Pass --name, e.g. --name my-bundle")
+    space = (namespace or slug).strip().lower()
+    problem = namespace_problem(space) or (mcp_server_id_problem(space, slug) if kind == TYPE_MCP else "")
+    if problem:
+        raise CliError(problem, kind="input", hint="Pass --namespace, e.g. --namespace sales")
+    for rel, text in scaffold_files(slug, description, kind=kind, namespace=space).items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
     click.echo(f"✅ Bundle scaffolded at {root}")
-    click.echo(f"   name: {slug}")
-    click.echo(f"   Next: edit manifest.yaml and add commands in commands/, then motet-cli bundle lint")
+    click.echo(f"   name: {slug}  type: {kind}  namespace: {space}")
+    click.echo("   Next:")
+    click.echo(f"     motet bundle lint {path}")
+    if kind == "tools":
+        click.echo(f"     motet bundle run hello {path} --in-process")
+        click.echo(f"     motet bundle test {path}")
+    click.echo(f"     motet bundle check {path}")
+
+
+def _git(args: List[str], cwd: Path) -> str:
+    try:
+        done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except FileNotFoundError as exc:
+        raise CliError("git is not installed", kind="input") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CliError("git timed out (300s)", kind="input") from exc
+    if done.returncode != 0:
+        raise CliError(f"git {args[0]} failed: {(done.stderr or done.stdout).strip()[-500:]}", kind="input")
+    return done.stdout.strip()
+
+
+def _import_skills_into(root: Path, source: str, *, ref: Optional[str], name: Optional[str],
+                        namespace: Optional[str], description: str, version: str, network: str,
+                        as_json: bool) -> None:
+    """``bundle init --type skills --from``: fetch the source on this machine, import, write the bundle."""
+    import tempfile
+
+    from motet_sdk.skills_import import ImportRefused, import_skills, parse_network, slug, zip_source
+
+    try:
+        choice = parse_network(network)
+    except ImportRefused as exc:
+        raise CliError(f"--{exc}", kind="input") from exc
+    # A local folder or archive may name a path in it after '#', as a git URL does.
+    local, sub = Path(source).expanduser(), ""
+    if not local.exists() and "#" in source:
+        head, _, sub = source.partition("#")
+        local = Path(head).expanduser()
+    with tempfile.TemporaryDirectory(prefix="motet-skills-import-") as tmp:
+        work = Path(tmp)
+        path = sub
+        if local.is_dir():
+            tree, origin = local.resolve(), {"kind": "folder", "path": str(local.resolve())}
+        elif local.is_file():
+            if not local.name.lower().endswith(".zip"):
+                raise CliError(f"--from {source}: a file must be a .zip archive", kind="input")
+            try:
+                tree, origin, _ = zip_source(local.read_bytes(), work, filename=local.name, path=sub)
+            except ImportRefused as exc:
+                raise CliError(f"--from {source}: {exc}", kind="input") from exc
+            path = ""  # the archive's folder is already the path in it
+        else:
+            url, _, sub = source.partition("#")
+            path = sub
+            clone = work / "clone"
+            _git(["clone", "--depth=1", *(["--branch", ref] if ref else []), "--", url, str(clone)], work)
+            commit = _git(["rev-parse", "HEAD"], clone)
+            tree = clone
+            origin = {"kind": "git", "url": url, "ref": ref or "", "commit": commit, "path": sub}
+        bundle_name = name or slug(Path(sub).name if sub else (local.stem if local.exists() else
+                                                               Path(source.partition("#")[0].rstrip("/")).stem))
+        try:
+            result = import_skills(tree, path=path, name=bundle_name, namespace=(namespace or "").strip().lower(),
+                                   version=version, description=description, network=choice, source=origin)
+        except ImportRefused as exc:
+            raise CliError(str(exc), kind="input", hint="Pass --name and --namespace, or another #PATH") from exc
+    for rel, data in result.files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    if as_json:
+        emit_json({"path": str(root), **result.preview})
+        return
+    preview = result.preview
+    click.echo(f"✅ Skills imported into {root}")
+    click.echo(f"   name: {preview['bundle']['name']}  namespace: {preview['bundle']['namespace']}  "
+               f"version: {preview['bundle']['version']}  network: {network}")
+    for skill in preview["skills"]:
+        notes = []
+        if skill["license"]:
+            notes.append(f"license: {skill['license'][:60]}")
+        if skill["requires_bins"]:
+            notes.append(f"needs {', '.join(skill['requires_bins'])}")
+        if skill["scripts"]:
+            notes.append(f"{len(skill['scripts'])} script(s) with packages")
+        if skill["broken_links"]:
+            notes.append(f"{len(skill['broken_links'])} broken link(s)")
+        click.echo(f"   - {skill['name']}" + (f" ({'; '.join(notes)})" if notes else ""))
+    for skipped in preview["skipped"]:
+        click.echo(f"   skipped {skipped['folder']}: {skipped['reason']}")
+    click.echo("   Next:")
+    click.echo(f"     motet bundle check {root}")
+    click.echo(f"     motet deploy dir-deploy {root}")
 
 
 def _load_bundleignore_prefixes(root: Path) -> List[str]:
-    """
-    Load path prefixes from ``.bundleignore`` (gitignore-like, prefix match).
+    """Path prefixes from ``.bundleignore`` (gitignore-like, prefix match); see ``motet_sdk.bundle_build.check``."""
+    from motet_sdk.bundle_build.check import bundleignore_prefixes
 
-    Lines are relative to the bundle root. A trailing ``/`` means a directory
-    prefix (``cli/`` ignores ``cli/**``). Empty lines and ``#`` comments skip.
-    Always ignores ``.git`` and ``__pycache__``.
-    """
-    prefixes: List[str] = [".git/", "__pycache__/"]
-    ignore_file = root / ".bundleignore"
-    if not ignore_file.is_file():
-        return prefixes
-    try:
-        for raw in ignore_file.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            # Normalize to forward-slash relative prefixes.
-            norm = line.replace("\\", "/").lstrip("./")
-            if not norm:
-                continue
-            if not norm.endswith("/") and (root / norm).is_dir():
-                norm = f"{norm}/"
-            prefixes.append(norm)
-    except OSError:
-        pass
-    return prefixes
+    return bundleignore_prefixes(root)
 
 
 def _is_bundleignored(rel: str, prefixes: List[str]) -> bool:
-    path = rel.replace("\\", "/")
-    for prefix in prefixes:
-        if prefix.endswith("/"):
-            if path == prefix[:-1] or path.startswith(prefix):
-                return True
-        elif path == prefix or path.startswith(prefix + "/"):
-            return True
-    return False
+    """Whether ``rel`` stays out of the bundle: a ``.bundleignore`` prefix, or ``.git``, ``__pycache__``,
+    ``.motet`` (local run state) and ``.pytest_cache`` anywhere in the path."""
+    from motet_sdk.bundle_build.check import is_ignored
+
+    return is_ignored(rel, prefixes)
 
 
 def _read_bundle_files_local(root: Path) -> dict:
-    """Read bundle files from a local directory into {rel_path: bytes}."""
-    prefixes = _load_bundleignore_prefixes(root)
-    files: dict = {}
-    for fp in root.rglob("*"):
-        if not fp.is_file():
-            continue
-        rel = str(fp.relative_to(root))
-        if _is_bundleignored(rel, prefixes):
-            continue
-        files[rel] = fp.read_bytes()
-    return files
+    """Read bundle files from a local directory into {rel_path: bytes}, as publish ships them."""
+    from motet_sdk.bundle_build.check import bundle_files
+
+    return bundle_files(root)
 
 
 def _collect_bundle_file_state(root: Path) -> Dict[str, Tuple[float, int]]:
@@ -189,10 +311,13 @@ def _run_hot_deploy_loop(
     watch: bool,
     interval: float,
     api_url: str,
+    before_each: Optional[Callable[[], None]] = None,
 ) -> None:
-    """Run one-shot or watch-loop hot deploy flow."""
+    """Run one-shot or watch-loop hot deploy flow (``before_each`` places the files first)."""
 
     def _run_once() -> None:
+        if before_each is not None:
+            before_each()
         data = _submit_hot_deploy(api_url, worker_path, lint)
         click.echo("✅ Hot deploy job accepted (202)")
         click.echo(f"   deploy_job_id: {data.get('deploy_job_id')}")
@@ -213,6 +338,67 @@ def _run_hot_deploy_loop(
             click.echo("🔁 Change detected, hot deploying...")
             _run_once()
             previous_state = current_state
+
+
+# Where the local stack mounts bundles under hot deploy: the platform and the
+# worker seat template bind a host folder here, and every seat inherits it.
+HOT_DEPLOY_CONTAINER_ROOT = "/tmp/imf_dev"
+HOT_DEPLOY_HOST_ROOT_ENV = "MOTET_HOT_DEPLOY_HOST_ROOT"
+_LOCAL_API_HOSTS = ("localhost", "127.0.0.1", "::1")
+# The lines of a failed describe's output that ``bundle check`` prints under the failure.
+_DESCRIBE_TAIL_LINES = 12
+
+
+def _local_hot_deploy_host_root(api_url: str) -> Optional[Path]:
+    """The host folder the local stack mounts at ``/tmp/imf_dev``, when ``api_url`` is that stack; else None."""
+    from urllib.parse import urlsplit
+
+    from .local import find_compose_file
+
+    if (urlsplit(api_url).hostname or "") not in _LOCAL_API_HOSTS:
+        return None
+    compose = find_compose_file()
+    if compose is None:  # not in a clone: the stack, if any, is not this folder's
+        return None
+    try:
+        if HOT_DEPLOY_CONTAINER_ROOT not in compose.read_text(encoding="utf-8"):
+            return None
+    except OSError:
+        return None
+    configured = (os.getenv(HOT_DEPLOY_HOST_ROOT_ENV) or "").strip()
+    root = Path(configured).expanduser() if configured else Path(".motet") / "hot_deploy"
+    return (root if root.is_absolute() else compose.parent / root).resolve()
+
+
+def _mirror_bundle_tree(source: Path, dest: Path) -> int:
+    """Make ``dest`` hold exactly ``source``'s bundle files (``.bundleignore`` honoured); the files written."""
+    prefixes = _load_bundleignore_prefixes(source)
+    wanted: Dict[str, Path] = {}
+    for fp in source.rglob("*"):
+        if fp.is_file():
+            rel = fp.relative_to(source).as_posix()
+            if not _is_bundleignored(rel, prefixes):
+                wanted[rel] = fp
+    dest.mkdir(parents=True, exist_ok=True)
+    for fp in sorted(dest.rglob("*"), reverse=True):
+        rel = fp.relative_to(dest).as_posix()
+        if fp.is_file() and rel not in wanted:
+            fp.unlink()
+        elif fp.is_dir() and not any(fp.iterdir()):
+            fp.rmdir()
+    written = 0
+    for rel, src in wanted.items():
+        target = dest / rel
+        try:
+            same = target.is_file() and target.stat().st_size == src.stat().st_size and target.read_bytes() == src.read_bytes()
+        except OSError:
+            same = False
+        if same:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+        written += 1
+    return written
 
 
 def _mutagen_run(args: List[str]) -> subprocess.CompletedProcess[str]:
@@ -243,7 +429,7 @@ def _ensure_mutagen_available() -> None:
             "  macOS / Linux (Homebrew):\n"
             "    brew install mutagen-io/mutagen/mutagen\n\n"
             "  Or download from: https://github.com/mutagen-io/mutagen/releases\n\n"
-            "Then run: motet-cli bundle hot-deploy ."
+            "Then run: motet bundle hot-deploy ."
         ) from e
     if probe.returncode != 0:
         details = (probe.stderr or probe.stdout or "unknown error").strip()
@@ -400,7 +586,7 @@ def _has_unresolved_container_names(original: List[str], resolved: List[str]) ->
             continue
         if original_name in running:
             continue
-        if original_name.startswith(("cloud_", "worker", "lifecycle_management")):
+        if original_name.startswith(("core_", "worker", "platform_", "lifecycle_management")):
             continue
         return True
     return False
@@ -408,7 +594,7 @@ def _has_unresolved_container_names(original: List[str], resolved: List[str]) ->
 
 def _resolve_worker_ids_to_container_names(worker_ids_or_containers: List[str]) -> List[str]:
     """
-    Resolve worker IDs (e.g. cloud_worker1) to Docker container names.
+    Resolve worker IDs (e.g. core_worker1) to Docker container names.
 
     Uses `docker ps` + `docker inspect` to map MOTET_WORKER_ID values to the
     corresponding running container name. Any unresolved entries are returned
@@ -437,8 +623,8 @@ def _resolve_worker_ids_to_container_names(worker_ids_or_containers: List[str]) 
         imf_worker_id = _extract_imf_worker_id_from_env([str(x) for x in env_items])
         if not imf_worker_id:
             continue
-        # get_worker_id() prefixes MOTET_WORKER_ID with cloud_
-        worker_to_containers.setdefault(f"cloud_{imf_worker_id}", []).append(container)
+        # get_worker_id() prefixes MOTET_WORKER_ID with core_
+        worker_to_containers.setdefault(f"core_{imf_worker_id}", []).append(container)
         worker_to_containers.setdefault(imf_worker_id, []).append(container)
 
     def _pick_best_container(candidates: List[str]) -> str:
@@ -467,32 +653,348 @@ def _resolve_worker_ids_to_container_names(worker_ids_or_containers: List[str]) 
     return resolved
 
 
+def _echo_lint(step: dict) -> None:
+    for e in step.get("errors") or []:
+        prefix = "❌" if e.get("severity") == "error" else "⚠️"
+        click.echo(f"  {prefix} {e.get('file')}:{e.get('line')} — {e.get('message')}")
+
+
 @bundle_group.command("lint")
 @click.argument(
     "path",
     type=click.Path(exists=True, file_okay=False, dir_okay=True),
     default=".",
 )
-def lint_cmd(path: str) -> None:
-    """Run the bundle linter locally (same checks as deploy validate)."""
+@click.option("--image", "lint_image", default=None,
+              help="Run the linter in this image (default: in-process when the Motet runtime is installed, "
+                   "else the release's worker-base image)")
+@json_option(help="Print the findings as JSON")
+def lint_cmd(path: str, lint_image: Optional[str], as_json: bool) -> None:
+    """Run the platform's bundle linter locally (the checks deploy validate makes) and the SDK's contract
+    checks: the manifest schema and name, names imported from motet_sdk, @motet.tool with a description."""
+    from motet_sdk.bundle_build.check import lint
+
     root = Path(path).resolve()
-    manifest = root / "manifest.yaml"
-    if not manifest.exists():
-        click.echo(f"❌ No manifest.yaml in {root}", err=True)
+    if not (root / "manifest.yaml").exists():
+        raise CliError(f"No manifest.yaml in {root}", kind="input",
+                       hint="Run it on a bundle directory; motet bundle init scaffolds one.")
+    step = lint(_read_bundle_files_local(root), image=lint_image)
+    if as_json:
+        emit_json(step)
+        raise SystemExit(0 if step["ok"] else 1)
+    _echo_lint(step)
+    if not step["ok"]:
         raise SystemExit(1)
+    click.echo(f"✅ Lint passed ({step['where']})")
+
+
+def _schema_fields(schema: dict) -> str:
+    """``name: type`` for a schema's own fields (the ones every command input inherits are left out)."""
+    from motet_sdk.models import BaseCommandData
+
+    inherited = set(BaseCommandData.model_fields)
+    props = (schema or {}).get("properties") or {}
+    required = set((schema or {}).get("required") or [])
+    parts = [f"{name}{'' if name in required else '?'}: {(spec or {}).get('type', 'any')}"
+             for name, spec in props.items() if name not in inherited]
+    return ", ".join(parts) or "no input"
+
+
+def _echo_check(report: dict) -> None:
+    bundle = report["bundle"]
+    click.echo(f"bundle {bundle['id']} {bundle['version']} (SDK {report['sdk']})")
+    for step in report["steps"]:
+        mark = "✅" if step.get("ok") else "❌"
+        name = step["name"]
+        if name == "lint":
+            click.echo(f"{mark} lint ({step.get('where')} + SDK contract)")
+            _echo_lint(step)
+        elif name == "permissions":
+            declared = {k: v for k, v in (step.get("declared") or {}).items() if v not in ([], "none")}
+            what = ", ".join(f"{k}: {v}" for k, v in declared.items()) or "nothing beyond its own parts"
+            click.echo(f"{mark} permissions: {what}" + (f"; depends_on: {step['depends_on']}" if step.get("depends_on") else ""))
+            if not step.get("block_present"):
+                click.echo("   ⚠️ no permissions block: the bundle's code reaches only its own parts")
+            for problem in step.get("problems") or []:
+                click.echo(f"   ❌ {problem}")
+        elif name == "handlers":
+            click.echo(f"{mark} handlers: {', '.join(step.get('handlers') or []) or 'none'}")
+            for problem in step.get("problems") or []:
+                click.echo(f"   ❌ {problem}")
+        elif name == "build":
+            if step.get("ok"):
+                node = str(step.get("runtime") or "").startswith("node")
+                audited = "npm audit at publish" if node else f"{len(step.get('findings') or [])} audit findings"
+                click.echo(f"{mark} build {step['image']} on {step['base_image']} ({step['seconds']} s, "
+                           f"{len(step.get('packages') or [])} packages, {audited})")
+                for finding in step.get("findings") or []:
+                    click.echo(f"   ⚠️ {finding}")
+            else:
+                click.echo(f"{mark} build: {step.get('error')}")
+        elif name == "describe":
+            where = f" in {step['where']}" if step.get("where") else ""
+            if step.get("ok"):
+                proto = step.get("protocol") or {}
+                click.echo(f"{mark} describe{where}: {len(step['commands'])} commands, {len(step['tools'])} tools "
+                           f"({proto.get('name')}, interface {proto.get('interface')})")
+                for warning in step.get("warnings") or []:
+                    click.echo(f"   ⚠️ {warning['message']}")
+            else:
+                click.echo(f"{mark} describe{where}: {step.get('error')}")
+                # What the bundle's process wrote before it stopped: the traceback names the file and line.
+                tail = str((step.get("details") or {}).get("stderr_tail") or "").splitlines()
+                for line in [text for text in tail if text.strip()][-_DESCRIBE_TAIL_LINES:]:
+                    click.echo(f"   {line}")
+        elif name == "typecheck":
+            if step.get("ok"):
+                click.echo(f"{mark} typecheck: tsc --noEmit ({step.get('seconds')} s)")
+            else:
+                click.echo(f"{mark} typecheck: {step.get('error')}")
+                for line in step.get("findings") or []:
+                    click.echo(f"   {line}")
+        elif name == "strip":
+            if step.get("ok"):
+                click.echo(f"{mark} strip: {len(step.get('stripped') or [])} TypeScript file(s) to JavaScript")
+            else:
+                click.echo(f"{mark} strip: {step.get('error')}")
+        elif name == "hosted":
+            click.echo(f"{mark} hosted: {step.get('error')}")
+            click.echo(f"   fix: {step.get('fix')}")
+        else:
+            click.echo(f"{mark} {name}: {step.get('error', '')}")
+    for item in report.get("commands") or []:
+        click.echo(f"   command {item.get('name')}({_schema_fields(item.get('schema') or {})})")
+    for item in report.get("tools") or []:
+        click.echo(f"   tool    {item.get('name')}({_schema_fields(item.get('schema') or {})})")
+    if report.get("content_key"):
+        click.echo(f"content key {report['content_key']}")
+    for item in report.get("not_checked") or []:
+        click.echo(f"not checked: {item}")
+    click.echo("✅ check passed" if report["ok"] else "❌ check failed")
+
+
+@bundle_group.command("check")
+@click.argument(
+    "path",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True),
+    default=".",
+)
+@click.option("--base", "base_image", default=None,
+              help="The bundle-base ref the runtime's base image is found beside (default: MOTET_BUNDLE_BASE_IMAGE, "
+                   "else the release's)")
+@click.option("--lint-image", default=None, help="Run the linter in this image (see `bundle lint --image`)")
+@click.option("--platform", default="", help="Build for this platform, e.g. linux/amd64 (the platform's hosts)")
+@click.option("--no-build", is_flag=True, help="Lint and permissions only")
+@json_option(help="Print the report as JSON")
+def check_cmd(path: str, base_image: Optional[str], lint_image: Optional[str], platform: str, no_build: bool,
+              as_json: bool) -> None:
+    """Check a bundle the way publish will: lint and the SDK contract, permissions, and for a tools bundle
+    the image built as publish builds it, describe inside it, and the content key. Needs Docker; no platform.
+    """
+    from motet_sdk.bundle_build.check import run_check
+
+    root = Path(path).resolve()
+    log = (lambda _m: None) if as_json else (lambda m: click.echo(f"… {m}", err=True))
+    report = run_check(root, _read_bundle_files_local(root), base_image=base_image, lint_image=lint_image,
+                       platform=platform, build=not no_build, log=log)
+    if as_json:
+        emit_json(report)
+    else:
+        _echo_check(report)
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
+def _parse_stubs(stubs: Tuple[str, ...]) -> dict:
+    """``NAME=FILE.json`` (or ``NAME=<inline JSON>``) pairs as ``{name: answer}``."""
+    answers: dict = {}
+    for item in stubs:
+        name, sep, value = item.partition("=")
+        if not sep or not name.strip():
+            raise click.BadParameter(f"--stub takes NAME=FILE.json, not {item!r}")
+        candidate = Path(value)
+        text = candidate.read_text(encoding="utf-8") if candidate.is_file() else value
+        try:
+            answers[name.strip()] = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise click.BadParameter(f"--stub {name}: not JSON ({e})")
+    return answers
+
+
+def _echo_run(report: dict) -> None:
+    if report.get("error"):
+        click.echo(f"❌ {report['error']}", err=True)
+        if report.get("hint"):
+            click.echo(f"   {report['hint']}", err=True)
+        for line in (report.get("standin_log") or "").splitlines()[-20:]:
+            click.echo(f"   {line}", err=True)
+        return
+    result = report.get("result") or {}
+    image = report.get("image") or {}
+    click.echo(f"bundle {report.get('bundle_id')} · {report.get('launcher')}"
+               + (f" · {image.get('image')} ({image.get('source')})" if image else "") + f" · models: {report.get('models')}")
+    if result.get("ok"):
+        click.echo(f"✅ {result.get('kind')} {result.get('name')} ({result.get('seconds')} s)")
+        emit_json(result.get("data"))
+    else:
+        error = result.get("error") or {}
+        click.echo(f"❌ {result.get('kind')} {result.get('name')}: {error.get('name')}: {error.get('message')}")
+        # A ToolInputError names the fields that failed; its traceback adds nothing.
+        if error.get("traceback") and (error.get("details") or {}).get("exception") != "ToolInputError":
+            click.echo(error["traceback"].rstrip())
+    counts: dict = {}
+    for upcall in report.get("upcalls") or []:
+        key = (upcall["method"], upcall["outcome"])
+        counts[key] = counts.get(key, 0) + 1
+    if counts:
+        click.echo("upcalls: " + ", ".join(f"{m} ×{n}" + ("" if o == "ok" else f" ({o})") for (m, o), n in sorted(counts.items())))
+    memory = report.get("memory") or {}
+    if memory:
+        peak = memory.get("peak_mib")
+        click.echo(f"memory: {'—' if peak is None else f'{peak} MiB'} at peak of {memory.get('limit_mib')} MiB "
+                   f"(class {memory.get('size_class')})")
+    for warning in report.get("warnings") or []:
+        click.echo(f"⚠️  {warning}")
+    for refusal in report.get("refusals") or []:
+        click.echo(f"🚫 {refusal['method']}: {refusal['detail']}")
+    for upcall in report.get("upcalls") or []:
+        if upcall["outcome"] == "failed":
+            click.echo(f"⚠️ {upcall['method']}: {upcall['detail']}")
+    for warning in report.get("warnings") or []:
+        click.echo(f"⚠️ {warning}")
+    for entry in report.get("logs") or []:
+        if entry.get("source") == "egress" and entry.get("event") != "bundle_egress":
+            click.echo(f"🌐 {entry.get('event')} {entry.get('host')}:{entry.get('port')} {entry.get('reason', entry.get('error', ''))}")
+    if report.get("tokens"):
+        click.echo(f"streamed: {report['tokens'][:400]}")
+    for piece in report.get("tool_output") or []:
+        click.echo("tool output: (truncated)" if piece.get("truncated")
+                   else f"tool output [{piece.get('stream')}]: {str(piece.get('text') or '').rstrip()[:400]}")
+    for problem in report.get("violations") or []:
+        click.echo(f"❌ interface: {problem}")
+    for note in report.get("notes") or []:
+        click.echo(f"note: {note}")
+
+
+@bundle_group.command("run")
+@click.argument("name")
+@click.argument(
+    "path",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True),
+    default=".",
+)
+@click.option("--data", "data_json", default=None, help="The call's input as JSON")
+@click.option("--data-file", type=click.Path(exists=True, dir_okay=False), default=None, help="The call's input from a JSON file")
+@click.option("--tool", "as_tool", is_flag=True, help="NAME is a tool (default: a command, else a tool)")
+@click.option("--fresh", is_flag=True, help="Start with empty state and leave .motet/state.json as it was")
+@click.option("--models", type=click.Choice(["stub", "key"]), default="stub", show_default=True,
+              help="stub: a deterministic answer; key: your provider key from ANTHROPIC_API_KEY / OPENAI_API_KEY")
+@click.option("--allow-ci-models", is_flag=True, help="Allow --models=key when CI is set")
+@click.option("--stub", "stubs", multiple=True, metavar="NAME=FILE.json",
+              help="Answer another command, tool, agent or workflow with this JSON (repeatable)")
+@click.option("--in-process", "in_process", is_flag=True, help="Run in this interpreter: fast, no image, no sandbox")
+@click.option("--no-container", is_flag=True, help="Run the bundle process on this interpreter, no image or sandbox")
+@click.option("--image", default=None, help="Run this image instead of building the bundle's")
+@click.option("--base", "base_image", default=None, help="The bundle-base ref the runtime's base image is found beside")
+@click.option("--platform", default="", help="Build for this platform, e.g. linux/amd64")
+@click.option("--timeout", type=float, default=120.0, show_default=True, help="Seconds the call may run")
+@json_option(help="Print the report as JSON")
+def run_cmd(name: str, path: str, data_json: Optional[str], data_file: Optional[str], as_tool: bool, fresh: bool,
+            models: str, allow_ci_models: bool, stubs: Tuple[str, ...], in_process: bool, no_container: bool,
+            image: Optional[str], base_image: Optional[str], platform: str, timeout: float, as_json: bool) -> None:
+    """Run one command or tool of the bundle at PATH against a local runtime stand-in.
+
+    By default the bundle process runs in its image the way a Docker seat
+    runs it (no network but the egress proxy, nobody, read-only, limits),
+    beside a stand-in that answers every upcall from local fakes and
+    applies the manifest's permissions. State persists in .motet/state.json.
+    """
+    root = Path(path).resolve()
     try:
-        from motet.core.bundles.deploy import _lint_bundle
-        bundle_files = _read_bundle_files_local(root)
-        passed, all_errors = _lint_bundle(bundle_files)
-        for e in all_errors:
-            prefix = "❌" if e.severity == "error" else "⚠️"
-            click.echo(f"  {prefix} {e.file}:{e.line} — {e.message}")
-        if not passed:
-            raise SystemExit(1)
-        click.echo("✅ Lint passed")
-    except ImportError as e:
-        click.echo(f"❌ Could not load linter: {e}", err=True)
+        data = json.loads(Path(data_file).read_text()) if data_file else (json.loads(data_json) if data_json else {})
+    except json.JSONDecodeError as exc:
+        raise CliError(f"invalid JSON for {'--data-file' if data_file else '--data'}: {exc}", kind="input",
+                       hint="Pass a JSON object, e.g. --data '{\"name\": \"Ada\"}'.") from exc
+    answers = _parse_stubs(stubs)
+    kind = "tool" if as_tool else ""
+    log = (lambda _m: None) if as_json else (lambda m: click.echo(f"… {m}", err=True))
+    if in_process or no_container:
+        from motet_sdk.local_runtime import LocalRuntime, LocalRuntimeError
+
+        try:
+            with LocalRuntime(root, launcher="in-process" if in_process else "plain", fresh=fresh,
+                              state_path=None if fresh else root / ".motet" / "state.json", models=models,
+                              allow_ci_models=allow_ci_models, stubs=answers,
+                              log=(lambda _m: None) if as_json else (lambda m: click.echo(m, err=True))) as rt:
+                run = rt.call(name, data, kind=kind, timeout=timeout)
+                report = rt.report()
+        except LocalRuntimeError as e:
+            report = {"error": str(e)}
+        except Exception as e:  # the bundle's modules did not import (a call's own failure is in its result)
+            report = {"error": f"the bundle did not load: {type(e).__name__}: {e}",
+                      "hint": f"motet bundle lint {path} names what the SDK and the platform refuse"}
+        else:
+            report["result"] = {"name": run.name, "kind": run.kind, "ok": run.ok, "data": run.data, "error": run.error,
+                                "seconds": run.seconds}
+    else:
+        from motet_sdk.bundle_build import BuildError
+        from motet_sdk.bundle_build.run import run_in_containers
+
+        try:
+            report = run_in_containers(root, name=name, data=data, kind=kind, image=image, base_image=base_image,
+                                       platform=platform, fresh=fresh, models=models, allow_ci_models=allow_ci_models,
+                                       stubs=answers, timeout=timeout, log=log)
+        except BuildError as e:
+            report = {"error": str(e), "details": getattr(e, "details", {})}
+    if as_json:
+        emit_json(report)
+    else:
+        _echo_run(report)
+    ok = not report.get("error") and (report.get("result") or {}).get("ok") and not report.get("violations")
+    if not ok:
         raise SystemExit(1)
+
+
+@bundle_group.command("test", context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
+@click.argument(
+    "path",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True),
+    default=".",
+)
+@click.argument("pytest_args", nargs=-1, type=click.UNPROCESSED)
+@click.option("--image", default=None, help="Test in this image instead of building the bundle's")
+@click.option("--base", "base_image", default=None, help="The bundle-base ref the runtime's base image is found beside")
+@click.option("--platform", default="", help="Build for this platform, e.g. linux/amd64")
+@click.option("--network", is_flag=True, help="Give the tests a network (default: none, as a seat's bundle process)")
+@json_option(help="Print a summary as JSON instead of pytest's output")
+def test_cmd(path: str, pytest_args: Tuple[str, ...], image: Optional[str], base_image: Optional[str], platform: str,
+             network: bool, as_json: bool) -> None:
+    """Run the bundle's own tests (pytest) inside its image, as nobody, read-only, with no network.
+
+    Arguments after PATH go to pytest, e.g. `motet bundle test . -k probe -x`.
+    The tests import exactly what a seat gives the bundle, plus the SDK's
+    test doubles (MockMotetContext, LocalRuntime).
+    """
+    from motet_sdk.bundle_build import BuildError
+    from motet_sdk.bundle_build.testrun import run_tests
+
+    log = (lambda _m: None) if as_json else (lambda m: click.echo(f"… {m}", err=True))
+    try:
+        report = run_tests(Path(path), pytest_args=list(pytest_args), image=image, base_image=base_image,
+                           platform=platform, network=network, log=log)
+    except BuildError as e:
+        report = {"ok": False, "exit_code": 2, "error": str(e), "details": getattr(e, "details", {})}
+    if as_json:
+        emit_json({k: v for k, v in report.items() if k != "output"})
+    else:
+        if report.get("error"):
+            click.echo(f"❌ {report['error']}", err=True)
+            tail = str((report.get("details") or {}).get("output_tail") or "")
+            if tail:
+                click.echo(tail, err=True)
+        else:
+            click.echo(report.get("output") or "")
+    raise SystemExit(int(report.get("exit_code") or 0))
 
 
 @bundle_group.command("hot-deploy")
@@ -500,6 +1002,15 @@ def lint_cmd(path: str) -> None:
     "path",
     type=click.Path(exists=True, file_okay=False, dir_okay=True),
     default=".",
+)
+@click.option(
+    "--sync",
+    "sync_mode",
+    type=click.Choice(["auto", "bind", "mutagen"]),
+    default="auto",
+    show_default=True,
+    help="bind: copy into the folder the local stack mounts at /tmp/imf_dev (every seat sees it); "
+         "mutagen: sync into each discovered container. auto: bind on the local stack, else mutagen.",
 )
 @click.option(
     "--containers",
@@ -543,6 +1054,7 @@ def lint_cmd(path: str) -> None:
 @api_url_option()
 def hot_deploy_cmd(
     path: str,
+    sync_mode: str,
     containers: Optional[str],
     remote_path: Optional[str],
     session_prefix: str,
@@ -553,16 +1065,42 @@ def hot_deploy_cmd(
     api_url: str,
 ) -> None:
     """
-    Dev-only hot deploy with Mutagen sync transport.
+    Dev-only hot deploy: place the bundle where the workers read it, then hot deploy it.
 
-    Creates/reuses one Mutagen sync session per target container and then runs the
-    standard hot deploy flow against the synced worker path.
+    On the local stack the bundle is copied into the host folder the platform
+    and every seat mount at /tmp/imf_dev, before each deploy. Elsewhere one
+    Mutagen sync session per target container keeps the worker path current.
     """
     root = Path(path).resolve()
     manifest = root / "manifest.yaml"
     if not manifest.exists():
         click.echo(f"❌ No manifest.yaml in {root}", err=True)
         raise SystemExit(1)
+
+    host_root = None if sync_mode == "mutagen" or containers else _local_hot_deploy_host_root(api_url)
+    if sync_mode == "bind" and host_root is None:
+        raise click.UsageError(
+            "--sync bind needs the local stack: an API on localhost and a docker-compose.distributed.yml "
+            f"that mounts {HOT_DEPLOY_CONTAINER_ROOT}."
+        )
+    if host_root is not None:
+        effective_remote_path = remote_path or _default_remote_path(root)
+        if not effective_remote_path.startswith(HOT_DEPLOY_CONTAINER_ROOT + "/"):
+            raise click.UsageError(f"--remote-path must be under {HOT_DEPLOY_CONTAINER_ROOT}/ on the local stack.")
+        dest = host_root / effective_remote_path[len(HOT_DEPLOY_CONTAINER_ROOT) + 1:]
+
+        def _place() -> None:
+            written = _mirror_bundle_tree(root, dest)
+            if written:
+                click.echo(f"📁 Copied {written} file(s) to {dest}")
+
+        click.echo(f"ℹ️ Local stack: the platform and every seat read {effective_remote_path} ({dest})")
+        try:
+            _run_hot_deploy_loop(root=root, worker_path=effective_remote_path, lint=lint, watch=watch,
+                                 interval=interval, api_url=api_url, before_each=_place)
+        except KeyboardInterrupt:
+            click.echo("\nStopped watch mode.")
+        return
 
     if containers:
         parsed_containers = [c.strip() for c in containers.split(",") if c.strip()]
@@ -627,9 +1165,132 @@ def hot_deploy_cmd(
         )
     except KeyboardInterrupt:
         click.echo("\nStopped watch mode.")
+
+
+# --- secrets: the values an admin sets on an installed bundle ---
+
+_SECRETS_TIMEOUT = 30
+
+
+def _secrets_url(api_url: str, bundle_id: str, name: str = "", tenant: Optional[str] = None) -> str:
+    from urllib.parse import quote, urlencode
+
+    from ._api import normalize_base_url
+
+    url = f"{normalize_base_url(api_url)}/api/v1/bundles/{quote(bundle_id, safe='')}/secrets"
+    if name:
+        url += f"/{quote(name, safe='')}"
+    return f"{url}?{urlencode({'tenant_id': tenant})}" if tenant else url
+
+
+def _echo_secrets(status: dict, as_json: bool) -> None:
+    if as_json:
+        emit_json(status)
         return
-    except click.ClickException:
-        raise
-    except Exception as e:
-        click.echo(f"❌ Hot deploy failed: {e}", err=True)
-        raise SystemExit(1)
+    head = f"{status.get('bundle_id')} in {status.get('tenant_id')}"
+    click.echo(f"{head}: needs setup (missing {', '.join(status.get('missing') or [])})"
+               if status.get("needs_setup") else f"{head}: ready")
+    for secret in status.get("secrets") or []:
+        kind = "required" if secret.get("required") else "optional"
+        if secret.get("set"):
+            hint = f" …{secret['last_four']}" if secret.get("last_four") else ""
+            state = f"set{hint} {secret.get('set_at') or ''} by {secret.get('set_by') or '?'}"
+        else:
+            state = "not set"
+        description = f"  {secret['description']}" if secret.get("description") else ""
+        click.echo(f"  {secret.get('name')}  [{kind}]  {state}{description}")
+    if not status.get("secrets"):
+        click.echo("  (the bundle declares no secrets)")
+
+
+@bundle_group.group("secrets")
+def secrets_group() -> None:
+    """The values an admin sets on an installed bundle (its manifest's secrets:)."""
+
+
+@secrets_group.command("list")
+@click.argument("bundle_id")
+@click.option("--tenant", "tenant", default=None, help="The tenant (a platform admin may name any; default: yours)")
+@json_option(help="Print the API's answer as JSON")
+@api_url_option()
+def secrets_list_cmd(bundle_id: str, tenant: Optional[str], as_json: bool, api_url: str) -> None:
+    """Each declared secret: required or not, set or not, when, by whom, its last four characters (never the value)."""
+    from ._api import api_request
+    from ._auth import get_api_headers
+
+    r = api_request("GET", _secrets_url(api_url, bundle_id, tenant=tenant), headers=get_api_headers(),
+                    timeout=_SECRETS_TIMEOUT)
+    _echo_secrets(r.json(), as_json)
+
+
+@secrets_group.command("set")
+@click.argument("bundle_id")
+@click.argument("name")
+@click.argument("value", required=False)
+@click.option("--from-file", "from_file", type=click.Path(exists=True, dir_okay=False),
+              help="Read the value from a file (its trailing newline dropped)")
+@click.option("--tenant", "tenant", default=None, help="The tenant (a platform admin may name any; default: yours)")
+@json_option(help="Print the API's answer as JSON")
+@api_url_option()
+def secrets_set_cmd(bundle_id: str, name: str, value: Optional[str], from_file: Optional[str], tenant: Optional[str],
+                    as_json: bool, api_url: str) -> None:
+    """Set or replace one declared secret. Without VALUE or --from-file it is prompted for, unechoed."""
+    from ._api import api_request
+    from ._auth import get_api_headers
+
+    if value is not None and from_file:
+        raise click.UsageError("Give VALUE or --from-file, not both")
+    if from_file:
+        value = Path(from_file).read_text(encoding="utf-8").rstrip("\n")
+    if value is None:
+        value = click.prompt(name, hide_input=True)
+    if not value:
+        raise click.UsageError("The value is empty; use 'motet bundle secrets clear' to clear a secret")
+    r = api_request("PUT", _secrets_url(api_url, bundle_id, name, tenant), headers=get_api_headers(),
+                    json={"value": value}, timeout=_SECRETS_TIMEOUT)
+    _echo_secrets(r.json(), as_json)
+
+
+@secrets_group.command("delete-credential")
+@click.argument("bundle_id")
+@click.argument("credential_id")
+@click.option("--tenant", "tenant", default=None, help="The tenant (a platform admin may name any; default: yours)")
+@click.option("--yes", is_flag=True, help="Do not ask")
+@json_option(help="Print the API's answer as JSON")
+@api_url_option()
+def secrets_delete_credential_cmd(bundle_id: str, credential_id: str, tenant: Optional[str], yes: bool, as_json: bool,
+                                  api_url: str) -> None:
+    """Remove one credential the bundle stored in its own vault space (DELETE /bundles/{id}/credentials/{cid})."""
+    from urllib.parse import quote
+
+    from ._api import api_request, normalize_base_url
+    from ._auth import get_api_headers
+
+    if not yes:
+        click.confirm(f"Remove credential {credential_id!r} from bundle {bundle_id!r}?", abort=True)
+    url = (f"{normalize_base_url(api_url)}/api/v1/bundles/{quote(bundle_id, safe='')}/credentials/"
+           f"{quote(credential_id, safe='')}")
+    r = api_request("DELETE", url, headers=get_api_headers(), params={"tenant_id": tenant} if tenant else None,
+                    timeout=_SECRETS_TIMEOUT)
+    payload = r.json()
+    if as_json:
+        emit_json(payload)
+        return
+    state = "removed" if payload.get("removed") else "was not there"
+    click.echo(f"{bundle_id}: credential {credential_id} {state}")
+
+
+@secrets_group.command("clear")
+@click.argument("bundle_id")
+@click.argument("name")
+@click.option("--tenant", "tenant", default=None, help="The tenant (a platform admin may name any; default: yours)")
+@json_option(help="Print the API's answer as JSON")
+@api_url_option()
+def secrets_clear_cmd(bundle_id: str, name: str, tenant: Optional[str], as_json: bool, api_url: str) -> None:
+    """Clear one declared secret; a required one leaves the bundle needing setup."""
+    from ._api import api_request
+    from ._auth import get_api_headers
+
+    r = api_request("DELETE", _secrets_url(api_url, bundle_id, name, tenant), headers=get_api_headers(),
+                    timeout=_SECRETS_TIMEOUT)
+    _echo_secrets(r.json(), as_json)

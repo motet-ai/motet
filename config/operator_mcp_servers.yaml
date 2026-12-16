@@ -1,0 +1,309 @@
+# The operator's MCP server catalog
+#
+# `services:` is the only key. It is the source the deploy (and `motet local up`)
+# publishes the operator's MCP servers from: one `mcp` bundle per entry
+# (motet/core/bundles/operator_mcp.py), its server.yaml the entry without
+# `service_id` and `x-build`. A tenant's workers run only its installed mcp
+# bundle versions, never this list.
+
+# Every entry names its image (`exec_image`); `x-build` is the deploy's recipe
+# for a project-owned one. Publish pins the image and, on Firecracker, exports
+# it into the version's own disk, which the server's MCP server seat runs.
+
+# MCP Services configuration
+services:
+  # Weather Service - Stateless, one identity-keyed instance (ADR-0058)
+  # Build local image once to avoid runtime npx/npm lock/cache failures:
+  #   docker build -t motet-weather-mcp:local -f docker/images/weather-mcp/Dockerfile .
+  - service_id: "weather"
+    transport: "stdio"  # Stdio transport (default)
+    exec_image: "motet-weather-mcp:local"
+    x-build:
+      dockerfile: "docker/images/weather-mcp/Dockerfile"
+      context: "."
+      ecr_repo: "weather-mcp"
+    command: "mcp-weather"
+    args: []
+    env:
+      ACCUWEATHER_API_KEY: "${ACCUWEATHER_API_KEY}"
+    
+    # Isolation + lifecycle (ADR-0058)
+    state_model: "stateless"
+    credential_scope: "project"
+    visibility: "project"
+    lifecycle_duration: "permanent"
+    # One identity-keyed instance (ADR-0058). Replica pools are not supported.
+    
+    # Idle lifetime
+    instance_timeout: 3600
+  
+  # Playwright Service - Stateful, conversation-scoped (created on demand)
+  # Microsoft @playwright/mcp (browser_* tools). Build local image once:
+  #   docker build -t motet-playwright-mcp:local -f docker/images/playwright-mcp/Dockerfile .
+  - service_id: "playwright"
+    # Firecracker MCP server seat: the size class its generic golden is cut from.
+    # A browser: 744 MB host RSS measured with Chromium up.
+    x-seat:
+      size_class: "large"
+    transport: "stdio"  # Stdio transport (default)
+    exec_image: "motet-playwright-mcp:local"
+    x-build:
+      dockerfile: "docker/images/playwright-mcp/Dockerfile"
+      context: "."
+      ecr_repo: "playwright-mcp"
+    command: "/usr/local/bin/start-playwright-mcp.sh"
+    # Cold-start Chromium plus a page load easily runs past the default 60 s.
+    call_timeout_seconds: 120
+    args: []
+    env:
+      # Headless + image-responses are CLI flags in start-playwright-mcp.sh.
+      # Desktop Chrome UA/viewport/DPR come from /etc/playwright-mcp/config.json
+      # (baked into the image; override via args: ["--config", "..."] if needed).
+      PLAYWRIGHT_BROWSERS_PATH: "/ms-playwright"
+      PLAYWRIGHT_HEADLESS: "true"
+    
+    # Isolation + lifecycle (ADR-0058)
+    state_model: "stateful"
+    credential_scope: "project"
+    visibility: "user"
+    lifecycle_duration: "conversation"
+    shared_state_allowed: false
+    # Conversation-scoped; created on demand. Do not replica-scale.
+
+    # Loop clip: page reads keep the article start. Click / type / wait /
+    # stay on the default tail — do not set a service-wide head.
+    # Screenshot is still a tail clip (short text) but the image itself
+    # attaches as a vision sidecar (observation_media=image).
+    presentation:
+      default:
+        observation_clip: tail
+      tools:
+        browser_snapshot:
+          observation_clip: head
+        browser_navigate:
+          observation_clip: head
+        browser_evaluate:
+          observation_clip: head
+        browser_take_screenshot:
+          observation_media: image
+          # Playwright skips in-band image content when filename is set.
+          drop_arguments: [filename]
+    
+    # Idle lifetime
+    # No instance_timeout: one browser per conversation goes after 10 idle
+    # minutes (the per-conversation default), giving back its large seat.
+
+  # Everything Test Service - Streamable HTTP reference server
+  # Maintained by modelcontextprotocol; purpose-built to exercise MCP protocol features
+  # (tools, resources, prompts, elicitation, sampling) for client testing.
+  # Build local image once to avoid runtime npx/npm lock/cache failures:
+  #   docker build -t motet-everything-http-test-mcp:local -f docker/images/everything-http-test-mcp/Dockerfile .
+  - service_id: "everything_http_test"
+    transport: "http"
+    start_server: true
+    exec_image: "motet-everything-http-test-mcp:local"
+    x-build:
+      dockerfile: "docker/images/everything-http-test-mcp/Dockerfile"
+      context: "."
+      ecr_repo: "everything-http-test-mcp"
+    command: "mcp-server-everything"
+    args:
+      - "streamableHttp"
+    env:
+      PORT: "3301"
+    base_url: "http://127.0.0.1:3301/mcp"
+    port: 3301
+    streamable_http_sse: true
+
+    # Isolation + lifecycle (ADR-0058)
+    state_model: "stateless"
+    credential_scope: "project"
+    visibility: "project"
+    lifecycle_duration: "permanent"
+    # Keep only the discovery instance for this local test server.
+    # A second instance would try to bind the same localhost port again.
+    instances: 0
+
+    # Idle lifetime
+    instance_timeout: 3600
+
+  # Changing Tools Test Service - a stdio server that changes its own tool list
+  # Its control tools (add_tool, remove_tool, change_shape, change_description, reset)
+  # change what tools/list answers and send notifications/tools/list_changed, to
+  # exercise what Motet does when a running server changes its tools. Its
+  # count_slowly tool reports progress during a long call, and ask_environment
+  # asks the person a question in the middle of its call. One script,
+  # no npm dependencies (docker/images/changing-tools-test-mcp/server.js).
+  # Build local image once:
+  #   docker build -t motet-changing-tools-test-mcp:local -f docker/images/changing-tools-test-mcp/Dockerfile .
+  - service_id: "changing_tools_test"
+    transport: "stdio"
+    exec_image: "motet-changing-tools-test-mcp:local"
+    x-build:
+      dockerfile: "docker/images/changing-tools-test-mcp/Dockerfile"
+      context: "."
+      ecr_repo: "changing-tools-test-mcp"
+    command: "changing-tools-test-mcp"
+    args: []
+
+    # Isolation + lifecycle (ADR-0058)
+    # One shared instance per project: a change one caller makes is the
+    # organization's, which is what the test is about.
+    state_model: "stateful"
+    credential_scope: "project"
+    visibility: "project"
+    lifecycle_duration: "permanent"
+
+    # Idle lifetime
+    instance_timeout: 3600
+
+  # Slack Service - Slack workspace integration
+  # Repository: https://github.com/zencoderai/slack-mcp-server
+  # Provides: Message posting, channel management, reactions, user profiles
+  # - service_id: "slack"
+  #   transport: "stdio"
+  #   command: "npx"
+  #   args:
+  #     - "-y"
+  #     - "@zencoderai/slack-mcp-server"
+  #   env:
+  #     SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN}"
+  #     SLACK_TEAM_ID: "${SLACK_TEAM_ID}"
+  #     # Optional: Pre-defined channel IDs (comma-separated)
+  #     # SLACK_CHANNEL_IDS: "C123456,C789012"
+  #
+  #   # Isolation + lifecycle (ADR-0058)
+  #   state_model: "stateful"
+  #   credential_scope: "project"
+  #   visibility: "project"
+  #   lifecycle_duration: "permanent"
+  #   instances: 1
+  #   shared_state_allowed: true
+  #
+  #   # Idle lifetime
+  #   instance_timeout: 3600  # 1 hour
+  #
+  #   # Authentication configuration (ADR-0057)
+  #   # Note: Slack uses OAuth but typically bot tokens are pre-configured
+  #   # Set to api_key since bot tokens are admin-configured, not user-prompted
+  #   auth:
+  #     type: "api_key"
+  #     vault_credential_key: "slack_bot_token"
+  #     env_var: "SLACK_BOT_TOKEN"
+  #     token_field: "token"
+  #     display_name: "Slack"
+  #     description: "Post messages and interact with Slack workspaces"
+  
+  # Google Workspace Service - Bearer Token Mode
+  # Requires a compatible Google Workspace MCP image with bearer token authentication.
+  # Public snapshots do not include private MCP fork source.
+  # Provides: 60+ tools across Gmail, Drive, Calendar, Docs, Sheets, Slides, Chat, Forms, Tasks, Search
+  # exec_image: no public vendor image for this fork; build from repo root:
+  #   docker build -t motet-google-workspace-mcp:local -f docker/images/google-workspace-mcp/Dockerfile .
+  - service_id: "google_workspace"
+    # Firecracker MCP server seat: the size class its generic golden is cut from.
+    # A Python server with five tool groups loaded.
+    x-seat:
+      size_class: "medium"
+    transport: "stdio"
+    exec_image: "motet-google-workspace-mcp:local"
+    x-build:
+      dockerfile: "docker/images/google-workspace-mcp/Dockerfile"
+      context: "."
+      ecr_repo: "google-workspace-mcp"
+    command: "python"
+    # Drive, Gmail and Sheets calls can be slow.
+    call_timeout_seconds: 90
+    args:
+      - "/app/main.py"
+      - "--bearer-token-mode"
+      - "--tools"
+      - "gmail"
+      - "drive"
+      - "docs"
+      - "sheets"
+      - "slides"
+      # The token is the sign-in: the server's own sign-in tool has nothing to do, and it asks for an address.
+      - "--disabled-tools"
+      - "start_google_auth"
+    env:
+      # Bearer token fetched from vault by HTTPMCPTransport
+      GOOGLE_BEARER_TOKEN: "${GOOGLE_BEARER_TOKEN}"
+      # Single-user mode: bypass session mapping, use bearer token for all requests
+      #USER_GOOGLE_EMAIL: "matt@motet.dev"
+      #OAUTHLIB_INSECURE_TRANSPORT: "1"  # For development
+    
+    # Isolation + lifecycle (ADR-0058)
+    state_model: "stateless"
+    credential_scope: "user"
+    visibility: "user"
+    lifecycle_duration: "idle_timeout"
+    instances: 1
+    
+    # Idle lifetime
+    instance_timeout: 3600  # 1 hour (fallback, per_user_config takes precedence)
+    
+    # Each caller's own "google_workspace" lockbox entry (their Google sign-in). The provider, its
+    # addresses and its scopes are the entry's template (config/lockbox_templates.yaml), not this file.
+    auth:
+      type: "oauth2"
+      entry: "google_workspace"
+      from: "person"
+      env_var: "GOOGLE_BEARER_TOKEN"
+      token_field: "access_token"
+      # --bearer-token-mode will not start without a token: a publish lists it with a placeholder.
+      discovery_placeholder: true
+
+    # Optional tool presentation hints (custom extension).
+    # These are consumed during worker-side MCP tool registration to attach
+    # deterministic rendering metadata to tools in the ToolRegistry.
+    #
+    # This will later allow agentic_loop to skip the "final LLM" formatting call
+    # for tools that already return user-facing output.
+    presentation:
+      default:
+        requires_llm: true
+        user_facing: false
+      tools:
+        list_docs_in_folder:
+          requires_llm: false
+          user_facing: true
+          content_kind: "list"
+
+
+
+  # GitHub Service - Official GitHub MCP (ADR-0122)
+  # Image: ghcr.io/github/github-mcp-server (same as docker-compose.github-mcp.yml for IDE).
+  # It acts as each person: the token is the caller's own lockbox entry (auth.entry, from: person),
+  # so two people never share a GitHub identity. It reads no shared key, and installing it asks for none.
+  # Official server expects GITHUB_PERSONAL_ACCESS_TOKEN; set via auth.env_var.
+  # Toolsets: issues, pull requests and repos for the self-hosted development agent, and context,
+  # which adds three read-only tools (get_me, get_teams, get_team_members). get_me says whose
+  # account the caller's token is, so the agent need not ask a person for their GitHub username.
+  - service_id: "github"
+    transport: "stdio"
+    exec_image: "ghcr.io/github/github-mcp-server:latest"
+    # Image ENTRYPOINT is /server/github-mcp-server; Motet schema requires explicit command.
+    command: "/server/github-mcp-server"
+    args: ["stdio"]
+    env:
+      GITHUB_TOOLSETS: "issues,pull_requests,repos,context"
+      # GITHUB_PERSONAL_ACCESS_TOKEN is the caller's lockbox entry (auth.entry
+      # below); a "${...}" here would stand in for it unexpanded.
+    state_model: "stateless"
+    credential_scope: "project"
+    visibility: "user"
+    lifecycle_duration: "permanent"
+    instances: 1
+    instance_timeout: 3600
+    auth:
+      type: "api_key"
+      # Each caller's own "github" lockbox entry (a personal access token they saved).
+      entry: "github"
+      from: "person"
+      env_var: "GITHUB_PERSONAL_ACCESS_TOKEN"
+      # The server exits without a token; it lists its tools with a placeholder and calls nothing.
+      discovery_placeholder: true
+      display_name: "GitHub"
+      description: "Read issues/repos and open pull requests for Motet development workflows"
+

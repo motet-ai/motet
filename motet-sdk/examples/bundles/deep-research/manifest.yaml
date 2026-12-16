@@ -1,8 +1,8 @@
 format_version: "1"
+type: app
+namespace: "deep-research"
 name: "deep-research"
 version: "0.1.0"
-description: "Example bundle demonstrating multi-step research with LLM-powered planning, parallel web search, content extraction, synthesis, and memory persistence."
-load_order:
-  - commands
-  - tools
-  - workflows
+description: "Example bundle demonstrating multi-step research with LLM-powered planning, parallel web search, content extraction, synthesis, and reports kept in the bundle's own state."
+depends_on:
+  - deep-research-tools

@@ -2,10 +2,10 @@
  * Motet - Motet UI Common - Event Bus Hook
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-01-28
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     SSE (Server-Sent Events) subscriber for real-time system observability.
@@ -17,10 +17,14 @@
  * Usage:
  *     import { useEventBus } from "@motet/ui-common/hooks";
  *     const { eventBus, errors } = useEventBus(auth, enabled);
+ *
+ * Notes:
+ *     Reconnects when the credentials or ``auth.project`` (X-Project-Id)
+ *     change, not when the auth object is merely rebuilt.
  */
 import { useState, useRef, useEffect, useMemo } from "react";
 import { AuthState } from "../types";
-import { parseSseBuffer } from "../utils";
+import { parseSseBuffer } from "@motet/client";
 import { buildHeaders } from "./useAuth";
 
 /** Configuration options for useEventBus hook */
@@ -65,7 +69,7 @@ export function useEventBus(
   // Memoize auth key and headers to prevent unnecessary reconnections
   const authKey = useMemo(
     () => JSON.stringify(auth),
-    [auth.jwt, auth.serviceAccountToken, auth.apiKey, auth.principal, auth.tenant, auth.roles]
+    [auth.jwt, auth.serviceAccountToken, auth.apiKey, auth.principal, auth.tenant, auth.roles, auth.project]
   );
   const eventHeaders = useMemo(() => buildHeaders(auth), [authKey]);
 

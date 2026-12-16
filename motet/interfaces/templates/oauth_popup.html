@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Starting sign-in</title>
+    {% include "_page_head.html" %}
+</head>
+<body>
+    <main class="card">
+        {% include "_logo.html" %}
+        <h1>Starting sign-in</h1>
+        <p class="secondary" id="popup-status">Checking with the page that opened this window…</p>
+        <p class="secondary" id="popup-refused" style="display: none;">
+            This sign-in can only start from the page that asked for it. Close this window and start again there.
+        </p>
+        <div class="actions">
+            <button class="btn" onclick="window.close()">Close window</button>
+        </div>
+    </main>
+
+    <script>
+        // The ticket in this window's address starts nothing by itself. The page that minted it kept a verifier;
+        // this page asks that page for it (only at the origin the ticket was minted from) and sends both to the
+        // API, which then names the service's sign-in page. A ticket link opened anywhere else gets no answer.
+        (function() {
+            const ticket = {{ ticket|tojson }};
+            const openerOrigin = {{ opener_origin|tojson }};
+            const startUrl = {{ start_url|tojson }};
+            let started = false;
+            function refused() {
+                document.getElementById("popup-status").style.display = "none";
+                document.getElementById("popup-refused").style.display = "block";
+            }
+            if (!window.opener || window.opener.closed || !openerOrigin) { refused(); return; }
+            window.addEventListener("message", function(event) {
+                if (started || event.origin !== openerOrigin || event.source !== window.opener) return;
+                const data = event.data || {};
+                if (data.type !== "motet_oauth_verifier" || data.ticket !== ticket
+                        || typeof data.verifier !== "string") return;
+                started = true;
+                fetch(startUrl, { method: "POST", headers: { "Content-Type": "application/json" },
+                                  credentials: "same-origin",
+                                  body: JSON.stringify({ ticket: ticket, verifier: data.verifier }) })
+                    .then(function(res) { return res.ok ? res.json() : Promise.reject(res.status); })
+                    .then(function(body) { window.location.replace(body.authorization_url); })
+                    .catch(refused);
+            });
+            window.opener.postMessage({ type: "motet_oauth_verifier_request", ticket: ticket }, openerOrigin);
+            // No answer: this window was not opened by the page that holds the verifier.
+            setTimeout(function() { if (!started) refused(); }, 10000);
+        })();
+    </script>
+</body>
+</html>

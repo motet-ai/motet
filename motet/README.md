@@ -5,8 +5,7 @@
 ### Purpose
 
 - Ship the **domain + infrastructure** layers other packages import as **`motet.*`** during production runs.
-- Isolate **HTTP/CLI/UI adapters** under **`interfaces/`** and **`cli/`** from **`core/`** business logic.
-- Expose a **narrow stable import** surface for external helpers via **`motet.utils`** without bloating the SDK.
+- Isolate **HTTP/UI adapters** under **`interfaces/`** from **`core/`** business logic. The operator CLI (`motet`) lives in the SDK (`motet_sdk.cli`).
 
 ### Layout
 
@@ -14,9 +13,7 @@
 |------|------|
 | **`core/`** | Commands, reasoning, tools, memory, models, RAG, workers, distributed state, registry, execution, etc. |
 | **`interfaces/`** | REST API (`api/v1`), frontend workspace, templates, session plumbing |
-| **`cli/`** | `motet-cli` entrypoints and subcommands |
-| **`utils/`** | Compat re-exports (see **`motet/utils/README.md`**) |
-| **`services/`** | Reserved ancillary layouts (currently minimal; see folder README) |
+| **`log_safety.py`** | Runs on `import motet`: tracebacks never show local variables, and a URL's password shows as `***` in every log line (structlog, stdlib `logging`, uncaught exceptions) |
 
 Subpackages under **`core/`** and **`interfaces/`** usually include their own **`README.md`** with **`## Package:`** style documentation.
 

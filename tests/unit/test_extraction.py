@@ -5,7 +5,6 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 """
 
-import pytest
 from unittest.mock import MagicMock, patch
 from motet.core.media.text_extraction import extract_text_from_bytes
 

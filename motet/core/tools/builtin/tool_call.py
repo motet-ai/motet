@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-06
 
 Description:
     Permanently-resident meta-tool that executes any authorized registry tool
@@ -19,22 +19,29 @@ Description:
     (``workflow_<id>``) dispatch via ``workflow_execution``, matching the
     agentic-loop branch.
 
-    Authorization uses the calling agent's ToolFilter metadata (exclude /
-    prefix / category / no_workflows). Validation errors echo the target
-    JSON schema so the model can repair arguments in the message tail without
-    invalidating the tools prefix cache.
+    Before a call runs it passes ``call_checks.check_call`` (the checks a
+    chat request's ``prefilled_tool_calls`` pass too): the calling agent's
+    ToolFilter metadata (exclude / prefix / category / no_workflows), a
+    device that offers a device tool, the person's MCP view, tools hidden
+    from agents, the target exists, and its arguments. Validation errors
+    echo the target JSON schema so the model can repair arguments in the
+    message tail without invalidating the tools prefix cache.
 
     The target's result is returned **verbatim** so a dispatched call is
     observationally identical to having that tool in this turn's tool list
-    (same payload shape, same observation text). ``tool_call`` only reports its
+    (same payload shape, same observation text). ``tool_call`` reports its
     own dispatch-phase failures — unknown name, ToolFilter denial, recursion,
-    parameter validation — tagged ``meta.phase = "dispatch"``. It never
-    re-interprets the target's status, so soft outcomes (``ok``, ``not_ready``)
-    and target errors reach the model exactly as the tool wrote them.
+    parameter validation — tagged ``meta.phase = "dispatch"``. A target that
+    raised is an error with the target's message and ``meta`` naming the
+    target (``tool_name``, ``kind``), never tagged ``dispatch``: the call was
+    right, the tool failed. It never re-interprets the target's status, so
+    soft outcomes (``ok``, ``not_ready``) and target error results reach the
+    model exactly as the tool wrote them.
 
 Dependencies:
     - pydantic: parameter schema
-    - motet.core.tools.meta_tool_policy: ToolFilter enforcement
+    - motet.core.tools.call_checks: check_call, the checks before a call
+    - motet.core.tools.meta_tool_policy: the agent's ToolFilter metadata from context
     - motet.core.commands.builtin.tool.tool_execution: nested tool dispatch
     - motet.core.commands.builtin.workflow.workflow_execution: workflow dispatch
     - WorkflowRegistry.prepare_workflow_for_execution: LLM params → WorkflowExecutionData
@@ -53,8 +60,15 @@ Usage:
     )
 
 Notes:
-    - Tool names must already be canonical (inbound convert lives in
-      ``inbound_tool_call_request``). Wire-format names fail registry lookup.
+    - ``tool_name`` is an argument value, so the model may write it in the
+      wire form its tool list shows (``core__web_search``);
+      ``normalize_tool_name`` turns it canonical before lookup.
+    - An unknown name returns what a catalog search for it finds, each match
+      with its schema in ``meta.matches``, so a guessed short name is repaired
+      in one call; with no match it says to search with ``core.tools_search``.
+    - The description and ``tool_name`` text say to pass only a name search
+      returned: wording that reads as "call any tool by name" makes small
+      models skip the search and guess.
     - Refuses to dispatch ``core.tool_call`` itself (recursion).
     - Nested tool execution goes through ``motet.do(tool_execution)`` so MCP
       proxy tools and invocation persistence match model-driven calls.
@@ -67,16 +81,16 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
-from ..meta_tool_policy import (
-    tool_filter_metadata_from_context,
-    tool_permitted_by_filter,
-)
+from ..call_checks import check_call
+from ..presentation import is_workflow_tool_name, normalize_tool_name, workflow_id_from_tool_name
+from ..meta_tool_policy import tool_filter_metadata_from_context
 from ..protocol import err, ok
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
 
 
 def _dispatch_err(message: str, **meta: Any) -> Dict[str, Any]:
@@ -84,35 +98,33 @@ def _dispatch_err(message: str, **meta: Any) -> Dict[str, Any]:
     return err(message, meta={"phase": "dispatch", **meta})
 
 
+def _target_err(exc: Exception, **meta: Any) -> Dict[str, Any]:
+    """The target ran and failed: its error text, attributed to it, not a dispatch failure."""
+    from motet.core.commands.response_models import CommandExecutionError
+
+    message = (exc.message or str(exc)) if isinstance(exc, CommandExecutionError) else str(exc)
+    return err(message, meta=meta)
+
+
 class ToolCallParams(BaseModel):
-    """Input for core.tool_call."""
+    """The tool or workflow to run and its arguments."""
 
     tool_name: str = Field(
         ...,
         description=(
-            "Canonical Motet tool or workflow name to execute "
-            "(e.g. 'core.schedule_command', 'mcp.google_workspace.list_events', "
-            "'workflow_web_research'). Use the name returned by "
-            "core.tools_search. Wire-format names with double underscores are "
-            "accepted and normalized."
+            "Exact name core.tools_search returned (e.g. "
+            "'mcp.google_workspace.list_events', 'workflow_web_research'), "
+            "never a short or guessed name. The same name in your tool list's "
+            "form is accepted too."
         ),
     )
     parameters: Dict[str, Any] = Field(
         default_factory=dict,
         description=(
             "Arguments for the target tool or workflow, matching the JSON "
-            "schema returned by core.tools_search / core.tool_describe."
+            "schema returned by core.tools_search or core.tool_describe."
         ),
     )
-
-
-def _get_motet_context_optional() -> Any:
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
 
 
 def _fmt(res: Dict[str, Any]) -> str:
@@ -129,167 +141,16 @@ def _fmt(res: Dict[str, Any]) -> str:
     return f"tool_call(target_status={status or 'ok'})"
 
 
-def _normalize_name(raw: str) -> str:
-    name = (raw or "").strip()
-    for prefix in ("functions.", "function.", "tools.", "tool."):
-        if name.startswith(prefix):
-            name = name[len(prefix) :]
-            break
-    return name
-
-
-def _is_workflow_name(name: str) -> bool:
-    return (name or "").startswith("workflow_")
-
-
-def _workflow_id_from_name(name: str) -> str:
-    return name[9:] if name.startswith("workflow_") else name
-
-
-def _schema_for(registry: ToolRegistry, name: str) -> Optional[Dict[str, Any]]:
-    reg = registry.get(name)
-    if not reg or reg.tool_schema is None:
-        return None
-    schema = reg.tool_schema
-    try:
-        if isinstance(schema, type) and issubclass(schema, BaseModel):
-            extracted: Optional[Dict[str, Any]] = schema.model_json_schema()
-        elif isinstance(schema, dict):
-            extracted = dict(schema)
-        else:
-            extracted = None
-    except Exception:
-        return None
-    if extracted is None:
-        return None
-    try:
-        from motet.core.tools.presentation import (
-            apply_drop_arguments_to_schema,
-            drop_arguments_from_presentation,
-        )
-
-        applied = apply_drop_arguments_to_schema(
-            extracted,
-            drop_arguments_from_presentation(getattr(reg, "presentation", None)),
-        )
-        return applied if isinstance(applied, dict) else extracted
-    except Exception:
-        return extracted
-
-
-def _workflow_schema_for(name: str) -> Optional[Dict[str, Any]]:
-    """Return the JSON schema object for a workflow_* tool name, if known."""
-    try:
-        from ...workflow import WorkflowRegistry
-    except Exception:
-        return None
-    try:
-        for schema in WorkflowRegistry.export_canonical_schemas() or []:
-            if getattr(schema, "name", None) == name:
-                json_schema = getattr(schema, "json_schema", None) or {}
-                if hasattr(json_schema, "model_dump"):
-                    json_schema = json_schema.model_dump()
-                return dict(json_schema) if isinstance(json_schema, dict) else {}
-    except Exception:
-        return None
-    return None
-
-
-def _hidden_from_agents(registry: ToolRegistry, name: str) -> bool:
-    """
-    True when the target is registered with ``expose_to_agents=False``.
-
-    ``registry.describe(audience="agent")`` applies this gate, so core.tools_search
-    never discloses such tools; generic dispatch must honour the same gate or it
-    becomes a bypass for anything deliberately hidden from agents.
-    """
-    reg = registry.get(name)
-    if reg is None:
-        return False
-    return not bool(getattr(reg, "expose_to_agents", True))
-
-
-def _category_for(registry: ToolRegistry, name: str) -> Optional[str]:
-    if _is_workflow_name(name):
-        return "workflow"
-    reg = registry.get(name)
-    if not reg:
-        return None
-    cat = getattr(reg, "category", None)
-    return str(cat) if cat is not None else None
-
-
-def _validate_params(
-    registry: ToolRegistry, name: str, parameters: Dict[str, Any]
-) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """
-    Validate *parameters* against the target tool's Pydantic schema.
-
-    Returns ``(validated_params, error_payload)``. On success error_payload is
-    None; on failure validated_params is None and error_payload is ready to
-    return via ``err(...)``.
-    """
-    reg = registry.get(name)
-    if not reg or reg.tool_schema is None:
-        return dict(parameters or {}), None
-    schema = reg.tool_schema
-    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
-        return dict(parameters or {}), None
-    try:
-        validated = schema(**(parameters or {}))
-        return validated.model_dump(), None
-    except ValidationError as exc:
-        return None, {
-            "message": (
-                f"parameters for {name!r} failed validation; "
-                "see expected_schema and repair the call"
-            ),
-            "validation_errors": exc.errors(),
-            "expected_schema": schema.model_json_schema(),
-            "tool_name": name,
-        }
-
-
-def _validate_workflow_params(
-    name: str, parameters: Dict[str, Any]
-) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Soft-validate workflow params against the exported JSON schema required list."""
-    params = dict(parameters or {})
-    schema = _workflow_schema_for(name)
-    if schema is None:
-        # Unknown workflow — let prepare_workflow_for_execution raise a clear error.
-        return params, None
-    required = schema.get("required") or []
-    if not isinstance(required, list):
-        return params, None
-    missing = [r for r in required if isinstance(r, str) and r not in params]
-    if missing:
-        return None, {
-            "message": (
-                f"parameters for {name!r} missing required fields "
-                f"{missing}; see expected_schema and repair the call"
-            ),
-            "validation_errors": [
-                {"type": "missing", "loc": (field,), "msg": "Field required"}
-                for field in missing
-            ],
-            "expected_schema": schema,
-            "tool_name": name,
-        }
-    return params, None
-
-
 def _passthrough_target_result(result: Any) -> Dict[str, Any]:
     """
-    Strip ``tool_execution``'s command envelope and return the target payload as-is.
+    The target tool's payload as-is, so the observation matches a direct call.
 
-    ``tool_execution`` returns ``{tool_name, result, executed}`` (plus a top-level
-    ``artifact_id`` when the raw payload was offloaded — that belongs to the nested
-    execution and is re-derived for this call by the outer ``tool_execution``).
-    The inner ``result`` is whatever the target tool produced, and is returned
-    untouched so the observation matches a direct call to that tool.
+    The nested response's ``artifact_id`` and ``tool_outcome`` belong to that
+    execution; the outer ``tool_execution`` derives its own for this call.
     """
-    payload = result["result"] if isinstance(result, dict) and "result" in result else result
+    from motet.core.commands.builtin.tool import tool_result_payload
+
+    payload = tool_result_payload(result)
     # Registry-executed tools always yield a dict; wrap anything else so the
     # tool contract (Dict[str, Any]) holds for non-registry paths.
     return payload if isinstance(payload, dict) else ok(payload)
@@ -298,7 +159,6 @@ def _passthrough_target_result(result: Any) -> Dict[str, Any]:
 def _dispatch_tool(motet: Any, tool_name: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
     """Execute via nested tool_execution (MCP-safe, invocation records)."""
     from motet.core.commands.command_data_classes import ToolExecutionData
-    from motet.core.commands.response_models import CommandExecutionError
     from motet.core.commands.builtin.tool import tool_execution
 
     try:
@@ -306,17 +166,8 @@ def _dispatch_tool(motet: Any, tool_name: str, parameters: Dict[str, Any]) -> Di
             tool_execution,
             data=ToolExecutionData(tool_name=tool_name, parameters=parameters),
         )
-    except CommandExecutionError as exc:
-        return _dispatch_err(
-            str(exc.message or exc),
-            tool_name=tool_name,
-            kind="tool",
-            error_type=type(exc).__name__,
-        )
     except Exception as exc:
-        return _dispatch_err(
-            f"{type(exc).__name__}: {exc}", tool_name=tool_name, kind="tool"
-        )
+        return _target_err(exc, tool_name=tool_name, kind="tool")
 
     return _passthrough_target_result(result)
 
@@ -325,11 +176,10 @@ def _dispatch_workflow(
     motet: Any, tool_name: str, parameters: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Execute via nested workflow_execution (same path as the agentic loop)."""
-    from motet.core.commands.response_models import CommandExecutionError
     from motet.core.commands.builtin.workflow import workflow_execution
     from ...workflow import WorkflowRegistry
 
-    workflow_id = _workflow_id_from_name(tool_name)
+    workflow_id = workflow_id_from_tool_name(tool_name)
     try:
         workflow_data = WorkflowRegistry.prepare_workflow_for_execution(
             workflow_id=workflow_id,
@@ -351,25 +201,8 @@ def _dispatch_workflow(
 
     try:
         result = motet.do(workflow_execution, data=workflow_data)
-    except CommandExecutionError as exc:
-        return err(
-            str(exc.message or exc),
-            meta={
-                "tool_name": tool_name,
-                "kind": "workflow",
-                "workflow_id": workflow_id,
-                "error_type": type(exc).__name__,
-            },
-        )
     except Exception as exc:
-        return err(
-            f"{type(exc).__name__}: {exc}",
-            meta={
-                "tool_name": tool_name,
-                "kind": "workflow",
-                "workflow_id": workflow_id,
-            },
-        )
+        return _target_err(exc, tool_name=tool_name, kind="workflow", workflow_id=workflow_id)
 
     return ok(
         result,
@@ -388,41 +221,20 @@ def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as exc:
         return _dispatch_err(f"validation error: {exc}")
 
-    tool_name = _normalize_name(parsed.tool_name)
+    tool_name = normalize_tool_name(parsed.tool_name)
     if not tool_name:
         return _dispatch_err("tool_name is required")
 
-    motet = _get_motet_context_optional()
-    filter_meta = tool_filter_metadata_from_context(motet)
-    permitted, reason = tool_permitted_by_filter(
-        tool_name,
-        filter_meta,
-        tool_category=_category_for(registry, tool_name),
+    motet = get_motet_context_optional()
+    validated, refusal = check_call(
+        registry, motet, tool_name, parsed.parameters,
+        tool_filter_metadata=tool_filter_metadata_from_context(motet),
     )
-    if not permitted:
-        return _dispatch_err(reason, tool_name=tool_name, denied=True)
+    if refusal is not None:
+        return _dispatch_err(refusal.message, **refusal.meta)
+    assert validated is not None
 
-    if _hidden_from_agents(registry, tool_name):
-        return _dispatch_err(
-            f"tool {tool_name!r} is not exposed to agents and cannot be invoked "
-            "via core.tool_call",
-            tool_name=tool_name,
-            denied=True,
-        )
-
-    if _is_workflow_name(tool_name):
-        validated, validation_error = _validate_workflow_params(
-            tool_name, parsed.parameters or {}
-        )
-        if validation_error is not None:
-            return _dispatch_err(
-                validation_error["message"],
-                tool_name=tool_name,
-                kind="workflow",
-                validation_errors=validation_error["validation_errors"],
-                expected_schema=validation_error["expected_schema"],
-            )
-        assert validated is not None
+    if is_workflow_tool_name(tool_name):
         if motet is None:
             return _dispatch_err(
                 f"{tool_name!r} is a workflow and requires MotetContext "
@@ -431,30 +243,6 @@ def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
                 kind="workflow",
             )
         return _dispatch_workflow(motet, tool_name, validated)
-
-    # Registry presence for non-MCP tools; MCP names are three-part and may
-    # only exist as proxies on the worker that runs tool_execution.
-    is_mcp = tool_name.startswith("mcp.")
-    if not is_mcp and registry.get(tool_name) is None:
-        return _dispatch_err(
-            f"tool not found: {tool_name!r}. "
-            "Search with core.tools_search, then retry with the exact name.",
-            tool_name=tool_name,
-            kind="tool",
-        )
-
-    validated, validation_error = _validate_params(
-        registry, tool_name, parsed.parameters or {}
-    )
-    if validation_error is not None:
-        return _dispatch_err(
-            validation_error["message"],
-            tool_name=tool_name,
-            kind="tool",
-            validation_errors=validation_error["validation_errors"],
-            expected_schema=validation_error["expected_schema"],
-        )
-    assert validated is not None
 
     if motet is None:
         # Offline / direct registry call (unit tests): in-process path only.
@@ -467,25 +255,28 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.tool_call",
         description=(
-            "Execute any authorized Motet tool or workflow by canonical name "
-            "without that schema being resident in this turn's tool list. Use "
-            "after core.tools_search (or core.tool_describe) has returned the "
-            "JSON schema in the observation. Pass 'tool_name' (canonical name "
-            "from search, including workflow_<id>) and 'parameters' matching "
-            "that schema. The target tool's result is returned unchanged, so "
-            "read it exactly as that tool's schema describes. Prefer a direct "
-            "tool call when the capability is already in this turn's tool list."
+            "Run a tool or workflow that core.tools_search (or "
+            "core.tool_describe) returned, by the exact name it returned. Use "
+            "after that search, with 'tool_name' set to the returned name "
+            "(including workflow_<id>) and 'parameters' matching the returned "
+            "schema. Do not pass a name you have not seen returned: catalog "
+            "names are namespaced (mcp.<server>.<tool>), so a short or guessed "
+            "name fails; search first. Do not use it for a tool already in "
+            "your tool list; call that tool directly. Returns the target "
+            "tool's result unchanged, so read it as that tool's schema "
+            "describes; a dispatch failure (unknown name, denied, bad "
+            "parameters) returns an error that says how to repair the call."
         ),
         func=lambda p, _r=registry: run(_r, p),
         tool_schema=ToolCallParams,
         triggers=["tool_call:"],
         observation_formatter=_fmt,
         category="system",
-        contextualize_observation=False,
         default_timeout_seconds=120.0,
         suggested_max_calls=8,
         cost_class="low",
         keywords=["invoke", "dispatch", "call", "tool", "mcp", "discover", "workflow"],
+        presentation={"activity": "Running a tool"},
     )
 
 

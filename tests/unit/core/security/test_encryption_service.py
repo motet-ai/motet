@@ -8,8 +8,7 @@ key management, and integration with RedisCommandDataManager.
 import pytest
 import json
 import base64
-from typing import Any
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from motet.core.security.encryption_service import (
@@ -21,7 +20,6 @@ from motet.core.security.vault_service import (
     DistributedVaultService,
     CredentialType,
     CredentialScope,
-    CredentialSecurityLevel,
     CredentialAccessRequest,
     CredentialAccessResponse
 )
@@ -57,6 +55,11 @@ class DummyEncryptionService:
             raise EncryptionError("Missing wrapped_key")
         return base64.b64decode(wrapped_key)
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 class TestEncryptionService:
     """Test cases for EncryptionService."""
@@ -67,6 +70,7 @@ class TestEncryptionService:
         vault = Mock(spec=DistributedVaultService)
         vault.retrieve_credential = Mock()
         vault.store_credential = Mock(return_value=True)
+        vault.credential_exists = Mock(return_value=False)
         return vault
     
     @pytest.fixture
@@ -118,7 +122,7 @@ class TestEncryptionService:
             assert call_args[1]['credential_id'] == f"encryption:tenant:{tenant_id}"
             assert call_args[1]['credential_type'] == CredentialType.CUSTOM
             assert call_args[1]['scope'] == CredentialScope.GLOBAL
-            assert call_args[1]['security_level'] == CredentialSecurityLevel.SECRET
+            assert 'security_level' not in call_args[1]
             assert call_args[1]['principal_id'] == "system"
             assert call_args[1]['tenant_id'] == tenant_id
             
@@ -156,9 +160,9 @@ class TestEncryptionService:
         # Verify vault.store_credential was NOT called (key already exists)
         mock_vault_service.store_credential.assert_not_called()
 
-    def test_get_tenant_key_refuses_generate_when_leftover_row_exists(self):
-        """Retrieve miss plus an existing vault row must not mint a second KEK."""
-        tenant_id = "motet-global"
+    def test_get_tenant_key_refuses_generate_when_its_row_exists(self):
+        """Retrieve miss plus an existing KEK row must not mint a second KEK."""
+        tenant_id = "acme"
         vault = Mock()
         vault.retrieve_credential.return_value = CredentialAccessResponse(
             success=False,
@@ -166,7 +170,7 @@ class TestEncryptionService:
         )
         vault.store_credential.return_value = True
         vault.sync_redis_client.exists.side_effect = (
-            lambda key: 1 if str(key).startswith("None:") else 0
+            lambda key: 1 if key == "acme:vault:metadata:encryption:tenant:acme" else 0
         )
         service = EncryptionService(vault_service=vault)
 
@@ -415,7 +419,7 @@ class TestEncryptionService:
         # Tamper with encrypted data
         tampered_blob = encrypted_blob.copy()
         tampered_data = base64.b64decode(tampered_blob["encrypted_data"])
-        tampered_data = tampered_data[:-1] + b'X'  # Modify last byte
+        tampered_data = tampered_data[:-1] + bytes([tampered_data[-1] ^ 0x01])  # flip a bit: always a change
         tampered_blob["encrypted_data"] = base64.b64encode(tampered_data).decode('utf-8')
         
         # Decryption should fail (authentication tag verification)
@@ -505,7 +509,7 @@ class TestEncryptionServiceIntegration:
                 command_id=command_id,
                 data=test_data,
                 tenant_id=tenant_id,
-                motet_id="test-motet"
+                project_id="test-project"
             )
             # Verify Redis was called
             assert mock_redis.setex.called
@@ -531,7 +535,7 @@ class TestEncryptionServiceIntegration:
             mock_redis.get.return_value = stored_data
             
             # Retrieve and decrypt
-            retrieved_data = manager.retrieve_command_data(redis_key, tenant_id=tenant_id, motet_id="test-motet")
+            retrieved_data = manager.retrieve_command_data(redis_key, tenant_id=tenant_id, project_id="test-project")
             
             # Verify decrypted data matches original
             assert retrieved_data == test_data
@@ -574,7 +578,8 @@ class TestEncryptionServiceIntegration:
         mock_redis.get.return_value = stored_data
         
         # Retrieve plaintext data
-        retrieved_data = manager.retrieve_command_data(redis_key)
+        # Encryption off: no AAD, so no tenant or project is bound.
+        retrieved_data = manager.retrieve_command_data(redis_key, tenant_id=None, project_id=None)
         
         # Verify data matches
         assert retrieved_data == test_data
@@ -620,7 +625,7 @@ class TestEncryptionServiceWithDistributedCommand:
             manager._encryption_service = encryption_service
             
             # Mock get_redis_command_data_manager to return our manager
-            with patch('motet.core.distributed.get_redis_command_data_manager') as mock_get_manager:
+            with patch('motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager') as mock_get_manager:
                 mock_get_manager.return_value = manager
 
                 # Create a test command with tenant_id
@@ -644,12 +649,6 @@ class TestEncryptionServiceWithDistributedCommand:
                     async def _do_execute(self, worker_context):
                         return {"result": "success"}
                     
-                    def can_undo(self) -> bool:
-                        return False
-                    
-                    def undo(self) -> Any:
-                        raise NotImplementedError
-                
                 # Create command with tenant_id in context
                 context = DistributedCommandContext(
                     task_id="test-task",
@@ -662,7 +661,7 @@ class TestEncryptionServiceWithDistributedCommand:
                 command.command_id = "test-command-id"
                 
                 # Store command data (should pass tenant_id)
-                redis_key = command._store_command_data_in_redis({"test": "data"})
+                command._store_command_data_in_redis({"test": "data"})
                 
                 # Verify store_command_data was called with tenant_id
                 assert mock_redis.setex.called

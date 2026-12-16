@@ -1,0 +1,14 @@
+format_version: "1"
+type: tools
+namespace: "hosted-demo-ts"
+name: "hosted-demo-ts"
+version: "0.0.1"
+description: "Phase 0 spike fixture: hosted-demo's command, bench and tool written in TypeScript, plus a probe of state, models, events and attachments."
+load_order:
+  - commands
+  - tools
+# What the code may reach through MotetContext.
+permissions:
+  models: infer
+  events: publish_observe
+  artifacts: own

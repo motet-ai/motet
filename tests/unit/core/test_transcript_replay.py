@@ -5,14 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-05
 
 Description:
     Unit tests for transcript replay ordering behavior.
     Verifies single-pass backend ordering (user -> sub-agents -> root assistant),
-    legacy rows without sequence (sort to position 0), multi-turn replay, and
+    rows without a valid sequence (skipped and logged), multi-turn replay,
     tool-result adjacency when sub-agent tool transcripts reorder past a root
-    synthesis assistant.
+    synthesis assistant, and read failures: one turn that does not decode
+    replays as a placeholder, a store error raises, and offloaded tool
+    arguments are fetched through the context's scoped artifact store. Each
+    message carries its turn's sequence (``TURN_SEQUENCE_KEY``).
 
 Dependencies:
     - pytest: test framework
@@ -105,6 +108,83 @@ def test_replay_orders_root_after_subagents_within_turn(monkeypatch: pytest.Monk
     assert [m.content for m in msgs] == ["u1", "sub-a", "sub-b", "final"]
 
 
+def test_a_turn_that_does_not_decode_replays_as_a_placeholder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One bad stored turn is logged at warning and replayed as a short placeholder; the others replay."""
+    from structlog.testing import capture_logs
+
+    _patch_passthrough_render(monkeypatch)
+    memories = [
+        SimpleNamespace(id="mem-1", created_at=1.0, metadata={"sequence": 1, "items": [
+            {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]}),
+        # role missing: Message validation fails for this row only.
+        SimpleNamespace(id="mem-2", created_at=2.0, metadata={"sequence": 2, "items": [{"content": "broken"}]}),
+        SimpleNamespace(id="mem-3", created_at=3.0, metadata={"sequence": 3, "items": [
+            {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}]}),
+    ]
+    with capture_logs() as logs:
+        out = transcript_replay.get_conversation_history_from_transcripts(_fake_motet(memories), "conv-1")
+    contents = [m.content for _, m in out]
+    assert contents == ["u1", "a1", transcript_replay.UNREADABLE_TURN_TEXT, "u2", "a2"]
+    placeholder = out[2][1]
+    assert placeholder.role == "assistant" and placeholder.metadata["unreadable_turn"] is True
+    turn_events = [e for e in logs if e["event"] == "transcript_replay_turn_unreadable"]
+    assert turn_events and turn_events[0]["memory_id"] == "mem-2" and turn_events[0]["log_level"] == "warning"
+
+
+def test_a_store_error_during_replay_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An arguments-artifact fetch that fails raises; the turn is not dropped or replaced."""
+    from motet.core.tools import arguments_offload
+
+    _patch_passthrough_render(monkeypatch)
+
+    def _hydrate(items, *, fetch_arguments):
+        fetch_arguments("art-1")
+        return items
+
+    def _store_down(*_a: Any, **_k: Any) -> Any:
+        raise ConnectionError("valkey down")
+
+    monkeypatch.setattr(arguments_offload, "hydrate_transcript_tool_arguments", _hydrate)
+    motet = _fake_motet([SimpleNamespace(id="mem-1", created_at=1.0, metadata={
+        "sequence": 1, "items": [{"role": "user", "content": "u1"}]})])
+    motet.artifact_store = SimpleNamespace(get=_store_down)
+    with pytest.raises(ConnectionError):
+        transcript_replay.get_conversation_history_from_transcripts(motet, "conv-1")
+
+
+def test_offloaded_arguments_are_fetched_through_the_scoped_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The context's artifact store is bound to its identity: replay passes the artifact id only."""
+    from motet.core.artifacts.scoped_store import ScopedArtifactStore
+    from motet.core.tools import arguments_offload
+
+    _patch_passthrough_render(monkeypatch)
+    fetched: List[Any] = []
+    reads: List[dict] = []
+
+    def _hydrate(items, *, fetch_arguments):
+        fetched.append(fetch_arguments("art-1"))
+        return items
+
+    class _RawStore:
+        def get(self, artifact_id: str, **scope: Any) -> Any:
+            reads.append({"artifact_id": artifact_id, **scope})
+            return b'{"path": "sports-car-3d.html"}'
+
+    monkeypatch.setattr(arguments_offload, "hydrate_transcript_tool_arguments", _hydrate)
+    motet = _fake_motet([SimpleNamespace(id="mem-1", created_at=1.0, metadata={
+        "sequence": 1, "items": [{"role": "user", "content": "u1"}]})])
+    motet.tenant_id, motet.principal_id, motet.project_id = "acme", "user-1", "default"
+    motet.artifact_store = ScopedArtifactStore(
+        _RawStore(), tenant_id="acme", principal_id="user-1", project_id="default")
+
+    out = transcript_replay.get_conversation_history_from_transcripts(motet, "conv-1")
+
+    assert [m.content for _, m in out] == ["u1"]
+    assert fetched == [b'{"path": "sports-car-3d.html"}']
+    assert reads == [{"artifact_id": "art-1", "tenant_id": "acme", "principal_id": "user-1",
+                      "project_id": "default"}]
+
+
 def test_replay_attaches_pre_user_assistants_to_first_user_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_passthrough_render(monkeypatch)
     memories = [
@@ -139,8 +219,8 @@ def test_replay_attaches_pre_user_assistants_to_first_user_turn(monkeypatch: pyt
     assert [m.content for m in msgs] == ["question", "sub-a", "sub-b", "final"]
 
 
-def test_replay_legacy_row_without_sequence_sorts_to_position_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Legacy rows (no sequence) get sort key 0 and appear before sequenced rows."""
+def test_replay_skips_rows_without_a_valid_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every transcript row carries a sequence; one without a valid one is skipped."""
     _patch_passthrough_render(monkeypatch)
     memories = [
         SimpleNamespace(
@@ -149,35 +229,18 @@ def test_replay_legacy_row_without_sequence_sorts_to_position_zero(monkeypatch: 
         ),
         SimpleNamespace(
             created_at=1.0,
-            metadata={"items": [{"role": "assistant", "content": "legacy-row"}]},
+            metadata={"items": [{"role": "assistant", "content": "no-seq-row"}]},
+        ),
+        SimpleNamespace(
+            created_at=2.0,
+            metadata={"sequence": "bad-seq", "items": [{"role": "assistant", "content": "bad-seq-row"}]},
         ),
     ]
     motet = _fake_motet(memories)
 
     out = transcript_replay.get_conversation_history_from_transcripts(motet, "conv-3")
-    msgs = [m for _, m in out]
 
-    assert [m.content for m in msgs] == ["legacy-row", "seq-row"]
-
-
-def test_replay_invalid_sequences_get_sort_key_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-integer sequences are treated as 0; stable sort preserves input order among ties."""
-    _patch_passthrough_render(monkeypatch)
-    memories = [
-        SimpleNamespace(
-            created_at=5.0,
-            metadata={"sequence": "bad-seq", "items": [{"role": "assistant", "content": "first-in"}]},
-        ),
-        SimpleNamespace(
-            created_at=1.0,
-            metadata={"sequence": "also-bad", "items": [{"role": "assistant", "content": "second-in"}]},
-        ),
-    ]
-    motet = _fake_motet(memories)
-    out = transcript_replay.get_conversation_history_from_transcripts(motet, "conv-4")
-    msgs = [m for _, m in out]
-    # Both get sequence 0; Python stable sort preserves input order.
-    assert [m.content for m in msgs] == ["first-in", "second-in"]
+    assert [m.content for _, m in out] == ["seq-row"]
 
 
 def test_replay_multi_turn_with_panel_agents_preserves_per_turn_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -388,6 +451,8 @@ def test_replay_stamps_thinking_text_on_history_item_not_content(
                 "agent_id": "core.default",
                 "root_turn": True,
                 "thinking_text": "I should greet the user.",
+                "thinking_ms": 2600,
+                "model_calls": [{"step": 1, "label": "Calling the model", "status": "done", "duration_ms": 900}],
                 "items": [
                     {"role": "user", "content": "hi"},
                     {"role": "assistant", "content": "hello", "agent_id": "core.default"},
@@ -407,6 +472,8 @@ def test_replay_stamps_thinking_text_on_history_item_not_content(
     assert item is not None
     assert item["content"] == "hello"
     assert item["thinking_text"] == "I should greet the user."
+    assert item["thinking_ms"] == 2600
+    assert item["model_calls"][0]["label"] == "Calling the model"
 
 
 def test_replay_old_row_without_thinking_still_loads(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -428,6 +495,7 @@ def test_replay_old_row_without_thinking_still_loads(monkeypatch: pytest.MonkeyP
     assert item is not None
     assert item["content"] == "legacy"
     assert "thinking_text" not in item
+    assert "thinking_ms" not in item
 
 
 def test_to_turn_messages_strips_display_thinking() -> None:
@@ -472,6 +540,41 @@ def test_replay_stamps_cost_usd_on_history_item(monkeypatch: pytest.MonkeyPatch)
     assert item["cost_usd"] == pytest.approx(0.0124)
 
 
+def test_replay_stamps_history_sent_on_history_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_passthrough_render(monkeypatch)
+    record = {"tokens": 24_100, "size": 80_000, "limited_by": "setting", "turns_sent": 12, "turns_left_out": 40}
+    memories = [
+        SimpleNamespace(
+            created_at=1.0,
+            metadata={
+                "sequence": 1,
+                "agent_id": "core.default",
+                "root_turn": True,
+                "history_sent": record,
+                "items": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello", "agent_id": "core.default"},
+                ],
+            },
+        ),
+    ]
+    motet = _fake_motet(memories)
+    out = transcript_replay.get_conversation_history_from_transcripts(motet, "conv-history-sent")
+    assistant = out[1][1]
+    assert (assistant.metadata or {}).get("history_sent") == record
+    item = transcript_replay.message_to_history_item(assistant, "2026-12-05T00:00:00Z")
+    assert item is not None
+    assert item["history_sent"] == record
+
+
+def test_to_turn_messages_strips_display_history_sent() -> None:
+    msgs = to_turn_messages(
+        [Message(role="assistant", content="hello", metadata={"history_sent": {"tokens": 10}, "other": "keep"})]
+    )
+    assert msgs[0].metadata.get("other") == "keep"
+    assert "history_sent" not in msgs[0].metadata
+
+
 def test_to_turn_messages_strips_display_cost() -> None:
     msgs = to_turn_messages(
         [
@@ -484,61 +587,6 @@ def test_to_turn_messages_strips_display_cost() -> None:
     )
     assert msgs[0].metadata.get("other") == "keep"
     assert "cost_usd" not in msgs[0].metadata
-
-
-def test_project_tool_summaries_from_items_name_status_preview_only() -> None:
-    summaries = transcript_replay.project_tool_summaries_from_items(
-        [
-            ToolCallRequest(
-                call_id="c1",
-                tool_name="core.web_search",
-                arguments_json='{"q":"secret query"}',
-                arguments={"q": "secret query"},
-            ),
-            ToolCallResult(
-                call_id="c1",
-                tool_name="core.web_search",
-                output={"preview": "Found 3 pricing pages.", "artifact_id": "art-1"},
-                is_error=False,
-            ),
-            ToolCallResult(
-                call_id="c2",
-                tool_name="core.http_get",
-                output={"error": "timeout"},
-                is_error=True,
-                error_message="timeout",
-            ),
-        ]
-    )
-    assert summaries == [
-        {"tool_name": "core.web_search", "status": "success", "preview": "Found 3 pricing pages."},
-        {"tool_name": "core.http_get", "status": "error", "preview": "timeout"},
-    ]
-    dumped = str(summaries)
-    assert "secret query" not in dumped
-    assert "art-1" not in dumped
-
-
-def test_project_tool_summaries_unwraps_core_tool_call() -> None:
-    summaries = transcript_replay.project_tool_summaries_from_items(
-        [
-            ToolCallRequest(
-                call_id="c1",
-                tool_name="core.tool_call",
-                arguments_json='{"tool_name":"core.browse_page","parameters":{"url":"https://cnn.com"}}',
-            ),
-            ToolCallResult(
-                call_id="c1",
-                tool_name="core.tool_call",
-                output={"preview": "CNN homepage"},
-                is_error=False,
-            ),
-        ]
-    )
-    assert summaries == [
-        {"tool_name": "core.browse_page", "status": "success", "preview": "CNN homepage"},
-    ]
-    assert "https://cnn.com" not in str(summaries)
 
 
 def test_replay_uses_stored_tool_summaries_on_history_item(
@@ -797,6 +845,26 @@ def test_to_turn_messages_strips_display_media() -> None:
     assert "media" not in msgs[0].metadata
 
 
+def test_replay_puts_stored_citations_on_the_history_item_and_turn_messages_drop_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_passthrough_render(monkeypatch)
+    citation = {"citation_id": "S1", "kind": "file", "artifact_id": "a1", "file": "msa.pdf", "page": 81, "label": "msa.pdf, page 81",
+                "api_path": "/api/v1/artifacts/a1/download", "cited": True}
+    memories = [SimpleNamespace(created_at=1.0, metadata={
+        "sequence": 1, "agent_id": "core.default", "root_turn": True,
+        "items": [{"role": "user", "content": "What is the cap?"},
+                  {"role": "assistant", "content": "USD 2,400,000 (p. 81)", "agent_id": "core.default"}],
+        "citations": [citation, {"file": "no id"}],
+    })]
+    assistant = transcript_replay.get_conversation_history_from_transcripts(_fake_motet(memories), "conv-c")[-1][1]
+
+    item = transcript_replay.message_to_history_item(assistant, "2026-10-23T00:00:00Z")
+
+    assert item is not None and item["citations"] == [citation]
+    assert "citations" not in to_turn_messages([assistant])[0].metadata
+
+
 def test_replay_stamps_spawn_children_on_history_item(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_passthrough_render(monkeypatch)
     pointers = [
@@ -919,3 +987,16 @@ def test_to_turn_messages_strips_display_spawn_children() -> None:
     assert msgs[0].content == "hello"
     assert msgs[0].metadata.get("other") == "keep"
     assert "spawn_children" not in msgs[0].metadata
+
+
+def test_each_message_carries_its_turns_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_passthrough_render(monkeypatch)
+    memories = [
+        SimpleNamespace(created_at=2.0, metadata={"sequence": 42, "items": [
+            {"role": "user", "content": "u42"}, {"role": "assistant", "content": "a42"}]}),
+        SimpleNamespace(created_at=1.0, metadata={"sequence": 41, "items": [
+            {"role": "user", "content": "u41"}, {"role": "assistant", "content": "a41"}]}),
+    ]
+    out = transcript_replay.get_conversation_history_from_transcripts(_fake_motet(memories), "conv-1")
+    assert [(m.content, m.metadata[transcript_replay.TURN_SEQUENCE_KEY]) for _, m in out] == [
+        ("u41", 41), ("a41", 41), ("u42", 42), ("a42", 42)]

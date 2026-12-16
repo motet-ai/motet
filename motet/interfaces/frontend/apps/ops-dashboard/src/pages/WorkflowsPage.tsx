@@ -3,6 +3,15 @@
  *
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+ *
+ * Author: Matt Chisholm <matt@motet.dev>
+ * Last Modified: 2026-11-22
+ *
+ * Description:
+ *     Automations › Workflows: the catalog of workflows that can be run
+ *     (GET /api/v1/workflows), each with its steps, the schedules that run
+ *     it (Run by, from GET /api/v1/schedules/), a YAML download, and
+ *     unregister for a ``user.*`` workflow.
  */
 import { useState } from "react";
 import {
@@ -21,8 +30,13 @@ import {
 import { message } from "../antdApp";
 import { ApartmentOutlined, DeleteOutlined, DownloadOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { getAuthHeaders } from "../api/http";
+import { fetchSchedules, schedulesKey } from "../api/schedules";
+import { scopedPath, scopedUrl } from "../api/scope";
+import { schedulesUsing, type ScheduledCommand } from "../api/automationRules";
 import type { Scope } from "../hooks/useScope";
+import { useRecordsRefetch } from "../hooks/useRecordsRefetch";
 
 const { Title, Text } = Typography;
 
@@ -210,10 +224,10 @@ interface WorkflowsResponse {
 }
 
 
-async function fetchWorkflows(): Promise<WorkflowsResponse> {
+async function fetchWorkflows(scope: Scope): Promise<WorkflowsResponse> {
   const headers = getAuthHeaders();
   
-  const response = await fetch("/api/v1/workflows", { headers });
+  const response = await fetch(scopedUrl("/api/v1/workflows", scope), { headers });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   }
@@ -286,9 +300,17 @@ export function WorkflowsPage({ scope }: WorkflowsPageProps) {
   const queryClient = useQueryClient();
   
   const { data, isLoading, error, dataUpdatedAt } = useQuery({
-    queryKey: ["workflows", scope.tenantId, scope.motetId],
-    queryFn: fetchWorkflows,
+    queryKey: ["workflows", scope.tenantId, scope.projectId],
+    queryFn: () => fetchWorkflows(scope),
     refetchInterval: 2000, // Refresh every 2 seconds
+  });
+
+  // Which schedules run each workflow (a failed read leaves the column empty).
+  useRecordsRefetch(["schedules"], [["schedules"]]);
+  const schedules = useQuery({
+    queryKey: schedulesKey(scope),
+    queryFn: () => fetchSchedules<ScheduledCommand>(scope),
+    retry: false,
   });
 
   const deleteMutation = useMutation({
@@ -296,7 +318,7 @@ export function WorkflowsPage({ scope }: WorkflowsPageProps) {
     onSuccess: (_result, workflowId) => {
       message.success(`Unregistered ${workflowId}`);
       void queryClient.invalidateQueries({
-        queryKey: ["workflows", scope.tenantId, scope.motetId],
+        queryKey: ["workflows", scope.tenantId, scope.projectId],
       });
     },
     onError: (err: Error) => {
@@ -344,6 +366,24 @@ export function WorkflowsPage({ scope }: WorkflowsPageProps) {
       key: "description",
       ellipsis: true,
       render: (desc: string) => desc || <Text type="secondary">—</Text>,
+    },
+    {
+      title: "Run by",
+      key: "run_by",
+      render: (_: unknown, record: WorkflowInfo) => {
+        if (schedules.isError) return <Text type="secondary">—</Text>;
+        const using = schedulesUsing(record.workflow_id, schedules.data?.schedules ?? []);
+        if (!using.length) return <Text type="secondary">No schedule</Text>;
+        return (
+          <Space size={[4, 4]} wrap>
+            {using.map((s) => (
+              <Link key={s.schedule_id} to={scopedPath("/automations/schedules", scope)}>
+                <Tag color={s.status === "paused" ? "default" : "blue"}>{s.name}</Tag>
+              </Link>
+            ))}
+          </Space>
+        );
+      },
     },
     {
       title: "Steps",

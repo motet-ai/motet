@@ -12,6 +12,22 @@ names, paths, and invariants. Do not glob the folder.
 Developer onboarding (`docs/developer_onboarding/`) is the product surface: how to
 build bundles, call APIs, and operate the stack.
 
+## Writing tools and agent prompts
+
+- A tool's description is all the model sees when it picks the tool. Say what the
+  tool does, when to use it ("Use when ..."), when not to or what to use instead
+  ("Do not use ..."), and what it returns ("Returns ..."). Give every schema field
+  a `Field(description=...)`.
+- Name other tools by their canonical names (`core.tools_search`,
+  `my-bundle.lookup`, `mcp.github.list_issues`) in descriptions and in an agent's
+  `system_prompt`. Motet shows the model each known tool name the way its tool list
+  does (`core__tools_search`). A quoted name stays as written, for an argument value.
+- Text a tool returns reaches the model as written. To name a tool there, use
+  `model_tool_name("my-bundle.lookup")` from `motet_sdk`.
+- `motet bundle lint` warns on a tool description that misses this. Details:
+  `docs/developer_onboarding/your-first-bundle.md` and
+  `docs/architecture/current/tools.md`.
+
 ## Tests
 
 - Unit tests run locally: `pytest tests/unit/`
@@ -23,4 +39,4 @@ build bundles, call APIs, and operate the stack.
 - Evaluation use only; see `EVALUATION_TERMS.md` (including the AI/ML training and
   retention restrictions before submitting source to third-party services).
 - Unsolicited pull requests are not accepted; extend Motet with a bundle instead
-  (`docs/developer_onboarding/15a-your-first-bundle.md`).
+  (`docs/developer_onboarding/your-first-bundle.md`).

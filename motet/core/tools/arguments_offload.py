@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-02
 
 Description:
     Helpers for capping ToolInvocation.arguments_json in conversational memory while
@@ -30,6 +30,9 @@ Notes:
     - Never slice JSON mid-string for provider replay; that yields invalid JSON and
       triggers xAI ``Invalid tool arguments... EOF while parsing a string``.
     - Fail-closed: if an offloaded artifact is missing, omit the tool-call/result pair.
+    - A fetch that raises (an artifact that does not open, the store
+      unreachable) propagates to the replay, which fails the turn so it can be
+      retried; it is never read as a missing artifact.
 """
 
 from __future__ import annotations
@@ -41,11 +44,11 @@ from typing import Any, Callable, List, Optional, Tuple
 import structlog
 
 from ..types import ToolCallRequest, ToolCallResult, TranscriptItem
+from motet.log_safety import content_shape
 
 logger = structlog.get_logger(__name__)
 
 ARGUMENTS_OFFLOADED_MARKER = "_motet_arguments_offloaded"
-_LEGACY_TRUNCATE_MARKER = "...[truncated]"
 
 
 def hash_arguments_json(arguments_json: str) -> str:
@@ -116,13 +119,11 @@ def arguments_unsafe_for_provider_replay(
     """
     True when inline arguments must not be sent to a provider without hydration.
 
-    Covers legacy mid-string truncation and offload previews without an artifact.
+    Covers arguments that are not valid JSON and offload previews without an artifact.
     """
     if arguments_artifact_id:
         return False
     text = arguments_json if isinstance(arguments_json, str) else ""
-    if _LEGACY_TRUNCATE_MARKER in text:
-        return True
     try:
         parsed = json.loads(text) if text.strip() else {}
     except json.JSONDecodeError:
@@ -142,9 +143,12 @@ def hydrate_transcript_tool_arguments(
 
     - When ``arguments_artifact_id`` is set, replace ``arguments_json`` with the
       full unmodified artifact payload.
-    - When hydration fails, or legacy truncated/invalid args are present without
-      an artifact, omit the ToolCallRequest and its matching ToolCallResult
+    - When the artifact is missing (``fetch_arguments`` returns None or an
+      empty payload), or truncated/invalid args are present without an
+      artifact, omit the ToolCallRequest and its matching ToolCallResult
       (schema-correct omit; never replay broken JSON).
+    - An exception from ``fetch_arguments`` (an unreadable record, the store
+      unreachable) propagates.
     """
     if not items:
         return []
@@ -159,17 +163,7 @@ def hydrate_transcript_tool_arguments(
 
         artifact_id = getattr(it, "arguments_artifact_id", None)
         if artifact_id:
-            try:
-                payload = fetch_arguments(str(artifact_id))
-            except Exception as e:
-                logger.warning(
-                    "tool_arguments_artifact_fetch_failed",
-                    artifact_id=artifact_id,
-                    call_id=it.call_id,
-                    error=str(e),
-                    exc_info=True,
-                )
-                payload = None
+            payload = fetch_arguments(str(artifact_id))
             full = _decode_artifact_payload(payload)
             if full is None or not str(full).strip():
                 logger.warning(
@@ -199,7 +193,7 @@ def hydrate_transcript_tool_arguments(
                 "tool_arguments_unsafe_omitting_call",
                 call_id=it.call_id,
                 tool_name=it.tool_name,
-                arguments_preview=(it.arguments_json or "")[:120],
+                arguments_json=content_shape(it.arguments_json),
             )
             omit_call_ids.add(it.call_id)
             continue

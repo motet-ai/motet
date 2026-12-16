@@ -5,13 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-19
 
 Description:
     Command execution system for the Motet distributed framework.
     Provides distributed command execution with routing, monitoring, and error handling.
-    all workers (cloud and local) share the Valkey broker and use
-    standard Taskiq routing. Local workers reach Valkey via WireGuard tunnel.
+    All workers share the Valkey broker and use standard Taskiq routing.
 
 Dependencies:
     - Worker router and communication
@@ -30,16 +29,136 @@ Notes:
     - Includes intelligent worker routing
     - Provides comprehensive error handling
     - Integrates with observability system
+    - A command the communicator reclaimed (its worker left routing before
+      delivering it) is routed again away from that worker, up to
+      ``MAX_RECLAIM_REROUTES`` times; a pinned one fails instead. When no
+      worker remains, the routing error lets the invoker wake the tenant.
+    - A tenant's breaker, once open and past its timeout, lets one probe
+      through; the others are refused until the probe reports (a probe that
+      never reports frees the slot after another timeout). Only a transport
+      fault counts as a breaker failure; a programming error in the dispatch
+      path is ``command_failed`` with its type and trips nothing.
+    - Every error result carries ``error_code`` (``DispatchErrorCode``):
+      ``no_worker_route``, ``circuit_open``, ``task_cancelled``, the
+      communicator's ``command_timeout`` / ``command_failed`` /
+      ``communication_error``. The invoker raises ``CommandDispatchError``
+      with it, and the API turns that into a public error.
+    - The circuit breaker is per tenant (``TenantCircuitBreakers``): one
+      tenant's failing workers refuse only that tenant's dispatches for the
+      recovery window. Routing refusals (no worker passed filtering) and
+      cooperative cancels do not count as failures; nothing ran on a worker.
 """
 
 import time
-from typing import Dict, List, Optional, Any
+from typing import Dict, Optional, Any
 from datetime import datetime
 
+import structlog
+
+from .concurrency_primitives import WorkerLock
 from .routing import WorkerRouter
 from .routing.worker_communicator import WorkerCommunicator
 from motet.core.commands.distributed import DistributedCommand
 from motet.core.commands.base import CommandStatus
+from motet.core.commands.public_errors import (
+    BREAKER_RETRY_SECONDS,
+    CANCELLED_DISPATCH_CODES,
+    DispatchErrorCode,
+)
+from motet.core.distributed.tenant_keys import normalize_tenant_id
+
+logger = structlog.get_logger(__name__)
+
+# A reclaimed command is routed again at most this many times.
+MAX_RECLAIM_REROUTES = 3
+
+CIRCUIT_OPEN_MESSAGE = "Circuit breaker is open - system is recovering from failures"
+BREAKER_FAILURE_THRESHOLD = 10
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """True for a fault of the transport (Valkey, sockets, timeouts), the only kind a breaker should count."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    try:
+        from redis.exceptions import RedisError
+    except ImportError:  # pragma: no cover - redis is a runtime dependency
+        return False
+    return isinstance(exc, RedisError)
+
+
+class TenantCircuitBreakers:
+    """One closed / open / half-open breaker per tenant.
+
+    A tenant's breaker opens after ``failure_threshold`` failures and stays
+    open for ``recovery_timeout`` seconds, then lets one dispatch through
+    (half-open); the others are refused until that probe reports. A success
+    closes it, a failure reopens it, and a probe that never reports frees
+    the slot after another ``recovery_timeout``. Other tenants are not
+    affected.
+    """
+
+    def __init__(self, failure_threshold: int = BREAKER_FAILURE_THRESHOLD,
+                 recovery_timeout: float = BREAKER_RETRY_SECONDS) -> None:
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout = recovery_timeout
+        self._states: Dict[str, Dict[str, Any]] = {}
+        self._lock = WorkerLock()
+
+    def _state(self, tenant: str) -> Dict[str, Any]:
+        state = self._states.get(tenant)
+        if state is None:
+            state = {'state': 'closed', 'failure_count': 0, 'last_failure_time': 0.0, 'probe_started_at': 0.0}
+            self._states[tenant] = state
+        return state
+
+    def allow(self, tenant: str) -> bool:
+        with self._lock:
+            state = self._state(tenant)
+            now = time.time()
+            if state['state'] == 'closed':
+                return True
+            if state['state'] == 'half-open':
+                # One probe at a time; a probe that never reported frees the slot after the timeout.
+                if now - state['probe_started_at'] > self.recovery_timeout:
+                    state['probe_started_at'] = now
+                    return True
+                return False
+            if now - state['last_failure_time'] > self.recovery_timeout:
+                state['state'] = 'half-open'
+                state['probe_started_at'] = now
+                return True
+            return False
+
+    def record_success(self, tenant: str) -> None:
+        with self._lock:
+            state = self._state(tenant)
+            state['state'] = 'closed'
+            state['failure_count'] = 0
+            state['probe_started_at'] = 0.0
+
+    def record_failure(self, tenant: str) -> None:
+        with self._lock:
+            state = self._state(tenant)
+            state['failure_count'] += 1
+            state['last_failure_time'] = time.time()
+            state['probe_started_at'] = 0.0
+            if state['state'] == 'half-open' or state['failure_count'] >= self.failure_threshold:
+                if state['state'] != 'open':
+                    logger.warning("dispatch_circuit_breaker_opened", tenant_id=tenant,
+                                   failure_count=state['failure_count'],
+                                   recovery_timeout_seconds=self.recovery_timeout)
+                state['state'] = 'open'
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {tenant: dict(state) for tenant, state in self._states.items()}
+
+
+def _command_tenant(command: DistributedCommand) -> str:
+    ctx = getattr(command, 'distributed_context', None)
+    return normalize_tenant_id(getattr(ctx, 'tenant_id', ''))
+
 
 class CommandExecutor:
     """
@@ -87,14 +206,8 @@ class CommandExecutor:
             'error_stats': {}
         }
         
-        # Circuit breaker state (simplified)
-        self.circuit_breaker = {
-            'state': 'closed',  # closed, open, half-open
-            'failure_count': 0,
-            'last_failure_time': 0,
-            'failure_threshold': 10,
-            'recovery_timeout': 15     # reduced: auto-recover quickly after worker restarts
-        }
+        # Per-tenant circuit breakers (recovery is quick: workers restart fast)
+        self.circuit_breakers = TenantCircuitBreakers()
         
         # Command history for debugging
         self.command_history = []
@@ -127,15 +240,17 @@ class CommandExecutor:
         # Update command status
         command.status = CommandStatus.EXECUTING
         
+        tenant = _command_tenant(command)
         try:
-            # Check circuit breaker
-            if self.enable_circuit_breaker and not self._check_circuit_breaker():
+            # Check this tenant's circuit breaker
+            if self.enable_circuit_breaker and not self.circuit_breakers.allow(tenant):
+                command.status = CommandStatus.FAILED
                 return self._create_error_result(
-                    command, start_time, execution_id,
-                    "Circuit breaker is open - system is recovering from failures"
+                    command, start_time, execution_id, CIRCUIT_OPEN_MESSAGE,
+                    error_code=DispatchErrorCode.CIRCUIT_OPEN.value,
                 )
 
-            # Route command to optimal worker (ADR-0095: all workers use standard routing)
+            # Route command to optimal worker
             routing_decision = self.worker_router.route_command(
                 command, target_worker_id, strategy_override
             )
@@ -143,11 +258,37 @@ class CommandExecutor:
             if not routing_decision.selected_worker:
                 error_msg = routing_decision.error or "No suitable workers available"
                 command.status = CommandStatus.FAILED
-                return self._create_error_result(command, start_time, execution_id, error_msg)
+                return self._create_error_result(
+                    command, start_time, execution_id, error_msg,
+                    error_code=DispatchErrorCode.NO_WORKER_ROUTE.value,
+                )
 
             execution_result = self.worker_communicator.send_command(
                 routing_decision.selected_worker, command
             )
+            reroutes = 0
+            while execution_result.get('error_code') == DispatchErrorCode.COMMAND_RECLAIMED.value and reroutes < MAX_RECLAIM_REROUTES:
+                # The worker left routing before it was handed the command, so
+                # the command never ran: route it again, away from that worker.
+                reroutes += 1
+                gone = execution_result.get('worker_id')
+                if target_worker_id or getattr(command.distributed_context, 'target_worker_id', None):
+                    execution_result = {**execution_result, 'error': (
+                        f"Target worker {gone} left routing before the command was delivered; "
+                        "a pinned command is not rerouted")}
+                    break
+                routing_decision = self._route_avoiding(command, gone, strategy_override)
+                if not routing_decision.selected_worker:
+                    # "No workers passed filtering": the invoker may wake the tenant and retry.
+                    error_msg = routing_decision.error or "No suitable workers available"
+                    command.status = CommandStatus.FAILED
+                    return self._create_error_result(
+                        command, start_time, execution_id, error_msg,
+                        error_code=DispatchErrorCode.NO_WORKER_ROUTE.value,
+                    )
+                execution_result = self.worker_communicator.send_command(
+                    routing_decision.selected_worker, command
+                )
 
             if execution_result.get('status') == 'completed':
                 command.status = CommandStatus.COMPLETED
@@ -155,21 +296,23 @@ class CommandExecutor:
                     command, start_time, execution_id, execution_result, routing_decision
                 )
                 if self.enable_circuit_breaker:
-                    self._record_success()
+                    self.circuit_breakers.record_success(tenant)
             else:
                 error_code = execution_result.get('error_code')
-                cancelled_codes = {"task_cancelled", "workflow_cancelled"}
-                if error_code in cancelled_codes:
+                if error_code in CANCELLED_DISPATCH_CODES:
                     command.status = CommandStatus.CANCELLED
                 else:
                     command.status = CommandStatus.FAILED
                 error_msg = execution_result.get('error', 'Command execution failed')
-                result = self._create_error_result(command, start_time, execution_id, error_msg)
-                if error_code in cancelled_codes and isinstance(result, dict):
-                    result['error_code'] = error_code
-                # Cooperative cancel is not a worker fault — do not trip the breaker.
-                if self.enable_circuit_breaker and error_code not in cancelled_codes:
-                    self._record_failure()
+                result = self._create_error_result(
+                    command, start_time, execution_id, error_msg, error_code=error_code,
+                    error_type=execution_result.get('error_type'),
+                )
+                # A cooperative cancel or a command that raised is not a worker
+                # fault — do not trip the breaker.
+                if self.enable_circuit_breaker and error_code not in CANCELLED_DISPATCH_CODES \
+                        and error_code != DispatchErrorCode.COMMAND_FAILED.value:
+                    self.circuit_breakers.record_failure(tenant)
 
             if self.enable_metrics:
                 self._update_execution_stats(command, result, routing_decision)
@@ -179,15 +322,24 @@ class CommandExecutor:
             return result
             
         except Exception as e:
-            # Unexpected error
+            # A failure of the dispatch itself (not of the command): a transport fault is a
+            # communication_error that counts against the tenant's breaker; a programming error
+            # in the dispatch path is a command_failed with its type, and trips nothing, since a
+            # breaker would only hide it.
             command.status = CommandStatus.FAILED
+            transport_fault = _is_transport_error(e)
             error_result = self._create_error_result(
-                command, start_time, execution_id, f"Execution error: {str(e)}"
+                command, start_time, execution_id, f"Execution error: {str(e)}",
+                error_code=(DispatchErrorCode.COMMUNICATION_ERROR.value if transport_fault
+                            else DispatchErrorCode.COMMAND_FAILED.value),
+                error_type=type(e).__name__,
             )
-            
-            # Update circuit breaker on failure
-            if self.enable_circuit_breaker:
-                self._record_failure()
+            logger.error("command_executor_execute_failed", command_id=command.command_id,
+                         tenant_id=tenant, error=str(e), error_type=type(e).__name__,
+                         transport_fault=transport_fault, exc_info=True)
+
+            if self.enable_circuit_breaker and transport_fault:
+                self.circuit_breakers.record_failure(tenant)
             
             # Update statistics
             if self.enable_metrics:
@@ -196,88 +348,21 @@ class CommandExecutor:
             # Error result is already rehydrated by worker_communicator (if applicable)
             return error_result
     
-    def execute_on_specific_worker(self, 
-                                       command: DistributedCommand,
-                                       target_worker_id: str) -> Dict[str, Any]:
-        """
-        Execute command on a specific worker.
-        
-        This is a convenience method that maintains API compatibility
-        with the previous system while using the new clean implementation.
-        """
-        return self.execute_command(command, target_worker_id=target_worker_id)
-    
-    def execute_batch(self, 
-                          commands: List[DistributedCommand],
-                          max_concurrent: int = 5) -> List[Dict[str, Any]]:
-        """
-        Execute multiple commands concurrently.
-        
-        Args:
-            commands: List of commands to execute
-            max_concurrent: Maximum number of concurrent executions
-            
-        Returns:
-            List of execution results
-        """
-        from ..workers.concurrency_primitives import WorkerExecutor
-        
-        def execute_single_command(cmd):
-            try:
-                return self.execute_command(cmd)
-            except Exception as e:
-                return e
-        
-        # Execute all commands concurrently (ADR-0033: pool-aware execution)
-        with WorkerExecutor(max_workers=max_concurrent) as executor:
-            future_to_cmd = {executor.submit(execute_single_command, cmd): cmd for cmd in commands}
-            results = [None] * len(commands)
-            
-            for future, cmd in future_to_cmd.items():
-                cmd_index = commands.index(cmd)
-                results[cmd_index] = future.result()
-        
-        # Convert exceptions to error results
-        processed_results = []
-        for i, result in enumerate(results):
-            if isinstance(result, Exception):
-                error_result = self._create_error_result(
-                    commands[i], time.time(), f"batch-{i}", str(result)
-                )
-                processed_results.append(error_result)
-            else:
-                processed_results.append(result)
-        
-        return processed_results
-    
+    def _route_avoiding(self, command: DistributedCommand, worker_id: Optional[str], strategy_override: Optional[str]) -> Any:
+        """Route once with ``worker_id`` avoided (``command_reclaim.avoiding``)."""
+        from motet.core.distributed.command_reclaim import avoiding
+
+        with avoiding(command, worker_id):
+            return self.worker_router.route_command(command, None, strategy_override)
+
     def get_execution_stats(self) -> Dict[str, Any]:
         """Get comprehensive execution statistics"""
         return {
             **self.execution_stats,
-            'circuit_breaker': self.circuit_breaker.copy(),
+            'circuit_breakers': self.circuit_breakers.snapshot(),
             'command_history_size': len(self.command_history),
             'uptime_seconds': time.time() - getattr(self, '_start_time', time.time())
         }
-    
-    def get_command_history(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get recent command execution history"""
-        return self.command_history[-limit:]
-    
-    def reset_stats(self):
-        """Reset execution statistics"""
-        self.execution_stats = {
-            'total_executions': 0,
-            'successful_executions': 0,
-            'failed_executions': 0,
-            'total_execution_time_ms': 0,
-            'avg_execution_time_ms': 0.0,
-            'command_type_stats': {},
-            'tenant_stats': {},
-            'worker_stats': {},
-            'error_stats': {}
-        }
-        self.command_history.clear()
-        print("📊 Execution statistics reset")
     
     # Private methods
     
@@ -310,7 +395,6 @@ class CommandExecutor:
                 'tenant_id': getattr(command, 'tenant_id', None),
                 'session_id': getattr(command, 'session_id', None),
                 'priority': getattr(command.distributed_context, 'priority', None),
-                'capabilities_required': list(getattr(command.distributed_context, 'required_capabilities', set())),
                 'timestamp': datetime.now().isoformat()
             }
         }
@@ -319,12 +403,16 @@ class CommandExecutor:
                            command: DistributedCommand,
                            start_time: float,
                            execution_id: str,
-                           error: str) -> Dict[str, Any]:
-        """Create error execution result"""
+                           error: str,
+                           error_code: Optional[str] = None,
+                           error_type: Optional[str] = None) -> Dict[str, Any]:
+        """Create error execution result (``error_code`` is a ``DispatchErrorCode`` value)."""
         execution_time = int((time.time() - start_time) * 1000)
         
         return {
             'status': 'error',
+            'error_code': error_code,
+            'error_type': error_type,
             'execution_id': execution_id,
             'command_id': command.command_id,
             'command_type': command.get_command_type(),
@@ -444,34 +532,3 @@ class CommandExecutor:
         # Limit history size
         if len(self.command_history) > self.max_history_size:
             self.command_history = self.command_history[-self.max_history_size:]
-    
-    def _check_circuit_breaker(self) -> bool:
-        """Check if circuit breaker allows execution"""
-        if self.circuit_breaker['state'] == 'closed':
-            return True
-        elif self.circuit_breaker['state'] == 'open':
-            # Check if recovery timeout has passed
-            if time.time() - self.circuit_breaker['last_failure_time'] > self.circuit_breaker['recovery_timeout']:
-                self.circuit_breaker['state'] = 'half-open'
-                return True
-            return False
-        elif self.circuit_breaker['state'] == 'half-open':
-            return True
-        
-        return False
-    
-    def _record_success(self):
-        """Record successful execution for circuit breaker"""
-        if self.circuit_breaker['state'] == 'half-open':
-            # Recovery successful, close circuit
-            self.circuit_breaker['state'] = 'closed'
-            self.circuit_breaker['failure_count'] = 0
-    
-    def _record_failure(self):
-        """Record failed execution for circuit breaker"""
-        self.circuit_breaker['failure_count'] += 1
-        self.circuit_breaker['last_failure_time'] = time.time()
-        
-        if self.circuit_breaker['failure_count'] >= self.circuit_breaker['failure_threshold']:
-            self.circuit_breaker['state'] = 'open'
-            print(f"🔴 Circuit breaker opened after {self.circuit_breaker['failure_count']} failures")

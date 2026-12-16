@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-12
 
 Description:
     Tone and emotional state analysis command using LLM.
@@ -42,17 +42,14 @@ Notes:
 """
 
 import structlog
-import json
 from typing import Dict, Any
 from motet import motet
-from motet.core.commands.decorator import get_motet_context
+from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
 from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     ToneAnalysisData,
     ToneAnalysisResult,
 )
-from motet.core.commands.builtin.model import model_inference, ModelInferenceData
-from motet.core.types import Message, OutputContract
 
 logger = structlog.get_logger(__name__)
 
@@ -77,97 +74,22 @@ def tone_analysis(
     Returns:
         Tone analysis result with emotion, urgency, satisfaction, style, confidence
     """
-    motet = get_motet_context()
-    
-    logger.info("tone_analysis_started", text_length=len(data.user_text))
-    
-    try:
-        # Build tone-specific prompt
-        prompt = _build_tone_prompt(data.user_text, data.conversation_context)
-        
-        # Create model inference command
-        analysis_messages = [
-            Message(role="system", content="You are an expert at analyzing emotional tone and communication style. Provide analysis in exact JSON format."),
-            Message(role="user", content=prompt)
-        ]
-        
-        # Provider/model stay absent unless the caller pinned them, so
-        # model_inference resolves the operator's configured stack defaults.
-        model_settings: Dict[str, Any] = {
-            "temperature": 0.1,
-            "max_tokens": 300,
-            # Analysis classifiers do not need provider-native built-in tools.
-            "enable_tools": False,
-        }
-        if data.analysis_provider:
-            model_settings["provider"] = data.analysis_provider
-        if data.analysis_model:
-            model_settings["model_name"] = data.analysis_model
-        
-        # Execute model inference (ADR-0052: use motet.do() for automatic unwrapping)
-        try:
-            response_data = motet.do(
-                model_inference,
-                data=ModelInferenceData(
-                    messages=analysis_messages,
-                    model_settings=model_settings,
-                    # ADR-0114: adapters that can constrain output will (schema on
-                    # OpenAI/Gemini, GBNF locally, forced tool on Anthropic).
-                    # Others degrade to the prompt and the fallback below.
-                    output_contract=OutputContract(
-                        format="json",
-                        json_schema=ToneAnalysisResult.model_json_schema(),
-                    ),
-                )
-            )
-            
-            response_content = response_data.get("content", "")
-            
-            # Parse JSON
-            json_content = response_content.strip()
-            if json_content.startswith('```json'):
-                json_content = json_content[7:]
-                if json_content.endswith('```'):
-                    json_content = json_content[:-3]
-                json_content = json_content.strip()
-            elif json_content.startswith('```'):
-                json_content = json_content[3:]
-                if json_content.endswith('```'):
-                    json_content = json_content[:-3]
-                json_content = json_content.strip()
-            
-            tone_data = json.loads(json_content)
-            
-            logger.info(
-                "tone_analysis_success",
-                emotion=tone_data.get("emotion"),
-                urgency=tone_data.get("urgency")
-            )
-            
-            return tone_data
-        except Exception as e:
-            # Fallback on model inference failure
-            logger.warning("tone_analysis_model_failed", error=str(e))
-            fallback = _create_tone_fallback(data.user_text)
-            return fallback
-    
-    except Exception as e:
-        logger.error("tone_analysis_failed", error=str(e), exc_info=True)
-        fallback = _create_tone_fallback(data.user_text)
-        return fallback
+    return run_classifier(
+        "tone_analysis",
+        data,
+        system="You are an expert at analyzing emotional tone and communication style. Provide analysis in exact JSON format.",
+        build_prompt=lambda: _build_tone_prompt(data.user_text, data.conversation_context),
+        result_model=ToneAnalysisResult,
+        max_tokens=300,
+        fallback=lambda: _create_tone_fallback(data.user_text),
+        success_fields=lambda r: {"emotion": r.get("emotion"), "urgency": r.get("urgency")},
+    )
 
 
 def _build_tone_prompt(text: str, conversation_context) -> str:
     """Build tone-specific analysis prompt"""
     
-    context_str = ""
-    if conversation_context:
-        context_messages = []
-        for msg in conversation_context[-10:]:
-            role_prefix = "User" if msg.role == "user" else "Assistant"
-            context_messages.append(f"{role_prefix}: {msg.content}")
-        if context_messages:
-            context_str = f"\n\nConversation History:\n" + "\n".join(context_messages)
+    context_str = history_block(conversation_context)
     
     return f"""Analyze the tone and emotional state of this message: "{text}"{context_str}
 

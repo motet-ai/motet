@@ -1,7 +1,11 @@
 format_version: "1"
+type: skills
+namespace: "skills-demo"
 name: "skills-demo"
-version: "0.1.0"
+version: "0.2.0"
 description: >
   SDK example for Agent Skills: Apache-licensed Anthropic reference
-  skills plus a Motet runner skill. Optional document skills (pdf/docx/pptx/xlsx)
+  skills plus a Motet script skill. Optional document skills (pdf/docx/pptx/xlsx)
   are fetched locally from anthropics/skills — not redistributed by Motet.
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

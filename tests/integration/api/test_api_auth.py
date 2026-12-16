@@ -1,3 +1,30 @@
+"""
+Motet - API key authentication integration tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-10
+
+Description:
+    The HTTP app with ``MOTET_API_KEY`` set: ``/health`` answers without a
+    key, the chat, tools and memory routes answer 401 without one, and a
+    request carrying the key is served.
+
+Dependencies:
+    - motet.interfaces.http: create_app
+    - httpx: the in-process ASGI client
+    - The Docker test stack's Valkey and Postgres
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner python -m pytest tests/integration/api/test_api_auth.py -q
+
+Notes:
+    - Routes are named by their full ``/api/v1/{resource}`` path: a path the
+      app does not serve answers 404 before any key is checked.
+"""
+
 import asyncio
 import os
 from contextlib import contextmanager
@@ -45,7 +72,7 @@ def test_api_key_required_for_protected_endpoints():
                 # Depending on framework order, may return 401 or 422 for missing auth header. Accept both.
                 assert r.status_code in (401, 422)
                 # memories without key -> 401
-                r = await client.get("/api/v1/memories")
+                r = await client.get("/api/v1/memories/facts")
                 assert r.status_code == 401
                 # with correct key -> allowed (use schedules to avoid blocking distributed tools list)
                 headers = {"X-API-Key": "secret"}

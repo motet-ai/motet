@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-11
 
 Description:
     Redis-backed checkpoint store for paused workflow runs.
@@ -36,15 +36,27 @@ Description:
     pause uses ``suspend_reason=operator``; resume with ``kind=operator``.
 
     sticky control also LPUSH-wakes per-waiter cancel lists
-    (same hash-tagged ``{waiter}:wake:cancel`` as task cancel) so mid-level
+    (same hash-tagged ``{tenant}:wake:{waiter}:cancel`` as task cancel) so mid-level
     ``WorkerCommunicator`` waits unwind on workflow-only cancel. Cancel also
     writes the shared ``task:control:{workflow_run_id}`` scope key so honor
-    points check one variadic EXISTS. A ``workflow_runs:by_task:{task_id}``
+    points check one variadic EXISTS. A ``{tenant}:workflow_runs:by_task:{task_id}``
     index supports task cancel → durable workflow cancel+wake bridging.
+
+    Durability: a checkpoint, its interaction index entries, its paused-set
+    membership and its by-task membership are written in one Valkey
+    transaction with a change-log entry each (``motet.core.records.change_log``,
+    family ``workflow``), so the platform's record holds every paused run and
+    a Valkey loss rebuilds it, with the paused index, from the record. A run
+    without a usable tenant (local, tests) is Valkey-only. The operator
+    control signal (``workflow_control``) is a short-lived request and stays
+    Valkey-only.
 
 Dependencies:
     - motet.core.distributed.redis_manager: Centralized Redis operations and
       DistributedLock for the resume claim (paused → running is read-check-write)
+    - motet.core.records.change_log: the change a checkpoint write appends beside it
+    - motet.core.security.record_errors: RecordUnreadable for a stored blob
+      that is present but is not a readable checkpoint
     - pydantic: WorkflowCheckpoint model validation/serialization
     - structlog: Structured logging
 
@@ -65,13 +77,17 @@ Usage:
 
     # Resume path: claim first so a duplicate payload cannot double-execute.
     claimed = claim_workflow_run_for_resume(
-        tenant_id="t1", motet_id="default", workflow_run_id=cp.workflow_run_id
+        tenant_id="t1", project_id="default", workflow_run_id=cp.workflow_run_id
     )
 
 Notes:
     - Reads are non-consuming (retry-safe); the *claim* is what makes resume
       single-shot, so callers must claim before applying a resume payload.
-    - Keys are scoped by tenant/motet; principal re-authorization is in resume_workflow.
+    - Stored blobs are nested (``schema_version`` 1 with ``identity`` /
+      ``run_state`` / ``pending`` / ``lifecycle``). A missing or expired run
+      loads as None; a present blob in any other shape raises RecordUnreadable.
+      ``list_paused_workflow_runs`` skips such a run (the error is logged).
+    - Keys are scoped by tenant/project; principal re-authorization is in resume_workflow.
     - store_workflow_checkpoint raises on failure — a pause without a durable
       checkpoint cannot be resumed. store_workflow_progress is best-effort by
       design: a bookkeeping write must not fail an otherwise healthy run.
@@ -82,53 +98,66 @@ Notes:
       portal they await the async client; off-portal they use the sync
       client. Operator listing (``list_paused_workflow_runs``) is API-side
       and stays sync.
+    - ``fired_by`` is the mark of the schedule's fire the run belongs to
+      (None for a person's own run), read from the command that writes the
+      checkpoint; ``resume_workflow`` puts the fire's scope on the resuming
+      command, so a run a schedule started stays that schedule's across a
+      pause.
 """
 
 from __future__ import annotations
 
-import os
 import time
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, cast
 from uuid import uuid4
 
 import structlog
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
+from motet.core.checkpoints.checkpoint import current_fire
 from motet.core.checkpoints.redis_store import (
-    clear_id_index,
-    flatten_nested_blob,
+    from_nested_blob,
     load_json_blob,
+    load_sealed_blob,
     lookup_id_index,
+    queue_id_index,
+    queue_sealed_blob,
     scoped_key,
     store_json_blob,
     to_nested_blob,
-    write_id_index,
 )
+from motet.core.security.encryption_contexts import EncryptionContext
+from motet.core.security.record_errors import RecordUnreadable, unreadable_record
+from motet.core.utils.env import env_int
+from motet.core.utils.redis_decode import redis_text
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 logger = structlog.get_logger(__name__)
 
 _SERVICE = "workflow_checkpoint"
+#: The change-log family of a run's checkpoint, its index entries and its by-task membership.
+CHANGE_FAMILY = "workflow"
 
-WORKFLOW_CHECKPOINT_TTL_SECONDS = int(
-    os.getenv("MOTET_WORKFLOW_CHECKPOINT_TTL_SECONDS", str(24 * 3600))
-)
+WORKFLOW_CHECKPOINT_TTL_SECONDS = env_int("MOTET_WORKFLOW_CHECKPOINT_TTL_SECONDS", 24 * 3600)
 
 WORKFLOW_CHECKPOINT_SCHEMA_VERSION = 1
 WORKFLOW_CANCELLED_CODE = "workflow_cancelled"
 _BY_TASK_MEMBER_SEP = "\x1f"
 
 _IDENTITY_FIELDS = (
-    "motet_id",
+    "project_id",
     "tenant_id",
     "principal_id",
     "task_id",
     "conversation_id",
     "workflow_id",
     "workflow_name",
+    "fired_by",
 )
 _RUN_STATE_FIELDS = (
     "completed_step_ids",
+    "start_step_ids",
     "pending_step_ids",
     "context",
     "step_results",
@@ -163,11 +192,9 @@ _STORAGE_SECTIONS = (
     (_LIFECYCLE_FIELDS, "lifecycle"),
 )
 
-WORKFLOW_RESUME_LOCK_TTL_SECONDS = int(
-    os.getenv("MOTET_WORKFLOW_RESUME_LOCK_TTL_SECONDS", "60")
-)
+WORKFLOW_RESUME_LOCK_TTL_SECONDS = env_int("MOTET_WORKFLOW_RESUME_LOCK_TTL_SECONDS", 60)
 
-WORKFLOW_MAX_NESTING_DEPTH = int(os.getenv("MOTET_WORKFLOW_MAX_NESTING_DEPTH", "5"))
+WORKFLOW_MAX_NESTING_DEPTH = env_int("MOTET_WORKFLOW_MAX_NESTING_DEPTH", 5)
 
 def allocate_workflow_run_id_once(
     motet: Any,
@@ -189,7 +216,7 @@ def allocate_workflow_run_id_once(
     redis_client = getattr(motet, "redis", None)
     if not callable(getattr(redis_client, "get", None)):
         return f"wfrun-{uuid4().hex}"
-    tid = str(getattr(motet, "tenant_id", None) or "").strip() or None
+    tid = normalize_tenant_id(getattr(motet, "tenant_id", None)) or None
     return get_or_set_once_text(
         redis_client,
         f"cmd:wf_run:{once_id.strip()}",
@@ -293,7 +320,8 @@ class PendingInteraction(BaseModel):
     )
     auth_challenge: Optional[Dict[str, Any]] = Field(
         default=None,
-        description="OAuth auth_required challenge payload.",
+        description="The step's auth_required answer: the service, the message, the lockbox entry's state and kind, "
+                    "the one action that fixes it and the endpoints.",
     )
 
 
@@ -304,11 +332,15 @@ class WorkflowCheckpoint(BaseModel):
     workflow_run_id: str = Field(default_factory=lambda: f"wfrun-{uuid4().hex}")
     created_at: float = Field(default_factory=time.time)
 
-    motet_id: str = Field(default="default")
+    project_id: str = Field(default="default")
     tenant_id: Optional[str] = None
     principal_id: Optional[str] = None
     task_id: Optional[str] = None
     conversation_id: Optional[str] = None
+    # The schedule's fire the run belongs to, None for a person's own run. Read from the command that writes
+    # the checkpoint, so no place that builds one can leave it out; a resume, which is a new root command,
+    # carries it on before anything of the run is written again (``resume_workflow``).
+    fired_by: Optional[str] = Field(default_factory=current_fire)
 
     workflow_id: str = ""
     workflow_name: str = ""
@@ -325,6 +357,15 @@ class WorkflowCheckpoint(BaseModel):
     execution_order: List[List[str]] = Field(default_factory=list)
 
     completed_step_ids: List[str] = Field(default_factory=list)
+    start_step_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Steps already complete when the command running this run started it. "
+            "A later slice of that command starts from these, so the step calls it "
+            "replays line up with the ones it recorded. Empty for a run that started "
+            "from its first step; unset until the command first writes the run."
+        ),
+    )
     pending_step_ids: List[str] = Field(
         default_factory=list,
         description="Steps in the current level awaiting external interaction or Motet run after resume.",
@@ -370,12 +411,17 @@ class WorkflowCheckpoint(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    @model_validator(mode="before")
     @classmethod
-    def _accept_nested_storage(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            return _flatten_storage_blob(data)
-        return data
+    def from_storage_dict(cls, data: Any) -> "WorkflowCheckpoint":
+        """Parse a stored nested blob; raise ``ValueError`` for any other shape."""
+        return cls.model_validate(
+            from_nested_blob(
+                data,
+                sections=_STORAGE_SECTIONS,
+                id_field="workflow_run_id",
+                schema_version=WORKFLOW_CHECKPOINT_SCHEMA_VERSION,
+            )
+        )
 
     def to_storage_dict(self) -> Dict[str, Any]:
         flat = self.model_dump(mode="json")
@@ -448,61 +494,78 @@ class WorkflowCheckpoint(BaseModel):
         return calls
 
 
-def _flatten_storage_blob(data: Dict[str, Any]) -> Dict[str, Any]:
-    return flatten_nested_blob(
-        data,
-        sections=_STORAGE_SECTIONS,
-        id_field="workflow_run_id",
-        schema_version=WORKFLOW_CHECKPOINT_SCHEMA_VERSION,
-    )
-
-
-def _checkpoint_key(tenant_id: Optional[str], motet_id: Optional[str], workflow_run_id: str) -> str:
-    return scoped_key("workflow_checkpoint", tenant_id, motet_id, workflow_run_id)
+def _checkpoint_key(tenant_id: Optional[str], project_id: Optional[str], workflow_run_id: str) -> str:
+    return scoped_key("workflow_checkpoint", tenant_id, project_id, workflow_run_id)
 
 
 def _interaction_index_key(
-    tenant_id: Optional[str], motet_id: Optional[str], interaction_id: str
+    tenant_id: Optional[str], project_id: Optional[str], interaction_id: str
 ) -> str:
-    return scoped_key("workflow_checkpoint:index", tenant_id, motet_id, interaction_id)
+    return scoped_key("workflow_checkpoint:index", tenant_id, project_id, interaction_id)
 
 
-def _paused_index_key(tenant_id: Optional[str], motet_id: Optional[str]) -> str:
-    return f"workflow_checkpoint:paused:{tenant_id or 'global'}:{motet_id or 'default'}"
+def _change_tenant(tenant_id: Optional[str]) -> Optional[str]:
+    """The tenant whose change log a write joins; None for a run without a usable tenant (Valkey-only)."""
+    from motet.core.distributed.tenant_keys import is_usable_tenant_id
+
+    tid = normalize_tenant_id(tenant_id)
+    return tid if tid and is_usable_tenant_id(tid) else None
 
 
-def _resume_lock_key(workflow_run_id: str) -> str:
-    return f"lock:workflow_resume:{workflow_run_id}"
+def _logical(tenant_id: str, key: str) -> str:
+    """``key`` without its ``{tenant}:`` prefix: how the change log names it."""
+    prefix = f"{tenant_id}:"
+    return key[len(prefix):] if key.startswith(prefix) else key
+
+
+def _paused_index_key(tenant_id: Optional[str], project_id: Optional[str]) -> str:
+    """``{tenant}:workflow_checkpoint:paused:{project}``, the tenant's paused runs by their last write (no tenant: the platform's)."""
+    from motet.core.distributed.tenant_keys import tenant_or_platform_key
+
+    return tenant_or_platform_key(_change_tenant(tenant_id), f"workflow_checkpoint:paused:{project_id or 'default'}")
+
+
+def _resume_lock_key(tenant_id: Optional[str], workflow_run_id: str) -> str:
+    """The lease one resume (or cancel) of a run holds; in the tenant's ``{T}:lock:*``, which seats may take."""
+    from motet.core.distributed.tenant_keys import scoped_lock_key
+
+    return scoped_lock_key(tenant_id, f"workflow_resume:{workflow_run_id}")
 
 
 def _control_key(
-    tenant_id: Optional[str], motet_id: Optional[str], workflow_run_id: str
+    tenant_id: Optional[str], project_id: Optional[str], workflow_run_id: str
 ) -> str:
-    return scoped_key("workflow_control", tenant_id, motet_id, workflow_run_id)
+    return scoped_key("workflow_control", tenant_id, project_id, workflow_run_id)
 
 
-def _by_task_index_key(task_id: str) -> str:
-    return f"workflow_runs:by_task:{task_id}"
+def _by_task_index_key(tenant_id: Optional[str], task_id: str) -> str:
+    """``{tenant}:workflow_runs:by_task:{task_id}``: a task's workflow runs, under its tenant."""
+    from motet.core.distributed.tenant_keys import is_usable_tenant_id, tenant_key
+
+    tid = normalize_tenant_id(tenant_id)
+    if not is_usable_tenant_id(tid):
+        raise ValueError(f"the workflow-runs-by-task index needs a tenant (got {tenant_id!r})")
+    return tenant_key(tid, f"workflow_runs:by_task:{task_id}")
 
 
 def _encode_by_task_member(
-    tenant_id: Optional[str], motet_id: Optional[str], workflow_run_id: str
+    tenant_id: Optional[str], project_id: Optional[str], workflow_run_id: str
 ) -> str:
-    tenant = (tenant_id or "").strip() or "global"
-    motet = (motet_id or "").strip() or "default"
-    return f"{tenant}{_BY_TASK_MEMBER_SEP}{motet}{_BY_TASK_MEMBER_SEP}{workflow_run_id}"
+    tenant = normalize_tenant_id(tenant_id) or "global"
+    project = (project_id or "").strip() or "default"
+    return f"{tenant}{_BY_TASK_MEMBER_SEP}{project}{_BY_TASK_MEMBER_SEP}{workflow_run_id}"
 
 
 def _decode_by_task_member(
     raw: Any,
 ) -> Optional[Tuple[Optional[str], str, str]]:
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    text = redis_text(raw)
     parts = text.split(_BY_TASK_MEMBER_SEP)
     if len(parts) != 3 or not parts[2]:
         return None
     tenant = None if parts[0] in ("", "global") else parts[0]
-    motet = parts[1] or "default"
-    return tenant, motet, parts[2]
+    project = parts[1] or "default"
+    return tenant, project, parts[2]
 
 
 def _status_value(checkpoint: WorkflowCheckpoint) -> str:
@@ -514,65 +577,66 @@ def _status_value(checkpoint: WorkflowCheckpoint) -> str:
 
 
 def store_workflow_checkpoint(checkpoint: WorkflowCheckpoint) -> str:
-    """Persist a workflow run checkpoint and reconcile its indexes.
+    """Persist a workflow run checkpoint and reconcile its indexes, in one transaction with its change-log entries.
 
+    The checkpoint is a sealed hash (``_envelope`` under the tenant's key,
+    context ``workflow_checkpoint``); a run without a tenant is refused.
     Index entries and the paused-run set track ``status``: a paused run is
     discoverable by interaction id and enumerable per tenant, while a running or
     terminal run is neither (an answered interaction id must not resolve to a run
-    that already consumed it).
+    that already consumed it). The checkpoint (its sealed mapping), each
+    interaction index entry and the by-task membership each append a change
+    (family ``workflow``), the checkpoint's carrying its paused-set entry, so
+    the record rebuilds them as stored.
     """
     from motet.core.distributed.redis_manager import get_portal_redis_client
 
-    checkpoint.updated_at = time.time()
+    now = time.time()
+    checkpoint.updated_at = now
     is_paused = _status_value(checkpoint) == WorkflowRunStatus.PAUSED.value
-    key = _checkpoint_key(
-        checkpoint.tenant_id, checkpoint.motet_id, checkpoint.workflow_run_id
-    )
-    paused_key = _paused_index_key(checkpoint.tenant_id, checkpoint.motet_id)
-    store_json_blob(
-        _SERVICE,
-        key,
-        checkpoint.to_storage_dict(),
-        WORKFLOW_CHECKPOINT_TTL_SECONDS,
-        error_label="workflow_checkpoint",
-    )
+    run_id = checkpoint.workflow_run_id
+    key = _checkpoint_key(checkpoint.tenant_id, checkpoint.project_id, run_id)
+    paused_key = _paused_index_key(checkpoint.tenant_id, checkpoint.project_id)
+    tenant = _change_tenant(checkpoint.tenant_id)
+    if not tenant:
+        raise ValueError(f"workflow checkpoint {run_id}: a run needs a tenant; its checkpoint is sealed under the tenant's key")
+    ttl = WORKFLOW_CHECKPOINT_TTL_SECONDS
+    expires_at = now + ttl
     try:
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        queue_sealed_blob(
+            pipe, _SERVICE, key, checkpoint.to_storage_dict(), ttl,
+            context=EncryptionContext.WORKFLOW_CHECKPOINT.value, tenant_id=checkpoint.tenant_id,
+            project_id=checkpoint.project_id, principal_id=checkpoint.principal_id, change_family=CHANGE_FAMILY,
+            change_indexes=[(_logical(tenant, paused_key), run_id, checkpoint.updated_at)] if is_paused else (),
+        )
         if is_paused:
             for interaction_id in checkpoint.interaction_ids():
-                write_id_index(
-                    _SERVICE,
-                    _interaction_index_key(
-                        checkpoint.tenant_id, checkpoint.motet_id, interaction_id
-                    ),
-                    target_field="workflow_run_id",
-                    target_id=checkpoint.workflow_run_id,
-                    ttl_seconds=WORKFLOW_CHECKPOINT_TTL_SECONDS,
+                queue_id_index(
+                    pipe, _interaction_index_key(checkpoint.tenant_id, checkpoint.project_id, interaction_id),
+                    target_field="workflow_run_id", target_id=run_id, ttl_seconds=ttl,
+                    tenant_id=tenant, change_family=CHANGE_FAMILY,
                 )
-            get_portal_redis_client(_SERVICE).zadd(
-                paused_key, {checkpoint.workflow_run_id: checkpoint.updated_at}
-            )
+            pipe.zadd(paused_key, {run_id: checkpoint.updated_at})
         else:
-            get_portal_redis_client(_SERVICE).zrem(
-                paused_key, checkpoint.workflow_run_id
-            )
-        _reconcile_by_task_index(checkpoint)
+            pipe.zrem(paused_key, run_id)
+        _queue_by_task_index(pipe, checkpoint, tenant, expires_at)
+        pipe.execute()
     except Exception as e:
         logger.error(
-            "workflow_checkpoint_index_reconcile_failed",
-            workflow_run_id=checkpoint.workflow_run_id,
+            "workflow_checkpoint_store_failed",
+            workflow_run_id=run_id,
             workflow_id=checkpoint.workflow_id,
             status=_status_value(checkpoint),
             error=str(e),
             error_type=type(e).__name__,
             exc_info=True,
         )
-        raise RuntimeError(
-            f"failed to reconcile workflow checkpoint indexes: {e}"
-        ) from e
+        raise RuntimeError(f"failed to persist workflow_checkpoint: {e}") from e
 
     logger.info(
         "workflow_checkpoint_stored",
-        workflow_run_id=checkpoint.workflow_run_id,
+        workflow_run_id=run_id,
         workflow_id=checkpoint.workflow_id,
         status=_status_value(checkpoint),
         resume_epoch=checkpoint.resume_epoch,
@@ -581,9 +645,10 @@ def store_workflow_checkpoint(checkpoint: WorkflowCheckpoint) -> str:
         else checkpoint.suspend_reason,
         pending_count=len(checkpoint.pending_interactions),
         completed_count=len(checkpoint.completed_step_ids),
-        ttl_seconds=WORKFLOW_CHECKPOINT_TTL_SECONDS,
+        ttl_seconds=ttl,
+        change_logged=bool(tenant),
     )
-    return checkpoint.workflow_run_id
+    return run_id
 
 
 def store_workflow_progress(checkpoint: WorkflowCheckpoint) -> bool:
@@ -614,28 +679,48 @@ def store_workflow_progress(checkpoint: WorkflowCheckpoint) -> bool:
 def clear_workflow_interaction_index(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     interaction_ids: List[str],
 ) -> None:
     """Drop index entries for interactions that have been answered."""
+    from motet.core.distributed.redis_manager import get_portal_redis_client
+    from motet.core.records import change_log
+
     ids = [str(i).strip() for i in interaction_ids if str(i or "").strip()]
     if not ids:
         return
-    clear_id_index(
-        _SERVICE,
-        [_interaction_index_key(tenant_id, motet_id, i) for i in ids],
-        error_label="workflow_interaction_index",
-    )
+    keys = [_interaction_index_key(tenant_id, project_id, i) for i in ids]
+    tenant = _change_tenant(tenant_id)
+    try:
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        pipe.delete(*keys)
+        if tenant:
+            for index_key in keys:
+                change_log.delete(pipe, tenant, _logical(tenant, index_key), family=CHANGE_FAMILY,
+                                  kind=change_log.KIND_STRING)
+        pipe.execute()
+    except Exception as e:
+        logger.warning(
+            "workflow_interaction_index_clear_failed",
+            key_count=len(keys),
+            error=str(e),
+            error_type=type(e).__name__,
+        )
 
 
 def claim_workflow_run_for_resume(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     workflow_run_id: str,
     expected_epoch: Optional[int] = None,
+    task_id: Optional[str] = None,
 ) -> Optional[WorkflowCheckpoint]:
     """Transition a paused run to running so exactly one resume proceeds.
+
+    ``task_id`` is the resuming task's: recorded on the checkpoint (and in
+    ``{tenant}:workflow_runs:by_task``), so a reader following the run
+    across its tasks finds the one that runs it now.
 
     Returns the freshly loaded checkpoint (status ``running``, epoch incremented)
     on success, or ``None`` when no stored record exists — an in-process executor
@@ -650,7 +735,7 @@ def claim_workflow_run_for_resume(
 
     lock = acquire_distributed_lock_sync(
         _SERVICE,
-        _resume_lock_key(workflow_run_id),
+        _resume_lock_key(tenant_id, workflow_run_id),
         ttl_seconds=WORKFLOW_RESUME_LOCK_TTL_SECONDS,
     )
     if not lock:
@@ -659,7 +744,7 @@ def claim_workflow_run_for_resume(
         )
     try:
         checkpoint = load_workflow_checkpoint(
-            tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=workflow_run_id
+            tenant_id=tenant_id, project_id=project_id, workflow_run_id=workflow_run_id
         )
         if checkpoint is None:
             logger.debug(
@@ -686,9 +771,14 @@ def claim_workflow_run_for_resume(
         answered_ids = checkpoint.interaction_ids()
         checkpoint.status = WorkflowRunStatus.RUNNING
         checkpoint.resume_epoch = int(checkpoint.resume_epoch) + 1
+        if task_id:
+            checkpoint.task_id = str(task_id)
+        # The steps the paused command started from are not this resume's; the
+        # resume records its own when it first writes the run.
+        checkpoint.start_step_ids = None
         store_workflow_checkpoint(checkpoint)
         clear_workflow_interaction_index(
-            tenant_id=tenant_id, motet_id=motet_id, interaction_ids=answered_ids
+            tenant_id=tenant_id, project_id=project_id, interaction_ids=answered_ids
         )
         logger.info(
             "workflow_resume_claimed",
@@ -729,38 +819,39 @@ def release_workflow_run_to_paused(checkpoint: WorkflowCheckpoint) -> None:
         )
 
 
-def _reconcile_by_task_index(checkpoint: WorkflowCheckpoint) -> None:
-    """Maintain ``workflow_runs:by_task:{task_id}`` for ADR-0131 task→workflow bridge."""
-    from motet.core.distributed.redis_manager import get_portal_redis_client
+def _queue_by_task_index(pipe: Any, checkpoint: WorkflowCheckpoint, tenant: Optional[str], expires_at: float) -> None:
+    """Queue the ``{tenant}:workflow_runs:by_task:{task_id}`` upkeep (the task→workflow bridge) on ``pipe``."""
+    from motet.core.records import change_log
 
     task_id = (checkpoint.task_id or "").strip()
-    if not task_id or not checkpoint.workflow_run_id:
+    if not task_id or not checkpoint.workflow_run_id or tenant is None:
         return
-    client = get_portal_redis_client(_SERVICE)
-    key = _by_task_index_key(task_id)
+    key = _by_task_index_key(checkpoint.tenant_id, task_id)
     member = _encode_by_task_member(
-        checkpoint.tenant_id, checkpoint.motet_id, checkpoint.workflow_run_id
+        checkpoint.tenant_id, checkpoint.project_id, checkpoint.workflow_run_id
     )
     status = _status_value(checkpoint)
     if status in {s.value for s in TERMINAL_WORKFLOW_RUN_STATUSES}:
-        client.srem(key, member)
+        pipe.srem(key, member)
+        change_log.delete(pipe, tenant, _logical(tenant, key), family=CHANGE_FAMILY, member=member,
+                          kind=change_log.KIND_MEMBER)
         return
-    pipe = client.pipeline()
     pipe.sadd(key, member)
     pipe.expire(key, WORKFLOW_CHECKPOINT_TTL_SECONDS)
-    pipe.execute()
+    change_log.add_member(pipe, tenant, _logical(tenant, key), member, family=CHANGE_FAMILY, expires_at=expires_at)
 
 
-def list_workflow_runs_for_task(task_id: Optional[str]) -> List[Dict[str, str]]:
-    """Return ``[{tenant_id, motet_id, workflow_run_id}, ...]`` for a Motet task."""
+def list_workflow_runs_for_task(task_id: Optional[str], tenant_id: Optional[str]) -> List[Dict[str, str]]:
+    """Return ``[{tenant_id, project_id, workflow_run_id}, ...]`` for a Motet task of ``tenant_id``."""
     tid = (task_id or "").strip()
     if not tid:
         return []
+    key = _by_task_index_key(tenant_id, tid)
     try:
         from motet.core.distributed.redis_manager import get_sync_redis_client
 
         client = get_sync_redis_client(_SERVICE)
-        members = client.smembers(_by_task_index_key(tid)) or set()
+        members = client.smembers(key) or set()
         if not isinstance(members, (set, list, tuple, frozenset)):
             return []
     except Exception as e:
@@ -777,108 +868,28 @@ def list_workflow_runs_for_task(task_id: Optional[str]) -> List[Dict[str, str]]:
         decoded = _decode_by_task_member(raw)
         if decoded is None:
             continue
-        tenant, motet, run_id = decoded
+        tenant, project, run_id = decoded
         out.append(
             {
                 "tenant_id": tenant or "",
-                "motet_id": motet,
+                "project_id": project,
                 "workflow_run_id": run_id,
             }
         )
     return out
 
 
-def register_workflow_control_waiter(
-    *,
-    tenant_id: Optional[str],
-    motet_id: Optional[str],
-    workflow_run_id: Optional[str],
-    waiter_id: str,
-) -> None:
-    """Register a parked parent so workflow cancel/pause can LPUSH its wake key.
-
-    Thin wrapper around the shared task-control waiter registry (ADR-0131
-    ``cancel_scopes``). ``tenant_id`` / ``motet_id`` are unused; kept for
-    call-site compatibility.
-    """
-    del tenant_id, motet_id
-    run_id = (workflow_run_id or "").strip()
-    wid = (waiter_id or "").strip()
-    if not run_id or not wid:
-        return
-    from motet.core.distributed.task_control import register_command_waiter
-
-    register_command_waiter(run_id, wid)
-
-
-def unregister_workflow_control_waiter(
-    *,
-    tenant_id: Optional[str],
-    motet_id: Optional[str],
-    workflow_run_id: Optional[str],
-    waiter_id: str,
-) -> None:
-    """Drop workflow waiter registration (does not delete shared wake lists)."""
-    del tenant_id, motet_id
-    run_id = (workflow_run_id or "").strip()
-    wid = (waiter_id or "").strip()
-    if not run_id or not wid:
-        return
-    from motet.core.distributed.task_control import unregister_command_waiter
-
-    unregister_command_waiter(run_id, wid)
-
-
-def _wake_workflow_control_waiters(
-    *,
-    tenant_id: Optional[str],
-    motet_id: Optional[str],
-    workflow_run_id: str,
-    action: str,
-) -> int:
-    """LPUSH wake onto each registered waiter's cancel list. Returns count."""
-    del tenant_id, motet_id, action
+def _wake_workflow_control_waiters(workflow_run_id: str, tenant_id: Optional[str]) -> int:
+    """LPUSH wake onto each of the run's registered waiters' cancel lists (the run's tenant's). Returns count."""
     from motet.core.distributed.task_control import _wake_registered_cancel_waiters
 
-    return _wake_registered_cancel_waiters(workflow_run_id)
-
-
-def is_workflow_cancelled(
-    *,
-    tenant_id: Optional[str],
-    motet_id: Optional[str],
-    workflow_run_id: Optional[str],
-) -> bool:
-    """Cheap sticky check for workflow cancel (empty run id → False)."""
-    run_id = (workflow_run_id or "").strip()
-    if not run_id:
-        return False
-    try:
-        from motet.core.distributed.redis_manager import get_portal_redis_client
-
-        key = _control_key(tenant_id, motet_id, run_id)
-        if not get_portal_redis_client(_SERVICE).exists(key):
-            return False
-        payload = peek_workflow_run_control(
-            tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=run_id
-        )
-        if not payload:
-            return True
-        return str(payload.get("action") or "") == WorkflowControlAction.CANCEL.value
-    except Exception as e:
-        logger.warning(
-            "workflow_control_is_cancelled_failed",
-            workflow_run_id=run_id,
-            error=str(e),
-            error_type=type(e).__name__,
-        )
-        return False
+    return _wake_registered_cancel_waiters(workflow_run_id, tenant_id=tenant_id)
 
 
 def peek_workflow_run_control(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     workflow_run_id: str,
 ) -> Optional[Dict[str, Any]]:
     """Non-consuming read of an operator pause/cancel signal."""
@@ -886,7 +897,7 @@ def peek_workflow_run_control(
         return None
     return load_json_blob(
         _SERVICE,
-        _control_key(tenant_id, motet_id, workflow_run_id),
+        _control_key(tenant_id, project_id, workflow_run_id),
         error_label="workflow_control",
     )
 
@@ -894,7 +905,7 @@ def peek_workflow_run_control(
 def clear_workflow_run_control(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     workflow_run_id: str,
 ) -> None:
     """Drop a control signal after the executor honors it (best-effort)."""
@@ -904,7 +915,7 @@ def clear_workflow_run_control(
         from motet.core.distributed.redis_manager import get_portal_redis_client
 
         get_portal_redis_client(_SERVICE).delete(
-            _control_key(tenant_id, motet_id, workflow_run_id)
+            _control_key(tenant_id, project_id, workflow_run_id)
         )
     except Exception as e:
         logger.warning(
@@ -918,7 +929,7 @@ def clear_workflow_run_control(
 def _write_workflow_run_control(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     workflow_run_id: str,
     action: WorkflowControlAction,
     principal_id: Optional[str],
@@ -926,7 +937,7 @@ def _write_workflow_run_control(
 ) -> Dict[str, Any]:
     """Persist a control signal. Cancel wins over a prior pause request."""
     existing = peek_workflow_run_control(
-        tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=workflow_run_id
+        tenant_id=tenant_id, project_id=project_id, workflow_run_id=workflow_run_id
     )
     if (
         existing
@@ -943,17 +954,12 @@ def _write_workflow_run_control(
     }
     store_json_blob(
         _SERVICE,
-        _control_key(tenant_id, motet_id, workflow_run_id),
+        _control_key(tenant_id, project_id, workflow_run_id),
         payload,
         WORKFLOW_CHECKPOINT_TTL_SECONDS,
         error_label="workflow_control",
     )
-    woken = _wake_workflow_control_waiters(
-        tenant_id=tenant_id,
-        motet_id=motet_id,
-        workflow_run_id=workflow_run_id,
-        action=action.value,
-    )
+    woken = _wake_workflow_control_waiters(workflow_run_id, tenant_id)
     if woken:
         logger.info(
             "workflow_control_waiters_woken",
@@ -993,12 +999,12 @@ def _mark_run_cancelled(checkpoint: WorkflowCheckpoint) -> WorkflowCheckpoint:
     store_workflow_checkpoint(checkpoint)
     clear_workflow_interaction_index(
         tenant_id=checkpoint.tenant_id,
-        motet_id=checkpoint.motet_id,
+        project_id=checkpoint.project_id,
         interaction_ids=answered_ids,
     )
     clear_workflow_run_control(
         tenant_id=checkpoint.tenant_id,
-        motet_id=checkpoint.motet_id,
+        project_id=checkpoint.project_id,
         workflow_run_id=checkpoint.workflow_run_id,
     )
     return checkpoint
@@ -1007,7 +1013,7 @@ def _mark_run_cancelled(checkpoint: WorkflowCheckpoint) -> WorkflowCheckpoint:
 def request_workflow_run_control(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     workflow_run_id: str,
     action: str,
     principal_id: Optional[str] = None,
@@ -1045,7 +1051,7 @@ def request_workflow_run_control(
         raise ValueError("workflow_run_id is required")
 
     checkpoint = load_workflow_checkpoint(
-        tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=workflow_run_id
+        tenant_id=tenant_id, project_id=project_id, workflow_run_id=workflow_run_id
     )
     if checkpoint is None:
         raise ValueError(
@@ -1077,7 +1083,7 @@ def request_workflow_run_control(
         try:
             child_result = request_workflow_run_control(
                 tenant_id=tenant_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 workflow_run_id=child_id,
                 action=control_action.value,
                 principal_id=principal_id,
@@ -1105,7 +1111,7 @@ def request_workflow_run_control(
         # running → cooperative pause signal
         _write_workflow_run_control(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             workflow_run_id=workflow_run_id,
             action=WorkflowControlAction.PAUSE,
             principal_id=principal_id,
@@ -1128,7 +1134,7 @@ def request_workflow_run_control(
     if status == WorkflowRunStatus.PAUSED.value:
         lock = acquire_distributed_lock_sync(
             _SERVICE,
-            _resume_lock_key(workflow_run_id),
+            _resume_lock_key(tenant_id, workflow_run_id),
             ttl_seconds=WORKFLOW_RESUME_LOCK_TTL_SECONDS,
         )
         if not lock:
@@ -1138,7 +1144,7 @@ def request_workflow_run_control(
         try:
             fresh = load_workflow_checkpoint(
                 tenant_id=tenant_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 workflow_run_id=workflow_run_id,
             )
             if fresh is None:
@@ -1159,7 +1165,7 @@ def request_workflow_run_control(
                 # Claimed between our load and lock — fall through to signal.
                 _write_workflow_run_control(
                     tenant_id=tenant_id,
-                    motet_id=motet_id,
+                    project_id=project_id,
                     workflow_run_id=workflow_run_id,
                     action=WorkflowControlAction.CANCEL,
                     principal_id=principal_id,
@@ -1201,7 +1207,7 @@ def request_workflow_run_control(
         # running → cooperative cancel signal
         _write_workflow_run_control(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             workflow_run_id=workflow_run_id,
             action=WorkflowControlAction.CANCEL,
             principal_id=principal_id,
@@ -1224,7 +1230,7 @@ def request_workflow_run_control(
     parent_id = str(getattr(checkpoint, "parent_workflow_run_id", None) or "").strip()
     if parent_id and control_action == WorkflowControlAction.CANCEL:
         parent = load_workflow_checkpoint(
-            tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=parent_id
+            tenant_id=tenant_id, project_id=project_id, workflow_run_id=parent_id
         )
         if (
             parent is not None
@@ -1238,7 +1244,7 @@ def request_workflow_run_control(
             try:
                 result["parent"] = request_workflow_run_control(
                     tenant_id=tenant_id,
-                    motet_id=motet_id,
+                    project_id=project_id,
                     workflow_run_id=parent_id,
                     action="cancel",
                     principal_id=principal_id,
@@ -1258,7 +1264,7 @@ def request_workflow_run_control(
 def list_paused_workflow_runs(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     limit: int = 50,
     offset: int = 0,
 ) -> List[Dict[str, Any]]:
@@ -1271,7 +1277,7 @@ def list_paused_workflow_runs(
         from motet.core.distributed.redis_manager import get_sync_redis_client
 
         client = get_sync_redis_client(_SERVICE)
-        paused_key = _paused_index_key(tenant_id, motet_id)
+        paused_key = _paused_index_key(tenant_id, project_id)
         start = max(int(offset), 0)
         stop = start + max(int(limit), 1) - 1
         # redis-py stubs type sync zrevrange as Awaitable in some versions.
@@ -1287,10 +1293,14 @@ def list_paused_workflow_runs(
 
     runs: List[Dict[str, Any]] = []
     for member in members or []:
-        run_id = member.decode() if isinstance(member, bytes) else str(member)
-        checkpoint = load_workflow_checkpoint(
-            tenant_id=tenant_id, motet_id=motet_id, workflow_run_id=run_id
-        )
+        run_id = redis_text(member)
+        try:
+            checkpoint = load_workflow_checkpoint(
+                tenant_id=tenant_id, project_id=project_id, workflow_run_id=run_id
+            )
+        except RecordUnreadable:
+            # Logged by unreadable_record; one bad run must not hide the rest.
+            continue
         if checkpoint is None or _status_value(checkpoint) != WorkflowRunStatus.PAUSED.value:
             try:
                 client.zrem(paused_key, run_id)
@@ -1304,35 +1314,35 @@ def list_paused_workflow_runs(
 def load_workflow_checkpoint(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     workflow_run_id: str,
 ) -> Optional[WorkflowCheckpoint]:
-    """Load a checkpoint by run id (non-consuming)."""
+    """Load a checkpoint by run id (non-consuming).
+
+    Returns None when no record exists (never written or expired). Raises
+    ``RecordUnreadable`` when a row is stored under the key and does not open
+    or is not a schema_version 1 workflow checkpoint; a Valkey outage
+    propagates.
+    """
     if not workflow_run_id:
         return None
-    data = load_json_blob(
-        _SERVICE,
-        _checkpoint_key(tenant_id, motet_id, workflow_run_id),
-        error_label="workflow_checkpoint",
+    key = _checkpoint_key(tenant_id, project_id, workflow_run_id)
+    data = load_sealed_blob(
+        _SERVICE, key, context=EncryptionContext.WORKFLOW_CHECKPOINT.value,
+        tenant_id=tenant_id, project_id=project_id, error_label="workflow_checkpoint",
     )
     if not data:
         return None
     try:
-        return WorkflowCheckpoint.model_validate(data)
-    except Exception as e:
-        logger.warning(
-            "workflow_checkpoint_load_failed",
-            workflow_run_id=workflow_run_id,
-            error=str(e),
-            error_type=type(e).__name__,
-        )
-        return None
+        return WorkflowCheckpoint.from_storage_dict(data)
+    except ValueError as e:
+        raise unreadable_record(_SERVICE, key, tenant_id, e) from e
 
 
 def find_workflow_run_id_by_interaction(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     interaction_id: str,
 ) -> Optional[str]:
     """Resolve a pending interaction id to its workflow_run_id."""
@@ -1340,7 +1350,7 @@ def find_workflow_run_id_by_interaction(
         return None
     return lookup_id_index(
         _SERVICE,
-        _interaction_index_key(tenant_id, motet_id, interaction_id),
+        _interaction_index_key(tenant_id, project_id, interaction_id),
         target_field="workflow_run_id",
         error_label="workflow_checkpoint_index",
     )

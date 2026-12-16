@@ -1,0 +1,53 @@
+{
+  "name": "@motet/sdk",
+  "version": "0.5.0",
+  "description": "Write Motet bundles in TypeScript: commands, tools and event handlers that run in a bundle process.",
+  "license": "Apache-2.0",
+  "author": "Motet Contributors",
+  "homepage": "https://motet.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/motet-ai/motet.git",
+    "directory": "motet-sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/motet-ai/motet/issues"
+  },
+  "keywords": [
+    "motet",
+    "bundle",
+    "agent",
+    "sdk"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts",
+    "./host": "./src/host.ts",
+    "./strip": "./src/strip.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "generate": "python3 scripts/generate_interface.py",
+    "test": "node --test --disable-warning=ExperimentalWarning \"test/**/*.test.ts\"",
+    "pack": "node --disable-warning=ExperimentalWarning scripts/pack.mjs"
+  },
+  "peerDependencies": {
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

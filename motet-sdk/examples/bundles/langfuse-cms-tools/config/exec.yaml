@@ -1,0 +1,4 @@
+# The runtime the bundle process runs on.
+runtime: python3.14
+# What the commands import beyond the SDK.
+worker_requirements_path: worker/requirements.txt

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-10
 
 Description:
     Read-only operator surface for the platform image-stack registry. Returns
@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 
 from ....core.execution.image_stacks import ImageStack, list_image_stacks
 from ....core.types import Principal
-from ..shared.auth import get_current_principal
+from ..shared.auth import get_authenticated_principal
 
 logger = structlog.get_logger(__name__)
 
@@ -92,7 +92,7 @@ def _to_response(stack: ImageStack) -> ImageStackResponse:
     summary="List platform image stacks",
 )
 async def get_image_stacks(
-    _principal: Principal = Depends(get_current_principal),
+    _principal: Principal = Depends(get_authenticated_principal),
 ) -> ImageStacksListResponse:
     """Return all image stacks the platform currently knows about.
 

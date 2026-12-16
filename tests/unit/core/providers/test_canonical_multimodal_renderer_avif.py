@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for model-input image normalization in the canonical multimodal
@@ -101,7 +101,7 @@ def test_renderer_normalizes_avif_artifact_before_base64(monkeypatch: pytest.Mon
             model_name="gpt-5.4",
             tenant_id="tenant-1",
             principal_id="principal-1",
-            motet_id="default",
+            project_id="default",
             artifact_store=FakeArtifactStore(b"avif-bytes"),
         ),
     )

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-03
 
 Description:
     Command invocation system for the Motet distributed framework.
@@ -19,50 +19,118 @@ Dependencies:
     - State management and persistence
 
 Usage:
-    from motet.core.workers.command_invoker import CommandInvoker
-    
-    # Create invoker
-    invoker = CommandInvoker()
-    
-    # Invoke command
-    result = await invoker.invoke(command_type, params)
+    from motet.core.workers.command_invoker import new_global_invoker
+
+    # Route, send and wait for the outcome
+    result = new_global_invoker.execute_command(command)
+    # Route and enqueue without waiting
+    task_id = new_global_invoker.send(command)
+    worker_id = new_global_invoker.start(command)   # a root the API does not wait for
+    data = run_on_platform(command)                 # a platform script's command: its data, or PlatformCommandRefused
 
 Notes:
     - Supports high-level command invocation
     - Includes state management and coordination
     - Provides comprehensive routing capabilities
     - Integrates with distributed architecture
+    - A command that returns no result raises ``CommandDispatchError`` whose
+      ``code`` is the executor's ``error_code``. When routing found no worker
+      for a released tenant, the invoker wakes the tenant and dispatches once
+      more; if that retry still finds no worker the code is
+      ``tenant_waking`` (the seat is still coming up; a retry will land). A
+      wake that fails raises ``tenant_wake_failed`` with the wake's own
+      error (for example the platform worker's "Unknown command type").
+    - ``send`` routes and enqueues without waiting and never wakes: a
+      routing failure raises ``no_worker_route`` with the router's reason,
+      and the caller decides whether to ask for a wake
+      (``tenant_wake.request_wake``). The worker stores the outcome as for
+      any command.
+    - ``_wake_tenant_for`` is also the wake that composition runs for a
+      child it routes itself (a suspended wait's ``route_waking``, a
+      gather/dispatch/map child); the process-wide facade delegates it to
+      its node.
 """
 
 import asyncio
 import json
-import time
 import os
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 from uuid import uuid4
 
+import structlog
 
-from motet.core.commands.distributed import DistributedCommand, DistributedCommandContext
+from motet.core.commands.distributed import DistributedCommand
 from motet.core.commands.base import CommandStatus
-from ..resilience import global_resilient_caller
+from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 from ..constants import DEFAULT_REDIS_URL
-from . import global_bus
 from .routing import WorkerRouter
 from .command_executor import CommandExecutor
 from .routing.worker_communicator import WorkerCommunicator
-from ..distributed import get_readiness_service
+from ..distributed.worker_readiness import command_stream_for, get_readiness_service
 
+logger = structlog.get_logger(__name__)
+
+
+
+
+def _refuse_disabled_tenant(command, target_worker_id: Optional[str]) -> None:
+    """A disabled tenant's work is refused here; commands addressed to the platform (its control work) still run."""
+    from motet.core.workers.worker_utils import PLATFORM_TARGET
+
+    ctx = getattr(command, "distributed_context", None)
+    if (target_worker_id or getattr(ctx, "target_worker_id", None)) == PLATFORM_TARGET:
+        return
+    from motet.core.tenancy.tenant_status import require_tenant_enabled
+
+    try:
+        command_type = command.get_command_type()
+    except Exception:
+        command_type = type(command).__name__
+    require_tenant_enabled(getattr(ctx, "tenant_id", None), f"dispatch of {command_type}")
+
+
+def _require_tenant_for_dispatch(command) -> None:
+    """Reject dispatching a command that carries no tenant (strict tenancy).
+
+    A tenant-less command cannot complete anyway: command data always goes to
+    Redis (``redis_command_size_threshold_bytes`` defaults to 0 = always
+    store) and that store is
+    encrypted by default, which rejects an empty tenant. Checking here fails
+    at dispatch with the command type and the caller's stack, instead of
+    later with an error naming the storage layer — or, once the tenant-is-None
+    arm of ``worker_eligible_for_tenant`` is gone, with a bare
+    "no eligible worker".
+
+    Deliberately at dispatch rather than at context construction: building a
+    command object to inspect its envelope or serialization is legitimate and
+    harmless. Dispatching one is not.
+
+    Platform and system work is unaffected — it carries ``tenant_id`` of
+    ``platform`` (``SYSTEM_TENANT_ID``), not an empty string.
+    """
+    ctx = getattr(command, "distributed_context", None)
+    tenant = normalize_tenant_id(getattr(ctx, "tenant_id", ""))
+    if tenant:
+        return
+    try:
+        command_type = command.get_command_type()
+    except Exception:
+        command_type = type(command).__name__
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    raise ValueError(
+        f"tenant_id is required to dispatch {command_type!r} (task_id={task_id!r}). "
+        "Stamp the caller's tenant: the API sets it from the JWT, nested "
+        "motet.do inherits it, and platform/system work uses 'platform'."
+    )
 
 class DistributedInvokerNode:
     """
-    New distributed command invoker using the consolidated routing architecture.
-    
-    This completely replaces the legacy routing system with:
-    - WorkerRouter for intelligent routing decisions
-    - CommandExecutor for clean command lifecycle management
+    Distributed command invoker built on the routing architecture:
+    - WorkerRouter for routing decisions
+    - CommandExecutor for command lifecycle management
     - WorkerCommunicator for Taskiq integration
-    - No monkey patching or legacy fallbacks
     """
     
     def __init__(self, 
@@ -79,10 +147,6 @@ class DistributedInvokerNode:
         self.max_local_history = max_local_history
         self.enable_circuit_breakers = enable_circuit_breakers
         self.default_routing_strategy = default_routing_strategy
-        
-        # Configuration from environment
-        self.node_ttl = int(os.getenv('MOTET_DISTRIBUTED_INVOKER_NODE_TTL', '300'))
-        self.heartbeat_interval = int(os.getenv('MOTET_DISTRIBUTED_INVOKER_HEARTBEAT_INTERVAL', '60'))
         
         # Local state tracking
         self.command_history: List[DistributedCommand] = []
@@ -107,9 +171,6 @@ class DistributedInvokerNode:
         self._lock = asyncio.Lock()
         self._execution_stack: set[str] = set()
         
-        # Circuit breaker integration
-        self.resilient_caller = global_resilient_caller if enable_circuit_breakers else None
-        
         # Node health tracking
         self.last_heartbeat = datetime.now()
         self.node_load = 0.0
@@ -130,7 +191,7 @@ class DistributedInvokerNode:
         
         # Initialize readiness service
         self.readiness_service = get_readiness_service()
-        print(f"✅ Readiness service initialized")
+        print("✅ Readiness service initialized")
         
         # Initialize worker communicator
         self.worker_communicator = WorkerCommunicator(
@@ -138,14 +199,12 @@ class DistributedInvokerNode:
             enable_retries=True,
             max_retries=3
         )
-        print(f"✅ Worker communicator initialized")
+        print("✅ Worker communicator initialized")
         
         # Initialize worker router with all strategies
         self.worker_router = WorkerRouter(
             readiness_service=self.readiness_service,
             default_strategy=self.default_routing_strategy,
-            enable_caching=True,
-            cache_ttl_seconds=30
         )
         print(f"✅ Worker router initialized with strategy: {self.default_routing_strategy}")
         
@@ -156,7 +215,7 @@ class DistributedInvokerNode:
             enable_circuit_breaker=self.enable_circuit_breakers,
             enable_metrics=True
         )
-        print(f"✅ Command executor initialized")
+        print("✅ Command executor initialized")
         
         # Register node with readiness service
         self._register_node()
@@ -166,15 +225,159 @@ class DistributedInvokerNode:
     
     
     
-    def execute_command(self, 
+    def _wake_tenant_for(self, command: DistributedCommand, target_worker_id: Optional[str], error: str) -> bool:
+        """Wake a released tenant's seats when routing found none (ADR-0154 idle policy, wake side).
+
+        Returns True when a wake ran and the dispatch should be retried, and
+        raises ``CommandDispatchError`` (``tenant_wake_failed``, the wake's
+        own error) when the wake failed. The
+        wake is the ensure of the seat that serves the command's component
+        (``tenant_wake.seat_to_wake``), sent to the lifecycle worker through
+        this same invoker; it never recurses because ensure commands never
+        wake. A component no seat serves on demand wakes nothing.
+        """
+        from .tenant_wake import seat_to_wake, should_wake_for, wake_tenant
+
+        tenant_id = str(getattr(command.distributed_context, "tenant_id", "") or "")
+        try:
+            command_type = command.get_command_type()
+        except Exception:
+            command_type = ""
+        if not should_wake_for(
+            tenant_id=tenant_id, target_worker_id=target_worker_id, error=str(error), command_type=str(command_type),
+        ):
+            return False
+        seat = seat_to_wake(command)
+        if seat is None:
+            return False
+        try:
+            wake_tenant(tenant_id, dispatch=lambda cmd, target: self.execute_command(cmd, target_worker_id=target),
+                        seat=seat)
+        except Exception as exc:
+            logger.error("tenant_wake_on_demand_failed", tenant_id=tenant_id, command_type=str(command_type),
+                         error=str(exc), error_type=type(exc).__name__, exc_info=True)
+            # The caller gets the wake's own failure, not the routing error that asked for it.
+            detail = getattr(exc, "detail", None) or str(exc)
+            raise CommandDispatchError(
+                f"waking tenant {tenant_id!r} failed: {detail}",
+                code=DispatchErrorCode.TENANT_WAKE_FAILED.value,
+                error_type=getattr(exc, "error_type", None) or type(exc).__name__,
+                command_type=str(command_type),
+            ) from exc
+        # The platform publishes the woken seat's roster before the ensure
+        # returns, so the retry's version check sees it.
+        return True
+
+    def route(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """The worker routing picks for ``command``.
+
+        Raises ``CommandDispatchError`` (``no_worker_route``) carrying the
+        router's reason, which a caller can treat as demand
+        (``tenant_wake.should_wake_for``), or ``communication_error`` when
+        the roster could not be read (never demand).
+        """
+        from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+
+        if self.command_executor is None:
+            self.initialize()
+        try:
+            decision = self.command_executor.worker_router.route_command(command, target_worker_id, None)
+        except Exception as e:
+            raise CommandDispatchError(
+                f"Routing failed: {e}",
+                code=DispatchErrorCode.COMMUNICATION_ERROR.value,
+                command_type=str(command.get_command_type()),
+            ) from e
+        worker = decision.selected_worker
+        if not worker or not worker.get("worker_id"):
+            raise CommandDispatchError(
+                str(decision.error or "No workers passed filtering"),
+                code=DispatchErrorCode.NO_WORKER_ROUTE.value,
+                command_type=str(command.get_command_type()),
+            )
+        return str(worker["worker_id"])
+
+    def route_waking(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """``route``, waking a released seat once on a routing failure and routing again.
+
+        The wake is the one a parked dispatch runs (``_wake_tenant_for``) and
+        waits for the seat. Raises ``CommandDispatchError``: the wake's own
+        ``tenant_wake_failed``, ``tenant_waking`` when the seat still cannot
+        be routed after it, or ``no_worker_route`` when no wake applies.
+        """
+        from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+
+        try:
+            return self.route(command, target_worker_id)
+        except CommandDispatchError as exc:
+            # Only "no worker" is demand; an outage while routing never wakes.
+            if exc.code != DispatchErrorCode.NO_WORKER_ROUTE.value or not self._wake_tenant_for(
+                command, target_worker_id, exc.detail
+            ):
+                raise
+        try:
+            return self.route(command, target_worker_id)
+        except CommandDispatchError as exc:
+            raise CommandDispatchError(
+                exc.detail, code=DispatchErrorCode.TENANT_WAKING.value, command_type=exc.command_type,
+            ) from exc
+
+    def send(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """Route ``command`` and enqueue it on the chosen worker's stream without waiting; the worker id.
+
+        The worker stores the command's outcome as for any command
+        (``find_command_wait_outcome``), so a caller that never waits reads
+        it later. Never wakes a released seat: a routing failure raises as
+        ``route`` does.
+        """
+        from motet.core.workers.taskiq_app import enqueue_process_command
+
+        worker_id = self.route(command, target_worker_id)
+        enqueue_process_command(
+            command.serialize_for_transport(target_worker_id=worker_id), queue_name=command_stream_for(command, worker_id),
+        )
+        logger.debug("command_sent_without_wait", command_id=command.command_id,
+                     command_type=command.get_command_type(), worker_id=worker_id)
+        return worker_id
+
+    def start(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """Dispatch a root command no one waits for; the worker id.
+
+        The same checks as ``execute_command`` (a tenant, not disabled) and the
+        root's user grant, then route, waking a released seat once
+        (``route_waking``), and enqueue. The worker stores the outcome and
+        writes the task stream's ``task_end`` frame, which is how the caller learns
+        the result.
+        """
+        from motet.core.security.user_grant_dispatch import ensure_root_grant
+        from motet.core.workers.taskiq_app import enqueue_process_command
+
+        _require_tenant_for_dispatch(command)
+        _refuse_disabled_tenant(command, target_worker_id)
+        ensure_root_grant(command)
+        worker_id = self.route_waking(command, target_worker_id)
+        enqueue_process_command(
+            command.serialize_for_transport(target_worker_id=worker_id), queue_name=command_stream_for(command, worker_id),
+        )
+        logger.info("command_started_without_wait", command_id=command.command_id,
+                    command_type=command.get_command_type(), worker_id=worker_id,
+                    task_id=getattr(command.distributed_context, "task_id", None))
+        return worker_id
+
+    def execute_command(self,
                                        command: DistributedCommand,
                                        target_worker_id: Optional[str] = None,
                                        strategy_override: Optional[str] = None) -> Any:
         """
-        Main command invocation method using new routing architecture.
-        
-        This completely bypasses legacy routing and uses the new system.
+        Main command invocation method: route through WorkerRouter and execute.
         """
+        _require_tenant_for_dispatch(command)
+        _refuse_disabled_tenant(command, target_worker_id)
+        # A root command dispatched here for a user gets its grant (ADR-0158).
+        from motet.core.security.user_grant_dispatch import ensure_root_grant
+
+        ensure_root_grant(command)
+
         # Auto-initialize if not already initialized (lazy initialization)
         if not self.command_executor:
             self.initialize()
@@ -217,20 +420,29 @@ class DistributedInvokerNode:
             set_current_command_id(command_id)  # Set current command as context
             set_current_identity_context(
                 IdentityContext(
-                    tenant_id=str(command.distributed_context.tenant_id or "").strip(),
-                    motet_id=str(command.distributed_context.motet_id or "").strip(),
+                    tenant_id=normalize_tenant_id(command.distributed_context.tenant_id),
+                    project_id=str(command.distributed_context.project_id or "").strip(),
                     principal_id=str(command.distributed_context.principal_id or "").strip(),
                 )
             )
             
             try:
-                # Execute using new command executor (sync version)
-                result = executor.execute_command(
-                    command=command,
-                    target_worker_id=target_worker_id,
-                    strategy_override=strategy_override
-                )
-                
+                # Execute using new command executor (sync version). A
+                # routing failure for a released product tenant is demand:
+                # wake its seats once and dispatch again (tenant_wake).
+                woke = False
+                for attempt in (1, 2):
+                    result = executor.execute_command(
+                        command=command,
+                        target_worker_id=target_worker_id,
+                        strategy_override=strategy_override
+                    )
+                    if result['status'] == 'completed' or attempt == 2:
+                        break
+                    if not self._wake_tenant_for(command, target_worker_id, result.get('error') or ''):
+                        break
+                    woke = True
+
                 # Process result
                 if result['status'] == 'completed':
                     self.local_stats['successful_commands'] += 1
@@ -246,6 +458,9 @@ class DistributedInvokerNode:
                     # Command failed
                     self.local_stats['failed_commands'] += 1
                     error_msg = result.get('error', 'Command execution failed')
+                    error_code = result.get('error_code')
+                    if woke and error_code == DispatchErrorCode.NO_WORKER_ROUTE.value:
+                        error_code = DispatchErrorCode.TENANT_WAKING.value
                     
                     # Add to command history
                     command.status = CommandStatus.FAILED
@@ -253,7 +468,12 @@ class DistributedInvokerNode:
                     
                     # Events are published by process_distributed_command task
                     
-                    raise RuntimeError(f"Command execution failed: {error_msg}")
+                    raise CommandDispatchError(
+                        str(error_msg),
+                        code=error_code,
+                        error_type=result.get('error_type'),
+                        command_type=command.get_command_type(),
+                    )
                 
             finally:
                 # Restore parent command context (instead of clearing)
@@ -275,7 +495,7 @@ class DistributedInvokerNode:
                 execution_time = (datetime.now().timestamp() - start_time) * 1000
                 self.local_stats['total_execution_time_ms'] += execution_time
                 
-        except Exception as e:
+        except Exception:
             self.local_stats['failed_commands'] += 1
             command.status = CommandStatus.FAILED
             self._add_to_history(command)
@@ -285,7 +505,7 @@ class DistributedInvokerNode:
             raise
     
     def get_routing_stats(self) -> Dict[str, Any]:
-        """Get comprehensive routing statistics from new system."""
+        """Get routing statistics from the router and executor."""
         if (
             not self.worker_router
             or not self.command_executor
@@ -310,26 +530,21 @@ class DistributedInvokerNode:
             "node_load": self.node_load
         }
     
-    def get_available_workers(self, 
-                                  required_capabilities: Optional[List[str]] = None,
+    def get_available_workers(self,
+                                  component: str = "core",
                                   tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get available workers using new routing system."""
+        """The ready workers that serve ``component`` for ``tenant_id``."""
         if not self.worker_router:
             return []
         
-        capabilities_set = set(required_capabilities) if required_capabilities else None
         return self.worker_router.get_available_workers(
-            required_capabilities=capabilities_set,
+            component=component,
             tenant_id=tenant_id,
             include_readiness_check=True
         )
     
-    def route_to_specific_worker(self, 
-                                     command: DistributedCommand,
-                                     target_worker_id: str,
-                                     wait_if_not_ready: bool = True,
-                                     timeout_seconds: int = 30) -> Any:
-        """Route command to specific worker using new routing system."""
+    def route_to_specific_worker(self, command: DistributedCommand, target_worker_id: str) -> Any:
+        """Route command to a specific worker."""
         return self.execute_command(
             command=command,
             target_worker_id=target_worker_id
@@ -342,35 +557,6 @@ class DistributedInvokerNode:
         
         return self.worker_router.get_tenant_routing_info(tenant_id)
     
-    # Legacy compatibility methods (delegate to new system)
-    
-    def get_worker_stats(self) -> Dict[str, Any]:
-        """Legacy compatibility - delegate to new routing stats."""
-        return self.get_routing_stats()
-    
-    def get_local_stats(self) -> Dict[str, Any]:
-        """Get local node statistics."""
-        return self.local_stats.copy()
-    
-    def get_command_history(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get recent command history."""
-        recent_commands = self.command_history[-limit:]
-        return [
-            {
-                "command_id": cmd.command_id,
-                "command_type": cmd.get_command_type(),
-                "status": cmd.status.value if cmd.status else "unknown",
-                "created_at": (
-                    cmd.distributed_context.created_at.isoformat()
-                    if cmd.distributed_context is not None
-                    else None
-                ),
-                "tenant_id": getattr(cmd, 'tenant_id', None),
-                "conversation_id": cmd.distributed_context.conversation_id if cmd.distributed_context else None
-            }
-            for cmd in recent_commands
-        ]
-    
     # Private methods
     
     def _connect_redis(self):
@@ -380,7 +566,9 @@ class DistributedInvokerNode:
             from ..distributed.redis_manager import get_sync_redis_client
             self._redis_client = get_sync_redis_client("new_command_invoker")
             self._redis_client.ping()
-            print(f"✅ Connected to Redis via sync client: {self.redis_url}")
+            from motet.core.distributed.redis_manager import redacted_url
+
+            print(f"✅ Connected to Redis via sync client: {redacted_url(self.redis_url)}")
         except Exception as e:
             print(f"⚠️ Redis connection failed: {e}")
             self._redis_client = None
@@ -388,9 +576,12 @@ class DistributedInvokerNode:
     
     def _register_node(self):
         """Register this node with the readiness service."""
-        if self.readiness_service and self._redis_client:
+        from motet.core.workers.worker_assignment import serves_whole_fleet
+
+        if self.readiness_service and self._redis_client and serves_whole_fleet():
             try:
-                # Register as a command invoker node (sync version)
+                # Register as a command invoker node (sync version); the
+                # node table is fleet-wide, so seats do not write it.
                 self._redis_client.hset(
                     "invoker_nodes",
                     self.node_id,
@@ -414,187 +605,24 @@ class DistributedInvokerNode:
         if len(self.command_history) > self.max_local_history:
             self.command_history = self.command_history[-self.max_local_history:]
     
-    def _publish_command_event(self, 
-                                   command: DistributedCommand, 
-                                   event_type: str, 
-                                   result: Dict[str, Any]):
-        """Publish command execution event."""
-        print(f"🔍 DistributedInvokerNode: Publishing command_{event_type} event for {command.get_command_type()} command {command.command_id}")
-        try:
-            # Create the event data that will go in the "data" field
-            event_data = {
-                "event_type": f"command_{event_type}",
-                "node_id": self.node_id,
-                "command_id": command.command_id,
-                "command_type": command.get_command_type(),
-                "tenant_id": getattr(command, 'tenant_id', None),
-                "conversation_id": command.distributed_context.conversation_id if command.distributed_context else None,
-                "task_id": command.distributed_context.task_id if command.distributed_context else None,
-                "timestamp": datetime.now().isoformat(),
-                "execution_info": {
-                    "routing_info": result.get('routing_info', {}),
-                    "execution_time_ms": result.get('execution_time_ms', 0),
-                    "worker_id": result.get('routing_info', {}).get('selected_worker_id'),
-                    "strategy_used": result.get('routing_info', {}).get('strategy_used')
-                }
-            }
-            
-            if event_type == 'error':
-                event_data["error"] = result.get('error')
-            
-            # Wrap in proper event structure for EventBus
-            event = {
-                "kind": f"command_{event_type}",
-                "source": "distributed_command_invoker",
-                "data": event_data,
-                "timestamp": datetime.now().isoformat(),
-                "priority": 5,
-                "correlation_id": None,
-                "tags": [],
-                "metadata": {}
-            }
-            
-            global_bus.publish(event)
-            print(f"✅ DistributedInvokerNode: Successfully published command_{event_type} event for {command.get_command_type()}")
-            
-        except Exception as e:
-            print(f"❌ DistributedInvokerNode: Failed to publish command event: {e}")
-    
-    def schedule_command(self, command: DistributedCommand) -> str:
-        """
-        Schedule a command for future execution.
-        
-        This method handles scheduling of commands based on their schedule_type:
-        - IMMEDIATE: Execute immediately (same as execute_command)
-        - DELAYED: Execute at a specific future time
-        - RECURRING: Execute on a recurring schedule
-        - CONDITIONAL: Execute when conditions are met
-        
-        Args:
-            command: The command to schedule
-            
-        Returns:
-            str: Schedule ID for tracking and management
-        """
-        try:
-            # Import here to avoid circular dependencies
-            from ..orchestration.scheduling import ScheduledCommandManager
-            from motet.core.commands.distributed import ScheduleType
-            
-            # If immediate execution, just execute normally
-            if command.distributed_context.schedule_type == ScheduleType.IMMEDIATE:
-                result = self.execute_command(command)
-                return f"immediate_{command.command_id}"
-            
-            # Create schedule manager
-            schedule_manager = ScheduledCommandManager()
-            
-            # Schedule the command
-            schedule_id = schedule_manager.schedule_command(command)
-            
-            # Handle different schedule types
-            if command.distributed_context.schedule_type == ScheduleType.DELAYED:
-                # Schedule delayed execution via Taskiq
-                self._schedule_delayed_execution(command, schedule_id)
-                
-            elif command.distributed_context.schedule_type == ScheduleType.RECURRING:
-                # Schedule recurring execution via the Taskiq scheduler
-                self._schedule_recurring_execution(command, schedule_id)
-                
-            elif command.distributed_context.schedule_type == ScheduleType.CONDITIONAL:
-                # Add to conditional schedule monitoring
-                self._register_conditional_schedule(command, schedule_id)
-            
-            print(f"✅ DistributedInvokerNode: Command scheduled successfully - ID: {schedule_id}")
-            return schedule_id
-            
-        except Exception as e:
-            print(f"❌ DistributedInvokerNode: Failed to schedule command: {e}")
-            raise RuntimeError(f"Failed to schedule command: {e}") from e
-    
-    def _schedule_delayed_execution(self, command: DistributedCommand, schedule_id: str) -> None:
-        """Schedule a command for delayed execution via Taskiq."""
-        try:
-            # Prepare schedule data
-            schedule_data = {
-                "schedule_id": schedule_id,
-                "command_data": command.serialize_for_transport()
-            }
-            
-            eta = command.distributed_context.scheduled_at
-            if not eta:
-                raise ValueError("scheduled_at is required for DELAYED execution")
-            
-            from motet.core.workers.taskiq_app import enqueue_named_task
-            from .schedule_tasks import schedule_distributed_command as _sched_task
-
-            enqueue_named_task(
-                _sched_task,
-                json.dumps(schedule_data),
-                queue_name="command_processing",
-            )
-            
-            print(f"📅 DistributedInvokerNode: Delayed execution scheduled for {eta}")
-            
-        except Exception as e:
-            print(f"❌ DistributedInvokerNode: Failed to schedule delayed execution: {e}")
-            raise
-    
-    def _schedule_recurring_execution(self, command: DistributedCommand, schedule_id: str) -> None:
-        """Schedule a command for recurring execution via the Taskiq scheduler."""
-        try:
-            # Prepare schedule data
-            schedule_data = {
-                "schedule_id": schedule_id,
-                "command_data": command.serialize_for_transport()
-            }
-            
-            # Add to the Taskiq scheduler
-            # Note: This is a simplified implementation
-            # Full cron support will be implemented in Phase 3
-            cron_expr = command.distributed_context.cron_expression
-            if not cron_expr:
-                raise ValueError("cron_expression is required for RECURRING execution")
-            
-            # For now, we'll use a simple interval-based approach
-            # TODO: Implement proper cron parsing in Phase 3
-            beat_schedule_key = f"recurring_{schedule_id}"
-            
-            # This is a placeholder - full implementation will be in Phase 3
-            print(f"🔄 DistributedInvokerNode: Recurring execution registered (placeholder)")
-            
-        except Exception as e:
-            print(f"❌ DistributedInvokerNode: Failed to schedule recurring execution: {e}")
-            raise
-    
-    def _register_conditional_schedule(self, command: DistributedCommand, schedule_id: str) -> None:
-        """Register a command for conditional execution"""
-        try:
-            # For now, just log the registration
-            # Full conditional execution will be implemented in Phase 4
-            condition_expr = command.distributed_context.condition_expression
-            check_interval = command.distributed_context.condition_check_interval
-            
-            print(f"🔍 DistributedInvokerNode: Conditional schedule registered (placeholder)")
-            print(f"   Condition: {condition_expr}")
-            print(f"   Check interval: {check_interval}s")
-            
-        except Exception as e:
-            print(f"❌ DistributedInvokerNode: Failed to register conditional schedule: {e}")
-            raise
-
-
 class DistributedCommandInvoker:
     """
-    New distributed command invoker that manages multiple nodes.
+    Distributed command invoker that manages multiple nodes.
     
-    This replaces PureDistributedCommandInvoker with the new routing architecture.
+    It owns one primary node, initialized on first use.
     """
     
     def __init__(self):
         self.primary_node: Optional[DistributedInvokerNode] = None
         self._initialized = False
         self._init_mode: str = 'none'
+
+    def drop_node_for_snapshot(self) -> bool:
+        """Forget the node (a Redis client under a minted id); the next dispatch rebuilds it."""
+        had = self.primary_node is not None or self._initialized
+        self.primary_node = None
+        self._initialized = False
+        return had
 
     def _require_primary_node(self) -> DistributedInvokerNode:
         """Return the initialized primary node (initializes on first use)."""
@@ -627,7 +655,32 @@ class DistributedCommandInvoker:
             target_worker_id=target_worker_id,
             strategy_override=strategy_override
         )
-    
+
+    def _node(self) -> DistributedInvokerNode:
+        if not self._initialized:
+            self.initialize()
+        return self._require_primary_node()
+
+    def route(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """``DistributedInvokerNode.route``."""
+        return self._node().route(command, target_worker_id)
+
+    def route_waking(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """``DistributedInvokerNode.route_waking``."""
+        return self._node().route_waking(command, target_worker_id)
+
+    def _wake_tenant_for(self, command: DistributedCommand, target_worker_id: Optional[str], error: str) -> bool:
+        """``DistributedInvokerNode._wake_tenant_for``."""
+        return self._node()._wake_tenant_for(command, target_worker_id, error)
+
+    def send(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """``DistributedInvokerNode.send``."""
+        return self._node().send(command, target_worker_id)
+
+    def start(self, command: DistributedCommand, target_worker_id: Optional[str] = None) -> str:
+        """``DistributedInvokerNode.start``."""
+        return self._node().start(command, target_worker_id)
+
     # Delegate all other methods to primary node
     def get_routing_stats(self) -> Dict[str, Any]:
         return self._require_primary_node().get_routing_stats()
@@ -640,17 +693,44 @@ class DistributedCommandInvoker:
     
     def get_tenant_routing_info(self, tenant_id: str) -> Dict[str, Any]:
         return self._require_primary_node().get_tenant_routing_info(tenant_id)
-    
-    def schedule_command(self, command: DistributedCommand) -> str:
-        """Schedule a distributed command for future execution."""
-        return self._require_primary_node().schedule_command(command)
+
 
 
 # Create new global invoker instance (lazy initialization)
 new_global_invoker = DistributedCommandInvoker()
 
+
+class PlatformCommandRefused(RuntimeError):
+    """A command run on the platform worker answered with an error; the message is its own."""
+
+
+def run_on_platform(command: Any) -> Dict[str, Any]:
+    """Run ``command`` on the platform worker and wait: its data, or ``PlatformCommandRefused`` with its message.
+
+    For a platform process's own scripts (the deploy's operator publish, a stored-data migration); the command is
+    built with ``tenant_id="platform"`` and ``target_worker_id=PLATFORM_TARGET``.
+    """
+    from motet.core.workers.worker_utils import PLATFORM_TARGET
+
+    new_global_invoker.initialize()
+    out = new_global_invoker.execute_command(command, target_worker_id=PLATFORM_TARGET)
+    inner = out.get("result") if isinstance(out, dict) and isinstance(out.get("result"), dict) else out
+    if isinstance(inner, dict) and inner.get("status") in ("success", "completed"):
+        return dict(inner.get("data") or {})
+    error = (inner or {}).get("error") if isinstance(inner, dict) else inner
+    raise PlatformCommandRefused(str(error.get("message") if isinstance(error, dict) else error))
+
+
 __all__ = [
     "DistributedInvokerNode",
-    "DistributedCommandInvoker", 
-    "new_global_invoker"
+    "DistributedCommandInvoker",
+    "PlatformCommandRefused",
+    "new_global_invoker",
+    "run_on_platform",
 ]
+
+
+# --- snapshot hygiene (ADR-0154 obligation 4) ---
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe  # noqa: E402
+
+register_snapshot_unsafe("invoker_node", lambda: new_global_invoker.drop_node_for_snapshot())

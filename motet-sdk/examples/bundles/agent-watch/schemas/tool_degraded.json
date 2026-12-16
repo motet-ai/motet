@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-watch.tool_degraded",
+  "description": "agent-watch opened an incident for a tool: it failed too often in the window, or an outside alert named it.",
+  "type": "object",
+  "required": ["incident_id", "tool_name", "cause", "failures", "window_seconds"],
+  "properties": {
+    "incident_id": {"type": "string", "description": "The incident's id"},
+    "tool_name": {"type": "string", "description": "The tool, e.g. mcp.salesforce.query"},
+    "cause": {"enum": ["failures", "alert"], "description": "What opened the incident"},
+    "failures": {"type": "integer", "minimum": 0, "description": "Failures inside the window when it opened"},
+    "window_seconds": {"type": "integer", "minimum": 1, "description": "The window the failures were counted in"},
+    "error_types": {
+      "type": "object",
+      "additionalProperties": {"type": "integer"},
+      "description": "Failures by error type name, e.g. {\"AuthenticationError\": 5}"
+    }
+  }
+}

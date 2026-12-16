@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-12
 
 Description:
     Task complexity assessment command using LLM.
@@ -42,17 +42,14 @@ Notes:
 """
 
 import structlog
-import json
 from typing import Dict, Any
 from motet import motet
-from motet.core.commands.decorator import get_motet_context
+from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
 from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     ComplexityAnalysisData,
     ComplexityAnalysisResult,
 )
-from motet.core.commands.builtin.model import model_inference, ModelInferenceData
-from motet.core.types import Message, OutputContract
 
 logger = structlog.get_logger(__name__)
 
@@ -78,97 +75,22 @@ def complexity_analysis(
     Returns:
         Complexity analysis result
     """
-    motet = get_motet_context()
-    
-    logger.info("complexity_analysis_started", text_length=len(data.user_text))
-    
-    try:
-        # Build complexity-specific prompt
-        prompt = _build_complexity_prompt(data.user_text, data.conversation_context)
-        
-        # Create model inference command
-        analysis_messages = [
-            Message(role="system", content="You are an expert at assessing task complexity and resource requirements. Provide analysis in exact JSON format."),
-            Message(role="user", content=prompt)
-        ]
-        
-        # Provider/model stay absent unless the caller pinned them, so
-        # model_inference resolves the operator's configured stack defaults.
-        model_settings: Dict[str, Any] = {
-            "temperature": 0.1,
-            "max_tokens": 300,
-            # Analysis classifiers do not need provider-native built-in tools.
-            "enable_tools": False,
-        }
-        if data.analysis_provider:
-            model_settings["provider"] = data.analysis_provider
-        if data.analysis_model:
-            model_settings["model_name"] = data.analysis_model
-        
-        # Execute model inference (ADR-0052: use motet.do() for automatic unwrapping)
-        try:
-            response_data = motet.do(
-                model_inference,
-                data=ModelInferenceData(
-                    messages=analysis_messages,
-                    model_settings=model_settings,
-                    # ADR-0114: adapters that can constrain output will (schema on
-                    # OpenAI/Gemini, GBNF locally, forced tool on Anthropic).
-                    # Others degrade to the prompt and the fallback below.
-                    output_contract=OutputContract(
-                        format="json",
-                        json_schema=ComplexityAnalysisResult.model_json_schema(),
-                    ),
-                )
-            )
-            
-            response_content = response_data.get("content", "")
-            
-            # Parse JSON
-            json_content = response_content.strip()
-            if json_content.startswith('```json'):
-                json_content = json_content[7:]
-                if json_content.endswith('```'):
-                    json_content = json_content[:-3]
-                json_content = json_content.strip()
-            elif json_content.startswith('```'):
-                json_content = json_content[3:]
-                if json_content.endswith('```'):
-                    json_content = json_content[:-3]
-                json_content = json_content.strip()
-            
-            complexity_data = json.loads(json_content)
-            
-            logger.info(
-                "complexity_analysis_success",
-                level=complexity_data.get("level"),
-                estimated_turns=complexity_data.get("estimated_turns")
-            )
-            
-            return complexity_data
-        except Exception as e:
-            # Fallback on model inference failure
-            logger.warning("complexity_analysis_model_failed", error=str(e))
-            fallback = _create_complexity_fallback(data.user_text)
-            return fallback
-    
-    except Exception as e:
-        logger.error("complexity_analysis_failed", error=str(e), exc_info=True)
-        fallback = _create_complexity_fallback(data.user_text)
-        return fallback
+    return run_classifier(
+        "complexity_analysis",
+        data,
+        system="You are an expert at assessing task complexity and resource requirements. Provide analysis in exact JSON format.",
+        build_prompt=lambda: _build_complexity_prompt(data.user_text, data.conversation_context),
+        result_model=ComplexityAnalysisResult,
+        max_tokens=300,
+        fallback=lambda: _create_complexity_fallback(data.user_text),
+        success_fields=lambda r: {"level": r.get("level"), "estimated_turns": r.get("estimated_turns")},
+    )
 
 
 def _build_complexity_prompt(text: str, conversation_context) -> str:
     """Build complexity-specific analysis prompt"""
     
-    context_str = ""
-    if conversation_context:
-        context_messages = []
-        for msg in conversation_context[-10:]:
-            role_prefix = "User" if msg.role == "user" else "Assistant"
-            context_messages.append(f"{role_prefix}: {msg.content}")
-        if context_messages:
-            context_str = f"\n\nConversation History:\n" + "\n".join(context_messages)
+    context_str = history_block(conversation_context)
     
     return f"""Analyze the complexity of this task: "{text}"{context_str}
 

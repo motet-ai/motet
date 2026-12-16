@@ -12,12 +12,11 @@ Tests the core scheduling infrastructure including:
 
 import pytest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 
 def _utc_now():
     """Timezone-aware UTC now for comparison with scheduling models."""
     return datetime.now(timezone.utc)
-import time
 
 from motet.core.commands.distributed import (
     DistributedCommand, DistributedCommandContext, ScheduleType
@@ -36,12 +35,6 @@ class _ScheduleTestCommand(DistributedCommand):
     
     def get_command_type(self) -> str:
         return "test_command"
-    
-    def can_undo(self) -> bool:
-        return False
-    
-    def undo(self) -> bool:
-        return False
 
 
 class TestDistributedCommandContextScheduling:
@@ -74,18 +67,6 @@ class TestDistributedCommandContextScheduling:
         assert context.schedule_type == ScheduleType.RECURRING
         assert context.cron_expression == "0 9 * * MON-FRI"
         assert context.recurring_until is not None
-    
-    def test_schedule_type_conditional(self):
-        """Test CONDITIONAL schedule type with condition"""
-        context = DistributedCommandContext(
-            task_id="test",
-            schedule_type=ScheduleType.CONDITIONAL,
-            condition_expression="queue_depth > 1000",
-            condition_check_interval=60
-        )
-        assert context.schedule_type == ScheduleType.CONDITIONAL
-        assert context.condition_expression == "queue_depth > 1000"
-        assert context.condition_check_interval == 60
     
     def test_schedule_metadata_fields(self):
         """Test schedule metadata fields"""
@@ -198,22 +179,18 @@ class TestScheduledCommandManager:
         """Mock storage for testing"""
         with patch('motet.core.orchestration.scheduling.manager.ScheduleStorage') as mock:
             mock_instance = Mock()
+            mock_instance.count_live.return_value = 0  # no schedules yet: under both caps
             mock.return_value = mock_instance
             
             # Create separate mocks for sync methods to preserve assert methods
             retrieve_mock = Mock()
-            update_mock = Mock()
             list_mock = Mock()
             store_mock = Mock()
             
             # Make sync methods call the mocks
-            def sync_retrieve_schedule(schedule_id):
+            def sync_retrieve_schedule(schedule_id, tenant_id=None, **_kwargs):
                 retrieve_mock(schedule_id)
                 return retrieve_mock.return_value
-            
-            def sync_update_schedule(schedule):
-                update_mock(schedule)
-                return update_mock.return_value
             
             def sync_list_schedules(filters=None):
                 list_mock(filters)
@@ -224,13 +201,11 @@ class TestScheduledCommandManager:
                 return store_mock.return_value
             
             mock_instance.retrieve_schedule = sync_retrieve_schedule
-            mock_instance.update_schedule = sync_update_schedule
             mock_instance.list_schedules = sync_list_schedules
             mock_instance.store_schedule = sync_store_schedule
             
             # Store the mocks for assertions
             mock_instance._retrieve_mock = retrieve_mock
-            mock_instance._update_mock = update_mock
             mock_instance._list_mock = list_mock
             mock_instance._store_mock = store_mock
             
@@ -249,7 +224,7 @@ class TestScheduledCommandManager:
         # Mock storage methods
         mock_storage._store_mock.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         assert schedule_id is not None
         assert command.distributed_context.schedule_id == schedule_id
@@ -272,7 +247,7 @@ class TestScheduledCommandManager:
         # Mock storage methods
         mock_storage._store_mock.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         assert schedule_id is not None
         assert command.distributed_context.schedule_id == schedule_id
@@ -303,7 +278,7 @@ class TestScheduledCommandManager:
         # Mock storage methods
         mock_storage._store_mock.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         assert schedule_id is not None
         assert command.distributed_context.schedule_id == schedule_id
@@ -329,37 +304,12 @@ class TestScheduledCommandManager:
             schedule_type=ScheduleType.DELAYED
         )
         mock_storage._retrieve_mock.return_value = schedule
-        mock_storage._update_mock.return_value = True
+        mock_storage.set_status = Mock(return_value=True)
         
         result = manager.cancel_schedule("test-123")
         
         assert result is True
-        assert schedule.status == ScheduleStatus.CANCELLED
-        mock_storage._update_mock.assert_called_once_with(schedule)
-    
-    def test_modify_schedule(self, mock_storage):
-        """Test modifying a schedule"""
-        manager = ScheduledCommandManager()
-        
-        # Mock existing schedule
-        schedule = ScheduleMetadata(
-            schedule_id="test-123",
-            command_id="cmd-456",
-            command_type="TestCommand",
-            schedule_type=ScheduleType.DELAYED,
-            scheduled_at=datetime.utcnow() + timedelta(hours=1)
-        )
-        mock_storage._retrieve_mock.return_value = schedule
-        mock_storage._update_mock.return_value = True
-        
-        new_time = datetime.utcnow() + timedelta(hours=2)
-        updates = {"scheduled_at": new_time}
-        
-        result = manager.modify_schedule("test-123", updates)
-        
-        assert result is True
-        assert schedule.scheduled_at == new_time
-        mock_storage._update_mock.assert_called_once_with(schedule)
+        mock_storage.set_status.assert_called_once_with("test-123", ScheduleStatus.CANCELLED)
     
     def test_list_schedules(self, mock_storage):
         """Test listing schedules"""
@@ -470,7 +420,9 @@ class TestScheduleCommandContextPropagation:
         metadata = target_command.distributed_context.metadata or {}
         assert metadata.get("agent_id") == "core.default"
         assert metadata.get("surface_id") == "demo_chat"
-        assert metadata.get("principal_roles") == ["motet-admin"]
+        # Roles come from the creator's recorded roles, never from
+        # schedule_context: a schedule cannot grant itself a role.
+        assert "motet-admin" not in (metadata.get("principal_roles") or [])
         assert metadata.get("enable_thinking") is True
         assert metadata.get("reasoning_effort") == "medium"
         assert metadata.get("model_provider") == "openai"
@@ -528,7 +480,7 @@ class TestImmediateScheduleFireAndForget:
             },
             schedule_type="immediate",
             timeout_seconds=900,
-            target_worker_id="edge_app_builder_smoke",
+            target_worker_id="core_builder_smoke",
         )
         data_kwargs.update(data_overrides)
         return ScheduleCommand(
@@ -569,27 +521,28 @@ class TestImmediateScheduleFireAndForget:
         mock_enqueue.return_value = "taskiq-task-1"
 
         patch_init, patch_router, mock_router = self._patched_invoker(
-            selected_worker={"worker_id": "edge_app_builder_smoke"}
+            selected_worker={"worker_id": "core_builder_smoke"}
         )
         with patch_init, patch_router:
             result = self._make_schedule_command()._do_execute({})
 
         assert result["status"] == "success"
-        assert result["schedule_id"] == "sched-imm-1"
+        assert result["data"]["schedule_id"] == "sched-imm-1"
 
-        execution = result["execution"]
+        execution = result["data"]["execution"]
         assert execution["dispatched"] is True
-        assert execution["worker_id"] == "edge_app_builder_smoke"
+        assert execution["worker_id"] == "core_builder_smoke"
         assert execution["transport_task_id"] == "taskiq-task-1"
         assert execution["time_limit"] == 900
 
         mock_enqueue.assert_called_once()
-        assert mock_enqueue.call_args.kwargs["queue_name"] == "worker.edge_app_builder_smoke"
+        # The pinned seat serves the schedule's tenant: its stream is under that tenant.
+        assert mock_enqueue.call_args.kwargs["queue_name"] == "tenant-1:worker.core_builder_smoke"
 
         # Router honored the schedule's target_worker_id pin.
         assert (
             mock_router.route_command.call_args.kwargs["target_worker_id"]
-            == "edge_app_builder_smoke"
+            == "core_builder_smoke"
         )
 
         # One-shot bookkeeping ran and the per-schedule lock was released.
@@ -608,8 +561,9 @@ class TestImmediateScheduleFireAndForget:
             result = self._make_schedule_command()._do_execute({})
 
         assert result["status"] == "error"
-        assert "sched-imm-2" in result["error"]
-        assert "no eligible worker" in result["error"]
+        assert result["data"] is None
+        assert "sched-imm-2" in result["error"]["message"]
+        assert "no eligible worker" in result["error"]["message"]
 
     @patch("motet.core.commands.builtin.schedule.ScheduleCommand._mark_immediate_schedule_dispatched")
     @patch("motet.core.distributed.redis_manager.acquire_distributed_lock_sync")
@@ -623,14 +577,15 @@ class TestImmediateScheduleFireAndForget:
         mock_acquire_lock.return_value = None  # scheduler tick claimed the schedule
 
         patch_init, patch_router, _ = self._patched_invoker(
-            selected_worker={"worker_id": "edge_app_builder_smoke"}
+            selected_worker={"worker_id": "core_builder_smoke"}
         )
         with patch_init, patch_router:
             result = self._make_schedule_command()._do_execute({})
 
         assert result["status"] == "success"
-        assert result["execution"]["dispatched"] is True
-        assert "scheduler" in result["execution"]["note"]
+        execution = result["data"]["execution"]
+        assert execution["dispatched"] is True
+        assert "scheduler" in execution["note"]
         mock_enqueue.assert_not_called()
         mock_mark.assert_not_called()
 
@@ -647,7 +602,8 @@ class TestImmediateScheduleFireAndForget:
         )._do_execute({})
 
         assert result["status"] == "success"
-        assert "execution" not in result
+        assert result["data"]["schedule_id"] == "sched-rec-1"
+        assert "execution" not in result["data"]
         mock_enqueue.assert_not_called()
 
 
@@ -689,6 +645,7 @@ class TestETADelayedScheduling:
         """Mock storage for testing"""
         with patch('motet.core.orchestration.scheduling.manager.ScheduleStorage') as mock:
             mock_instance = Mock()
+            mock_instance.count_live.return_value = 0  # no schedules yet: under both caps
             mock.return_value = mock_instance
             yield mock_instance
     
@@ -708,7 +665,7 @@ class TestETADelayedScheduling:
         # Mock storage operations
         mock_storage.store_schedule.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         # Verify schedule was created
         assert schedule_id is not None
@@ -755,11 +712,10 @@ class TestETADelayedScheduling:
             next_execution_at=past_time
         )
         
-        # Scan is list_schedules (no envelope decrypt); due rows re-fetch via retrieve.
-        mock_storage.list_schedules.return_value = [schedule]
+        # The due set names what is due; only those rows are read.
         mock_storage.retrieve_schedule.return_value = schedule
-        
-        ready_schedules = manager.get_schedules_ready_for_execution()
+        with patch("motet.core.orchestration.scheduling.manager.due.due_ids", return_value=["ready-123"]):
+            ready_schedules = manager.get_schedules_ready_for_execution()
         
         assert len(ready_schedules) == 1
         assert ready_schedules[0].schedule_id == "ready-123"
@@ -781,12 +737,13 @@ class TestETADelayedScheduling:
             next_execution_at=future_time
         )
         
-        # Mock storage to return our schedule
-        mock_storage.list_schedules.return_value = [schedule]
-        
-        ready_schedules = manager.get_schedules_ready_for_execution()
+        # Not due yet: not among the due set's members due by now.
+        mock_storage.retrieve_schedule.return_value = schedule
+        with patch("motet.core.orchestration.scheduling.manager.due.due_ids", return_value=[]):
+            ready_schedules = manager.get_schedules_ready_for_execution()
         
         assert len(ready_schedules) == 0
+        mock_storage.retrieve_schedule.assert_not_called()
     
     @patch("motet.core.workers.schedule_tasks.enqueue_named_task")
     @patch("motet.core.distributed.redis_manager.acquire_distributed_lock_sync")
@@ -811,8 +768,6 @@ class TestETADelayedScheduling:
                 "distributed_context": {"task_id": "test-task"},
             },
         )
-        mock_storage.list_schedules.return_value = [schedule]
-        mock_storage.update_schedule.return_value = True
         mock_acquire_lock.return_value = Mock()
         mock_enqueue.return_value = "transport-abc"
 
@@ -828,7 +783,8 @@ class TestETADelayedScheduling:
         mock_enqueue.assert_called_once()
         args, kwargs = mock_enqueue.call_args
         assert args[0] is schedule_distributed_command
-        assert kwargs["queue_name"] == "command_processing"
+        assert kwargs["queue_name"].startswith("worker.")  # the platform worker's queue
+        mock_storage.set_next.assert_called_once_with("delayed-transport-123", None)
         assert result["executed_count"] == 1
 
 
@@ -840,6 +796,7 @@ class TestCronRecurringScheduling:
         """Mock storage for testing"""
         with patch('motet.core.orchestration.scheduling.manager.ScheduleStorage') as mock:
             mock_instance = Mock()
+            mock_instance.count_live.return_value = 0  # no schedules yet: under both caps
             mock.return_value = mock_instance
             yield mock_instance
     
@@ -858,7 +815,7 @@ class TestCronRecurringScheduling:
         # Mock storage operations
         mock_storage.store_schedule.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         # Verify schedule was created
         assert schedule_id is not None
@@ -887,7 +844,7 @@ class TestCronRecurringScheduling:
         # Mock storage operations
         mock_storage.store_schedule.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         # Verify schedule was created
         assert schedule_id is not None
@@ -967,7 +924,7 @@ class TestCronRecurringScheduling:
         
         # Should raise RuntimeError wrapping the ValueError for invalid cron expression
         with pytest.raises(RuntimeError, match="Failed to schedule command.*Invalid cron expression"):
-            manager.schedule_command(command)
+            manager.schedule_command(command, made_by="test-user")
     
     def test_recurring_schedule_max_executions(self, mock_storage):
         """Test that recurring schedules respect max_executions limit"""
@@ -985,14 +942,13 @@ class TestCronRecurringScheduling:
             status=ScheduleStatus.ACTIVE
         )
         
-        # Mock storage to return our schedule
-        mock_storage.list_schedules.return_value = [schedule]
+        # Due by the due set, but it reached its limit: not ready, and taken off the set.
+        mock_storage.retrieve_schedule.return_value = schedule
+        with patch("motet.core.orchestration.scheduling.manager.due.due_ids", return_value=["limited-123"]):
+            ready_schedules = manager.get_schedules_ready_for_execution()
         
-        ready_schedules = manager.get_schedules_ready_for_execution()
-        
-        # Schedule should not be ready because it reached max executions
-        # Note: This depends on the should_execute() method implementation
-        assert len(ready_schedules) == 0 or not ready_schedules[0].should_execute()
+        assert ready_schedules == []
+        mock_storage.set_next.assert_called_once_with("limited-123", None)
     
     def test_recurring_schedule_execution_tracking(self, mock_storage):
         """Test that recurring schedules track execution count properly"""
@@ -1013,7 +969,7 @@ class TestCronRecurringScheduling:
         
         # Mock storage operations
         mock_storage.retrieve_schedule.return_value = schedule
-        mock_storage.update_schedule.return_value = True
+        mock_storage.record_run.return_value = True
         
         # Record a successful execution
         execution_result = ScheduleExecutionResult(
@@ -1030,11 +986,12 @@ class TestCronRecurringScheduling:
         result = manager.record_execution_result("tracking-123", execution_result)
         
         assert result is True
-        mock_storage.update_schedule.assert_called_once()
+        mock_storage.record_run.assert_called_once()
         
-        # Verify the schedule was updated with incremented execution count
-        updated_schedule = mock_storage.update_schedule.call_args[0][0]
+        # Verify the run was recorded with the incremented execution count
+        updated_schedule = mock_storage.record_run.call_args[0][0]
         assert updated_schedule.execution_count == 6  # Should be incremented
+        assert mock_storage.record_run.call_args.kwargs["status"] is None  # still running
     
     @patch('motet.core.workers.schedule_tasks.check_recurring_schedules')
     def test_taskiq_scheduler_recurring_integration(self, mock_recurring_check):
@@ -1067,6 +1024,7 @@ class TestScheduleExecutionIntegration:
         """Mock storage for testing"""
         with patch('motet.core.orchestration.scheduling.manager.ScheduleStorage') as mock:
             mock_instance = Mock()
+            mock_instance.count_live.return_value = 0  # no schedules yet: under both caps
             mock.return_value = mock_instance
             yield mock_instance
     
@@ -1089,7 +1047,7 @@ class TestScheduleExecutionIntegration:
         # Mock storage operations
         mock_storage.store_schedule.return_value = True
         
-        schedule_id = manager.schedule_command(command)
+        schedule_id = manager.schedule_command(command, made_by="test-user")
         
         # Verify schedule was created with both delayed start and recurring behavior
         assert schedule_id is not None
@@ -1122,7 +1080,7 @@ class TestScheduleExecutionIntegration:
         
         # Mock storage operations
         mock_storage.retrieve_schedule.return_value = schedule
-        mock_storage.update_schedule.return_value = True
+        mock_storage.record_run.return_value = True
         
         # Record a failed execution
         execution_result = ScheduleExecutionResult(
@@ -1142,7 +1100,7 @@ class TestScheduleExecutionIntegration:
         assert result is True
         
         # Verify the schedule failure was recorded
-        updated_schedule = mock_storage.update_schedule.call_args[0][0]
+        updated_schedule = mock_storage.record_run.call_args[0][0]
         assert updated_schedule.consecutive_failures == 1
         assert updated_schedule.last_error == "Command execution failed"
         
@@ -1153,9 +1111,9 @@ class TestScheduleExecutionIntegration:
         manager.record_execution_result("retry-123", execution_result)
         
         # After 3rd consecutive failure, schedule should be marked as FAILED
-        updated_schedule = mock_storage.update_schedule.call_args[0][0]
+        updated_schedule = mock_storage.record_run.call_args[0][0]
         assert updated_schedule.consecutive_failures == 3
-        assert updated_schedule.status == ScheduleStatus.FAILED
+        assert mock_storage.record_run.call_args.kwargs["status"] == ScheduleStatus.FAILED
 
 
 if __name__ == "__main__":

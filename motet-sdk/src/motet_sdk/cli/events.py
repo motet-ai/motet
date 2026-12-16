@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-02-23
+Last Modified: 2026-11-08
 
 Description:
     CLI for events — calls /api/v1/events.
@@ -13,25 +13,24 @@ Description:
 
 Dependencies:
     - click: CLI framework
-    - requests: HTTP (stream)
-    - motet.cli._auth: get_api_headers
-    - motet.cli._api: api_request, normalize_base_url
+    - motet_sdk.cli._auth: get_api_headers
+    - motet_sdk.cli._api: api_request, normalize_base_url
+    - motet_sdk.cli._output: --json and the failure contract
 
 Usage:
-    motet-cli events stream [--event-kinds kind1,kind2] [--unpack-result]
-    motet-cli events stats
+    motet events stream [--event-kinds kind1,kind2] [--unpack-result]
+    motet events stats
 """
 
 from __future__ import annotations
 
-import json
 from typing import Optional
 
 import click
-import requests
 
 from ._api import api_request, api_url_option, normalize_base_url
 from ._auth import get_api_headers
+from ._output import emit_json, json_flag
 
 API_TIMEOUT = 30
 
@@ -63,15 +62,12 @@ def stream_events(
         for line in r.iter_lines(decode_unicode=True):
             if line and line.startswith("data:"):
                 click.echo(line)
-    except click.ClickException:
-        raise
-    except requests.exceptions.RequestException as e:
-        raise click.ClickException(f"Request error: {e}")
     except KeyboardInterrupt:
         click.echo("\nStopped.")
 
 
 @events_group.command("stats")
+@json_flag()
 @api_url_option()
 def stats(api_url: str) -> None:
     """Event statistics (GET /api/v1/events/stats)."""
@@ -79,7 +75,7 @@ def stats(api_url: str) -> None:
     r = api_request(
         "GET", f"{base}/api/v1/events/stats", headers=get_api_headers(), timeout=API_TIMEOUT
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 __all__ = ["events_group"]

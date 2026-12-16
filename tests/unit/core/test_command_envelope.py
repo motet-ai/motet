@@ -5,15 +5,28 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-10-14
 
 Description:
-    Unit tests for the ADR-0133 command envelope: wrap as BaseCommandResponse,
+    Unit tests for the command envelope: wrap as BaseCommandResponse,
     unwrap via model_validate, transport ``{status: completed, result}`` stays
     inside the invoker, and workflow-shaped domain ``status: completed`` is data.
+    A runtime composition error (``do`` / ``join`` / ``apply``) reaches bundle
+    code in its bundle process as the SDK's own error class, with its fields.
+
+Dependencies:
+    - pytest, unittest.mock: the distributed invoker is mocked per test
+    - motet.core.commands: decorator, MotetContext, response models under test
+    - motet.core.bundles.process.servicer / motet_sdk.process: the error reply
+      a bundle process gets and the exception its context raises
 
 Usage:
     pytest tests/unit/core/test_command_envelope.py
+
+Notes:
+    - ``motet.join`` builds a real gather, which stores each child's command
+      data; the join test requests ``in_memory_command_data`` (conftest) so
+      that write never reaches the process Redis or tenant vault.
 """
 
 from unittest.mock import Mock, patch
@@ -22,8 +35,9 @@ import pytest
 from pydantic import Field
 
 from motet.core.commands.base_command_data import BaseCommandData
-from motet.core.commands.decorator import MotetContext, distributed_command
-from motet.core.commands.motet_context import unwrap_child_envelope
+from motet import motet
+from motet.core.commands.decorator import MotetContext
+from motet.core.commands.context import unwrap_child_envelope
 from motet.core.commands.response_models import (
     CommandExecutionError,
     GatherExecutionError,
@@ -37,7 +51,7 @@ class EnvelopeTestData(BaseCommandData):
     value: str = Field(default="x")
 
 
-@distributed_command()
+@motet.command()
 def _envelope_do_target_cmd(data: EnvelopeTestData, motet: MotetContext) -> dict:
     return {"unused": True}
 
@@ -76,7 +90,7 @@ def test_strip_transport_peels_invoker_completed_result() -> None:
 
 
 def test_decorator_wraps_workflow_shaped_payload() -> None:
-    @distributed_command()
+    @motet.command()
     def envelope_workflow_shaped(data: EnvelopeTestData, motet: MotetContext) -> dict:
         motet.add_warning("wrapped")
         return {"status": "completed", "step_results": [{"ok": True}]}
@@ -95,7 +109,7 @@ def test_decorator_wraps_workflow_shaped_payload() -> None:
 
 
 def test_decorator_raise_becomes_error_envelope() -> None:
-    @distributed_command()
+    @motet.command()
     def envelope_raises(data: EnvelopeTestData, motet: MotetContext) -> dict:
         raise ValueError("boom")
 
@@ -113,7 +127,7 @@ def test_decorator_raise_becomes_error_envelope() -> None:
 
 
 def test_do_unwraps_workflow_payload_from_success_envelope() -> None:
-    motet = MotetContext(task_id="t", command_id="c", worker_context={})
+    motet = MotetContext(task_id="t", command_id="c", tenant_id="test-tenant-123", worker_context={})
     domain = {"status": "completed", "step_results": [{"ok": True}]}
     with patch("motet.core.workers.invoker_context.get_distributed_invoker") as mock_get:
         mock_invoker = Mock()
@@ -134,7 +148,7 @@ def test_do_unwraps_workflow_payload_from_success_envelope() -> None:
 
 
 def test_do_raises_on_error_envelope() -> None:
-    motet = MotetContext(task_id="t", command_id="c", worker_context={})
+    motet = MotetContext(task_id="t", command_id="c", tenant_id="test-tenant-123", worker_context={})
     with patch("motet.core.workers.invoker_context.get_distributed_invoker") as mock_get:
         mock_invoker = Mock()
         mock_get.return_value = mock_invoker
@@ -162,7 +176,7 @@ def test_do_raises_on_error_envelope() -> None:
 
 def test_do_does_not_treat_bare_completed_as_command_failure() -> None:
     """Transport-stripped domain {status: completed} is not an envelope."""
-    motet = MotetContext(task_id="t", command_id="c", worker_context={})
+    motet = MotetContext(task_id="t", command_id="c", tenant_id="test-tenant-123", worker_context={})
     with patch("motet.core.workers.invoker_context.get_distributed_invoker") as mock_get:
         mock_invoker = Mock()
         mock_get.return_value = mock_invoker
@@ -175,23 +189,53 @@ def test_do_does_not_treat_bare_completed_as_command_failure() -> None:
         assert exc_info.value.error_type == "EnvelopeValidationError"
 
 
-def test_composition_errors_are_sdk_types() -> None:
-    from motet.core.bundles.bundle_reload import motet_sdk_runtime_bridge
-    from motet.core.commands.response_models import (
-        ApplyExecutionError,
-        GatherExecutionError,
-    )
+class _FailingSession:
+    """A bundle process session whose every upcall gets the runtime's reply for ``exc``."""
 
-    with motet_sdk_runtime_bridge():
-        from motet_sdk.models import (
-            ApplyExecutionError as SdkApply,
-            CommandExecutionError as SdkDo,
-            GatherExecutionError as SdkJoin,
-        )
+    def __init__(self, exc: BaseException) -> None:
+        from motet.core.bundles.process.servicer import CallServicer
+        from motet_sdk.process import wire
 
-        assert CommandExecutionError is SdkDo
-        assert GatherExecutionError is SdkJoin
-        assert ApplyExecutionError is SdkApply
+        name, message, details, tb, code = CallServicer(Mock(), Mock(), "call-1")._error_for(exc)
+        self.error = wire.error_reply(1, name, message, details=details, traceback=tb, code=code)["error"]
+
+    def upcall(self, call: str, method: str, params: dict) -> None:
+        from motet_sdk.process.errors import raise_for_error
+
+        raise_for_error(self.error, method=method)
+
+
+@pytest.mark.parametrize("helper", ["do", "join", "apply"])
+def test_a_failed_child_raises_the_sdk_error_type_in_the_bundle_process(helper: str) -> None:
+    """The runtime's composition error reaches bundle code as the SDK's own class, details kept."""
+    from motet.core.commands.response_models import ApplyExecutionError
+    from motet_sdk import models as sdk
+    from motet_sdk.process.remote_context import RemoteMotetContext
+
+    base = dict(error_type="ValueError", message="bad input", details={"k": 1}, recoverable=False,
+                command_type="acme.child", command_id="child-1")
+    runtime_error, sdk_type, call = {
+        "do": (CommandExecutionError(**base), sdk.CommandExecutionError,
+               lambda m: m.do("acme.child", data={})),
+        "join": (GatherExecutionError(**base, partial_results=[{"ok": 1}, {"_error": True}]),
+                 sdk.GatherExecutionError, lambda m: m.join([("acme.child", {}), ("acme.child", {})])),
+        "apply": (ApplyExecutionError(**base, total_inputs=2, successful=0, failed=2),
+                  sdk.ApplyExecutionError, lambda m: m.apply("acme.child", inputs=[{}, {}])),
+    }[helper]
+    motet_in_process = RemoteMotetContext(_FailingSession(runtime_error), "call-1", {})
+
+    with pytest.raises(sdk_type) as exc_info:
+        call(motet_in_process)
+
+    raised = exc_info.value
+    assert type(raised) is sdk_type
+    assert not isinstance(raised, CommandExecutionError)
+    assert (raised.error_type, raised.command_type, raised.command_id) == ("ValueError", "acme.child", "child-1")
+    assert raised.details == {"k": 1}
+    if helper == "join":
+        assert raised.partial_results == [{"ok": 1}, {"_error": True}]
+    if helper == "apply":
+        assert (raised.total_inputs, raised.successful, raised.failed) == (2, 0, 2)
 
 
 def test_child_command_envelope_round_trips_parse() -> None:
@@ -215,6 +259,7 @@ def test_child_command_envelope_round_trips_parse() -> None:
         "error_type": "TimeoutError",
         "message": "ocr timed out",
         "details": {"page": 3},
+        "command_id": "ocr-2",
     }
 
 
@@ -234,7 +279,7 @@ def test_unwrap_child_leaves_workflow_domain_payload() -> None:
 
 
 def test_apply_unwraps_map_ocr_children() -> None:
-    motet = MotetContext(task_id="t", command_id="c", worker_context={})
+    motet = MotetContext(task_id="t", command_id="c", tenant_id="test-tenant-123", worker_context={})
     with patch("motet.core.workers.invoker_context.get_distributed_invoker") as mock_get:
         mock_invoker = Mock()
         mock_get.return_value = mock_invoker
@@ -269,9 +314,9 @@ def test_apply_unwraps_map_ocr_children() -> None:
         ]
 
 
-def test_join_unwraps_partial_results_on_failure() -> None:
+def test_join_unwraps_partial_results_on_failure(in_memory_command_data) -> None:
     """Authors recovering from GatherExecutionError must not re-unwrap envelopes."""
-    motet = MotetContext(task_id="t", command_id="c", worker_context={})
+    motet = MotetContext(task_id="t", command_id="c", tenant_id="test-tenant-123", worker_context={})
     with patch("motet.core.workers.invoker_context.get_distributed_invoker") as mock_get:
         mock_invoker = Mock()
         mock_get.return_value = mock_invoker
@@ -321,6 +366,7 @@ def test_join_unwraps_partial_results_on_failure() -> None:
                 "error_type": "TimeoutError",
                 "message": "worker timed out",
                 "details": {},
+                "command_id": "a-2",
             },
         ]
 
@@ -328,7 +374,7 @@ def test_join_unwraps_partial_results_on_failure() -> None:
 def test_remaining_command_timeout_uses_started_at() -> None:
     from datetime import datetime, timedelta
 
-    from motet.core.commands.motet_context import remaining_command_timeout_seconds
+    from motet.core.commands.context import remaining_command_timeout_seconds
 
     command = Mock()
     command.distribution_started_at = datetime.utcnow() - timedelta(seconds=40)
@@ -339,7 +385,7 @@ def test_remaining_command_timeout_uses_started_at() -> None:
 
 
 def test_remaining_command_timeout_missing_command() -> None:
-    from motet.core.commands.motet_context import remaining_command_timeout_seconds
+    from motet.core.commands.context import remaining_command_timeout_seconds
 
     assert remaining_command_timeout_seconds(None) is None
 

@@ -6,6 +6,663 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+The snapshot after 0.2.3: each organization runs on seats of its own
+(workers, MCP servers, workspaces, bundles and its Valkey) on Firecracker
+or Docker hosts, with tenant isolation from routing through Valkey to the
+vault. The license files name Cantina Consulting, Inc. as the licensor.
+
+**Coming from 0.2.x:** there is no upgrade path, and data is not carried
+over. 0.5.0 does not read the keys and records an earlier version stored
+(conversations, memories, bundles, credentials, schedules), so start a new
+stack on empty volumes. Settings
+read their `MOTET_` names only, and a bundle for an earlier version is
+updated and published again (see Changed and Removed).
+
+### Highlights
+
+For people building agents:
+
+- **TypeScript bundles.** A bundle's commands, tools and event handlers can
+  be written in TypeScript with `@motet/sdk`; `npm create motet-bundle`
+  scaffolds one. TypeScript is for `tools` bundles; agents and workflows
+  stay YAML.
+- **Agents in your own app.** `@motet/client` and `@motet/react` (Apache
+  2.0) stream a chat into your own pages. Your app keeps its sign-in: an
+  admin adds it to the organization as an identity provider, and each of
+  your users has their own conversations, memory, files and accounts.
+- **Workspaces.** Code an agent runs has a computer of its own, apart from
+  the platform's data and credentials: files that stay between calls,
+  long-running processes, and a preview address for a server it started. A
+  person can keep one and attach it to several conversations.
+- **Skills from elsewhere.** `motet bundle init --type skills --from` turns
+  Agent Skills folders in a git repository, a zip or a folder into a bundle.
+- **Events and webhooks.** `@motet.on` runs a bundle's function when an
+  event happens, and GitHub, Stripe or any signed webhook can be the source.
+- **Conversation search.** An agent or a bundle finds what was said in the
+  person's own past conversations, by meaning and by keyword.
+
+For people using agents:
+
+- **The Lockbox.** Each person's sign-ins and tokens, and the
+  organization's, in one place that says what may use each one. No route
+  returns a stored value.
+- **Your own machine as a device.** `motet-device` lets a person's agents
+  use the folders, programs and clipboard they chose to share, with each
+  program in an OS sandbox.
+
+For an organization's admins, in Manage and from the command line:
+
+- **People and projects.** Invite people by email, give them roles, and
+  split work into projects that keep their data apart. One sign-in serves
+  every organization a person belongs to.
+- **Tool policy and approvals.** Allow a tool, deny it, or hold it for a
+  person's yes, per project and per agent.
+- **MCP servers without code.** Add one from the gallery, a URL, an image or
+  a package, review every tool it offers, and turn on the ones you want.
+- **Your own model keys, and budgets.** Use your organization's provider
+  keys, see cost by person, and set daily and monthly limits.
+- **Privacy and oversight.** Admins open a person's private data only inside
+  a case or with a reason, and each read is recorded; an organization can
+  turn that access off. An optional action record keeps what agents did for
+  the reviewers you assign.
+
+### Added
+- Conversation history fitted to each model: a turn's token estimate is
+  calibrated against the provider's reported prompt tokens for the same
+  model; inside a turn, the prompt is held under 80% of the model's context
+  window or its first price step by clearing the turn's older tool outputs
+  to stubs that name their stored artifact (`core.artifact_read`), then
+  cutting past turns; a provider's "prompt is too long" refusal
+  (`provider_prompt_too_long`) is retried once with the prompt fitted to
+  the window it named. The organization's history size and ceiling are
+  memory-policy fields (`history_tokens`, `history_tokens_max`), set in
+  Manage › Cost › Budgets, where a project, an agent, or an agent in one
+  project can be given its own. Every hosted tool-use model records its context
+  window; a local model's is its `n_ctx`. A cleared output with no stored
+  copy is saved as it is cleared; a sensitive tool's output is cleared only
+  when the provider refuses the prompt. A stub says several stored outputs
+  can be read in one step, and the first time a turn's outputs are cleared
+  the agent is told once how many are already cleared, to note what it
+  needs from each new result as it arrives, and to read back a cleared
+  output the task needs before its final answer.
+- Long-prompt price steps for gpt-5.4, gpt-5.5, the gpt-5.6 and gpt-6
+  families (above 272K), Grok 4.5 and 4.6 (from 200K) and Gemini 3.1 Pro
+  (above 200K).
+- Platform alerts by email: the `alerts` service on a hosted stack's main
+  host mails the operator's fixed list (`MOTET_ALERT_EMAILS`) when an alarm
+  counter rises, the `/health` platform line is not ok or has fewer members
+  live than run, or the platform Valkey does not answer; each OVH host's
+  check mails the same list its problems (`motet-alert`). One message when a
+  condition opens, a reminder every 6 hours, one when it clears. A periodic
+  job's pass over its interval or its lock is now an alarm
+  (`platform_job_over_interval`, `platform_job_over_lock`).
+- The local Compose stack enforces user grants (`MOTET_USER_GRANT_MODE`
+  defaults to `enforce` on the API, the platform worker and the scheduler;
+  set it in `.env` for another mode). A Docker seat is started with its
+  tenant's mode and the grant public keys, and a stopped seat whose mode or
+  keys changed is minted again instead of started.
+- Media seats: video derivation (`core.derive_video_visuals`,
+  `core.derive_video_transcript`) runs on a tenant's media seat, built from
+  the new `media` image (the worker image plus ffmpeg, and Whisper with
+  `MOTET_MEDIA_INSTALL_WHISPER=1`), woken on demand and released with the
+  tenant. A tenant runs `media_seats` of them (default 1, capped by
+  `MOTET_MAX_MEDIA_SEATS_PER_TENANT`), each running `MOTET_MEDIA_SEAT_JOBS`
+  (2) jobs at once. Locally the `media-1` Compose service.
+- `python3.14` is the Python bundle runtime, and the default for a bundle
+  that names none. A runtime supplies the interpreter only (the platform's
+  CPython at `/opt/python/3.14`, on the interpreter-only
+  `bundle-base:py3.14-<tag>`); a Python bundle's image carries the SDK of
+  the release that built it (packed from that release, never fetched from a
+  package index), the SDK's dependencies and the bundle's own requirements
+  in `/opt/bundle`, resolved together with hashes, wheels only, audited, with
+  an SBOM. The bundle process runs isolated to those packages, so nothing
+  the seat's runtime has installed can be imported. A bundle declares only
+  what it imports beyond the SDK; a `motet-sdk` line is a range the
+  release's SDK must satisfy. A publisher's bundles with the same
+  requirement set share one image and packages disk. `worker_build` records
+  the image's `runtime`, `sdk` and `python`.
+- Every installed hosted bundle is checked on the deployed `bundle-base`
+  before a Firecracker host's goldens are cut, the way a seat on the new
+  goldens would load it (its files, the new SDK and base packages, its own
+  packages after them). A bundle the new SDK would break stops the cut and
+  is named with who runs it and the error.
+- Request traces (`MOTET_TRACE_ENABLED`) are pruned: a trace older than
+  `MOTET_TRACE_RETENTION_HOURS` (24) is removed, and beyond
+  `MOTET_TRACE_MAX_TRACES` (5000) the oldest go first.
+- A platform admin's change in another tenant (a successful write over
+  the API that names it) is an `api.platform_action` row on that tenant's
+  audit record, shown in Manage's Audit page tagged "platform".
+- Hosted bundles (`MOTET_BUNDLE_HOSTING_ENABLED`): a bundle whose
+  `config/exec.yaml` declares `worker_requirements_path` gets a worker
+  image built at publish on `worker-base`, with hash-pinned, wheels-only
+  resolution against the runtime, a pip-audit gate on fixable HIGH and
+  CRITICAL findings and a CycloneDX SBOM. Its commands and tool calls
+  route only to its bundle workers (`bundle:<id>`), which take nothing
+  else.
+- `worker-base`: the slim worker image (the `base` dependency group,
+  342 MB) that bundle worker images build on. Its build runs an offline
+  boot check (seat preload, stack warm-up, a bundle load), and a unit test
+  runs the same check with every package outside `base` blocked.
+- Tenant compute domains: each provisioned tenant has its own workers,
+  discovery catalog and request budget, and a tenant's
+  commands route only to its own workers.
+- Firecracker seat hosts: a lifecycle backend and host agent that wake
+  worker, MCP server and workspace seats from snapshots in
+  seconds, bake guest images from the MCP catalog, publish runtime disks
+  through S3, and hibernate idle tenants.
+- Docker seats for local tenants: the platform mints, parks, wakes and
+  reaps a tenant's seat containers, so a local tenant needs
+  no compose edit.
+- Vault leases: seats read credentials through `POST /api/v1/vault/resolve`
+  with a per-seat lease instead of holding the vault master key, and a
+  lease gets only its own tenant's encryption key (plus the shared
+  `discovery-tenant` one).
+- `motet-valkey-gateway`: the per-host proxy through which seats reach
+  Valkey, authenticated by the seat's lease, with a rule table per role
+  and `off` / `log` / `enforce` modes. It stamps every command a seat
+  dispatches with the seat's tenant, and the receiving worker runs a
+  stamped command only under that tenant. The local stack runs it in
+  `log` mode.
+- Per-tenant routing rosters published by the platform worker; a seat
+  never reads the fleet roster.
+- Firecracker seats reach Valkey through the Valkey gateway as themselves
+  (`MOTET_FC_GUEST_REDIS_GATEWAY_URL`; the Lima lab by default, EC2 with
+  `MOTET_SEAT_REDIS_GATEWAY=1` and a `motet-valkey-gateway` unit), and
+  their egress policy allows the gateway instead of Valkey.
+- A key-family inventory for the Valkey gateway, checked against the rule
+  table in the unit suite and through an `enforce`-mode gateway in the
+  Docker test stack, and `python -m motet.core.valkey_gateway.inventory`
+  to list live keys no family covers.
+- A person's machine as a device: `motet-device` runs there and dials the
+  stack's device relay over TLS (TCP 6393) with its own token. It answers
+  only for the folders, commands and clipboard the person turned on, and
+  holds no organization credential.
+- User grants (`MOTET_USER_GRANT_MODE`, default `enforce`): with grants on, a
+  user's root command gets a 15-minute Ed25519 grant naming the tenant,
+  principal and root command; it rides in the encrypted command payload,
+  children for the same user inherit it, and it is re-minted before it
+  expires. The signing key is a platform vault row no seat or device can
+  resolve. Workers, seats and the vault's resolve check the grant (`log`
+  counts failures, `enforce` refuses); seats renew through
+  `POST /api/v1/grants/exchange`; admins can disable a principal or revoke
+  a grant (`/api/v1/grants`). The mode can be set per tenant
+  (`motet-cli tenants provision --user-grant-mode`), so enforcement rolls
+  out tenant by tenant.
+- Seat hosts are observed every 3 s (`MOTET_SEAT_OBSERVE_SECONDS`): a seat
+  that dies without retiring leaves routing, and its tenant's roster,
+  within seconds.
+- Manage filters its inventory lists by the header tenant selector.
+- Chat Explorer says how much history the last reply's model was sent,
+  beside the reply's cost ("History 24k tokens · 98% cached"). The line
+  names the history size only when the history is within a fifth of it or
+  the earliest turns were left out; the hover gives what was sent, the
+  size and what set it.
+
+### Changed
+- Cantina Consulting, Inc. is named as Motet's licensor: in the copyright notice of
+  every license file, the commercial and evaluation terms, and the
+  documentation's license line. The license terms are the same.
+- An agent turn takes up to 100 tool rounds when its agent sets no
+  `max_iterations` (it was 20). The turn's cost, prompt-token and tool-time
+  limits and the stall check stop a long turn; the round count is a backstop.
+- A `core.spawn_agents` child has the default agent's limits (100 rounds, the
+  turn cost and prompt-token limits, no tool-time limit) in place of 10 rounds,
+  $0.20, 80,000 prompt tokens and 60 seconds of tool time, so a child can carry
+  out a coding task. Its brief no longer claims an 8-tool-call limit.
+- A tool result is cut once, by the agent loop, on a line boundary, with a
+  marker naming what was cut and where to read on; the registry's context
+  manager no longer trims results. A result whose JSON is longer than
+  `MOTET_TOOL_RESULT_INLINE_MAX_CHARS` (262,144) crosses the command queue
+  as a view of its head and tail, with the view's lengths and its artifact's
+  id beside it on the response (`result_view`), never inside the tool's own
+  output; `motet.tools.execute` reads the artifact and returns the whole
+  result (an error when the tool's result was not stored). An error result is
+  stored and bounded like any other, and a result whose store failed crosses
+  whole up to the store's size limit. `core.artifact_read` reads a stored
+  tool result at the offsets the marker names, and reads any other tool
+  artifact as the file it is.
+- `core.http_get` returns an HTML page as its readable text (headings,
+  lists, absolute links, tables; `format: raw` keeps the markup), names a
+  body that is not text (an Office file and an archive among them) instead
+  of decoding it, opens the text with `HTTP <status>` outside 200-299, and
+  reads at most `MOTET_HTTP_GET_MAX_BYTES` (5,000,000) of a body, saying
+  where it stopped. It follows redirects, up to five a call inside the
+  call's timeout: each address is checked against the domain lists, a
+  redirect to another host is followed only when that host resolves to
+  public addresses, and `url` names the address the body came from. A
+  redirect that is not followed comes back as the redirect, its `Location:`
+  line saying why.
+- `core.http_get`, `core.http_post` and `core.http_get_browser` fetch
+  public addresses only: an address that resolves to a private, loopback
+  or link-local address is refused before anything is sent, and
+  `core.http_get` and `core.http_post` connect to the addresses that were
+  checked. `core.http_get_browser` holds every request its page makes to
+  the same rule (a redirect, an image, a script's fetch, a WebSocket) and
+  reports `blocked_requests` and `blocked_navigation`. A stack whose agents
+  fetch its own services sets `MOTET_HTTP_TOOL_ALLOW_PRIVATE=true`.
+- `core.agents_list`, `core.workflows_list` and
+  `core.scheduled_commands_list` return `next_offset` when another page
+  follows; an agents or workflows page stops before the result would be
+  clipped.
+- The default agent, the subagent and `core.agentic_loop` list up to 12
+  tools directly (`max_tools`), up from 8 and 10.
+- `core.http_post` reads at most 1,000,000 bytes of a response body, shows
+  the first 5,000 characters, and sets `truncated` when either left part of
+  the body out.
+- `core.http_get_browser` returns a page's whole extract (up to 5,000,000
+  characters, a memory bound) in place of its first 80,000 characters; the
+  agent loop shows its start and where to read on.
+- A turn's prompt-token rail (`MOTET_AGENT_MAX_PROMPT_TOKENS`, prompt
+  tokens not read from the provider's cache) defaults to 500,000, up from
+  200,000: a long tool-heavy turn that clears older outputs writes the
+  cache again and stopped short of its work. The $0.75 dollar rail still
+  applies.
+- The stack's mail settings are `MOTET_SMTP_*` (were `MOTET_KEYCLOAK_SMTP_*`):
+  Keycloak's invitations and the alerts share them. Rename them in an env's
+  file and in a running stack's `.env`.
+- The CLI command is `motet`. `motet-cli` stays installed as the same command (in `motet-sdk` and `@motet/cli` too), so scripts that call it keep working; help, version output, error text and the docs say `motet`.
+- The device tools name the person's device. `core.host_exec` is
+  `core.device_shell` and takes a shell command string (`command`, run with
+  `bash -c`, not a login shell) in place of `argv`; `core.file_*` is
+  `core.device_file_*`, and the clipboard and process tools are
+  `core.device_clipboard_read`, `core.device_clipboard_write` and
+  `core.device_process_control`. The `device_v1` link is interface version
+  2: the broker refuses a device on another version with the cause, so
+  every device updates `motet-device`. A bundle that calls the old names or
+  passes `argv` breaks until it is updated; app-builder 0.4.0 is.
+  The device and the workspace seat run commands through one runner,
+  `motet_sdk.process.runner.run_call`: a background child that keeps a
+  command's output no longer holds the call open until its timeout.
+- Every exec call runs in a workspace, on Firecracker and Docker alike.
+  `core.worker_exec` is `core.code_shell`: a shell command (`bash -lc`)
+  in the conversation's workspace on the built-in `code` stack, or a
+  fresh workspace for one call (`workspace: fresh`, the default with no
+  conversation), with `input_artifacts` and `output_paths`.
+  `core.workspace_shell_exec` is `core.skill_shell` (`workspace: skill |
+  fresh`), and a skill's commands run from its folder,
+  `/scratch/skills/<name>`. A call that names a kept workspace with no
+  conversation is refused with the cause. Skill runners run in a fresh
+  workspace (`lifetime: ephemeral`) or the skill's (`workspace`), so the
+  `skills-demo` runner works on Firecracker. The workspace key drops the
+  image stack; Manage's page is Workspaces.
+- Routing is by component: every command belongs to one
+  (`runtime`, `core`, `core.media`, `core.device`, `platform`, `mcp`,
+  `bundle:<id>`; `motet/core/workers/components.py`), a worker row says
+  which components it serves and which its image implements
+  (`/etc/motet/image-target`), and the router sends unpinned work to a
+  worker that serves the command's component and pinned work to one that
+  implements it. A routing failure wakes the seat that serves the
+  component (Core, media or bundle seat). A worker refuses a command
+  whose component its image does not implement. Manage's Seats page
+  shows each worker's kind and the components it serves.
+- Staff sign in to the `operator` organization, the only one where
+  `motet-admin` makes a principal a platform admin; the role is ignored
+  everywhere else, `platform` included. `platform` holds the platform's
+  own work and no people: the Keycloak bootstrap removes any member it
+  finds there, no seat is reserved or leased for it, and its chat turns
+  and schedules are refused. The migrator seeds `operator` with `platform`,
+  and the platform worker gives it a ready compute domain with user grants
+  enforced. The admin agent runs on `operator`'s seat; its `motet_admin.*`
+  tools ask the platform with `core.admin_read`, answered only for
+  `operator` on a signed grant that carries `motet-admin`, and the
+  schedule and cost summaries take an optional `tenant_id`. The API key
+  (`X-API-Key`) acts as `api_key` in `operator`. A platform admin's seat
+  and tenant lifecycle calls run as `platform`, naming the admin.
+- The embedding topology is a setting: `MOTET_EMBEDDING_TOPOLOGY` is
+  `sibling` (default) or `in_process`.
+- There is no MCP manager process. Each MCP server instance runs in a seat
+  of its own, and the worker that calls it starts it and talks to it over
+  Valkey streams, so several workers share one instance.
+- A deploy is expand, ship, roll, contract. Platform migrations after
+  0025 go on an `expand` or a `contract` Alembic branch
+  (`motet.core.audit.migrate --phase expand|contract|all`), and a
+  stored-data migration names its `phase`. `deploy-app` runs the expand
+  phase; seats running the previous build are replaced by the platform's
+  roll (`imf.seats.roll`: workers surge then drain, bundle seats drain and
+  wake again, no work in flight cut); the contract phase,
+  which removes what the previous build read, runs once the roll is done.
+  Hosts report running seats on an older build (`bake_stale` on a
+  Firecracker `/shelf` seat, `stale_seat_ids` in every observation).
+- Conversation surfaces are each organization's. `/api/v1/surfaces`
+  lists the caller's organization's catalog (`tenant_id` names another,
+  with the platform role): the built-ins, the surfaces its admin
+  (`tenant-admin`) creates, edits and deletes, and those its installed
+  bundles declare, named `<bundle>.<id>` (`cursor.cursor_ide`) and set
+  with each version, removed on uninstall. An agent's surface override
+  (`PUT /api/v1/agents/{id}/surfaces`) is the organization's admin's and
+  applies in that organization only. Chat and the conversations list
+  refuse a surface outside the caller's organization's catalog. Surfaces
+  and overrides are kept in Postgres (`catalog.surfaces`,
+  `catalog.surface_overrides`) with each change audited; stored-data
+  migration `0007_global_surfaces_dropped` deletes the former shared
+  keys, and a bundle's surfaces return on its next publish or propagate.
+  Manage's Surfaces and Agents pages and `motet-cli surfaces
+  --tenant-id` follow the selected organization.
+- Settings read their `MOTET_` names only. The platform's provider keys
+  are `MOTET_OPENAI_API_KEY`, `MOTET_ANTHROPIC_API_KEY`,
+  `MOTET_GEMINI_API_KEY`, `MOTET_XAI_API_KEY`, `MOTET_META_API_KEY`,
+  `MOTET_MOONSHOT_API_KEY` and `MOTET_DEEPSEEK_API_KEY`; `OPENAI_API_KEY`,
+  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `MODEL_API_KEY` and the other vendor
+  names are no longer read, so a host's own key never becomes the
+  platform's. The turn gate flag is `MOTET_TURN_GATE_SKIP_SIMPLE` only.
+  The Compose files and deploy templates use the `MOTET_` names; an
+  existing `.env` must rename its keys.
+- The unit inside a tenant is a **project**: `motet_id` is `project_id`
+  everywhere (`motet.project_id`, Pydantic fields, query and body
+  parameters, logs). The bundle state, artifact RAG, vault credential and
+  MCP `visibility` / `credential_scope` scope named for it is `project`
+  (bundle state's default). HTTP sends `X-Project-Id`; the catalog routes
+  are `/api/v1/tenants/{id}/projects`, the CLI `motet-cli tenants
+  projects` and `motet-cli service-account --project`; the server default
+  is `MOTET_PROJECT_ID` and the token claims `MOTET_JWT_PROJECT_CLAIMS`
+  (`project_id,project`). The catalog table is `catalog.projects`
+  (migration 0019; `catalog.motets` is dropped without copying). Data
+  stored under the old names is not read.
+- A request that acts inside a project works in one: `X-Project-Id`,
+  else its token's project claim, else `default`, chosen after its
+  credentials are checked (missing or bad credentials stay 401). The
+  project must be active in the caller's tenant, else 404
+  `project_not_found`; a service account works only in its stored
+  project. Routes that act on the tenant or the platform (sign-in,
+  identity, the tenant catalog, seats and other compute, bundle secrets,
+  skills, surfaces, event handlers, webhooks, provider keys, models, cost,
+  audit, logs, grants) read no project. Every tenant has the project `default`,
+  created with the tenant and never deleted. Manage list filters with no
+  project named cover every project of the organization. `motet-cli`
+  sends `X-Project-Id` with any credential when `MOTET_PROJECT_ID` is set.
+- Admin roles: `motet-admin` is the platform role and applies only to a
+  principal of the `operator` tenant; `tenant-admin` administers the
+  holder's own tenant on every tenant-admin page (packages, vault, budgets,
+  provider keys, bundle secrets, user grants and service accounts, beside
+  audit, logs, event handlers and webhooks). A role that has no effect where
+  it is held is dropped at sign-in and reported by `/api/v1/identity/me`
+  (`ignored_roles`), Manage and `motet-cli auth status`. Manage gates pages
+  on `is_platform_admin` / `is_tenant_admin` from `/api/v1/identity/me`.
+- A person in several organizations signs in once, and each request names
+  the one it acts in (`X-Motet-Organization`); without it the request is
+  refused (`organization_required`), never given a default.
+- Valkey GLIDE is opt-in and in no image (about 54 MB off the
+  API, scheduler and worker images). `MOTET_VALKEY_CLIENT=glide` without
+  the `glide` dependency group now fails at startup instead of silently
+  running on redis-py.
+- The API, scheduler, migrator and vault-init images drop leftover
+  browser settings, C compilers and packages they never import (the API's
+  document readers; the scheduler's Pillow and boto3) and install
+  wheels only: API 1.38 GB to 764 MB, scheduler 993 MB to 433 MB, migrator
+  941 MB to 420 MB, vault-init 828 MB to 343 MB.
+- Every worker type builds from one chain, `docker/images/worker/Dockerfile`:
+  `worker-base` → core → `platform` and `worker` → `media`, as
+  build targets. Each layer adds only its own packages from the lock, and
+  the platform and standard workers share their base and core layers.
+  The LLM SDKs and mcp are only in the standard worker (and `media` above
+  it); the platform worker no longer carries them.
+  The Valkey gateway runs from `worker-base` (342 MB) on every host and
+  locally, instead of the platform or standard worker image.
+- Every Motet image installs its Python packages from `uv.lock`: one
+  dependency group per image, exported to hash-pinned
+  `docker/locked/<group>.txt` and installed without resolution. Local and
+  CI environments use `uv sync`.
+- Schedules are stored under their tenant (`{tenant}:schedules:*`).
+  A one-time schedule completes after its run.
+- Search indexes (artifacts, memory, discovery catalog) are created by
+  the platform, never at worker boot; a tenant's memories use only its
+  own index.
+- Seats ask the platform worker for wakes, MCP server seats and workspace
+  seats under their own tenant, and the platform sends each seat its
+  bundle reloads under that seat's tenant.
+- A dispatch without a tenant is rejected at the invoker, and every task
+  key (cancel control, waiters, live tasks, the task response stream,
+  the workflow-runs-by-task index) is built under a tenant; a caller
+  without one gets an error instead of an unprefixed key.
+- The workflow builder refuses to register without the caller's principal
+  and tenant, and refuses to replace, unregister or export a `user.*`
+  workflow that carries no owner metadata.
+- Manage and Chat Explorer share one sign-in per browser.
+- Firecracker hosts default to vault lease mode
+  (`MOTET_FC_GUEST_VAULT_MODE=lease`): a seat reads the vault with its
+  lease through `MOTET_FC_GUEST_VAULT_RESOLVE_URL` and never holds the
+  master key. `master_key` mode is opt-in, and the control plane treats a
+  host that does not report a mode as a lease host.
+- `taskiq-redis` is pinned below 1.3.
+- Postgres runs with pgvector: the `pgvector/pgvector` images on the local
+  (Postgres 15) and test (Postgres 16) stacks, and the hosts' Postgres
+  image installs it. The change log's vectors (`records.kv.embedding`) are
+  pgvector vectors, and the searches over shelved conversations rank in
+  Postgres by cosine distance. A local stack's Postgres container is
+  recreated on the next `up`.
+- A `file://` bundle repo is cloned at the requested ref like any other
+  remote, not read from its working tree.
+- Browser sign-in stores tokens only under an app's storage prefix
+  (`motet_*` for Manage and Chat Explorer); a sign-in for any other page
+  stores none.
+- `motet` and `motet-cli` run `motet_sdk.cli:main`.
+
+### Removed
+- The tool context manager (`ContextManager`, `ContextRequirement`) and the
+  `contextualize_observation` and `context_requirement` arguments of
+  `ToolRegistry.register`.
+- The `python3.11` bundle runtime, and with it the `bundle-base` image (the
+  base dependencies and the SDK a bundle process ran on): no image is built,
+  published or pulled at `bundle-base:<tag>`, which now names only the
+  registry and tag each runtime's base is found beside. A hosted bundle that
+  declares no requirements is built like any other (the SDK alone) instead
+  of being pinned to the base. A bundle published on `python3.11` must be
+  published again.
+- `core.worker_exec` (`argv`, `bundle_id`, `workspace_mode`,
+  `workspace_image_stack`) and `core.workspace_shell_exec` (`lifetime`,
+  `image_stack`), with no aliases; `MOTET_WORKSPACE_ENABLED`,
+  `MOTET_WORKER_EXEC_DEFAULT_CWD_ROOT` and
+  `MOTET_WORKER_EXEC_REUSE_ALLOWLIST_AS_CWD`; the loop's bundle-path
+  rewriting of exec arguments.
+- `WorkerCapability` (runtime and SDK), `required_capabilities` and
+  `capability_inference` on commands and tools, `capabilities_used` in
+  command metadata (now `component`), bundle targeting `worker_tags`,
+  `MOTET_WORKER_MEDIA_PROCESSING`, `MOTET_EDGE_ALLOW_PLATFORM_LIFECYCLE`,
+  and `MOTET_EMBEDDING_TOPOLOGY=auto`. ffmpeg and Whisper leave the worker
+  image. The test echo commands leave the production registry; a test
+  stack loads them through `MOTET_TEST_COMMAND_MODULES`.
+- `core.cost_report`. Admin cost reads are `motet_admin.get_cost_summary`
+  and the cost API.
+- Bundle code no longer runs in a standard worker's process. Every bundle
+  with commands or tools runs in its own bundle process on its bundle
+  seat, whoever publishes it; other workers register its commands and
+  tools as proxies from the descriptors its describe stored at publish.
+  The SDK runtime bridge goes with it. Only the platform publishes a
+  bundle without code.
+- `on_loop` on `@motet.command` / `@motet.tool`, and
+  `motet_sdk.run_on_loop_check`: a bundle's calls run on its bundle
+  process's threads. Work that needs loop scheduling is a core command.
+- Workers no longer publish a bundle's discovery entries: the deploy
+  writes them from the version's catalog for every installing owner, and
+  `core.propagate_bundle` writes any that are missing.
+- The per-tenant hosted set (`{tenant}:bundle_registry:hosted` and its
+  `catalog.bundle_names` rows; migration 0024 deletes them). A bundle
+  command, tool call or handler batch goes to its bundle seat by name,
+  and an install's catalog says whether it has code.
+- `command_capabilities`, `command_descriptions` and `command_schemas` in
+  a bundle's catalog. `GET /api/v1/commands` reads a bundle command's
+  description and schema from its describe descriptor, and the catalog's
+  `commands`, `tools` and `handlers` are the describe's at publish.
+- `motet-cli bundle check --platform-bundle` no longer imports the bundle
+  in the local interpreter: a bundle without code has nothing to describe.
+- `required_capabilities`, `capability_inference` and `preferred_pool_type`
+  on a bundle's `@motet.command`. A bundle's commands run on its own seat;
+  bundle lint, `motet-cli bundle lint` and publish refuse the keywords, and
+  describe output and descriptors carry no capabilities. Bundle code
+  reaches a capability through the core tool that has it, e.g.
+  `motet.tools.execute("core.device_shell", ...)`.
+- The `admin`, `operator` and `motet_admin` roles grant nothing and are
+  refused on service accounts; `budget_admin` is folded into
+  `tenant-admin`; the `ops_dashboard` principal id is no longer special.
+- `MOTET_TENANT_GLOBAL_IDS` and the `tenant_scope=global` claim: only a
+  platform admin acts across tenants, and a `tenant_scope` claim in a token
+  is ignored.
+- The root `requirements.txt`, the per-image requirements lists, and the
+  unused `langchain`, `langchain-community`, `weaviate-client` and
+  `pinecone-client` runtime dependencies.
+- WireGuard and edge workers: a device is no longer a worker on the
+  stack's network. The WireGuard server, device peers and keys, the edge
+  access modes, the `MOTET_WIREGUARD_*` and `MOTET_WG_*` settings, UDP
+  51820 and the edge compose files are gone; a machine connects with
+  `motet-device`.
+- The catch-all catalog tenant; operator identity is the `platform`
+  tenant, and `motet-global` is no longer an alias for it.
+- The `default` and `default-tenant` fallbacks: seats are refused those
+  encryption keys.
+- Every read of an older data layout: `imf:`-prefixed and unprefixed
+  keys, older vault key names, historical encryption bindings, the
+  shared memory vector index, token-named service-account records,
+  unsealed refresh tokens, untenanted schedules. Data from 0.2.x is not
+  carried over.
+- Old names: `MOTET_WORKER_LIFECYCLE_WORKER_ID` (use
+  `MOTET_PLATFORM_WORKER_ID`), `MOTET_GPU_ENABLED` (use
+  `MOTET_LOCAL_INFERENCE_ENABLED`), `MOTET_INTENT_SKIP_REASONING_FOR_SIMPLE`
+  (use `MOTET_TURN_GATE_SKIP_SIMPLE`), `MOTET_EDGE_AUTH_TOKEN` for the vault
+  client (use `MOTET_VAULT_AUTH_TOKEN`), `MOTET_FC_MAC_HOST` (use
+  `MOTET_FC_COMPOSE_HOST`), `MOTET_MCP_SERVERS_JSON`.
+- Compatibility aliases: the chat request's `persona`, the refresh
+  response's `token`, the OAuth status `server_id`, `cloud_edge_*` device
+  worker ids, `tasks list`, old edge compose file names and `device logs`
+  service names, the MCP transport names `subprocess` / `streamable_http`,
+  `mcp/mcp.yaml` and the `servers:` map in bundles, surface `surface_id` /
+  `name`, agent `explicit_tools`, workflow steps without `command_type`
+  and the step `id` alias in the builder.
+- MCP pool settings (`auto_scaling`, `min_instances`, `max_instances`,
+  `instances > 1`) are errors.
+- Firecracker shelves read only versioned entries whose record carries
+  every field; hosts adopt only seats that recorded their provenance.
+- `@distributed_command`: `@motet.command` is the one command decorator.
+- The `motet.cli`, `motet.core.services` and `motet.services` re-export
+  packages, and the package-level re-exports of `motet`, `motet.core`,
+  `motet.core.orchestration`, `motet.core.distributed` and
+  `motet.core.models.local`: import each name from its defining module.
+- `GET /api/v1/oauth/providers`, `DELETE /api/v1/debug/tasks/{task_id}`
+  and `GET /api/v1/bundles/{bundle_id}/credentials`.
+- `MOTET_OPENAI_API_MODE` and the `gpt-4o-mini-chat` and
+  `gpt-4.1-mini-chat` aliases (a request or profile can still choose the
+  `chat_completions` adapter); the `claude-sonnet-4-20250514` and
+  `claude-opus-4-20250514` specs; `fallback_adapters` on model specs and
+  in `GET /api/v1/models`; `api_mode` in model usage (migration 0021).
+- Settings nothing read: `MOTET_PGVECTOR_DSN`, `vector_backend` and 33
+  other `Config` fields, and environment variables set in compose and
+  deployer templates that nothing read.
+- `operations/` (Prometheus, Grafana and pgAdmin config no stack ran),
+  the `Makefile`, `sql/init.sql`, the HAProxy config, the
+  `external/web-search-mcp` submodule, and one-shot and proof-of-concept
+  scripts.
+
+### Fixed
+- `motet auth login --device` signs in on a stack whose Keycloak client
+  requires PKCE, the shipped realm's among them. `POST /api/v1/auth/device`
+  requires `code_challenge` and `POST /api/v1/auth/device/token` requires
+  `code_verifier`; the secret stays in the CLI.
+- `core.http_get_browser` no longer waits 30 seconds on a page that has no
+  `<meta name="description">` tag: the tag is read from the page as it
+  loaded, not waited for.
+- A turn's pinned tools are never cut by `max_tools`: a code turn pins
+  seven tools beside the four permanent ones, and with a limit of 8 the
+  default agent lost three of them (file write, text edit and the
+  workspace listing). The limit now bounds only the names carried over
+  from earlier turns.
+- A tool result carried as a view keeps its `meta` (a fan-out's child
+  conversation cards and fetched-page keys), `media` and `staged_media`, up to a
+  quarter of the view; a long `core.spawn_agents` fan-in kept its write-ups'
+  start and end but lost its child cards.
+- A long tool result can be read to its end: `core.http_get` of a page over
+  about 48,000 characters reached the model as status and headers only, and
+  the stored copy lacked the body too. The whole result is now stored before
+  anything is cut, the loop's clip is the only cut, and its marker names the
+  characters cut and the `core.artifact_read` call (artifact id and
+  `offset_chars`) that reads on from the next one.
+- Catalog prices: gpt-5.4's output is $15 per million tokens, gpt-5.6 Terra
+  $2 / $12 and gpt-5.6 Luna $0.20 / $1.20.
+- A hosted bundle can store an artifact on an S3-backed stack.
+  `motet.artifact_store.put(...)` from a bundle command failed with
+  "obstore is required for the S3 artifact transport": bundle seats run
+  `worker-base`, whose `base` dependency group did not carry obstore.
+  obstore is in `base` now, so every worker image has it.
+- A seat wake whose version is in the bucket no longer ranks every other
+  host (a `/shelf` read each) before it starts on the version's own host;
+  the other hosts are ranked only when that host passes the start on. A
+  30-tenant wake burst made about 60 shelf reads that the host agents
+  answer one at a time.
+- A seat start reads its host's vault mode from the host observation
+  (`lease` until one reports it) instead of the host's `/shelf`; a burst
+  whose starts found the 60 s cache lapsed sent one `/shelf` read per start.
+- The seat roll after a deploy waits for each host to finish its re-bake.
+  A host lists the goldens not yet cut from its new disks (`stale_goldens`
+  on `/shelf`); its seats roll once the list is empty, and a host that does
+  not report it waits too. The roll used to drain seats while
+  `enable-firecracker` was still re-baking, against an agent about to
+  restart, and failed a worker surge and a bundle-seat hibernate.
+- A bundle seat its host runs but routing skips (a drain that failed part
+  way) is drained and started again by the next ensure instead of waited
+  on for 90 s under its lock; a call for the bundle no longer stalls and
+  the roll no longer gives up on the seat's lock.
+- Deploy steps no longer read a failure as progress. A data migration's
+  retry hint names the phase it ran (a bare `apply` would have run the
+  contract migrations before the seat roll); the roll wait fails at once
+  when its status cannot be read; the check of installed bundles before new
+  goldens fails when the platform is not running or an install's package
+  record is missing, and shows the import error; an unknown deploy phase is
+  refused instead of running nothing.
+- A seat's finishing wait that fails still stops it listening, so the seat
+  is snapshotted rather than killed; the seat roll reports a failed release
+  or a replacement without its id instead of guessing success; a malformed
+  MCP server command is refused as malformed, and an HTTP service with no
+  command fails at its owner.
+- A command refused before it runs (its user grant under `enforce`, a seat
+  request the platform does not serve) answers its caller at once with the
+  refusal (`UserGrantRefused`, `SeatRequestRefused`), not "hard-killed or lost
+  before wait outcome was stored" once the transport ends.
+- A tenant's hosted bundle seats wake in parallel: a tool batch that names
+  tools from several parked bundles waits for one seat start, not one per
+  bundle, and a bundle seat's wake no longer waits for the tenant's release
+  to finish. A release leaves a bundle seat that is being woken running.
+- Releasing a tenant while its worker runs a command no longer holds that
+  command for the whole drain timeout (60 s) and then fails it. The
+  children the command sends (a model call, a memory write) came back to
+  no worker and asked for a wake that waited on the release. A leaving
+  Firecracker worker now takes what its own commands send and keeps
+  reading its stream until nothing runs in it, so the release finishes as
+  soon as the work does.
+- A bundle that declares surfaces (`config/surfaces.yaml`, such as
+  `cursor`) loads on worker seats: the platform registers its surfaces at
+  publish, hot deploy and propagate, and a worker no longer tries to write
+  the shared catalog, which the Valkey gateway refuses to a seat.
+- An MCP call to a service that needs a credential (GitHub, Google
+  Workspace, Zoom) fails at once with the reason when the credential is
+  refused or not connected ("GitHub is not connected for this user: connect
+  it, then call again"), instead of starting the server without it and
+  waiting out the 30 s timeout.
+- `@motet.command(streaming_enabled=True, stream_key=...)` in a bundle sets
+  the command's stream again: describe reports both, the catalog keeps
+  them, and the command a caller builds writes to that stream (the caller's
+  `data.stream_key` still wins). The declared key had been ignored for
+  every bundle running in its own bundle process.
+- A stream a command names (a declared `stream_key`, `auto`, or a
+  per-event `stream_key`) is written under the command's tenant
+  (`{tenant}:{key}`). An unprefixed stream was refused by the Valkey
+  gateway on any seat.
+- Any tenant member could create a service account with any roles,
+  `admin` included, and so mint a token that reached every tenant. Service
+  accounts are now managed by the tenant's admin (roles it holds) or a
+  platform admin.
+- A member of the `platform` tenant with no role could create, disable and
+  delete tenants (the catalog gate accepted the global-scope claim), and a
+  principal holding `admin` in any tenant could read and delete any
+  tenant's artifacts, memories and spend by naming the tenant.
+- .odt and .rtf attachments came back as empty text and .pptx fell back
+  to a raw XML read: the worker and API images now carry odfpy, striprtf
+  and python-pptx.
+- Deleting a platform vault credential removed it (it deleted a
+  `None:`-prefixed key and reported success).
+- The transcript sequence counter no longer expires 30 days after a
+  conversation's first turn (which restarted numbering at 1).
+- Clearing memory vectors by type or tag reaches the tenant's documents.
+
 ## [0.2.3] - 2026-09-11
 
 The snapshot after 0.2.2: DeepSeek-V4.1-Flash and the live Kimi catalog

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-26
 
 Description:
     Utilities for serializing and deserializing canonical conversation transcripts for
@@ -43,9 +43,10 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 import structlog
+from pydantic import ValidationError
 
 from ..types import Message, ToolCallRequest, ToolCallResult, TranscriptItem
 from ..tools.tool_transcripts import ToolInvocation, ToolInvocationStatus
@@ -122,6 +123,7 @@ def build_transcript_items_for_turn(
     *,
     agent_id: Optional[str] = None,
     pending_action: Optional[Dict[str, Any]] = None,
+    assistant_metadata: Optional[Mapping[str, Any]] = None,
 ) -> List[TranscriptItem]:
     """
     Build the ordered list of TranscriptItems for one turn (messages + tool calls + assistant reply).
@@ -136,6 +138,10 @@ def build_transcript_items_for_turn(
     When ``pending_action`` is set (ADR-0121 marker dict), it is stored under
     ``metadata["pending_action"]`` on the final assistant ``Message`` so the next
     turn's routing can detect the pending confirmation.
+
+    ``assistant_metadata`` is copied onto the same message's metadata first,
+    for state the next turn reads from the latest root turn (the active
+    skill ids).
     """
     items: List[TranscriptItem] = []
     for msg in (messages or []):
@@ -144,8 +150,8 @@ def build_transcript_items_for_turn(
         elif isinstance(msg, dict):
             try:
                 items.append(Message.model_validate(msg))
-            except Exception:
-                continue  # skip malformed message during deserialization
+            except ValidationError as e:
+                logger.warning("transcript_turn_message_invalid", error=str(e))
 
     if invocations:
         invocations = sorted(
@@ -202,15 +208,15 @@ def build_transcript_items_for_turn(
                 )
 
     if assistant_response:
-        assistant_metadata: Dict[str, Any] = {}
+        stored_metadata: Dict[str, Any] = dict(assistant_metadata or {})
         if pending_action:
-            assistant_metadata["pending_action"] = dict(pending_action)
+            stored_metadata["pending_action"] = dict(pending_action)
         items.append(
             Message(
                 role="assistant",
                 content=assistant_response,
                 agent_id=agent_id,
-                metadata=assistant_metadata,
+                metadata=stored_metadata,
             )
         )
     return items

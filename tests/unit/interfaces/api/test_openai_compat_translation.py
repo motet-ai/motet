@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-29
+Last Modified: 2026-11-14
 
 Description:
     Unit tests for OpenAI wire <-> canonical translation in the compatibility
@@ -190,7 +190,6 @@ class TestResponsesShape:
         req = ChatCompletionRequest.model_validate(
             {"model": "openai/gpt-4o-mini", "input": "hello"}
         )
-        assert req.is_responses_shaped() is True
         messages = translation.messages_to_canonical(req)
         assert messages[0].role == "user"
         assert messages[0].content == "hello"
@@ -279,7 +278,7 @@ class TestToolsAndContracts:
         assert translation.output_contract_from_request(req).format == "json"
 
     def test_capability_check_rejects_unsupported_tools(self):
-        _, _, spec = translation.resolve_model("openai/gpt-image-1", ALLOW_ALL)
+        _, _, spec = translation.resolve_model("openai/gpt-image-2", ALLOW_ALL)
         with pytest.raises(FacadeError) as exc:
             translation.capability_check(spec, needs_tools=True, needs_structured=False)
         assert exc.value.code == "unsupported_capability"

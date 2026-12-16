@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-10-13
 
 Description:
     End-to-end coverage for the OpenAI-compatible facade (ADR-0125) with real
@@ -66,6 +66,7 @@ from motet.core.tools.registry import registry as tool_registry
 from motet.core.types import StopEvent, StopReason, ToolCallCompleteEvent
 from motet.interfaces.api.openai_compat import execution as openai_compat_execution
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_redis]
 
@@ -103,22 +104,6 @@ class InProcessInvoker:
     ) -> Dict[str, Any]:
         self.commands.append(command)
         command_type = command.get_command_type()
-        if command_type == "core.dispatch":
-            children = command._deserialize_child_commands(self._worker_context())
-            dispatched: List[str] = []
-            for child in children:
-                dispatched.append(child.command_id)
-                self.execute_command(child)
-            return {
-                "status": "completed",
-                "result": {
-                    "status": "success",
-                    "data": {
-                        "dispatched": dispatched,
-                        "total_commands": len(dispatched),
-                    },
-                },
-            }
         if command_type == "core.gather":
             children = command._deserialize_child_commands(self._worker_context())
             child_envelopes: List[Any] = []
@@ -184,6 +169,11 @@ def invoker(monkeypatch) -> InProcessInvoker:
         "motet.core.workers.global_invoker.execute_command",
         in_process.execute_command,
     )
+    # motet.dispatch routes and enqueues its children in the caller: run them here instead.
+    monkeypatch.setattr(
+        "motet.core.commands.context.MotetContext._route_and_enqueue",
+        lambda self, children: [in_process.execute_command(child) and str(child.command_id) for child in children],
+    )
     return in_process
 
 
@@ -197,11 +187,11 @@ def tenant_id() -> str:
 def token(tenant_id: str) -> Any:
     """A real service account token scoped to this test's tenant."""
     manager = ServiceAccountManager(get_sync_redis_client("test_openai_compat_e2e_sa"))
-    issued = manager.create_service_account(
+    issued = create_catalogued_service_account(manager,
         name=f"facade-e2e-{uuid.uuid4().hex[:8]}",
         tenant_id=tenant_id,
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1,
         allowed_models=[MOCK_MODEL],

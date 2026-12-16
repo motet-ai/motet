@@ -5,18 +5,18 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-10-16
 
 Description:
     The command framework and the built-in command library.
 
     This module exports only the framework vocabulary — the `Command` base and
-    its context/status types, `WorkerCapability`, `BaseCommandData`, the
+    its context/status types, `BaseCommandData`, the
     response models, and the two registries. Everything heavier is a
     submodule you import directly:
 
-        decorator.py            @distributed_command / @motet.command, MotetContext
-        context/                MotetContext implementation (motet_context.py is a shim)
+        decorator.py            @motet.command, MotetContext
+        context/                MotetContext implementation
         distributed.py          DistributedCommand base, routing, serialization
         command_data_classes.py payload models for the built-in commands
         concurrency.py          gather / dispatch / map primitives
@@ -41,12 +41,11 @@ Dependencies:
 Usage:
     from motet.core.commands import (
         Command, CommandContext, CommandStatus,
-        WorkerCapability, BaseCommandData,
-        CommandExecutionError,
+        BaseCommandData, CommandExecutionError,
     )
 
-    # Declaring what a command needs from its worker
-    @motet.command(required_capabilities=[WorkerCapability.TOOL_EXECUTION])
+    # A command runs where its component is served (``motet.core.workers.components``)
+    @motet.command(timeout_seconds=30)
     def my_command(data: MyData, motet: MotetContext) -> Dict[str, Any]:
         ...
 
@@ -56,9 +55,10 @@ Notes:
       that way so any layer can depend on the vocabulary without a cycle, and
       import `decorator` / `distributed` / `builtin.*` explicitly when the
       heavier machinery is actually needed.
-    - Registration is explicit. `@distributed_command` registers a command when
-      its module is imported, and those imports live in
-      `DistributedCommand._ensure_commands_registered`. This package `__init__`
+    - Registration is explicit. `@motet.command` registers a command when
+      its module is imported, and those modules are listed in
+      `command_modules.COMMAND_MODULES` (imported by
+      `DistributedCommand._ensure_commands_registered`). This package `__init__`
       does not import every sibling as a backstop, so a command module missing
       from that list is unregistered: workers reject it at runtime with
       "Unknown command type" and no unit test catches it.
@@ -66,7 +66,6 @@ Notes:
 
 from .base import Command, CommandContext, CommandStatus
 from .base_command_data import BaseCommandData, MessageFieldMixin
-from .capabilities import WorkerCapability
 from .command_data_registry import (
     command_data_registry,
     get_all_command_data_classes,
@@ -96,8 +95,6 @@ __all__ = [
     "Command",
     "CommandContext",
     "CommandStatus",
-    # capabilities
-    "WorkerCapability",
     # command data
     "BaseCommandData",
     "MessageFieldMixin",

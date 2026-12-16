@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-12-06
 
 Description:
     Single conversion surface between AgenticLoopData, in-process continuations, and TurnCheckpoint loop-state fields (issue #147).
@@ -53,12 +53,14 @@ Notes:
       this codec still speaks the flat in-process field list.
     - ``with_fresh_budget()`` is the issue #188 Continue policy; handback resume
       must keep ``remaining_iterations`` / ``model_calls_used`` instead.
-      Fresh budget clears ``thinking_parts`` so a new Continue turn does not
-      persist the prior turn's reasoning as this turn's display thinking.
+      Fresh budget clears ``thinking_parts``, ``thinking_ms`` and
+      ``model_calls`` so a new Continue turn does not persist the prior
+      turn's reasoning or model calls as its own.
 """
 
 from __future__ import annotations
 
+from motet.core.constants import AGENT_MAX_ITERATIONS
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -97,6 +99,8 @@ _LOOP_STATE_FIELDS = (
     "usage_accumulator",
     "media_accumulator",
     "thinking_parts",
+    "thinking_ms",
+    "model_calls",
     "tool_summaries",
     "spawn_children",
     "skill_refs",
@@ -135,9 +139,9 @@ class LoopStateSnapshot(BaseModel):
     stalled_iterations: int = 0
     observation_cache: Dict[str, Any] = Field(default_factory=dict)
     used_tool_names: List[str] = Field(default_factory=list)
-    max_iterations: int = 20
-    remaining_iterations: int = 20
-    max_model_calls: int = 60
+    max_iterations: int = AGENT_MAX_ITERATIONS
+    remaining_iterations: int = AGENT_MAX_ITERATIONS
+    max_model_calls: int = AGENT_MAX_ITERATIONS * 3
     model_calls_used: int = 0
     max_cost_usd: float = 0.0
     max_prompt_tokens: int = 0
@@ -154,6 +158,8 @@ class LoopStateSnapshot(BaseModel):
     usage_accumulator: Optional[Dict[str, Any]] = None
     media_accumulator: List[Dict[str, Any]] = Field(default_factory=list)
     thinking_parts: List[str] = Field(default_factory=list)
+    thinking_ms: int = 0
+    model_calls: List[Dict[str, Any]] = Field(default_factory=list)
     tool_summaries: List[Dict[str, Any]] = Field(default_factory=list)
     spawn_children: List[Dict[str, Any]] = Field(default_factory=list)
     skill_refs: Optional[List[Union[SkillRef, Dict[str, Any]]]] = None
@@ -267,6 +273,8 @@ class LoopStateSnapshot(BaseModel):
             ),
             "media_accumulator": list(self.media_accumulator or []),
             "thinking_parts": list(self.thinking_parts or []),
+            "thinking_ms": int(self.thinking_ms or 0),
+            "model_calls": [dict(row) for row in (self.model_calls or [])],
             "tool_summaries": [dict(row) for row in (self.tool_summaries or [])],
             "spawn_children": [dict(row) for row in (self.spawn_children or [])],
             "skill_refs": _serialize_optional_items(self.skill_refs),
@@ -309,6 +317,8 @@ class LoopStateSnapshot(BaseModel):
                 "stalled_iterations": 0,
                 "usage_accumulator": None,
                 "thinking_parts": [],
+                "thinking_ms": 0,
+                "model_calls": [],
                 "tool_summaries": [],
                 "spawn_children": [],
             }

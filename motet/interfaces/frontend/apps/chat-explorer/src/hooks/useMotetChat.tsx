@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-12-08
  *
  * Description:
  *     Core chat integration hook that bridges Ant Design X's useXChat with the
@@ -23,17 +23,26 @@
  *     - Streaming message updates via SSE
  *     - 50ms throttling to prevent excessive re-renders
  *     - Reasoning Chain extraction for reasoning visualization
- *     - OAuth authorization prompts for external services
+ *     - The lockbox card for a tool call that needs the person's own
+ *       account or token (Connect, Allow or Reconnect)
  *     - Attachment preview prefetching for images
  *     - Markdown + Mermaid rendering for assistant responses
  *     - One assistant bubble per turn: spawn children are compact cards
  *       (title and thinking) that open the isolated child conversation.
  *       In-thread peer agents (expert-panel, roundtable) are speaker blocks
- *       with name, thinking, and full reply. Thinking stays in the bubble,
- *       not the parent right rail. The selected chat agent's thinking and
+ *       with name, thinking, and full reply. The turn's agent and each
+ *       speaker open with a header row inside the bubble (TurnHeader): the
+ *       agent's badge, its name and the thinking control on one line, the
+ *       thinking text full width below. Bubbles carry no avatar, and the
+ *       agent's reply is plain text (borderless) across 90% of the width; the
+ *       person's own messages are the right-aligned, filled bubbles.
+ *       Thinking stays in the bubble, not the parent right rail. The selected chat agent's thinking and
  *       synthesis follow below them. Opening a spawn child while the parent
  *       turn is live projects that child's stream so thinking and tool steps
  *       update in both conversations.
+ *     - A thinking block stays closed until the reader opens it. It reads
+ *       "Thinking..." until its agent's part of the turn ends, then
+ *       "Thought for Ns" ("Done thinking" when no time was stored).
  *     - Option A: loads history from GET /api/v1/conversations/:id when
        switching conv (not on JWT refresh, not on every SSE token)
  *     - History is applied only after useXChat's per-conversation store has
@@ -42,9 +51,29 @@
  *     - Reloaded history groups consecutive attributed assistants from one
  *       user turn into a single bubble (same nested layout as live; thinking
  *       restored when the history item stored thinking_text)
- *     - Surfaces conversation_get.warning when stored rows cannot be decrypted
+ *     - A conversation whose stored rows cannot be read fails to load
+ *       (code record_unreadable) and shows the load error, not empty history
  *     - Markdown + Mermaid rendering for all assistant bubbles (including during streaming)
  *     - Explicit Continue after max_iterations / max_model_calls budget stops (issue #188)
+ *     - A failed turn (meta.error from the reducer) renders as a notice
+ *       below whatever was streamed, not as the agent's reply; a turn that
+ *       failed before any output shows only the notice. Retryable failures
+ *       offer Retry, which drops the failed exchange from the thread and
+ *       resends the last user message through the normal send path.
+ *     - History is paged: opening a conversation reads its newest page of
+ *       turns; loadOlderHistory puts the page before the oldest shown ahead
+ *       of the thread (hasOlderHistory, loadingOlderHistory,
+ *       olderHistoryError), and a reload reads as many pages as are shown.
+ *     - History GET failures surface as historyError with reloadHistory;
+ *       a conversation the server has never seen loads as a new empty chat
+ *     - Stop: the reply keeps its text and is marked "Stopped"; its cost is
+ *       the conversation rollup after the stop minus the rollup when the turn
+ *       was sent (stoppedTurnCostUsd), because the closed stream never
+ *       delivers the end event that carries the turn cost
+ *     - A dropped connection does not stop the turn: the provider reattaches
+ *       to it after the last frame id and the reply keeps rendering; when
+ *       that fails for about a minute the reply ends with a stream_lost
+ *       notice (no Retry, since the turn is still running on the server)
  *
  * Dependencies:
  *     - @ant-design/x-sdk: useXChat for chat state management
@@ -52,19 +81,32 @@
  *     - MotetChatProvider: SSE streaming provider
  *     - useThrottle: Limits update frequency
  *     - useChatProcessing: Extracts metadata from messages
+ *     - TurnErrorNotice: failure notice with Retry
+ *     - A notice for each MCP server an agent reached for that the
+ *       organization has not installed (``mcp_not_installed``), linking to
+ *       Manage's gallery
+ *     - A notice when a call was refused at the organization's seat budget
+ *       (``seat_budget_full``)
+ *     - KeepRunningCard: the card the agent's ask to keep a workspace
+ *       running draws (``keep_awake_offer``), whose buttons keep it running
+ *       as the person
  *
  * Usage:
  *     const { bubbleListItems, onRequest, isRequesting } = useMotetChat(
  *       auth, conversationId, activeConversationKey, imageBlobUrls,
  *       ensureImagePreview, videoStreamUrls, ensureVideoSource, darkMode,
- *       overrides, ragControls, agentId, surfaceId, availableAgents,
+ *       overrides, agentId, surfaceId, availableAgents,
  *       authorizedMessages, openOAuthPopup
  *     );
  *
  * Notes:
  *     - bubbleListItems keys must be stable across renders (avoid Date.now())
  *     - Image previews are prefetched when attachments appear in messages
- *     - OAuth prompts are rendered inline as special message content
+ *     - A turn's ``auth_required`` is rendered inline as the lockbox card
+ *       (LockboxCard); a turn that stops for it keeps its row
+ *       (replyVisibility.ts)
+ *     - A question a running call's MCP server asks the person
+ *       (``meta.serverQuestions``) is rendered inline as ServerQuestionCard
  *     - One assistant bubble per turn; spawn-child cards open the child
  *       conversation; peer speakers stay in this thread; then the selected
  *       agent's thinking and synthesis
@@ -84,28 +126,32 @@ import React, { useMemo, useEffect, useRef, useCallback, useState } from "react"
 import { useXChat } from "@ant-design/x-sdk";
 import { FileCard, Think } from "@ant-design/x";
 import { MotetChatProvider, type ChatMessage, type ChatInput, type ChatOutput } from "../chatProvider";
-import { renderAssistantMarkdownWithMermaid } from "../components/MermaidBlock";
+import { TurnErrorNotice } from "../components/TurnErrorNotice";
+import { LockboxCard } from "../components/LockboxCard";
+import { ServerQuestionCard } from "../components/ServerQuestionCard";
+import { KeepRunningCard } from "../components/KeepRunningCard";
 import {
-  assistantTurnSlices,
-  assistantTranscriptTurnSlice,
-  spawnCardsForTurn,
-  peerSpeakerSlices,
-  useLiveTurns,
+  type KeepAwakeOffer, type ServerQuestion, assistantTurnSlices, assistantTranscriptTurnSlice, spawnCardsForTurn,
+  peerSpeakerSlices, type FileCitation, type TurnCitation, isBudgetStopReason, formatThinkingTitle,
+  CONTINUE_AFTER_BUDGET_USER_MESSAGE, knownCostUsd, turnErrorOf, chatTurnErrorFromUnknown, type AssistantTurnSlice,
+  type ChatTurnError, type SpawnChildCard, getConversation, getConversationPages, getConversationCost,
+  getConversationCostSummary, mapHistoryToMessages, openFileInNewTab, settleStoppedTurnCost,
+  type ConversationCostSummary,
+} from "@motet/client";
+import { useLiveTurns, useThrottle } from "@motet/react";
+import {
   MediaRenderer,
-  isBudgetStopReason,
-  CONTINUE_AFTER_BUDGET_USER_MESSAGE,
-  knownCostUsd,
-  type AssistantTurnSlice,
-  type RagControlsValue,
-  type SpawnChildCard,
+  TurnSources,
+  renderMarkdownWithMermaid,
+  inferFileCardProps,
+  type AttachmentState,
+  type AuthState,
+  organizationBasePath,
+  readTabOrganization,
 } from "@motet/ui-common";
 import { useChatProcessing } from "./useChatProcessing";
-import { useThrottle } from "./useThrottle";
-import { type AttachmentState } from "../types/attachments";
-import { inferFileCardProps } from "../types/attachments";
-import { type AuthState } from "../types";
+import { lastTurnFailed, planTurnRetry } from "./turnRetry";
 import { buildHeaders } from "./useAuth";
-import { getConversation, getConversationCost, mapHistoryToMessages } from "../api/conversations";
 import {
   shouldApplyHistory,
   shouldFetchConversationHistory,
@@ -117,39 +163,53 @@ import {
   shouldKeepLiveStreamOverHistory,
   shouldWriteSendToStore,
 } from "./conversationHistoryApply";
-
-/** True if model thinking text is present on the assistant message (any agent bucket). */
-function hasAssistantThinkingMeta(meta: Record<string, unknown> | undefined): boolean {
-  if (!meta) return false;
-  const streams = meta.agentStreams as Record<string, { thinkingText?: string }> | undefined;
-  if (!streams) return false;
-  return Object.values(streams).some((a) => (a?.thinkingText || "").length > 0);
-}
+import { hasAssistantThinkingMeta, isAssistantRowShown, isStoppedReply } from "./replyVisibility";
 
 function spawnCardThinking(
   card: SpawnChildCard,
   childSlices: AssistantTurnSlice[]
-): { text: string; complete: boolean } {
+): { text: string; complete: boolean; ms?: number } {
   const slice = childSlices.find(
     (s) =>
       (!!card.agent_id && s.agentKey === card.agent_id) ||
       s.childConversationId === card.child_conversation_id
   );
   const text = (slice?.thinkingText || card.thinking_text || "").trim();
-  return { text, complete: slice ? slice.thinkingComplete : true };
+  return { text, complete: slice ? slice.thinkingComplete : true, ms: slice?.thinkingMs ?? card.thinking_ms };
 }
 
-function renderThinkBlock(thinkingText: string, thinkingComplete: boolean): React.ReactNode {
-  if (!thinkingText) return null;
+/**
+ * Thinking trace in a reply: closed until the reader opens it (it streams in
+ * while open), titled "Thinking..." until the agent's part of the turn ends,
+ * then by how long it thought. Thinking arrives in a burst per model call,
+ * so opening it on its own would only flash.
+ */
+function ThinkBlock({ text, complete, ms }: { text: string; complete: boolean; ms?: number }): React.ReactElement | null {
+  if (!text) return null;
   return (
     <div className="assistant-turn-thinking">
       <Think
-        title={thinkingComplete ? "Done thinking" : "Thinking..."}
-        loading={!thinkingComplete}
-        defaultExpanded={!thinkingComplete}
+        title={complete ? formatThinkingTitle(ms) : "Thinking..."}
+        loading={!complete}
+        defaultExpanded={false}
       >
-        {thinkingText}
+        {text}
       </Think>
+    </div>
+  );
+}
+
+/**
+ * The top of an agent's part of a turn: its badge, its name and its thinking
+ * control on one line; open thinking runs the full width below (App.css lays
+ * the row out as a grid).
+ */
+function TurnHeader({ slice }: { slice: AssistantTurnSlice }): React.ReactElement {
+  return (
+    <div className="assistant-turn-header">
+      {buildAgentAvatar(slice.agentName, slice.agentKey)}
+      <span className="assistant-turn-header-name">{slice.agentName}</span>
+      <ThinkBlock text={slice.thinkingText} complete={slice.thinkingComplete} ms={slice.thinkingMs} />
     </div>
   );
 }
@@ -255,7 +315,6 @@ function buildAgentAvatar(agentName: string, agentKey: string): React.ReactNode 
  * @param ensureVideoSource - Function to mint playback/stream URLs for videos
  * @param darkMode - Whether dark mode is enabled (affects styling)
  * @param overrides - Model/behavior overrides
- * @param ragControls - Artifact RAG context controls to include in chat requests
  * @param agentId - Selected qualified agent id for requests
  * @param surfaceId - Selected surface/channel id for conversation registry (ADR-0083)
  * @param availableAgents - Registry list (for reasoning sidebar display names)
@@ -274,7 +333,6 @@ export function useMotetChat(
   ensureVideoSource: (id: string) => Promise<string | undefined>,
   darkMode: boolean,
   overrides: any,
-  ragControls: RagControlsValue,
   agentId: string,
   surfaceId: string,
   availableAgents: Array<{ qualified_id: string; display_name?: string }>,
@@ -288,7 +346,19 @@ export function useMotetChat(
   // ─────────────────────────────────────────────────────────────────────────────
 
   // Create singleton MotetChatProvider for SSE streaming
-  const provider = useMemo(() => new MotetChatProvider("/api/v1/chat"), []);
+  const provider = useMemo(() => new MotetChatProvider(), []);
+
+  // Open a cited file in a new tab at its page, fetched with this session's auth.
+  const openCitation = useCallback(
+    async (citation: FileCitation) => {
+      try {
+        await openFileInNewTab({ headers: buildHeaders(auth) }, citation.api_path, { file: citation.file, page: citation.page });
+      } catch (error) {
+        console.warn("open_citation_failed", citation.artifact_id, error);
+      }
+    },
+    [auth],
+  );
   provider.displayConversationKey = activeConversationKey;
 
   // Build request context with current auth and settings (surface_id for conversation registry)
@@ -297,14 +367,8 @@ export function useMotetChat(
     overrides,
     conversation_id: conversationId,
     surface_id: (surfaceId || "").trim() || "demo_chat",
-    artifact_rag_scope: ragControls.scope,
-    artifact_ids: ragControls.artifactIds.length > 0 ? ragControls.artifactIds : undefined,
-    artifact_tags: ragControls.artifactTags.length > 0 ? ragControls.artifactTags : undefined,
-    artifact_collection_id: ragControls.artifactCollectionId?.trim() || undefined,
-    allow_broader_artifact_rag_scope:
-      ragControls.scope !== "conversation" && ragControls.allowBroaderScope,
     agent_id: (agentId || "").trim() || "core.default",
-  }), [auth, overrides, conversationId, agentId, surfaceId, ragControls]);
+  }), [auth, overrides, conversationId, agentId, surfaceId]);
 
   // ─────────────────────────────────────────────────────────────────────────────
   // CHAT STATE: Messages and streaming status
@@ -317,12 +381,52 @@ export function useMotetChat(
   });
   const live = useLiveTurns(provider.liveTurns);
   const isRequesting = sdkIsRequesting || live.isBusy(activeConversationKey);
+  /** Conversation cost rollup when each conversation's latest turn was sent. */
+  const turnCostBaselinesRef = useRef<Map<string, Promise<ConversationCostSummary | null>>>(new Map());
+  /** Cost of a conversation's latest turn when the user stopped it. */
+  const [stoppedTurnCosts, setStoppedTurnCosts] = useState<Map<string, number>>(() => new Map());
+  // Stop button: cancel the turn's task on the server, mark the reply stopped,
+  // close the stream, then price the turn from the conversation rollup.
+  const stopRequest = useCallback(() => {
+    const cid = String(conversationId || "").trim();
+    if (!provider.stopConversation(cid)) return;
+    const baselinePromise = turnCostBaselinesRef.current.get(cid);
+    if (!baselinePromise) return;
+    const superseded = () => turnCostBaselinesRef.current.get(cid) !== baselinePromise;
+    void (async () => {
+      const baseline = await baselinePromise;
+      const cost = await settleStoppedTurnCost({
+        baseline,
+        fetchSummary: () => getConversationCostSummary({ headers: buildHeaders(authRef.current) }, cid),
+        onSummary: (summary) => {
+          if (activeConversationKeyRef.current === cid && summary.costUsd != null) {
+            setConversationCostUsd(summary.costUsd);
+          }
+        },
+        isCancelled: superseded,
+      });
+      if (cost == null || superseded()) return;
+      setStoppedTurnCosts((prev) => new Map(prev).set(cid, cost));
+    })();
+  }, [provider, conversationId]);
   const pendingLocalUsersRef = useRef<Map<string, ChatMessage>>(new Map());
 
   const requestOnOwnerStore = useCallback(
     (params: Partial<ChatInput>) => {
       const cid = String(params.conversation_id || activeConversationKeyRef.current || "").trim();
       const payload = { ...params, conversation_id: cid };
+      if (cid) {
+        turnCostBaselinesRef.current.set(
+          cid,
+          getConversationCostSummary({ headers: buildHeaders(authRef.current) }, cid),
+        );
+        setStoppedTurnCosts((prev) => {
+          if (!prev.has(cid)) return prev;
+          const next = new Map(prev);
+          next.delete(cid);
+          return next;
+        });
+      }
       if (shouldWriteSendToStore(storeReadyKeyRef.current, cid)) {
         onRequest(payload);
         return;
@@ -371,7 +475,25 @@ export function useMotetChat(
     key: string;
     messageInfos: Array<{ id: string; message: ChatMessage; status: "success" | "updating" }>;
   } | null>(null);
-  const [historyWarning, setHistoryWarning] = useState<string | null>(null);
+  // History GET failure for the visible conversation; reloadHistory retries it.
+  const [historyError, setHistoryError] = useState<ChatTurnError | null>(null);
+  const [historyReloadNonce, setHistoryReloadNonce] = useState(0);
+  // Pages of history shown per conversation (1: the newest page); a reload reads that many again.
+  const historyPagesRef = useRef<Map<string, number>>(new Map());
+  const lastHistoryKeyRef = useRef<string | null>(null);
+  // The next older page of the visible conversation: its cursor, a read in flight, a failed read.
+  const [olderHistory, setOlderHistory] = useState<{
+    key: string | null;
+    cursor: string | null;
+    loading: boolean;
+    error: ChatTurnError | null;
+  }>({ key: null, cursor: null, loading: false, error: null });
+  const olderHistoryRef = useRef(olderHistory);
+  olderHistoryRef.current = olderHistory;
+  const reloadHistory = useCallback(() => {
+    setHistoryError(null);
+    setHistoryReloadNonce((n) => n + 1);
+  }, []);
   const [conversationCostUsd, setConversationCostUsd] = useState<number | null>(null);
   // useXChat creates the per-key store synchronously on first mount, then lags
   // one/two frames on later key changes (conversationKey state + store swap).
@@ -391,6 +513,20 @@ export function useMotetChat(
 
   const messagesRef = useRef<unknown[]>([]);
   messagesRef.current = messages as unknown[];
+
+  /**
+   * Retry after a failed turn: drop the failed exchange from the thread and
+   * resend the last user message through the normal send path.
+   */
+  const retryLastTurn = useCallback(() => {
+    if (isRequestingRef.current) return;
+    const plan = planTurnRetry(Array.isArray(messagesRef.current) ? messagesRef.current : []);
+    if (!plan) return;
+    const cid = String(activeConversationKeyRef.current || "").trim();
+    if (cid) provider.clearLiveTurn(cid);
+    setMessagesRef.current(plan.keep as Parameters<typeof setMessages>[0]);
+    requestOnOwnerStore({ ...requestContext, ...plan.request });
+  }, [provider, requestOnOwnerStore, requestContext]);
 
   const applyPendingHistoryIfStoreReady = () => {
     const pending = pendingHistoryRef.current;
@@ -529,13 +665,21 @@ export function useMotetChat(
     ) {
       return;
     }
-    setHistoryWarning(null);
+    setHistoryError(null);
     const headers = buildHeaders(authRef.current);
     const key = activeConversationKey;
+    if (lastHistoryKeyRef.current !== key) {
+      // Opening a conversation shows its newest page; older pages load again on scroll.
+      lastHistoryKeyRef.current = key;
+      historyPagesRef.current.set(key, 1);
+      setOlderHistory({ key, cursor: null, loading: false, error: null });
+    }
     const load = () => {
-      getConversation(key, headers).then((detail) => {
+      getConversationPages({ headers }, key, historyPagesRef.current.get(key) ?? 1).then((detail) => {
         if (cancelled) return;
         if (activeConversationKeyRef.current !== key) return;
+        // null: the server has never seen this id — a new, empty chat.
+        setHistoryError(null);
         setConversationCostUsd(knownCostUsd(detail?.cost_usd));
         onConversationTurnAgent?.(
           key,
@@ -544,13 +688,6 @@ export function useMotetChat(
             : null
         );
         if (!detail?.history?.length) {
-          const stored = detail?.counts?.memory ?? 0;
-          setHistoryWarning(
-            detail?.warning
-            || (stored > 0
-              ? "This conversation has stored messages that cannot be decrypted with the current tenant encryption key. Start a new chat to continue."
-              : null)
-          );
           const overlay = provider.overlayFor(key);
           if (overlay) {
             pendingHistoryRef.current = {
@@ -564,7 +701,6 @@ export function useMotetChat(
           }
           return;
         }
-        setHistoryWarning(null);
         const streamingKey = streamingConversationKeyRef.current;
         const ownerLive = provider.isActive(key);
         if (
@@ -574,6 +710,7 @@ export function useMotetChat(
         ) {
           return;
         }
+        setOlderHistory({ key, cursor: detail.next_cursor ?? null, loading: false, error: null });
         const mapped = mapHistoryToMessages(detail.history, agentId);
         let messageInfos: Array<{ id: string; message: ChatMessage; status: "success" | "updating" }> = mapped.map((m, i) => ({
           id: `restored-${key}-${i}`,
@@ -586,6 +723,12 @@ export function useMotetChat(
         }
         pendingHistoryRef.current = { key, messageInfos };
         applyPendingHistoryIfStoreReady();
+      }).catch((error: unknown) => {
+        if (cancelled) return;
+        if (activeConversationKeyRef.current !== key) return;
+        const info = chatTurnErrorFromUnknown(error);
+        console.warn("conversation_history_load_failed", key, info.code, info.message);
+        setHistoryError(info);
       });
     };
     load();
@@ -607,7 +750,50 @@ export function useMotetChat(
     ownerStreamLive,
     viewingChildDuringParentTurn,
     onConversationTurnAgent,
+    historyReloadNonce,
   ]);
+
+  /**
+   * Read the page of turns before the oldest shown and put it before the
+   * thread. Not while a turn of this conversation is live (the store is
+   * streaming), nor before its store is ready, nor twice at once.
+   */
+  const loadOlderHistory = useCallback(() => {
+    const key = activeConversationKeyRef.current;
+    const older = olderHistoryRef.current;
+    if (!key || older.key !== key || !older.cursor || older.loading) return;
+    if (storeReadyKeyRef.current !== key || isRequestingRef.current || provider.isActive(key)) return;
+    const cursor = older.cursor;
+    setOlderHistory({ key, cursor, loading: true, error: null });
+    getConversation({ headers: buildHeaders(authRef.current) }, key, { cursor })
+      .then((detail) => {
+        const now = olderHistoryRef.current;
+        if (activeConversationKeyRef.current !== key || now.key !== key || now.cursor !== cursor) return;
+        if (storeReadyKeyRef.current !== key || isRequestingRef.current || provider.isActive(key)) {
+          setOlderHistory({ key, cursor, loading: false, error: null });
+          return;
+        }
+        const mapped = mapHistoryToMessages(detail?.history ?? [], agentId);
+        const olderInfos = mapped.map((m, i) => ({
+          id: `restored-${key}-before-${cursor}-${i}`,
+          message: { ...m, status: "success" as const } as ChatMessage,
+          status: "success" as const,
+        }));
+        const current = Array.isArray(messagesRef.current) ? messagesRef.current : [];
+        setMessagesRef.current([...olderInfos, ...current] as Parameters<typeof setMessages>[0]);
+        historyPagesRef.current.set(key, (historyPagesRef.current.get(key) ?? 1) + 1);
+        setOlderHistory({ key, cursor: detail?.next_cursor ?? null, loading: false, error: null });
+      })
+      .catch((error: unknown) => {
+        if (olderHistoryRef.current.key !== key) return;
+        const info = chatTurnErrorFromUnknown(error);
+        console.warn("conversation_older_history_load_failed", key, info.code, info.message);
+        setOlderHistory({ key, cursor, loading: false, error: info });
+      });
+  }, [agentId, provider]);
+
+  const activeOlderHistory =
+    olderHistory.key === activeConversationKey ? olderHistory : { key: null, cursor: null, loading: false, error: null };
 
   useEffect(() => {
     if (!activeConversationKey || !canFetchHistory) {
@@ -616,7 +802,7 @@ export function useMotetChat(
     }
     let cancelled = false;
     const load = () => {
-      getConversationCost(activeConversationKey, buildHeaders(authRef.current)).then((cost) => {
+      getConversationCost({ headers: buildHeaders(authRef.current) }, activeConversationKey).then((cost) => {
         if (!cancelled && cost != null) setConversationCostUsd(cost);
       });
     };
@@ -745,29 +931,30 @@ export function useMotetChat(
    * Handles:
    * - User messages with optional attachments
    * - Assistant messages with markdown + mermaid rendering
-   * - OAuth authorization prompts
+   * - The lockbox card (Connect, Allow, Reconnect)
    * - Authorized service confirmations
    * - Loading/typing states during streaming
    */
   const bubbleListItems = useMemo(() => {
+    // Retry is offered on the newest failed turn only.
+    const retryableRowIndex = lastTurnFailed(throttledMessages as unknown[])
+      ? (() => {
+          for (let i = throttledMessages.length - 1; i >= 0; i -= 1) {
+            const row = throttledMessages[i] as { message?: ChatMessage; role?: string };
+            if ((row?.message || (row as ChatMessage))?.role === "assistant") return i;
+          }
+          return -1;
+        })()
+      : -1;
     return throttledMessages
-      .filter((msgInfo: any) => {
-        const msg = msgInfo.message || msgInfo;
-        if (msg?.role === "tool" || msg?.role === "system") return false;
-        // Don't show assistant messages with no content when done (tool-call placeholder).
-        // Keep in-progress assistant messages (loading/updating) so the thinking bubble appears.
-        if (msg?.role === "assistant") {
-          const st = msgInfo.status ?? msg?.status;
-          const inProgress = st === "loading" || st === "updating";
-          const hasMedia = Array.isArray(msg?.media) && msg.media.length > 0;
-          const hasContent = !!((msg?.content ?? "").trim() || hasAssistantThinkingMeta(msg?.meta) || hasMedia);
-          if (!inProgress && !hasContent) return false;
-        }
-        return true;
-      })
-      .flatMap((msgInfo: any, idx: number): Array<{
+      .map((msgInfo: any, rowIndex: number) => ({ msgInfo, rowIndex }))
+      // A finished assistant row with nothing to show (tool-call placeholder) is hidden;
+      // one that asks the user to connect an account keeps its card.
+      .filter(({ msgInfo }: { msgInfo: any }) =>
+        isAssistantRowShown(msgInfo.message || msgInfo, msgInfo.status))
+      .flatMap(({ msgInfo, rowIndex }: { msgInfo: any; rowIndex: number }, idx: number): Array<{
         key: string; role: string; placement: "start" | "end";
-        avatar: React.ReactNode; content: React.ReactNode;
+        content: React.ReactNode;
         variant: "filled" | "outlined" | "shadow" | "borderless";
         loading: boolean; typing: any;
       }> => {
@@ -780,7 +967,6 @@ export function useMotetChat(
       const authorizedInfo = authorizedMessages.get(messageId);
       const authRequired = msg.meta?.auth_required;
       let content: React.ReactNode;
-      let assistantAvatar: React.ReactNode = "🤖";
       
       let attachmentsNode: React.ReactNode = null;
       if (msg.role === "user" && (msg.attachments || msg.meta?.attachments)) {
@@ -843,6 +1029,11 @@ export function useMotetChat(
         msg.role === "assistant" && Array.isArray(msg.media)
           ? msg.media.filter((m: any) => !(m?.artifact_id && inlineArtifactIds.has(m.artifact_id)))
           : [];
+      const citations: TurnCitation[] = msg.role === "assistant" && Array.isArray(msg.citations) ? msg.citations : [];
+      const sourcesNode: React.ReactNode =
+        citations.length > 0 ? (
+          <TurnSources citations={citations} onOpen={openCitation} darkMode={darkMode} />
+        ) : null;
       const mediaNode: React.ReactNode =
         surfacedMedia.length > 0 ? (
           <MediaRenderer
@@ -855,54 +1046,30 @@ export function useMotetChat(
           />
         ) : null;
 
-      if (authorizedInfo && msg.role === "assistant") {
+      if ((authorizedInfo || authRequired) && msg.role === "assistant") {
+        // A tool call that could not use the person's lockbox entry: one action for its state.
         content = (
-          <div style={{ 
-            padding: "12px", 
-            background: darkMode ? "#162312" : "#f6ffed", 
-            border: `1px solid ${darkMode ? "#389e0d" : "#b7eb8f"}`, 
-            borderRadius: "8px", 
-            margin: "8px 0" 
-          }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <span style={{ fontSize: "24px" }}>✅</span>
-              <span style={{ color: darkMode ? "#95de64" : "#389e0d", fontWeight: "bold" }}>
-                {authorizedInfo.displayName} has been authorized. You can now retry your request.
-              </span>
-            </div>
-          </div>
-        );
-      } else if (authRequired && msg.role === "assistant") {
-        const serviceId = authRequired.service_id || "unknown";
-        const displayName = authRequired.display_name || serviceId;
-        const authEndpoint = authRequired.authorization_endpoint || `/api/v1/oauth/${serviceId}/initiate`;
-        const message = authRequired.message || `${displayName} requires authorization to continue.`;
-        
-        content = (
-          <div style={{ 
-            padding: "12px", 
-            background: darkMode ? "#2a2a00" : "#fffbe6", 
-            border: `1px solid ${darkMode ? "#d4b106" : "#ffe58f"}`, 
-            borderRadius: "8px", 
-            margin: "8px 0" 
-          }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
-              <span style={{ fontSize: "24px" }}>🔐</span>
-              <span style={{ color: darkMode ? "#ffd666" : "#ad6800", fontWeight: "bold" }}>Authorization Required</span>
-            </div>
-            <span style={{ margin: "8px 0", color: darkMode ? "#ffd666" : "#ad6800", display: "block" }}>{message}</span>
-            <button
-              className="ant-btn ant-btn-primary"
-              onClick={() => openOAuthPopup(authEndpoint, serviceId, messageId, conversationId)}
-              style={{ marginTop: "8px" }}
-            >
-              Authorize {displayName}
-            </button>
-          </div>
+          <LockboxCard
+            auth={authRequired ?? { service_id: authorizedInfo?.serviceId, display_name: authorizedInfo?.displayName }}
+            signedIn={Boolean(authorizedInfo)}
+            darkMode={darkMode}
+            getHeaders={() => buildHeaders(authRef.current)}
+            onSignIn={(endpoint, serviceId) => openOAuthPopup(endpoint, serviceId, messageId, conversationId)}
+          />
         );
       } else {
         if (msg.role === "assistant") {
           const st = msgInfo.status ?? msg?.status;
+          const turnError = turnErrorOf(msg);
+          const errorNode = turnError ? (
+            <TurnErrorNotice
+              error={turnError}
+              onRetry={rowIndex === retryableRowIndex ? retryLastTurn : undefined}
+              retryLabel="Retry the last message"
+              retryDisabled={isRequesting}
+              style={{ marginTop: 8 }}
+            />
+          ) : null;
           const showContinue =
             isBudgetStopReason(msg?.meta?.stop_reason) &&
             st === "success" &&
@@ -937,18 +1104,105 @@ export function useMotetChat(
               </button>
             </div>
           ) : null;
+          const stoppedNode = isStoppedReply(msg?.meta) ? (
+            <div className="assistant-turn-stopped">Stopped</div>
+          ) : null;
+          // A question a running call's MCP server asks the person: open while the turn runs.
+          const openQuestions = st === "success" || st === "error"
+            ? []
+            : ((msg?.meta?.serverQuestions as ServerQuestion[]) || []);
+          const questionsNode = openQuestions.length > 0 ? (
+            <>
+              {openQuestions.map((question) => (
+                <ServerQuestionCard
+                  key={question.askId}
+                  question={question}
+                  darkMode={darkMode}
+                  getHeaders={() => buildHeaders(authRef.current)}
+                />
+              ))}
+            </>
+          ) : null;
+          // A server the agent reached for that the organization has not installed: who can install it, and where.
+          const missingServers = Object.values(
+            (msg?.meta?.mcp_not_installed as Record<string, { display_name?: string; service_id?: string; gallery_url?: string }>) || {},
+          );
+          const notInstalledNode = missingServers.length > 0 ? (
+            <div
+              style={{
+                marginTop: 12,
+                padding: "10px 12px",
+                background: darkMode ? "#2b2111" : "#fffbe6",
+                border: `1px solid ${darkMode ? "#594214" : "#ffe58f"}`,
+                borderRadius: 8,
+                fontSize: 13,
+              }}
+            >
+              {missingServers.map((m) => (
+                <div key={m.service_id}>
+                  {m.display_name || m.service_id} is not installed in your organization. An admin can install it
+                  from{" "}
+                  <a href={m.gallery_url || `${organizationBasePath("/manage", readTabOrganization())}/tools/mcp-servers`} target="_blank" rel="noreferrer">
+                    Manage › MCP servers › Gallery
+                  </a>
+                  .
+                </div>
+              ))}
+            </div>
+          ) : null;
+          // A call refused at the organization's seat budget: why, and who can raise it.
+          const budgetFull = msg?.meta?.seat_budget_full as { message?: string } | undefined;
+          const budgetFullNode = budgetFull?.message ? (
+            <div
+              style={{
+                marginTop: 12,
+                padding: "10px 12px",
+                background: darkMode ? "#2b2111" : "#fffbe6",
+                border: `1px solid ${darkMode ? "#594214" : "#ffe58f"}`,
+                borderRadius: 8,
+                fontSize: 13,
+              }}
+            >
+              {budgetFull.message}.
+            </div>
+          ) : null;
+          // The agent asks the person to keep a workspace running while they are away: one card per workspace.
+          const keepOffers = Object.entries(
+            (msg?.meta?.keep_awake_offer as Record<string, KeepAwakeOffer>) || {},
+          );
+          const keepRunningNode = keepOffers.length > 0 ? (
+            <>
+              {keepOffers.map(([key, offer]) => (
+                <KeepRunningCard
+                  key={key}
+                  offer={offer}
+                  darkMode={darkMode}
+                  getHeaders={() => buildHeaders(authRef.current)}
+                />
+              ))}
+            </>
+          ) : null;
           const streamSlices = assistantTurnSlices(msg?.meta, availableAgents, agentId);
           const transcriptSlice = assistantTranscriptTurnSlice(msg, availableAgents);
           const turnSlices: AssistantTurnSlice[] =
             streamSlices.length > 0 ? streamSlices : (transcriptSlice ? [transcriptSlice] : []);
           const renderSliceMarkdown = (text: string) =>
             text
-              ? renderAssistantMarkdownWithMermaid(text, darkMode, {
+              ? renderMarkdownWithMermaid(text, darkMode, {
                   resolveImageUrl: (id: string) => imageBlobUrls.get(id),
                   onRequestImage: ensureImagePreview,
                 })
               : null;
-          if (turnSlices.length > 0) {
+          const hasStreamedOutput = Boolean(
+            String(msg.content || "").trim() ||
+              hasAssistantThinkingMeta(msg?.meta) ||
+              surfacedMedia.length > 0 ||
+              (Array.isArray(msg?.meta?.spawn_children) && msg.meta.spawn_children.length > 0)
+          );
+          if (turnError && !hasStreamedOutput) {
+            // Failed before the agent produced anything: the notice is the whole bubble.
+            content = errorNode;
+          } else if (turnSlices.length > 0) {
             const childSlices = turnSlices.filter((s) => !s.isPrimary);
             const primarySlice = turnSlices.find((s) => s.isPrimary) ?? turnSlices[turnSlices.length - 1];
             const spawnCards = spawnCardsForTurn(
@@ -957,7 +1211,6 @@ export function useMotetChat(
               childSlices
             );
             const speakers = peerSpeakerSlices(childSlices, spawnCards);
-            assistantAvatar = buildAgentAvatar(primarySlice.agentName, primarySlice.agentKey);
             content = (
               <div className="assistant-turn">
                 {spawnCards.length > 0 ? (
@@ -984,7 +1237,7 @@ export function useMotetChat(
                               <span>{card.title}</span>
                             </div>
                           </button>
-                          {renderThinkBlock(thinking.text, thinking.complete)}
+                          <ThinkBlock {...thinking} />
                         </div>
                       );
                     })}
@@ -994,11 +1247,7 @@ export function useMotetChat(
                   <div className="assistant-turn-speakers">
                     {speakers.map((speaker) => (
                       <div key={speaker.agentKey} className="assistant-turn-speaker">
-                        <div className="assistant-turn-speaker-title">
-                          {buildAgentAvatar(speaker.agentName, speaker.agentKey)}
-                          <span>{speaker.agentName}</span>
-                        </div>
-                        {renderThinkBlock(speaker.thinkingText, speaker.thinkingComplete)}
+                        <TurnHeader slice={speaker} />
                         {speaker.text ? (
                           <div className="assistant-turn-speaker-body">
                             {renderSliceMarkdown(speaker.text)}
@@ -1009,10 +1258,17 @@ export function useMotetChat(
                   </div>
                 ) : null}
                 <div className="assistant-turn-primary">
-                  {primarySlice ? renderThinkBlock(primarySlice.thinkingText, primarySlice.thinkingComplete) : null}
-                  {primarySlice ? renderSliceMarkdown(primarySlice.text) : null}
+                  <TurnHeader slice={primarySlice} />
+                  {renderSliceMarkdown(primarySlice.text)}
                   {mediaNode}
+                  {sourcesNode}
+                  {questionsNode}
+                  {notInstalledNode}
+                  {budgetFullNode}
+                  {keepRunningNode}
                   {continueNode}
+                  {errorNode}
+                  {stoppedNode}
                 </div>
               </div>
             );
@@ -1021,13 +1277,20 @@ export function useMotetChat(
             content = (
               <>
                 {singleText
-                  ? renderAssistantMarkdownWithMermaid(singleText, darkMode, {
+                  ? renderMarkdownWithMermaid(singleText, darkMode, {
                       resolveImageUrl: (id: string) => imageBlobUrls.get(id),
                       onRequestImage: ensureImagePreview,
                     })
                   : null}
                 {mediaNode}
+                {sourcesNode}
+                {questionsNode}
+                {notInstalledNode}
+                {budgetFullNode}
+                {keepRunningNode}
                 {continueNode}
+                {errorNode}
+                {stoppedNode}
               </>
             );
           }
@@ -1042,18 +1305,19 @@ export function useMotetChat(
       }
       
       // Typing animation only works with plain string content.
-      const canType = msgInfo.status === "updating" && !!msg.content;
+      const failedTurn = msg.role === "assistant" && turnErrorOf(msg) != null;
+      const canType = msgInfo.status === "updating" && !!msg.content && !failedTurn;
 
       return [{
         key: messageId,
         role: msg.role,
-        placement: (msg.role === "user" ? "end" : "start") as "end" | "start",
-        avatar: msg.role === "assistant" ? assistantAvatar : "👤",
+        placement: msg.role === "user" ? "end" : "start",
         content,
-        variant: (msg.role === "user" ? "filled" : "outlined") as "filled" | "outlined" | "shadow" | "borderless",
+        variant: msg.role === "user" ? "filled" : "borderless",
         loading:
-          msgInfo.status === "loading" ||
-          (msgInfo.status === "updating" && !msg.content && !hasAssistantThinkingMeta(msg?.meta)),
+          !failedTurn &&
+          (msgInfo.status === "loading" ||
+            (msgInfo.status === "updating" && !msg.content && !hasAssistantThinkingMeta(msg?.meta))),
         typing: canType ? { step: 30, interval: 30 } as any : undefined,
       }];
     });
@@ -1073,6 +1337,7 @@ export function useMotetChat(
     agentId,
     isRequesting,
     continueAfterBudget,
+    retryLastTurn,
   ]);
 
   return {
@@ -1081,12 +1346,21 @@ export function useMotetChat(
     bubbleListItems,
     onRequest: requestOnOwnerStore,
     isRequesting,
+    stopRequest,
     requestContext,
     reasoningPanels,
     thinkingState,
     continueAfterBudget,
-    historyWarning,
+    historyError,
+    reloadHistory,
+    /** True while turns before the oldest shown remain to be read */
+    hasOlderHistory: Boolean(activeOlderHistory.cursor),
+    loadingOlderHistory: activeOlderHistory.loading,
+    olderHistoryError: activeOlderHistory.error,
+    loadOlderHistory,
+    retryLastTurn,
     conversationCostUsd,
+    stoppedTurnCostUsd: stoppedTurnCosts.get(activeConversationKey) ?? null,
     storeReadyKey,
     inFlightConversationIds: live.inFlightIds,
   };

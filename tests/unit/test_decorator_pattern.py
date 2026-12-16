@@ -1,26 +1,43 @@
 """
-Unit tests for the decorator-based command pattern (ADR-0030).
+Motet - Decorator Command Pattern Unit Tests
 
-Tests cover:
-- @distributed_command decorator functionality
-- MotetContext API (_call / _gather / _map transport; do / join / apply / dispatch)
-- Command registration and discovery
-- Error handling and validation
-- Context propagation
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-28
+
+Description:
+    Unit tests for the decorator-based command pattern:
+    - @motet.command decorator functionality and command naming
+    - MotetContext API (_call / _gather / _map transport; do / join / apply / dispatch)
+    - Command registration and discovery
+    - Error handling and validation
+    - Context propagation: a command instance built inside a running command
+      inherits the caller's ids and a copy of its metadata, like a
+      ``(command, data)`` child; ``metadata=`` replaces it
+    - The runtime ``motet`` namespace, which carries only ``command``
+
+Dependencies:
+    - pytest, unittest.mock: the distributed invoker is mocked
+    - motet.core.commands: decorator, MotetContext, registries under test
+
+Usage:
+    pytest tests/unit/test_decorator_pattern.py -q
+
+Notes:
+    - Commands decorated in a test register in the process-wide registry;
+      tests that add one outside the core names unregister it.
 """
 
 import pytest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 from typing import Any, Callable, Dict, cast
 
-from motet.core.commands.decorator import (
-    distributed_command,
-    MotetContext,
-    MotetToolsHelper,
-    MotetMemoryHelper,
-    DecoratedCommandConfig
-)
-from motet.core.commands.motet_context import MotetVaultHelper
+from motet import motet
+from motet.core.commands.context.helpers import MotetMemoryHelper, MotetToolsHelper
+from motet.core.commands.decorator import MotetContext
+from motet.core.commands.context import MotetVaultHelper
 from motet.core.commands.base_command_data import BaseCommandData
 from motet.core.commands.distributed import DistributedCommand
 from motet.core.commands.command_type_registry import (
@@ -45,7 +62,7 @@ class ComplexTestData(BaseCommandData):
 
 
 # Test decorated commands
-@distributed_command()
+@motet.command()
 def simple_command(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
     """Simple test command."""
     return {
@@ -54,7 +71,7 @@ def simple_command(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
     }
 
 
-@distributed_command()
+@motet.command()
 def complex_command(data: ComplexTestData, motet: MotetContext) -> Dict[str, Any]:
     """Complex test command."""
     return {
@@ -63,13 +80,13 @@ def complex_command(data: ComplexTestData, motet: MotetContext) -> Dict[str, Any
     }
 
 
-@distributed_command()
+@motet.command()
 def error_command(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
     """Command that raises so the decorator emits an error envelope."""
     raise ValueError(f"Intentional test error: {data.value}")
 
 
-@distributed_command()
+@motet.command()
 def nested_command(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
     """Command that calls another command."""
     # Call simple_command via motet._call()
@@ -84,7 +101,6 @@ def nested_command(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
 @pytest.fixture(autouse=True)
 def _ensure_test_commands_registered():
     """Re-register test commands so they are present regardless of test order or registry restore."""
-    from motet.core.commands.builtin.schedule import ScheduleCommand as _SC  # noqa: F841 - ensure imported for registry
     DistributedCommand._ensure_commands_registered()
     for cmd_func, data_class in [
         (simple_command, SimpleTestData),
@@ -402,8 +418,8 @@ class TestMotetContextGather:
             return key
 
         @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
+        def _fake_retrieve(cls, redis_key, tenant_id=None, project_id=None):
+            return in_memory_payloads.get(redis_key), None
 
         motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
 
@@ -452,8 +468,8 @@ class TestMotetContextGather:
             return key
 
         @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
+        def _fake_retrieve(cls, redis_key, tenant_id=None, project_id=None):
+            return in_memory_payloads.get(redis_key), None
 
         motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
 
@@ -499,8 +515,8 @@ class TestMotetContextGather:
             return key
 
         @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
+        def _fake_retrieve(cls, redis_key, tenant_id=None, project_id=None):
+            return in_memory_payloads.get(redis_key), None
 
         motet = MotetContext(
             task_id="test-task-123",
@@ -554,8 +570,8 @@ class TestMotetContextGather:
             return key
 
         @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
+        def _fake_retrieve(cls, redis_key, tenant_id=None, project_id=None):
+            return in_memory_payloads.get(redis_key), None
 
         motet = MotetContext(
             task_id="test-task-123",
@@ -607,144 +623,88 @@ class TestMotetContextGather:
 
 
 class TestMotetContextDispatch:
-    """Test MotetContext.dispatch() method."""
-    
+    """MotetContext.dispatch() routes and enqueues its children in the caller, with no coordinator command."""
+
+    @staticmethod
+    def _run(motet: MotetContext, commands: list) -> tuple:
+        in_memory_payloads = {}
+
+        def _fake_store(self, payload_dict):
+            key = f"cmd:data:{self.command_id}"
+            in_memory_payloads[key] = payload_dict
+            return key
+
+        router = Mock()
+        router.route_command.return_value = Mock(selected_worker={"worker_id": "w-1"}, error=None,
+                                                 strategy_used="test")
+        motet._worker_context["worker_router"] = router
+        enqueued: list = []
+        with patch('motet.core.workers.invoker_context.get_distributed_invoker') as mock_get_invoker, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_commands', side_effect=enqueued.extend), \
+             patch.object(DistributedCommand, "_store_command_data_in_redis", _fake_store):
+            result = motet.dispatch(commands)
+            mock_get_invoker.return_value.execute_command.assert_not_called()
+        return result, enqueued
+
     def test_dispatch_returns_command_ids(self):
-        """Test that dispatch returns list of dispatched command IDs."""
-        in_memory_payloads = {}
+        motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456", worker_context={})
+        result, enqueued = self._run(motet, [
+            (simple_command, {"value": "A"}),
+            (simple_command, {"value": "B"}),
+            (simple_command, {"value": "C"})
+        ])
 
-        def _fake_store(self, payload_dict):
-            key = f"cmd:data:{self.command_id}"
-            in_memory_payloads[key] = payload_dict
-            return key
+        assert len(result) == 3 and len(set(result)) == 3
+        assert [job["queue_name"] for job in enqueued] == ["worker.w-1"] * 3
 
-        @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
-
-        motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
-
-        with patch('motet.core.workers.invoker_context.get_distributed_invoker') as mock_get_invoker, \
-             patch.object(DistributedCommand, "_store_command_data_in_redis", _fake_store), \
-             patch.object(DistributedCommand, "_retrieve_command_data_from_redis", _fake_retrieve):
-            mock_invoker = Mock()
-            mock_get_invoker.return_value = mock_invoker
-
-            mock_invoker.execute_command.return_value = {
-                "status": "completed",
-                "result": {
-                    "status": "success",
-                    "data": {
-                        "dispatched": ["cmd-1", "cmd-2", "cmd-3"]
-                    }
-                }
-            }
-
-            result = motet.dispatch([
-                (simple_command, {"value": "A"}),
-                (simple_command, {"value": "B"}),
-                (simple_command, {"value": "C"})
-            ])
-
-            assert isinstance(result, list)
-            assert len(result) == 3
-    
     def test_dispatch_with_class_based_tuples(self):
-        """Test dispatch with (DistributedCommand class, data) tuples (e.g. ScheduleCommand)."""
+        """(DistributedCommand class, data) tuples (e.g. ScheduleCommand)."""
         from motet.core.commands.builtin.schedule import ScheduleCommand
         from motet.core.commands.command_data_classes import ScheduleData
 
-        in_memory_payloads = {}
+        motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456",
+                             conversation_id="test-conv-789", worker_context={})
+        result, enqueued = self._run(motet, [
+            (ScheduleCommand, ScheduleData(target_command_type="simple_command", target_command_data={"value": "a"}, schedule_type="immediate")),
+            (ScheduleCommand, ScheduleData(target_command_type="simple_command", target_command_data={"value": "b"}, schedule_type="immediate")),
+        ])
 
-        def _fake_store(self, payload_dict):
-            key = f"cmd:data:{self.command_id}"
-            in_memory_payloads[key] = payload_dict
-            return key
+        assert len(result) == 2 and len(enqueued) == 2
+        assert all('"core.schedule"' in job["command_data"] for job in enqueued)
 
-        @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
-
-        motet = MotetContext(
-            task_id="test-task-123",
-            command_id="test-cmd-456",
-            conversation_id="test-conv-789",
-            worker_context={}
-        )
-
-        with patch('motet.core.workers.invoker_context.get_distributed_invoker') as mock_get_invoker, \
-             patch.object(DistributedCommand, "_store_command_data_in_redis", _fake_store), \
-             patch.object(DistributedCommand, "_retrieve_command_data_from_redis", _fake_retrieve):
-            mock_invoker = Mock()
-            mock_get_invoker.return_value = mock_invoker
-
-            mock_invoker.execute_command.return_value = {
-                "status": "completed",
-                "result": {
-                    "status": "success",
-                    "data": {"dispatched": ["cmd-1", "cmd-2"]}
-                }
-            }
-
-            result = motet.dispatch([
-                (ScheduleCommand, ScheduleData(target_command_type="simple_command", target_command_data={"value": "a"}, schedule_type="immediate")),
-                (ScheduleCommand, ScheduleData(target_command_type="simple_command", target_command_data={"value": "b"}, schedule_type="immediate")),
-            ])
-
-            assert result == ["cmd-1", "cmd-2"]
-            mock_invoker.execute_command.assert_called_once()
-    
     def test_dispatch_with_mixed_syntax(self):
-        """Test dispatch with mixed pre-created instances, decorated tuples, and class tuples."""
+        """Pre-created instances, decorated tuples and class tuples; each child is parented to the caller."""
         from motet.core.commands.builtin.schedule import ScheduleCommand
         from motet.core.commands.command_data_classes import ScheduleData
 
-        in_memory_payloads = {}
+        motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456",
+                             conversation_id="test-conv-789", worker_context={})
+        DistributedCommand._ensure_commands_registered()
+        from motet.core.commands.command_type_registry import command_type_registry
+        registration = command_type_registry.get('simple_command')
+        assert registration is not None
+        pre_created_cmd = registration.implementation(task_id="test-123", data=SimpleTestData(value="A"))
 
-        def _fake_store(self, payload_dict):
-            key = f"cmd:data:{self.command_id}"
-            in_memory_payloads[key] = payload_dict
-            return key
+        result, enqueued = self._run(motet, [
+            pre_created_cmd,
+            (simple_command, {"value": "B"}),
+            (ScheduleCommand, ScheduleData(target_command_type="simple_command", target_command_data={"value": "C"}, schedule_type="immediate")),
+        ])
 
-        @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):
-            return in_memory_payloads.get(redis_key)
+        assert len(result) == 3 and len(enqueued) == 3
+        assert all('"test-cmd-456"' in job["command_data"] for job in enqueued)
 
-        motet = MotetContext(
-            task_id="test-task-123",
-            command_id="test-cmd-456",
-            conversation_id="test-conv-789",
-            worker_context={}
-        )
+    def test_dispatch_raises_when_no_child_can_be_routed(self):
+        from motet.core.commands.public_errors import CommandDispatchError
 
-        with patch('motet.core.workers.invoker_context.get_distributed_invoker') as mock_get_invoker, \
-             patch.object(DistributedCommand, "_store_command_data_in_redis", _fake_store), \
-             patch.object(DistributedCommand, "_retrieve_command_data_from_redis", _fake_retrieve):
-            mock_invoker = Mock()
-            mock_get_invoker.return_value = mock_invoker
-
-            mock_invoker.execute_command.return_value = {
-                "status": "completed",
-                "result": {
-                    "status": "success",
-                    "data": {"dispatched": ["cmd-1", "cmd-2", "cmd-3"]}
-                }
-            }
-
-            DistributedCommand._ensure_commands_registered()
-            from motet.core.commands.command_type_registry import command_type_registry
-            registration = command_type_registry.get('simple_command')
-            assert registration is not None
-            cmd_class = registration.implementation
-            pre_created_cmd = cmd_class(task_id="test-123", data=SimpleTestData(value="A"))
-
-            result = motet.dispatch([
-                pre_created_cmd,
-                (simple_command, {"value": "B"}),
-                (ScheduleCommand, ScheduleData(target_command_type="simple_command", target_command_data={"value": "C"}, schedule_type="immediate")),
-            ])
-
-            assert result == ["cmd-1", "cmd-2", "cmd-3"]
+        motet = MotetContext(task_id="t", command_id="c", worker_context={})
+        with patch("motet.core.commands.concurrency._route_children",
+                   return_value=[{"routing_error": "Strict routing required but no eligible worker found"}]), \
+                patch("motet.core.workers.taskiq_app.enqueue_process_commands") as enqueue:
+            with pytest.raises(CommandDispatchError) as raised:
+                motet.dispatch([(simple_command, {"value": "A"})])
+        assert raised.value.code == "no_worker_route"
+        enqueue.assert_not_called()
 
 
 class TestMotetContextMap:
@@ -916,7 +876,7 @@ class TestDecoratedCommandExecution:
     
     def test_command_execution_flow(self):
         """Test the complete execution flow of a decorated command."""
-        motet = MotetContext(
+        MotetContext(
             task_id="test-task-123",
             command_id="test-cmd-456",
             conversation_id="conv-789",
@@ -969,8 +929,8 @@ class TestDecoratedCommandExecution:
             return key
 
         @classmethod
-        def _fake_retrieve(cls, redis_key, tenant_id=None, motet_id=None):  # noqa: ANN001
-            return in_memory_payloads.get(redis_key)
+        def _fake_retrieve(cls, redis_key, tenant_id=None, project_id=None):  # noqa: ANN001
+            return in_memory_payloads.get(redis_key), None
 
         with patch.object(DistributedCommand, "_store_command_data_in_redis", _fake_store), patch.object(
             DistributedCommand, "_retrieve_command_data_from_redis", _fake_retrieve
@@ -1006,23 +966,57 @@ class TestErrorHandling:
         class StrictData(BaseCommandData):
             required_field: str = Field(..., description="Required field")
         
-        @distributed_command()
+        @motet.command()
         def strict_command(data: StrictData, motet: MotetContext):
             return {"status": "success", "data": {}}
         
-        motet = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
+        ctx = MotetContext(task_id="test-task-123", command_id="test-cmd-456")
         
         with pytest.raises(ValueError):
             # Missing required_field
-            motet._call(strict_command, data={})
+            ctx._call(strict_command, data={})
 
 
 class TestContextPropagation:
-    """Test context propagation through nested calls."""
-    
-    def test_nested_context_propagation_placeholder(self):
-        """Nested motet._call() context propagation is validated via integration tests."""
-        pass
+    """A child built as an instance carries the same context as a (command, data) tuple."""
+
+    PARENT_METADATA = {"turn_skill_ids": ["acme.pptx"], "active_skill_ids": ["acme.pptx"], "agent_id": "core.default"}
+
+    def _parent(self) -> MotetContext:
+        return MotetContext(
+            task_id="task-1",
+            command_id="parent-cmd",
+            tenant_id="acme",
+            principal_id="p1",
+            project_id="default",
+            metadata=dict(self.PARENT_METADATA),
+        )
+
+    def test_instance_inherits_a_copy_of_the_callers_metadata(self):
+        parent = self._parent()
+        with patch("motet.core.commands.decorator.get_motet_context", return_value=parent):
+            child = simple_command(data=SimpleTestData(value="x"))
+
+        assert child.distributed_context.metadata == self.PARENT_METADATA
+        assert child.distributed_context.parent_command_id == "parent-cmd"
+        child.distributed_context.metadata["agent_id"] = "core.default.spawn-1"
+        assert parent.metadata["agent_id"] == "core.default"
+
+    def test_explicit_metadata_replaces_the_callers(self):
+        with patch("motet.core.commands.decorator.get_motet_context", return_value=self._parent()):
+            child = simple_command(data=SimpleTestData(value="x"), metadata={"only": "this"})
+
+        assert child.distributed_context.metadata == {"only": "this"}
+
+    def test_instance_and_tuple_children_run_with_the_same_metadata(self):
+        parent = self._parent()
+        with patch("motet.core.commands.decorator.get_motet_context", return_value=parent):
+            instance = simple_command(data=SimpleTestData(value="x"))
+            from_instance = parent._build_child_command(instance)
+            from_tuple = parent._build_child_command(simple_command, data=SimpleTestData(value="x"))
+
+        assert from_instance.distributed_context.metadata == self.PARENT_METADATA
+        assert from_tuple.distributed_context.metadata == self.PARENT_METADATA
 
 
 class TestMotetContextResourceAccess:
@@ -1095,18 +1089,22 @@ class TestMotetContextResourceAccess:
         assert motet.vault is None
     
     def test_event_bus_property(self):
-        """Test that event_bus property returns event_bus from worker_context."""
+        """Test that event_bus publishes on the worker's event bus."""
         mock_event_bus = Mock()
-        mock_event_bus.name = "global_bus"
-        
+
         motet = MotetContext(
             task_id="test-123",
             command_id="cmd-456",
             worker_context={"event_bus": mock_event_bus}
         )
-        
-        assert motet.event_bus == mock_event_bus
-        assert motet.event_bus.name == "global_bus"
+
+        motet.events.publish({"kind": "custom"})
+
+        mock_event_bus.publish.assert_called_once()
+        published = mock_event_bus.publish.call_args.args[0]
+        assert published["kind"] == "custom" and published["event_id"]
+        assert published["provenance"] == {"publisher": "core", "command_id": "cmd-456", "principal_id": "",
+                                           "tenant_id": "", "project_id": "", "depth": 0}
     
     def test_event_bus_property_none(self):
         """Test that event_bus property returns None when not in context."""
@@ -1116,7 +1114,7 @@ class TestMotetContextResourceAccess:
             worker_context={}
         )
         
-        assert motet.event_bus is None
+        assert motet.events is None
     
     def test_observer_manager_property(self):
         """Test that observer_manager property returns observer_manager from worker_context."""
@@ -1144,7 +1142,7 @@ class TestMotetContextResourceAccess:
     
     def test_observe_events_context_manager(self):
         """Test that observe_events() creates a TemporaryObserver context manager."""
-        from motet.core.commands.decorator import TemporaryObserver
+        from motet.core.commands.context.observers import TemporaryObserver
         
         mock_observer_manager = Mock()
         
@@ -1264,7 +1262,7 @@ class TestMotetContextIntegration:
             conversation_id="conv-456",
             tenant_id="tenant-abc",
             principal_id="user-xyz",
-            motet_id="motet-001",
+            project_id="motet-001",
             metadata={"key": "value"},
         )
         
@@ -1300,20 +1298,20 @@ class TestMotetContextIntegration:
         assert motet.redis._sync_client is mock_redis
         assert isinstance(motet.memory, MotetMemoryHelper) and motet._worker_context.get("memory_manager") is mock_memory
         assert isinstance(motet.tools, MotetToolsHelper) and motet.tools._registry is mock_tools
-        assert motet.event_bus == mock_event_bus
+        assert motet.events is not None and motet._worker_context.get("event_bus") is mock_event_bus
         assert motet.observer_manager == mock_observer_manager
     
     def test_context_used_in_decorated_command(self):
         """Test that MotetContext provides full API in decorated command."""
-        @distributed_command()
+        @motet.command()
         def context_test_command(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
             # Test resource access (model inference via motet.do(model_inference, ...), not motet.agent)
             has_memory = motet.memory is not None
-            has_event_bus = motet.event_bus is not None
+            has_event_bus = motet.events is not None
             
             # Test event publishing (if available)
-            if motet.event_bus:
-                motet.event_bus.publish({
+            if motet.events:
+                motet.events.publish({
                     "kind": "test_event",
                     "source": "test_command",
                     "data": {"test": True}
@@ -1334,8 +1332,8 @@ class TestMotetContextIntegration:
         assert getattr(context_test_command, "__command_type__", None) == "context_test_command"
 
 
-class TestMotetNamespaceADR0089:
-    """Tests for ADR-0089: @motet.command and @motet.tool namespace."""
+class TestMotetNamespace:
+    """Tests for the runtime ``motet`` namespace and ``@motet.command`` naming."""
 
     def test_motet_command_is_command_decorator(self):
         """motet.command is the command decorator; decorating a function registers a command."""
@@ -1350,32 +1348,25 @@ class TestMotetNamespaceADR0089:
 
         assert getattr(motet_style_command, "__command_type__", None) == "motet_style_command"
 
-    def test_motet_tool_registers_when_bundle_namespace_set(self):
-        """@motet.tool registers with registry when bundle_tool_namespace(bundle_id) is active."""
-        from motet.core.commands.decorator import (
-            motet_tool,
-            bundle_tool_namespace,
-            _get_bundle_tool_namespace,
-        )
-        from motet.core.tools.registry import registry as tool_registry
+    def test_runtime_namespace_has_only_the_command_decorator(self):
+        """The runtime ``motet`` namespace carries ``command``; bundle decorators live in the SDK."""
+        from motet.core.commands.motet_namespace import motet as motet_ns
 
-        @motet_tool(description="Test tool for ADR-0089")
-        def my_bundle_tool(params: Dict[str, Any]) -> Dict[str, Any]:
-            return {"echo": params.get("x", "")}
+        assert [name for name in vars(motet_ns) if not name.startswith("_")] == ["command"]
 
-        # Without bundle context, function is returned unchanged and not registered
-        assert _get_bundle_tool_namespace() is None
-        assert my_bundle_tool({"x": "hi"}) == {"echo": "hi"}
+    def test_bundle_module_command_gets_its_bare_name(self):
+        """A command outside ``motet.core`` with no ``namespace=`` registers under its bare name."""
+        from motet.core.commands.decorator import motet_command
 
-        # With bundle context, tool is registered as bundle_id.tool_name
-        with bundle_tool_namespace("test_bundle"):
-            @motet_tool(description="Registered test tool")
-            def registered_tool(params: Dict[str, Any]) -> Dict[str, Any]:
-                return {"ok": True}
+        def outside_core(data: SimpleTestData, motet: MotetContext) -> Dict[str, Any]:
+            return {}
 
-            names = tool_registry.get_all_tool_names()
-            assert "test_bundle.registered_tool" in names
-            tool_registry.unregister("test_bundle.registered_tool")
+        outside_core.__module__ = "acme_app.commands"
+        decorated = motet_command(timeout_seconds=30)(outside_core)
+        try:
+            assert getattr(decorated, "__command_type__", None) == "outside_core"
+        finally:
+            command_type_registry.unregister("outside_core")
 
 
 if __name__ == "__main__":

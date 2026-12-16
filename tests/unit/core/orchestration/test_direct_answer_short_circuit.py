@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-11
 
 Description:
     Unit tests for the trivial-turn direct-answer short-circuit.
@@ -312,12 +312,6 @@ class TestLightweightIntentLabel:
     def _intent(self, text: str) -> str:
         return _lightweight_intent_detection([_user(text)])["intent"]["primary"]
 
-    def test_hint_is_gone(self) -> None:
-        intent = _lightweight_intent_detection(
-            [_user("Evaluate the tradeoffs of a four-day work week")]
-        )["intent"]
-        assert "strategy_hint" not in intent
-
     def test_named_workflow_reads_as_tool_usage(self) -> None:
         assert (
             self._intent(
@@ -367,7 +361,7 @@ class TestRecordRoutingDecision:
             return_value=redis,
         ):
             conversation_analysis_module._record_routing_decision(
-                decision, word_count=2, message_count=3
+                decision, word_count=2, message_count=3, tenant_id="acme"
             )
         return pipe
 
@@ -394,6 +388,7 @@ class TestRecordRoutingDecision:
         pipe = self._record(decision)
         incremented = {call.args[1] for call in pipe.hincrby.call_args_list}
         assert incremented == {expected_field, "total"}
+        assert {call.args[0].split(":", 1)[0] for call in pipe.hincrby.call_args_list} == {"acme"}
         assert pipe.expire.called
         assert pipe.execute.called
 
@@ -406,6 +401,7 @@ class TestRecordRoutingDecision:
                 {"full_analysis": False, "lightweight": False, "reason": "simple_query"},
                 word_count=1,
                 message_count=1,
+                tenant_id="acme",
             )
 
 

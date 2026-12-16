@@ -5,25 +5,27 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-12-10
 
 Description:
     Leading ``{tenant_id}:`` prefix for application Redis keys and pub/sub
     channels so ElastiCache RBAC globs ``~{tenant_id}:*`` / ``&{tenant_id}:*``
     match. Writers store the collapsed logical shape for every tenant-scoped
-    application family (issue #218): no inner tenant and no ``imf:``
-    (``{tenant}:mem:…``, ``{tenant}:conv:…``, ``{tenant}:vault:…``,
-    ``{tenant}:tenant:meta``, …). Readers do not dual-read leftover
-    ``{tenant}:imf:…`` or unprefixed ``imf:mem:…`` keys.
+    application family: no inner tenant (``{tenant}:mem:…``,
+    ``{tenant}:conv:…``, ``{tenant}:vault:…``, ``{tenant}:tenant:domain``, …).
+    Readers read only that shape.
     Shared control-plane keys use the ``motet:`` product prefix
     (MCP, function discovery, ``motet:tenant:index``). User workflows
     are tenant-scoped (``{tenant}:user_wf:…``, issue #234).
     Tenant EventBus channels are ``{tenant}:events:channel``
     (issue #233); ``motet:events:channel`` is platform-only. Task streams
-    and join keys are ``{tenant}:task:…`` (issue #228 slice B). MCP I/O
-    streams are ``[{tenant}:]mcp:[{manager_id}:]mcp-…`` (issue #235);
-    ``motet:mcp:`` lifecycle signals and ``{manager_id}:mcp-control`` stay
-    shared. Tenant id ``mcp`` is reserved.
+    and join keys are ``{tenant}:task:…`` (issue #228 slice B); a stream a
+    caller names that is not a task response stream is
+    ``{tenant}:stream:…`` (``task_stream_key``). MCP I/O
+    streams are ``{tenant}:mcp:{seat_id}:mcp-…``, under the id of the MCP
+    server seat that serves them, and a local-inference manager's status keys
+    are ``{tenant}:manager:{manager_id}:…`` (``manager_key``). Tenant id ``mcp``
+    is reserved.
 
     Tenant KEKs (``vault:`` + ``encryption:tenant:{tid}``) store under
     ``{tid}:vault:…``. Platform secrets (API keys, langfuse, system_config)
@@ -32,9 +34,14 @@ Description:
 
 Dependencies:
     - motet.core.distributed.redis_manager: structured-data store/retrieve
+    - motet_sdk.vault_ids: the platform-only and tenant KEK credential ids
+    - motet_sdk.streams: the task response stream pattern (``task:{id}:response[:…]``)
 
 Usage:
-    from motet.core.distributed.tenant_keys import tenant_key, product_key, vault_index_key
+    from motet.core.distributed.tenant_keys import normalize_tenant_id, tenant_key, product_key
+
+    normalize_tenant_id(" Acme ")  # "acme"
+    normalize_tenant_id(None)      # ""
 
     key = tenant_key("acme", "conv:default:user-1")
     # "acme:conv:default:user-1"
@@ -46,91 +53,167 @@ Usage:
     # "acme:task:t-1:response"
     tenant_key("acme", "vault:credential:encryption:tenant:acme")
     # "acme:vault:credential:encryption:tenant:acme"
-    vault_index_key("acme")
-    # "acme:vault:index"
-    vault_index_key(None)
-    # "motet:vault:index"
 
-    command_id_from_cmd_key("motet-global:cmd:meta:abc")  # "abc"
-    for key in iter_cmd_keys_sync(redis, kind="meta"):
-        ...
+    command_id_from_cmd_key("platform:cmd:meta:abc")  # "abc"
+    tenant_id_from_cmd_key("acme:cmd:meta:abc")       # "acme"
 
 Notes:
-    - Do not prefix MCP lifecycle signals, worker readiness, or other
-      shared infrastructure keys.
+    - Every lock says its plane (``scoped_lock_key``): a tenant's is
+      ``{tenant}:lock:{name}``, the platform's ``lock:platform:{name}``; no
+      other ``lock:`` key exists.
+    - ``normalize_tenant_id`` is the one tenant-id normalizer (strip, lower
+      case). Tenant ids are lower-case slugs at creation, so every compare,
+      key and lookup goes through it.
+    - A tenant's seat's runtime keys, its tenant's fleet sets and its
+      command stream carry the tenant first (``seat_key``,
+      ``worker_stream_name``: ``{tenant}:worker:registration:{id}``,
+      ``{tenant}:worker:ready``, ``{tenant}:worker.{id}``); a blank-pool
+      seat's and a platform member's are unprefixed (``seat_scope`` is ""
+      for them). Other shared infrastructure keys stay
+      unprefixed.
     - Tenant EventBus pub/sub is ``{tenant}:events:channel`` (issue #233).
-      Workers ``PSUBSCRIBE *:events:channel``. SSE subscribes to the caller
+      A tenant's seat subscribes to its tenant's channel and the platform's;
+      a fleet process that is not a worker (the API) uses ``PSUBSCRIBE
+      *:events:channel``. SSE subscribes to the caller
       tenant only. Platform events stay on ``motet:events:channel``.
     - Task streams / cancel / live index are ``{tenant}:task:…`` (issue #228
-      slice B). Unprefixed ``task:{id}:response`` keys are not read
-      (ephemeral; in-flight turns drop across deploy). Leftover
-      ``celery-`` / ``_kombu`` keys stay unprefixed if present.
-    - MCP I/O streams (issue #235): physical
-      ``{tid}:mcp:{manager_id}:mcp-{service}-{visibility}-{scope}-{type}``.
-      ``mcp:`` is the family (second segment). GLOBAL / discovery stay
-      ``mcp:[{manager_id}:]mcp-…``. Tenant id ``mcp`` is reserved so
-      ``~mcp:*`` cannot claim GLOBAL I/O. Leftover unprefixed
-      ``{manager}:mcp-…`` tenant streams are drop-on-restart, not rewritten.
-      Do not tenant-prefix ``motet:mcp:`` or ``{manager_id}:mcp-control``.
+      slice B). Every write to a task response stream sets
+      ``TASK_RESPONSE_STREAM_TTL_SECONDS`` with the XADD.
+    - MCP I/O streams: physical
+      ``{tid}:mcp:{seat_id}:mcp-{service}-{visibility}-{scope}-{type}``,
+      and ``{tid}:discovery:mcp:{seat_id}:mcp-…`` for tool-schema
+      discovery; ``{seat_id}`` is the MCP server seat that serves the
+      stream and ``{tid}`` its tenant. A local-inference manager's keys are
+      ``{tid}:manager:{manager_id}:…`` and a tenant's managers are listed
+      in ``{tid}:manager:registered``; a manager no tenant owns is the
+      platform tenant's.
     - UnifiedRedisManager does not auto-prefix; callers that know tenant_id
       use these helpers.
     - FT.SEARCH isolation remains TAG filters; search bypasses
       key-pattern ACL.
     - ``RESERVED_TENANT_IDS`` blocks catalog slugs that collide with shared
       prefixes (``motet``, ``imf``, ``worker``, ``lock``, …)
-      and the MCP I/O family (``mcp``). ``motet-global`` is allowed.
+      and the MCP I/O family (``mcp``). ``platform`` is the operator
+      catalog tenant (same slug as the worker assignment sentinel) and is
+      allowed.
       Enforced in ``validate_catalog_id``.
-    - ``tenant_acl_username`` / ``tenant_acl_access_string`` are the local
-      ACL SETUSER and ElastiCache RBAC templates. Do not use that user as
-      the worker broker login (Phase 3).
-    - Debug/admin command scanners must use cmd_key_scan_patterns /
-      iter_cmd_keys_sync. SCAN ``cmd:meta:*`` misses ``{tenant}:cmd:meta:*``.
-    - Vault: infer tenant from ``encryption:tenant:{tid}`` in the credential
-      id (ignore hash ``tenant_id=None``). Platform vault rows stay shared
-      as unprefixed ``motet:vault:…``.
+    - A command key is under its tenant (``{tenant}:cmd:{kind}:{id}``); work
+      across tenants reads each tenant in turn (``tenant_projection.for_each_tenant``),
+      never one SCAN over every tenant.
+    - Vault: a tenant KEK row carries its tenant in the credential id
+      (``encryption:tenant:{tid}``; ignore hash ``tenant_id=None``). Platform
+      vault rows stay shared as unprefixed ``motet:vault:…``
+      (``is_platform_shared_credential``).
     - ``TENANT_SCOPED_PREFIXES`` / ``SHARED_KEY_PREFIXES`` list live families
-      only (``motet:…``, collapsed ``{family}:…``, leftover broker / ``worker:`` /
-      ``lock:``). Classifier rows use those live families only (issue #232).
-    - Envelope AAD binds the collapsed logical name (``stable_aad_logical_key``).
-      Decrypt retries prior physical key names
-      (``payload_aad_key_candidates``), including ``imf:`` names.
-    - Token and vault lookups with no tenant use a ``motet:`` locator
-      written at create time (``GET`` then the tenant key). Callers that
-      have a tenant use ``tenant_key``. Vault retrieve also tries leftover
-      physical names from ``vault_read_key_candidates`` (``None:vault:…``,
-      unprefixed ``vault:…``, ``imf:vault:…``) so a locator miss still
-      opens a row that EXISTS.
-    - Vault list reads ``{tid}:vault:index`` / ``motet:vault:index``
-      (SET of credential ids). Store and delete update that SET.
+      only (``{family}:…``; ``motet:…``, ``worker:`` / ``lock:``).
+      ``SHARED_KEY_PREFIXES`` derives ``RESERVED_TENANT_IDS``; the Valkey
+      gateway inventory test checks both lists against its key families.
+    - Envelope AAD binds the key without its tenant prefix
+      (``stable_aad_logical_key``), e.g. ``mem:{motet}:{id}``.
+    - Token lookups with no tenant use a ``motet:`` locator written at
+      create time (``GET`` then the tenant key). Callers that have a tenant
+      use ``tenant_key``. A vault row's Valkey copy lives at
+      ``{tid}:vault:…`` or, for platform credentials and rows the platform
+      writes without a tenant, ``motet:vault:…`` (its record is Postgres);
+      a reader with a tenant reads only its own
+      (``DistributedVaultService._candidate_homes``).
+    - ``SHARED_KEK_TENANTS`` names the shared tenant whose KEK the vault's
+      ``/resolve`` serves to a seat of another tenant (not a bundle seat).
+      ``PLATFORM_OWN_TENANTS`` is it and the platform tenant: the tenants
+      whose keys are on the platform plane.
+    - ``is_platform_only_credential`` (platform-shared and ``platform:``
+      ids) and ``is_tenant_kek_credential`` name the credentials the vault
+      API and ``motet.vault`` refuse to tenant writers;
+      ``is_provider_credential`` (a tenant's ``provider:{p}`` keys) the ones
+      only the providers API writes and only model inference reads, and
+      ``is_webhook_secret_credential`` (``webhook:{source}``) the ones only
+      the webhooks API writes and only its receiver reads, and
+      ``is_mcp_server_credential`` (``mcp_server:{server}:key``) the ones
+      only the remote servers API writes and only the worker that starts
+      the server reads. They and
+      ``PLATFORM_VAULT_CREDENTIAL_IDS`` are defined in
+      ``motet_sdk.vault_ids`` and re-exported here, so the SDK's local
+      runtime stand-in refuses the same ids. Every image imports this
+      module, the scheduler among them with the SDK installed without its
+      dependencies, so ``import motet_sdk`` must need nothing outside the
+      scheduler's group (``tests/unit/workers/test_image_profiles.py``).
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+# The vault ids that belong to the platform: one copy, shared with the SDK's
+# local runtime stand-in so a laptop refuses what a seat refuses.
+from motet_sdk.vault_ids import (  # noqa: F401 - re-exported for the vault service, API and helper
+    DEVICE_BROKER_CREDENTIAL_PREFIX,
+    DEVICE_BROKER_KEY_ID,
+    MCP_SERVER_CREDENTIAL_PREFIX,
+    PLATFORM_PRIVATE_CREDENTIAL_PREFIX,
+    PLATFORM_VAULT_CREDENTIAL_IDS,
+    PROVIDER_CREDENTIAL_PREFIX,
+    TENANT_KEK_CREDENTIAL_PREFIX,
+    WEBHOOK_SECRET_PREFIX,
+    is_device_broker_credential,
+    is_mcp_server_credential,
+    is_platform_only_credential,
+    is_platform_private_credential,
+    is_platform_shared_credential,
+    is_provider_credential,
+    is_tenant_kek_credential,
+    is_webhook_secret_credential,
+)
+# A task's response stream and its children: one pattern, shared with the SDK's stream rules.
+from motet_sdk.streams import TASK_RESPONSE_STREAM
 
 # Shared / infrastructure keys that must NOT receive a tenant prefix.
-# Live Motet families write ``motet:``. ``LEGACY_PRODUCT_PREFIX`` is reserved
-# as a tenant-id slug and for envelope AAD historical names only.
 PRODUCT_PREFIX = "motet:"
-LEGACY_PRODUCT_PREFIX = "imf:"
+# Streams a caller names that are not a task's response stream (``task_stream_key``).
+NAMED_STREAM_PREFIX = "stream:"
+
+# The platform's own tenant: its system work and state, no people. Same slug
+# as MOTET_WORKER_ASSIGNED_TENANT_ID=platform. Reserved as a *product compute
+# domain* (no provision/claim, no seat), but a valid catalog id and Redis
+# first segment (``platform:cmd:…``).
+PLATFORM_TENANT_ID = "platform"
+
+# What a tenant id may look like: a lower-case slug, the first segment of its keys.
+TENANT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+def is_platform_tenant_id(tenant_id: Optional[str]) -> bool:
+    """True only for ``platform`` (any spelling ``normalize_tenant_id`` folds to it); an empty tenant is not it."""
+    return normalize_tenant_id(tenant_id) == PLATFORM_TENANT_ID
+
+
+# The staff's organization: ``motet-admin`` is a platform admin only here. A
+# product tenant like any other (its own seats, keys and conversations); the
+# platform worker seeds it at boot.
+OPERATOR_TENANT_ID = "operator"
+
+# The one shared tenant whose KEK a seat may read besides its own: MCP
+# discovery instances run as ``discovery-tenant`` (``MCP_DISCOVERY_TENANT_ID``).
+# The vault's ``/resolve`` serves it to every seat but a bundle seat.
+SHARED_KEK_TENANTS = frozenset({"discovery-tenant"})
+
+# The platform's own tenants: their keys are on the platform plane, not in a tenant Valkey.
+PLATFORM_OWN_TENANTS = frozenset({PLATFORM_TENANT_ID, *SHARED_KEK_TENANTS})
 
 SHARED_KEY_PREFIXES: Tuple[str, ...] = (
     "healthcheck:",
-    "motet:mcp:",
-    "motet:manager_status:",
     "motet:events:",
     "motet:function_discovery",
     "motet:fd:",
-    "motet:surface:",
+    "motet:fd_blob:",
+    "motet:docs_index:",
     "motet:tenant:index",
+    "motet:catalog:",
     "motet:ratelimit:",
     "motet:trace:",
     "motet:vault:",
     "motet:auth:",
-    "edge_device:wg_peer_ip_counter",
     "worker:",
-    "manager:status:",
-    "manager:registered",
+    "autoclaim:",
     "lock:",
 )
 
@@ -138,43 +221,65 @@ SHARED_KEY_PREFIXES: Tuple[str, ...] = (
 # Platform vault rows under ``motet:vault:`` stay unprefixed (no usable tenant).
 TENANT_SCOPED_PREFIXES: Tuple[str, ...] = (
     "mem:",
+    "tidx:",
     "memvec:",
+    "memory:",
+    "policy:",
+    "surfaces:",
     "openai_compat:",
     "model_profiles:",
-    "tenant:meta:",
-    "tenant:motet:",
-    "auth:refresh_token:",
-    "auth:service_account:",
+    "tenant:domain",
+    "tenant:catalog_",
+    "fd:",
+    "fd_blob",
+    "docs_index",
+    "function_discovery:",
     "vault:",
     "cmd:data:",
-    "cmd:result:",
     "cmd:outcome:",
     "cmd:meta:",
     "conversation:",
     "turn_checkpoint:",
     "workflow_checkpoint:",
     "workflow_control:",
+    "workflow_runs:",
     "art:",
     "idx:art:",
     "meta:art:",
     "budget:",
     "cost:",
+    "wake:",
+    "result:done:",
     "events:",
     "task:",
+    "stream:",
     "tasks:live:",
-    "workspace:container:",
+    "workspace:",
     "artifact_chunk:",
-    "edge_device:",
+    "artifacts:",
+    "device_registry:",
+    "devices:",
+    "previews:",
     "user_wf:",
     "mcp:",
-)
-
-# Historical AAD names whose leftover logical is ``imf:{collapsed}``.
-_STRIP_LEGACY_COLLAPSED_PREFIXES: Tuple[str, ...] = (
-    "openai_compat:",
-    "auth:refresh_token:",
-    "auth:service_account:",
-    "vault:",
+    "manager:",
+    "discovery:",
+    "audit:",
+    "activity:",
+    "approvals:",
+    "checks:",
+    "spawn_wait:",
+    "bundle_state:",
+    "bundle_registry:",
+    "lock:",
+    "platform_catalog:",
+    "worker:",
+    "worker.",
+    "roster",
+    "handlers:",
+    "webhooks:",
+    "connections:",
+    "lockbox:",
 )
 
 # Global catalogs (``motet:tenant:index``, WG IP counter) stay in
@@ -193,49 +298,55 @@ def _catalog_slug_segment(prefix: str) -> Optional[str]:
 
 
 # Tenant ids that would collide with shared control-plane keys (``motet:…``,
-# ``imf:…``, ``worker:``, ``lock:``, …) and with ElastiCache
-# globs ``~{tenant_id}:*``. ``motet-global`` is a different first segment.
-# ``mcp`` is the MCP I/O family (``{tid}:mcp:…`` / GLOBAL ``mcp:…``).
-# Not derived from SHARED_KEY_PREFIXES — those use ``motet:mcp:``.
-_EXTRA_RESERVED_TENANT_IDS: frozenset[str] = frozenset({"mcp"})
+# ``worker:``, ``lock:``, …) and with ElastiCache globs ``~{tenant_id}:*``.
+# ``platform`` is a different first segment (``motet`` is reserved;
+# ``platform`` is not). ``mcp`` is the MCP I/O family (``{tid}:mcp:…``);
+# it is not a shared prefix, so it is listed here. ``imf`` stays out of the
+# tenant namespace. ``assets`` and ``images`` are the folders the bundled
+# apps serve their own files from, beside the organization in an address
+# (``/manage/<organization>/...``, ``/manage/assets/...``).
+_EXTRA_RESERVED_TENANT_IDS: frozenset[str] = frozenset({"mcp", "imf", "assets", "images"})
 
 RESERVED_TENANT_IDS: frozenset[str] = frozenset(
     slug
     for slug in (
         _catalog_slug_segment(PRODUCT_PREFIX),
-        _catalog_slug_segment(LEGACY_PRODUCT_PREFIX),
         *(_catalog_slug_segment(prefix) for prefix in SHARED_KEY_PREFIXES),
     )
     if slug
 ) | _EXTRA_RESERVED_TENANT_IDS
 
-# Hash / leftover values that must never become ``None:imf:vault:…``.
+# Hash values that are not a tenant (``None`` stringified by a hash write).
 _UNUSABLE_TENANT_IDS = frozenset({"", "none", "null", "nil", "undefined", "n/a"})
-_VAULT_KEK_MARKER = "encryption:tenant:"
-# Shared platform vault credential ids. Stay unprefixed even if metadata
-# hash ``tenant_id`` is a real catalog slug (QA had ``default_tenant``).
-PLATFORM_VAULT_CREDENTIAL_IDS: frozenset[str] = frozenset(
-    {
-        "openai_api_key",
-        "anthropic_api_key",
-        "github_personal_token",
-        "langfuse",
-        "system_config",
-    }
-)
 
-# Logical names used by vault_index_key / event_bus_channel. Physical keys are
-# ``{tid}:vault:index`` / ``motet:vault:index`` and
+
+# Logical name used by event_bus_channel. Physical keys are
 # ``{tid}:events:channel`` / ``motet:events:channel``.
-VAULT_INDEX_LOGICAL = "vault:index"
 EVENT_BUS_LOGICAL_CHANNEL = "events:channel"
 EVENT_BUS_PSUBSCRIBE_PATTERN = "*:events:channel"
 
 
+def normalize_tenant_id(tenant_id: Any) -> str:
+    """The canonical spelling of a tenant id: stripped and lower case; ``""`` for none.
+
+    Tenant ids are lower-case slugs from creation (``tenant_registry.ID_PATTERN``),
+    so every comparison, key and lookup uses this form.
+    """
+    return str(tenant_id or "").strip().lower()
+
+
 def is_reserved_tenant_id(tenant_id: Optional[str]) -> bool:
     """True when *tenant_id* collides with a shared Valkey prefix slug."""
-    tid = (tenant_id or "").strip().lower()
+    tid = normalize_tenant_id(tenant_id)
     return bool(tid) and tid in RESERVED_TENANT_IDS
+
+
+def require_tenant_id(tenant_id: Optional[str], *, field: str = "tenant_id") -> str:
+    """Return a non-empty tenant id or raise. Does not invent a catch-all tenant."""
+    tid = normalize_tenant_id(tenant_id)
+    if not tid:
+        raise ValueError(f"{field} is required")
+    return tid
 
 
 def is_usable_tenant_id(tenant_id: Optional[str]) -> bool:
@@ -253,12 +364,10 @@ def is_usable_tenant_id(tenant_id: Optional[str]) -> bool:
 
 
 def _product_suffix(logical_key: str) -> str:
-    """Strip a leading ``motet:`` or leftover ``imf:`` product prefix."""
+    """Strip a leading ``motet:`` product prefix."""
     raw = (logical_key or "").strip()
     if raw.startswith(PRODUCT_PREFIX):
         return raw[len(PRODUCT_PREFIX) :]
-    if raw.startswith(LEGACY_PRODUCT_PREFIX):
-        return raw[len(LEGACY_PRODUCT_PREFIX) :]
     return raw
 
 
@@ -270,34 +379,39 @@ def product_key(logical_key: str) -> str:
     return f"{PRODUCT_PREFIX}{suffix}"
 
 
-def vault_index_key(tenant_id: Optional[str] = None) -> str:
-    """SET of credential ids: ``{tid}:vault:index`` or ``motet:vault:index``."""
-    tid = (tenant_id or "").strip()
-    if is_usable_tenant_id(tid):
-        return tenant_key(tid, VAULT_INDEX_LOGICAL)
-    return product_key(VAULT_INDEX_LOGICAL)
-
-
 def event_bus_channel(tenant_id: Optional[str] = None) -> str:
     """
     Pub/sub channel for EventBus.
 
     Usable tenant → ``{tenant_id}:events:channel``. Otherwise the platform
     channel ``motet:events:channel`` (circuit breaker and other no-tenant
-    events). Issue #233.
+    events), and so for the shared MCP discovery identity
+    (``SHARED_KEK_TENANTS``): it is no tenant with a Valkey or subscribers of
+    its own, and its events (a discovery instance's) are the platform's.
+    Issue #233.
     """
-    tid = (tenant_id or "").strip()
-    if is_usable_tenant_id(tid):
+    tid = normalize_tenant_id(tenant_id)
+    if is_usable_tenant_id(tid) and tid not in SHARED_KEK_TENANTS:
         return tenant_key(tid, EVENT_BUS_LOGICAL_CHANNEL)
     return product_key(EVENT_BUS_LOGICAL_CHANNEL)
 
 
-def _maybe_tenant_logical(tenant_id: Optional[str], logical_key: str) -> str:
-    """Prefix ``logical_key`` when tenant is usable; otherwise leave unprefixed."""
-    tid = (tenant_id or "").strip()
-    if is_usable_tenant_id(tid):
-        return tenant_key(tid, logical_key)
-    return logical_key
+def _task_tenant_logical(tenant_id: Optional[str], logical_key: str) -> str:
+    """``{tenant}:{logical_key}`` for a task key; a task key without a tenant is refused.
+
+    Every dispatch carries a tenant, so a task key built without one is a
+    caller that lost it, and an unprefixed key is outside every seat's keys.
+    """
+    tid = normalize_tenant_id(tenant_id)
+    if not is_usable_tenant_id(tid):
+        raise ValueError(f"task key {logical_key!r} needs a tenant (got {tenant_id!r})")
+    return tenant_key(tid, logical_key)
+
+
+# Every XADD to a task response stream (``{tenant}:task:{id}:response`` and
+# its ``:{loop_id}`` children) sets this TTL in the same round trip, so a
+# stream expires an hour after its last event however it was first written.
+TASK_RESPONSE_STREAM_TTL_SECONDS = 3600
 
 
 def task_response_stream(
@@ -309,9 +423,9 @@ def task_response_stream(
     """
     Unified task response stream (ADR-0050 / issue #228 slice B).
 
-    Usable tenant → ``{tenant_id}:task:{task_id}:response``. Otherwise the
-    legacy unprefixed ``task:{task_id}:response``. Optional ``loop_id``
-    appends ``:{loop_id}`` for nested agent / spawn_agents streams.
+    ``{tenant_id}:task:{task_id}:response``; a tenant is required. Optional
+    ``loop_id`` appends ``:{loop_id}`` for nested agent / spawn_agents streams.
+    Writers expire it ``TASK_RESPONSE_STREAM_TTL_SECONDS`` after each XADD.
     """
     tid = (task_id or "").strip()
     if not tid:
@@ -320,7 +434,34 @@ def task_response_stream(
     extra = (loop_id or "").strip()
     if extra:
         logical = f"{logical}:{extra}"
-    return _maybe_tenant_logical(tenant_id, logical)
+    return _task_tenant_logical(tenant_id, logical)
+
+
+def task_stream_key(tenant_id: Optional[str], stream_key: str) -> str:
+    """A command stream a caller names (``data.stream_key``, a declared ``stream_key``, ``auto``'s, a per-event key).
+
+    A task response stream (``task:{id}:response``, or a child
+    ``task:{id}:response:{loop_id}``) stays where it is under the tenant.
+    Any other name goes under ``{tenant}:stream:``: a stream write is an
+    XADD with a trim and an EXPIRE, so a caller's name must never reach the
+    tenant's data keys (conversations, memory, outcomes, checkpoints).
+    ``sales:t1:events`` is ``{tenant}:stream:sales:t1:events``, and so is
+    ``{tenant}:sales:t1:events``. A key without a tenant is refused, as task
+    keys are.
+    """
+    key = (stream_key or "").strip()
+    if not key:
+        raise ValueError("a stream key is required")
+    logical = strip_tenant_prefix(tenant_id or "", _task_tenant_logical(tenant_id, key))
+    if not TASK_RESPONSE_STREAM.match(logical) and not logical.startswith(NAMED_STREAM_PREFIX):
+        logical = f"{NAMED_STREAM_PREFIX}{logical}"
+    return _task_tenant_logical(tenant_id, logical)
+
+
+def is_task_response_stream(tenant_id: Optional[str], stream_key: str) -> bool:
+    """Whether a resolved key is a task's response stream or one of its children (``task:{id}:response[:…]``)."""
+    return bool(TASK_RESPONSE_STREAM.match(strip_tenant_prefix(normalize_tenant_id(tenant_id), stream_key or "")))
+
 
 
 def task_response_stream_for(context: Any, *, loop_id: Optional[str] = None) -> str:
@@ -348,7 +489,7 @@ def task_control_key(tenant_id: Optional[str], scope_id: str) -> str:
     sid = (scope_id or "").strip()
     if not sid:
         raise ValueError("scope_id is required for a task control key")
-    return _maybe_tenant_logical(tenant_id, f"task:control:{sid}")
+    return _task_tenant_logical(tenant_id, f"task:control:{sid}")
 
 
 def task_waiters_key(tenant_id: Optional[str], scope_id: str) -> str:
@@ -356,7 +497,26 @@ def task_waiters_key(tenant_id: Optional[str], scope_id: str) -> str:
     sid = (scope_id or "").strip()
     if not sid:
         raise ValueError("scope_id is required for a task waiters key")
-    return _maybe_tenant_logical(tenant_id, f"task:waiters:{sid}")
+    return _task_tenant_logical(tenant_id, f"task:waiters:{sid}")
+
+
+def task_wake_key(tenant_id: Optional[str], waiter_id: str, kind: str) -> str:
+    """A parked waiter's wake list ``{tenant}:wake:{{waiter}}:{kind}`` (``cancel`` or ``result``).
+
+    The waiter id is hash-tagged so its wake lists and result marker share a slot.
+    """
+    wid = (waiter_id or "").strip()
+    if not wid:
+        raise ValueError("waiter_id is required for a wake key")
+    return _task_tenant_logical(tenant_id, f"wake:{{{wid}}}:{kind}")
+
+
+def task_result_done_key(tenant_id: Optional[str], waiter_id: str) -> str:
+    """A waiter's sticky result-done marker ``{tenant}:result:done:{{waiter}}``."""
+    wid = (waiter_id or "").strip()
+    if not wid:
+        raise ValueError("waiter_id is required for a result-done key")
+    return _task_tenant_logical(tenant_id, f"result:done:{{{wid}}}")
 
 
 def task_live_key(tenant_id: Optional[str], task_id: str) -> str:
@@ -364,15 +524,8 @@ def task_live_key(tenant_id: Optional[str], task_id: str) -> str:
     tid = (task_id or "").strip()
     if not tid:
         raise ValueError("task_id is required for a task live key")
-    return _maybe_tenant_logical(tenant_id, f"task:live:{tid}")
+    return _task_tenant_logical(tenant_id, f"task:live:{tid}")
 
-
-def is_unified_task_response_stream(stream_key: str) -> bool:
-    """True for ``task:{id}:response`` or ``{tenant}:task:{id}:response``."""
-    key = (stream_key or "").strip()
-    if not key.endswith(":response"):
-        return False
-    return key.startswith("task:") or ":task:" in key
 
 
 def tasks_live_index_key(
@@ -382,214 +535,15 @@ def tasks_live_index_key(
     """
     Live-task index for a principal.
 
-    Usable tenant → ``{tenant_id}:tasks:live:{principal}`` (no inner tenant).
-    Otherwise ``tasks:live:{tenant_or_global}:{principal}``.
+    ``{tenant_id}:tasks:live:{principal}``; a tenant is required, as for task keys.
     """
     principal = (principal_id or "").strip() or "unknown"
-    tid = (tenant_id or "").strip()
-    if is_usable_tenant_id(tid):
-        return tenant_key(tid, f"tasks:live:{principal}")
-    tenant_seg = tid or "global"
-    return f"tasks:live:{tenant_seg}:{principal}"
-
-
-def _vault_family_rest(logical_key: str) -> Optional[str]:
-    """Return the suffix after ``motet:vault:``, ``imf:vault:``, or ``vault:``."""
-    raw = logical_key or ""
-    if raw.startswith("motet:vault:"):
-        return raw[len("motet:vault:") :]
-    if raw.startswith("imf:vault:"):
-        return raw[len("imf:vault:") :]
-    if raw.startswith("vault:"):
-        return raw[len("vault:") :]
-    return None
-
-
-def is_vault_family_logical_key(logical_key: str) -> bool:
-    """True for vault rows under ``imf:vault:`` or collapsed ``vault:``."""
-    return _vault_family_rest(logical_key) is not None
-
-
-def is_vault_kek_logical_key(logical_key: str) -> bool:
-    """True for vault rows whose credential id is ``encryption:tenant:…``."""
-    rest = _vault_family_rest(logical_key)
-    return rest is not None and _VAULT_KEK_MARKER in (logical_key or "")
-
-
-def is_platform_vault_logical_key(logical_key: str) -> bool:
-    """True for shared platform vault rows (API keys, langfuse, system_config)."""
-    rest = _vault_family_rest(logical_key)
-    if rest is None or is_vault_kek_logical_key(logical_key):
-        return False
-    _kind, sep, credential_id = rest.partition(":")
-    if not sep or not credential_id:
-        return False
-    return credential_id.split(":", 1)[0] in PLATFORM_VAULT_CREDENTIAL_IDS
-
-
-def vault_kek_tenant_id(logical_key: str) -> Optional[str]:
-    """
-    Tenant id embedded in a vault KEK credential id.
-
-    ``imf:vault:metadata:encryption:tenant:demo`` → ``demo``.
-    ``vault:metadata:encryption:tenant:demo`` → ``demo``.
-    Rejects ``None`` / empty / MagicMock leftovers. Does not read hash fields.
-    """
-    raw = logical_key or ""
-    if not is_vault_kek_logical_key(raw):
-        return None
-    rest = raw.split(_VAULT_KEK_MARKER, 1)[1]
-    tid = rest.split(":")[0].strip()
-    return tid if is_usable_tenant_id(tid) else None
-
-
-def is_collapsed_conv_family(logical_key: str) -> bool:
-    """True for ``conv:`` registry/owner/children, not ``conversation:`` transcripts."""
-    raw = logical_key or ""
-    return raw.startswith("conv:") and not raw.startswith("conversation:")
-
-
-def _historical_logical_key(logical_key: str, tenant_id: Optional[str] = None) -> str:
-    """
-    Drop ``imf:`` and the inner tenant from tenant-scoped application keys.
-
-    ``imf:mem:{motet}:{tenant}:{rest}`` → ``mem:{motet}:{rest}``
-    ``imf:conv:{motet}:{tenant}:{principal}`` → ``conv:{motet}:{principal}``
-    ``imf:conv:owner:{motet}:{tenant}:{cid}`` → ``conv:owner:{motet}:{cid}``
-    ``imf:conv:children:{tenant}:{cid}`` → ``conv:children:{cid}``
-    ``imf:memvec:{id}`` → ``memvec:{id}``
-    ``imf:model_profiles:{tenant}:{name}`` → ``model_profiles:{name}``
-    ``imf:tenant:meta:{tenant}`` → ``tenant:meta``
-    ``imf:tenant:motet:{tenant}:{motet}`` → ``tenant:motet:{motet}``
-    ``imf:tenant:motet:index:{tenant}`` → ``tenant:motet:index``
-    ``imf:openai_compat:…`` → ``openai_compat:…``
-    ``imf:auth:refresh_token:…`` → ``auth:refresh_token:…``
-    ``imf:auth:service_account:…`` → ``auth:service_account:…``
-    ``imf:vault:…`` → ``vault:…``
-
-    Shared catalogs (``motet:tenant:index``, MCP, events) are unchanged.
-    Already-collapsed keys and ``motet:`` product keys are returned as-is.
-    """
-    del tenant_id
-    raw = (logical_key or "").strip()
-    if not raw:
-        return raw
-    if raw.startswith(PRODUCT_PREFIX):
-        return raw
-    if raw.startswith("mem:") or raw.startswith("memvec:") or is_collapsed_conv_family(raw):
-        return raw
-    if raw.startswith("openai_compat:") or raw.startswith("model_profiles:"):
-        return raw
-    if raw == "tenant:meta" or raw.startswith("tenant:meta:"):
-        return "tenant:meta"
-    if raw == "tenant:motet:index" or raw.startswith("tenant:motet:index:"):
-        return "tenant:motet:index"
-    if raw.startswith("tenant:motet:"):
-        return raw
-    if raw.startswith(("auth:refresh_token:", "auth:service_account:", "vault:")):
-        return raw
-    if raw.startswith("imf:memvec:"):
-        return f"memvec:{raw[len('imf:memvec:'):]}"
-    if raw.startswith("imf:conv:owner:"):
-        parts = raw.split(":")
-        if len(parts) >= 6:
-            return f"conv:owner:{parts[3]}:{':'.join(parts[5:])}"
-        return raw
-    if raw.startswith("imf:conv:children:"):
-        parts = raw.split(":")
-        if len(parts) >= 5:
-            return f"conv:children:{':'.join(parts[4:])}"
-        return raw
-    if raw.startswith("imf:conv:"):
-        parts = raw.split(":")
-        if len(parts) >= 5:
-            return f"conv:{parts[2]}:{':'.join(parts[4:])}"
-        return raw
-    if raw.startswith("imf:mem:"):
-        parts = raw.split(":")
-        if len(parts) >= 4:
-            rest = ":".join(parts[4:])
-            return f"mem:{parts[2]}:{rest}" if rest else f"mem:{parts[2]}"
-        return raw
-    if raw.startswith("imf:model_profiles:"):
-        parts = raw.split(":")
-        if len(parts) >= 4:
-            return f"model_profiles:{':'.join(parts[3:])}"
-        return f"model_profiles:{raw[len('imf:model_profiles:'):]}"
-    if raw.startswith("imf:tenant:motet:index:"):
-        return "tenant:motet:index"
-    if raw.startswith("imf:tenant:motet:"):
-        parts = raw.split(":")
-        if len(parts) >= 5:
-            return f"tenant:motet:{':'.join(parts[4:])}"
-        return raw
-    if raw.startswith("imf:tenant:meta:"):
-        return "tenant:meta"
-    if raw.startswith("imf:openai_compat:"):
-        return f"openai_compat:{raw[len('imf:openai_compat:'):]}"
-    if raw.startswith("imf:auth:refresh_token:"):
-        return f"auth:refresh_token:{raw[len('imf:auth:refresh_token:'):]}"
-    if raw.startswith("imf:auth:service_account:"):
-        return f"auth:service_account:{raw[len('imf:auth:service_account:'):]}"
-    if raw.startswith("imf:vault:"):
-        return f"vault:{raw[len('imf:vault:'):]}"
-    return raw
-
-
-def expand_legacy_logical_keys(logical_key: str, tenant_id: str) -> Tuple[str, ...]:
-    """Phase-2 / pre-Phase-2 logical keys for rewrite dests and envelope AAD."""
-    tid = (tenant_id or "").strip()
-    collapsed = _historical_logical_key(logical_key, tid)
-    keys: List[str] = []
-    if collapsed.startswith("memvec:"):
-        keys.append(f"imf:memvec:{collapsed[len('memvec:'):]}")
-    elif collapsed.startswith("conv:owner:"):
-        rest = collapsed[len("conv:owner:") :]
-        motet, sep, cid = rest.partition(":")
-        if tid and sep:
-            keys.append(f"imf:conv:owner:{motet}:{tid}:{cid}")
-    elif collapsed.startswith("conv:children:"):
-        cid = collapsed[len("conv:children:") :]
-        if tid and cid:
-            keys.append(f"imf:conv:children:{tid}:{cid}")
-    elif is_collapsed_conv_family(collapsed):
-        rest = collapsed[len("conv:") :]
-        motet, sep, principal = rest.partition(":")
-        if tid and sep:
-            keys.append(f"imf:conv:{motet}:{tid}:{principal}")
-    elif collapsed.startswith("mem:"):
-        rest = collapsed[len("mem:") :]
-        motet, sep, remainder = rest.partition(":")
-        if tid:
-            keys.append(f"imf:mem:{motet}:{tid}:{remainder}" if sep else f"imf:mem:{motet}:{tid}")
-    elif collapsed == "tenant:meta":
-        if tid:
-            keys.append(f"imf:tenant:meta:{tid}")
-    elif collapsed == "tenant:motet:index":
-        if tid:
-            keys.append(f"imf:tenant:motet:index:{tid}")
-    elif collapsed.startswith("tenant:motet:"):
-        motet = collapsed[len("tenant:motet:") :]
-        if tid and motet:
-            keys.append(f"imf:tenant:motet:{tid}:{motet}")
-    elif collapsed.startswith("model_profiles:"):
-        name = collapsed[len("model_profiles:") :]
-        if tid and name:
-            keys.append(f"imf:model_profiles:{tid}:{name}")
-    elif collapsed.startswith(_STRIP_LEGACY_COLLAPSED_PREFIXES):
-        keys.append(f"imf:{collapsed}")
-    seen: set[str] = set()
-    out: List[str] = []
-    for key in keys:
-        if key and key not in seen:
-            seen.add(key)
-            out.append(key)
-    return tuple(out)
+    return _task_tenant_logical(tenant_id, f"tasks:live:{principal}")
 
 
 def tenant_key(tenant_id: str, logical_key: str) -> str:
     """Return ``{tenant_id}:{logical}``. Idempotent if *logical_key* is already prefixed."""
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     key = (logical_key or "").strip()
     if not tid:
         raise ValueError("tenant_id is required for tenant-prefixed Redis keys")
@@ -601,72 +555,105 @@ def tenant_key(tenant_id: str, logical_key: str) -> str:
     return f"{prefix}{key}"
 
 
-def is_tenant_prefixed(tenant_id: str, key: str) -> bool:
-    """True when *key* already starts with ``{tenant_id}:``."""
-    tid = (tenant_id or "").strip()
-    return bool(tid) and (key or "").startswith(f"{tid}:")
-
-
 def strip_tenant_prefix(tenant_id: str, key: str) -> str:
     """Remove a leading ``{tenant_id}:`` when present."""
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     prefix = f"{tid}:"
     if tid and (key or "").startswith(prefix):
         return key[len(prefix) :]
     return key
 
 
-def maybe_tenant_key(tenant_id: Optional[str], logical_key: str) -> str:
-    """Prefix when *tenant_id* is a usable catalog id; otherwise return the logical key."""
-    tid = (tenant_id or "").strip()
-    if not is_usable_tenant_id(tid):
-        return logical_key
-    return tenant_key(tid, logical_key)
+def tenant_or_platform_key(tenant_id: Optional[str], logical_key: str) -> str:
+    """``{tenant}:{logical}``, or the platform tenant's ``platform:{logical}`` when there is no tenant."""
+    return tenant_key(normalize_tenant_id(tenant_id) or PLATFORM_TENANT_ID, logical_key)
 
 
-def vault_read_key_candidates(
-    logical_key: str, tenant_id: Optional[str] = None
-) -> Tuple[str, ...]:
+def manager_key(tenant_id: Optional[str], manager_id: str, logical: str) -> str:
+    """One of a local-inference manager's keys: ``{tenant}:manager:{manager_id}:{logical}``.
+
+    The tenant is the one the manager serves; a manager no tenant owns is the platform tenant's.
     """
-    Physical vault keys that may hold a row: current write shape, then leftovers.
-
-    Current: ``{tid}:vault:…`` when *tenant_id* is usable, else ``motet:vault:…``.
-    Leftovers: ``None:vault:…``, unprefixed ``vault:…``, ``imf:vault:…``,
-    ``{tid}:imf:vault:…``. Exists and retrieve must use this same list.
-    """
-    logical = (logical_key or "").strip()
-    if not logical:
-        return ()
-    logical = _product_suffix(logical)
-    out: List[str] = []
-    seen: set[str] = set()
-
-    def add(key: str) -> None:
-        if key and key not in seen:
-            seen.add(key)
-            out.append(key)
-
-    tid = (tenant_id or "").strip()
-    if is_usable_tenant_id(tid):
-        add(tenant_key(tid, logical))
-        add(f"{tid}:{LEGACY_PRODUCT_PREFIX}{logical}")
-    add(product_key(logical))
-    add(f"None:{logical}")
-    add(logical)
-    add(f"{LEGACY_PRODUCT_PREFIX}{logical}")
-    return tuple(out)
+    mid = (manager_id or "").strip()
+    if not mid:
+        raise ValueError("manager_id is required for a manager key")
+    return tenant_or_platform_key(tenant_id, f"manager:{mid}:{logical}")
 
 
-def family_scan_patterns(logical_prefix: str) -> Tuple[str, ...]:
-    """SCAN globs for the collapsed family only (no leftover ``imf:`` shapes)."""
-    marker = logical_prefix if logical_prefix.endswith(":") else f"{logical_prefix}:"
-    return (f"{marker}*", f"*:{marker}*")
+def manager_registered_key(tenant_id: Optional[str]) -> str:
+    """The set of a tenant's managers' status keys: ``{tenant}:manager:registered``."""
+    return tenant_or_platform_key(tenant_id, "manager:registered")
 
 
-def write_key(redis_client: Any, tenant_id: str, logical_key: str) -> str:
-    """Return the tenant-prefixed key to write."""
-    del redis_client
-    return tenant_key(tenant_id, logical_key)
+# A seat's own runtime keys (registration, tools, utilization, metrics,
+# health), its tenant's fleet sets and its command stream carry the seat's
+# tenant first. A blank-pool seat and a platform member keep the unprefixed
+# names, which are the platform's.
+_PLATFORM_SEAT_SCOPES = frozenset({"", PLATFORM_TENANT_ID, "unassigned"})
+WORKER_STREAM_PREFIX = "worker."
+
+
+def seat_scope(tenant_id: Optional[str]) -> str:
+    """The tenant a seat's keys go under: its product tenant, or "" (the platform's unprefixed keys)."""
+    tid = normalize_tenant_id(tenant_id)
+    if tid in _PLATFORM_SEAT_SCOPES or not is_usable_tenant_id(tid):
+        return ""
+    return tid
+
+
+def seat_key(tenant_id: Optional[str], logical_key: str) -> str:
+    """``{tenant}:{logical}`` for a tenant's seat, ``{logical}`` for a platform or blank one."""
+    scope = seat_scope(tenant_id)
+    return tenant_key(scope, logical_key) if scope else logical_key
+
+
+def worker_stream_name(tenant_id: Optional[str], worker_id: str) -> str:
+    """A worker's command stream: ``{tenant}:worker.{id}`` for a tenant's seat, ``worker.{id}`` otherwise."""
+    wid = (worker_id or "").strip()
+    if not wid:
+        raise ValueError("worker_id is required for a worker stream")
+    return seat_key(tenant_id, f"{WORKER_STREAM_PREFIX}{wid}")
+
+
+def worker_registration_key(tenant_id: Optional[str], worker_id: str) -> str:
+    """A worker's registration hash: ``[{tenant}:]worker:registration:{id}`` (``seat_key``)."""
+    return seat_key(tenant_id, f"worker:registration:{worker_id}")
+
+
+def worker_utilization_key(tenant_id: Optional[str], worker_id: str) -> str:
+    """A worker's utilization hash: ``[{tenant}:]worker:utilization:{id}`` (``seat_key``)."""
+    return seat_key(tenant_id, f"worker:utilization:{worker_id}")
+
+
+def parse_worker_stream(name: str) -> Optional[Tuple[str, str]]:
+    """``(tenant, suffix)`` of a worker command stream (``acme:worker.core_1`` -> ``("acme", "core_1")``,
+    ``worker.platform:wake`` -> ``("", "platform:wake")``); None when ``name`` is not one."""
+    text = name or ""
+    if text.startswith(WORKER_STREAM_PREFIX):
+        return "", text[len(WORKER_STREAM_PREFIX):]
+    tenant, sep, rest = text.partition(":")
+    if sep and rest.startswith(WORKER_STREAM_PREFIX) and seat_scope(tenant) == tenant:
+        return tenant, rest[len(WORKER_STREAM_PREFIX):]
+    return None
+
+
+def command_key(tenant_id: Optional[str], kind: str, command_id: str) -> str:
+    """A command's key ``{tenant}:cmd:{kind}:{id}``; a command with no tenant is the platform tenant's."""
+    return tenant_or_platform_key(tenant_id, f"cmd:{kind}:{command_id}")
+
+
+PLATFORM_LOCK_PREFIX = "lock:platform:"
+
+
+def scoped_lock_key(tenant_id: Optional[str], name: str) -> str:
+    """Lock ``name``'s key: ``{tenant}:lock:{name}``, or ``lock:platform:{name}`` with no tenant or the platform's."""
+    lock_name = (name or "").strip()
+    if not lock_name:
+        raise ValueError("a lock name is required")
+    tid = normalize_tenant_id(tenant_id)
+    if not tid or tid == PLATFORM_TENANT_ID:
+        return f"{PLATFORM_LOCK_PREFIX}{lock_name}"
+    return tenant_key(tid, f"lock:{lock_name}")
 
 
 def _as_keys(keys: Union[str, Sequence[str]]) -> Tuple[str, ...]:
@@ -676,203 +663,20 @@ def _as_keys(keys: Union[str, Sequence[str]]) -> Tuple[str, ...]:
     return tuple(key for key in keys if key)
 
 
-def hgetall_first(redis_client: Any, keys: Union[str, Sequence[str]]) -> Dict[str, Any]:
-    """Return the first non-empty HGETALL among *keys*."""
-    for key in _as_keys(keys):
-        try:
-            data = redis_client.hgetall(key)
-        except Exception:
-            continue
-        if data:
-            return data
-    return {}
+def hgetall_or_empty(redis_client: Any, key: str) -> Dict[str, Any]:
+    """HGETALL *key*; ``{}`` when it is missing. A failed read raises."""
+    return redis_client.hgetall(key) or {}
 
 
-
-
-
-def smembers_union(redis_client: Any, keys: Union[str, Sequence[str]]) -> List[str]:
-    """Decoded SMEMBERS for one key, or the union across several."""
-    seen: set[str] = set()
-    out: List[str] = []
-    for key in _as_keys(keys):
-        try:
-            members = redis_client.smembers(key) or set()
-        except Exception:
-            continue
-        for member in members:
-            decoded = decode_redis_id(member)
-            if decoded in seen:
-                continue
-            seen.add(decoded)
-            out.append(decoded)
-    return out
-
-
-def delete_candidate_keys(redis_client: Any, keys: Union[str, Sequence[str]]) -> int:
-    """Delete each key that exists. Returns the number of keys removed."""
-    removed = 0
-    for key in _as_keys(keys):
-        try:
-            if redis_client.delete(key):
-                removed += 1
-        except Exception:
-            continue
-    return removed
+def smembers_ids(redis_client: Any, key: str) -> List[str]:
+    """Decoded SMEMBERS of *key*; ``[]`` when it is missing. A failed read raises."""
+    members = redis_client.smembers(key) or set()
+    return [decode_redis_id(member) for member in members]
 
 
 def stable_aad_logical_key(redis_key: str, tenant_id: str) -> str:
-    """Collapsed logical name bound into new envelopes (not the physical Redis key)."""
-    logical = strip_tenant_prefix(tenant_id, redis_key)
-    return _historical_logical_key(logical, tenant_id)
-
-
-def payload_aad_key_candidates(redis_key: str, tenant_id: str) -> Tuple[str, ...]:
-    """
-    Redis key names to bind into encrypted-payload AES-GCM AAD.
-
-    New writes use ``stable_aad_logical_key`` (collapsed, no leading tenant).
-    Decrypt also tries the physical key, Phase 2 ``{tenant}:imf:…`` keys, and
-    pre-Phase-2 unprefixed ``imf:…`` keys so historical ciphertext still opens.
-    """
-    raw = (redis_key or "").strip()
-    if not raw:
-        return ()
-    tid = (tenant_id or "").strip()
-    keys: List[str] = []
-    stable = stable_aad_logical_key(raw, tid)
-    if stable:
-        keys.append(stable)
-    if raw not in keys:
-        keys.append(raw)
-    logical = strip_tenant_prefix(tid, raw) if tid else raw
-    if logical and logical not in keys:
-        keys.append(logical)
-    if tid:
-        new_physical = tenant_key(tid, stable or raw)
-        if new_physical not in keys:
-            keys.append(new_physical)
-        for legacy in expand_legacy_logical_keys(stable or logical, tid):
-            phase2 = f"{tid}:{legacy}"
-            if phase2 not in keys:
-                keys.append(phase2)
-            if legacy not in keys:
-                keys.append(legacy)
-    return tuple(keys)
-
-
-def is_shared_key(key: str) -> bool:
-    """True for shared/infrastructure keys that stay unprefixed."""
-    raw = key or ""
-    if raw.startswith("celery-") or raw.startswith("_kombu"):
-        return True
-    return any(raw.startswith(prefix) for prefix in SHARED_KEY_PREFIXES)
-
-
-def is_tenant_scoped_key(logical_key: str) -> bool:
-    """True when the logical (unprefixed) key belongs to a tenant-scoped family."""
-    key = logical_key or ""
-    if is_collapsed_conv_family(key):
-        return True
-    if key == "tenant:meta":
-        return True
-    return any(key.startswith(prefix) for prefix in TENANT_SCOPED_PREFIXES)
-
-
-def infer_tenant_id_from_key(logical_key: str) -> Optional[str]:
-    """
-    Best-effort tenant_id from a *logical* (unprefixed) key.
-
-    Returns None when the tenant is only in the value (cmd:*, art:*, memvec, …)
-    or the embedded id is a sentinel (``None``, MagicMock).
-    """
-    inferred = _infer_tenant_id_from_key_raw(logical_key)
-    return inferred if is_usable_tenant_id(inferred) else None
-
-
-def _infer_tenant_id_from_key_raw(logical_key: str) -> Optional[str]:
-    parts = (logical_key or "").split(":")
-    if len(parts) < 3:
-        return None
-    # idx:art:tenant:{tenant}...
-    if logical_key.startswith("idx:art:tenant:") and len(parts) >= 4:
-        return parts[3] or None
-    # budget:usage:daily:{tenant}:... / budget:config:{tenant}
-    if logical_key.startswith("budget:") and len(parts) >= 3:
-        if parts[1] == "config":
-            return parts[2] or None
-        if len(parts) >= 4:
-            return parts[3] or None
-    # cost:{kind}:{tenant}:...
-    if logical_key.startswith("cost:") and len(parts) >= 3:
-        return parts[2] or None
-    # turn_checkpoint:{tenant}:{motet}:{id}
-    if logical_key.startswith("turn_checkpoint:") and len(parts) >= 3:
-        if parts[1] in {"index", "by_conversation"}:
-            return parts[2] or None
-        return parts[1] or None
-    if logical_key.startswith("workflow_checkpoint:") and len(parts) >= 3:
-        if parts[1] in {"index", "paused"}:
-            return parts[2] or None
-        return parts[1] or None
-    if logical_key.startswith("workflow_control:") and len(parts) >= 3:
-        return parts[1] or None
-    if logical_key.startswith("workspace:container:"):
-        if parts[2] == "index" and len(parts) >= 5 and parts[3] == "tenant":
-            return parts[4] or None
-        if len(parts) >= 4:
-            return parts[2] or None
-    if logical_key.startswith("artifact_chunk:") and len(parts) >= 3:
-        return parts[1] or None
-    if logical_key.startswith("oauth:tokens:") and len(parts) >= 4:
-        return parts[2] or None
-    if is_vault_family_logical_key(logical_key):
-        kek = vault_kek_tenant_id(logical_key)
-        if kek:
-            return kek
-        cache_prefixes = ("vault:cache:", "motet:vault:cache:")
-        if logical_key.startswith(cache_prefixes) and ":t:" in logical_key:
-            after = logical_key.rsplit(":t:", 1)[-1]
-            return after.split(":m:")[0].split(":")[0].strip() or None
-        return None
-    return None
-
-
-def tenant_acl_username(tenant_id: str, *, app_prefix: str = "motet") -> str:
-    """Stable ACL / ElastiCache user id for a tenant-scoped application client."""
-    tid = (tenant_id or "").strip()
-    if not tid:
-        raise ValueError("tenant_id is required for a tenant ACL username")
-    prefix = (app_prefix or "motet").strip() or "motet"
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in tid)[:40]
-    return f"{prefix}-t-{safe}"[:40]
-
-
-def tenant_acl_access_string(tenant_id: str) -> str:
-    """ElastiCache/Valkey ACL access string for a tenant-scoped application user."""
-    tid = (tenant_id or "").strip()
-    if not tid:
-        raise ValueError("tenant_id is required for a tenant ACL access string")
-    return f"on ~{tid}:* &{tid}:* +@read +@write -@dangerous"
-
-
-def already_tenant_prefixed_key(key: str) -> bool:
-    """
-    True when *key* looks like ``{tenant}:{tenant-scoped-family}``.
-
-    A logical key that itself starts with a tenant-scoped family
-    (``cost:conversation:…``, ``idx:art:…``, ``meta:art:…``) is not treated as
-    already prefixed — the first segment is the family, not a tenant id.
-    """
-    raw = key or ""
-    if ":" not in raw:
-        return False
-    if is_tenant_scoped_key(raw) or is_shared_key(raw):
-        return False
-    tenant, rest = raw.split(":", 1)
-    if not tenant or is_shared_key(rest):
-        return False
-    return is_tenant_scoped_key(rest)
+    """The name bound into an envelope's AAD: the key without its tenant prefix."""
+    return strip_tenant_prefix(tenant_id, redis_key)
 
 
 async def retrieve_structured_data_tenant(
@@ -903,44 +707,15 @@ def retrieve_structured_data_tenant_sync(
     )
 
 
-async def store_structured_data_tenant(
-    client_id: str,
-    tenant_id: str,
-    logical_key: str,
-    data: Dict[str, Any],
-    format_type: str = "hash",
-) -> str:
-    """Write structured data to the tenant-prefixed key. Returns the key used."""
-    from .redis_manager import store_structured_data
-
-    key = tenant_key(tenant_id, logical_key)
-    await store_structured_data(client_id, key, data, format_type=format_type)
-    return key
-
-
-def store_structured_data_tenant_sync(
-    client_id: str,
-    tenant_id: str,
-    logical_key: str,
-    data: Dict[str, Any],
-    format_type: str = "hash",
-) -> str:
-    """Sync write to the tenant-prefixed key. Returns the key used."""
-    from .redis_manager import store_structured_data_sync
-
-    key = tenant_key(tenant_id, logical_key)
-    store_structured_data_sync(client_id, key, data, format_type=format_type)
-    return key
-
-
 def first_existing_key(redis_client: Any, keys: Union[str, Sequence[str]]) -> Optional[str]:
-    """Return the first key that EXISTS on *redis_client*, or None."""
+    """The first of *keys* that EXISTS (e.g. a tenant's vault row, then the platform's), or None.
+
+    A failed read raises: skipping to the next candidate would answer with
+    another scope's row.
+    """
     for key in _as_keys(keys):
-        try:
-            if redis_client.exists(key):
-                return key
-        except Exception:
-            continue
+        if redis_client.exists(key):
+            return key
     return None
 
 
@@ -951,18 +726,16 @@ def decode_redis_id(raw: Any) -> str:
     return str(raw)
 
 
-def cmd_key_scan_patterns(kind: str = "meta") -> Tuple[str, ...]:
-    """
-    SCAN globs for command blobs: legacy ``cmd:{kind}:*`` and prefixed
-    ``*:cmd:{kind}:*`` (ADR-0095 Phase 2).
-    """
-    marker = f"cmd:{kind}:"
-    return (f"{marker}*", f"*:{marker}*")
+def decode_redis_text(raw: Any) -> str:
+    """A Redis reply value as text: bytes decoded, a missing value (None) as ``""``."""
+    if raw is None:
+        return ""
+    return decode_redis_id(raw)
 
 
 def command_id_from_cmd_key(key: Any, kind: str = "meta") -> str:
     """
-    Extract command_id from ``cmd:{kind}:{id}`` or ``{tenant}:cmd:{kind}:{id}``.
+    Extract command_id from ``{tenant}:cmd:{kind}:{id}`` (or the logical ``cmd:{kind}:{id}``).
 
     ``str.replace("cmd:meta:", "")`` is wrong on prefixed keys: it leaves the
     tenant prefix in the id and the Tasks view cannot load the command.
@@ -975,37 +748,11 @@ def command_id_from_cmd_key(key: Any, kind: str = "meta") -> str:
     return raw[idx + len(marker) :]
 
 
-def iter_cmd_keys_sync(
-    redis_client: Any, kind: str = "meta", count: int = 300
-) -> Iterator[str]:
-    """Yield unique command keys from both legacy and tenant-prefixed SCAN globs."""
-    seen: set[str] = set()
-    for pattern in cmd_key_scan_patterns(kind):
-        cursor = 0
-        while True:
-            cursor, keys = redis_client.scan(cursor, match=pattern, count=count)
-            for key in keys:
-                decoded = decode_redis_id(key)
-                if decoded in seen:
-                    continue
-                seen.add(decoded)
-                yield decoded
-            if cursor == 0:
-                break
+def tenant_id_from_cmd_key(key: Any, kind: str = "meta") -> str:
+    """The tenant prefix of ``{tenant}:cmd:{kind}:{id}``: the keyspace the record was read from.
 
-
-def zrevrange_ids_with_fallback(
-    redis_client: Any,
-    keys: Union[str, Iterable[str]],
-    start: int = 0,
-    end: int = -1,
-) -> List[str]:
-    """Read a zset from the first non-empty key."""
-    for key in _as_keys(tuple(keys) if not isinstance(keys, str) else keys):
-        try:
-            members = redis_client.zrevrange(key, start, end) or []
-        except Exception:
-            continue
-        if members:
-            return [decode_redis_id(m) for m in members]
-    return []
+    ``""`` for the logical ``cmd:{kind}:{id}``.
+    """
+    raw = decode_redis_id(key)
+    idx = raw.find(f":cmd:{kind}:")
+    return raw[:idx] if idx > 0 else ""

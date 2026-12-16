@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-12
 
 Description:
     Shared helper utilities for performing envelope encryption and decryption
@@ -18,6 +18,7 @@ Dependencies:
     - cryptography: AES-GCM primitives used for encrypting payload bytes
     - structlog: structured logging for observability context
     - motet.core.security.encryption_service: key management + wrapping
+    - motet.core.security.record_errors: unreadable-record mapping for sealed JSON reads
 
 Usage:
     from motet.core.security.envelope_helper import envelope_encrypt_bytes
@@ -39,22 +40,47 @@ Usage:
     )
     plaintext_bytes = decrypt_result.plaintext
 
+    # A sealed JSON record, read by a store:
+    record = envelope_decrypt_json(
+        stored_envelope_json,            # the envelope dict, or its JSON text
+        get_encryption_service(),
+        context="cmd_meta",
+        aad=aad,
+        store="cmd_meta",
+        key="cmd:meta:cmd-1",
+        tenant_id="tenant-123",
+    )
+
 Notes:
     - All helpers enforce tenant_id presence
     - Timing metrics are returned so callers can log/forward them
     - The helper focuses on byte payloads; callers own serialization
+    - A failed AES-GCM tag (wrong key or AAD) raises ``SealedDataMismatch``
+      (an ``EncryptionError``) naming the context and tenant, never an empty
+      error
+    - ``envelope_decrypt_json`` is the read path for a sealed JSON record: a
+      record that is there but does not open (wrong key or AAD, a malformed
+      envelope, plaintext that is not UTF-8 or not JSON) raises
+      ``RecordUnreadable`` and logs ``stored_record_unreadable`` once; an
+      outage (a KEK that could not be fetched, a plain ``EncryptionError``)
+      propagates as itself. ``parse_sealed_json`` is its strict UTF-8 + JSON
+      step, for a caller that decrypts some other way.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Protocol, TYPE_CHECKING
+from typing import Any, Dict, Optional, Protocol, TYPE_CHECKING, Union
 
 import structlog
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .record_errors import decrypt_failures, unreadable_record
 
 if TYPE_CHECKING:  # pragma: no cover
     from .encryption_service import EncryptionService  # noqa: F401
@@ -188,7 +214,15 @@ def envelope_decrypt_bytes(
     aesgcm = AESGCM(dek)
     iv = base64.b64decode(encrypted_blob["iv"])
     encrypted_bytes = base64.b64decode(encrypted_blob["encrypted_data"])
-    plaintext = aesgcm.decrypt(iv, encrypted_bytes, aad)
+    try:
+        plaintext = aesgcm.decrypt(iv, encrypted_bytes, aad)
+    except InvalidTag as exc:
+        # InvalidTag carries no message; name what failed so no log reads error="".
+        from .encryption_service import SealedDataMismatch
+
+        raise SealedDataMismatch(
+            f"authentication failed: wrong key or AAD (context={context}, tenant_id={tenant_id})"
+        ) from exc
     decryption_time_ms = (time.time() - decrypt_start) * 1000
 
     logger.debug(
@@ -207,10 +241,58 @@ def envelope_decrypt_bytes(
     )
 
 
+def parse_sealed_json(plaintext: bytes) -> Any:
+    """Decode ``plaintext`` as strict UTF-8 and parse it as JSON.
+
+    Bytes that are not UTF-8 raise ``UnicodeDecodeError`` and text that is not
+    JSON raises ``json.JSONDecodeError``; both are ``ValueError``, so
+    ``decrypt_failures()`` counts them as an unreadable record. Nothing is
+    dropped or replaced.
+    """
+    return json.loads(plaintext.decode("utf-8"))
+
+
+def envelope_decrypt_json(
+    envelope: Union[Dict[str, Any], str, bytes, None],
+    encryption_service: EnvelopeKeyProvider,
+    *,
+    context: str,
+    store: str,
+    key: str,
+    tenant_id: Optional[str],
+    aad: bytes | None = None,
+) -> Any:
+    """Open a sealed JSON record and return the parsed value.
+
+    ``envelope`` is the envelope dict or its JSON text as stored. ``store``,
+    ``key`` and ``tenant_id`` name the record in ``RecordUnreadable`` and the
+    ``stored_record_unreadable`` log line; ``context`` and ``aad`` are passed
+    to ``envelope_decrypt_bytes``.
+
+    Raises ``RecordUnreadable`` when the record is there but does not open: a
+    missing or malformed envelope, a wrong key or AAD, plaintext that is not
+    UTF-8 or not JSON. An outage (a KEK that could not be fetched) propagates
+    as the ``EncryptionError`` or connection error it is.
+    """
+    try:
+        if isinstance(envelope, (str, bytes)):
+            envelope = json.loads(envelope) if envelope else None
+        if not envelope:
+            raise ValueError(f"Envelope missing (context={context})")
+        if not isinstance(envelope, dict):
+            raise ValueError(f"Envelope is not an object (context={context})")
+        decrypted = envelope_decrypt_bytes(envelope, encryption_service, context=context, aad=aad)
+        return parse_sealed_json(decrypted.plaintext)
+    except decrypt_failures() as exc:
+        raise unreadable_record(store, key, tenant_id, exc) from exc
+
+
 __all__ = [
     "EnvelopeEncryptResult",
     "EnvelopeDecryptResult",
     "envelope_encrypt_bytes",
     "envelope_decrypt_bytes",
+    "envelope_decrypt_json",
+    "parse_sealed_json",
 ]
 

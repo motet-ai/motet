@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-16
 
 Description:
     Exports the built-in artifact preparation strategies used by the
@@ -51,10 +51,8 @@ def ensure_builtin_prep_tools_registered() -> None:
         return
     from motet.core.tools.registry import registry as tool_registry
 
-    # NOTE: the video strategy only consumes already-derived artifacts (it never
-    # runs ffmpeg), so MEDIA_PROCESSING is intentionally NOT required here —
-    # adding it would make ffmpeg-less workers ineligible for all prep work.
-    caps = ["file_operations", "vector_operations", "embeddings"]
+    # The video strategy only consumes already-derived artifacts (it never
+    # runs ffmpeg), so every strategy is core work.
     for strat in builtin_strategies():
         strategy_id = strat.manifest.strategy_id
         if tool_registry.get(strategy_id) is not None:
@@ -64,7 +62,6 @@ def ensure_builtin_prep_tools_registered() -> None:
             description=f"Built-in artifact preparation strategy ({strategy_id}).",
             func=_builtin_prep_tool_stub,
             prep_manifest=strat.manifest,
-            required_capabilities=caps,
             expose_to_agents=False,
             category="artifact_preparation",
         )

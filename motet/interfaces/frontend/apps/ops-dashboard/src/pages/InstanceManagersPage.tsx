@@ -1,26 +1,25 @@
 /**
- * Motet - Admin Dashboard - Instance Managers Page
+ * Motet - Admin Dashboard - Local Inference Managers Page
  *
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
+ * Last Modified: 2026-11-15
  *
  * Description:
- *     Top-level view of all instance managers (MCP and Local Inference), listed by
- *     canonical ``manager_id`` with status, served workers, instance pool counts,
- *     request stats, resource usage, and metadata.
+ *     The local-inference managers that report to this deployment, listed
+ *     by ``manager_id`` with status, served workers, inference process
+ *     counts, request stats, resource usage, and metadata. A deployment
+ *     that runs no local inference shows none.
  *
- *     Decoupling from `WorkersPage`:
- *     - `WorkersPage` shows managers attached to a specific worker via
- *       ``served_workers`` (per-worker affinity view). Sibling deployments
- *       where the manager has no canonical worker owner
- *       (e.g. ``mcp-manager`` in docker compose) won't appear there.
- *     - This page is the canonical home for those manager-as-service rows.
+ *     The list follows the header's organization: one organization's
+ *     managers, or every organization's (with an Organization column) when
+ *     a platform admin has All organizations selected.
  *
  *     Data source:
- *     - GET /api/v1/workers/managers/status (JWT required; ``/readiness``
- *       remains the unauthenticated probe).
+ *     - GET /api/v1/workers/managers/status?tenant_id=… (JWT required;
+ *       ``/readiness`` remains the unauthenticated probe).
  *
  * Dependencies:
  *     - React Query for polling + cache
@@ -30,11 +29,14 @@ import { Typography, Card, Table, Tag, Alert, Statistic, Tooltip, Badge, Space, 
 import { useQuery } from "@tanstack/react-query";
 import { ApiOutlined, ThunderboltOutlined, SyncOutlined, CheckCircleOutlined, CloseCircleOutlined } from "@ant-design/icons";
 import { getAuthHeaders } from "../api/http";
+import { organizationScope, scopedUrl } from "../api/scope";
+import type { Scope } from "../hooks/useScope";
 
 const { Title, Text } = Typography;
 
 interface ManagerEntry {
   manager_id: string;
+  tenant_id?: string;
   served_workers: string[];
   worker_id: string;
   type: string;
@@ -54,11 +56,11 @@ interface ManagersResponse {
 }
 
 
-async function fetchManagers(): Promise<ManagerEntry[]> {
+async function fetchManagers(scope: Scope): Promise<ManagerEntry[]> {
   const headers = getAuthHeaders();
-  const response = await fetch("/api/v1/workers/managers/status", { headers });
+  const response = await fetch(scopedUrl("/api/v1/workers/managers/status", organizationScope(scope)), { headers });
   if (!response.ok) {
-    throw new Error(`Failed to fetch instance managers: ${response.status}`);
+    throw new Error(`Failed to fetch the local-inference managers: ${response.status}`);
   }
   const data: ManagersResponse = await response.json();
   if (data.status !== "success") {
@@ -135,7 +137,7 @@ function ManagerExpandedRow({ record }: { record: ManagerEntry }) {
         <Descriptions.Item label="status">{getStatusBadge(record.status)}</Descriptions.Item>
         <Descriptions.Item label="pid">{record.pid ?? "—"}</Descriptions.Item>
         <Descriptions.Item label="bootstrap worker_id">
-          <Tooltip title="Which worker (or service) brought this manager up. Informational only — not used for message routing.">
+          <Tooltip title="The process tag this manager started under. Informational only: not used for message routing.">
             <Text code>{record.worker_id}</Text>
           </Tooltip>
         </Descriptions.Item>
@@ -148,8 +150,8 @@ function ManagerExpandedRow({ record }: { record: ManagerEntry }) {
 
   items.push({
     key: "served",
-    label: `Served Workers (${record.served_workers?.length ?? 0})`,
-    children: record.served_workers && record.served_workers.length > 0 ? (
+    label: `Served Workers (${record.served_workers.length})`,
+    children: record.served_workers.length > 0 ? (
       <Space wrap size={[4, 4]}>
         {record.served_workers.map((w) => (
           <Tag key={w} color="blue">{w}</Tag>
@@ -179,10 +181,10 @@ function ManagerExpandedRow({ record }: { record: ManagerEntry }) {
   return <Collapse items={items} size="small" ghost defaultActiveKey={["identity", "served"]} />;
 }
 
-export function InstanceManagersPage() {
+export function InstanceManagersPage({ scope }: { scope: Scope }) {
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ["instance-managers"],
-    queryFn: fetchManagers,
+    queryKey: ["instance-managers", scope.tenantId],
+    queryFn: () => fetchManagers(scope),
     refetchInterval: 2000,
   });
 
@@ -211,19 +213,20 @@ export function InstanceManagersPage() {
         </Space>
       ),
     },
+    // Every organization's managers are listed: say whose each one is.
+    ...(scope.tenantId ? [] : [{
+      title: "Organization",
+      dataIndex: "tenant_id",
+      key: "tenant_id",
+      sorter: (a: ManagerEntry, b: ManagerEntry) => (a.tenant_id || "").localeCompare(b.tenant_id || ""),
+      render: (tenantId?: string) => tenantId || "—",
+    }]),
     {
       title: "Type",
       dataIndex: "type",
       key: "type",
       width: 130,
-      filters: [
-        { text: "MCP", value: "mcp" },
-        { text: "Local Inference", value: "local_inference" },
-      ],
-      onFilter: (value: any, record: ManagerEntry) => record.type === value,
-      render: (type: string) => (
-        <Tag color={type === "mcp" ? "purple" : "geekblue"}>{type}</Tag>
-      ),
+      render: (type: string) => <Tag color="geekblue">{type}</Tag>,
     },
     {
       title: "Status",
@@ -246,7 +249,7 @@ export function InstanceManagersPage() {
       title: "Served Workers",
       key: "served_workers",
       render: (_: any, record: ManagerEntry) => {
-        const served = record.served_workers || [];
+        const served = record.served_workers;
         if (served.length === 0) {
           return <Text type="secondary" style={{ fontSize: 11 }}>none reported</Text>;
         }
@@ -349,11 +352,11 @@ export function InstanceManagersPage() {
       <div className="page-header">
         <Title level={2}>
           <ApiOutlined style={{ marginRight: 12 }} />
-          Instance Managers
+          Local Inference Managers
         </Title>
         <Text type="secondary">
-          MCP and Local Inference managers. Sibling deployments are listed
-          here as first-class entities, independent of any worker.
+          The local-inference managers: each runs the inference processes
+          its workers send local model requests to.
         </Text>
       </div>
 
@@ -394,7 +397,7 @@ export function InstanceManagersPage() {
         <Alert
           type="error"
           showIcon
-          title="Failed to load instance managers"
+          title="Failed to load the local-inference managers"
           description={error instanceof Error ? error.message : String(error)}
           style={{ marginBottom: 16 }}
           action={<a onClick={() => refetch()}>Retry</a>}
@@ -406,11 +409,10 @@ export function InstanceManagersPage() {
           <Empty
             description={
               <Space orientation="vertical" size={4}>
-                <Text>No instance managers reporting status.</Text>
+                <Text>No local-inference manager is reporting.</Text>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  Make sure the sibling manager services (<Text code>mcp-manager</Text> and{" "}
-                  <Text code>local-inference</Text>) are running and publishing to{" "}
-                  <Text code>imf:manager_status:*</Text>.
+                  A deployment that runs local models has a <Text code>local-inference</Text> service
+                  that reports here; one that uses hosted models only has none.
                 </Text>
               </Space>
             }

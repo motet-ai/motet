@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-12-07
 
 Description:
     Built-in tool that lists workflows visible in the current worker context.
@@ -15,7 +15,7 @@ Description:
 Dependencies:
     - pydantic: Parameter validation for tool inputs
     - motet.core.workflow: Local workflow registry access
-    - motet.core.bundles.deploy: Bundle catalog lookup helper
+    - motet.core.bundles.bundle_catalog: Bundle catalog lookup helper
     - motet.core.distributed.redis_manager: Redis client for catalog reads
     - motet.core.tools.protocol: Standard tool response helpers
 
@@ -55,7 +55,8 @@ class WorkflowsListParams(BaseModel):
         description="If True, include serialized steps and execution_order in each workflow result.",
     )
     limit: Optional[int] = Field(default=100, ge=1, le=500, description="Maximum number of workflows to return.")
-    offset: int = Field(default=0, ge=0, description="Number of workflows to skip.")
+    offset: int = Field(default=0, ge=0,
+                        description="Number of workflows to skip; pass the previous result's next_offset to page.")
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -67,20 +68,21 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         from ...workflow.user_catalog import (
-            caller_tenant_id,
+            caller_of,
             is_user_workflow_id,
             list_visible_workflows,
+            shared_by_note,
         )
 
-        tenant_id = caller_tenant_id()
+        caller = caller_of()
         workflows: List[Dict[str, Any]] = []
         known_ids = set()
 
-        for wf in list_visible_workflows(tenant_id):
+        for wf in list_visible_workflows(caller):
             item: Dict[str, Any] = {
                 "workflow_id": wf.workflow_id,
                 "name": wf.name or wf.workflow_id,
-                "description": wf.description or "",
+                "description": f"{wf.description or ''}{shared_by_note(wf, caller)}".strip(),
                 "step_count": len(wf.steps) if wf.steps else 0,
                 "bundle_id": namespace_from_qualified_name(wf.workflow_id),
                 "source": (
@@ -108,7 +110,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         # Best-effort merge from bundle catalogs.
         try:
             from ...distributed.redis_manager import get_sync_redis_client
-            from motet.core.bundles.deploy import _list_all_catalogs
+            from motet.core.bundles.bundle_catalog import _list_all_catalogs
 
             catalogs = _list_all_catalogs(get_sync_redis_client())
             for bundle_id, catalog in sorted(catalogs.items()):
@@ -146,10 +148,11 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             ]
 
         workflows.sort(key=lambda x: str(x.get("workflow_id", "")))
+        from ..windowing import budget_page
+
         total = len(workflows)
-        start = parsed.offset
-        end = start + parsed.limit if parsed.limit else None
-        paged = workflows[start:end] if end is not None else workflows[start:]
+        # A page stops before its records would pass the observation clip, so it arrives whole.
+        paged, next_offset = budget_page(workflows, offset=parsed.offset, limit=parsed.limit or None)
 
         return ok(
             {
@@ -157,6 +160,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
                 "workflows": paged,
                 "limit": parsed.limit,
                 "offset": parsed.offset,
+                "next_offset": next_offset,
             }
         )
     except Exception as exc:
@@ -169,7 +173,10 @@ def register(registry: ToolRegistry) -> None:
         name="core.workflows_list",
         description=(
             "List registered workflows (core + bundles) available for function calling. "
-            "Use this to discover workflow IDs callable as workflow_<workflow_id>."
+            "Use this to discover workflow IDs callable as workflow_<workflow_id>. Returns "
+            "one page of workflows with total and next_offset; call again with "
+            "offset=next_offset until it is null. To find a workflow for a "
+            "task, core.tools_search ranks workflows by meaning instead of listing them all."
         ),
         func=run,
         tool_schema=WorkflowsListParams,
@@ -178,6 +185,7 @@ def register(registry: ToolRegistry) -> None:
         default_timeout_seconds=3.0,
         suggested_max_calls=1,
         cost_class="low",
+        presentation={"activity": "Listing workflows"},
     )
 
 

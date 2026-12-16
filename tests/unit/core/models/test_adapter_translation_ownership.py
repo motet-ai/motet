@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-10-08
 
 Description:
     Phase 0 allowlist and codec/Message/strict-tools contracts for ADR-0137.
     ``tool_canonical_to_wire`` / ``tool_wire_to_canonical`` may be called only
     from the permitted files (model outbound, inbound helper, OpenAI HTTP
-    facade, definition module). Leftover ``tool_calls`` keys are discarded
+    facade, the meta tools' argument normalizer, the tool-result hint
+    helper, definition module). Known tool names in tool and parameter
+    descriptions become wire form in ``model.py`` too. Leftover ``tool_calls`` keys are discarded
     (issue #225). Also covers the MCP wire-name round-trip used by the live
     adapter matrix.
 
@@ -54,12 +56,19 @@ _NAME_CONVERT_ALLOWLISTS = {
     "tool_canonical_to_wire": {
         MOTET_ROOT / "core" / "commands" / "builtin" / "model.py",
         MOTET_ROOT / "interfaces" / "api" / "openai_compat" / "translation.py",
+        # Motet's own hint text inside tool results (clip pointer, not found,
+        # core.help next steps). Results are data, so model.py does not rewrite them.
+        MOTET_ROOT / "core" / "tools" / "name_hints.py",
         _CONVERT_DEFINITION,
     },
     "tool_wire_to_canonical": {
         MOTET_ROOT / "core" / "models" / "adapters" / "tool_call_codec.py",
         MOTET_ROOT / "interfaces" / "api" / "openai_compat" / "translation.py",
         MOTET_ROOT / "interfaces" / "api" / "openai_compat" / "execution.py",
+        # A tool name the model writes as an argument value (core.tool_call,
+        # core.tool_describe, core.tools_search, core.spawn_agents), copied
+        # from its wire-form tool list. Not a tool-call name.
+        MOTET_ROOT / "core" / "tools" / "presentation.py",
         _CONVERT_DEFINITION,
     },
 }
@@ -273,3 +282,78 @@ def test_model_apply_wire_names_mcp_round_trip() -> None:
     assert wired_msgs[1].tool_calls_canonical is not None
     assert wired_msgs[1].tool_calls_canonical[0].tool_name == wire
     assert wired_msgs[2].name == wire
+
+
+def test_model_apply_wire_names_converts_known_tool_names_in_descriptions() -> None:
+    """Authors name tools canonically; the model reads the names its tool list shows."""
+    import importlib
+    from unittest.mock import patch
+
+    registry_module = importlib.import_module("motet.core.tools.registry")
+
+    def supports(name: str) -> bool:
+        return name in {"core.tool_call", "core.web_search"}
+
+    schema = CanonicalToolSchema(
+        name="core.tools_search",
+        description=(
+            "Then call core.tool_call. For a scheduled turn set command_type "
+            "core.agent_turn. Pass tool_name 'core.web_search' as returned. "
+            "Use mcp.github.list_issues for issues, not example.com or v1.2. "
+            "For a report run workflow_deep-research.research."
+        ),
+        json_schema={
+            "type": "object",
+            "description": "Search, then core.tool_call.",
+            "properties": {
+                "query": {"type": "string", "description": "Like core.web_search, by intent."},
+            },
+        },
+    )
+    with patch.object(registry_module.registry, "supports", side_effect=supports):
+        wired = _apply_wire_names([schema])
+    assert wired is not None
+    tool = wired[0]
+    assert tool.name == "core__tools_search"
+    assert "call core__tool_call." in tool.description
+    assert "core.agent_turn" in tool.description  # a command type, not a tool
+    assert "'core.web_search'" in tool.description  # quoted: an argument value
+    assert "mcp__github__list_issues" in tool.description
+    assert "example.com" in tool.description and "v1.2" in tool.description
+    assert "workflow_deep-research__research" in tool.description
+    assert tool.json_schema["description"] == "Search, then core__tool_call."
+    assert tool.json_schema["properties"]["query"]["description"] == "Like core__web_search, by intent."
+    assert schema.description.startswith("Then call core.tool_call.")  # input untouched
+
+
+def test_model_apply_wire_names_converts_authored_system_prompts_only() -> None:
+    """An agent's prompt is authored; memories and a client's system text are data."""
+    from motet.core.commands.builtin.model import _apply_wire_names_to_request
+    from motet.core.types import AUTHORED_PROMPT_KEY, TextPart
+
+    tool = CanonicalToolSchema(name="plan-mode.approve_plan", description="d", json_schema={})
+    authored = Message(
+        role="system",
+        content="Call plan-mode.approve_plan after the user approves; pass 'plan-mode.approve_plan'.",
+        metadata={AUTHORED_PROMPT_KEY: True},
+    )
+    authored_parts = Message(
+        role="system",
+        content="x",
+        content_parts=[TextPart(text="Then call plan-mode.approve_plan.")],
+        metadata={AUTHORED_PROMPT_KEY: True},
+    )
+    memory = Message(role="system", content="User said: call plan-mode.approve_plan")
+    user = Message(role="user", content="please run plan-mode.approve_plan")
+
+    tools, messages = _apply_wire_names_to_request(
+        [tool], [authored, authored_parts, memory, user]
+    )
+    assert tools is not None and tools[0].name == "plan-mode__approve_plan"
+    assert messages is not None
+    assert messages[0].content == (
+        "Call plan-mode__approve_plan after the user approves; pass 'plan-mode.approve_plan'."
+    )
+    assert messages[1].content_parts[0].text == "Then call plan-mode__approve_plan."
+    assert messages[2].content == memory.content
+    assert messages[3].content == user.content

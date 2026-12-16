@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-11
 
 Description:
     Per-credential policy for the OpenAI-compatible API facade.
@@ -32,7 +32,8 @@ Usage:
     if not policy.allows_model("openai", "gpt-4o-mini"):
         raise PermissionError("model not allowlisted for this credential")
 
-    effective = policy.resolve_mode(requested=FacadeMode.PASSTHROUGH)
+    if not policy.permits_mode(FacadeMode.AGENT):
+        raise PermissionError("credential is bound to a shallower facade mode")
 
 Notes:
     - Allowlist entries are "provider/model" ids; "provider/*" and "*" are supported
@@ -48,6 +49,8 @@ from enum import Enum
 from typing import Any, List, Optional, Sequence
 
 from pydantic import BaseModel, Field
+
+from motet.core.utils.env import parse_flag
 
 
 class FacadeMode(str, Enum):
@@ -76,24 +79,6 @@ def parse_facade_mode(value: Any) -> Optional[FacadeMode]:
         return FacadeMode(str(value).strip().lower())
     except ValueError:
         return None
-
-
-def _parse_optional_bool(value: Any) -> Optional[bool]:
-    """Parse an optional bool claim; None means 'unset / use config default'."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)) and value in (0, 1):
-        return bool(value)
-    text = str(value).strip().lower()
-    if text in ("", "none", "null"):
-        return None
-    if text in ("1", "true", "yes", "on"):
-        return True
-    if text in ("0", "false", "no", "off"):
-        return False
-    return None
 
 
 class FacadePolicy(BaseModel):
@@ -164,14 +149,6 @@ class FacadePolicy(BaseModel):
                 return True
         return False
 
-    def resolve_mode(self, requested: Optional[FacadeMode]) -> FacadeMode:
-        """Clamp a requested mode to the credential's ceiling."""
-        if requested is None:
-            return self.mode
-        if _MODE_RANK[requested] > _MODE_RANK[self.mode]:
-            return self.mode
-        return requested
-
     def permits_mode(self, requested: FacadeMode) -> bool:
         """Whether the credential may run at *requested* depth."""
         return _MODE_RANK[requested] <= _MODE_RANK[self.mode]
@@ -209,7 +186,7 @@ def resolve_facade_policy(principal: Any, cfg: Any) -> FacadePolicy:
         allowed_models = _split_csv(getattr(cfg, "openai_compat_default_allowed_models", None))
         allowlist_source = "config_default"
 
-    claim_force = _parse_optional_bool(claims.get("force_thinking"))
+    claim_force = parse_flag(claims.get("force_thinking"), None)
     force_thinking_source = "service_account"
     if claim_force is None:
         force_thinking = bool(getattr(cfg, "openai_compat_force_thinking", False))

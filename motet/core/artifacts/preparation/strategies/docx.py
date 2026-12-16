@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-04
 
 Description:
     Implements a structure-aware DOCX preparation strategy. The strategy
@@ -17,6 +17,7 @@ Dependencies:
     - python-docx for parsing DOCX paragraph, style, and table structure
     - motet.core.artifacts.preparation models for the canonical chunk contract
     - hashing helpers for deterministic content and cache hashes
+    - motet.core.utils.async_helpers.run_blocking_io: the parse on a thread, off the worker loop
 
 Usage:
     strategy = DocxStructuredPreparationStrategy()
@@ -24,9 +25,12 @@ Usage:
     result = strategy.prepare(plan, context)
 
 Notes:
+    - A heading leads the chunk of the content under it (paragraphs or a
+      table); a heading with no content under it is dropped, never a chunk.
     - Byte coordinates refer to the deterministic rendered text representation
       produced by this strategy, not offsets inside the compressed DOCX archive.
     - The generic office_document strategy remains available as a fallback.
+    - Parsing the document into blocks is CPU work and runs through ``run_blocking_io``.
 """
 
 from __future__ import annotations
@@ -50,7 +54,7 @@ from ..models import (
 from ..strategy import ArtifactPrepContext
 
 DOCX_STRUCTURED_STRATEGY_ID = "docx_structured"
-DOCX_STRUCTURED_STRATEGY_VERSION = "1.0.0"
+DOCX_STRUCTURED_STRATEGY_VERSION = "1.1.0"
 DOCX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 _HEADING_STYLE_RE = re.compile(r"^heading\s+([1-9])\b", re.IGNORECASE)
@@ -90,6 +94,13 @@ def _render_table(rows: list[list[str]], table_index: int) -> str:
     if not rendered_rows:
         return ""
     return f"Table {table_index}\n" + "\n".join(rendered_rows)
+
+
+def _parse_docx_blocks(payload_bytes: bytes) -> list[_DocxBlock]:
+    """The document's blocks in order, parsed from the DOCX bytes."""
+    from docx import Document
+
+    return _iter_docx_blocks(Document(io.BytesIO(payload_bytes)))
 
 
 def _iter_docx_blocks(document: Any) -> list[_DocxBlock]:
@@ -245,21 +256,18 @@ class DocxStructuredPreparationStrategy:
         )
 
     def prepare(self, plan: ArtifactPrepPlan, context: ArtifactPrepContext) -> ArtifactPrepResult:
-        from docx import Document
-
         from ....media.utils import normalize_to_bytes
+        from ....utils.async_helpers import run_blocking_io
 
         payload_bytes = normalize_to_bytes(context.payload)
         try:
-            document = Document(io.BytesIO(payload_bytes))
-            blocks = _iter_docx_blocks(document)
+            blocks = run_blocking_io(_parse_docx_blocks, payload_bytes)
         except Exception as e:
             return ArtifactPrepResult(plan=plan, prep_state="prep_failed", diagnostics=[f"docx_parse_failed: {e}"])
 
         if not blocks:
             return ArtifactPrepResult(plan=plan, prep_state="prep_failed", diagnostics=["empty_docx"])
 
-        rendered_text = "\n\n".join(block.text for block in blocks)
         source_hash = _source_content_hash_from_context(context, payload_bytes)
         cache_key = chunk_cache_key(
             source_content_hash=source_hash,
@@ -299,7 +307,7 @@ def _blocks_to_chunks(
         "derived_artifact_id": None,
         "tenant_id": context.tenant_id,
         "principal_id": context.principal_id,
-        "motet_id": context.motet_id,
+        "project_id": context.project_id,
         "role": context.role or "user",
         "conversation_id": context.conversation_id,
         "content_type": context.payload_info.content_type,
@@ -318,9 +326,18 @@ def _blocks_to_chunks(
     current: list[_DocxBlock] = []
     current_len = 0
 
+    def only_headings() -> bool:
+        return bool(current) and all(block.kind == "heading" for block in current)
+
     def flush_current() -> None:
         nonlocal current, current_len
         if not current:
+            return
+        if only_headings():
+            # A heading with nothing under it (the document ends, or the next heading follows) is not a
+            # passage; its text is in the heading path of the chunks that follow.
+            current = []
+            current_len = 0
             return
         content_text = "\n\n".join(block.text for block in current).strip()
         heading_path = list(current[-1].heading_path)
@@ -349,12 +366,23 @@ def _blocks_to_chunks(
     for block in blocks:
         block_parts = _slice_long_block(block, max_chars) if len(block.text) > max_chars else [block]
         for part in block_parts:
+            # Headings stay with the content under them, so a heading is never a chunk of its own; a pending
+            # heading that is not this one's ancestor had no content and is dropped.
             if part.kind == "heading" and current:
-                flush_current()
+                if only_headings():
+                    current = [b for b in current if part.heading_path[: len(b.heading_path)] == b.heading_path]
+                    current_len = sum(len(b.text) for b in current) + 2 * max(0, len(current) - 1)
+                else:
+                    flush_current()
 
             if part.kind == "table":
-                flush_current()
-                content_text = part.text.strip()
+                leading_headings = [block.text for block in current] if only_headings() else []
+                if leading_headings:
+                    current = []
+                    current_len = 0
+                else:
+                    flush_current()
+                content_text = "\n\n".join([*leading_headings, part.text.strip()])
                 table_payload = {
                     "heading_path": part.heading_path,
                     "table_index": part.table_index,
@@ -385,7 +413,7 @@ def _blocks_to_chunks(
 
             separator_len = 2 if current else 0
             projected_len = current_len + separator_len + len(part.text)
-            if current and projected_len > max_chars:
+            if current and projected_len > max_chars and not only_headings():
                 flush_current()
             current.append(part)
             current_len = current_len + (2 if current_len else 0) + len(part.text)

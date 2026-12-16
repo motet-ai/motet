@@ -20,10 +20,12 @@ const antDesignXMarkdownDir =
 // Vite configuration for the Chat Explorer Ant Design X app.
 export default defineConfig({
   plugins: [react()],
-  base: '/chat-explorer/',
+  base: '/chat/',
   resolve: {
     alias: {
       "@motet/ui-common": path.resolve(__dirname, "../../packages/motet-ui-common/src"),
+      "@motet/client": path.resolve(__dirname, "../../packages/motet-client/src"),
+      "@motet/react": path.resolve(__dirname, "../../packages/motet-react/src"),
       "@ant-design/x": antDesignXDir,
       "@ant-design/x-markdown": antDesignXMarkdownDir,
     }
@@ -36,11 +38,12 @@ export default defineConfig({
       'host.docker.internal',
       '.localhost',
       'vite-dev',
-      'vite-builder-chat',
     ],
     // Browser talks to the published vite-dev port, not the FastAPI WS proxy.
+    // VITE_HMR_CLIENT_PORT: a second dev server on its own port (a worktree
+    // run with --port 5181) sets it to that port.
     hmr: {
-      clientPort: 5173,
+      clientPort: Number(process.env.VITE_HMR_CLIENT_PORT) || 5173,
     },
     proxy: {
       "/api": {

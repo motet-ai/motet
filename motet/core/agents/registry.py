@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-12-08
 
 Description:
     Agent configuration registry. Lookup from fully-qualified agent_id
@@ -34,12 +34,13 @@ Notes:
       briefs formatted from those fields. Spawn reads the live registry entry.
     - ``selectable=False`` agents are callable but omitted from new-chat pickers.
     - Use register_agent(AgentConfig(...)) for normal registration; base register(key, item,...) requires key == qualified id.
-    - Canonical address is always ``{bundle_id}.{agent_id}`` (or ``core.{agent_id}``).
+    - Canonical address is always ``{namespace}.{agent_id}`` (or ``core.{agent_id}``).
     - Explicit ``aliases`` are optional global shortcuts; colliding claims fail fast.
 """
 
 from __future__ import annotations
 
+from motet.core.constants import AGENT_MAX_ITERATIONS
 from typing import Any, Dict, List, Literal, Optional, Set, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -149,11 +150,6 @@ class ToolFilter(BaseModel):
         default=None,
         description="Filter to tools whose registry category is in this list.",
     )
-    # Deprecated: use required_tools instead (ADR-0093)
-    explicit_tools: Optional[List[str]] = Field(
-        default=None,
-        description="Deprecated. Use required_tools. Kept for migration.",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -203,13 +199,6 @@ class TurnHooks(BaseModel):
         description=(
             "Command that loads context into the turn before reasoning. "
             "None skips. Motet default value: core.prepare_context."
-        ),
-    )
-    memory_reset: Optional[str] = Field(
-        default=None,
-        description=(
-            "Command to reset working memory before preparing context. "
-            "None skips. Motet default value: core.memory_reset."
         ),
     )
     finalize: Optional[str] = Field(
@@ -264,7 +253,7 @@ class AgentConfig(BaseModel):
     model_profile_name: Optional[str] = Field(default=None, description="Model profile for routing.")
     temperature: float = Field(default=0.2, description="Sampling temperature.", ge=0.0, le=2.0)
     max_iterations: int = Field(
-        default=20,
+        default=AGENT_MAX_ITERATIONS,
         description="Maximum Motet-tool recursion iterations in the agentic loop.",
         ge=1,
     )
@@ -280,19 +269,35 @@ class AgentConfig(BaseModel):
         default=None,
         description=(
             "Stop the turn when accumulated model cost reaches this many USD. "
-            "None inherits MOTET_AGENT_MAX_COST_USD (0.75). 0 disables."
+            "None inherits MOTET_AGENT_MAX_COST_USD (2.50). 0 disables."
         ),
         ge=0.0,
     )
     max_prompt_tokens: Optional[int] = Field(
         default=None,
         description=(
-            "Stop the turn when accumulated prompt tokens reach this count. "
-            "None inherits MOTET_AGENT_MAX_PROMPT_TOKENS (200000). 0 disables."
+            "Stop the turn when its accumulated prompt tokens not read from the provider's cache reach this count. "
+            "None inherits MOTET_AGENT_MAX_PROMPT_TOKENS (500000). 0 disables."
         ),
         ge=0,
     )
-    max_tools: int = Field(default=20, description="Maximum tools per iteration.", ge=1)
+    history_tokens: Optional[int] = Field(
+        default=None,
+        description=(
+            "How much of the conversation's history the model sees, in tokens. None inherits "
+            "MOTET_HISTORY_TOKENS (100000). The turn uses less when the model's context window, its price "
+            "steps or the turn's prompt-token and cost limits leave less."
+        ),
+        ge=1000,
+    )
+    max_tools: int = Field(
+        default=20,
+        description=(
+            "How many tool schemas the conversation keeps from turn to turn. The permanent shortlist members "
+            "and a turn's keyword pins are always sent."
+        ),
+        ge=1,
+    )
     enable_thinking: bool = Field(
         default=False,
         description="Enable extended thinking for capable models.",
@@ -311,7 +316,14 @@ class AgentConfig(BaseModel):
     )
     bundle_id: Optional[str] = Field(
         default=None,
-        description="Bundle that deployed this agent. None = core (built-in). Set by deploy pipeline.",
+        description="The bundle that deployed this agent. None = core (built-in). Set by deploy pipeline.",
+    )
+    namespace: Optional[str] = Field(
+        default=None,
+        description=(
+            "The namespace the agent's id is under (sales.assistant); None for a core agent. "
+            "Set by the deploy pipeline from the bundle's manifest."
+        ),
     )
     aliases: List[str] = Field(
         default_factory=list,
@@ -368,6 +380,14 @@ class AgentConfig(BaseModel):
             "The schema is also pinned on this agent when the list is non-empty."
         ),
     )
+    memory_extraction: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Extract facts from this agent's turns in the background. None: on for a chat agent "
+            "(selectable), off otherwise. The organization's memory policy can turn it off, or set it "
+            "per project and per agent."
+        ),
+    )
 
     @field_validator("output_contract", mode="before")
     @classmethod
@@ -395,15 +415,21 @@ class AgentConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _qualified_id(bundle_id: Optional[str], agent_id: str) -> str:
-    """Compute fully-qualified agent ID from bundle_id and bare agent_id."""
-    namespace = normalize_namespace(bundle_id)
-    return f"{namespace}.{agent_id}"
+def _qualified_id(namespace: Optional[str], agent_id: str) -> str:
+    """Compute the fully-qualified agent ID from its namespace (None: core) and bare agent_id."""
+    return f"{normalize_namespace(namespace)}.{agent_id}"
+
+
+def _namespace_of_config(config: AgentConfig) -> Optional[str]:
+    """The namespace an agent config's id is under (None: core); a bundle's agent always names one."""
+    if config.bundle_id and not config.namespace:
+        raise ValueError(f"agent {config.agent_id!r} of bundle {config.bundle_id!r} has no namespace")
+    return config.namespace
 
 
 def _scope_for_agent_config(config: AgentConfig) -> RegistryScope:
     """Build registry scope metadata for an agent config."""
-    namespace = normalize_namespace(config.bundle_id)
+    namespace = normalize_namespace(_namespace_of_config(config))
     grants: List[ScopeGrant] = []
     roles = [role.strip() for role in (config.allowed_roles or ["*"]) if role and role.strip()]
     if not roles or "*" in roles:
@@ -412,7 +438,7 @@ def _scope_for_agent_config(config: AgentConfig) -> RegistryScope:
         grants = [ScopeGrant(role=role) for role in sorted(set(roles))]
     return RegistryScope(
         namespace=namespace,
-        bundle_id=namespace_to_bundle_id(namespace),
+        bundle_id=config.bundle_id if namespace_to_bundle_id(namespace) else None,
         grants=grants,
     )
 
@@ -447,11 +473,11 @@ class AgentConfigRegistry(ScopedRegistry[AgentConfig]):
         scope: Optional[RegistryScope] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Register or replace an agent. ``key`` must equal ``_qualified_id(item.bundle_id, item.agent_id)``."""
-        qid = _qualified_id(item.bundle_id, item.agent_id)
+        """Register or replace an agent. ``key`` must be its qualified id (its namespace and ``agent_id``)."""
+        qid = _qualified_id(_namespace_of_config(item), item.agent_id)
         if key != qid:
             raise ValueError(
-                f"register key {key!r} must equal qualified id {qid!r} derived from agent_id and bundle_id"
+                f"register key {key!r} must equal qualified id {qid!r} derived from agent_id and namespace"
             )
         config = item
         # Remove previously-registered aliases for this config key (if any).
@@ -496,8 +522,8 @@ class AgentConfigRegistry(ScopedRegistry[AgentConfig]):
         )
 
     def register_agent(self, config: AgentConfig) -> None:
-        """Register an agent configuration (computes qualified key from ``bundle_id`` and ``agent_id``)."""
-        self.register(_qualified_id(config.bundle_id, config.agent_id), config)
+        """Register an agent configuration (computes qualified key from its namespace and ``agent_id``)."""
+        self.register(_qualified_id(_namespace_of_config(config), config.agent_id), config)
 
     def unregister(self, key: str) -> bool:
         """Unregister a fully-qualified agent config and its aliases. Returns True when removed."""
@@ -519,13 +545,18 @@ class AgentConfigRegistry(ScopedRegistry[AgentConfig]):
         return True
 
     def unregister_bundle(self, bundle_id: str) -> List[str]:
-        """Unregister all agents in a bundle namespace and return removed qualified IDs."""
-        to_remove = super().unregister_namespace(bundle_id)
+        """Unregister every agent the bundle ``bundle_id`` deployed and return removed qualified IDs."""
+        to_remove = sorted(qid for qid, cfg in super().list_items().items() if cfg.bundle_id == bundle_id)
+        super().unregister_many(to_remove)
         for qid in to_remove:
             for alias in self._aliases_by_qid.pop(qid, set()):
                 if self._aliases.get(alias) == qid:
                     self._aliases.pop(alias, None)
         return to_remove
+
+    def alias_target(self, alias: str) -> Optional[str]:
+        """The qualified id an agent registered here claims ``alias`` for, or None."""
+        return self._aliases.get(alias)
 
     def resolve_id(self, raw_id: Optional[str]) -> str:
         """
@@ -539,15 +570,16 @@ class AgentConfigRegistry(ScopedRegistry[AgentConfig]):
         5) Unchanged raw (caller can 404 on missing registry entry)
 
         Bare ``agent_id`` values are not aliases unless listed in ``AgentConfig.aliases``.
-        Prefer qualified IDs (``{bundle_id}.{agent_id}``) for bundle agents.
+        Prefer qualified IDs (``{namespace}.{agent_id}``) for bundle agents.
         """
         raw = (raw_id or "").strip()
         if not raw:
             return "core.default"
         if "." in raw:
             return raw
-        if raw in self._aliases:
-            return self._aliases[raw]
+        aliased = self.alias_target(raw)
+        if aliased is not None:
+            return aliased
 
         core_fallback = f"core.{raw}"
         if super().get(core_fallback) is not None:
@@ -599,13 +631,7 @@ CORE_SUBAGENT_ID = "core.subagent"
 
 
 def _subagent_brief_from_config(cfg: "AgentConfig", *, discover: bool) -> str:
-    """Worker brief whose rail numbers come from the same AgentConfig."""
-    meta = cfg.metadata if isinstance(cfg.metadata, dict) else {}
-    try:
-        tool_time_ms = int(meta.get("max_tool_time_ms") or 0)
-    except (TypeError, ValueError):
-        tool_time_ms = 0
-    seconds = max(1, tool_time_ms // 1000)
+    """Worker brief whose round limit comes from the same AgentConfig."""
     catalog = (
         "You may search the catalog for tools this slice needs. Prefer any tools "
         "already listed for this turn before searching."
@@ -617,16 +643,19 @@ def _subagent_brief_from_config(cfg: "AgentConfig", *, discover: bool) -> str:
         "You are a focused subagent working one task. Stay on that task unless "
         "the user redirects you.\n"
         f"{catalog}\n"
-        f"You have at most {cfg.max_iterations} tool rounds, "
-        f"{cfg.max_tools} tool calls, and "
-        f"{seconds} seconds of tool time. "
-        "A partial answer with sources beats one more fetch."
+        f"You have at most {cfg.max_iterations} tool rounds, and the turn also stops "
+        "when it reaches its cost or prompt-token limit. Other subagents may be "
+        "working in the same workspace at the same time: change only the files "
+        "your task names. When you finish, say what you did, what you found and "
+        "what is left."
     )
 
 
 def builtin_subagent_config() -> AgentConfig:
     """Shipped ``core.subagent``. Register and spawn both use this object.
 
+    A child takes the default agent's limits: ``AGENT_MAX_ITERATIONS``
+    rounds, the stack's cost and prompt-token rails, no tool-time rail.
     Rails live on the AgentConfig. Briefs are formatted from those fields so
     a rail edit updates the first-turn / follow-up prompt in the same place.
     """
@@ -652,15 +681,11 @@ def builtin_subagent_config() -> AgentConfig:
         ),
         turn_hooks=TurnHooks(
             conversation_analysis=None,
-            memory_reset=None,
             context_prepare="core.prepare_context",
             finalize="core.finalize_turn",
         ),
-        max_iterations=10,
-        max_tools=8,
-        max_cost_usd=0.20,
-        max_prompt_tokens=80_000,
-        metadata={"max_tool_time_ms": 60_000},
+        # Permanent shortlist members (4) + the largest keyword pin group (7) + one to spare.
+        max_tools=12,
         bundle_id=None,
     )
     return cfg.model_copy(
@@ -701,14 +726,13 @@ def _register_builtin_agents(registry: AgentConfigRegistry) -> None:
             ),
             turn_hooks=TurnHooks(
                 conversation_analysis="core.conversation_analysis",
-                memory_reset="core.memory_reset",
                 context_prepare="core.prepare_context",
                 finalize="core.finalize_turn",
             ),
             skill_mode="discovery",
             skill_max_per_turn=3,
-            # Always-sticky meta tools (3) + largest keyword pin group (4).
-            max_tools=8,
+            # Permanent shortlist members (4) + the largest keyword pin group (7) + one to spare.
+            max_tools=12,
             bundle_id=None,
         )
     )
@@ -718,7 +742,7 @@ def _register_builtin_agents(registry: AgentConfigRegistry) -> None:
             aliases=["motet_admin"],
             display_name="Admin Assistant",
             description="Operational assistant for Motet administration.",
-            allowed_roles=["admin", "operator", "motet-admin", "motet_admin"],
+            allowed_roles=["motet-admin"],
             system_prompt=MOTET_ADMIN_SYSTEM_PROMPT,
             tool_filter=ToolFilter(mode="prefix", prefix="motet_admin."),
             turn_hooks=TurnHooks(
@@ -766,17 +790,14 @@ def resolve_tools(
     - discovery: return None (agentic loop runs semantic discovery with filter metadata).
     - prefix: registry names starting with any prefix → export, then apply filters.
     - category: registry tools with matching category → export, then apply filters.
-    - explicit: required_tools + required_workflows (with explicit_tools fallback) → export, then apply filters.
+    - explicit: required_tools + required_workflows → export, then apply filters.
 
     Returns list of CanonicalToolSchema, or None to indicate discovery mode.
     """
     if tool_filter.mode == "discovery":
         return None
 
-    # Migration: explicit_tools → required_tools (ADR-0093)
     req_tools = list(tool_filter.required_tools or [])
-    if not req_tools and tool_filter.explicit_tools:
-        req_tools = list(tool_filter.explicit_tools)
     req_workflows = list(tool_filter.required_workflows or [])
     prefix_list = _to_list(tool_filter.prefix)
     category_list = _to_list(tool_filter.category)

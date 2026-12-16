@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-01
 
 Description:
     Utilities for processing images (resizing, dimension detection) for derivations
@@ -36,7 +36,7 @@ Usage:
 """
 
 import io
-import os
+from motet.core.utils.env import env_flag
 import structlog
 from typing import Tuple, Optional, Dict, Any
 
@@ -47,24 +47,14 @@ logger = structlog.get_logger(__name__)
 _heic_opener_registered = False
 
 
-def _env_flag_enabled(name: str) -> bool:
-    """Return whether an environment flag is truthy."""
-    return os.getenv(name, "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
 def _avif_conversion_enabled() -> bool:
     """Return whether optional AVIF decoding is enabled for this runtime."""
-    return _env_flag_enabled("MOTET_ENABLE_AVIF_CONVERSION")
+    return env_flag("MOTET_ENABLE_AVIF_CONVERSION")
 
 
 def _heic_heif_conversion_enabled() -> bool:
     """Return whether optional HEIC/HEIF decoding is enabled for this runtime."""
-    return _env_flag_enabled("MOTET_ENABLE_HEIC_HEIF_CONVERSION")
+    return env_flag("MOTET_ENABLE_HEIC_HEIF_CONVERSION")
 
 
 def _pillow_avif_available() -> bool:

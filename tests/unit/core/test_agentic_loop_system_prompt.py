@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-04
+Last Modified: 2026-10-26
 
 Description:
     Unit tests for issue #131: keep the agentic system prompt cache-stable by
@@ -69,4 +69,4 @@ def test_system_prompt_enumerates_handback_tools() -> None:
     assert "ReadFile, Shell" in prompt
     assert "PREFER these client tools" in prompt
     # Motet lookalikes are called out so the model knows what to deprioritize.
-    assert "core.file_search" in prompt
+    assert "core.device_file_search" in prompt

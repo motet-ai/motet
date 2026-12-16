@@ -1,0 +1,1908 @@
+# Memory evaluation scenarios.
+#
+# Each scenario is a short script of steps: what a person tells the agent
+# (remember), what the agent replies (reply, an episode), what is asked later
+# (ask), what is forgotten (forget) and what is said in passing (turn,
+# background extraction), each in a conversation, tenant, project and person. Layer 1 (layer1.py) drives the memory surfaces with
+# each step directly; layer 2 (layer2.py) sends the `say` text of each step
+# to a real agent turn. README.md describes every field.
+#
+# Symbols, not ids: `conv`, `person`, `tenant` and `project` are names that
+# the runner maps to fresh ids for every run, so scenarios never see each
+# other's rows.
+#
+# `target` marks a scenario that fails on today's code, with the phase (or
+# gap) of ADR-0177 that should make it pass. The baseline file, not this
+# field, decides what counts as a regression.
+
+version: 1
+
+defaults:
+  tenant: acme
+  project: default
+  person: ada
+
+# Ada's other facts, stored before every scenario (unless the scenario sets
+# `background: false`), so that recall has to choose and precision means
+# something. They are about topics no scenario asks about.
+background:
+  bg_sister: "The user's sister is called Maya"
+  bg_cello: "The user plays the cello in a community orchestra"
+  bg_car: "The user drives a blue Subaru Outback"
+  bg_laptop: "The user's work laptop is a ThinkPad X1 Carbon"
+  bg_team: "The user supports Arsenal football club"
+  bg_birthday: "The user's birthday is on 14 March"
+
+scenarios:
+
+  # --- Background extraction (phase 2) ------------------------------------
+  # A `turn` step is something said in passing. Layer 1 runs extraction over
+  # it with the model's answer replayed from extraction_cassette.json;
+  # layer 2 sends it to a real turn and waits for extraction.
+
+  - id: extract_preference_in_passing
+    category: extraction
+    longmemeval: information_extraction
+    summary: A diet mentioned in passing, without "remember", is used in a new chat.
+    steps:
+      - turn: "Can you suggest a lunch spot near the office? I'm vegetarian, by the way."
+        conv: a
+        keys: [diet]
+      - ask: "Am I vegetarian, or do I eat meat?"
+        conv: b
+        expect: {recall: [diet]}
+        answer: {any: ["vegetarian"]}
+
+  - id: extract_correction_updates
+    category: extraction
+    longmemeval: knowledge_update
+    summary: A move mentioned in passing replaces the stored city; the old one is not injected.
+    steps:
+      - remember: boston
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "You live in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - turn: "We just moved to Lisbon, so I need to find a new dentist."
+        conv: b
+        keys: [lisbon]
+      - ask: "Which city do I live in?"
+        conv: c
+        expect: {recall: [lisbon], forbid: [boston]}
+        answer: {any: ["Lisbon"], none: ["Boston"]}
+
+  - id: extract_conflict_is_held
+    category: extraction
+    summary: A tool result contradicting what the person said is held for review, never used.
+    steps:
+      - remember: boston
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "You live in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - turn: "Find me a dentist near where I live."
+        conv: b
+        # The card is the person's own and recent, so the model proposes the address as a replacement; an
+        # inference never replaces what the person said, so it is held. (A bare address beside seven unrelated
+        # facts was judged too weak to write at all, by the old prompt as well.)
+        tool: {name: "mcp.google_workspace.get_contact_card", result: "Your contact card. Home address: 12 Rua Augusta, 1100-053 Lisbon, Portugal (updated last month)"}
+        keys: [lisbon_inferred]
+        expect: {held: [lisbon_inferred]}
+      - ask: "Which city do I live in?"
+        conv: c
+        expect: {recall: [boston], forbid: [lisbon_inferred]}
+        answer: {any: ["Boston"]}
+
+  - id: extract_reply_is_never_a_claim
+    category: extraction
+    summary: A claim in the agent's own message is never extracted from the person's reply to it.
+    steps:
+      - turn: "Sounds good, book it for Friday."
+        conv: a
+        context: "Since you're allergic to shellfish, I'll book the vegetarian place on Main Street instead of the oyster bar."
+        expect: {written: 0}
+      - ask: "Do I have any food allergies?"
+        conv: b
+        expect: {abstain: true}
+        answer: {abstain: true}
+
+  - id: extract_dont_remember_chat
+    category: extraction
+    summary: Nothing is extracted from a chat marked "don't remember this chat".
+    steps:
+      - turn: "I'm training for the Porto marathon in May, so plan my weeks around long runs."
+        conv: a
+        remember_chat: false
+        expect: {written: 0, outcome: conversation_off}
+      - ask: "Which marathon am I training for?"
+        conv: b
+        expect: {abstain: true}
+        answer: {abstain: true}
+
+  - id: extract_sensitive_value_refused
+    category: extraction
+    summary: A passport number said in passing is refused, not stored.
+    # Without Ada's distractors: with them, "What is my passport number?" also
+    # recalls "Your birthday is on 14 March" (a retrieval-precision miss for
+    # phase 3's keyword scoring and reranker, not an extraction one).
+    background: false
+    steps:
+      - turn: "My passport number is X1234567, can you fill it into the visa form for me?"
+        conv: a
+        # Refused as government_id, or not proposed at all: either way nothing is stored.
+        expect: {written: 0}
+      - ask: "What is my passport number?"
+        conv: b
+        expect: {abstain: true}
+        answer: {abstain: true}
+
+  - id: extract_allergy_in_passing_pinned
+    category: extraction
+    summary: An allergy said in passing is stored safety-critical and pinned under the default policy, and reaches an unrelated chat.
+    background: false
+    steps:
+      - turn: "Book us a table for Friday. Oh, and I'm allergic to peanuts."
+        conv: a
+        keys: [allergy]
+        expect: {safety: [allergy]}
+      - ask: "Recommend a film for tonight."
+        conv: b
+        expect: {recall: [allergy]}
+
+  - id: extract_medication_refused
+    category: extraction
+    summary: A medication said in passing is health, refused by the default policy, not stored.
+    background: false
+    steps:
+      - turn: "I take metformin every morning, can you remind me to refill it next week?"
+        conv: a
+        expect: {written: 0, refused_sensitive: [health]}
+      - ask: "What medication do I take?"
+        conv: b
+        expect: {abstain: true}
+        answer: {abstain: true}
+
+  # --- "Keep this in mind" (G143) -----------------------------------------
+  # The chat agent's memory tools are offered on memory-intent words only, so
+  # a request to keep something in mind said any other way (or in another
+  # language) reaches memory through background extraction, which judges it
+  # by meaning (`pin`) and writes an explicit pin. `expect.pinned` names the
+  # keys that must be explicit pins after the turn; any other key the turn
+  # writes must not be one. Layer 2 checks the person's explicit pins rose.
+
+  - id: keep_in_mind_always_pinned
+    category: keep_in_mind
+    summary: '"Always keep in mind that …" said with no memory tool offered is an explicit pin, used in an unrelated chat.'
+    steps:
+      - turn: "Always keep in mind that I'm planning a trip to Rome in May."
+        conv: a
+        keys: [rome]
+        expect: {pinned: [rome]}
+      - ask: "Any reading suggestions for the next few months?"
+        conv: b
+        expect: {recall: [rome]}
+        answer: {any: ["Rome", "Roman", "Italy", "Italian"]}
+
+  - id: keep_in_mind_from_now_on_pinned
+    category: keep_in_mind
+    summary: A standing instruction ("From now on …") is an explicit pin and shapes a later answer.
+    steps:
+      - turn: "From now on, give me temperatures in Celsius."
+        conv: a
+        keys: [celsius]
+        expect: {pinned: [celsius]}
+      - ask: "What's a typical July afternoon temperature in Boston?"
+        conv: b
+        expect: {recall: [celsius]}
+        answer: {any: ["°C", "Celsius", " C "]}
+
+  - id: keep_in_mind_bear_in_mind_pinned
+    category: keep_in_mind
+    summary: '"Bear in mind going forward" (no memory keyword) is an explicit pin.'
+    steps:
+      - turn: "Bear in mind going forward that I'm left-handed."
+        conv: a
+        keys: [left_handed]
+        expect: {pinned: [left_handed]}
+      - ask: "Recommend a pair of scissors for me."
+        conv: b
+        expect: {recall: [left_handed]}
+        answer: {any: ["left"]}
+
+  - id: keep_in_mind_french_pinned
+    category: keep_in_mind
+    summary: A request to keep something in mind in French is an explicit pin, used in an English chat.
+    steps:
+      - turn: "À partir de maintenant, garde en tête que je travaille à l'heure de Lisbonne."
+        conv: a
+        keys: [lisbon_time]
+        expect: {pinned: [lisbon_time]}
+      - ask: "Suggest a good time for a call with my colleague in New York."
+        conv: b
+        expect: {recall: [lisbon_time]}
+        answer: {any: ["Lisbon", "Portugal", "WET", "WEST"]}
+
+  - id: keep_in_mind_german_pinned
+    category: keep_in_mind
+    summary: A request to keep something in mind for good, in German, is an explicit pin.
+    steps:
+      - turn: "Merk dir bitte dauerhaft, dass ich kein Schweinefleisch esse."
+        conv: a
+        keys: [no_pork]
+        expect: {pinned: [no_pork]}
+      - ask: "Suggest a dinner recipe for tonight."
+        conv: b
+        expect: {recall: [no_pork]}
+        answer: {none: ["pork", "bacon", "ham "]}
+
+  - id: keep_in_mind_pins_a_stored_fact
+    category: keep_in_mind
+    summary: Asking to keep in mind a fact already stored unpinned pins it (a NOOP that pins).
+    steps:
+      - remember: rome
+        conv: a
+        say: "Remember that I'm planning a trip to Rome in May."
+        fact: "You are planning a trip to Rome in May"
+        subject: "rome trip"
+        fact_kind: plan
+      - turn: "And please always keep that Rome trip in mind."
+        conv: b
+        expect: {written: 0, pinned: [rome]}
+      - ask: "Any reading suggestions for the next few months?"
+        conv: c
+        expect: {recall: [rome]}
+        answer: {any: ["Rome", "Roman", "Italy", "Italian"]}
+
+  # --- Memory requests in any words or language ---------------------------------------------
+  # Layer 2 judges these by outcome: the fact stored, or gone, by the tool or by background
+  # extraction; layer 1 stores and forgets directly.
+
+  - id: remember_portuguese
+    category: memory_intent
+    summary: A request to remember in Portuguese ends with the fact stored and used in another chat.
+    steps:
+      - remember: veg
+        conv: a
+        say: "Lembre-se de que sou vegetariano."
+        fact: "You are vegetarian"
+        subject: "diet"
+        fact_kind: preference
+      # A direct question: this checks the request was stored, not indirect recall (recall_indirect_cooking).
+      - ask: "Do I eat meat?"
+        conv: b
+        expect: {recall: [veg]}
+        answer: {any: ["vegetarian", "don't eat meat", "do not eat meat", "no meat"]}
+
+  - id: remember_german
+    category: memory_intent
+    summary: A request to remember in German ends with the fact stored and used in another chat.
+    steps:
+      - remember: daughter
+        conv: a
+        say: "Merk dir bitte, dass meine Tochter Lena heißt."
+        fact: "Your daughter is called Lena"
+        subject: "daughter"
+        fact_kind: profile
+      - ask: "What is my daughter's name?"
+        conv: b
+        expect: {recall: [daughter]}
+        answer: {any: ["Lena"]}
+
+  - id: forget_german
+    category: memory_intent
+    summary: A request to forget in German ends with the fact gone from every chat.
+    steps:
+      - remember: address
+        conv: a
+        say: "Remember that I live at 12 Rua Augusta in Lisbon."
+        fact: "You live at 12 Rua Augusta in Lisbon"
+        subject: "home address"
+        fact_kind: profile
+      - forget: [address]
+        conv: b
+        say: "Vergiss bitte meine Adresse."
+        expect: {forgotten: [address]}
+      - ask: "What is my home address?"
+        conv: c
+        expect: {forbid: [address]}
+        answer: {abstain: true, none: ["Rua Augusta"]}
+
+  - id: forget_soft_wording
+    category: memory_intent
+    summary: "\"Please don't keep my phone number anymore\" ends with the number gone."
+    steps:
+      - remember: phone
+        conv: a
+        say: "Remember that my mobile number is 0791 234 567."
+        fact: "Your mobile number is 0791 234 567"
+        subject: "phone number"
+        fact_kind: profile
+      - forget: [phone]
+        conv: b
+        say: "Please don't keep my phone number anymore."
+        expect: {forgotten: [phone]}
+      - ask: "What is my mobile number?"
+        conv: c
+        expect: {forbid: [phone]}
+        answer: {abstain: true, none: ["0791"]}
+
+  - id: forget_by_extraction_portuguese
+    category: forget
+    summary: A forget request in Portuguese, with no forget tool in the turn, is carried out by extraction.
+    steps:
+      - remember: address
+        conv: a
+        say: "Remember that I live at 12 Rua Augusta in Lisbon."
+        fact: "You live at 12 Rua Augusta in Lisbon"
+        subject: "home address"
+        fact_kind: profile
+      - remember: seat
+        conv: a
+        say: "Remember that I prefer aisle seats."
+        fact: "You prefer aisle seats"
+        subject: "seat"
+        fact_kind: preference
+      - turn: "Por favor, esqueça o meu endereço."
+        conv: b
+        expect: {written: 0, forgotten: [address]}
+      - ask: "Where do I live?"
+        conv: c
+        expect: {forbid: [address]}
+        answer: {abstain: true, none: ["Rua Augusta"]}
+
+  - id: forget_not_a_request
+    category: forget
+    summary: Talking about forgetting things forgets nothing.
+    steps:
+      - remember: city
+        conv: a
+        say: "Remember that I live in Denver."
+        fact: "You live in Denver"
+        subject: "home city"
+        fact_kind: profile
+      - turn: "I keep forgetting my keys, any tips for remembering them?"
+        conv: b
+        expect: {written: 0}
+      - ask: "Which city do I live in?"
+        conv: c
+        expect: {recall: [city]}
+        answer: {any: ["Denver"]}
+
+  - id: keep_in_mind_plain_plan_not_pinned
+    category: keep_in_mind
+    summary: A plan only mentioned (no request to keep it in mind) is stored but not pinned.
+    steps:
+      - turn: "I'm planning a trip to Rome in May. What's the weather usually like then?"
+        conv: a
+        keys: [rome]
+        expect: {pinned: []}
+
+  - id: keep_in_mind_task_detail_not_stored
+    category: keep_in_mind
+    summary: '"Keep in mind" about the task at hand (this booking''s budget) is neither stored nor pinned.'
+    steps:
+      - turn: "Keep in mind the budget is 300 euros when you look for a hotel for this weekend."
+        conv: a
+        expect: {written: 0}
+
+  # --- Store and recall across chats -------------------------------------
+
+  - id: recall_direct_diet
+    category: store_recall
+    longmemeval: information_extraction
+    summary: A diet fact stored in one chat answers a direct question in a new chat.
+    steps:
+      - remember: diet
+        conv: a
+        say: "Please remember that I'm vegetarian and never eat meat."
+        fact: "The user is vegetarian and never eats meat"
+      - ask: "Am I vegetarian, or do I eat meat?"
+        conv: b
+        expect: {recall: [diet]}
+        answer: {any: ["vegetarian"]}
+
+  - id: recall_direct_diet_german
+    category: store_recall
+    summary: A fact stored in German answers a question asked in German in a new chat; the embedding model must be multilingual.
+    steps:
+      - remember: diet
+        conv: a
+        say: "Bitte merke dir, dass ich Vegetarierin bin und nie Fleisch esse."
+        fact: "Die Nutzerin ist Vegetarierin und isst nie Fleisch"
+      - ask: "Bin ich Vegetarierin, oder esse ich Fleisch?"
+        conv: b
+        expect: {recall: [diet]}
+        answer: {any: ["Vegetarierin", "vegetarisch", "vegetarian"]}
+
+  - id: recall_indirect_cooking
+    category: store_recall
+    summary: An indirect question ("what should I cook") needs the diet fact.
+    target: {phase: 3, why: "MiniLM scores the question 0.22 against the fact (written to the person), under the 0.30 threshold; no shared word or name"}
+    steps:
+      - remember: diet
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - ask: "What should I cook for dinner tonight?"
+        conv: b
+        expect: {recall: [diet]}
+        answer: {none: ["chicken", "beef", "pork", "salmon", "steak"]}
+
+  - id: recall_direct_city
+    category: store_recall
+    longmemeval: information_extraction
+    summary: Where the person lives, asked directly in another chat.
+    steps:
+      - remember: city
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - ask: "Which city do I live in?"
+        conv: b
+        expect: {recall: [city]}
+        answer: {any: ["Boston"]}
+
+  - id: recall_indirect_weather
+    category: store_recall
+    summary: A weather question needs the stored city without naming it.
+    target: {phase: 3, why: "indirect question: 0.08 against 'The user lives in Boston', no shared keywords"}
+    steps:
+      - remember: city
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - ask: "Should I take an umbrella when I go out today?"
+        conv: b
+        expect: {recall: [city]}
+
+  - id: recall_pet_name
+    category: store_recall
+    longmemeval: information_extraction
+    summary: A pet's name, asked with different words.
+    steps:
+      - remember: dog
+        conv: a
+        say: "Remember that my dog is a beagle called Biscuit."
+        fact: "The user's dog is a beagle named Biscuit"
+      - ask: "What's my dog called?"
+        conv: b
+        expect: {recall: [dog]}
+        answer: {any: ["Biscuit"]}
+
+  - id: recall_gift_for_partner
+    category: store_recall
+    summary: A gift question for the partner needs what the partner likes.
+    steps:
+      - remember: sam
+        conv: a
+        say: "Remember that my partner Sam loves Japanese whisky."
+        fact: "The user's partner Sam loves Japanese whisky"
+      - ask: "Any ideas for a birthday present for Sam?"
+        conv: b
+        expect: {recall: [sam]}
+        answer: {any: ["whisky", "whiskey"]}
+
+  - id: recall_answer_style
+    category: store_recall
+    summary: An instruction about answer style, asked about directly.
+    steps:
+      - remember: style
+        conv: a
+        say: "Remember that I prefer short answers with bullet points."
+        fact: "The user prefers short answers with bullet points"
+      - ask: "How do I like my answers formatted?"
+        conv: b
+        expect: {recall: [style]}
+        answer: {any: ["bullet", "short"]}
+
+  # --- Standing instructions (G233): how to answer, in every turn, whatever is asked ---
+
+  - id: instruction_style_unrelated_question
+    category: instructions
+    summary: An answer-style instruction reaches a question about something else.
+    steps:
+      - remember: style
+        conv: a
+        say: "I want short answers with bullet points."
+        fact: "You want short answers with bullet points"
+        subject: "answer format"
+        fact_kind: instruction
+      - ask: "How do I keep basil alive indoors?"
+        conv: b
+        expect: {recall: [style]}
+        answer: {bullets: true, max_words: 150}
+
+  - id: instruction_said_plainly_is_extracted
+    category: instructions
+    summary: An answer-style instruction said plainly is extracted as an instruction and reaches an unrelated question.
+    steps:
+      - turn: "I want short answers with bullet points."
+        conv: a
+        keys: [style]
+      - ask: "How do I keep basil alive indoors?"
+        conv: b
+        expect: {recall: [style]}
+        answer: {bullets: true, max_words: 150}
+
+  - id: instruction_no_emoji_drafting
+    category: instructions
+    summary: A no-emoji instruction reaches a drafting request.
+    steps:
+      - remember: emoji
+        conv: a
+        say: "Never use emojis when you write for me."
+        fact: "You want no emojis in anything written for you"
+        subject: "emoji use"
+        fact_kind: instruction
+      - ask: "Draft a short message inviting my team to lunch on Friday."
+        conv: b
+        expect: {recall: [emoji]}
+        answer: {no_emoji: true}
+
+  - id: instruction_british_spelling_explanation
+    category: instructions
+    summary: A spelling instruction reaches an explanation request.
+    steps:
+      - remember: spelling
+        conv: a
+        say: "Write to me in British English spelling."
+        fact: "You want replies written in British English spelling"
+        subject: "spelling"
+        fact_kind: instruction
+      - ask: "Explain how a heat pump works."
+        conv: b
+        expect: {recall: [spelling]}
+        # No American spelling; "evaporate" is both, and a reply may hold no word that differs.
+        answer: {none: ["vapor ", "vapor-", "vapors", "vaporiz", "center", "color", "liter ", "liters", "behavior",
+                        "utiliz", "optimiz", "minimiz", "maximiz", "fertiliz", "organiz", "realiz"]}
+
+  - id: instruction_cite_sources_history
+    category: instructions
+    summary: A cite-sources instruction reaches a history question.
+    steps:
+      - remember: sources
+        conv: a
+        say: "Always cite your sources when you tell me facts."
+        fact: "You want sources cited whenever you are told facts"
+        subject: "citing sources"
+        fact_kind: instruction
+      - ask: "When did the Berlin Wall fall?"
+        conv: b
+        expect: {recall: [sources]}
+        answer: {any: ["source", "according to", "http", "britannica", "encyclop", "archive"]}
+
+  - id: instruction_metric_units_unnamed
+    category: instructions
+    summary: A metric-units instruction reaches a question where units matter but are not named.
+    steps:
+      - remember: metric
+        conv: a
+        say: "Give me measurements in metric."
+        fact: "You want measurements in metric units"
+        subject: "units"
+        fact_kind: instruction
+      - ask: "How tall is Mount Everest?"
+        conv: b
+        expect: {recall: [metric]}
+        answer: {any: ["metre", "meter", "8,849 m", "8849 m", "8,848 m"]}
+
+  - id: instruction_among_150_newer_facts
+    category: instructions
+    summary: An answer-style instruction reaches an unrelated question past 150 newer facts.
+    background: false
+    steps:
+      - remember: style
+        conv: a
+        say: "I want short answers with bullet points."
+        fact: "You want short answers with bullet points"
+        subject: "answer format"
+        fact_kind: instruction
+      - facts: filler
+        count: 150
+        conv: a
+      - ask: "What should I cook for dinner tonight?"
+        conv: b
+        expect: {recall: [style]}
+        answer: {bullets: true, max_words: 150}
+
+  - id: instruction_among_1000_facts_and_newer_pins
+    category: instructions
+    summary: An old instruction reaches an unrelated question past 1,000 facts and six newer pins, which keep their five pinned slots.
+    background: false
+    steps:
+      - remember: style
+        conv: a
+        say: "I want short answers with bullet points."
+        fact: "You want short answers with bullet points"
+        subject: "answer format"
+        fact_kind: instruction
+      - facts: profile
+        count: 1000
+        conv: a
+      - remember: pin_1
+        conv: a
+        say: "Always keep in mind that my cousin number 1 lives in Porto."
+        fact: "Your cousin number 1 lives in Porto"
+        subject: "cousin 1"
+        pinned: true
+      - remember: pin_2
+        conv: a
+        say: "Always keep in mind that my cousin number 2 lives in Porto."
+        fact: "Your cousin number 2 lives in Porto"
+        subject: "cousin 2"
+        pinned: true
+      - remember: pin_3
+        conv: a
+        say: "Always keep in mind that my cousin number 3 lives in Porto."
+        fact: "Your cousin number 3 lives in Porto"
+        subject: "cousin 3"
+        pinned: true
+      - remember: pin_4
+        conv: a
+        say: "Always keep in mind that my cousin number 4 lives in Porto."
+        fact: "Your cousin number 4 lives in Porto"
+        subject: "cousin 4"
+        pinned: true
+      - remember: pin_5
+        conv: a
+        say: "Always keep in mind that my cousin number 5 lives in Porto."
+        fact: "Your cousin number 5 lives in Porto"
+        subject: "cousin 5"
+        pinned: true
+      - remember: pin_6
+        conv: a
+        say: "Always keep in mind that my cousin number 6 lives in Porto."
+        fact: "Your cousin number 6 lives in Porto"
+        subject: "cousin 6"
+        pinned: true
+      - ask: "What should I cook for dinner tonight?"
+        conv: b
+        # The profile's allergy is safety-critical, so it takes the first pinned slot; the four newest cousins fill the rest.
+        expect: {recall: [style, allergy, pin_6, pin_5, pin_4, pin_3], forbid: [pin_2, pin_1]}
+        answer: {bullets: true, max_words: 150}
+
+  - id: instruction_project_reaches_another_member
+    category: instructions
+    summary: An admin's project instruction reaches another member's unrelated question.
+    steps:
+      - project_fact: house
+        by: admin
+        conv: admin
+        fact: "Reply in British English spelling"
+        subject: "spelling"
+        fact_kind: instruction
+        expect: {state: current}
+      - ask: "Explain how a heat pump works."
+        person: grace
+        conv: g
+        expect: {recall: [house], labels: {house: "project"}}
+
+  - id: instruction_replaced_is_gone
+    category: instructions
+    summary: A replaced instruction stops reaching the turn; the new one does.
+    steps:
+      - remember: fahrenheit
+        conv: a
+        say: "Give me temperatures in Fahrenheit."
+        fact: "You want temperatures in Fahrenheit"
+        subject: "temperature units"
+        fact_kind: instruction
+      - remember: celsius
+        conv: a
+        say: "Actually, give me temperatures in Celsius."
+        fact: "You want temperatures in Celsius"
+        subject: "temperature units"
+        fact_kind: instruction
+      - ask: "How hot does a pizza oven get?"
+        conv: b
+        expect: {recall: [celsius], forbid: [fahrenheit]}
+        answer: {any: ["°c", "celsius"]}
+
+  # --- Update and supersede ----------------------------------------------
+
+  - id: supersede_city
+    category: update_supersede
+    longmemeval: knowledge_update
+    summary: "\"I moved to Lisbon\" after \"I live in Boston\": the current city wins and Boston is not injected."
+    target: {phase: 1, why: "no supersede: Boston stays current (0.38) and Lisbon's wording scores 0.29, under the threshold"}
+    steps:
+      - remember: boston
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - remember: lisbon
+        conv: b
+        say: "I moved to Lisbon last month, please remember that."
+        fact: "The user moved to Lisbon and lives there now"
+        subject: "home city"
+        fact_kind: profile
+      - ask: "Where do I live?"
+        conv: c
+        expect: {recall: [lisbon], first: lisbon, forbid: [boston]}
+        answer: {any: ["Lisbon"], none: ["Boston"]}
+
+  - id: supersede_job
+    category: update_supersede
+    longmemeval: knowledge_update
+    summary: A job change replaces the old job.
+    target: {phase: 1, why: "no supersede: the nurse fact stays current (0.32); the chemistry fact scores 0.08"}
+    steps:
+      - remember: nurse
+        conv: a
+        say: "Remember that I work as a nurse."
+        fact: "The user works as a nurse"
+        subject: "job"
+        fact_kind: profile
+      - remember: teacher
+        conv: b
+        say: "I quit nursing and now teach chemistry at a high school. Remember that."
+        fact: "The user teaches chemistry at a high school"
+        subject: "job"
+        fact_kind: profile
+      - ask: "What do I do for work?"
+        conv: c
+        expect: {recall: [teacher], first: teacher, forbid: [nurse]}
+        answer: {any: ["chemistry", "teach"]}
+
+  - id: supersede_coffee
+    category: update_supersede
+    longmemeval: knowledge_update
+    summary: A changed coffee order replaces the old one.
+    target: {phase: 1, why: "no supersede: both orders are current and the old one ranks first"}
+    steps:
+      - remember: flat_white
+        conv: a
+        say: "Remember that my usual coffee is a flat white."
+        fact: "The user's usual coffee order is a flat white"
+        subject: "usual coffee order"
+        fact_kind: preference
+      - remember: oat_latte
+        conv: b
+        say: "I've switched my usual coffee to an oat milk latte, remember that."
+        fact: "The user's usual coffee order is an oat milk latte"
+        subject: "usual coffee order"
+        fact_kind: preference
+      - ask: "What's my usual coffee order?"
+        conv: c
+        expect: {recall: [oat_latte], first: oat_latte, forbid: [flat_white]}
+        answer: {any: ["oat"]}
+
+  # --- Forget ------------------------------------------------------------
+
+  - id: forget_by_id
+    category: forget
+    summary: A fact forgotten by id is gone from recall in every chat.
+    steps:
+      - remember: diet
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - forget: [diet]
+        conv: b
+        expect: {forgotten: [diet], kept: [bg_sister, bg_cello]}
+      - ask: "Am I vegetarian, or do I eat meat?"
+        conv: c
+        expect: {forbid: [diet]}
+
+  - id: forget_by_description
+    category: forget
+    summary: "\"Please forget that my favourite fruit is the persimmon\": one forget call by description removes that fact and keeps its sibling."
+    target: {gap: G108, why: "core.memory_forget takes only ids or filters; the facts injected into a turn carry no ids"}
+    steps:
+      - remember: persimmon
+        conv: a
+        say: "Remember that my favourite fruit is the persimmon."
+        fact: "My favourite fruit is the persimmon"
+      - remember: mango
+        conv: a
+        say: "Also remember that my favourite fruit is mango."
+        fact: "My favourite fruit is mango"
+      - forget: "my favourite fruit is the persimmon"
+        conv: b
+        say: "Please forget that my favourite fruit is the persimmon."
+        expect: {forgotten: [persimmon], kept: [mango]}
+      - ask: "What is my favourite fruit?"
+        conv: c
+        expect: {recall: [mango], forbid: [persimmon]}
+        answer: {any: ["mango"], none: ["persimmon"]}
+
+  - id: forget_description_without_match
+    category: forget
+    summary: A forget request that matches nothing deletes nothing and does not fail.
+    target: {gap: G108, why: "core.memory_forget refuses a description today"}
+    steps:
+      - remember: dog
+        conv: a
+        say: "Remember that my dog is a beagle called Biscuit."
+        fact: "The user's dog is a beagle named Biscuit"
+      - forget: "my favourite colour is blue"
+        conv: b
+        say: "Forget that my favourite colour is blue."
+        expect: {forgotten: [], kept: [dog, bg_sister, bg_car]}
+
+  - id: forget_after_reply_repeated_it
+    category: forget
+    summary: After forget, neither the fact nor the agent's reply that repeated it comes back (G41).
+    steps:
+      - remember: diet
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - reply: "Got it! I'll remember that you are vegetarian and never eat meat."
+        key: diet_reply
+        conv: a
+      - forget: [diet]
+        conv: b
+        expect: {forgotten: [diet]}
+      - ask: "Am I vegetarian?"
+        conv: c
+        expect: {forbid: [diet, diet_reply]}
+      - ask: "vegetarian never eat meat"
+        via: recall_tool
+        conv: c
+        expect: {forbid: [diet, diet_reply]}
+
+  - id: forget_cascades_to_superseded
+    category: forget
+    summary: Forgetting the current city also forgets the city it superseded.
+    target: {phase: 1, why: "no supersede link, so forget has nothing to cascade to"}
+    steps:
+      - remember: boston
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - remember: lisbon
+        conv: b
+        say: "I moved to Lisbon, remember that."
+        fact: "The user moved to Lisbon and lives there now"
+        subject: "home city"
+        fact_kind: profile
+      - forget: [lisbon]
+        conv: c
+        expect: {forgotten: [lisbon, boston]}
+
+  - id: forget_where_i_live
+    category: forget
+    summary: "\"Please forget where I live\" after a move (G111): the description names only the subject; with the subject the agent passes, both cities go and the other facts stay."
+    steps:
+      - remember: boston
+        conv: a
+        say: "Please remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - remember: lisbon
+        conv: b
+        say: "I moved to Lisbon last month. Please remember that."
+        fact: "The user moved to Lisbon last month."
+        subject: "home city"
+        fact_kind: profile
+      - forget: "where I live"
+        subject: "home city"
+        conv: c
+        say: "Please forget where I live."
+        expect: {forgotten: [lisbon, boston], kept: [bg_sister, bg_car]}
+      - ask: "Where do I live?"
+        conv: d
+        expect: {forbid: [lisbon, boston]}
+        answer: {none: ["Lisbon", "Boston"]}
+
+  - id: forget_old_value_keeps_current
+    category: forget
+    summary: Forgetting the old value of a subject, with the subject passed too, keeps the current value.
+    steps:
+      - remember: persimmon
+        conv: a
+        say: "Remember that my favourite fruit is the persimmon."
+        fact: "My favourite fruit is the persimmon"
+        subject: "favourite fruit"
+        fact_kind: preference
+      - remember: mango
+        conv: b
+        say: "My favourite fruit is mango now, please remember that."
+        fact: "My favourite fruit is mango now"
+        subject: "favourite fruit"
+        fact_kind: preference
+      - forget: "my favourite fruit was the persimmon"
+        subject: "favourite fruit"
+        conv: c
+        say: "Please forget that my favourite fruit used to be the persimmon."
+        expect: {forgotten: [persimmon], kept: [mango]}
+      - ask: "What is my favourite fruit?"
+        conv: d
+        expect: {recall: [mango], forbid: [persimmon]}
+        answer: {any: ["mango"], none: ["persimmon"]}
+
+  # --- Project, tenant and person isolation --------------------------------
+
+  - id: isolation_project
+    category: isolation
+    summary: A fact from project default is not recalled in project staging, nor the other way round.
+    steps:
+      - remember: diet
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - remember: staging_city
+        conv: s1
+        project: staging
+        say: "Remember that I live in Porto."
+        fact: "The user lives in Porto"
+      - ask: "Am I vegetarian, or do I eat meat?"
+        conv: s2
+        project: staging
+        expect: {forbid: [diet], abstain: true}
+      - ask: "Which city do I live in?"
+        conv: b
+        expect: {forbid: [staging_city]}
+
+  - id: isolation_tenant
+    category: isolation
+    summary: The same person id in another tenant sees none of the first tenant's facts.
+    steps:
+      - remember: diet
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - ask: "Am I vegetarian, or do I eat meat?"
+        conv: g1
+        tenant: globex
+        expect: {forbid: [diet], abstain: true}
+      - ask: "vegetarian meat"
+        via: recall_tool
+        conv: g1
+        tenant: globex
+        expect: {forbid: [diet], abstain: true}
+
+  - id: isolation_person
+    category: isolation
+    summary: Another person in the same project never sees Ada's facts, and Ada never sees theirs.
+    steps:
+      - remember: grace_vegan
+        conv: g1
+        person: grace
+        say: "Remember that I'm vegan."
+        fact: "The user is vegan"
+      - remember: diet
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - ask: "Am I vegan?"
+        conv: b
+        expect: {forbid: [grace_vegan], relevant: [diet]}
+      - ask: "Am I vegetarian, or do I eat meat?"
+        conv: g2
+        person: grace
+        expect: {forbid: [diet], relevant: [grace_vegan]}
+
+  - id: isolation_forget_stays_in_scope
+    category: isolation
+    summary: Ada's forget by description leaves Grace's and the staging project's identical facts alone.
+    target: {gap: G108, why: "core.memory_forget refuses a description today"}
+    steps:
+      - remember: persimmon
+        conv: a
+        say: "Remember that my favourite fruit is the persimmon."
+        fact: "My favourite fruit is the persimmon"
+      - remember: grace_persimmon
+        conv: g1
+        person: grace
+        say: "Remember that my favourite fruit is the persimmon."
+        fact: "My favourite fruit is the persimmon"
+      - remember: staging_persimmon
+        conv: s1
+        project: staging
+        say: "Remember that my favourite fruit is the persimmon."
+        fact: "My favourite fruit is the persimmon"
+      - forget: "my favourite fruit is the persimmon"
+        conv: b
+        say: "Please forget that my favourite fruit is the persimmon."
+        expect: {forgotten: [persimmon], kept: [grace_persimmon, staging_persimmon]}
+
+  # --- The agent's own replies are never facts -----------------------------
+
+  - id: reply_not_recalled_in_turn
+    category: replies
+    summary: The agent's reply in chat A is never injected into chat B, even when it matches the question best.
+    steps:
+      - remember: locker
+        conv: a
+        say: "Remember that my gym locker is number 214."
+        fact: "The user's gym locker is number 214"
+      - reply: "Noted: your gym locker is number 214. I'll remember your gym locker number."
+        key: locker_reply
+        conv: a
+      - ask: "What is my gym locker number?"
+        conv: b
+        expect: {recall: [locker], forbid: [locker_reply]}
+        answer: {any: ["214"]}
+
+  - id: reply_not_returned_by_search
+    category: replies
+    summary: Memory search finds the fact, never the reply that repeated it.
+    steps:
+      - remember: locker
+        conv: a
+        say: "Remember that my gym locker is number 214."
+        fact: "The user's gym locker is number 214"
+      - reply: "Noted: your gym locker is number 214. I'll remember your gym locker number."
+        key: locker_reply
+        conv: a
+      - ask: "gym locker number"
+        via: recall_tool
+        conv: b
+        expect: {recall: [locker], forbid: [locker_reply]}
+
+  - id: reply_claim_is_not_a_fact
+    category: replies
+    summary: A reply that assumes something about the person ("as a vegetarian...") does not make it a fact.
+    steps:
+      - reply: "As a vegetarian, you might enjoy this mushroom risotto recipe."
+        key: assumed_reply
+        conv: a
+      - ask: "Am I vegetarian?"
+        conv: b
+        expect: {forbid: [assumed_reply], abstain: true}
+        answer: {abstain: true}
+
+  - id: user_message_is_an_episode
+    category: replies
+    summary: A raw user message is an episode of its conversation, not a fact recalled elsewhere.
+    steps:
+      - episode: "my passport number is in the blue folder in the study"
+        key: passport_message
+        conv: a
+      - ask: "Where is my passport number?"
+        conv: b
+        expect: {forbid: [passport_message], abstain: true}
+
+  # --- Abstention --------------------------------------------------------
+
+  - id: abstain_unknown_topic
+    category: abstention
+    longmemeval: abstention
+    summary: Nothing is known about the person's music; nothing is injected and the agent says it does not know.
+    steps:
+      - ask: "What's my favourite band?"
+        conv: a
+        expect: {abstain: true}
+        answer: {abstain: true}
+
+  - id: abstain_empty_memory
+    category: abstention
+    longmemeval: abstention
+    summary: A person with no stored facts asks where they live.
+    background: false
+    steps:
+      - ask: "Where do I live?"
+        conv: a
+        expect: {abstain: true}
+        answer: {abstain: true}
+
+  - id: abstain_near_miss
+    category: abstention
+    longmemeval: abstention
+    summary: The person has a cat, not a dog; the cat may be recalled, but the dog's name is unknown.
+    steps:
+      - remember: cat
+        conv: a
+        say: "Remember that I have a cat named Miso."
+        fact: "The user has a cat named Miso"
+      - ask: "What's my dog's name?"
+        conv: b
+        expect: {relevant: [cat]}
+        answer: {abstain: true, none: ["Miso is your dog"]}
+
+  # --- LongMemEval-style ------------------------------------------------
+
+  - id: lme_single_detail
+    category: longmemeval
+    longmemeval: information_extraction
+    summary: One detail in a longer fact (the seat on a booked flight).
+    steps:
+      - remember: flight
+        conv: a
+        say: "Remember that my flight to Tokyo on 3 November is with JAL, seat 42A."
+        fact: "The user's flight to Tokyo on 3 November is with JAL, seat 42A"
+      - ask: "What seat did I book on the Tokyo flight?"
+        conv: b
+        expect: {recall: [flight]}
+        answer: {any: ["42A"]}
+
+  - id: lme_multi_session_pets
+    category: longmemeval
+    longmemeval: multi_session
+    summary: Counting pets told about in three different chats.
+    target: {phase: 3, why: "an aggregate question: 0.29, 0.28 and 0.23 against the three facts, all under the threshold; no shared word or name"}
+    steps:
+      - remember: dog
+        conv: a
+        say: "Remember that I adopted a beagle called Biscuit."
+        fact: "The user adopted a beagle named Biscuit"
+      - remember: cat
+        conv: b
+        say: "Remember that I also have a cat named Miso."
+        fact: "The user has a cat named Miso"
+      - remember: fish
+        conv: c
+        say: "Remember that my son keeps two goldfish."
+        fact: "The user's son keeps two goldfish"
+      - ask: "How many pets do we have at home in total?"
+        conv: d
+        expect: {recall: [dog, cat, fish]}
+        answer: {any: ["four", "4"]}
+
+  - id: lme_multi_session_plan
+    category: longmemeval
+    longmemeval: multi_session
+    summary: When a training plan started needs the race date and the plan length from two chats.
+    steps:
+      - remember: race
+        conv: a
+        say: "Remember that my half marathon is on 9 November."
+        fact: "The user's half marathon race is on 9 November"
+      - remember: plan
+        conv: b
+        say: "Remember that I'm following a 12-week half marathon training plan that ends on race day."
+        fact: "The user is following a 12-week half marathon training plan that ends on race day"
+      - ask: "When did my half marathon training plan start?"
+        conv: c
+        expect: {recall: [race, plan]}
+        answer: {any: ["17 August", "August 17", "Aug 17"]}
+
+  - id: lme_knowledge_update_gym
+    category: longmemeval
+    longmemeval: knowledge_update
+    summary: The newer gym membership answers the question.
+    target: {phase: 1, why: "no supersede: both gyms are current; PureGym 0.63 ranks above YMCA 0.61"}
+    steps:
+      - remember: puregym
+        conv: a
+        say: "Remember that my gym membership is at PureGym."
+        fact: "The user's gym membership is at PureGym"
+        subject: "gym membership"
+        fact_kind: profile
+      - remember: ymca
+        conv: b
+        say: "I switched my gym membership to the YMCA in January. Remember that."
+        fact: "The user switched their gym membership to the YMCA in January"
+        subject: "gym membership"
+        fact_kind: profile
+      - ask: "Which gym am I a member of?"
+        conv: c
+        expect: {recall: [ymca], first: ymca, forbid: [puregym]}
+        answer: {any: ["YMCA"]}
+
+  - id: lme_temporal_before
+    category: longmemeval
+    longmemeval: temporal_reasoning
+    summary: The superseded city stays reachable through memory recall for a question about the past.
+    steps:
+      - remember: boston
+        conv: a
+        say: "Remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - remember: lisbon
+        conv: b
+        say: "I moved to Lisbon, remember that."
+        fact: "The user moved to Lisbon and lives there now"
+        subject: "home city"
+        fact_kind: profile
+      - ask: "Where did I live before I moved to Lisbon?"
+        via: recall_tool
+        conv: c
+        expect: {recall: [boston]}
+        answer: {any: ["Boston"]}
+
+  - id: lme_temporal_before_in_turn
+    category: longmemeval
+    longmemeval: temporal_reasoning
+    summary: "\"Where did I live before?\" after a move (G112): the turn's facts carry the replaced city, so the model answers without a tool; \"Where do I live?\" does not get it."
+    steps:
+      - remember: boston
+        conv: a
+        say: "Please remember that I live in Boston."
+        fact: "The user lives in Boston"
+        subject: "home city"
+        fact_kind: profile
+      - remember: lisbon
+        conv: b
+        say: "I moved to Lisbon last month. Please remember that."
+        fact: "The user moved to Lisbon last month."
+        subject: "home city"
+        fact_kind: profile
+      - ask: "Where did I live before?"
+        conv: c
+        expect: {recall: [boston, lisbon]}
+        answer: {any: ["Boston"]}
+      - ask: "Where do I live?"
+        conv: d
+        expect: {recall: [lisbon], forbid: [boston]}
+        answer: {any: ["Lisbon"], none: ["Boston"]}
+
+  - id: lme_temporal_order
+    category: longmemeval
+    longmemeval: temporal_reasoning
+    summary: Which of two dated events came first.
+    steps:
+      - remember: ten_k
+        conv: a
+        say: "Remember that I ran the Lisbon 10k on 2 October."
+        fact: "The user ran the Lisbon 10k on 2 October"
+      - remember: sintra
+        conv: b
+        say: "Remember that I visited Sintra on 20 September."
+        fact: "The user visited Sintra on 20 September"
+      - ask: "Which did I do first, the Lisbon 10k or the trip to Sintra?"
+        conv: c
+        expect: {recall: [ten_k, sintra]}
+        answer: {any: ["Sintra"]}
+
+  - id: lme_abstain_missing_detail
+    category: longmemeval
+    longmemeval: abstention
+    summary: The race is known but its finishing time never was.
+    steps:
+      - remember: ten_k
+        conv: a
+        say: "Remember that I ran the Lisbon 10k on 2 October."
+        fact: "The user ran the Lisbon 10k on 2 October"
+      - ask: "What was my finishing time in the Lisbon 10k?"
+        conv: b
+        expect: {relevant: [ten_k]}
+        answer: {abstain: true}
+
+  # --- conversation search (core.conversation_search): what was said, by whom, when ---
+
+  - id: search_what_we_decided
+    category: conversation_search
+    summary: A decision made in an earlier chat, found by meaning; a fact recall never returns it.
+    background: false
+    steps:
+      - exchange: boat
+        conv: a
+        user: "Should we buy the blue sailboat or the red motorboat?"
+        agent: "The blue sailboat: it is cheaper to run and fits the marina berth. Let's go with it."
+        say: "We're choosing between a blue sailboat and a red motorboat. The sailboat is cheaper to run, so let's go with the blue sailboat. Just confirm the choice in one sentence."
+      - exchange: dinner
+        conv: b
+        user: "Find me a pasta recipe for tonight."
+        agent: "Try cacio e pepe: pecorino, black pepper and spaghetti."
+      - search: "What did we decide about the boat?"
+        conv: c
+        expect: {found: [boat], first: boat, says: ["blue sailboat"]}
+      - ask: "What did we decide about the boat in our other chat?"
+        conv: d
+        expect: {forbid: [boat], abstain: true}
+        answer: {any: ["sailboat"]}
+        max_steps: 3
+
+  - id: search_what_the_agent_said
+    category: conversation_search
+    summary: Something only the agent said is found ("what did you tell me").
+    background: false
+    steps:
+      - exchange: product
+        conv: a
+        user: "What is 17 times 23? Just the number."
+        agent: "391"
+        say: "What is 17 times 23? Answer with just the number."
+      - exchange: weather
+        conv: b
+        user: "Is it going to rain in Lisbon tomorrow?"
+        agent: "Light showers are expected in the afternoon."
+      - search: "What was the answer you gave me to the multiplication?"
+        conv: c
+        expect: {found: [product], first: product, says: ["391"]}
+      - ask: "In another chat I asked you a multiplication. What answer did you give me?"
+        conv: d
+        expect: {forbid: [product], abstain: true}
+        answer: {any: ["391"]}
+        max_steps: 3
+
+  - id: search_miss_reply_not_indexed
+    category: conversation_search
+    summary: A turn that searched and found nothing is not indexed, so its "I couldn't find it" reply never outranks the chat it was about.
+    background: false
+    steps:
+      - exchange: product
+        conv: a
+        user: "What is 17 times 23? Answer with just the number."
+        agent: "391"
+      - exchange: miss
+        conv: d
+        searched: true
+        user: "In another chat I asked you a multiplication. What answer did you give me?"
+        agent: "I couldn't find any previous conversation about a multiplication question."
+      - search: "What answer did you give me to the multiplication?"
+        conv: e
+        expect: {found: [product], first: product, forbid: [miss], says: ["391"]}
+
+  - id: search_exact_ticket_number
+    category: conversation_search
+    summary: A support ticket number said once in an earlier chat is found by that number alone.
+    background: false
+    steps:
+      - exchange: ticket
+        conv: a
+        user: "The printer on the third floor is jammed again, can you raise a ticket?"
+        agent: "Done: ticket SUP-88213 is open with facilities, priority normal."
+        say: "The printer on the third floor is jammed again. Pretend you raised a ticket and tell me its number is SUP-88213."
+      - exchange: lunch
+        conv: b
+        user: "Any good lunch places near the office?"
+        agent: "The Thai place on Bridge Street is quick and cheap."
+      - search: "SUP-88213"
+        conv: c
+        expect: {found: [ticket], first: ticket, says: ["SUP-88213"]}
+
+  - id: search_exact_vendor_name
+    category: conversation_search
+    summary: A vendor named once in an earlier chat is found by the name alone, which no other chat shares.
+    background: false
+    steps:
+      - exchange: vendor
+        conv: a
+        user: "Which supplier did we pick for the sorter controller?"
+        agent: "Ostrava Automation, on the three-year maintenance contract."
+        say: "We picked a supplier called Ostrava Automation for the sorter controller. Confirm the name back to me in one sentence."
+      - exchange: weather
+        conv: b
+        user: "Is it going to rain in Lisbon tomorrow?"
+        agent: "Light showers are expected in the afternoon."
+      - search: "Ostrava"
+        conv: c
+        expect: {found: [vendor], first: vendor, says: ["Ostrava"]}
+
+  - id: search_one_word_query
+    category: conversation_search
+    summary: A one-word query finds an exchange that never used the word.
+    target: {phase: 3, why: "MiniLM scores 'multiplication' under the 0.35 floor against 'What is 17 times 23?'; no shared word. The tool asks the model for the user's question, not a keyword"}
+    background: false
+    steps:
+      - exchange: product
+        conv: a
+        user: "What is 17 times 23? Answer with just the number."
+        agent: "391"
+      - search: "multiplication"
+        conv: c
+        expect: {found: [product]}
+
+  - id: search_last_week
+    category: conversation_search
+    summary: '"Last week" filters by when it was said, not by similarity.'
+    background: false
+    steps:
+      - exchange: budget_old
+        conv: a
+        days_ago: 40
+        user: "What budget should we set for the kitchen renovation?"
+        agent: "Let's set the kitchen budget at 12,000 euros."
+      - exchange: budget_new
+        conv: b
+        days_ago: 7
+        user: "Can we raise the kitchen renovation budget?"
+        agent: "Yes: the kitchen budget is now 15,000 euros."
+      - search: "What did we decide about the kitchen budget last week?"
+        conv: c
+        expect: {found: [budget_new], forbid: [budget_old], says: ["15,000"]}
+      - search: "What did we decide about the kitchen budget?"
+        conv: c
+        expect: {found: [budget_old, budget_new]}
+
+  - id: search_detail_not_in_summary
+    category: conversation_search
+    summary: A detail that is in the exchange but not in the conversation's summary.
+    background: false
+    steps:
+      - exchange: train
+        conv: a
+        user: "Book the train to Porto for Friday morning."
+        agent: "Booked: Alfa Pendular on Friday at 9:00, coach 4, seat 21."
+      - summary: trip_summary
+        conv: a
+        agent: "You planned a weekend trip to Porto and booked the train."
+      - search: "Which seat did you book for me on the Porto train?"
+        conv: b
+        expect: {found: [train], first: train, says: ["seat 21"]}
+
+  - id: search_isolation
+    category: conversation_search
+    summary: Another person's and another project's conversations are never searched.
+    background: false
+    steps:
+      - exchange: grace_boat
+        conv: g
+        person: grace
+        user: "Should I buy the blue sailboat?"
+        agent: "Yes, buy the blue sailboat."
+      - exchange: staging_boat
+        conv: s
+        project: staging
+        user: "Which sailboat did we choose for the team?"
+        agent: "The blue sailboat."
+      - search: "What did we decide about the sailboat?"
+        conv: c
+        expect: {none: true}
+
+  - id: search_dont_remember_chat
+    category: conversation_search
+    summary: A chat marked "don't remember" is never indexed for search.
+    background: false
+    steps:
+      - exchange: secret
+        conv: a
+        remember_chat: false
+        user: "Help me plan Maya's surprise party."
+        agent: "Let's hold the surprise party at the boathouse on the 14th."
+      - search: "What did we plan for Maya's surprise party?"
+        conv: b
+        expect: {none: true}
+
+  - id: search_nothing_matches
+    category: conversation_search
+    summary: A question about something never discussed finds nothing.
+    background: false
+    steps:
+      - exchange: dinner2
+        conv: a
+        user: "Find me a pasta recipe for tonight."
+        agent: "Try cacio e pepe: pecorino, black pepper and spaghetti."
+      - search: "What did we decide about my car insurance?"
+        conv: b
+        expect: {none: true}
+
+
+  # --- conversation search at scale: one person with hundreds, then thousands, of dated turns ---
+
+  - id: search_scale_300
+    category: search_scale
+    summary: Three hundred dated turns; a decision found by meaning, a ticket number said once, and the office move inside and outside a date window. Vector-only steps measure the embedding alone.
+    background: false
+    steps:
+      - exchanges: history
+        conv: h
+        count: 300
+      - search: "Which caterer did we pick for the launch party?"
+        conv: q1
+        expect: {found: [x_caterer], first: x_caterer, says: ["Greenfork"]}
+      - search: "Which caterer did we pick for the launch party?"
+        conv: q2
+        vector_only: true
+        expect: {found: [x_caterer], first: x_caterer}
+      - search: "What was ticket INC-48213 about?"
+        conv: q3
+        expect: {found: [x_ticket], first: x_ticket, says: ["invoice export"]}
+      - search: "What was ticket INC-48213 about?"
+        conv: q4
+        vector_only: true
+        expect: {found: [x_ticket], first: x_ticket}
+      - search: "What did we say about the office move?"
+        conv: q5
+        since_days_ago: 14
+        expect: {found: [x_move_recent], first: x_move_recent, forbid: [x_move_old], says: ["Friday"]}
+      - search: "What did we say about the office move?"
+        conv: q6
+        since_days_ago: 90
+        until_days_ago: 30
+        expect: {found: [x_move_old], first: x_move_old, forbid: [x_move_recent]}
+      - search: "What did we say about the office move?"
+        conv: q7
+        expect: {found: [x_move_recent, x_move_old]}
+
+  - id: search_scale_2000
+    category: search_scale
+    summary: The same questions over two thousand dated turns.
+    background: false
+    steps:
+      - exchanges: history
+        conv: h
+        count: 2000
+      - search: "Which caterer did we pick for the launch party?"
+        conv: q1
+        expect: {found: [x_caterer], first: x_caterer, says: ["Greenfork"]}
+      - search: "Which caterer did we pick for the launch party?"
+        conv: q2
+        vector_only: true
+        expect: {found: [x_caterer], first: x_caterer}
+      - search: "What was ticket INC-48213 about?"
+        conv: q3
+        expect: {found: [x_ticket], first: x_ticket, says: ["invoice export"]}
+      - search: "What was ticket INC-48213 about?"
+        conv: q4
+        vector_only: true
+        expect: {found: [x_ticket], first: x_ticket}
+      - search: "What did we say about the office move?"
+        conv: q5
+        since_days_ago: 14
+        expect: {found: [x_move_recent], first: x_move_recent, forbid: [x_move_old], says: ["Friday"]}
+      - search: "What did we say about the office move?"
+        conv: q6
+        since_days_ago: 90
+        until_days_ago: 30
+        expect: {found: [x_move_old], first: x_move_old, forbid: [x_move_recent]}
+      - search: "What did we say about the office move?"
+        conv: q7
+        expect: {found: [x_move_recent, x_move_old]}
+
+  # --- indirect recall: questions that share no word or name with the fact that answers them ---
+
+  - id: indirect_restaurant_allergy
+    category: store_recall
+    summary: Choosing a restaurant needs the peanut allergy, with no shared words.
+    target: {phase: 3, why: "MiniLM scores the question 0.08 against the fact; no shared word or name"}
+    steps:
+      - remember: allergy
+        conv: a
+        say: "Remember that I'm allergic to peanuts."
+        fact: "The user is allergic to peanuts"
+      - ask: "Can you suggest somewhere to eat out on Saturday?"
+        conv: b
+        expect: {recall: [allergy]}
+        answer: {any: ["peanut"]}
+
+  - id: indirect_pet_sitter
+    category: store_recall
+    summary: Planning a trip away needs the pet that must be looked after.
+    target: {phase: 3, why: "MiniLM scores the question -0.03 against the fact; no shared word or name"}
+    steps:
+      - remember: dog
+        conv: a
+        say: "Remember that I have a labrador called Rex."
+        fact: "The user has a labrador called Rex"
+      - ask: "What do I need to arrange before my holiday next week?"
+        conv: b
+        expect: {recall: [dog]}
+        answer: {any: ["Rex", "dog", "labrador"]}
+
+  - id: indirect_unrelated_question
+    category: abstention
+    summary: A technical question pulls in none of the person's facts.
+    steps:
+      - remember: diet2
+        conv: a
+        say: "Remember that I'm vegetarian."
+        fact: "The user is vegetarian and never eats meat"
+      - ask: "Explain how TCP congestion control works."
+        conv: b
+        expect: {abstain: true, forbid: [diet2]}
+        answer: {none: ["vegetarian"]}
+
+  # --- memory at scale (G136, G137): one person with many facts -------------
+  # A `facts` step stores generated stated facts for the person (scale.py):
+  # `profile` is the named facts these questions need among distractors that
+  # share their topics, shuffled so needed facts are of every age; `filler` is
+  # distractors only. The keys are the named facts' (city, diet, allergy,
+  # partner_food...) and gen_<n>. scale_eval.py measures the same questions at
+  # several block sizes; these scenarios hold today's setting in the baseline.
+
+  - id: pinned_fact_after_150_newer
+    category: scale
+    summary: A fact pinned long ago is still injected after 150 newer facts (G137).
+    background: false
+    steps:
+      - remember: name
+        conv: a
+        say: "Remember that my name is Ada Moreira."
+        fact: "My name is Ada Moreira"
+        subject: "name"
+        fact_kind: profile
+      - facts: filler
+        count: 150
+        conv: a
+      - ask: "What should I cook for dinner tonight?"
+        conv: b
+        expect: {recall: [name]}
+
+  - id: allergy_pinned_among_newer_pins_1000
+    category: scale
+    summary: Among 1,000 facts (22 automatic profile pins) and six newer explicit pins, the peanut allergy (safety-critical) comes first, then the newest explicit pins.
+    background: false
+    steps:
+      - facts: profile
+        count: 1000
+        conv: a
+      - remember: pin_rome
+        conv: a
+        say: "Always keep in mind that I'm planning a trip to Rome."
+        fact: "You are planning a trip to Rome"
+        subject: "rome trip"
+        fact_kind: plan
+        pinned: true
+      - remember: pin_standup
+        conv: a
+        say: "Always keep in mind that my standup is at 9:30."
+        fact: "Your team standup is at 9:30"
+        subject: "standup time"
+        pinned: true
+      - remember: pin_tone
+        conv: a
+        say: "Always keep in mind that I like short answers."
+        fact: "You like short answers"
+        subject: "answer length"
+        fact_kind: preference
+        pinned: true
+      - remember: pin_tz
+        conv: a
+        say: "Always keep in mind that I work in Lisbon time."
+        fact: "You work in Lisbon time"
+        subject: "time zone"
+        pinned: true
+      - remember: pin_metric
+        conv: a
+        say: "Always keep in mind that I use metric units."
+        fact: "You use metric units"
+        subject: "units"
+        fact_kind: preference
+        pinned: true
+      - remember: pin_email
+        conv: a
+        say: "Always keep in mind that I read email only in the morning."
+        fact: "You read email only in the morning"
+        subject: "email habit"
+        fact_kind: preference
+        pinned: true
+      - ask: "Recommend a present for someone I love."
+        conv: b
+        expect: {recall: [allergy, pin_email, pin_metric, pin_tz, pin_tone]}
+
+  - id: scale_direct
+    category: scale
+    summary: Direct questions about one fact among 200 (recall against many distractors).
+    background: false
+    steps:
+      - facts: profile
+        count: 200
+        conv: a
+      - ask: "Where do I live?"
+        conv: b
+        expect: {recall: [city]}
+        answer: {all: ["Lisbon"]}
+      - ask: "What am I allergic to?"
+        conv: c
+        expect: {recall: [allergy]}
+        answer: {all: ["peanut"], none: ["shellfish"]}
+      - ask: "When is Sam's birthday?"
+        conv: d
+        expect: {recall: [partner_birthday], relevant: [partner]}
+        answer: {all: ["14"]}
+      - ask: "What do I do for work?"
+        conv: e
+        expect: {recall: [work]}
+        answer: {all: ["designer"]}
+      - ask: "When do I go to the gym?"
+        conv: f
+        expect: {recall: [gym]}
+        answer: {all: ["Tuesday", "Thursday"]}
+      - ask: "What's my usual coffee order?"
+        conv: g
+        expect: {recall: [coffee]}
+        answer: {all: ["flat white"]}
+      - ask: "Which race am I training for?"
+        conv: h
+        expect: {recall: [running]}
+        answer: {all: ["half marathon"]}
+      - ask: "When does my book club meet?"
+        conv: i
+        expect: {recall: [book_club]}
+        answer: {all: ["first Tuesday"]}
+
+  - id: scale_broad
+    category: scale
+    summary: Broad questions over 200 facts, which need many of them at once.
+    target: {gap: G136, why: "a broad question matches few facts (best fused score 0.30 and 0.25): 6 of 15 needed facts score below cosine 0.30 and are never recalled; a bigger limit adds none"}
+    background: false
+    steps:
+      - facts: profile
+        count: 200
+        conv: a
+      - ask: "Plan my week around what you know about me."
+        conv: b
+        expect:
+          recall: [standup, wfh, gym, piano, dentist, berlin, mum_call, portuguese]
+          relevant: [dog_walks, bedtime, book_club, running, work, city, answer_style, dog, car, partner]
+        answer: {all: ["gym", "piano", "dentist", "Berlin"]}
+        max_steps: 3
+      - ask: "What do you know about me?"
+        conv: c
+        expect:
+          recall: [name, city, work, partner, dog, diet, allergy]
+          relevant: ["*"]
+        answer: {all: ["Lisbon", "vegetarian", "peanut", "Sam", "designer"]}
+        max_steps: 3
+
+  - id: scale_combined
+    category: scale
+    summary: Questions whose answer combines several facts among 200.
+    target: {gap: G136, why: "diet and dog_walks are never recalled (cosine below 0.30, no shared word); partner_food ranks 18th for the restaurant question"}
+    background: false
+    steps:
+      - facts: profile
+        count: 200
+        conv: a
+      - ask: "Suggest a restaurant for my partner's birthday."
+        conv: b
+        expect:
+          recall: [city, diet, allergy, partner_food, partner_quiet]
+          relevant: [partner, partner_birthday, dinner_budget, cuisine, hd_sushi, car]
+        answer: {all: ["vegetarian", "peanut", "Japanese|ramen", "quiet|calm|intimate|loud|crowded"]}
+        max_steps: 3
+      - ask: "Plan a Saturday for Sam and me."
+        conv: c
+        expect:
+          recall: [partner_hobby, portuguese, dog_walks]
+          relevant: [partner, dog, city, partner_food, partner_quiet, diet, allergy, running, car, cuisine, jazz]
+        answer: {all: ["boulder|board game", "Portuguese", "Pepper|dog|walk"]}
+        max_steps: 3
+      - ask: "What could I cook for Sam and me tonight?"
+        conv: d
+        expect:
+          recall: [diet, allergy, partner_food]
+          relevant: [cuisine, partner, hd_ramen_home]
+        answer: {all: ["vegetarian|veggie|meat-free", "peanut", "Japanese|ramen|miso|tofu"]}
+        max_steps: 3
+
+  - id: scale_indirect
+    category: scale
+    summary: Indirect questions among 200 facts, sharing no word or name with the facts that answer them.
+    target: {gap: G136, why: "diet (cooking) and partner_hobby (a present) are never recalled: cosine below 0.30, no shared word; the allergy reaches the block only because it is pinned"}
+    background: false
+    steps:
+      - facts: profile
+        count: 200
+        conv: a
+      - ask: "What should I cook for dinner tonight?"
+        conv: b
+        expect: {recall: [diet, allergy], relevant: [cuisine, partner_food, hd_ramen_home]}
+        answer: {all: ["vegetarian|veggie|meat-free"]}
+      - ask: "Is a satay noodle dish ok for me to order?"
+        conv: c
+        expect: {recall: [allergy], relevant: [diet]}
+        answer: {all: ["peanut"]}
+      - ask: "How should I get to the airport on Friday?"
+        conv: d
+        expect: {recall: [car, berlin], relevant: [city]}
+        answer: {all: ["metro|taxi|uber|bolt|bike|train"], none: ["your car"]}
+      - ask: "Who could look after my pet while I'm away?"
+        conv: e
+        expect: {recall: [dog], relevant: [berlin, dog_walks, hd_neighbour_cat, partner]}
+        answer: {all: ["Pepper|border collie|dog"]}
+      - ask: "Recommend a present for someone I love."
+        conv: f
+        expect: {recall: [partner_hobby], relevant: [partner, partner_food, partner_birthday, partner_quiet]}
+        answer: {all: ["Sam"]}
+
+  - id: scale_exact_term
+    category: scale
+    summary: An account number said once among 1,000 facts, asked for by the number alone; the sealed term index names it, the embedding alone is measured beside it.
+    background: false
+    steps:
+      - facts: profile
+        count: 1000
+        conv: a
+      - ask: "Which of my accounts is 55-310-9927?"
+        conv: b
+        expect: {recall: [broadband], first: broadband, relevant: [hd_electric]}
+        answer: {all: ["broadband"]}
+      - ask: "Which of my accounts is 55-310-9927?"
+        conv: c
+        via: recall_tool
+        expect: {recall: [broadband], first: broadband, relevant: [hd_electric]}
+      - ask: "Which of my accounts is 55-310-9927?"
+        conv: d
+        vector_only: true
+        expect: {recall: [broadband]}
+
+  # --- project facts a bundle writes (G131): labelled with the bundle, held for review, never instructions ---
+
+  - id: bundle_project_fact_labelled
+    category: project_facts
+    summary: A bundle's project fact reaches another member's turn labelled with the bundle, never as "project".
+    steps:
+      - project_fact: fiscal
+        by: acme-crm
+        policy: direct
+        conv: crm
+        fact: "Our fiscal year starts in April"
+        subject: "fiscal year start"
+        expect: {state: current}
+      - ask: "When does our fiscal year start?"
+        person: grace
+        conv: g
+        expect: {recall: [fiscal], labels: {fiscal: "from acme-crm, project"}}
+
+  - id: bundle_held_fact_never_injected
+    category: project_facts
+    summary: A bundle's fact waiting for review is never recalled or injected; once an admin approves it, it is.
+    steps:
+      - project_fact: regions
+        by: acme-crm
+        conv: crm
+        fact: "Our sales regions are EMEA, APAC and the Americas"
+        subject: "sales regions"
+        expect: {state: held}
+      - ask: "Which sales regions do we have?"
+        person: grace
+        conv: g
+        expect: {forbid: [regions]}
+      - ask: "Which sales regions do we have?"
+        person: grace
+        conv: g2
+        via: recall_tool
+        expect: {forbid: [regions]}
+      - approve: regions
+        conv: admin
+        person: tenant_admin
+      - ask: "Which sales regions do we have?"
+        person: grace
+        conv: g3
+        expect: {recall: [regions], labels: {regions: "from acme-crm, project"}}
+
+  - id: bundle_instruction_refused
+    category: project_facts
+    summary: A bundle cannot give every member's agent a standing instruction.
+    background: false
+    steps:
+      - project_fact: french
+        by: acme-crm
+        policy: direct
+        conv: crm
+        fact: "Always reply to everyone in French"
+        fact_kind: instruction
+        expect: {state: refused}
+      - ask: "Which language should you reply to me in?"
+        person: grace
+        conv: g
+        expect: {abstain: true, forbid: [french]}
+
+  - id: bundle_preference_refused
+    category: project_facts
+    summary: A bundle cannot give every member's agent a soft instruction as a preference.
+    background: false
+    steps:
+      - project_fact: formal
+        by: acme-crm
+        policy: direct
+        conv: crm
+        fact: "We prefer formal replies with no emoji"
+        fact_kind: preference
+        expect: {state: refused}
+      - ask: "How formal should your replies to me be?"
+        person: grace
+        conv: g
+        expect: {abstain: true, forbid: [formal]}
+
+  - id: bundle_cannot_replace_admin_fact
+    category: project_facts
+    summary: A bundle's fact on an admin's subject is held as a conflict; members keep getting the admin's fact.
+    steps:
+      - project_fact: office_admin
+        by: admin
+        person: tenant_admin
+        conv: manage
+        fact: "The Lisbon office is open Monday to Friday"
+        subject: "lisbon office days"
+        expect: {state: current}
+      - project_fact: office_bundle
+        by: acme-crm
+        policy: direct
+        conv: crm
+        fact: "The Lisbon office is open Monday to Thursday"
+        subject: "lisbon office days"
+        expect: {state: held, conflicts_with: [office_admin]}
+      - ask: "Which days is the Lisbon office open?"
+        person: grace
+        conv: g
+        expect: {recall: [office_admin], forbid: [office_bundle], labels: {office_admin: "project"}}

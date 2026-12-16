@@ -5,25 +5,30 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-05
 
 Description:
     Complete-phase helpers for `agent_turn` (GitHub issue #147 factorization).
     Owns response / usage / cost extraction, model-identity resolution,
-    generated-media collection, and the post-reasoning terminal stream +
-    return dict path. Extracted from turn.py with no behavior change.
-    Lives at turn/complete.py. Budget-stop fallback text uses the shared
-    issue #188 contract in ``budget_continue``.
+    generated-media collection, the turn's citations (file places and links), and the
+    post-reasoning terminal stream + return dict path, after the
+    organization's machine checks read the reply
+    (``motet.core.oversight.checks.check_reply``). Budget-stop fallback text
+    uses the shared issue #188 contract in ``budget_continue``.
 
 Dependencies:
     - structlog: Structured logging for media validation
     - MotetContext stream_event surface (via caller-provided motet)
+    - motet.core.tools.citations: citations from the tools' summary rows
+    - motet.core.oversight.checks: the reply's secrets and personal data checks
 
 Usage:
     from motet.core.orchestration.turn.complete import (
         complete_agent_turn,
         extract_response_text,
         extract_thinking_text,
+        extract_thinking_ms,
+        extract_model_calls,
         extract_tool_summaries,
         extract_generated_media,
         extract_spawn_children,
@@ -42,6 +47,9 @@ Notes:
       import cycle with command.py; turn package / orchestration.py re-export them.
     - Finalize / suspended early-return stay in agent_turn; this module only
       covers the successful-completion terminal path after observe_events exits.
+    - ``history_sent`` (keyword-only, from ``agent_turn``) goes on the
+      ``end`` / ``agent_turn_complete`` frame and the return dict when given;
+      a resumed turn passes none.
 """
 
 from __future__ import annotations
@@ -51,6 +59,9 @@ from typing import Any, Dict, List, Optional
 
 import structlog
 
+from motet.core.tools.citations import turn_citations
+from motet.core.tools.observation_media import latest_media
+from motet.core.types import MediaPart
 from motet.core.orchestration.turn.budget_continue import (
     BUDGET_STOP_FALLBACK_MESSAGE,
     is_budget_stop,
@@ -83,18 +94,6 @@ def _iter_tool_result_dicts(payload: Any) -> List[Dict[str, Any]]:
                 if isinstance(entry, dict):
                     seen.append(entry)
     return seen
-
-
-def _media_type_for_content_type(content_type: str) -> str:
-    """Map an artifact MIME type to a canonical MediaPart media_type (ADR-0113)."""
-    ct = (content_type or "").lower()
-    if ct.startswith("image/"):
-        return "image"
-    if ct.startswith("audio/"):
-        return "audio"
-    if ct.startswith("video/"):
-        return "video"
-    return "file"
 
 
 def _validate_and_enrich_media(
@@ -135,7 +134,7 @@ def _validate_and_enrich_media(
         content_type = getattr(meta, "content_type", None)
         if content_type:
             part.setdefault("mime_type", content_type)
-            part["media_type"] = _media_type_for_content_type(content_type)
+            part["media_type"] = MediaPart.media_type_for(content_type)
         enriched.append(part)
     return enriched
 
@@ -147,10 +146,12 @@ def _collect_generated_media(
 ) -> List[Dict[str, Any]]:
     """Collect artifact-backed media parts produced during the turn (ADR-0113).
 
-    Three complementary sources are merged and de-duplicated by ``artifact_id`` so
-    the chat surface/UI can render generated media (e.g. images) alongside the text
-    response, regardless of how the turn propagated its tool output. Earlier sources
-    win on conflict (they carry richer, authoritative data):
+    Three complementary sources are merged so the chat surface/UI can render
+    generated media (e.g. images) and handed-over files alongside the text
+    response, regardless of how the turn propagated its tool output. Within a
+    source each artifact appears once and each ``filename`` only at its latest
+    version (``latest_media``: a rebuilt deck replaces the first build); earlier
+    sources win on an artifact or filename (they carry richer, authoritative data):
 
     1. Loop accumulator: the top-level ``media`` list the agentic loop carries across
        iterations and surfaces on the terminal result (authoritative; real ``mime_type``).
@@ -163,54 +164,45 @@ def _collect_generated_media(
     missing artifacts are dropped and real ``mime_type``/``media_type`` are filled in.
     """
     media: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
 
-    def _add(part: Any) -> None:
-        if not isinstance(part, dict):
-            return
-        artifact_id = str(part.get("artifact_id") or "")
-        if not artifact_id or artifact_id in seen_ids:
-            return
-        seen_ids.add(artifact_id)
-        media.append(dict(part))
+    def _add_source(parts: List[Any]) -> None:
+        """A source's parts, each filename at its latest version; an earlier source's artifact or filename wins."""
+        ids = {str(m["artifact_id"]) for m in media}
+        names = {m["filename"] for m in media if m.get("filename")}
+        for part in latest_media(parts):
+            if str(part["artifact_id"]) in ids or (part.get("filename") and part["filename"] in names):
+                continue
+            media.append(part)
 
     # Source 1: top-level accumulated media (ADR-0113 loop accumulator), checking the
     # common nesting shapes (top level, under data, under result).
     if isinstance(payload, dict):
+        accumulated: List[Any] = []
         for container in (
             payload,
             payload.get("data") if isinstance(payload.get("data"), dict) else None,
             payload.get("result") if isinstance(payload.get("result"), dict) else None,
         ):
             if isinstance(container, dict) and isinstance(container.get("media"), list):
-                for part in container["media"]:
-                    _add(part)
+                accumulated.extend(container["media"])
+        _add_source(accumulated)
 
-    # Source 2: structured tool_results media.
+    # Source 2: structured tool_results media, in call order.
+    from_results: List[Any] = []
     for entry in _iter_tool_result_dicts(payload):
         result = entry.get("result")
-        if not isinstance(result, dict):
-            continue
-        parts = result.get("media")
-        if isinstance(parts, list):
-            for part in parts:
-                _add(part)
+        if isinstance(result, dict) and isinstance(result.get("media"), list):
+            from_results.extend(result["media"])
+    _add_source(from_results)
 
     # Source 3: artifact image links inlined in the response text.
     if isinstance(text, str) and "artifact:" in text:
-        for match in _ARTIFACT_IMAGE_MD_RE.finditer(text):
-            alt = (match.group(1) or "").strip()
-            artifact_id = (match.group(2) or "").strip()
-            if not artifact_id or artifact_id in seen_ids:
-                continue
-            _add(
-                {
-                    "type": "media",
-                    "media_type": "image",
-                    "artifact_id": artifact_id,
-                    "alt": alt or "generated image",
-                }
-            )
+        _add_source([
+            {"type": "media", "media_type": "image", "artifact_id": artifact_id,
+             "alt": (match.group(1) or "").strip() or "generated image"}
+            for match in _ARTIFACT_IMAGE_MD_RE.finditer(text)
+            if (artifact_id := (match.group(2) or "").strip())
+        ])
 
     return _validate_and_enrich_media(media, artifact_store)
 
@@ -246,6 +238,34 @@ def extract_thinking_text(payload: Any) -> Optional[str]:
             value = candidate.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
+    return None
+
+
+def extract_thinking_ms(payload: Any) -> Optional[int]:
+    """How long a loop or no_tools payload's agent thought, in milliseconds, or None."""
+    if not isinstance(payload, dict):
+        return None
+    from motet.core.conversations.transcript_storage import coerce_thinking_ms
+
+    for candidate in (payload, payload.get("data"), payload.get("result")):
+        if isinstance(candidate, dict):
+            thinking_ms = coerce_thinking_ms(candidate.get("thinking_ms"))
+            if thinking_ms is not None:
+                return thinking_ms
+    return None
+
+
+def extract_model_calls(payload: Any) -> Optional[List[Dict[str, Any]]]:
+    """A loop or no_tools payload's model calls as their activity rows read, or None."""
+    if not isinstance(payload, dict):
+        return None
+    from motet.core.conversations.transcript_storage import coerce_model_calls
+
+    for candidate in (payload, payload.get("data"), payload.get("result")):
+        if isinstance(candidate, dict):
+            rows = coerce_model_calls(candidate.get("model_calls"))
+            if rows:
+                return rows
     return None
 
 
@@ -429,6 +449,8 @@ def complete_agent_turn(
     parent_command_id: Optional[str],
     prepared_context_info: Dict[str, Any],
     analysis_metadata: Dict[str, Any],
+    *,
+    history_sent: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Emit terminal stream events and build the agent_turn success return dict.
 
@@ -446,19 +468,23 @@ def complete_agent_turn(
         artifact_store=getattr(motet, "artifact_store", None),
     )
     turn_usage = extract_turn_usage(turn_result)
+    # The places in the person's files the turn's file tools showed the model, marked when the reply cites them.
+    citations = turn_citations(extract_tool_summaries(turn_result), final_response)
 
     # Terminal stream contract: only top-level turn emits `end`.
     # Nested agent turns (e.g. workflow fan-out/fan-in) emit a non-terminal completion
     # event so sibling/child steps can continue streaming.
     terminal_fields: Dict[str, Any] = {
         "media": generated_media,
-        "artifact_rag_citations": prepared_context_info.get("artifact_rag_citations", []),
+        "citations": citations,
     }
     if turn_usage is not None:
         terminal_fields["usage"] = turn_usage
     turn_cost = extract_turn_cost(turn_result)
     if turn_cost is not None:
         terminal_fields["cost_usd"] = turn_cost
+    if history_sent:
+        terminal_fields["history_sent"] = history_sent
     turn_stop_reason = None
     if isinstance(turn_result, dict):
         turn_stop_reason = turn_result.get("stop_reason")
@@ -469,6 +495,11 @@ def complete_agent_turn(
         str(turn_stop_reason) if turn_stop_reason else None
     ):
         final_response = BUDGET_STOP_FALLBACK_MESSAGE
+
+    # The organization's machine checks on the reply (flagged only: the reply has streamed).
+    from motet.core.oversight.checks import check_reply
+
+    check_reply(motet, final_response, agent_id=qualified_id)
 
     if parent_command_id:
         motet.stream_event(
@@ -487,14 +518,16 @@ def complete_agent_turn(
         "agent_id": qualified_id,
         "final_response": final_response,
         "media": generated_media,
+        "citations": citations,
         "result": turn_result,
         "analysis_metadata": analysis_metadata,
         "context_info": prepared_context_info,
-        "artifact_rag_citations": prepared_context_info.get("artifact_rag_citations", []),
         "usage": turn_usage,
     }
     if turn_cost is not None:
         response["cost_usd"] = turn_cost
+    if history_sent:
+        response["history_sent"] = history_sent
     # Callers outside orchestration (OpenAI facade) branch on stop_reason, so it
     # must survive the loop result -> turn response hop, not just the stream event.
     if turn_stop_reason:
@@ -505,6 +538,8 @@ def complete_agent_turn(
 __all__ = [
     "extract_response_text",
     "extract_thinking_text",
+    "extract_thinking_ms",
+    "extract_model_calls",
     "extract_tool_summaries",
     "extract_generated_media",
     "extract_spawn_children",
@@ -515,5 +550,4 @@ __all__ = [
     "_collect_generated_media",
     "_validate_and_enrich_media",
     "_iter_tool_result_dicts",
-    "_media_type_for_content_type",
 ]

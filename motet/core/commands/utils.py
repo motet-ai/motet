@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Command utilities for the Motet distributed framework.
@@ -88,7 +88,7 @@ def require_context_identity(
     *,
     operation: str,
     context_name: str = "MotetContext",
-    fields: Tuple[str, ...] = ("motet_id", "tenant_id", "principal_id"),
+    fields: Tuple[str, ...] = ("project_id", "tenant_id", "principal_id"),
     error_template: str = "{operation} requires {field} in {context_name}",
 ) -> Tuple[str, ...]:
     """Require non-empty identity fields from context and return values in order."""

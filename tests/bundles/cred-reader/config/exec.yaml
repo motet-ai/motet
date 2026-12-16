@@ -1,0 +1,2 @@
+# The bundle's own requirements: installed into its worker image (hosted bundle).
+worker_requirements_path: worker/requirements.txt

@@ -5,16 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-06
+Last Modified: 2026-11-08
 
 Description:
-Unit tests for `motet-cli artifacts` commands that wrap artifact indexing
+Unit tests for `motet artifacts` commands that wrap artifact indexing
 management endpoints.
 
 Dependencies:
 - pytest: Test framework
 - click.testing: CliRunner
-- motet.cli.artifacts: artifacts_group
+- motet_sdk.cli.artifacts: artifacts_group
 
 Usage:
 pytest tests/unit/cli/test_artifacts_cli.py
@@ -27,7 +27,7 @@ from typing import Any, Dict, List
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.artifacts import artifacts_group
+from motet_sdk.cli.artifacts import artifacts_group
 
 
 class _Resp:
@@ -58,8 +58,8 @@ def _capture_api(monkeypatch: pytest.MonkeyPatch, payload: Dict[str, Any]) -> Li
     return calls
 
 
-def test_artifacts_ls_passes_scope_params(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ls forwards admin scope overrides supported by the Artifacts API."""
+def test_artifacts_ls_lists_your_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ls lists the caller's own artifacts: it takes no scope."""
 
     calls = _capture_api(
         monkeypatch,
@@ -83,10 +83,6 @@ def test_artifacts_ls_passes_scope_params(monkeypatch: pytest.MonkeyPatch) -> No
             "ls",
             "--kind",
             "user_upload",
-            "--tenant-id",
-            "tenant-1",
-            "--motet-id",
-            "motet-1",
             "--api-url",
             "http://localhost:8000",
         ],
@@ -97,8 +93,7 @@ def test_artifacts_ls_passes_scope_params(monkeypatch: pytest.MonkeyPatch) -> No
     assert calls[0]["method"] == "GET"
     assert calls[0]["url"] == "http://localhost:8000/api/v1/artifacts"
     assert calls[0]["params"]["kind"] == "user_upload"
-    assert calls[0]["params"]["tenant_id"] == "tenant-1"
-    assert calls[0]["params"]["motet_id"] == "motet-1"
+    assert "tenant_id" not in calls[0]["params"] and "project_id" not in calls[0]["params"]
 
 
 def test_artifacts_ls_passes_source_artifact_id_filter(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,22 +153,22 @@ def test_artifacts_info_passes_scope_params(monkeypatch: pytest.MonkeyPatch) -> 
     assert calls[0]["params"] == {"tenant_id": "tenant-1"}
 
 
-def test_artifacts_rm_passes_scope_params(monkeypatch: pytest.MonkeyPatch) -> None:
-    """rm forwards admin scope overrides to delete."""
+def test_artifacts_rm_deletes_your_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rm deletes one of the caller's own artifacts: it takes no scope."""
 
     calls = _capture_api(monkeypatch, {"status": "deleted", "artifact_id": "artifact-1"})
     runner = CliRunner()
 
     result = runner.invoke(
         artifacts_group,
-        ["rm", "artifact-1", "--motet-id", "motet-1", "--api-url", "http://localhost:8000"],
+        ["rm", "artifact-1", "--api-url", "http://localhost:8000"],
     )
 
     assert result.exit_code == 0, result.output
     assert "Artifact artifact-1 deleted." in result.output
     assert calls[0]["method"] == "DELETE"
     assert calls[0]["url"] == "http://localhost:8000/api/v1/artifacts/artifact-1"
-    assert calls[0]["params"] == {"motet_id": "motet-1"}
+    assert not calls[0].get("params")
 
 
 def test_artifacts_get_passes_scope_params(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,11 +249,11 @@ def test_artifacts_reindex_wait_passes_wait_param(monkeypatch: pytest.MonkeyPatc
 
     result = runner.invoke(
         artifacts_group,
-        ["reindex", "artifact-1", "--wait", "--strategy", "json_pointer", "--motet-id", "motet-1", "--api-url", "http://localhost:8000"],
+        ["reindex", "artifact-1", "--wait", "--strategy", "json_pointer", "--project-id", "motet-1", "--api-url", "http://localhost:8000"],
     )
 
     assert result.exit_code == 0, result.output
-    assert calls[0]["params"] == {"motet_id": "motet-1", "wait": "true", "strategy_id": "json_pointer"}
+    assert calls[0]["params"] == {"project_id": "motet-1", "wait": "true", "strategy_id": "json_pointer"}
     assert calls[0]["timeout"] == 300
 
 
@@ -375,7 +370,7 @@ def test_artifacts_rm_all_aborts_without_confirmation(monkeypatch: pytest.Monkey
     )
 
     assert result.exit_code != 0
-    assert "Delete ALL artifacts in the resolved scope?" in result.output
+    assert "Delete ALL of your artifacts in this project?" in result.output
     assert calls == []
 
 
@@ -387,14 +382,14 @@ def test_artifacts_rm_all_calls_bulk_delete(monkeypatch: pytest.MonkeyPatch) -> 
 
     result = runner.invoke(
         artifacts_group,
-        ["rm-all", "--yes", "--motet-id", "motet-1", "--api-url", "http://localhost:8000"],
+        ["rm-all", "--yes", "--api-url", "http://localhost:8000"],
     )
 
     assert result.exit_code == 0, result.output
     assert '"deleted_count": 3' in result.output
     assert calls[0]["method"] == "DELETE"
     assert calls[0]["url"] == "http://localhost:8000/api/v1/artifacts"
-    assert calls[0]["params"] == {"motet_id": "motet-1"}
+    assert not calls[0].get("params")
 
 
 def test_artifacts_rm_all_accepts_interactive_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:

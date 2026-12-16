@@ -5,11 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-12-11
 
 Description:
-    Unit tests for ``motet.core.workflow.builder`` — parse, allowlist, user.
-    namespace, register/unregister, and fail-closed malformed steps.
+    Unit tests for ``motet.core.workflow.builder`` — parse, allowlist, the
+    author's own ``user.<handle>.`` ids, register/unregister, and fail-closed
+    malformed steps. Sharing is in ``test_workflow_sharing.py``.
 
 Dependencies:
     - pytest
@@ -29,10 +30,14 @@ import motet.core.commands.builtin.memory  # noqa: F401
 from motet.core.tools.registry import ToolRegistry
 from motet.core.workflow import WorkflowRegistry
 from motet.core.workflow.builder import (
+    MAX_LOCAL_NAME_LEN,
+    author_handle,
     ensure_user_namespace,
     run_workflow_builder,
-    sanitize_scope_slug,
 )
+
+ADA = "user-1"
+WID = f"user.{author_handle(ADA)}.competitor_brief"
 
 
 VALID_YAML = """
@@ -72,20 +77,41 @@ def _clean_user_workflows():
             WorkflowRegistry.unregister(wf.workflow_id)
 
 
-def test_sanitize_scope_slug() -> None:
-    assert sanitize_scope_slug("Acme Corp") == "acme_corp"
-    assert sanitize_scope_slug("!!!") == "default"
+def test_an_authors_handle_is_short_stable_and_their_own() -> None:
+    handle = author_handle(ADA)
+    assert len(handle) == 8 and handle == author_handle(f" {ADA} ") and handle != author_handle("user-2")
+    assert handle[0].isalnum() and handle == handle.lower()
 
 
-def test_ensure_user_namespace_rewrites_bare_id() -> None:
-    wid, errors = ensure_user_namespace("competitor_brief", scope_slug="acme")
-    assert errors == []
-    assert wid == "user.acme.competitor_brief"
+def test_ensure_user_namespace_names_the_author() -> None:
+    wid, errors = ensure_user_namespace("competitor_brief", author_principal_id=ADA)
+    assert errors == [] and wid == WID
+    assert ensure_user_namespace(WID, author_principal_id=ADA) == (WID, [])  # their own full id stays
+    assert ensure_user_namespace("acme.competitor_brief", author_principal_id=ADA)[0] == WID
+
+
+def test_an_id_naming_another_author_is_refused() -> None:
+    for other in (f"user.{author_handle('user-2')}.report", "user.alice.report", "user.acme.report"):
+        wid, errors = ensure_user_namespace(other, author_principal_id=ADA)
+        assert wid is None and [e.code for e in errors] == ["ownership_denied"]
+    assert [e.code for e in ensure_user_namespace("report", author_principal_id=None)[1]] == ["missing_caller"]
+
+
+def test_the_wire_name_fits_a_providers_64_characters() -> None:
+    from motet.core.models.adapters.provider_builtin_tools import tool_canonical_to_wire
+
+    longest = "a" * MAX_LOCAL_NAME_LEN
+    wid, errors = ensure_user_namespace(longest, author_principal_id=ADA)
+    assert errors == [] and len(tool_canonical_to_wire(f"workflow_{wid}")) == 64
+    assert ensure_user_namespace(longest + "a", author_principal_id=ADA)[0] is None
 
 
 def _run(**kwargs):
     kwargs.setdefault("persist", False)
     kwargs.setdefault("fan_out", False)
+    kwargs.setdefault("principal_id", ADA)
+    kwargs.setdefault("tenant_id", "acme")
+    kwargs.setdefault("project_id", "default")
     return run_workflow_builder(**kwargs)
 
 
@@ -93,12 +119,11 @@ def test_validate_good_yaml(tool_registry: ToolRegistry) -> None:
     result = _run(
         mode="validate",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert result.ok, result.to_dict()
-    assert result.data["workflow"]["workflow_id"] == "user.acme.competitor_brief"
-    assert result.data["workflow"]["tool_name"] == "workflow_user.acme.competitor_brief"
+    assert result.data["workflow"]["workflow_id"] == WID
+    assert result.data["workflow"]["tool_name"] == f"workflow_{WID}"
     assert result.data["workflow"]["step_count"] == 1
 
 
@@ -107,11 +132,19 @@ def test_validate_rejects_unknown_tool(tool_registry: ToolRegistry) -> None:
     result = _run(
         mode="validate",
         yaml_text=yaml_text,
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert not result.ok
     assert any(e.code == "unknown_tool" for e in result.errors)
+
+
+def test_a_handed_back_tool_need_not_be_registered(tool_registry: ToolRegistry) -> None:
+    """The client runs a handed-back tool, so the server's registry never has it."""
+    yaml_text = VALID_YAML.replace("core.math_eval", "ReadFile").replace(
+        "    dependencies: []", "    ownership: handback\n    dependencies: []"
+    )
+    result = _run(mode="validate", yaml_text=yaml_text, tool_registry=tool_registry)
+    assert result.ok, result.to_dict()
 
 
 def test_validate_rejects_disallowed_command(tool_registry: ToolRegistry) -> None:
@@ -120,7 +153,6 @@ def test_validate_rejects_disallowed_command(tool_registry: ToolRegistry) -> Non
     result = _run(
         mode="validate",
         yaml_text=yaml_text,
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert not result.ok
@@ -136,7 +168,6 @@ def test_validate_rejects_malformed_step(tool_registry: ToolRegistry) -> None:
             "name": "Bad",
             "steps": ["not-a-step"],
         },
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert not result.ok
@@ -163,7 +194,6 @@ def test_validate_allows_foreach(tool_registry: ToolRegistry) -> None:
                 }
             },
         },
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert result.ok, result.to_dict()
@@ -173,7 +203,6 @@ def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
     reg = _run(
         mode="register",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         tool_registry=tool_registry,
         principal_id="user-1",
         tenant_id="acme",
@@ -186,7 +215,6 @@ def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
     again = _run(
         mode="register",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         tool_registry=tool_registry,
         principal_id="user-1",
         tenant_id="acme",
@@ -197,7 +225,6 @@ def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
     replaced = _run(
         mode="register",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         replace=True,
         tool_registry=tool_registry,
         principal_id="user-1",
@@ -206,14 +233,9 @@ def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
     assert replaced.ok, replaced.to_dict()
     assert replaced.data.get("replaced") is True
 
-    denied = _run(
-        mode="unregister",
-        workflow_id=wid,
-        principal_id="other-user",
-        tenant_id="acme",
-    )
-    assert not denied.ok
-    assert any(e.code == "ownership_denied" for e in denied.errors)
+    hidden = _run(mode="unregister", workflow_id=wid, principal_id="other-user", tenant_id="acme")
+    assert not hidden.ok  # another member's personal workflow is not theirs to see
+    assert [e.code for e in hidden.errors] == ["not_found"]
 
     unreg = _run(mode="unregister", workflow_id=wid, principal_id="user-1", tenant_id="acme")
     assert unreg.ok, unreg.to_dict()
@@ -230,26 +252,49 @@ def test_export_bundle_yaml(tool_registry: ToolRegistry) -> None:
     reg = _run(
         mode="register",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         tool_registry=tool_registry,
         principal_id="user-1",
+        tenant_id="acme",
     )
     assert reg.ok, reg.to_dict()
     exported = _run(
         mode="export",
         workflow_id=reg.data["workflow_id"],
         principal_id="user-1",
+        tenant_id="acme",
     )
     assert exported.ok, exported.to_dict()
     assert "workflow_id: competitor_brief" in exported.data["yaml"]
     assert "core.math_eval" in exported.data["yaml"]
 
 
+def test_register_needs_the_callers_principal_and_tenant(tool_registry: ToolRegistry) -> None:
+    for caller in ({"tenant_id": None}, {"principal_id": None}, {"principal_id": None, "tenant_id": None}):
+        result = _run(mode="register", yaml_text=VALID_YAML, tool_registry=tool_registry, **caller)
+        assert not result.ok
+        assert any(e.code == "missing_caller" for e in result.errors)
+
+
+def test_check_ownership_refuses_a_workflow_nobody_owns() -> None:
+    from types import SimpleNamespace
+
+    from motet.core.workflow.builder import check_ownership
+
+    owned = SimpleNamespace(metadata={"authored_by_principal_id": "user-1", "tenant_id": "acme"})
+    assert check_ownership(owned, principal_id="user-1", tenant_id="acme") == (True, "")
+    for metadata in (None, {}, {"authored_by_principal_id": "user-1"}, {"tenant_id": "acme"}):
+        ok, reason = check_ownership(SimpleNamespace(metadata=metadata), principal_id="user-1", tenant_id="acme")
+        assert not ok and "no ownership metadata" in reason
+    assert not check_ownership(owned, principal_id="user-1", tenant_id=None)[0]
+    assert not check_ownership(owned, principal_id=None, tenant_id="acme")[0]
+    assert not check_ownership(owned, principal_id="user-2", tenant_id="acme")[0]
+    assert not check_ownership(owned, principal_id="user-1", tenant_id="globex")[0]
+
+
 def test_execute_dry_prepare(tool_registry: ToolRegistry) -> None:
     result = _run(
         mode="execute",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         context={"topic": "robots"},
         tool_registry=tool_registry,
         execute=False,
@@ -263,7 +308,6 @@ def test_execute_missing_required_inputs(tool_registry: ToolRegistry) -> None:
     result = _run(
         mode="execute",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         context={},
         tool_registry=tool_registry,
         execute=False,
@@ -275,8 +319,10 @@ def test_execute_missing_required_inputs(tool_registry: ToolRegistry) -> None:
 def test_tool_run_validate_wrapper(tool_registry: ToolRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
     from motet.core.tools.builtin import workflow_builder as wb
 
-    monkeypatch.setattr(wb, "_get_motet_context_optional", lambda: None)
-    monkeypatch.setattr(wb, "_scope_slug_from_motet", lambda _m: "acme")
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(wb, "get_motet_context_optional",
+                        lambda: SimpleNamespace(principal_id=ADA, tenant_id="acme", project_id="default"))
     original = wb.run_workflow_builder
 
     def _wrapped(**kwargs):
@@ -286,7 +332,7 @@ def test_tool_run_validate_wrapper(tool_registry: ToolRegistry, monkeypatch: pyt
     monkeypatch.setattr(wb, "run_workflow_builder", _wrapped)
     out = wb.run({"mode": "validate", "yaml": VALID_YAML})
     assert out["status"] == "success"
-    assert out["result"]["workflow"]["workflow_id"] == "user.acme.competitor_brief"
+    assert out["result"]["workflow"]["workflow_id"] == WID
 
 
 def test_validate_rejects_required_inputs_schema_object(tool_registry: ToolRegistry) -> None:
@@ -308,7 +354,6 @@ def test_validate_rejects_required_inputs_schema_object(tool_registry: ToolRegis
                 }
             },
         },
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert not result.ok
@@ -330,14 +375,13 @@ def test_validate_rejects_foreign_step_shape(tool_registry: ToolRegistry) -> Non
                 }
             },
         },
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
     assert not result.ok
     assert any(e.code == "invalid_step_shape" for e in result.errors)
 
 
-def test_validate_list_steps_accept_id_alias(tool_registry: ToolRegistry) -> None:
+def test_validate_list_steps_reject_id_field(tool_registry: ToolRegistry) -> None:
     result = _run(
         mode="validate",
         workflow_dict={
@@ -356,11 +400,10 @@ def test_validate_list_steps_accept_id_alias(tool_registry: ToolRegistry) -> Non
                 }
             ],
         },
-        scope_slug="acme",
         tool_registry=tool_registry,
     )
-    assert result.ok, result.to_dict()
-    assert "calc" in result.data["workflow"]["steps"]
+    assert not result.ok
+    assert any(e.code == "invalid_step_id_field" for e in result.errors)
 
 
 def test_execute_surfaces_step_failures(tool_registry: ToolRegistry) -> None:
@@ -368,7 +411,7 @@ def test_execute_surfaces_step_failures(tool_registry: ToolRegistry) -> None:
         def do(self, _cmd, data=None, **_kwargs):
             return {
                 "status": "completed",
-                "workflow_id": "user.acme.competitor_brief",
+                "workflow_id": WID,
                 "step_results": {
                     "calc": {
                         "status": "failed",
@@ -380,7 +423,6 @@ def test_execute_surfaces_step_failures(tool_registry: ToolRegistry) -> None:
     result = _run(
         mode="execute",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         context={"topic": "robots"},
         tool_registry=tool_registry,
         motet=_FakeMotet(),
@@ -398,7 +440,7 @@ def test_execute_accepts_completed_status_without_failures(
         def do(self, _cmd, data=None, **_kwargs):
             return {
                 "status": "completed",
-                "workflow_id": "user.acme.competitor_brief",
+                "workflow_id": WID,
                 "step_results": {
                     "calc": {"status": "success", "data": {"result": 2}},
                 },
@@ -407,7 +449,6 @@ def test_execute_accepts_completed_status_without_failures(
     result = _run(
         mode="execute",
         yaml_text=VALID_YAML,
-        scope_slug="acme",
         context={"topic": "robots"},
         tool_registry=tool_registry,
         motet=_FakeMotet(),
@@ -426,7 +467,7 @@ def test_tool_description_includes_template_and_docs_read_pointer() -> None:
     desc = reg.get("core.workflow_builder").description
     assert "validate" in desc and "register" in desc
     assert "core.docs_read" in desc
-    assert "11-workflow-system" in desc
+    assert "workflow-system" in desc
     assert "YAML structure" in desc
     assert "command_type" in desc and "command_data" in desc
     assert "workflow_id: my_workflow" in desc

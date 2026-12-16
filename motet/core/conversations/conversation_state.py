@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-12-05
 
 Description:
     Thin facade for conversation state: load history (replay transcripts) and
@@ -37,17 +37,20 @@ def load_history(
     conversation_id: str,
     *,
     limit: int = 250,
+    block_start_turns: Optional[int] = None,
 ) -> List[Tuple[Any, Any]]:
     """
     Load conversation history for a conversation (canonical transcript replay).
 
     Returns chronological list of (created_at, Message). Use for context building
-    (prepare_context) or API response (conversation_get).
+    (prepare_context, with ``block_start_turns``) or API response (conversation_get).
+    ``limit`` counts turns.
     """
     return get_conversation_history_from_transcripts(
         motet,
         conversation_id,
         limit=limit,
+        block_start_turns=block_start_turns,
     )
 
 

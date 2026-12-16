@@ -1,0 +1,187 @@
+/*
+ * Motet sign-in pages. Loaded after Keycloak's styles.css; sets the same
+ * colours, card and type as the apps' signed-out page.
+ */
+:root {
+    --motet-bg: #000000;
+    --motet-card: #141414;
+    --motet-border: #303030;
+    --motet-input-border: #424242;
+    --motet-text: rgba(255, 255, 255, 0.85);
+    --motet-text-secondary: rgba(255, 255, 255, 0.45);
+    --motet-primary: #1668dc;
+    --motet-primary-hover: #3c89e8;
+    --motet-error: #dc4446;
+    --motet-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+
+    --pf-v5-global--FontFamily--text: var(--motet-font);
+    --pf-v5-global--FontFamily--heading: var(--motet-font);
+    --pf-v5-global--BackgroundColor--100: var(--motet-card);
+    --pf-v5-global--Color--100: var(--motet-text);
+    --pf-v5-global--Color--200: var(--motet-text-secondary);
+    --pf-v5-global--primary-color--100: var(--motet-primary);
+    --pf-v5-global--primary-color--200: var(--motet-primary-hover);
+    --pf-v5-global--link--Color: var(--motet-primary);
+    --pf-v5-global--link--Color--hover: var(--motet-primary-hover);
+    --pf-v5-global--danger-color--100: var(--motet-error);
+    --pf-v5-global--BorderColor--100: var(--motet-border);
+}
+
+html.login-pf,
+.login-pf body {
+    background: var(--motet-bg);
+    color: var(--motet-text);
+    font-family: var(--motet-font);
+    font-size: 14px;
+}
+
+/*
+ * One 420px column, centred, like the apps' sign-in card. The parent theme
+ * pads the container's sides in windows 1200px and wider; that padding would
+ * come out of the 420px, so it is set to none at every width.
+ */
+.pf-v5-c-login {
+    padding: 24px;
+    align-items: center;
+}
+
+.pf-v5-c-login__container {
+    grid-template-columns: minmax(0, 420px);
+    width: 100%;
+    max-width: 420px;
+    padding: 0;
+}
+
+/* The realm name becomes the Motet wordmark. */
+.pf-v5-c-login__header {
+    padding: 0 0 20px;
+}
+
+#kc-header-wrapper {
+    width: 138px;
+    height: 28px;
+    margin: 0;
+    overflow: hidden;
+    font-size: 0;
+    letter-spacing: 0;
+    color: transparent !important;
+    background: url("../img/motet-wordmark.svg") no-repeat left center / contain;
+}
+
+.pf-v5-c-login__main {
+    background: var(--motet-card);
+    border: 1px solid var(--motet-border);
+    border-radius: 8px;
+    box-shadow: none;
+}
+
+.pf-v5-c-login__main-header {
+    border-top: none;
+    padding: 32px 32px 0;
+}
+
+.pf-v5-c-login__main-body {
+    padding: 24px 32px 32px;
+}
+
+/* The footer is often empty; only its content takes space. */
+.pf-v5-c-login__main-footer {
+    padding: 0;
+}
+
+.pf-v5-c-login__main-footer > * {
+    padding: 0 32px 24px;
+}
+
+.pf-v5-c-login__main-header .pf-v5-c-title,
+#kc-page-title {
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 1.3333;
+    color: var(--motet-text);
+}
+
+.pf-v5-c-form__label-text {
+    font-size: 14px;
+    font-weight: 400;
+    color: var(--motet-text);
+}
+
+.pf-v5-c-form-control {
+    --pf-v5-c-form-control--BackgroundColor: var(--motet-card);
+    --pf-v5-c-form-control--Color: var(--motet-text);
+    --pf-v5-c-form-control--FontSize: 14px;
+    --pf-v5-c-form-control--before--BorderTopColor: var(--motet-input-border);
+    --pf-v5-c-form-control--before--BorderRightColor: var(--motet-input-border);
+    --pf-v5-c-form-control--before--BorderBottomColor: var(--motet-input-border);
+    --pf-v5-c-form-control--before--BorderLeftColor: var(--motet-input-border);
+    --pf-v5-c-form-control--after--BorderBottomColor: transparent;
+    --pf-v5-c-form-control--hover--after--BorderBottomColor: transparent;
+    --pf-v5-c-form-control--focus--after--BorderBottomColor: transparent;
+    border-radius: 6px;
+}
+
+.pf-v5-c-form-control::before {
+    border: 1px solid var(--motet-input-border);
+    border-radius: 6px;
+}
+
+.pf-v5-c-form-control::after {
+    border-bottom: 0;
+}
+
+.pf-v5-c-form-control:hover::before,
+.pf-v5-c-form-control:focus-within::before {
+    border-color: var(--motet-primary);
+}
+
+.pf-v5-c-form-control > :is(input, select, textarea) {
+    border-radius: 6px;
+    outline-offset: 0;
+}
+
+.pf-v5-c-button {
+    --pf-v5-c-button--BorderRadius: 6px;
+    --pf-v5-c-button--FontSize: 14px;
+    --pf-v5-c-button--after--BorderRadius: 6px;
+}
+
+.pf-v5-c-button.pf-m-primary {
+    --pf-v5-c-button--m-primary--BackgroundColor: var(--motet-primary);
+    --pf-v5-c-button--m-primary--hover--BackgroundColor: var(--motet-primary-hover);
+    --pf-v5-c-button--m-primary--focus--BackgroundColor: var(--motet-primary-hover);
+    --pf-v5-c-button--m-primary--active--BackgroundColor: var(--motet-primary);
+    --pf-v5-c-button--m-primary--Color: #ffffff;
+}
+
+.pf-v5-c-button.pf-m-control {
+    --pf-v5-c-button--m-control--BackgroundColor: var(--motet-card);
+    --pf-v5-c-button--m-control--Color: var(--motet-text-secondary);
+    --pf-v5-c-button--m-control--after--BorderColor: var(--motet-input-border);
+    --pf-v5-c-button--m-control--after--BorderBottomColor: var(--motet-input-border);
+}
+
+a,
+.pf-v5-c-button.pf-m-link {
+    color: var(--motet-primary);
+}
+
+a:hover,
+.pf-v5-c-button.pf-m-link:hover {
+    color: var(--motet-primary-hover);
+}
+
+.pf-v5-c-check__label,
+.pf-v5-c-helper-text__item-text {
+    font-size: 14px;
+}
+
+.pf-v5-c-alert.pf-m-inline {
+    border-radius: 8px;
+}
+
+/* The buttons beside a field (show password, restart sign-in) get a full border. */
+.pf-v5-c-button.pf-m-control::after {
+    border: 1px solid var(--motet-input-border);
+    border-radius: 6px;
+}

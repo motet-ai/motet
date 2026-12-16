@@ -5,14 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-29
 
 Description:
     Materializes Motet internal `Message.content_parts` into a canonical, provider-agnostic form
     suitable for translation by provider adapters.
 
     Specifically, for `MediaPart(media_type="image")` that reference artifacts, this renderer:
-    - Fetches bytes from the artifact store (scoped by tenant/principal/motet)
+    - Fetches bytes from the artifact store: the person's own image, or one shared with the
+      project they act in (``project_files.readable_payload``)
     - Enforces `max_images` and `max_image_bytes` limits (safety belt)
     - Normalizes unsupported image containers (for example AVIF) to model-ready JPEG bytes
     - Stores the base64 payload on `MediaPart.base64_data`
@@ -29,6 +30,7 @@ Dependencies:
     - base64: encode image bytes into base64 for `MediaPart.base64_data`
     - motet.core.types: Message, TextPart, MediaPart
     - motet.core.models.rendering.base: RenderingContext
+    - motet.core.artifacts.project_files: readable_payload (own or shared with the project)
 
 Usage:
     renderer = CanonicalMultimodalRenderer()
@@ -41,6 +43,7 @@ import base64
 from typing import List
 
 from ...types import MediaPart, Message, TextPart
+from ...artifacts.project_files import readable_payload
 from ...media.image_processing import normalize_model_image_bytes
 from .base import ProviderMessageRenderer, RenderingContext
 
@@ -106,11 +109,13 @@ class CanonicalMultimodalRenderer(ProviderMessageRenderer):
                                 f"Canonical multimodal renderer requires MediaPart.mime_type like image/* (got {part.mime_type!r})"
                             )
 
-                        payload = context.artifact_store.get(
+                        # The person's own image, or one shared with the project they act in.
+                        payload = readable_payload(
+                            context.artifact_store,
                             str(part.artifact_id),
-                            tenant_id=context.tenant_id,
+                            tenant_id=str(context.tenant_id or ""),
                             principal_id=context.principal_id,
-                            motet_id=context.motet_id,
+                            project_id=context.project_id,
                         )
                         if payload is None:
                             raise ValueError(f"Image artifact not found: {part.artifact_id}")

@@ -5,12 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-10-29
 
 Description:
-    Agent-facing query recall over Motet hybrid/semantic memory (issue #217).
-    Wraps MemoryManager.hybrid_retrieve / the memory_recall command. This is
-    the default agent retrieve path.
+    Agent-facing query recall over the user's and the project's facts
+    (issue #217). Wraps MemoryManager.hybrid_retrieve / the memory_recall
+    command. Unlike the turn's automatic recall it also returns facts a
+    newer fact replaced, so questions about the past ("where did I live
+    before?") can be answered; every fact comes back as ``motet.memory``
+    returns it (the SDK's ``Fact``: id, text, status, source, owner,
+    dates), most relevant first.
 
 Dependencies:
     - pydantic: Tool parameter schema
@@ -22,22 +26,26 @@ Usage:
     result = run({"query": "what do I know about the user's kids?"})
 
 Notes:
-    - Automatic MemoryRecallProvider already injects hybrid results each turn.
+    - The turn's memory stage already injects the relevant current facts.
       Call this when that injection is not enough or the user asked to look up
       a specific fact.
-    - Do not implicitly force conversation scope on a query; pass
-      conversation_id only when the caller asked to narrow.
+    - Recall searches the principal's long-term memory in this project
+      across all their conversations; it takes no conversation filter.
+    - ``include_superseded`` defaults to true for this tool; the observation
+      lists each fact as ``[current|held, unconfirmed|replaced, source, date]
+      text``. A held fact contradicts a current one and waits for the person.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from pydantic import BaseModel, Field, ValidationError
 
-from motet.core.types import serialize_memory_items
+from motet.core.memory.facts import FACT_STATE_CURRENT, FACT_STATE_HELD
 
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
 
 
 class Params(BaseModel):
@@ -47,30 +55,11 @@ class Params(BaseModel):
         ...,
         description="Natural-language question or topic to look up in memory",
     )
-    tags: List[str] = Field(
-        default_factory=list,
-        description="Optional tag filter; not required when searching by meaning",
-    )
     limit: int = Field(default=5, ge=1, le=50, description="Maximum memories to return")
-    min_relevance: float = Field(
-        default=0.5,
-        ge=0.0,
-        le=1.0,
-        description="Minimum hybrid keyword relevance (ignored for semantic/recent)",
+    include_superseded: bool = Field(
+        default=True,
+        description="Also return facts a newer fact replaced (for questions about the past)",
     )
-    conversation_id: Optional[str] = Field(
-        default=None,
-        description="Optional conversation scope. Omit to search across the principal.",
-    )
-
-
-def _get_motet_context_optional() -> Any:
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -80,7 +69,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     except ValidationError as exc:
         return {"error": str(exc)}
 
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     if motet is None or getattr(motet, "memory", None) is None:
         return {"error": "Motet context is required to recall memory"}
 
@@ -88,28 +77,22 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     if not query:
         return {"error": "query is required and cannot be empty"}
 
-    tags = [t for t in parsed.tags if t]
-    conversation_id = parsed.conversation_id
-
     try:
-        recalled = motet.memory.recall(
-            query=query,
-            limit=parsed.limit,
-            tags=tags,
-            min_relevance=parsed.min_relevance,
-            conversation_id=conversation_id,
-        )
+        recalled = motet.memory.recall(query, parsed.limit, include_superseded=parsed.include_superseded)
     except Exception as exc:
         return {"error": str(exc)}
 
-    if isinstance(recalled, dict):
-        if recalled.get("error"):
-            return {"error": recalled["error"]}
-        items = serialize_memory_items(recalled.get("items") or recalled)
-    else:
-        items = serialize_memory_items(recalled)
-
+    items = [fact.model_dump(mode="json") for fact in recalled]
     return {"status": "success", "items": items, "count": len(items)}
+
+
+_STATUS_LABELS = {FACT_STATE_CURRENT: "current", FACT_STATE_HELD: "held, unconfirmed"}
+
+
+def _fact_label(item: Dict[str, Any]) -> str:
+    """``status, source, date`` for a recalled fact."""
+    status = _STATUS_LABELS.get(item["status"], "replaced")
+    return ", ".join((status, item["source"], str(item["valid_from"])[:10]))
 
 
 def _fmt(res: Dict[str, Any]) -> str:
@@ -119,12 +102,11 @@ def _fmt(res: Dict[str, Any]) -> str:
     if not items:
         return "memory_recall(n=0)"
     lines: List[str] = []
-    for item in items[:5]:
-        content = str(item.get("content") or "")
+    for item in items[:8]:
+        content = str(item.get("text") or "")
         snippet = content[:200].replace("\n", " ")
-        itype = item.get("type") or "item"
-        lines.append(f"[{itype}] {snippet}")
-    body = "\n".join(lines)[:600]
+        lines.append(f"[{_fact_label(item)}] {snippet}")
+    body = "\n".join(lines)[:1200]
     return f"memory_recall(n={len(items)})\n{body}"
 
 
@@ -132,18 +114,22 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.memory_recall",
         description=(
-            "Look up stored memories by meaning (hybrid/semantic recall). "
-            "Use a natural-language query such as 'user's kids' — do not invent "
-            "tags. Chat already injects relevant memories each turn; call this "
-            "when that is not enough or the user asked what you remember. "
-            "Do not use core.note; it does not read or write memory."
+            "Look up facts already stored about the user and the project, by meaning, "
+            "with a natural-language query such as 'user's kids'. Chat already gives you "
+            "the relevant current facts each turn; use when those are not enough, the user "
+            "asks what you know about them or what they told you before, or the question is "
+            "about the past (facts a newer one replaced come back marked replaced; a held "
+            "fact contradicts a current one and is not confirmed). Do not use to save "
+            "something new: that is core.memory_store. Returns facts with ids, status, "
+            "source and date."
         ),
         func=run,
         tool_schema=Params,
         priority=6,
         observation_formatter=_fmt,
         category="memory",
-        keywords=["recall", "remember", "memory", "lookup", "what do I know"],
+        keywords=["recall", "memory", "lookup", "what do you know about me", "what did I tell you"],
+        presentation={"activity": "Searching memory"},
     )
 
 

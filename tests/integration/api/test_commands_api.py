@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -41,11 +42,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_commands_api")
     sa_manager = ServiceAccountManager(redis_client)
 
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-commands-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -182,6 +183,7 @@ def test_get_command_info_not_found(test_headers):
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches the command to a worker
 def test_execute_command(test_headers):
     """Test executing a command (POST /api/v1/commands/{command_type}/execute)."""
     with with_env({

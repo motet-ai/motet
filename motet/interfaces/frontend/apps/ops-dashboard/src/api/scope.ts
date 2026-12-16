@@ -5,17 +5,26 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-17
+ * Last Modified: 2026-10-27
  *
  * Description:
- *     Shared tenant/motet query-string helpers for manage-app fetches.
- *     Null scope fields mean "All Tenants" / "All Motets" and are omitted.
+ *     Shared tenant/project query-string helpers for manage-app fetches.
+ *     Null scope fields mean "All organizations" / "All projects" and are omitted.
+ *     ``scopedPath`` builds an in-app link that keeps the page's scope
+ *     (``tenant`` / ``project`` in the URL), so the header selectors do not
+ *     drop to "All organizations" on the page it opens.
  */
 import type { Scope } from "../hooks/useScope";
+import { withScopeParams } from "../components/scopeRules";
+
+/** The scope's organization only: for organization-wide reads the project filter does not apply to. */
+export function organizationScope(scope: Scope): Scope {
+  return { tenantId: scope.tenantId, projectId: null };
+}
 
 export function applyScopeParams(params: URLSearchParams, scope: Scope): void {
   if (scope.tenantId) params.set("tenant_id", scope.tenantId);
-  if (scope.motetId) params.set("motet_id", scope.motetId);
+  if (scope.projectId) params.set("project_id", scope.projectId);
 }
 
 export function scopedUrl(
@@ -38,4 +47,14 @@ export function scopedUrl(
     return path;
   }
   return path.includes("?") ? `${path}&${qs}` : `${path}?${qs}`;
+}
+
+/** An in-app path with ``params`` and the current scope (``tenant``, ``project``) in its query string. */
+export function scopedPath(path: string, scope: Scope, params: Record<string, string | null | undefined> = {}): string {
+  const query = new URLSearchParams(withScopeParams("", scope));
+  for (const [key, value] of Object.entries(params)) {
+    if (value) query.set(key, value);
+  }
+  const qs = query.toString();
+  return qs ? `${path}?${qs}` : path;
 }

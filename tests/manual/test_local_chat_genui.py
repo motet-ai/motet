@@ -6,7 +6,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-03
+Last Modified: 2026-10-11
 
 Description:
     End-to-end smoke test for chatting with locally-hosted GGUF models through the
@@ -91,7 +91,7 @@ def start_manager() -> subprocess.Popen:
 
 def chat_once(client, model: str, messages: List[dict], *, timeout: float) -> str:
     t0 = time.time()
-    result = client.infer_sync(
+    result = client.infer(
         model_id=model,
         messages=messages,
         temperature=0.2,
@@ -106,7 +106,7 @@ def chat_once(client, model: str, messages: List[dict], *, timeout: float) -> st
 
 def run_chat(models: List[str]) -> bool:
     from motet.core.distributed.redis_manager import UnifiedRedisManager
-    from motet.core.models.local import LocalInferenceClient
+    from motet.core.models.local.inference_client import LocalInferenceClient
 
     redis_client = UnifiedRedisManager().get_sync_client("local_chat_test")
     redis_client.ping()
@@ -161,7 +161,7 @@ def run_warm_check(model: str) -> bool:
     """
     _print_header(f"♻️  Warm-survival check (manager outlives client): {model}")
     from motet.core.distributed.redis_manager import UnifiedRedisManager
-    from motet.core.models.local import LocalInferenceClient
+    from motet.core.models.local.inference_client import LocalInferenceClient
 
     redis_client = UnifiedRedisManager().get_sync_client("local_warm_check")
     prompt = [
@@ -174,7 +174,7 @@ def run_warm_check(model: str) -> bool:
         client1 = LocalInferenceClient(redis_client)
         print(f"  client #1 (cold)  manager_id={client1.manager_id}")
         t0 = time.time()
-        client1.infer_sync(model_id=model, messages=prompt, temperature=0.0, max_tokens=8, timeout=300.0)
+        client1.infer(model_id=model, messages=prompt, temperature=0.0, max_tokens=8, timeout=300.0)
         cold = time.time() - t0
         print(f"    cold call: {cold:.1f}s (includes model load)")
 
@@ -185,7 +185,7 @@ def run_warm_check(model: str) -> bool:
         client2 = LocalInferenceClient(redis_client)
         print(f"  client #2 (fresh) manager_id={client2.manager_id}")
         t0 = time.time()
-        client2.infer_sync(model_id=model, messages=prompt, temperature=0.0, max_tokens=8, timeout=120.0)
+        client2.infer(model_id=model, messages=prompt, temperature=0.0, max_tokens=8, timeout=120.0)
         warm = time.time() - t0
         print(f"    warm call: {warm:.1f}s (model already resident in the surviving manager)")
 

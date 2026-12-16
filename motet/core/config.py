@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-12-14
 
 Description:
     Configuration management system for the Motet distributed framework.
@@ -13,47 +13,59 @@ Description:
 
 Dependencies:
     - pydantic-settings: Settings management with validation
-    - pydantic: Field metadata and validation aliases
+    - pydantic: Field metadata and validators
     - typing: Type hints and annotations
     - Environment variable loading
 
 Usage:
-    from motet.core.config import Config
-    
-    # Load configuration
-    config = Config()
-    
-    # Access settings
-    model_name = config.default_model
+    from motet.core.config import get_config, own_config
+
+    # Read a setting: the process's shared settings
+    model_name = get_config().model_name
+
+    # Change settings for one request or one owner: a private copy
+    config = own_config()
+    config.tenant_id = "acme"
 
 Notes:
-    - Provider API keys accept MOTET_<PROVIDER>_API_KEY and the vendor-standard
-      unprefixed name (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, …)
+    - Every setting reads its MOTET_-prefixed environment name only; provider
+      keys are MOTET_<PROVIDER>_API_KEY (MOTET_OPENAI_API_KEY, …), so a host's
+      OPENAI_API_KEY or GEMINI_API_KEY is never picked up
     - Includes validation and type checking
     - Provides default values and overrides
     - Integrates with distributed architecture
+    - Building ``Config()`` reads the environment and the ``.env`` file and
+      validates every field: milliseconds. Code that reads a setting calls
+      ``get_config()``, which builds the settings once and again only when
+      the settings class, the working directory or a ``MOTET_`` environment
+      variable changes (a check of microseconds), so a test that sets a
+      variable sees it at its next read.
+    - The shared settings are read-only: assigning to them raises. Code
+      that changes settings (a request stamping its principal, a seat
+      applying what its wake carries, whatever a stack is built on) takes
+      ``own_config()``, a private copy, or builds ``Config()`` itself.
+    - A seat's snapshot needs no reset: the shared settings are a function
+      of the process's environment, which a restore does not change.
 """
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+import os
+from typing import Any, Literal, Optional, Tuple
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .constants import DEFAULT_REDIS_URL, DEFAULT_RATE_LIMIT_PER_MINUTE, REDIS_MAX_CONNECTIONS
-from .types import ReasoningEffort
+from .types import DEFAULT_MODEL_NAME, DEFAULT_MODEL_PROVIDER, ReasoningEffort
 
 
 class Config(BaseSettings):
-    # Model — default stack routing is OpenAI gpt-4o-mini (cheaper); Kimi K3 available via override.
-    model_provider: str = "openai"  # mock|openai|anthropic|gemini|moonshot|deepseek|xai|local
-    model_name: str = "gpt-4o-mini"
-    model_timeout_seconds: int = 60
-    model_max_retries: int = 2
-    model_retry_backoff_seconds: float = 0.5
+    # Model — the stack default (types.DEFAULT_MODEL_*: Claude Haiku 5.5); any provider via override.
+    model_provider: str = DEFAULT_MODEL_PROVIDER  # mock|openai|anthropic|gemini|moonshot|deepseek|xai|local
+    model_name: str = DEFAULT_MODEL_NAME
     openai_model_name: str = "gpt-4o-mini"
-    anthropic_model_name: str = "claude-3-5-sonnet-latest"
+    anthropic_model_name: str = "claude-haiku-5-5"
     gemini_model_name: str = "gemini-2.5-flash"
 
     @model_validator(mode="after")
@@ -71,87 +83,85 @@ class Config(BaseSettings):
     # ADR-0113: default image-generation model. Used when an image_generation request
     # does not specify a provider/model, since the text default model cannot generate images.
     image_model_provider: str = "openai"
-    image_model_name: str = "gpt-image-1"
+    image_model_name: str = "gpt-image-2.6-sunburst"
+    # The quality an image request gets when it names none. Left to the model,
+    # gpt-image-2.6 draws at a rung that costs about twice medium.
+    image_default_quality: str = "medium"
     # ADR-0064: Extended thinking (reasoning) for o-series/gpt-5/Kimi; UI can set via chat overrides
     enable_thinking: bool = False
     reasoning_effort: ReasoningEffort = "medium"
-    token_budget: int = 5000
+    # A conversation's history in tokens before the model's and the turn's limits (core.prepare_context);
+    # an agent's history_tokens takes its place.
+    history_tokens: int = 100000
     # Per-turn spend rails for the agent loop. Iteration count alone lets a
     # tool-heavy turn burn hundreds of thousands of prompt tokens before it
-    # stops. 0 disables the matching rail.
-    agent_max_cost_usd: float = 0.75
-    agent_max_prompt_tokens: int = 200000
+    # stops. 0 disables the matching rail. The prompt-token rail counts
+    # prompt tokens not read from the provider's cache.
+    agent_max_cost_usd: float = 2.50
+    agent_max_prompt_tokens: int = 500000
 
     # Memory
     enable_memory: bool = True
     memory_backend: str = "inmemory"  # inmemory|redis
     redis_url: str = DEFAULT_REDIS_URL
     redis_max_connections: int = REDIS_MAX_CONNECTIONS
-    memory_recent_limit: int = 60
     memory_ttl_seconds: Optional[int] = None
-    memory_tags: Optional[str] = None  # comma-separated tags to include
     # Memory semantics
     memory_short_term_tag: str = "stm"
-    memory_long_term_tag: str = "ltm"
-    memory_working_tag: str = "wm"
     memory_agent_scope_mode: Literal["disabled", "prefer", "strict"] = "prefer"
     memory_agent_tag_prefix: str = "agent:"
-    working_memory_reset_each_turn: bool = True
-    # Assistant response persistence
-    store_assistant_memory: bool = True
-    store_assistant_vector: bool = False
-    assistant_memory_max_chars: int = 5000
+    # core.memory_store and core.memory_recall in every agentic turn's tools
+    # (MOTET_MEMORY_TOOLS_STARTING), not only on memory intent. Off until the
+    # memory evaluation shows it adds no steps to other turns.
+    memory_tools_starting: bool = False
     enable_vector_memory: bool = False
-    vector_backend: str = "valkey"  # Valkey only for memory (ADR-0092)
-    vector_top_k: int = 3
-    chroma_collection: str = "imf_memories"  # Unused for memory; kept for ChromaVectorStore direct use
-    embedding_model: str = "sentence-transformers/all-MiniLM-L12-v2"
-    embedding_text_model: str = "sentence-transformers/all-MiniLM-L12-v2"
-    embedding_topology: Literal["auto", "in_process", "sibling"] = "auto"
+    embedding_model: str = "google/embeddinggemma-2"
+    embedding_topology: Literal["in_process", "sibling"] = "sibling"  # in_process only by this setting
     embedding_endpoint: Optional[str] = None
     embedding_request_timeout_seconds: float = 10.0
+    # Texts per batch request and the timeout of one batch request; the embedding client's defaults
+    # (DEFAULT_MAX_BATCH_SIZE, DEFAULT_BATCH_TIMEOUT_SECONDS) say why.
+    embedding_request_max_batch: int = 8
+    embedding_batch_timeout_seconds: float = 60.0
     embedding_request_max_attempts: int = 3
     embedding_retry_backoff_seconds: float = 0.25
     embedding_circuit_breaker_failure_threshold: int = 3
     embedding_circuit_breaker_recovery_timeout_seconds: float = 30.0
-    multimodal_embeddings_enabled: bool = False
-    embedding_image_text_model: str = "google/siglip2-base-patch16-256"
-    chroma_persist_dir: Optional[str] = None  # Unused for memory; kept for ChromaVectorStore direct use
-    vector_tags_filter: Optional[str] = None  # comma-separated tags to filter vector results
-    rag_max_chunks: int = 3
-    rag_system_prefix: str = "Relevant context:" 
-    artifact_rag_enabled: bool = False
+    artifact_rag_enabled: bool = True
     artifact_rag_index_on_derivation: bool = True
     artifact_rag_top_k: int = 5
     artifact_rag_similarity_threshold: float = 0.0
     artifact_rag_hybrid_enabled: bool = True
-    artifact_rag_native_text_mode: Literal["auto", "disabled", "required"] = "auto"
-    artifact_rag_vector_weight: float = 0.7
-    artifact_rag_lexical_weight: float = 0.3
-    artifact_rag_candidate_multiplier: int = 4
-    artifact_rag_chunk_size: int = 3200
-    artifact_rag_chunk_overlap: int = 400
+    artifact_rag_vector_weight: float = 0.5
+    artifact_rag_lexical_weight: float = 0.5
+    artifact_rag_candidate_multiplier: int = 10
+    artifact_rag_chunk_size: int = 2000
+    artifact_rag_chunk_overlap: int = 300
     artifact_rag_token_budget: int = 4000
-    # pgvector options (scaffold)
-    pgvector_dsn: Optional[str] = None
-    pgvector_table: str = "imf_embeddings"
+    # A document attached to a message goes in whole up to this many tokens, and every attachment in the
+    # conversation shares the second budget (newest first); past either, the document's outline.
+    artifact_rag_inline_tokens: int = 16000
+    artifact_rag_conversation_tokens: int = 48000
+    # Command audit record: workers append events to {tid}:audit:events
+    # (motet.core.audit.events reads these two from the environment on each
+    # dispatch); the platform ingest consumer writes Postgres at
+    # audit_database_url. Seats and tenant workers never hold that URL.
+    audit_enabled: bool = True
+    audit_stream_maxlen: int = 50000
+    audit_database_url: Optional[str] = None
     # Valkey Search LTM vectors (ADR-0092); index name/prefix also via MOTET_MEMORY_VECTOR_VALKEY_*
     memory_vector_valkey_index: Optional[str] = None
     memory_vector_valkey_prefix: Optional[str] = None
     memory_vector_redis_client_id: str = "memory_vector_valkey"
-    # Deprecated: LTM indexing is always async via core.memory_vector_index (Valkey-only).
-    memory_vector_index_async: Optional[bool] = None
 
     # Retrieval/caching
     enable_embedding_cache: bool = True
     enable_result_cache: bool = False
-    retrieval_vector_weight: float = 0.7
 
     # Function discovery (ADR-0075 hard cutover)
     # Shared, canonical discovery index settings. All workers should point at the
     # same persistent location and coordinate writes via a distributed lock.
     function_discovery_persist_dir: Optional[str] = None
-    function_discovery_writer_lock_key: str = "motet:function_discovery:index_writer"
     function_discovery_writer_lock_ttl_seconds: int = 120
     function_discovery_manifest_file: str = "function_discovery_manifest.json"
     # The manifest lives in Redis alongside the index it describes; the on-disk
@@ -159,14 +169,22 @@ class Config(BaseSettings):
     # filesystem, so a file-only manifest made every worker believe no index
     # existed and rebuild the shared one from its own catalog (#156).
     function_discovery_manifest_redis_key: str = "motet:function_discovery:manifest"
-    # How long a worker waits for whichever worker won the writer lock to
-    # publish, before giving up and rebuilding itself.
-    function_discovery_index_wait_seconds: int = 180
+    # How long a tenant seat waits for the platform to publish its tenant
+    # index copy before it materializes the copy itself.
+    function_discovery_tenant_wait_seconds: int = 15
 
-    # Agent Skills (ADR-0073 / agentskills.io progressive disclosure)
-    enable_filesystem_skills: bool = True
-    project_root: Optional[str] = None
+    # Agent Skills (ADR-0073 / agentskills.io progressive disclosure).
+    # Filesystem discovery scans server-side .agents/skills roots; the local
+    # stack turns it on, hosted stacks and seats take skills as bundles only.
+    enable_filesystem_skills: bool = False
+    project_root: Optional[str] = None  # project .agents/skills root; the working directory when unset
     skill_paths: Optional[str] = None  # comma or os.pathsep separated .agents/skills roots or skill dirs
+    # The most skills a discovery-mode agent (no skill_ids allowlist) lists in its
+    # prompt catalog; past it the catalog is one line pointing at core.tools_search,
+    # and core.activate_skill's name is no longer an enum. 40 is where the
+    # catalog still held for both models the skill catalog run tried
+    # (tests/evaluation/tools_search/README.md); at 80 gpt-4o-mini began false activations.
+    skill_catalog_max_listed: int = 40
 
     # Logging
     log_level: str = "INFO"
@@ -176,50 +194,19 @@ class Config(BaseSettings):
     otel_exporter: str = "otlp"  # otlp|memory
     otel_otlp_endpoint: Optional[str] = None
 
-    openai_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_OPENAI_API_KEY", "OPENAI_API_KEY"),
-    )
-    anthropic_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
-    )
-    moonshot_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_MOONSHOT_API_KEY", "MOONSHOT_API_KEY"),
-    )
-    xai_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_XAI_API_KEY", "XAI_API_KEY"),
-    )
-    deepseek_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"),
-    )
-    meta_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_META_API_KEY", "MODEL_API_KEY", "META_API_KEY"),
-    )
-    gemini_api_key: Optional[str] = Field(
-        default=None,
-        validation_alias=AliasChoices("MOTET_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    )
-    hf_token: Optional[str] = Field(
-        default=None,
-        description="Hugging Face access token for authenticated model downloads.",
-        validation_alias=AliasChoices("MOTET_HF_TOKEN", "HF_TOKEN"),
-    )
+    # Provider API keys read MOTET_<PROVIDER>_API_KEY only. A host's vendor
+    # variable (OPENAI_API_KEY, …) never becomes the platform key.
+    openai_api_key: Optional[str] = None
+    anthropic_api_key: Optional[str] = None
+    moonshot_api_key: Optional[str] = None
+    xai_api_key: Optional[str] = None
+    deepseek_api_key: Optional[str] = None
+    meta_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
 
     # ============================================================================================
-    # Provider API modes / rollout flags (ADR-0064)
+    # Provider policy and model profiles (ADR-0064)
     # ============================================================================================
-    # OpenAI API mode: Chat Completions (legacy) vs Responses (preferred forward path)
-    # - chat_completions: use /v1/chat/completions
-    # - responses: use /v1/responses
-    #
-    # NOTE: can be overridden per environment via MOTET_OPENAI_API_MODE for rollback.
-    openai_api_mode: str = "responses"  # chat_completions|responses
-
     # Provider-native built-in tools policy (ADR-0064)
     # When enabled, the system may expose provider built-ins (e.g., OpenAI web search) as virtual tools
     # subject to capability gating and allowlisting.
@@ -239,55 +226,70 @@ class Config(BaseSettings):
     # Optional: seed model profiles into Redis from a YAML/JSON config file on startup.
     # This is intended for Docker/local/dev and infrastructure-as-code style deployments.
     seed_model_profiles_on_startup: bool = False
-    model_profile_seed_file: Optional[str] = None  # e.g. /app/config/model_profiles.yaml
+    model_profile_seed_file: Optional[str] = None  # e.g. /app/config/model_profiles.yaml (comma-separated for several)
     model_profile_seed_overwrite: bool = False  # if false, only seeds missing profiles
-
-    # Provider stickiness: when true, conversations that opt into provider-native statefulness (e.g., OpenAI previous_response_id)
-    # must remain on the same provider until the system explicitly falls back to canonical-history replay.
-    enforce_provider_stickiness_for_stateful_sessions: bool = True
 
     # Tool schema strictness (ADR-0137): reject provider tool dicts; require CanonicalToolSchema.
     strict_canonical_tools: bool = True
-
-    # Google Workspace OAuth Credentials
-    google_oauth_client_id: Optional[str] = None
-    google_oauth_client_secret: Optional[str] = None
 
     # API server
     api_key: Optional[str] = None
     jwt_public_key_pem: Optional[str] = None
     jwt_jwks_url: Optional[str] = None
     jwt_jwks_cache_ttl_seconds: int = 300
-    jwt_alg_allowlist: str = "RS256,HS256"
+    # JWT signature algorithms accepted from the identity provider. RS256 only: an HS256 token signed with
+    # the public key as its secret must never verify (algorithm confusion).
+    jwt_alg_allowlist: str = "RS256"
     jwt_leeway_seconds: int = 0
     jwt_issuer: Optional[str] = None
     jwt_audience: Optional[str] = None
     keycloak_client_id: Optional[str] = None  # OAuth client ID for Keycloak
     keycloak_public_url: Optional[str] = None  # Public Keycloak URL for browser redirects (e.g., http://localhost:8080)
+    # The stack's own address (scheme and host, e.g. https://motet.example.com): where an accepted invitation
+    # lands and what the platform's mail to people links to (MOTET_KEYCLOAK_APP_URL).
+    keycloak_app_url: Optional[str] = None
+    # The service account the API changes an organization's people with (MOTET_KEYCLOAK_PEOPLE_CLIENT_ID /
+    # _SECRET). Without a secret the People API reads only; role changes answer 503 people_not_configured.
+    # MOTET_KEYCLOAK_LANDING_CLIENT_ID: the Keycloak client an accepted invitation lands on (its home URL is
+    # the application). A realm without it lands people on Keycloak's account page.
+    keycloak_landing_client_id: str = "motet-welcome"
+    keycloak_people_client_id: str = "motet-people"
+    keycloak_people_client_secret: Optional[str] = None
+    # The service account the platform workers' people sweep signs in with (MOTET_KEYCLOAK_PLATFORM_CLIENT_ID /
+    # _SECRET); it may manage users, so only the platform workers are given it. Without a secret the sweep skips.
+    keycloak_platform_client_id: str = "motet-platform"
+    keycloak_platform_client_secret: Optional[str] = None
+    # MOTET_PEOPLE_SWEEP_DROP_REMOVED: the sweep also ends the membership of people an admin removed. Off: they
+    # stay members, marked removed, so a restore is one call.
+    people_sweep_drop_removed: bool = False
+    # User grants (MOTET_USER_GRANT_MODE): off | log | enforce. Off mints nothing;
+    # log mints and carries grants and logs failed checks; enforce refuses them.
+    user_grant_mode: str = "enforce"
     
     # Identity mapping
     jwt_sub_claim: str = "sub"
     jwt_roles_claim: str = "roles"
     jwt_tenant_claims: str = "tid,org,tenant,tenant_id,org_id,organization"
     jwt_organization_claim: str = "organization"
-    jwt_motet_claims: str = "motet_id,motet,environment,env,deployment"  # Motet/environment identifier claim keys
+    jwt_project_claims: str = "project_id,project"  # project identifier claim keys
     deployment_environment: str = "development"  # local|development|test|staging|production
     allow_insecure_principal_headers: bool = False
+    # Proxies whose X-Forwarded-For the limiters believe: loopback and the private ranges, where nginx
+    # (on the host or in the compose network) is. A direct caller's X-Forwarded-For is ignored.
+    trusted_proxy_cidrs: str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
     allow_insecure_principal_headers_in_non_dev: bool = False
     tenant_id_map_json: Optional[str] = None
-    tenant_global_ids: Optional[str] = None
     # Multi-tenancy behavior
     principal_id: Optional[str] = None
     tenant_id: Optional[str] = None
-    motet_id: Optional[str] = None  # Motet/environment identifier for multi-environment deployments
-    multi_tenant_mode: str = "soft"  # off|soft|enforced
+    project_id: Optional[str] = None  # the project a request runs in when it names none (default: "default")
     tenant_enforce_memory_filter: bool = False
     tenant_enforce_trace_filter: bool = False
     require_auth_for_ops_endpoints: bool = False  # gate /metrics behind auth
     cors_allowed_origins: str = ""  # comma-separated origins; empty = same-origin only
     cors_allow_credentials: bool = False
     cors_allowed_methods: str = "GET,POST,PUT,DELETE,OPTIONS,PATCH"
-    cors_allowed_headers: str = "Authorization,Content-Type,X-Request-ID,X-Tenant-ID,X-Principal-ID"
+    cors_allowed_headers: str = "Authorization,Content-Type,X-Request-ID,X-Tenant-ID,X-Principal-ID,X-Motet-Organization"
     rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
     rate_limit_window_seconds: int = 60
     rate_limit_backend: str = "memory"  # memory|redis
@@ -369,44 +371,34 @@ class Config(BaseSettings):
     file_read_max_bytes: int = 65536
     http_tool_allow_domains: Optional[str] = None  # comma-separated hostnames
     http_tool_deny_domains: Optional[str] = None  # comma-separated hostnames
+    # true lets the HTTP tools fetch private, loopback and link-local addresses (a stack whose agents fetch
+    # its own services); otherwise every address a fetched host resolves to must be public.
+    http_tool_allow_private: bool = False
     # MCP integration (client/server) – optional, behind flags
     mcp_enabled: bool = False
-    mcp_server_enabled: bool = False
-    # Optional JSON mapping server_id -> {"transport":"stdio|ws", "endpoint":"path|wss://..."}
-    mcp_servers_json: Optional[str] = None
+    # Remote MCP servers a tenant adds (motet.core.mcp.remote_bridge): operator
+    # host lists (comma-separated; an empty allow list allows any public host),
+    # and private and http URLs, for a local stack's own servers only.
+    mcp_remote_allow_domains: Optional[str] = None
+    mcp_remote_deny_domains: Optional[str] = None
+    mcp_remote_allow_private: bool = False
+    # A git deploy a tenant's admin asks for (motet.core.bundles.bundle_git): http and
+    # private addresses for the repository URL, for a local stack's own git servers only.
+    deploy_git_allow_private: bool = False
+    # The Pythons publish may install into a skills bundle's exec image for a
+    # script whose PEP 723 requires-python excludes the stack's own (comma-separated
+    # minor versions; the newest one a block admits is used).
+    skill_script_pythons: str = "3.12,3.13,3.14"
+    # A tenant's stdio MCP servers from an image (motet.core.mcp.tenant_servers): the
+    # registries an image source may name (comma-separated hosts; unset is docker.io,
+    # ghcr.io, quay.io and public.ecr.aws; the stack's build registry always), and the
+    # largest image a publish copies, in bytes (2 GiB).
+    mcp_image_registries: Optional[str] = None
+    mcp_image_max_bytes: int = 2 * 1024 * 1024 * 1024
 
-    # ADR-0105: MCP Instance Manager sibling deployment (milestone 0 — config plumbing)
-    #
-    # The MCPInstanceManager runs as a sibling process to the worker, brought up by the
-    # same orchestrator (a sidecar pod in cloud k8s, a sibling compose service in edge /
-    # dev compose). The in-worker subprocess path is deleted entirely per ADR-0105 §R0.
-    #
-    # Two env vars wire the worker to its sibling manager when MCP is enabled:
-    #   - MOTET_MCP_MANAGER_ENDPOINT : *where* to find the manager. Orchestrator-specific
-    #                                  (k8s Service DNS in cloud, compose service name in
-    #                                  edge / dev compose). Today the MotetMCPClient still
-    #                                  uses the Redis Streams transport, so this is a
-    #                                  namespace/discovery hint rather than a network
-    #                                  endpoint per se. (ADR-0105 §"Open questions" Q2.)
-    #   - MOTET_MCP_MANAGER_ID       : *which* manager — the bus-routing prefix on every
-    #                                  MCP stream / PUB-SUB channel / readiness set, and
-    #                                  the canonical identity in the ops status surface.
-    #                                  Required so multiple managers (multiple edge devices,
-    #                                  multiple cloud worker pods) sharing one Redis bus
-    #                                  don't claim each other's traffic. (ADR-0105 §R2/R3.)
-    #
-    # Both are Optional because MCP itself is opt-in (mcp_enabled=False default). When
-    # mcp_enabled=True, the worker hard-fails at startup if either is unset, with a clear
-    # message pointing at the docker-compose / Helm chart manager service. (Wired in M1.)
-    #
-    # Endpoint and id are intentionally separate (not derived from each other) so a DNS
-    # rename or service-IP change doesn't break dashboard/metrics continuity.
-    mcp_manager_endpoint: Optional[str] = None
-    mcp_manager_id: Optional[str] = None
-
-    # ADR-0105 (LocalInferenceManager hoist): the local inference manager follows the same
-    # sibling-deployment shape as the MCP manager above. It runs as an independent supervised
-    # service (the ``local-inference`` compose service in dev / edge, a sibling Deployment in
+    # ADR-0105 (LocalInferenceManager hoist): the local inference manager is a sibling
+    # deployment. It runs as an independent supervised
+    # service (the ``local-inference`` compose service in dev, a sibling Deployment in
     # cloud k8s) rather than a per-worker subprocess, so it survives worker restarts while
     # keeping models warm.
     #
@@ -422,24 +414,10 @@ class Config(BaseSettings):
     #                                        client/manager fall back to when unset.
     local_inference_manager_id: str = "local-inference-default"
 
-    # Orchestrator
-    orchestrator_max_actions: int = 5
-    llm_tool_max_steps: int = 3
-    llm_tool_system_prompt: str = (
-        "You may choose to use tools. If a tool is needed, respond ONLY with JSON of the form "
-        "{\"action\":\"tool\",\"name\":\"<tool_name>\",\"params\":{...},\"thought\":\"why\"}. "
-        "Otherwise respond ONLY with JSON {\"action\":\"answer\",\"final\":\"...\"}. No extra text."
-    )
-
     # Tool policies
     tool_allowlist: Optional[str] = None  # comma-separated tool names
     tool_denylist: Optional[str] = None  # comma-separated tool names
     tool_role_policies_json: Optional[str] = None  # JSON mapping role -> [tools]
-    tool_default_timeout_seconds: float = 10.0
-    # Tool observation persistence policy: removed (ADR-0061 hard cutover)
-    
-    # Tool invocation transcript storage (ADR-0061)
-    store_tool_invocations: bool = True  # Always store ToolInvocation metadata
     # Inline memory cap for ToolInvocation.arguments_json; oversized args are
     # offloaded to ArtifactKind.TOOL_ARGUMENTS (arguments_artifact_id) for replay.
     tool_invocation_arguments_max_bytes: int = 8192
@@ -449,18 +427,20 @@ class Config(BaseSettings):
     # retrieve history from conversation_transcript memories.
     # Tool artifact storage (raw payloads) - policy-gated
     store_tool_artifacts: bool = True  # Off by default for sensitive tools
-    tool_artifact_allowlist: Optional[str] = "oauth_download_url_with_token"  # comma-separated tool names
+    # Tools whose every result is stored (comma-separated canonical names). Empty: none, so a result is
+    # stored only when it is large (tool_result_artifact_min_bytes). "*": every tool the deny rules allow.
+    tool_artifact_allowlist: Optional[str] = ""
     tool_artifact_denylist: Optional[str] = None  # comma-separated tool names (OAuth, auth, downloads, binary)
     # When result JSON exceeds this size, store TOOL_ARTIFACT even if the tool is
     # not on the allowlist (still respects denylist + sensitive-name deny). Keeps
     # full payloads out of LLM history while preserving them for artifact_read.
     tool_result_artifact_min_bytes: int = 8192
-    # TTL for oversized-result offload artifacts (non-allowlisted). They only need
-    # to outlive the cycle that clipped them, so expire to bound Redis growth.
-    # Allowlisted tool artifacts keep the original persistent behavior.
-    tool_result_artifact_ttl_seconds: int = 604800  # 7 days
+    # A tool result whose JSON is longer than this many characters crosses the command queue as a view:
+    # the head and tail of its text and the id of the artifact that holds all of it.
+    tool_result_inline_max_chars: int = 262144
+    # The most bytes core.http_get reads of one response body; it stops there and says so.
+    http_get_max_bytes: int = 5000000
     artifact_store_backend: str = "redis"  # redis|s3|postgres (future)
-    artifact_store_ttl_seconds: Optional[int] = None  # Deprecated global default; callers should pass TTL explicitly
     artifact_store_max_bytes: int = 25_000_000  # 25MB Redis limit
     artifact_max_video_bytes: int = 536_870_912  # 512MB upload cap for video/* (ADR-0118)
     # ADR-0118 Phase A.2: short-lived HMAC tokens that let <video src> hit the
@@ -474,7 +454,6 @@ class Config(BaseSettings):
     video_transcription_language: str = ""  # ISO language hint; empty = auto-detect (ADR-0118)
     video_transcription_api_base: str = "https://api.openai.com/v1"  # openai_api backend base URL (ADR-0119)
     video_scene_threshold: float = 0.3  # ffmpeg scene-change threshold for keyframes (ADR-0118)
-    worker_media_processing: bool = False  # Force MEDIA_PROCESSING capability advertisement
     artifact_store_encryption: bool = True  # Encryption-at-rest (ADR-0056)
     artifact_store_s3_bucket: Optional[str] = None
     artifact_store_s3_prefix: str = "artifacts"
@@ -491,6 +470,27 @@ class Config(BaseSettings):
     artifact_store_s3_session_token: Optional[str] = None
     artifact_store_s3_force_path_style: bool = False
     artifact_store_s3_use_ssl: bool = True
+    # Where the S3 transport gets credentials: "default" is the static keys
+    # above, else boto3's chain (profile, instance role); "seat_lease" asks
+    # the API's seat-credentials endpoint with the seat's vault lease (a
+    # Firecracker seat's wake sets it when the platform names a seat role).
+    artifact_store_s3_credential_source: Literal["default", "seat_lease"] = "default"
+    # The IAM role the API assumes for a seat's tenant-scoped artifact
+    # credentials. Unset: seats use the artifact store settings in their own
+    # environment, and the seat-credentials endpoint answers 404.
+    seat_artifact_role_arn: Optional[str] = None
+    # Lifetime of those credentials (900..3600 s; a role chained from an
+    # instance role is capped at one hour).
+    seat_artifact_credential_seconds: int = Field(default=3600, ge=900, le=3600)
+    # The platform's boot-signing key in AWS KMS (an alias or ARN), and the
+    # identity that may only sign with it. A bundle disk the platform
+    # publishes to the runtime bucket is signed with it; hosts boot nothing
+    # from the bucket without a valid signature. The deployer gives these to
+    # the platform workers only.
+    boot_signing_key_id: Optional[str] = None
+    boot_signing_region: Optional[str] = None
+    boot_signing_aws_access_key_id: Optional[str] = None
+    boot_signing_aws_secret_access_key: Optional[str] = None
 
     # Conversation analysis. The skip/lightweight/full router is always local;
     # these two are an opt-in cheap pin for the LLM dimensions. Unset (None)
@@ -500,29 +500,22 @@ class Config(BaseSettings):
     analysis_provider: Optional[str] = None
     turn_gate_skip_simple: bool = Field(
         default=True,
-        validation_alias=AliasChoices(
-            "MOTET_TURN_GATE_SKIP_SIMPLE",
-            "MOTET_INTENT_SKIP_REASONING_FOR_SIMPLE",
-            "turn_gate_skip_simple",
-            "intent_skip_reasoning_for_simple",
-        ),
         description="When true, greetings and acknowledgements skip the tool loop.",
     )
 
     bundle_thread_pool: int = 0  # 0 = match advertised worker concurrency (--max-async-tasks)
     loop_watchdog_threshold_ms: int = 400
+    # A diagnostic for a measured run, off otherwise: record every wait the blocking Valkey client makes on the
+    # worker's loop, by the line of Motet's code that made it (``workers.loop_blocking``, ``loop_blocking_valkey``).
+    loop_blocking_trace: bool = False
 
     memory_collections_enabled: bool = False
-    memory_insights_enabled: bool = False
-    memory_event_learning_enabled: bool = False
 
-    conversation_context_window: int = 10
-
-    input_processing_enabled: bool = False
-    conversation_collection_name: str = "default"
-
-    # Security & privacy
-    pii_allowlist: Optional[str] = None  # comma-separated substrings to preserve
+    # Provider SDK clients (AsyncOpenAI, AsyncAnthropic): a request waits this long for the
+    # provider and the SDK retries a retryable failure this many times. The SDK defaults
+    # (600 s, 2 retries) outlast model_stream's own timeout, so they are set here.
+    model_request_timeout_seconds: float = 120.0
+    model_sdk_max_retries: int = 2
 
     # Circuit breaker settings
     breaker_tool_failure_threshold: int = 5
@@ -531,35 +524,14 @@ class Config(BaseSettings):
     breaker_model_reset_timeout_seconds: float = 60.0
 
     # Redis command serialization settings
-    redis_command_size_threshold_bytes: int = 0  # 0 = always use Redis, >0 = size threshold
-    redis_command_complex_object_threshold: int = 5000  # Character threshold for complex object detection
+    redis_command_size_threshold_bytes: int = 0  # command data stored apart from its message: 0 = always, >0 = past this size
+    redis_command_complex_object_threshold: int = 5000  # command data with objects past this many characters is stored apart
 
-    # Scheduler / Events
-    scheduler_max_concurrent_tasks: int = 10
+    # Events
     events_enabled: bool = True
 
-    # Startup validation
-    validate_on_startup: bool = False
-    startup_strict: bool = False
-
-    # Hosting / deployment (used by install scripts, not core app)
-    letsencrypt_email: Optional[str] = None
-    imf_hosted_zone_id: Optional[str] = None
+    # Hosting / deployment
     domain_base: Optional[str] = None  # Base domain (e.g., ai.motet.dev) for URLs/cookies
-
-    # Vault
-    vault_salt: Optional[str] = None  # hex-encoded salt for PBKDF2; generated per-deployment if unset
-
-    # Local worker — WireGuard tunnel (ADR-0095)
-    # Production: set MOTET_WIREGUARD_SERVER_PUBLIC_KEY and _ENDPOINT directly.
-    # Local dev: leave unset; devices.py reads the auto-generated key from the
-    # mounted wireguard_config volume via wireguard_server_publickey_file.
-    wireguard_server_public_key: Optional[str] = None
-    wireguard_server_endpoint: Optional[str] = None
-    wireguard_peer_subnet: str = "10.0.100.0/24"
-    wireguard_allowed_ips: str = "10.0.0.0/16"
-    wireguard_server_publickey_file: Optional[str] = None
-    wireguard_valkey_url: Optional[str] = None  # tunnel-reachable Valkey URL returned to local workers
 
     # Pydantic v2 settings configuration
     # extra="ignore" so env vars not on this model (e.g. github_token, MCP) do not break Config()
@@ -571,7 +543,58 @@ class Config(BaseSettings):
         populate_by_name=True,
     )
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        held = _shared
+        if held is not None and held[2] is self:
+            raise AttributeError(
+                f"the shared settings are read-only (assigning {name!r}): take own_config() for a copy to change"
+            )
+        super().__setattr__(name, value)
 
-__all__ = ["Config"]
+
+ENV_PREFIX = "MOTET_"
+
+# (the settings class, what it was built from, the instance): the process's shared settings.
+_shared: Optional[Tuple[Any, Any, Any]] = None
+
+
+def _settings_source() -> Tuple[Any, ...]:
+    """What a build of the settings reads: the working directory (its ``.env``) and the ``MOTET_`` variables."""
+    raw = getattr(os.environ, "_data", None)
+    if isinstance(raw, dict):
+        # The mapping behind os.environ, undecoded: a tenth of the cost of decoding every variable.
+        prefix: Any = ENV_PREFIX.encode() if raw and isinstance(next(iter(raw)), bytes) else ENV_PREFIX
+        variables = tuple(item for item in raw.items() if item[0].startswith(prefix))
+    else:
+        variables = tuple(item for item in os.environ.items() if item[0].startswith(ENV_PREFIX))
+    return os.getcwd(), variables
+
+
+def get_config() -> Config:
+    """The process's settings, to read.
+
+    Built once, and again only when the settings class, the working
+    directory or a ``MOTET_`` environment variable has changed since. The
+    result is shared and read-only: assigning to it raises. To change
+    settings take ``own_config()``.
+    """
+    global _shared
+    settings_class = Config
+    source = _settings_source()
+    held = _shared
+    if held is not None and held[0] is settings_class and held[1] == source:
+        return held[2]  # type: ignore[no-any-return]
+    instance = settings_class()
+    _shared = (settings_class, source, instance)
+    return instance
+
+
+def own_config() -> Config:
+    """A private copy of the process's settings, for code that changes them or keeps them as its own."""
+    shared = get_config()
+    return shared.model_copy() if isinstance(shared, BaseSettings) else shared
+
+
+__all__ = ["Config", "ENV_PREFIX", "get_config", "own_config"]
 
 

@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-12
 
 Description:
     OpenAI-compatible Responses API adapter for Meta Model API (Muse Spark).
     Subclasses ``OpenAIResponsesAdapter`` and applies Meta-specific policy:
 
-    - Credentials: ``meta_api_key`` / ``MODEL_API_KEY`` → ``api_key``, default
+    - Credentials: ``meta_api_key`` (``MOTET_META_API_KEY``) → ``api_key``, default
       base URL ``https://api.meta.ai/v1``.
     - Always sends ``reasoning.effort`` (Muse Spark rejects ``none`` with HTTP
       400). Thinking-off requests use ``minimal``; thinking-on maps the
@@ -37,8 +37,7 @@ Usage:
     resp = adapter.complete(LLMRequest(messages=[...], tools=[...]))
 
 Notes:
-    - Env override: META_API_BASE (wired in model.py); config key meta_api_key /
-      MOTET_META_API_KEY / MODEL_API_KEY / META_API_KEY; vault key "meta".
+    - Config key meta_api_key / MOTET_META_API_KEY; vault key "meta".
     - Prefer ModelSpec.base_url when set via _normalize_adapter_credentials.
     - Native search and Motet function tools are sent on the same Responses
       ``tools`` list. Citations come from output annotations plus search items.

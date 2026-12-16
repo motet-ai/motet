@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-10-21
 
 Description:
     Base memory store and cache mixin for the Motet distributed framework.
@@ -27,14 +27,6 @@ Usage:
             # Implementation
             pass
 
-        def clear_by_type(self, type_name: str) -> int:
-            # Implementation
-            pass
-
-        def clear_by_tag(self, tag: str) -> int:
-            # Implementation
-            pass
-
         def delete(self, item_id: str) -> bool:
             # Implementation
             pass
@@ -47,6 +39,9 @@ Notes:
     - Supports distributed memory coordination
     - Integrates with memory types and item definitions
     - Includes comprehensive observability and logging
+    - ``VectorStoreBase.query`` takes ``fact_state`` (current facts only)
+      and ``with_project_facts`` (the principal's rows or the project's
+      facts); ``refresh_fact_fields`` rewrites a fact row's fact fields
 """
 
 from __future__ import annotations
@@ -65,12 +60,6 @@ class BaseStore(ABC):
     def clear_all(self) -> int: ...
 
     @abstractmethod
-    def clear_by_type(self, type_name: str) -> int: ...
-
-    @abstractmethod
-    def clear_by_tag(self, tag: str) -> int: ...
-
-    @abstractmethod
     def delete(self, item_id: str) -> bool: ...
 
 
@@ -80,10 +69,6 @@ class CacheMixin:
         self._result_cache_enabled = enable_result_cache
         self._embed_cache: Dict[str, List[float]] = {}
         self._query_cache: Dict[tuple, List[MemoryItem]] = {}
-
-    def _embed_text(self, text: str) -> List[float]:
-        emb = self._embedder.encode([text], convert_to_numpy=True).tolist()[0]  # type: ignore[attr-defined]
-        return emb
 
 
 class VectorStoreBase(BaseStore, ABC):
@@ -95,52 +80,23 @@ class VectorStoreBase(BaseStore, ABC):
         self,
         text: str,
         top_k: int = 3,
-        tags: List[str] | None = None,
         *,
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         agent_id: Optional[str] = None,
+        fact_state: Optional[str] = None,
+        with_project_facts: bool = False,
     ) -> List[MemoryItem]: ...
 
     @abstractmethod
-    def list_by_tag(
+    def refresh_fact_fields(
         self,
-        tag: str,
-        limit: int = 10,
+        items: List[MemoryItem],
         *,
         tenant_id: Optional[str] = None,
-        principal_id: Optional[str] = None,
-        conversation_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> List[MemoryItem]: ...
-
-    @abstractmethod
-    def delete_by_tag(
-        self,
-        tag: str,
-        *,
-        tenant_id: Optional[str] = None,
-        principal_id: Optional[str] = None,
-        conversation_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> int: ...
-
-    @abstractmethod
-    def update_tags(
-        self,
-        ids: List[str],
-        tags: List[str],
-        op: str,
-        *,
-        tenant_id: Optional[str] = None,
-        principal_id: Optional[str] = None,
-        conversation_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
-        agent_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> int: ...
 
     @abstractmethod
@@ -151,7 +107,7 @@ class VectorStoreBase(BaseStore, ABC):
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         agent_id: Optional[str] = None,
     ) -> int: ...
 

@@ -5,12 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-07
 
 Description:
     Built-in tool that lists configured agents visible to the current runtime
     context. Uses the worker-local agent registry state (core + loaded bundles)
-    and supports optional filtering by role, bundle, and name.
+    and supports optional filtering by bundle and name. Visibility uses the
+    caller's roles as the platform recorded them for the turn (tool execution
+    context and the API principal), scoped to its tenant; the model cannot
+    name roles.
 
 Dependencies:
     - pydantic: Parameter validation
@@ -20,11 +23,14 @@ Dependencies:
 
 Usage:
     from motet.core.tools.builtin.agents_list import run
-    result = run({"role": "admin", "bundle_id": "core"})
+    result = run({"bundle_id": "core"})
 
 Notes:
     - Reads from worker-local registry state populated by bundle reload/startup.
     - Intended for discovery/planning prompts that need available agent IDs.
+    - A page stops before its records would pass the observation clip
+      (motet.core.tools.windowing.budget_page), so it arrives whole;
+      next_offset is None only at the end of the list.
 """
 
 from __future__ import annotations
@@ -40,11 +46,6 @@ from ..registry import ToolRegistry, get_runtime_stack, get_tool_execution_conte
 class AgentsListParams(BaseModel):
     """Parameters for listing visible agent configurations."""
 
-    role: Optional[str] = Field(default=None, description="Optional role filter merged into principal roles.")
-    principal_roles: Optional[List[str]] = Field(
-        default=None,
-        description="Optional explicit roles used for visibility filtering.",
-    )
     bundle_id: Optional[str] = Field(
         default=None,
         description="Optional bundle namespace filter (e.g. 'core' or 'agent-configured').",
@@ -54,17 +55,13 @@ class AgentsListParams(BaseModel):
         description="Case-insensitive substring filter over qualified_id/display_name/description.",
     )
     limit: Optional[int] = Field(default=100, ge=1, le=500, description="Maximum number of agents to return.")
-    offset: int = Field(default=0, ge=0, description="Number of agents to skip.")
+    offset: int = Field(default=0, ge=0,
+                        description="Number of agents to skip; pass the previous result's next_offset to page.")
 
 
-def _resolve_principal_roles(parsed: AgentsListParams) -> List[str]:
-    """Resolve roles from params, MotetContext, and API principal on the stack."""
+def _resolve_principal_roles() -> List[str]:
+    """The caller's roles as the platform recorded them: tool execution context and the API principal."""
     roles: List[str] = []
-    if parsed.principal_roles:
-        roles.extend([r for r in parsed.principal_roles if r])
-    if parsed.role:
-        roles.append(parsed.role)
-
     ctx = get_tool_execution_context()
     ctx_role = ctx.get("role")
     if isinstance(ctx_role, str) and ctx_role:
@@ -92,8 +89,14 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     try:
         from ...agents.discovery import list_visible_agents
 
-        roles = _resolve_principal_roles(parsed)
-        agents = list_visible_agents(principal_roles=roles)
+        from ...workers.invoker_context import resolve_current_identity
+
+        roles = _resolve_principal_roles()
+        try:
+            tenant_id: Optional[str] = resolve_current_identity().tenant_id
+        except ValueError:
+            tenant_id = None
+        agents = list_visible_agents(principal_roles=roles, tenant_id=tenant_id)
 
         bundle_filter = (parsed.bundle_id or "").strip()
         if bundle_filter:
@@ -112,10 +115,10 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
                 or q in str(a.get("description", "")).lower()
             ]
 
+        from ..windowing import budget_page
+
         total = len(agents)
-        start = parsed.offset
-        end = start + parsed.limit if parsed.limit else None
-        paged = agents[start:end] if end is not None else agents[start:]
+        paged, next_offset = budget_page(agents, offset=parsed.offset, limit=parsed.limit or None)
 
         return ok(
             {
@@ -123,6 +126,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
                 "agents": paged,
                 "limit": parsed.limit,
                 "offset": parsed.offset,
+                "next_offset": next_offset,
                 "roles_used": roles,
             }
         )
@@ -136,7 +140,11 @@ def register(registry: ToolRegistry) -> None:
         name="core.agents_list",
         description=(
             "List configured agents available on this worker (core + deployed bundles). "
-            "Useful for discovering agent IDs and selecting which agent to run."
+            "Use to find an agent's ID and description, for example before scheduling "
+            "a turn for it. Returns one page of agents with total and next_offset; call "
+            "again with offset=next_offset until it is null. "
+            "Do not use it to pick a teammate for core.handoff: only the agents in "
+            "your own handoffs list can take a handoff."
         ),
         func=run,
         tool_schema=AgentsListParams,
@@ -145,6 +153,7 @@ def register(registry: ToolRegistry) -> None:
         default_timeout_seconds=3.0,
         suggested_max_calls=2,
         cost_class="low",
+        presentation={"activity": "Listing agents"},
     )
 
 

@@ -12,7 +12,7 @@ import pytest
 import asyncio
 import json
 import time
-from typing import Dict, Any, List
+from typing import Dict, Any
 import httpx
 import websockets
 
@@ -142,23 +142,9 @@ class TestUIScenarios:
         assert response.status_code == scenario["expected_status"], f"Got {response.status_code}: {response.text[:200]}"
         data = response.json()
         
-        # API returns list; if we got an error dict, skip
         if isinstance(data, dict) and "detail" in data:
             pytest.skip(f"Memories endpoint error: {data.get('detail', '')}")
-        assert isinstance(data, list), "Memory endpoint should return list"
-        
-        # Test memory search
-        search_payload = {
-            "tags": ["conversation"],
-            "limit": 5
-        }
-        
-        response = await test_client.post("/api/v1/memories/find", json=search_payload)
-        if response.status_code in (400, 404, 500):
-            pytest.skip("Memory find requires full stack (MemoryManager)")
-        assert response.status_code == 200, f"Find returned {response.status_code}"
-        search_data = response.json()
-        assert "items" in search_data or "memories" in search_data, "Memory search should return items or memories"
+        assert isinstance(data.get("facts"), list), "The facts route returns the person's facts"
     
     @pytest.mark.asyncio
     async def test_websocket_chat_interface(self, distributed_stack):
@@ -168,10 +154,7 @@ class TestUIScenarios:
         try:
             async with websockets.connect(ws_url) as websocket:
                 # Send chat message
-                message = {
-                    "messages": [{"role": "user", "content": "WebSocket UI test"}],
-                    "stream": True
-                }
+                message = {"messages": [{"role": "user", "content": "WebSocket UI test"}]}
                 
                 await websocket.send(json.dumps(message))
                 
@@ -196,11 +179,10 @@ class TestUIScenarios:
                 # Verify WebSocket communication worked
                 assert len(responses) > 0, "No WebSocket responses received"
                 
-                # Check for expected response types
-                events = [r.get("event") for r in responses if "event" in r]
-                tokens = [r.get("token") for r in responses if "token" in r]
-                
-                assert len(events) > 0 or len(tokens) > 0, "No meaningful WebSocket data received"
+                # Every message is one SSE frame as {"event", "data"}
+                events = [r.get("event") for r in responses]
+                assert all(isinstance(r.get("data"), dict) for r in responses), responses
+                assert events, "No meaningful WebSocket data received"
                 
         except Exception as e:
             pytest.skip(f"WebSocket test skipped: {e}")
@@ -261,8 +243,8 @@ class TestUIScenarios:
             
             # 2. Tool usage (canonical name per ADR-0071)
             response = await test_client.post("/api/v1/tools/execute", json={
-                "name": "core.note",
-                "params": {"text": f"Note from {user_id}"}
+                "name": "core.current_time",
+                "params": {}
             })
             if response.status_code == 404:
                 session_result["actions"].append("tool_skip")
@@ -271,7 +253,7 @@ class TestUIScenarios:
                 session_result["actions"].append("tool")
             
             # 3. Memory check
-            response = await test_client.get("/api/v1/memories?limit=3")
+            response = await test_client.get("/api/v1/memories/facts")
             if response.status_code == 401:
                 session_result["actions"].append("memory_skip")
             else:
@@ -310,7 +292,7 @@ class TestUIScenarios:
                 "messages": [{"role": "user", "content": "Quick test"}],
                 "stream": False
             }),
-            ("memory_list", "GET", "/api/v1/memories?limit=5", None),
+            ("memory_list", "GET", "/api/v1/memories/facts", None),
             ("tool_list", "GET", "/api/v1/tools", None)
         ]
         
@@ -427,7 +409,7 @@ class TestUIPerformanceScenarios:
         success_rate = successful_requests / total_requests
         throughput = total_requests / total_time
         
-        print(f"\nLoad Test Results:")
+        print("\nLoad Test Results:")
         print(f"  Total Requests: {total_requests}")
         print(f"  Successful: {successful_requests}")
         print(f"  Success Rate: {success_rate:.2%}")

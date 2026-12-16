@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-21
 
 Description:
     Pydantic request and response models for the text embedding server.
@@ -28,7 +28,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -40,6 +40,10 @@ class TextEmbedRequest(BaseModel):
     model: Optional[str] = Field(
         default=None,
         description="Optional embedding model identifier. Defaults to the server text model.",
+    )
+    kind: Literal["query", "document"] = Field(
+        default="document",
+        description="Embed as a query (a question) or as a document (stored text); the model's own prompt for each applies.",
     )
 
 
@@ -58,6 +62,10 @@ class TextBatchEmbedRequest(BaseModel):
     model: Optional[str] = Field(
         default=None,
         description="Optional embedding model identifier. Defaults to the server text model.",
+    )
+    kind: Literal["query", "document"] = Field(
+        default="document",
+        description="Embed all as queries or all as documents; the model's own prompt for each applies.",
     )
 
 

@@ -1,0 +1,17 @@
+format_version: "1"
+type: tools
+namespace: "background-thinker"
+name: "background-thinker-tools"
+version: "0.1.1"
+description: "The commands and tools of the background-thinker bundle."
+# Its code reaches the agents and workflows of the background-thinker bundle.
+depends_on:
+  - background-thinker
+load_order:
+  - commands
+  - tools
+  - workflows
+# What the code may reach through MotetContext (nothing it does not name).
+permissions:
+  models: infer
+  schedules: manage

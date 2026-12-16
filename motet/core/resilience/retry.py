@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-28
 
 Description:
     Retry logic implementation for the Motet distributed framework.
@@ -17,10 +17,10 @@ Dependencies:
     - Callable operations
 
 Usage:
-    from motet.core.resilience.retry import retry_with_backoff
-    
-    # Retry with backoff
-    result = await retry_with_backoff(operation, max_attempts=3)
+    from motet.core.resilience.retry import retry
+
+    # Retry a sync callable with exponential backoff between attempts
+    result = retry(operation, max_attempts=3)
 
 Notes:
     - Supports exponential backoff with jitter
@@ -32,7 +32,7 @@ Notes:
 from __future__ import annotations
 
 import random
-from typing import Any, Callable, TypeVar
+from typing import Callable, TypeVar
 
 
 T = TypeVar("T")
@@ -60,10 +60,3 @@ def retry(fn: Callable[[], T], *, max_attempts: int = 3, should_retry: Callable[
                 raise
             # Pool-aware cooperative yielding between attempts
             _worker_sleep(exponential_backoff(attempt))
-
-
-def retry_sync(fn: Callable[[], T], *, max_attempts: int = 3, should_retry: Callable[[Exception], bool] | None = None) -> T:
-    """Sync version of retry_async for backward compatibility"""
-    return retry(fn, max_attempts=max_attempts, should_retry=should_retry)
-
-

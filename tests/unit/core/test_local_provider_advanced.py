@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-13
+Last Modified: 2026-10-11
 
 Description:
     Unit tests for the local provider's canonical-protocol parity work (ADR-0064 /
@@ -942,7 +942,7 @@ class _StubClient:
         self.last_kwargs: Dict[str, Any] = {}
         self.last_max_tokens: int | None = None
 
-    def infer_sync(self, *, model_id: str, messages: List[Dict[str, Any]], temperature: float, max_tokens: int, **kwargs: Any) -> Dict[str, Any]:
+    def infer(self, *, model_id: str, messages: List[Dict[str, Any]], temperature: float, max_tokens: int, **kwargs: Any) -> Dict[str, Any]:
         self.last_kwargs = kwargs
         self.last_max_tokens = max_tokens
         return self._result
@@ -1601,23 +1601,6 @@ def test_message_to_text_tool_role_content_unchanged() -> None:
     # A tool-result turn must pass through verbatim (no synthesis on non-assistant roles).
     msg = Message(role="tool", content="Top story: ...", tool_call_id="c1", name="core.http_get_browser")
     assert _message_to_text(msg) == "Top story: ..."
-
-
-@pytest.mark.parametrize(
-    "tool_call,expected",
-    [
-        ({"tool_name": "t", "arguments": {"a": 1}}, {"name": "t", "arguments": {"a": 1}}),
-        ({"name": "t", "arguments": {"a": 1}}, {"name": "t", "arguments": {"a": 1}}),
-        ({"function": {"name": "t", "arguments": '{"a": 1}'}}, {"name": "t", "arguments": {"a": 1}}),
-        ({"tool_name": "t", "arguments_json": '{"a": 1}'}, {"name": "t", "arguments": {"a": 1}}),
-        ({"tool_name": "t"}, {"name": "t", "arguments": {}}),
-        ({"arguments": {"a": 1}}, None),  # no name -> dropped
-    ],
-)
-def test_tool_call_name_and_args_shapes(tool_call: Dict[str, Any], expected: Any) -> None:
-    from motet.core.models.adapters.providers.local import _tool_call_name_and_args
-
-    assert _tool_call_name_and_args(tool_call) == expected
 
 
 # --------------------------------------------------------------------------- #

@@ -14,6 +14,7 @@ from motet.core.models.adapters.providers.xai_responses import (
 from motet.core.models.registry import get_model_spec
 from motet.core.models.specs import CAP_TOOL_USE, CAP_VISION
 from motet.core.commands.builtin.model import _normalize_adapter_credentials
+from motet.core.models.provider_keys import KeySource, ResolvedProviderKey
 from motet.core.types import LLMRequest, Message, RequestContext
 
 
@@ -36,14 +37,14 @@ def test_normalize_xai_credentials_defaults_base_url() -> None:
     assert creds["base_url"] == DEFAULT_XAI_BASE_URL
 
 
-def test_normalize_credentials_xai_env_base_url(monkeypatch) -> None:
+def test_a_host_variable_never_redirects_the_xai_platform_key(monkeypatch) -> None:
     monkeypatch.setenv("XAI_API_BASE", "https://example.x.ai/v1")
     out = _normalize_adapter_credentials(
         provider="xai",
-        credentials={"xai_api_key": "k"},
+        key=ResolvedProviderKey(provider="xai", key_source=KeySource.PLATFORM, api_key="k"),
         spec=None,
     )
-    assert out["base_url"] == "https://example.x.ai/v1"
+    assert out.get("base_url") != "https://example.x.ai/v1"
     assert out["api_key"] == "k"
 
 
@@ -87,7 +88,8 @@ def test_kimi_k27_code_model_spec() -> None:
     spec = get_model_spec("moonshot", "kimi-k2.7-code")
     assert spec is not None
     assert CAP_TOOL_USE in spec.capabilities
-    assert CAP_VISION not in spec.capabilities
+    # The live Kimi catalog lists vision for K2.7 Code.
+    assert CAP_VISION in spec.capabilities
     assert spec.pricing is not None
     assert spec.pricing.input_per_1k == Decimal("0.00095")
     assert spec.pricing.output_per_1k == Decimal("0.004")

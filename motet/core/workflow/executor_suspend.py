@@ -5,15 +5,23 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-06
+Last Modified: 2026-12-11
 
 Description:
     Enter-pause path for WorkflowExecutor (issue #149 / #189): classify level
     suspends, build/persist WorkflowCheckpoint records, honor operator
     pause/cancel signals, and pause for nested-child or OAuth outcomes.
 
+    A step whose tool the organization's tool policy says needs approval
+    (and that is not approved for this task already) pauses with the
+    level's confirmation steps. A confirmation pause opens an approval
+    request (``motet.core.oversight.approvals``, ``waits: workflow``): the
+    organization's approvers decide it, and for a step the author marked
+    ``requires_confirmation`` the person running the workflow may too.
+
 Dependencies:
     - motet.core.workflow.checkpoint: store / suspend models
+    - motet.core.oversight: the tool policy and approval requests
     - copy / uuid: snapshot and interaction id generation
 
 Usage:
@@ -29,7 +37,7 @@ Notes:
 from __future__ import annotations
 
 import copy
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from .utils import substitute_parameters
@@ -50,26 +58,58 @@ class WorkflowSuspendMixin:
     @staticmethod
     def _step_tool_name(step) -> str:
         data = step.command_data or {}
-        return str(
-            data.get("tool_name")
-            or (step.parameters or {}).get("tool_name")
-            or step.name
-            or step.step_id
-        )
+        return str(data.get("tool_name") or step.name or step.step_id)
+
+    @staticmethod
+    def _step_prompt(step, context: Dict[str, Any]) -> str:
+        """A question step's prompt, with the run's values put into its placeholders."""
+        prompt = step.elicitation_prompt or (step.command_data or {}).get("prompt") or step.name
+        return str(substitute_parameters({"prompt": prompt}, context)["prompt"])
 
     @staticmethod
     def _step_tool_parameters(step, context: Dict[str, Any]) -> Dict[str, Any]:
         data = substitute_parameters(copy.deepcopy(step.command_data or {}), context)
         params = data.get("parameters")
-        if isinstance(params, dict):
-            return params
-        # Legacy: command_data may itself be the parameters map.
-        if "tool_name" in data:
-            return {k: v for k, v in data.items() if k != "tool_name"}
-        return dict(data) if isinstance(data, dict) else {}
+        return params if isinstance(params, dict) else {}
+
+    @staticmethod
+    def _gate(motet: Any, calls: List[Dict[str, Any]], *, check_approved: bool) -> Any:
+        """``call_gate.gate_calls`` for the run's person and agent (a sub-agent's run is held to its parent's rules);
+        in a schedule's fire a tool that asks the person does not wait (it is refused where it runs)."""
+        from motet.core.distributed.task_control import fire_of
+        from motet.core.oversight.approvals import approved_for_task
+        from motet.core.oversight.call_gate import CallContext, gate_calls
+        from motet.core.oversight.tool_policy import policy_agent_id
+
+        agent_id = policy_agent_id(motet)
+        tenant_id, task_id = getattr(motet, "tenant_id", None), getattr(motet, "task_id", None)
+        ctx = CallContext(tenant_id=tenant_id, principal_id=getattr(motet, "principal_id", None),
+                          conversation_id=getattr(motet, "conversation_id", None),
+                          project_id=getattr(motet, "project_id", None), agent_id=agent_id,
+                          person_can_wait=fire_of(motet) is None)
+        return gate_calls(calls, ctx, approved=lambda tool, params: check_approved and approved_for_task(
+            tenant_id, task_id, tool, params))
+
+    def _policy_gate(self, workflow, level: List[str], motet: Any) -> Any:
+        """The level's tool steps that wait for a decision (the tool policy's approval, or a call its tool's policy
+        holds, such as a command on the person's device), not yet approved here: a ``call_gate.Gated`` by step id."""
+        from motet.core.oversight.call_gate import Gated
+
+        if motet is None:
+            return Gated()
+        calls = []
+        for sid in level:
+            step = workflow.steps[sid]
+            if getattr(step, "step_type", "command") == "elicitation" or getattr(step, "ownership", "motet") == "handback":
+                continue
+            if not str(getattr(step, "command_type", "") or "").endswith("tool_execution"):
+                continue
+            calls.append({"tool_call_id": sid, "tool_name": self._step_tool_name(step),
+                          "parameters": self._step_tool_parameters(step, workflow.context)})
+        return self._gate(motet, calls, check_approved=True) if calls else Gated()
 
     def _classify_level_suspend(
-        self, workflow, level: List[str]
+        self, workflow, level: List[str], gated: AbstractSet[str] = frozenset()
     ) -> Tuple[List[str], Optional[str]]:
         """
         Return (suspend_step_ids, suspend_reason) for a topological level.
@@ -88,7 +128,7 @@ class WorkflowSuspendMixin:
                 elicitation.append(sid)
             elif getattr(step, "ownership", "motet") == "handback":
                 handback.append(sid)
-            elif getattr(step, "requires_confirmation", False):
+            elif getattr(step, "requires_confirmation", False) or sid in gated:
                 confirmation.append(sid)
         if handback:
             return handback + elicitation + confirmation, WorkflowSuspendReason.HANDBACK_TOOLS.value
@@ -103,6 +143,7 @@ class WorkflowSuspendMixin:
         workflow,
         suspend_step_ids: List[str],
         suspend_reason: str,
+        gated: AbstractSet[str] = frozenset(),
     ) -> List[Any]:
         from .checkpoint import PendingInteraction, WorkflowSuspendReason
 
@@ -119,9 +160,7 @@ class WorkflowSuspendMixin:
                         step_id=sid,
                         interaction_schema=step.elicitation_schema
                         or (step.command_data or {}).get("schema"),
-                        prompt=step.elicitation_prompt
-                        or (step.command_data or {}).get("prompt")
-                        or step.name,
+                        prompt=self._step_prompt(step, workflow.context),
                     )
                 )
             elif getattr(step, "ownership", "motet") == "handback":
@@ -134,7 +173,7 @@ class WorkflowSuspendMixin:
                         parameters=self._step_tool_parameters(step, workflow.context),
                     )
                 )
-            elif getattr(step, "requires_confirmation", False):
+            elif getattr(step, "requires_confirmation", False) or sid in gated:
                 pending.append(
                     PendingInteraction(
                         interaction_id=f"confirm-{uuid4().hex}",
@@ -184,7 +223,7 @@ class WorkflowSuspendMixin:
 
         fields: Dict[str, Any] = dict(
             workflow_run_id=workflow_run_id,
-            motet_id=getattr(motet, "motet_id", None) or "default",
+            project_id=getattr(motet, "project_id", None) or "default",
             tenant_id=getattr(motet, "tenant_id", None),
             principal_id=getattr(motet, "principal_id", None),
             task_id=getattr(motet, "task_id", None),
@@ -204,6 +243,9 @@ class WorkflowSuspendMixin:
             ],
             execution_order=list(workflow.execution_order or []),
             completed_step_ids=list(completed_step_ids),
+            start_step_ids=(
+                list(workflow.start_step_ids) if workflow.start_step_ids is not None else None
+            ),
             pending_step_ids=list(pending_step_ids),
             context=copy.deepcopy(workflow.context),
             step_results=copy.deepcopy(step_results),
@@ -281,10 +323,10 @@ class WorkflowSuspendMixin:
         )
 
         tenant_id = getattr(motet, "tenant_id", None)
-        motet_id = getattr(motet, "motet_id", None) or "default"
+        project_id = getattr(motet, "project_id", None) or "default"
         signal = peek_workflow_run_control(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             workflow_run_id=workflow_run_id,
         )
         if not signal:
@@ -293,7 +335,7 @@ class WorkflowSuspendMixin:
         action = str(signal.get("action") or "").strip().lower()
         clear_workflow_run_control(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             workflow_run_id=workflow_run_id,
         )
 
@@ -367,6 +409,7 @@ class WorkflowSuspendMixin:
         child_workflow_run_id: Optional[str] = None,
         blocked_step_id: Optional[str] = None,
         parent_workflow_run_id: Optional[str] = None,
+        gate: Any = None,
     ) -> Dict[str, Any]:
         from . import WorkflowStatus
         from .checkpoint import (
@@ -394,6 +437,10 @@ class WorkflowSuspendMixin:
             parent_workflow_run_id=parent_workflow_run_id,
         )
         store_workflow_checkpoint(checkpoint)
+        approval = None
+        if reason == WorkflowSuspendReason.CONFIRMATION and pending_interactions:
+            approval = self._request_step_approval(workflow, motet, checkpoint.workflow_run_id, pending_interactions,
+                                                   gate=gate)
         self.logger.info(
             "workflow_suspended",
             workflow_id=workflow.workflow_id,
@@ -419,12 +466,42 @@ class WorkflowSuspendMixin:
             "pending_step_ids": list(pending_step_ids),
             "resume_epoch": checkpoint.resume_epoch,
         }
+        if approval is not None:
+            envelope["approval"] = approval
         if child_workflow_run_id:
             envelope["child_workflow_run_id"] = child_workflow_run_id
             envelope["blocked_step_id"] = blocked_step_id
             # Bubble leaf pending tools for agent/facade when parent waits on child.
             envelope["leaf_workflow_run_id"] = child_workflow_run_id
         return envelope
+
+    def _request_step_approval(self, workflow, motet: Any, workflow_run_id: str,
+                               interactions: List[Any], *, gate: Any = None) -> Dict[str, Any]:
+        """Open the approval request for a confirmation pause; what the frame and the turn show.
+
+        ``gate`` is the level's ``_policy_gate``, by step id, when the level paused itself; a pause that bubbled up
+        from a nested run has none, and its calls are gated here.
+        """
+        from motet.core.oversight.approvals import Waits, approval_frame, request_approval
+        from motet.core.oversight.call_gate import Gated
+        from motet.core.oversight.tool_policy import policy_agent_id
+
+        calls = [{"tool_call_id": i.interaction_id, "tool_name": i.tool_name or "",
+                  "parameters": dict(i.parameters or {})} for i in interactions]
+        by_author = any(getattr(workflow.steps.get(i.step_id), "requires_confirmation", False) for i in interactions)
+        if gate is None:
+            gate = self._gate(motet, calls, check_approved=False)
+        else:
+            by_step = {i.step_id: i.interaction_id for i in interactions}
+            gate = Gated(ids=[by_step[s] for s in gate.ids if s in by_step], person=gate.person,
+                         approvers=gate.approvers,
+                         notes={by_step[s]: note for s, note in gate.notes.items() if s in by_step})
+        deciders = gate.deciders(author_confirms=by_author)
+        approval = request_approval(
+            motet, checkpoint_id=workflow_run_id, calls=calls, gated_ids={c["tool_call_id"] for c in calls},
+            agent_id=policy_agent_id(motet), waits=Waits.WORKFLOW, workflow_run_id=workflow_run_id,
+            deciders=deciders, notes=gate.notes)
+        return approval_frame(approval, gate.notes)
 
     def _unwrap_step_payload(self, result: Any) -> Dict[str, Any]:
         """Unwrap ADR-0029 envelopes to the inner dict payload when present."""
@@ -552,12 +629,16 @@ class WorkflowSuspendMixin:
                 self._merge_step_result(workflow, other_sid, other_result)
                 results[other_sid] = other_result
                 done.add(other_sid)
+            from motet.core.commands.builtin.auth_handler import extract_auth_info
+
             interaction = PendingInteraction(
                 interaction_id=f"oauth-{uuid4().hex}",
                 kind=WorkflowSuspendReason.OAUTH,
                 step_id=sid,
                 tool_name=self._step_tool_name(workflow.steps[sid]),
-                auth_challenge=payload if isinstance(payload, dict) else {"raw": payload},
+                # The step's answer, with every field the thread's card reads filled in the one way
+                # (the state, the entry and its kind, the consumer, the endpoints).
+                auth_challenge={**payload, **extract_auth_info(payload)},
             )
             return self._suspend_workflow(
                 workflow,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-28
 
 Description:
     Bulkhead resilience pattern for the Motet distributed framework.
@@ -47,7 +47,7 @@ from __future__ import annotations
 from typing import Callable, TypeVar, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..workers.concurrency_primitives import WorkerSemaphore
+    pass
 
 
 T = TypeVar("T")

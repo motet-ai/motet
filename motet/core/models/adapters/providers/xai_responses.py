@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-12
 
 Description:
     OpenAI-compatible Responses API adapter for SpaceXAI / xAI Grok models.
@@ -40,8 +40,7 @@ Usage:
     resp = adapter.complete(LLMRequest(messages=[...], tools=[...]))
 
 Notes:
-    - Env override: XAI_API_BASE (wired in model.py); config key xai_api_key /
-      MOTET_XAI_API_KEY / XAI_API_KEY; vault key "xai".
+    - Config key xai_api_key / MOTET_XAI_API_KEY; vault key "xai".
     - Prefer ModelSpec.base_url when set via _normalize_adapter_credentials.
     - Native search and Motet function tools (``core.spawn_agents``, etc.) are
       sent on the same Responses ``tools`` list. Citations come from output

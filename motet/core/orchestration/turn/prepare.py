@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-12-02
 
 Description:
     Prepare-phase helpers for `agent_turn` (GitHub issue #147 factorization).
@@ -37,8 +37,7 @@ Notes:
       agent_turn; this module only shrinks the prepare body.
     - Tool-schema helpers are imported by ``turn/hooks.py`` so hooks can pin
       skill/pending tools without a turn↔hooks cycle.
-    - `_coerce_reasoning_effort` is re-exported via turn/__init__.py / orchestration.py
-      for existing test patch/import points.
+    - ``coerce_reasoning_effort`` is exported from ``motet.core.orchestration.turn``.
 """
 
 from __future__ import annotations
@@ -55,11 +54,13 @@ from motet.core.types import (
     normalize_reasoning_effort,
     tool_schema_name,
 )
+from motet.core.conversations.transcript_replay import without_display_metadata
 from motet.core.models.adapters.tool_call_codec import tool_calls_from_message
 from motet.core.reasoning.react.agent_data import (
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_PROVIDER,
 )
+from motet.log_safety import content_shape
 
 logger = structlog.get_logger(__name__)
 
@@ -97,10 +98,6 @@ def coerce_reasoning_effort(value: Any) -> ReasoningEffort:
     return effort
 
 
-# Compatibility alias — tests and orchestration re-export the underscored name.
-_coerce_reasoning_effort = coerce_reasoning_effort
-
-
 def sanitize_message_attachments(value: Any) -> Optional[List[Dict[str, Any]]]:
     """Coerce message attachments to a list of dicts or None.
 
@@ -117,22 +114,9 @@ def sanitize_message_attachments(value: Any) -> Optional[List[Dict[str, Any]]]:
     logger.warning(
         "agent_turn_dropping_non_list_attachments",
         attachments_type=type(value).__name__,
-        attachments_preview=str(value)[:120],
+        attachments=content_shape(value),
     )
     return None
-
-
-def _metadata_without_display_thinking(metadata: Any) -> Dict[str, Any]:
-    """Copy message metadata without conversation-reload display fields."""
-    if not isinstance(metadata, dict):
-        return {}
-    cleaned = dict(metadata)
-    cleaned.pop("thinking_text", None)
-    cleaned.pop("tool_summaries", None)
-    cleaned.pop("media", None)
-    cleaned.pop("cost_usd", None)
-    cleaned.pop("spawn_children", None)
-    return cleaned
 
 
 def to_turn_messages(raw_messages: List[Any]) -> List[Message]:
@@ -146,7 +130,7 @@ def to_turn_messages(raw_messages: List[Any]) -> List[Message]:
                     content=msg.content,
                     content_parts=getattr(msg, "content_parts", None),
                     name=getattr(msg, "name", None),
-                    metadata=_metadata_without_display_thinking(getattr(msg, "metadata", None)),
+                    metadata=without_display_metadata(getattr(msg, "metadata", None)),
                     tool_calls_canonical=tool_calls_from_message(msg) or None,
                     tool_call_id=getattr(msg, "tool_call_id", None),
                     attachments=getattr(msg, "attachments", None),
@@ -162,7 +146,7 @@ def to_turn_messages(raw_messages: List[Any]) -> List[Message]:
                     content=str(msg.get("content", "")),
                     content_parts=msg.get("content_parts"),
                     name=msg.get("name"),
-                    metadata=_metadata_without_display_thinking(msg.get("metadata")),
+                    metadata=without_display_metadata(msg.get("metadata")),
                     tool_calls_canonical=tool_calls_from_message(msg) or None,
                     tool_call_id=msg.get("tool_call_id"),
                     attachments=sanitize_message_attachments(msg.get("attachments")),
@@ -177,7 +161,7 @@ def to_turn_messages(raw_messages: List[Any]) -> List[Message]:
                 content=getattr(msg, "content", ""),
                 content_parts=getattr(msg, "content_parts", None),
                 name=getattr(msg, "name", None),
-                metadata=_metadata_without_display_thinking(getattr(msg, "metadata", None)),
+                metadata=without_display_metadata(getattr(msg, "metadata", None)),
                 tool_calls_canonical=tool_calls_from_message(msg) or None,
                 tool_call_id=getattr(msg, "tool_call_id", None),
                 attachments=sanitize_message_attachments(getattr(msg, "attachments", None)),
@@ -277,7 +261,6 @@ def ensure_required_tool(metadata_block: Dict[str, Any], tool_name: str) -> Dict
 __all__ = [
     "TurnModelPolicy",
     "coerce_reasoning_effort",
-    "_coerce_reasoning_effort",
     "sanitize_message_attachments",
     "to_turn_messages",
     "resolve_turn_model_policy",

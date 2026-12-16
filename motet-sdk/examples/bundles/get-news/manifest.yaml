@@ -1,7 +1,8 @@
 format_version: "1"
+type: app
+namespace: "get-news"
 name: "get-news"
 version: "0.1.0"
 description: "Example workflow pipeline bundle for browser-assisted news aggregation and digest generation."
-load_order:
-  - commands
-  - workflows
+depends_on:
+  - get-news-tools

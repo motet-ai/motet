@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-10-11
 
 Description:
     Base class for all command data payloads in the Motet distributed framework.
@@ -154,25 +154,6 @@ class BaseCommandData(BaseModel):
     def convert_conversation_history(cls, v):
         """Automatically convert message dicts to Message objects in conversation_history"""
         return _deserialize_messages(v)
-    
-    def get_conversation_context(self) -> str:
-        """Extract conversation context as string for analysis."""
-        if not self.conversation_history:
-            return ""
-        
-        # Convert conversation history to readable string
-        context_parts = []
-        for msg in self.conversation_history[-5:]:  # Last 5 messages
-            if hasattr(msg, 'content'):
-                role = getattr(msg, 'role', 'unknown')
-                content = msg.content[:200]  # Truncate long messages
-                context_parts.append(f"{role}: {content}")
-            elif isinstance(msg, dict):
-                role = msg.get('role', 'unknown')
-                content = str(msg.get('content', ''))[:200]
-                context_parts.append(f"{role}: {content}")
-        
-        return "\n".join(context_parts)
     
     def get_reasoning_context_summary(self) -> Dict[str, Any]:
         """Extract key reasoning context information."""

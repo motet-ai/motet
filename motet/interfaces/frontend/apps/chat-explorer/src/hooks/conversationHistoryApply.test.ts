@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-09-28
  *
  * Description:
  *     Unit tests for the useXChat store-ready and apply gates used when
@@ -17,7 +17,6 @@ import { test } from "node:test";
 import {
   isHistoryStoreReady,
   shouldApplyHistory,
-  isLegacyTruncatedAutoTitle,
   pendingTitlesToFlush,
   shouldClearLiveTurn,
   shouldFetchConversationHistory,
@@ -279,12 +278,6 @@ test("firstUserMessageText: first user body only", () => {
 test("autoTitleFromUserText: collapse whitespace and cap length", () => {
   assert.equal(autoTitleFromUserText("  hello\nworld  "), "hello world");
   assert.equal(autoTitleFromUserText("x".repeat(600)).length, 500);
-});
-
-test("isLegacyTruncatedAutoTitle: 40-char snippet of the first user message", () => {
-  const content = "please navigate and screenshot https://example.com and do more";
-  assert.equal(isLegacyTruncatedAutoTitle(`${content.slice(0, 40)}...`, content), true);
-  assert.equal(isLegacyTruncatedAutoTitle("Renamed chat", content), false);
 });
 
 test("shouldKeepLiveStreamOverHistory: keep live when history has no summaries", () => {

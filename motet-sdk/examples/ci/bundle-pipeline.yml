@@ -1,0 +1,99 @@
+# Motet SDK - A bundle's pipeline: check, test, publish, staging, a gate, production
+#
+# Copyright (c) 2024-2026 Motet Contributors
+# Licensed under the Apache License, Version 2.0.
+#
+# A GitHub Actions workflow for one bundle (BUNDLE_DIR) shipped to two tenants
+# of your Motet platform: staging, then production after a person approves.
+# Copy it to .github/workflows/ and set:
+#
+#   vars.MOTET_API_URL          your platform, e.g. https://motet.example.com
+#   vars.MOTET_PUBLISHER        the tenant your bundles are published from (e.g. acme-build)
+#   vars.MOTET_STAGING_TENANT   e.g. acme-staging
+#   vars.MOTET_PROD_TENANT      e.g. acme-prod
+#   secrets.MOTET_PUBLISH_TOKEN a service account of the publisher with the admin role:
+#                               motet service-account create --name ci --tenant acme-build --roles admin
+#   secrets.MOTET_STAGING_TOKEN / secrets.MOTET_PROD_TOKEN: the same for each tenant that installs
+#   environment "production" with required reviewers: the manual gate
+#
+# What each job proves: verify, that publish will accept the bundle and that its
+# own tests pass in its image (no platform: Docker and the SDK); publish, that
+# the platform accepted it and pinned its image (built, or reused when the
+# dependencies did not change); staging and production install the same version,
+# so the same code and the same image pin, by construction.
+
+name: bundle
+
+on:
+  push:
+    branches: [main]
+
+env:
+  BUNDLE_DIR: bundles/sales
+  BUNDLE: sales
+  MOTET_API_URL: ${{ vars.MOTET_API_URL }}
+  # The platform's hosts are amd64; building for them gives the platform's content key.
+  PLATFORM: linux/amd64
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install "motet-sdk[cli]"
+      # Lint, permissions, the image built as publish builds it, describe inside it, the content key.
+      - run: motet bundle check --platform "$PLATFORM" --json "$BUNDLE_DIR" | tee check.json
+      # The bundle's own tests inside its image (nobody, read-only, no network).
+      - run: motet bundle test --platform "$PLATFORM" "$BUNDLE_DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: check
+          path: check.json
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install "motet-sdk[cli]"
+      - id: publish
+        env:
+          MOTET_SERVICE_ACCOUNT_TOKEN: ${{ secrets.MOTET_PUBLISH_TOKEN }}
+        run: |
+          motet deploy dir-deploy "$BUNDLE_DIR" \
+            --available-to "${{ vars.MOTET_STAGING_TENANT }}" --available-to "${{ vars.MOTET_PROD_TENANT }}" \
+            --json > publish.json
+          echo "version=$(jq -r .bundle_version publish.json)" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - run: pip install "motet-sdk[cli]"
+      - env:
+          MOTET_SERVICE_ACCOUNT_TOKEN: ${{ secrets.MOTET_STAGING_TOKEN }}
+        run: |
+          motet deploy install "$BUNDLE" --version "${{ needs.publish.outputs.version }}" \
+            --publisher "${{ vars.MOTET_PUBLISHER }}" --tenant-id "${{ vars.MOTET_STAGING_TENANT }}" --json
+
+  production:
+    needs: [publish, staging]
+    runs-on: ubuntu-latest
+    # Required reviewers on this environment hold the job until a person approves.
+    environment: production
+    steps:
+      - run: pip install "motet-sdk[cli]"
+      - env:
+          MOTET_SERVICE_ACCOUNT_TOKEN: ${{ secrets.MOTET_PROD_TOKEN }}
+        run: |
+          motet deploy install "$BUNDLE" --version "${{ needs.publish.outputs.version }}" \
+            --publisher "${{ vars.MOTET_PUBLISHER }}" --tenant-id "${{ vars.MOTET_PROD_TENANT }}" --json

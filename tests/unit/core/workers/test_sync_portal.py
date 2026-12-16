@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-10-11
 
 Description:
     Unit tests for the Taskiq sync-command portal: park BLPOP awaits on the
@@ -22,7 +22,7 @@ Dependencies:
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence
 from unittest.mock import MagicMock
 
 import pytest
@@ -242,24 +242,6 @@ def test_portal_run_many_returns_exceptions() -> None:
     assert isinstance(parts[1], ValueError)
 
 
-def test_run_process_command_opens_portal_when_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from motet.core.workers import command_tasks as ct
-
-    seen: List[bool] = []
-
-    def _sync(data: str) -> Dict[str, Any]:
-        seen.append(has_command_portal())
-        return {"status": "completed", "data": data}
-
-    monkeypatch.setattr(ct, "_process_distributed_command_sync", _sync)
-    result = ct._run_process_command("payload")
-    assert result == {"status": "completed", "data": "payload"}
-    assert seen == [True]
-    assert has_command_portal() is False
-
-
 def test_portal_run_many_single_row_captures_cancelled() -> None:
     def _boom() -> None:
         raise asyncio.CancelledError("stop")
@@ -267,3 +249,21 @@ def test_portal_run_many_single_row_captures_cancelled() -> None:
     parts = portal_run_many(_boom, [()])
     assert len(parts) == 1
     assert isinstance(parts[0], asyncio.CancelledError)
+
+
+def test_bundle_pool_is_rebuilt_when_the_seat_wakes_with_another_slot_count(monkeypatch) -> None:
+    """A warm tenant snapshot holds the pool it was built with; a pool smaller than the slots can deadlock bundle parents."""
+    from motet.core.workers import sync_portal
+
+    monkeypatch.setattr(sync_portal, "_bundle_pool", None)
+    monkeypatch.setattr(sync_portal, "bundle_thread_pool_size", lambda: 8)
+    first = sync_portal.get_bundle_thread_pool()
+    assert first._max_workers == 8
+    assert sync_portal.reset_bundle_thread_pool_if_resized() is False  # same size: kept
+    assert sync_portal.get_bundle_thread_pool() is first
+    monkeypatch.setattr(sync_portal, "bundle_thread_pool_size", lambda: 32)
+    assert sync_portal.reset_bundle_thread_pool_if_resized() is True
+    second = sync_portal.get_bundle_thread_pool()
+    assert second is not first and second._max_workers == 32
+    second.shutdown(wait=False)
+    monkeypatch.setattr(sync_portal, "_bundle_pool", None)

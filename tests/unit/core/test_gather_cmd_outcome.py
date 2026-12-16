@@ -5,11 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-15
 
 Description:
     Unit tests for issue #242: gather/map fan-in via Motet cmd:outcome waits
-    instead of GatherObserver EventBus completion events.
+    instead of GatherObserver EventBus completion events. A child whose
+    worker left routing before delivering it is routed again (redispatch),
+    or reported as an error when it cannot be. A child outcome that is
+    stored but does not decrypt fails the join with ``RecordUnreadable``
+    (one child and several), and an outage fails it as itself; neither
+    waits for a child that already ran. A child's text error keeps its
+    outcome's ``error_type``.
 
 Dependencies:
     - pytest
@@ -28,6 +34,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from motet.core.commands.concurrency import (
     GatherCommand,
@@ -64,6 +72,20 @@ def test_map_error_outcome_to_error_envelope() -> None:
     )
     assert mapped["status"] == "error"
     assert mapped["error"]["message"] == "boom"
+    assert mapped["error"]["type"] == "CommandExecutionError"
+
+
+def test_a_child_error_keeps_the_outcomes_error_type() -> None:
+    """A refused child (or one its worker could not build) reaches the joining caller with its type."""
+    mapped = map_wait_outcome_to_observer_result(
+        command_id="c1",
+        command_type="core.tool_execution",
+        wait_outcome="completed",
+        envelope={"status": "error", "error": "user grant refused: root_mismatch",
+                  "error_type": "UserGrantRefused", "command_id": "c1"},
+    )
+    assert mapped["error"] == {"type": "UserGrantRefused", "message": "user grant refused: root_mismatch",
+                               "details": {}}
 
 
 def test_map_timeout_and_cancelled() -> None:
@@ -106,7 +128,7 @@ def test_collect_child_wait_results_does_not_need_events() -> None:
         },
     }
     manager = MagicMock()
-    manager.retrieve_command_wait_outcome.side_effect = (
+    manager.find_command_wait_outcome.side_effect = (
         lambda command_id, **_kwargs: envelopes[command_id]
     )
     waited = {
@@ -128,14 +150,14 @@ def test_collect_child_wait_results_does_not_need_events() -> None:
             waiter_ids=["transport-a", "transport-b"],
             timeout_seconds=5.0,
             tenant_id="acme",
-            motet_id="default",
+            project_id="default",
         )
 
     register_observer.assert_not_called()
     assert [item["command_id"] for item in collected] == ["id-a", "id-b"]
     assert [item["result"]["data"]["v"] for item in collected] == ["a", "b"]
     assert all(item["status"] == "success" for item in collected)
-    manager.retrieve_command_wait_outcome.assert_called()
+    manager.find_command_wait_outcome.assert_called()
 
 
 def test_collect_skips_wait_when_outcomes_already_stored() -> None:
@@ -155,7 +177,7 @@ def test_collect_skips_wait_when_outcomes_already_stored() -> None:
         },
     }
     manager = MagicMock()
-    manager.retrieve_command_wait_outcome.side_effect = (
+    manager.find_command_wait_outcome.side_effect = (
         lambda command_id, **_kwargs: envelopes[command_id]
     )
     with patch(
@@ -193,7 +215,7 @@ def test_collect_hydrates_envelope_when_wake_times_out() -> None:
         return envelopes[command_id]
 
     manager = MagicMock()
-    manager.retrieve_command_wait_outcome.side_effect = _retrieve
+    manager.find_command_wait_outcome.side_effect = _retrieve
     with patch(
         "motet.core.distributed.task_control.wait_for_command_outcomes",
         return_value={"transport-a": CommandWaitResult("timeout")},
@@ -239,7 +261,7 @@ def test_collect_hydrates_completed_outcomes_in_parallel() -> None:
         return envelopes[command_id]
 
     manager = MagicMock()
-    manager.retrieve_command_wait_outcome.side_effect = _slow_retrieve
+    manager.find_command_wait_outcome.side_effect = _slow_retrieve
     t0 = time.time()
     with patch(
         "motet.core.distributed.task_control.wait_for_command_outcomes",
@@ -283,7 +305,7 @@ def test_collect_preserves_submission_order_after_scrambled_waits() -> None:
         },
     }
     manager = MagicMock()
-    manager.retrieve_command_wait_outcome.side_effect = (
+    manager.find_command_wait_outcome.side_effect = (
         lambda command_id, **_kwargs: envelopes[command_id]
     )
     with patch(
@@ -335,7 +357,7 @@ def test_gather_execute_does_not_register_event_observer() -> None:
     gather.distributed_context = SimpleNamespace(
         cancel_scopes=["task-1"],
         tenant_id="acme",
-        motet_id="default",
+        project_id="default",
         task_id="task-1",
     )
     gather._create_success_response = lambda **kwargs: {"status": "success", **kwargs}
@@ -382,7 +404,7 @@ def test_gather_chunked_max_parallel_waits_per_chunk() -> None:
     gather.distributed_context = SimpleNamespace(
         cancel_scopes=["task-1"],
         tenant_id="acme",
-        motet_id="default",
+        project_id="default",
         task_id="task-1",
     )
     gather._create_success_response = lambda **kwargs: {"status": "success", **kwargs}
@@ -446,7 +468,7 @@ def test_map_batch_size_waits_per_chunk() -> None:
     map_cmd.distributed_context = SimpleNamespace(
         cancel_scopes=["task-1"],
         tenant_id="acme",
-        motet_id="default",
+        project_id="default",
         task_id="task-1",
         timeout_seconds=30,
     )
@@ -487,3 +509,146 @@ def test_map_batch_size_waits_per_chunk() -> None:
     ]
     assert result["status"] == "success"
     assert result["data"]["successful"] == 3
+
+
+def test_a_child_whose_worker_left_routing_is_routed_again() -> None:
+    """The first wait reclaims child b from its gone worker; redispatch queues it elsewhere and the fan-in waits again."""
+    children = [
+        SimpleNamespace(command_id="id-a", get_command_type=lambda: "cmd.a"),
+        SimpleNamespace(command_id="id-b", get_command_type=lambda: "cmd.b"),
+    ]
+    envelopes = {cid: {"status": "completed", "result": {"status": "success", "data": {"v": cid}, "metadata": {}}}
+                 for cid in ("id-a", "id-b")}
+    stored = {"id-a"}  # a finished at once; b's first worker parked before delivering it
+    manager = MagicMock()
+    manager.find_command_wait_outcome.side_effect = lambda command_id, **_k: envelopes[command_id] if command_id in stored else None
+    rounds = []
+
+    def _wait(task_id, waiter_ids, **kwargs):
+        rounds.append((list(waiter_ids), sorted(kwargs.get("watches") or {})))
+        if waiter_ids == ["transport-b"]:
+            return {"transport-b": CommandWaitResult("reclaimed")}
+        stored.add("id-b")
+        return {wid: CommandWaitResult("completed") for wid in waiter_ids}
+
+    redispatched = []
+    with patch("motet.core.distributed.task_control.wait_for_command_outcomes", side_effect=_wait), patch(
+        "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager", return_value=manager,
+    ):
+        collected = collect_child_wait_results(
+            task_id="task-1", child_commands=children,  # type: ignore[arg-type]
+            waiter_ids=["transport-a", "transport-b"], timeout_seconds=5.0, tenant_id="acme", project_id="default",
+            targets=["core_w1", "core_gone"],
+            redispatch=lambda child, gone: redispatched.append((child.command_id, gone)) or ("transport-b2", "core_w2"),
+        )
+    assert redispatched == [("id-b", "core_gone")]
+    assert rounds == [(["transport-b"], ["transport-b"]), (["transport-b2"], ["transport-b2"])]
+    assert [item["status"] for item in collected] == ["success", "success"]
+
+
+def test_a_child_that_could_not_be_routed_again_is_an_error() -> None:
+    children = [SimpleNamespace(command_id="id-b", get_command_type=lambda: "cmd.b")]
+    manager = MagicMock()
+    manager.find_command_wait_outcome.return_value = None
+    with patch("motet.core.distributed.task_control.wait_for_command_outcomes",
+               return_value={"transport-b": CommandWaitResult("reclaimed")}), patch(
+        "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager", return_value=manager,
+    ):
+        (item,) = collect_child_wait_results(
+            task_id="t", child_commands=children, waiter_ids=["transport-b"],  # type: ignore[arg-type]
+            timeout_seconds=1.0, tenant_id="acme", targets=["core_gone"], redispatch=None,
+        )
+    assert item["status"] == "error" and item["error"]["details"]["code"] == "command_reclaimed"
+
+
+def test_join_first_look_asks_quietly_for_outcomes() -> None:
+    """A child that has not finished has no outcome yet: None and no warning."""
+    import structlog
+    from unittest.mock import MagicMock
+
+    from motet.core.commands.concurrency import _retrieve_one_wait_envelope, _retrieve_wait_envelopes
+
+    manager = MagicMock()
+    manager.find_command_wait_outcome.return_value = None
+    with structlog.testing.capture_logs() as logs:
+        assert _retrieve_one_wait_envelope(manager, "id-a", "acme", "default") is None
+        assert _retrieve_wait_envelopes(manager, ["id-a"], tenant_id="acme", project_id="default") == {"id-a": None}
+    assert [entry for entry in logs if entry.get("log_level") in ("error", "warning")] == []
+    assert manager.find_command_wait_outcome.call_count == 2
+    manager.retrieve_command_wait_outcome.assert_not_called()
+
+
+@pytest.mark.parametrize("child_ids", [["id-a"], ["id-a", "id-b"]])
+def test_a_stored_outcome_that_does_not_open_fails_the_join_and_never_waits(child_ids: List[str]) -> None:
+    """One child (the direct read) and two (the concurrent read): never "not finished yet"."""
+    from motet.core.security.record_errors import RecordUnreadable
+
+    children = [SimpleNamespace(command_id=cid, get_command_type=lambda: "cmd.a") for cid in child_ids]
+
+    def _find(command_id: str, **_kwargs: Any) -> Any:
+        if command_id == "id-a":
+            raise RecordUnreadable("command_result", f"acme:cmd:outcome:{command_id}", "acme",
+                                   "SealedDataMismatch: authentication failed: wrong key or AAD")
+        return {"status": "completed", "result": {"status": "success", "data": {}, "metadata": {}}}
+
+    manager = MagicMock()
+    manager.find_command_wait_outcome.side_effect = _find
+    with patch("motet.core.distributed.task_control.wait_for_command_outcomes") as wait, patch(
+        "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
+        return_value=manager,
+    ), pytest.raises(RecordUnreadable, match="wrong key or AAD"):
+        collect_child_wait_results(
+            task_id="task-1",
+            child_commands=children,  # type: ignore[arg-type]
+            waiter_ids=[f"transport-{cid}" for cid in child_ids],
+            timeout_seconds=5.0,
+        )
+    wait.assert_not_called()
+
+
+def test_an_outage_reading_an_outcome_fails_the_join_as_itself() -> None:
+    from motet.core.security.encryption_service import EncryptionError
+
+    manager = MagicMock()
+    manager.find_command_wait_outcome.side_effect = EncryptionError("Failed to fetch KEK")
+    with patch("motet.core.distributed.task_control.wait_for_command_outcomes") as wait, patch(
+        "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
+        return_value=manager,
+    ), pytest.raises(EncryptionError, match="Failed to fetch KEK"):
+        collect_child_wait_results(
+            task_id="task-1",
+            child_commands=[SimpleNamespace(command_id="id-a", get_command_type=lambda: "cmd.a")],  # type: ignore[list-item]
+            waiter_ids=["transport-a"],
+            timeout_seconds=5.0,
+        )
+    wait.assert_not_called()
+
+
+@pytest.mark.parametrize("how", ["wrong_aad", "wrong_key"])
+def test_a_real_child_outcome_sealed_for_another_command_or_key_fails_the_join(how: str) -> None:
+    from motet.core.security.record_errors import RecordUnreadable
+    from tests.fixtures.sealed_command_store import SealedCommandStore
+
+    store = SealedCommandStore()
+    done = {"status": "completed", "result": {"status": "success", "data": {}, "metadata": {}}}
+    store.put_outcome("id-b", done)
+    if how == "wrong_aad":
+        store.put_outcome("another", done)
+        store.misplace("outcome", "another", "id-a")
+    else:
+        store.put_outcome("id-a", done)
+        store.rekey()
+    children = [SimpleNamespace(command_id=cid, get_command_type=lambda: "cmd.a") for cid in ("id-a", "id-b")]
+    with patch("motet.core.distributed.task_control.wait_for_command_outcomes") as wait, patch(
+        "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
+        return_value=store.manager,
+    ), pytest.raises(RecordUnreadable, match="wrong key or AAD"):
+        collect_child_wait_results(
+            task_id="task-1",
+            child_commands=children,  # type: ignore[arg-type]
+            waiter_ids=["transport-a", "transport-b"],
+            timeout_seconds=5.0,
+            tenant_id="acme",
+            project_id="default",
+        )
+    wait.assert_not_called()

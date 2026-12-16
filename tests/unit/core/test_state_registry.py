@@ -5,7 +5,6 @@ Tests the Redis-based state tracking system that enables intelligent
 routing based on worker warm state.
 """
 
-import itertools
 import json
 import pytest
 from datetime import datetime, timedelta
@@ -211,15 +210,6 @@ class TestWarmStateTypeRegistry:
         assert "custom_cache" in registry.state_types
         retrieved = registry.get_state_type("custom_cache")
         assert retrieved == custom_state
-    
-    def test_list_state_types(self):
-        """Test listing all registered state types."""
-        registry = WarmStateTypeRegistry()
-        
-        state_types = registry.list_state_types()
-        
-        assert len(state_types) >= 4  # At least the built-in types
-        assert all(isinstance(st, StateTypeDefinition) for st in state_types)
 
 
 class TestEphemeralStateRegistry:
@@ -334,44 +324,6 @@ class TestEphemeralStateRegistry:
         assert len(workers) == 2
         assert all(ws.state_type == "mcp_connection" for ws in workers)
 
-    def test_cleanup_expired_states(self, state_registry, mock_redis):
-        """Test cleanup of expired worker states."""
-        # Only one state type has worker refs so get is called a bounded number of times
-        mock_redis.smembers.side_effect = [
-            {b"test_worker_1:123", b"test_worker_2:124"},
-            set(), set(), set(),
-        ]
-
-        expired_state = WorkerState(
-            worker_id="test_worker_1",
-            worker_pid=123,
-            state_type="mcp_connection",
-            expires_at=datetime.utcnow() - timedelta(minutes=1),
-            reproduction_cost_ms=100
-        )
-        expired_json = json.dumps(expired_state.to_dict())
-        # Cycle: each worker get returns expired then None (from remove_worker_state's get)
-        mock_redis.get.side_effect = itertools.cycle([expired_json, None])
-
-        cleaned_count = state_registry.cleanup_expired_states()
-
-        assert cleaned_count > 0
-
-    def test_get_registry_stats(self, state_registry, mock_redis, sample_worker_state):
-        """Test getting registry statistics."""
-        # Mock Redis responses - smembers returns set
-        mock_redis.smembers.return_value = {b"test_worker_1:12345"}
-        state_data = json.dumps(sample_worker_state.to_dict())
-        mock_redis.get.return_value = state_data
-
-        # Get stats (sync)
-        stats = state_registry.get_registry_stats()
-
-        assert "total_workers" in stats
-        assert "total_states" in stats
-        assert "state_types" in stats
-        assert "registry_health" in stats
-
 
 class TestGlobalFunctions:
     """Test global convenience functions."""
@@ -462,7 +414,7 @@ class TestErrorHandling:
         # Mock get for the valid key
         mock_redis.get.return_value = None
 
-        workers = state_registry.find_workers_with_state("mcp_connection")
+        state_registry.find_workers_with_state("mcp_connection")
 
         # Should have cleaned up invalid reference or returned partial results
         mock_redis.srem.assert_called()

@@ -1,22 +1,26 @@
 """
 Motet - Vault Service
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-12-08
 
 Description:
-    Vault Service for the Motet distributed framework.
-    Provides secure credential storage and retrieval with encryption,
-    multi-tenant isolation, and distributed lock management.
+    Vault Service for the Motet distributed framework: credential storage
+    and retrieval with encryption, multi-tenant isolation and distributed
+    locks. The record of every row is Postgres (``vault.credentials``,
+    ``motet.core.security.vault_record``); Valkey holds a read-through copy
+    under the same keys as the row's home (``{tid}:vault:…`` or
+    ``motet:vault:…``).
 
 Dependencies:
-    - typing: Type hints and annotations
-    - structlog: Structured logging
-    - cryptography: Encryption for credential data
-    - redis: Distributed lock and state management
+    - motet.core.security.vault_record: the record (Postgres, or the API's
+      record endpoint for a master-key holder without a database URL)
+    - cryptography: Fernet encryption of credential data under the master key
+    - redis: the read-through copy and the change generation
+    - motet.core.workers.events: the ``vault.credential_changed`` event
     - pydantic: Data validation and models
 
 Usage:
@@ -28,41 +32,88 @@ Usage:
         credential_data={"key": "secret_value"},
         credential_type=CredentialType.API_KEY,
         scope=CredentialScope.PRINCIPAL,
-        security_level=CredentialSecurityLevel.CONFIDENTIAL,
         principal_id="user123",
         tenant_id="org456"
     )
 
 Notes:
-    - Thread-safe: Uses Redis for distributed lock tracking
-    - Multi-tenant: Supports global, tenant, and principal-scoped credentials
-    - Encrypted: All credentials encrypted at rest
-    - Distributed: Locks tracked in Redis for cross-process cleanup
-    - Integrates with distributed architecture and event system
-    - Vault key resolve uses the tenant key, ``motet:vault:locate:{id}``
-      → tenant, ``motet:vault:…`` for platform rows, then leftover names
-      from ``vault_read_key_candidates`` (``None:vault:…``, unprefixed
-      ``vault:…``, ``imf:vault:…``). Hash ``tenant_id`` of ``None`` is not
-      a tenant; those writes use ``motet:vault:…``.
-    - List reads ``{tid}:vault:index`` / ``motet:vault:index`` (SET of ids).
-      Store and delete update that SET. Backfill leftovers with
-      ``scripts/backfill_valkey_vault_index.py``.
-    - Store and delete SCAN cache hashes for that credential id (not KEYS).
-    - Portal-aware Redis: single-key ops go through the
+    - A write (store or delete) goes to the record first (one atomic
+      statement: an upsert, an insert that does nothing on conflict for
+      ``if_absent``, or a delete), then bumps the row's generation
+      (``{home}:vault:gen:{id}``) and deletes its Valkey copy, then deletes the id's locator (``motet:vault:locate:{id}``,
+      a platform key, in a step of its own after the copy), then publishes
+      ``vault.credential_changed`` on the row's tenant channel (the
+      platform channel for a ``motet`` row; a tenant KEK row on both,
+      since the platform workers hear only the platform channel) so every
+      process's ``VaultCacheObserver`` drops its in-process copy. Nothing relies on a
+      TTL to forget a changed credential.
+    - A read tries the two Valkey hashes; on a miss it reads the record and
+      fills Valkey with ``motet.core.records.cache.fill``, which writes only if the
+      generation is still the one read before the record, so a read that
+      raced a write never restores the old row. A filled copy expires after
+      ``records.cache.FILL_TTL_BACKSTOP_SECONDS`` (or the credential's own expiry, if
+      sooner).
+    - Writes take no lock. Concurrent writers of one row serialize in
+      Postgres (the last commit wins; ``if_absent`` has one winner), and
+      every write invalidates after its record write, so any copy filled
+      before the last invalidation is deleted by it and any fill after it
+      read the final row.
+    - The invalidation is retried; if every attempt fails the write is in
+      the record but reported as failed (logged as ``record_invalidation_failed``), so
+      the caller retries, and the stale Valkey copy ends at its backstop.
+    - ``retrieve_credential`` answers ``success=False`` for a row that is
+      absent, denied or expired. A row that is there but does not decrypt
+      raises ``RecordUnreadable`` (logged ``stored_record_unreadable``), so
+      no caller reads it as absent and writes a new value over it. A read
+      that cannot reach Valkey or the record raises ``VaultUnavailable``
+      (logged ``vault_read_unavailable``), never ``success=False``;
+      ``list_credentials`` raises it too, never ``[]``, and leaves out (at
+      warning) only a row whose metadata does not validate.
+    - ``store_credential(..., if_absent=True)`` stores only when the record
+      has no row (tenant KEKs are minted this way).
+    - A caller with a tenant reads, updates and deletes only that tenant's
+      rows; platform-shared credential ids (``PLATFORM_VAULT_CREDENTIAL_IDS``)
+      live in ``motet`` for every caller. A caller without a tenant reads
+      ``platform:…`` ids from ``motet`` only; for other ids it follows the
+      locator (``motet:vault:locate:{id}``, filled from the record's most
+      recently written tenant row) to that tenant, then ``motet``; a locator
+      whose tenant holds no copy is a miss there, read from the record. Hash
+      ``tenant_id`` of ``None`` is not a tenant; those writes use ``motet``.
+    - The service stores what its in-process caller asks. Tenant writers
+      reach it through the vault API and ``motet.vault``, which refuse
+      platform-only and tenant KEK ids to them.
+    - A row in a bundle's space (``bundle:…``, ``motet_sdk.bundle_credentials``)
+      is placed by its id (``bundle_row_placement``): a tenant-scope value
+      has ``tenant`` scope and no owner, a user-scope value is owned by the
+      principal its id names, and only that principal stores it.
+    - A tenant KEK row (``encryption:tenant:{tid}`` and ``:previous``) is
+      read from the record alone when its tenant's Valkey answers that it
+      sleeps (``ASLEEP``): the row is not filled into Valkey and nothing
+      wakes. A tenant Valkey's own start is the one
+      start that needs its tenant's KEK while that Valkey sleeps (the shelf
+      key its bucket copy is sealed under). The record is never older than
+      the copy: every write goes to the record first and a fill copies only
+      what the record held. Every other row of a sleeping tenant is read
+      through its Valkey, which that tenant's work wakes; a read that
+      cannot wake it raises ``VaultUnavailable``.
+    - List asks the record which rows exist and reads each through Valkey.
+    - The service counts no reads. A bundle's credential reads are audit
+      rows (``audit.events.record_credential_read``); the vault API writes
+      one for each read, store and delete through ``/credentials``.
+    - Portal-aware Redis: operations go through the
       ``get_portal_redis_client`` facade (async client awaited on a command
-      portal, sync client off it); SCAN walks run via ``run_blocking_io``.
-    - Retrieve updates metadata access fields and ``vault:audit`` lists.
+      portal, sync client off it); record calls leave the loop free
+      (``run_blocking_io`` or the portal HTTP client).
 """
 
 
 import json
 import os
-import signal
-import uuid
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set, cast
-from pydantic import BaseModel, Field
+from typing import Any, Dict, Iterable, List, Optional
+from pydantic import BaseModel, Field, ValidationError
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -72,212 +123,39 @@ import structlog
 from ..distributed.redis_manager import (
     get_portal_redis_client,
     get_sync_redis_client,
-    store_structured_data_sync, retrieve_structured_data_sync,
-    create_distributed_lock, acquire_distributed_lock_sync,
+    decode_hash_fields, encode_hash_fields,
 )
-from ..utils.async_helpers import run_blocking_io
 from ..distributed.tenant_keys import (
-    VAULT_INDEX_LOGICAL,
-    delete_candidate_keys,
-    first_existing_key,
-    is_platform_vault_logical_key,
+    is_tenant_kek_credential,
     is_usable_tenant_id,
     product_key,
     tenant_key,
-    vault_index_key,
-    vault_read_key_candidates,
 )
-from ..config import Config
-from .envelope_helper import envelope_encrypt_bytes, envelope_decrypt_bytes
+from ..config import Config, own_config
+from .vault_record import (
+    PLATFORM_HOME,
+    VAULT_CHANGED_EVENT,
+    VaultRecord,
+    VaultRow,
+    fixed_home,
+    get_vault_record,
+    is_live,
+    parse_expires_at,
+    write_home,
+)
+from motet.core.security.record_errors import RecordUnreadable, VaultUnavailable, unreadable_record
+from motet.core.utils.env import env_flag
+from motet.core.utils.redis_decode import redis_text
+from motet.core.records import cache
+from motet_sdk.bundle_credentials import is_bundle_credential, parse_bundle_credential
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 logger = structlog.get_logger(__name__)
 
-# Redis key for tracking active vault locks (thread-safe, distributed)
-_ACTIVE_LOCKS_SET_KEY = "vault:active_locks"
-_ACTIVE_LOCKS_SET_TTL = 3600  # 1 hour TTL for the set itself (auto-cleanup of stale entries)
-
-# Global process instance ID (unique per VaultService instance, even if PID is reused)
-# Format: PID:UUID (e.g., "12345:550e8400-e29b-41d4-a716-446655440000")
-_PROCESS_INSTANCE_ID: Optional[str] = None
-
-def _get_process_instance_id() -> str:
-    """
-    Get or create a unique process instance ID.
-    
-    This is more unique than just PID because:
-    - PID can be reused after process dies
-    - UUID ensures uniqueness even if PID is reused
-    - Format: PID:UUID for readability and debugging
-    
-    Returns:
-        Unique instance ID string (e.g., "12345:550e8400-e29b-41d4-a716-446655440000")
-    """
-    global _PROCESS_INSTANCE_ID
-    if _PROCESS_INSTANCE_ID is None:
-        _PROCESS_INSTANCE_ID = f"{os.getpid()}:{uuid.uuid4()}"
-        logger.info("Generated process instance ID for vault locks",
-                   instance_id=_PROCESS_INSTANCE_ID)
-    return _PROCESS_INSTANCE_ID
-
-def _register_lock_in_redis(lock_key: str) -> None:
-    """
-    Register a lock key in Redis set for tracking (thread-safe, distributed).
-    
-    Args:
-        lock_key: The lock key to register (e.g., "lock:vault:store:credential_id")
-    """
-    try:
-        client = get_portal_redis_client(
-            "vault_service", sync_client=get_sync_redis_client("vault_service")
-        )
-        pipe = client.pipeline()
-        pipe.sadd(_ACTIVE_LOCKS_SET_KEY, lock_key)
-        # Set TTL on the set itself (refresh on each add)
-        pipe.expire(_ACTIVE_LOCKS_SET_KEY, _ACTIVE_LOCKS_SET_TTL)
-        pipe.execute()
-    except Exception as e:
-        logger.warning("Failed to register lock in Redis",
-                      lock_key=lock_key,
-                      error=str(e))
-
-def _unregister_lock_from_redis(lock_key: str) -> None:
-    """
-    Unregister a lock key from Redis set (thread-safe, distributed).
-    
-    Args:
-        lock_key: The lock key to unregister
-    """
-    try:
-        client = get_portal_redis_client(
-            "vault_service", sync_client=get_sync_redis_client("vault_service")
-        )
-        client.srem(_ACTIVE_LOCKS_SET_KEY, lock_key)
-    except Exception as e:
-        logger.warning("Failed to unregister lock from Redis",
-                      lock_key=lock_key,
-                      error=str(e))
-
-def _vault_signal_handler(signum, frame):
-    """
-    Signal handler to clean up vault locks on process shutdown.
-    
-    Reads active locks from Redis and releases only locks owned by this process instance.
-    Uses process instance ID (PID:UUID) instead of just PID to avoid conflicts with
-    PID reuse or multiple threads/greenlets in the same process.
-    
-    This ensures locks are released even if the process crashes or is killed,
-    without interfering with locks from other processes or process instances.
-    """
-    current_instance_id = _get_process_instance_id()
-    logger.info("Received shutdown signal, cleaning up vault locks",
-               signal=signum,
-               instance_id=current_instance_id)
-    
-    try:
-        sync_client = get_sync_redis_client("vault_service")
-        
-        # Get all active lock keys from Redis set
-        lock_keys = cast(Set[bytes], sync_client.smembers(_ACTIVE_LOCKS_SET_KEY))
-        
-        if not lock_keys:
-            logger.info("No active vault locks to clean up")
-            return
-        
-        logger.info("Found active vault locks in Redis",
-                   total_locks=len(lock_keys),
-                   instance_id=current_instance_id)
-        
-        # Track locks we successfully release (to remove from set)
-        released_locks = []
-        
-        # Release only locks owned by this process instance
-        for raw_key in lock_keys:
-            lock_key = raw_key.decode('utf-8') if isinstance(raw_key, bytes) else str(raw_key)
-            try:
-                # Get the lock_value from Redis (stored as value of lock_key)
-                # lock_value is either:
-                # - Old format: PID (e.g., "12345") - for backward compatibility
-                # - New format: PID:UUID (e.g., "12345:550e8400-e29b-41d4-a716-446655440000")
-                raw_lock_value = sync_client.get(lock_key)
-                
-                if not raw_lock_value:
-                    # Lock already expired or released
-                    logger.debug("Lock already expired or released",
-                               lock_key=lock_key)
-                    # Remove from set since it's gone
-                    sync_client.srem(_ACTIVE_LOCKS_SET_KEY, lock_key)
-                    continue
-                
-                # Ensure lock_value is a string (Redis may return bytes in some configs)
-                lock_value: str = raw_lock_value.decode('utf-8') if isinstance(raw_lock_value, bytes) else str(raw_lock_value)
-                
-                # Only release locks owned by this process instance
-                # Support both old format (PID only) and new format (PID:UUID)
-                # For old format, check if PID matches (backward compatibility)
-                # For new format, check exact match (proper isolation)
-                current_pid = str(os.getpid())
-                is_our_lock = (
-                    lock_value == current_instance_id or  # New format: exact match
-                    (lock_value == current_pid and ":" not in lock_value)  # Old format: PID match (backward compat)
-                )
-                
-                if not is_our_lock:
-                    logger.debug("Skipping lock owned by different process instance",
-                               lock_key=lock_key,
-                               lock_owner=lock_value,
-                               current_instance_id=current_instance_id)
-                    continue
-                
-                # Recreate DistributedLock object with lock_value
-                # The lock_value is needed for proper release (atomic check-and-delete)
-                lock = create_distributed_lock("vault_service", lock_key, ttl_seconds=30)
-                lock.lock_value = lock_value  # Set the lock_value for release
-                lock._acquired = True  # Mark as acquired so release will work
-                
-                # Release the lock
-                if lock.release_sync():
-                    logger.info("Released vault lock during shutdown",
-                              lock_key=lock_key,
-                              instance_id=current_instance_id)
-                    released_locks.append(lock_key)
-                else:
-                    logger.warning("Failed to release vault lock (may have been released by another process)",
-                                 lock_key=lock_key,
-                                 instance_id=current_instance_id)
-                    # Still remove from set since we tried to release it
-                    released_locks.append(lock_key)
-                
-            except Exception as e:
-                logger.error("Failed to release vault lock during shutdown",
-                           lock_key=lock_key,
-                           instance_id=current_instance_id,
-                           error=str(e),
-                           exc_info=True)
-        
-        # Remove only our released locks from the Redis set (not the entire set!)
-        # This preserves locks from other processes
-        if released_locks:
-            sync_client.srem(_ACTIVE_LOCKS_SET_KEY, *released_locks)
-            logger.info("Removed released locks from Redis set",
-                       released_count=len(released_locks),
-                       instance_id=current_instance_id)
-        else:
-            logger.info("No locks owned by this process instance to clean up",
-                       instance_id=current_instance_id)
-        
-    except Exception as e:
-        logger.error("Failed to clean up vault locks during shutdown",
-                    error=str(e),
-                    exc_info=True)
-
-# Register signal handlers for vault lock cleanup (only in main thread)
-try:
-    signal.signal(signal.SIGTERM, _vault_signal_handler)
-    signal.signal(signal.SIGINT, _vault_signal_handler)
-except ValueError:
-    # Signal handlers can only be registered in the main thread
-    # This is expected in Taskiq worker processes
-    pass
+# How long a vault locator (``motet:vault:locate:{id}``) lives: a stale one lapses within it.
+LOCATOR_TTL_SECONDS = 300
+#: ``row_source`` of a tenant KEK row read from the record because its tenant's Valkey sleeps.
+RECORD_ASLEEP_SOURCE = "record_asleep"
 
 
 class CredentialType(str, Enum):
@@ -295,18 +173,31 @@ class CredentialType(str, Enum):
 class CredentialScope(str, Enum):
     """Scopes for credential access control."""
     GLOBAL = "global"           # Organization-wide
-    MOTET = "motet"           # Motet-specific
+    PROJECT = "project"       # Project-specific
     TENANT = "tenant"           # Tenant-specific
     PRINCIPAL = "principal"     # Principal-specific
 
 
-class CredentialSecurityLevel(str, Enum):
-    """Security levels for credential classification."""
-    PUBLIC = "public"           # No encryption needed
-    INTERNAL = "internal"       # Basic encryption
-    CONFIDENTIAL = "confidential"  # Strong encryption
-    SECRET = "secret"           # Maximum encryption + audit
-    TOP_SECRET = "top_secret"   # Maximum encryption + audit + access logging
+def bundle_row_placement(
+    credential_id: str, tenant_id: Optional[str], principal_id: str,
+) -> Optional[tuple]:
+    """(scope, owner) a row in a bundle's space is stored with, or None when this write may not store it.
+
+    A tenant-scope value (``bundle:{b}:{name}``) belongs to the bundle, not
+    to whoever stored it: ``tenant`` scope and no owner, so any command of
+    the bundle in that tenant, and the bundle's secrets API, reads, replaces
+    and deletes it. A user-scope value (``bundle:{b}:user:{p}:{name}``) is
+    ``principal`` scope, owned by ``p``, and only ``p`` stores it. A bundle
+    row always lives in a tenant's home.
+    """
+    ref = parse_bundle_credential(credential_id)
+    if ref is None or not is_usable_tenant_id(tenant_id):
+        return None
+    if ref.principal_id:
+        if (principal_id or "") != ref.principal_id:
+            return None
+        return CredentialScope.PRINCIPAL, ref.principal_id
+    return CredentialScope.TENANT, ""
 
 
 class CredentialMetadata(BaseModel):
@@ -314,15 +205,12 @@ class CredentialMetadata(BaseModel):
     credential_id: str
     credential_type: CredentialType
     scope: CredentialScope
-    security_level: CredentialSecurityLevel
     principal_id: str
     tenant_id: Optional[str] = None
-    motet_id: Optional[str] = None
+    project_id: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     created_by: str = ""
     expires_at: Optional[datetime] = None
-    last_accessed_at: Optional[datetime] = None
-    access_count: int = 0
     tags: List[str] = Field(default_factory=list)
     description: str = ""
 
@@ -331,10 +219,9 @@ class CredentialAccessRequest(BaseModel):
     """Request for credential access."""
     principal_id: str
     tenant_id: Optional[str] = None
-    motet_id: Optional[str] = None
+    project_id: Optional[str] = None
     credential_key: str = ""
     required_scopes: List[CredentialScope] = Field(default_factory=list)
-    required_security_level: Optional[CredentialSecurityLevel] = None
 
 
 class CredentialAccessResponse(BaseModel):
@@ -344,6 +231,11 @@ class CredentialAccessResponse(BaseModel):
     error_message: Optional[str] = None
     access_granted_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
+    timings_ms: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Where the read spent its time: find (Valkey, and the record on a miss), record, decrypt",
+    )
+    row_source: Optional[str] = Field(default=None, description="valkey when the copy served the row, record when it was filled")
 
 
 class VaultEncryption:
@@ -357,8 +249,8 @@ class VaultEncryption:
         """Get master encryption key from environment or generate one."""
         key = os.getenv('MOTET_VAULT_MASTER_KEY')
         if not key:
-            allow_ephemeral = os.getenv("MOTET_ALLOW_EPHEMERAL_MASTER_KEY", "false").lower() == "true"
-            test_mode = os.getenv("MOTET_TEST_MODE", "false").lower() == "true"
+            allow_ephemeral = env_flag("MOTET_ALLOW_EPHEMERAL_MASTER_KEY")
+            test_mode = env_flag("MOTET_TEST_MODE")
             if not allow_ephemeral and not test_mode:
                 logger.error("Missing MOTET_VAULT_MASTER_KEY (refusing to auto-generate)")
                 raise RuntimeError(
@@ -419,18 +311,15 @@ class VaultEncryption:
 class DistributedVaultService:
     """
     Distributed vault service for secure credential management.
-    
-    Features:
-    - Multi-tenant credential isolation
-    - Principal-based access control
-    - Motet-scoped credentials
-    - High-performance caching
-    - Audit logging
-    - Encryption at rest
+
+    Postgres (``vault.credentials``, through ``vault_record``) is the record;
+    Valkey holds a read-through copy of each row. Writes go to the record
+    first, then drop the Valkey copy and announce the change; reads try
+    Valkey and fill it from the record on a miss.
     """
-    
-    def __init__(self, config: Optional[Config] = None):
-        self.config = config or Config()
+
+    def __init__(self, config: Optional[Config] = None, record: Optional[VaultRecord] = None):
+        self.config = config or own_config()
         self.sync_redis_client = get_sync_redis_client("vault_service")
         # Portal-aware facade pinned to the local sync client: awaits the async
         # client on a command portal, delegates to sync_redis_client off it.
@@ -438,613 +327,482 @@ class DistributedVaultService:
             "vault_service", sync_client=self.sync_redis_client
         )
         self.encryption = VaultEncryption()
-        self._cache_ttl = 300  # 5 minutes default cache TTL
-        self._lock_ttl = 30    # 30 seconds for distributed locks
-        self._envelope_provider = None
-        
+        self._record = record
+
         # Tenant-scoped logical prefixes (stored ``{tid}:vault:…``).
-        # Platform writes use ``motet:vault:…`` via ``_scoped_vault_key``.
+        # Platform rows use ``motet:vault:…`` (``vault_record.write_home``).
         self.credential_prefix = "vault:credential"
         self.metadata_prefix = "vault:metadata"
-        self.cache_prefix = "vault:cache"
-        self.audit_prefix = "vault:audit"
-    
+        self.generation_prefix = "vault:gen"
+
+    @property
+    def record(self) -> VaultRecord:
+        """The record this service writes and fills from (the process's, unless one was given)."""
+        return self._record if self._record is not None else get_vault_record()
+
     def _make_credential_logical(self, credential_id: str) -> str:
         return f"{self.credential_prefix}:{credential_id}"
-
-    def _scoped_vault_key(self, logical: str, tenant_id: Optional[str] = None) -> str:
-        if is_usable_tenant_id(tenant_id):
-            return tenant_key(str(tenant_id).strip(), logical)
-        return product_key(logical)
-
-    def _make_credential_key(self, credential_id: str, tenant_id: Optional[str] = None) -> str:
-        """Generate Redis key for credential data."""
-        return self._scoped_vault_key(self._make_credential_logical(credential_id), tenant_id)
 
     def _make_metadata_logical(self, credential_id: str) -> str:
         return f"{self.metadata_prefix}:{credential_id}"
 
-    def _make_metadata_key(self, credential_id: str, tenant_id: Optional[str] = None) -> str:
-        """Generate Redis key for credential metadata."""
-        return self._scoped_vault_key(self._make_metadata_logical(credential_id), tenant_id)
+    def _home_for(self, credential_id: str, tenant_id: Optional[str]) -> str:
+        """The home a write lands in (``vault_record.write_home``)."""
+        return write_home(credential_id, tenant_id)
+
+    def _home_key(self, home: str, logical: str) -> str:
+        """The Valkey key of ``logical`` in ``home``."""
+        if home == PLATFORM_HOME:
+            return product_key(logical)
+        return tenant_key(home, logical)
+
+    def _row_keys(self, home: str, credential_id: str) -> Dict[str, str]:
+        return {
+            "generation": self._home_key(home, f"{self.generation_prefix}:{credential_id}"),
+            "credential": self._home_key(home, self._make_credential_logical(credential_id)),
+            "metadata": self._home_key(home, self._make_metadata_logical(credential_id)),
+        }
 
     def _locate_key(self, credential_id: str) -> str:
         return product_key(f"vault:locate:{credential_id}")
 
-    def _credential_id_from_logical(self, logical: str) -> str:
-        for prefix in (f"{self.metadata_prefix}:", f"{self.credential_prefix}:"):
-            if logical.startswith(prefix):
-                return logical[len(prefix):]
-        return logical
-
     def _locator_tenant(self, credential_id: str) -> Optional[str]:
-        raw = self.redis.get(self._locate_key(credential_id))
-        if isinstance(raw, (bytes, bytearray)):
-            text = raw.decode("utf-8")
-        elif isinstance(raw, str):
-            text = raw
-        else:
-            return None
-        text = text.strip()
-        if not text or text in ("None", "null"):
-            return None
-        return text
+        """The tenant whose row a tenantless caller reads for ``credential_id``.
 
-    def _write_locate(self, credential_id: str, tenant_id: Optional[str]) -> None:
-        if not is_usable_tenant_id(tenant_id):
-            return
-        self.redis.set(self._locate_key(credential_id), str(tenant_id).strip())
-
-    def _index_add(self, credential_id: str, tenant_id: Optional[str]) -> None:
-        cid = (credential_id or "").strip()
-        if not cid:
-            return
-        self.redis.sadd(vault_index_key(tenant_id), cid)
-
-    def _index_remove(self, credential_id: str, tenant_id: Optional[str]) -> None:
-        cid = (credential_id or "").strip()
-        if not cid:
-            return
-        self.redis.srem(vault_index_key(tenant_id), cid)
-
-    def _decode_member(self, raw: Any) -> str:
-        if isinstance(raw, (bytes, bytearray)):
-            return raw.decode("utf-8", errors="replace")
-        return str(raw)
-
-    def _smembers_ids(self, index_key: str) -> List[str]:
-        raw = self.redis.smembers(index_key) or []
-        return [m for m in (self._decode_member(item) for item in raw) if m]
-
-    def _scan_index_keys(self) -> List[str]:
-        """Index SET keys only (one per tenant plus platform). SCAN, not KEYS.
-
-        The SCAN iterator holds the sync client across round trips, so the
-        whole walk runs via ``run_blocking_io`` (thread offload on a portal).
+        Valkey's ``motet:vault:locate:{id}`` first; on a miss the record's most
+        recently written tenant row, cached for five minutes (every write and
+        delete of the id drops it).
         """
-
-        def _scan_blocking() -> List[str]:
-            seen: set[str] = set()
-            out: List[str] = []
-            suffix = f":{VAULT_INDEX_LOGICAL}"
-            for pattern in (f"*:{VAULT_INDEX_LOGICAL}", VAULT_INDEX_LOGICAL):
-                for raw in self.sync_redis_client.scan_iter(match=pattern, count=100) or []:
-                    key = self._decode_member(raw)
-                    if key != VAULT_INDEX_LOGICAL and not key.endswith(suffix):
-                        continue
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    out.append(key)
-            return out
-
-        return run_blocking_io(_scan_blocking)
-
-    def _tenant_from_index_key(self, index_key: str) -> Optional[str]:
-        if index_key in (VAULT_INDEX_LOGICAL, product_key(VAULT_INDEX_LOGICAL)):
-            return None
-        tenant, sep, rest = index_key.partition(":")
-        if sep and rest == VAULT_INDEX_LOGICAL and is_usable_tenant_id(tenant):
-            return tenant
+        raw = self.redis.get(self._locate_key(credential_id))
+        text = redis_text(raw).strip()
+        if text and text not in ("None", "null"):
+            return text
+        located = self.record.locate(credential_id)
+        if is_usable_tenant_id(located):
+            try:
+                self.redis.set(self._locate_key(credential_id), str(located), ex=LOCATOR_TTL_SECONDS)
+            except Exception as exc:
+                logger.warning("vault_locator_cache_failed", credential_id=credential_id, error=str(exc))
+            return str(located)
         return None
 
-    def _iter_indexed_credentials(
-        self, tenant_id: Optional[str]
-    ) -> List[tuple[str, Optional[str]]]:
+    def _candidate_homes(self, credential_id: str, tenant_id: Optional[str] = None) -> List[str]:
+        """The homes a caller may read ``credential_id`` from, in order.
+
+        The fixed home when there is one (``vault_record.fixed_home``: the
+        platform's for platform-shared and ``platform:…`` ids, the caller's
+        tenant otherwise). A caller without a tenant reading any other id
+        follows the credential-id locator to the row's tenant, then ``motet``:
+        never another tenant's row for a caller that has a tenant.
         """
-        Credential id + index tenant for list.
-
-        Known tenant: that tenant's SET plus the platform SET.
-        No tenant / admin: SCAN index keys, then SMEMBERS each.
-        """
-        pairs: List[tuple[str, Optional[str]]] = []
-        seen: set[tuple[str, Optional[str]]] = set()
-        if is_usable_tenant_id(tenant_id):
-            scoped: List[tuple[str, Optional[str]]] = [
-                (vault_index_key(tenant_id), str(tenant_id).strip()),
-                (vault_index_key(None), None),
-            ]
-        else:
-            scoped = [
-                (key, self._tenant_from_index_key(key)) for key in self._scan_index_keys()
-            ]
-        for index_key, idx_tenant in scoped:
-            for credential_id in self._smembers_ids(index_key):
-                item = (credential_id, idx_tenant)
-                if item in seen:
-                    continue
-                seen.add(item)
-                pairs.append(item)
-        return pairs
-
-    def _resolve_vault_key(self, logical: str, tenant_id: Optional[str] = None) -> str:
-        product = product_key(logical)
-        if is_platform_vault_logical_key(logical) or is_platform_vault_logical_key(product):
-            found = first_existing_key(self.redis, product)
-            return found or product
-
-        ordered: List[str] = []
-        if is_usable_tenant_id(tenant_id):
-            ordered.append(tenant_key(str(tenant_id).strip(), logical))
-        located = self._locator_tenant(self._credential_id_from_logical(logical))
+        home = fixed_home(credential_id, tenant_id)
+        if home is not None:
+            return [home]
+        located = self._locator_tenant(credential_id)
         if is_usable_tenant_id(located):
-            ordered.append(tenant_key(str(located).strip(), logical))
-        ordered.extend(vault_read_key_candidates(logical, tenant_id))
-        seen: Set[str] = set()
-        unique: List[str] = []
-        for key in ordered:
-            if key in seen:
-                continue
-            seen.add(key)
-            unique.append(key)
-        found = first_existing_key(self.redis, unique)
-        if found:
-            return found
-        if is_usable_tenant_id(located):
-            return tenant_key(str(located).strip(), logical)
-        return self._scoped_vault_key(logical, tenant_id)
-    
-    def _make_cache_key(
-        self,
-        principal_id: str,
-        credential_key: str,
-        *,
-        tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
-    ) -> str:
-        """Generate Redis key for credential cache.
+            return [str(located).strip(), PLATFORM_HOME]
+        return [PLATFORM_HOME]
 
-        Includes tenant/motet from the *access request* so cache entries cannot be
-        reused across tenants or motets (authorization must not be bypassed on cache hit).
+    def _read_row(self, home: str, credential_id: str,
+                  stats: Optional[Dict[str, Any]] = None) -> Optional[tuple[Dict[str, Any], str]]:
+        """(metadata, ciphertext) of one row: Valkey first, filled from the record on a miss.
+
+        ``stats`` (optional) gets ``source`` and the record read's ``record_ms``.
         """
-        key = f"{self.cache_prefix}:{principal_id}:{credential_key}"
-        if tenant_id:
-            key = f"{key}:t:{tenant_id}"
-        if motet_id:
-            key = f"{key}:m:{motet_id}"
-        return self._scoped_vault_key(key, tenant_id)
-    
-    def _make_audit_key(self, credential_id: str, tenant_id: Optional[str] = None) -> str:
-        """Generate Redis key for audit logs."""
-        return self._scoped_vault_key(f"{self.audit_prefix}:{credential_id}", tenant_id)
+        keys = self._row_keys(home, credential_id)
+        try:
+            pipe = self.redis.pipeline()
+            pipe.hgetall(keys["metadata"])
+            pipe.hgetall(keys["credential"])
+            pipe.get(keys["generation"])
+            metadata_raw, credential_raw, generation = pipe.execute()
+        except Exception as exc:
+            if not self._kek_past_sleeping_valkey(home, credential_id, exc):
+                raise
+            return self._read_record_only(home, credential_id, stats)
+        encrypted = (credential_raw or {}).get("encrypted_data") or (credential_raw or {}).get(b"encrypted_data")
+        if metadata_raw and encrypted:
+            if stats is not None:
+                stats["source"] = "valkey"
+            return decode_hash_fields(metadata_raw), redis_text(encrypted)
+        started = time.perf_counter()
+        row = self.record.get(home, credential_id)
+        if stats is not None:
+            stats["record_ms"] = stats.get("record_ms", 0.0) + (time.perf_counter() - started) * 1000
+            stats["source"] = "record"
+        if row is None:
+            if metadata_raw or credential_raw:
+                # A half row is a stale cache entry: the record has none.
+                self.redis.delete(keys["metadata"], keys["credential"])
+            return None
+        self._fill_row(row, generation)
+        return decode_hash_fields(row.metadata), row.encrypted_data
 
-    def _clear_credential_cache(self, credential_id: str) -> int:
-        """Delete cache hashes for *credential_id* (legacy and tenant-prefixed).
+    @staticmethod
+    def _kek_past_sleeping_valkey(home: str, credential_id: str, exc: BaseException) -> bool:
+        """Whether a failed Valkey read of this row is a tenant KEK's, refused because its tenant's Valkey sleeps or is down.
 
-        SCAN iteration plus the delete run together via ``run_blocking_io``
-        (thread offload on a portal; inline off it).
+        Down is a Valkey with no seat record: the start that brings it back
+        opens its volume with a key wrapped under this KEK, so the KEK cannot
+        wait for the Valkey.
         """
+        if home == PLATFORM_HOME or not is_tenant_kek_credential(credential_id):
+            return False
+        from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
+        from motet.core.distributed.tenant_valkeys import TenantValkeyNotRecorded
 
-        def _clear_blocking() -> int:
-            cache_keys: List[Any] = []
-            seen: set[str] = set()
-            prefixes = (
-                self.cache_prefix,
-                product_key(self.cache_prefix),
-            )
-            seen_patterns: set[str] = set()
-            for prefix in prefixes:
-                for pattern in (
-                    f"{prefix}:*:{credential_id}*",
-                    f"*:{prefix}:*:{credential_id}*",
-                ):
-                    if pattern in seen_patterns:
-                        continue
-                    seen_patterns.add(pattern)
-                    for raw in self.sync_redis_client.scan_iter(match=pattern, count=100) or []:
-                        key = self._decode_member(raw)
-                        if not key or key in seen:
-                            continue
-                        seen.add(key)
-                        cache_keys.append(raw)
-            if cache_keys:
-                self.sync_redis_client.delete(*cache_keys)
-            return len(cache_keys)
+        return is_asleep_error(exc) or isinstance(exc, TenantValkeyNotRecorded)
 
-        return run_blocking_io(_clear_blocking)
+    def _read_record_only(self, home: str, credential_id: str,
+                          stats: Optional[Dict[str, Any]] = None) -> Optional[tuple[Dict[str, Any], str]]:
+        """(metadata, ciphertext) from the record alone: a tenant KEK row while its tenant's Valkey sleeps or is down.
 
-    def _get_envelope_provider(self):
-        """Lazily initialize the envelope encryption provider to avoid circular imports."""
-        if self._envelope_provider is None:
-            from .encryption_service import get_encryption_service  # Local import to avoid circular dependency
-
-            self._envelope_provider = get_encryption_service()
-        return self._envelope_provider
-
-    def _resolve_cache_tenant_id(
-        self,
-        request: 'CredentialAccessRequest',
-        metadata: Dict[str, Any],
-    ) -> Optional[str]:
-        """Resolve tenant_id for cache encryption."""
-        if request.tenant_id:
-            return request.tenant_id
-        tenant_id = metadata.get("tenant_id")
-        return tenant_id
-
-    def _write_cache_entry(self, cache_key: str, payload: Dict[str, Any], tenant_id: str) -> None:
-        """Encrypt and persist a cache entry."""
-        try:
-            from .encryption_contexts import EncryptionContext
-            from .json_helpers import json_dumps_compact_bytes
-
-            provider = self._get_envelope_provider()
-            payload_bytes = json_dumps_compact_bytes(payload)
-            encrypt_result = envelope_encrypt_bytes(
-                payload_bytes,
-                tenant_id,
-                provider,  # type: ignore[arg-type]  # EncryptionService satisfies EnvelopeKeyProvider at runtime
-                context=EncryptionContext.VAULT_CACHE.value,
-            )
-            envelope = {
-                **encrypt_result.envelope,
-                "schema_version": "vault-cache-envelope-v1",
-                "encryption": {**encrypt_result.envelope["encryption"]},
-            }
-            envelope["encryption"]["encryption_time_ms"] = round(encrypt_result.encryption_time_ms, 2)
-            envelope["encryption"]["dek_wrap_time_ms"] = round(encrypt_result.dek_wrap_time_ms, 2)
-
-            store_structured_data_sync(
-                "vault_service",
-                cache_key,
-                {"_envelope": envelope},
-                format_type="hash",
-            )
-            self.redis.expire(cache_key, self._cache_ttl)
-        except Exception as exc:
-            logger.error(
-                "vault_cache_encryption_failed",
-                cache_key=cache_key,
-                tenant_id=tenant_id,
-                error=str(exc),
-            )
-
-    def _decrypt_cache_entry(self, cache_data: Dict[str, Any], cache_key: str) -> Optional[Dict[str, Any]]:
-        """Decrypt a cached credential payload."""
-        envelope = cache_data.get("_envelope")
-        if not envelope:
-            logger.warning("vault_cache_missing_envelope", cache_key=cache_key)
-            self.redis.delete(cache_key)
+        Nothing is written to Valkey (a write would not reach it); ``stats["source"]`` is ``record_asleep``.
+        """
+        started = time.perf_counter()
+        row = self.record.get(home, credential_id)
+        if stats is not None:
+            stats["record_ms"] = stats.get("record_ms", 0.0) + (time.perf_counter() - started) * 1000
+            stats["source"] = RECORD_ASLEEP_SOURCE
+        logger.info("vault_kek_read_from_record", home=home, credential_id=credential_id, found=row is not None,
+                    reason="tenant_valkey_asleep_or_down")
+        if row is None:
             return None
+        return decode_hash_fields(row.metadata), row.encrypted_data
 
+    def _fill_row(self, row: VaultRow, generation: Any) -> None:
+        """Copy a record row into Valkey unless a writer touched it since ``generation`` was read."""
+        if not row.metadata:
+            return
+        keys = self._row_keys(row.home, row.credential_id)
+        ttl = None
+        if row.expires_at is not None:
+            ttl = int((row.expires_at - datetime.now(timezone.utc)).total_seconds())
+        cache.fill(
+            self.redis, keys["generation"], generation,
+            [cache.CacheTarget(keys["credential"], {"encrypted_data": row.encrypted_data}),
+             cache.CacheTarget(keys["metadata"], dict(row.metadata))],
+            ttl=ttl, label="vault",
+        )
+
+    def _find_row(
+        self, credential_id: str, tenant_id: Optional[str], stats: Optional[Dict[str, Any]] = None,
+    ) -> Optional[tuple[str, Dict[str, Any], str]]:
+        """(home, metadata, ciphertext) of the row a caller resolves, or None."""
+        for home in self._candidate_homes(credential_id, tenant_id):
+            found = self._read_row(home, credential_id, stats)
+            if found is not None:
+                return home, found[0], found[1]
+        return None
+
+    def _invalidate_row_retrying(self, home: str, credential_id: str) -> bool:
+        """Drop the Valkey copy of a row a writer just changed in the record (generation first), with retries.
+
+        False when Valkey refused every attempt.
+        """
+        keys = self._row_keys(home, credential_id)
+        invalidated = cache.invalidate_retrying(
+            self.redis, keys["generation"], [keys["metadata"], keys["credential"]],
+            label="vault", what=f"{home}/{credential_id}",
+        )
+        if invalidated:
+            self._drop_locator(credential_id)
+        return invalidated
+
+    def _drop_locator(self, credential_id: str) -> None:
+        """Delete the id's locator after its copy, retried once: a stale one only sends a tenantless read to a miss there.
+
+        One that cannot be deleted still lapses with its TTL (``LOCATOR_TTL_SECONDS``).
+        """
+        for attempt in (1, 2):
+            try:
+                self.redis.delete(self._locate_key(credential_id))
+                return
+            except Exception as exc:
+                logger.warning("vault_locator_drop_failed", credential_id=credential_id, attempt=attempt,
+                               error=str(exc), error_type=type(exc).__name__)
+
+    def _announce_change(self, home: str, credential_id: str, action: str) -> None:
+        """Tell every process to drop its in-process copy (``vault.credential_changed``).
+
+        Published on the row's tenant channel (``motet:events:channel`` for a
+        platform row); each process's ``VaultCacheObserver`` evicts on it. A
+        tenant KEK row is announced on ``motet:events:channel`` as well: the
+        platform workers seal every tenant's commands and cache every
+        tenant's KEK, but they hear only that channel.
+        """
         try:
-            from .encryption_contexts import EncryptionContext
-            from .json_helpers import json_loads
+            from ..distributed.tenant_keys import TENANT_KEK_CREDENTIAL_PREFIX, event_bus_channel
+            from ..workers.events import global_bus
+            from ..workers.observers import EventPriority
 
-            provider = self._get_envelope_provider()
-            decrypt_result = envelope_decrypt_bytes(
-                envelope,
-                provider,  # type: ignore[arg-type]  # EncryptionService satisfies EnvelopeKeyProvider at runtime
-                context=EncryptionContext.VAULT_CACHE.value,
-            )
-            payload = json_loads(decrypt_result.plaintext.decode("utf-8", errors="ignore"))
-            return payload
+            tenants = [None if home == PLATFORM_HOME else home]
+            if tenants[0] is not None and credential_id.startswith(TENANT_KEK_CREDENTIAL_PREFIX):
+                tenants.append(None)
+            # Once per channel: the shared MCP discovery identity's channel is the platform's.
+            channels: Dict[str, Optional[str]] = {}
+            for tenant_id in tenants:
+                channels.setdefault(event_bus_channel(tenant_id), tenant_id)
+            for tenant_id in channels.values():
+                global_bus.publish({
+                    "kind": VAULT_CHANGED_EVENT,
+                    "source": "vault_service",
+                    "priority": EventPriority.HIGH.value,
+                    "data": {
+                        "credential_id": credential_id,
+                        "tenant_id": tenant_id,
+                        "action": action,
+                    },
+                })
         except Exception as exc:
-            logger.error(
-                "vault_cache_decryption_failed",
-                cache_key=cache_key,
-                error=str(exc),
-            )
-            self.redis.delete(cache_key)
+            logger.error("vault_change_event_failed", credential_id=credential_id, home=home,
+                         action=action, error=str(exc), exc_info=True)
+
+    def credential_exists(self, credential_id: str, tenant_id: Optional[str] = None) -> bool:
+        """True when the record holds a row for ``credential_id`` where a write by ``tenant_id`` would land."""
+        return self.record.exists(self._home_for(credential_id, tenant_id), credential_id)
+
+    def readable_row(self, request: CredentialAccessRequest) -> Optional[Dict[str, str]]:
+        """Where the row ``retrieve_credential`` would return to this caller lives, or None when it would return none.
+
+        ``{"home", "scope"}`` of a row that is found, that the caller's scope
+        check passes and that has not expired. Only the row's metadata is
+        read: nothing is decrypted. Raises what a
+        vault that cannot be read raises.
+        """
+        found = self._find_row(request.credential_key, request.tenant_id)
+        if found is None:
             return None
-    
+        home, metadata, _ = found
+        if not self._check_authorization(request, metadata):
+            return None
+        expiry = parse_expires_at(metadata.get("expires_at"))
+        if expiry is not None and not is_live(expiry):
+            return None
+        return {"home": home, "scope": str(metadata.get("scope") or CredentialScope.PRINCIPAL.value)}
+
+    def tenant_credential_ids(self, tenant_id: str, prefix: str = "") -> List[str]:
+        """The ids of ``tenant_id``'s own rows (its home only) that start with ``prefix``, sorted."""
+        if not is_usable_tenant_id(tenant_id):
+            return []
+        home = normalize_tenant_id(tenant_id)
+        return sorted(cid for row_home, cid in self.record.list_ids([home])
+                      if row_home == home and cid.startswith(prefix))
+
+    def read_tenant_row(self, tenant_id: str, credential_id: str) -> Optional[tuple]:
+        """(metadata, decrypted data) of ``tenant_id``'s own row, or None; no scope check.
+
+        For the platform's views of a tenant's rows (a bundle's secret
+        status); callers decide who may see what and never return the data.
+        """
+        if not is_usable_tenant_id(tenant_id):
+            return None
+        return self._read_decrypted(normalize_tenant_id(tenant_id), credential_id)
+
+    def read_platform_row(self, credential_id: str) -> Optional[tuple]:
+        """(metadata, decrypted data) of the platform's own row (a ``platform:`` id), or None; no scope check.
+
+        For the platform's in-process reads of its private rows (a tenant
+        Valkey's password); never a seat's, never returned to a caller.
+        """
+        return self._read_decrypted(PLATFORM_HOME, credential_id)
+
+    def _read_decrypted(self, home: str, credential_id: str) -> Optional[tuple]:
+        found = self._read_row(home, credential_id)
+        if found is None:
+            return None
+        metadata, encrypted = found
+        data = self.encryption.decrypt_credential(encrypted) if encrypted else None
+        return self._clean_metadata_for_parsing(dict(metadata)), data
+
     def store_credential(
         self,
         credential_id: str,
         credential_data: Dict[str, Any],
         credential_type: CredentialType,
         scope: CredentialScope,
-        security_level: CredentialSecurityLevel,
         principal_id: str,
         tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         expires_at: Optional[datetime] = None,
         tags: Optional[List[str]] = None,
-        description: str = ""
+        description: str = "",
+        if_absent: bool = False,
     ) -> bool:
         """
         Store a credential in the vault.
-        
+
         Args:
             credential_id: Unique identifier for the credential
             credential_data: The actual credential data to store
             credential_type: Type of credential
             scope: Access scope for the credential
-            security_level: Security classification level
             principal_id: ID of the principal storing the credential
             tenant_id: Optional tenant ID for tenant-scoped credentials
-            motet_id: Optional motet ID for motet-scoped credentials
+            project_id: Optional project ID for project-scoped credentials
             expires_at: Optional expiration time
             tags: Optional tags for categorization
             description: Optional description
-            
+            if_absent: Store only when the record has no row for this id
+                (False, nothing written, when it has one)
+
         Returns:
             True if credential was stored successfully
         """
         try:
+            owner = principal_id
+            if is_bundle_credential(credential_id):
+                placed = bundle_row_placement(credential_id, tenant_id, principal_id)
+                if placed is None:
+                    logger.warning("vault_bundle_row_store_refused", credential_id=credential_id,
+                                   tenant_id=tenant_id, principal_id=principal_id)
+                    return False
+                scope, owner = placed
             # Create metadata
             metadata = CredentialMetadata(
                 credential_id=credential_id,
                 credential_type=credential_type,
                 scope=scope,
-                security_level=security_level,
-                principal_id=principal_id,
+                principal_id=owner,
                 tenant_id=tenant_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 created_by=principal_id,
                 expires_at=expires_at,
                 tags=tags or [],
                 description=description
             )
-            
+
             # Encrypt credential data
             encrypted_data = self.encryption.encrypt_credential(credential_data)
-            
-            # Use distributed lock to ensure atomic storage
-            lock_key = f"lock:vault:store:{credential_id}"
-            lock = acquire_distributed_lock_sync(
-                "vault_service", 
-                lock_key, 
-                lock_value=_get_process_instance_id(),  # Use unique instance ID instead of PID
-                ttl_seconds=self._lock_ttl
+
+            metadata_dict = metadata.__dict__.copy()
+            metadata_dict["scope"] = metadata.scope.value
+            metadata_dict["credential_type"] = metadata.credential_type.value
+            if metadata_dict.get("expires_at") is not None and hasattr(metadata_dict["expires_at"], "isoformat"):
+                metadata_dict["expires_at"] = metadata_dict["expires_at"].isoformat()
+            home = self._home_for(credential_id, tenant_id)
+            row = VaultRow(
+                home=home,
+                credential_id=credential_id,
+                encrypted_data=encrypted_data,
+                metadata=encode_hash_fields(metadata_dict),
+                expires_at=parse_expires_at(expires_at),
             )
-            
-            if not lock:
-                logger.error("Failed to acquire lock for credential storage", credential_id=credential_id)
+
+            # The record first (one atomic statement), then the Valkey copy goes.
+            if not self.record.put(row, if_absent=if_absent):
+                logger.info("vault_store_skipped_existing_row", credential_id=credential_id, home=home)
                 return False
-            
-            # Register lock in Redis for cleanup on shutdown (thread-safe, distributed)
-            _register_lock_in_redis(lock_key)
-            
-            try:
-                # Store encrypted credential data
-                store_structured_data_sync(
-                    "vault_service",
-                    self._make_credential_key(credential_id, tenant_id),
-                    {"encrypted_data": encrypted_data},
-                    format_type="hash"
-                )
-                
-                # Store metadata (convert enums to their values and handle None values)
-                metadata_dict = metadata.__dict__.copy()
-                metadata_dict["scope"] = metadata.scope.value
-                metadata_dict["credential_type"] = metadata.credential_type.value
-                metadata_dict["security_level"] = metadata.security_level.value
-                
-                # Handle None values for datetime fields
-                if metadata_dict.get("expires_at") is None:
-                    metadata_dict["expires_at"] = None
-                elif hasattr(metadata_dict["expires_at"], 'isoformat'):
-                    metadata_dict["expires_at"] = metadata_dict["expires_at"].isoformat()
-                
-                store_structured_data_sync(
-                    "vault_service",
-                    self._make_metadata_key(credential_id, tenant_id),
-                    metadata_dict,
-                    format_type="hash"
-                )
-                self._write_locate(credential_id, tenant_id)
-                self._index_add(credential_id, tenant_id)
-                
-                cleared = self._clear_credential_cache(credential_id)
-                logger.debug(
-                    "Cleared cache for credential",
-                    credential_id=credential_id,
-                    principal_id=principal_id,
-                    cleared=cleared,
-                )
-                
-                # Set TTL if credential expires
-                if expires_at:
-                    ttl_seconds = int((expires_at - datetime.utcnow()).total_seconds())
-                    if ttl_seconds > 0:
-                        self.redis.expire(self._make_credential_key(credential_id, tenant_id), ttl_seconds)
-                        self.redis.expire(self._make_metadata_key(credential_id, tenant_id), ttl_seconds)
-                
-                logger.info("Credential stored successfully",
-                           credential_id=credential_id,
-                           credential_type=credential_type.value if hasattr(credential_type, 'value') else credential_type,
-                           scope=scope.value if hasattr(scope, 'value') else scope,
-                           security_level=security_level.value if hasattr(security_level, 'value') else security_level,
-                           principal_id=principal_id)
-                
-                return True
-                
-            finally:
-                # Unregister lock from Redis and release it
-                _unregister_lock_from_redis(lock_key)
-                lock.release_sync()
-                
+            invalidated = self._invalidate_row_retrying(home, credential_id)
+
+            self._announce_change(home, credential_id, "stored")
+            if not invalidated:
+                return False
+            logger.info("Credential stored successfully",
+                       credential_id=credential_id,
+                       home=home,
+                       credential_type=credential_type.value if hasattr(credential_type, 'value') else credential_type,
+                       scope=scope.value if hasattr(scope, 'value') else scope,
+                       principal_id=principal_id)
+            return True
+
         except Exception as e:
             logger.error("Failed to store credential",
                         credential_id=credential_id,
                         error=str(e),
                         exc_info=True)
             return False
-    
+
     def retrieve_credential(
         self,
         request: CredentialAccessRequest
     ) -> CredentialAccessResponse:
         """
         Retrieve a credential from the vault.
-        
+
         Args:
             request: Credential access request with principal and scope information
-            
+
         Returns:
-            CredentialAccessResponse with credential data or error
+            CredentialAccessResponse with credential data, or ``success=False``
+            for a row that is absent, denied or expired
+
+        Raises:
+            RecordUnreadable: the row is there and does not decrypt
+            VaultUnavailable: Valkey or the record could not be read
         """
+        stats: Dict[str, Any] = {}
+        timings: Dict[str, float] = {}
         try:
-            # Check cache first.
-            # Skip the vault cache for encryption:tenant:* credentials to avoid
-            # circular recursion (see write path comment below for full call chain).
-            cache_key = self._make_cache_key(
-                request.principal_id,
-                request.credential_key,
-                tenant_id=request.tenant_id,
-                motet_id=request.motet_id,
-            )
-            _skip_vault_cache = request.credential_key.startswith("encryption:tenant:")
-            cached_data = (
-                None
-                if _skip_vault_cache
-                else retrieve_structured_data_sync("vault_service", cache_key, format_type="hash")
-            )
-            
-            if cached_data:
-                cache_payload = self._decrypt_cache_entry(cached_data, cache_key)
-                if cache_payload:
-                    logger.info("Credential retrieved from cache",
-                               principal_id=request.principal_id,
-                               credential_key=request.credential_key)
-                    
-                    expires_at = None
-                    expires_at_str = cache_payload.get("expires_at")
-                    if expires_at_str and expires_at_str != "None":
-                        expires_at = datetime.fromisoformat(expires_at_str)
-                    if expires_at and datetime.utcnow() > expires_at:
-                        try:
-                            self.redis.delete(cache_key)
-                        except Exception:
-                            pass
-                        # Fall through to storage so we return a proper "expired" response
-                    else:
-                        return CredentialAccessResponse(
-                            success=True,
-                            credential_data=cache_payload.get("credential_data"),
-                            access_granted_at=datetime.utcnow(),
-                            expires_at=expires_at
-                        )
-            
-            # Retrieve from storage
-            metadata_key = self._resolve_vault_key(
-                self._make_metadata_logical(request.credential_key), request.tenant_id
-            )
-            metadata_data = retrieve_structured_data_sync("vault_service", metadata_key, format_type="hash")
-            
-            if not metadata_data:
+            started = time.perf_counter()
+            found = self._find_row(request.credential_key, request.tenant_id, stats)
+            timings["find"] = (time.perf_counter() - started) * 1000
+            if "record_ms" in stats:
+                timings["record"] = stats["record_ms"]
+            if found is None:
                 return CredentialAccessResponse(
                     success=False,
-                    error_message=f"Credential not found: {request.credential_key}"
+                    error_message=f"Credential not found: {request.credential_key}",
+                    timings_ms=timings,
                 )
-            
+            home, metadata_data, encrypted_data = found
+
             # Check authorization
             if not self._check_authorization(request, metadata_data):
                 return CredentialAccessResponse(
                     success=False,
                     error_message="Access denied: insufficient permissions"
                 )
-            
-            # Check expiration
-            expires_at_str = metadata_data.get("expires_at")
-            if expires_at_str and expires_at_str != "None":
-                try:
-                    expires_at = datetime.fromisoformat(expires_at_str)
-                    if datetime.utcnow() > expires_at:
-                        return CredentialAccessResponse(
-                            success=False,
-                            error_message="Credential has expired"
-                        )
-                except (ValueError, TypeError):
-                    pass
-            
-            # Retrieve and decrypt credential data
-            credential_key = self._resolve_vault_key(
-                self._make_credential_logical(request.credential_key), request.tenant_id
-            )
-            credential_data = retrieve_structured_data_sync("vault_service", credential_key, format_type="hash")
-            
-            if not credential_data:
+
+            # Check expiration (naive UTC on the response, as callers compare it)
+            expiry = parse_expires_at(metadata_data.get("expires_at"))
+            expires_at = expiry.astimezone(timezone.utc).replace(tzinfo=None) if expiry else None
+            if expiry is not None and not is_live(expiry):
                 return CredentialAccessResponse(
                     success=False,
-                    error_message="Credential data not found"
+                    error_message="Credential has expired"
                 )
             
-            # Decrypt credential data
-            encrypted_data = credential_data.get("encrypted_data")
             if not encrypted_data:
                 return CredentialAccessResponse(
                     success=False,
                     error_message="Invalid credential format"
                 )
-            
-            decrypted_data = self.encryption.decrypt_credential(encrypted_data)
-            
-            # Update access tracking
-            self._update_access_tracking(request, metadata_data)
-            
-            # Cache the credential (enveloped).
-            # Skip caching for encryption:tenant:* keys to avoid infinite recursion:
-            # EncryptionService.get_tenant_key → vault.retrieve_credential →
-            # _write_cache_entry → envelope_encrypt_bytes → wrap_key →
-            # get_tenant_key (key not yet in _key_cache) → retrieve_credential → ∞
-            # These keys are already cached in EncryptionService._key_cache.
-            _skip_cache = request.credential_key.startswith("encryption:tenant:")
-            if not _skip_cache:
-                cache_payload = {
-                    "credential_data": decrypted_data,
-                    "expires_at": metadata_data.get("expires_at"),
-                    "cached_at": datetime.utcnow().isoformat()
-                }
-                cache_tenant_id = self._resolve_cache_tenant_id(request, metadata_data)
-                if cache_tenant_id:
-                    self._write_cache_entry(cache_key, cache_payload, cache_tenant_id)
-                else:
-                    logger.warning(
-                        "vault_cache_skipped_missing_tenant",
-                        principal_id=request.principal_id,
-                        credential_key=request.credential_key
-                    )
-            
+
+            started = time.perf_counter()
+            try:
+                decrypted_data = self.encryption.decrypt_credential(encrypted_data)
+            except RuntimeError as exc:
+                # The row is there and does not open: never "not found", and
+                # never a reason for a caller to write a new value over it.
+                raise unreadable_record("vault", f"{home}/{request.credential_key}", request.tenant_id, exc) from exc
+            timings["decrypt"] = (time.perf_counter() - started) * 1000
+
             logger.info("Credential retrieved successfully",
                        principal_id=request.principal_id,
-                       credential_key=request.credential_key,
-                       security_level=metadata_data.get("security_level"))
-            
-            # Handle expires_at properly
-            expires_at = None
-            expires_at_str = metadata_data.get("expires_at")
-            if expires_at_str and expires_at_str != "None":
-                expires_at = datetime.fromisoformat(expires_at_str)
-            
+                       credential_key=request.credential_key)
+
             return CredentialAccessResponse(
                 success=True,
                 credential_data=decrypted_data,
                 access_granted_at=datetime.utcnow(),
-                expires_at=expires_at
+                expires_at=expires_at,
+                timings_ms=timings,
+                row_source=stats.get("source"),
             )
-            
+
+        except RecordUnreadable:
+            raise
         except Exception as e:
-            logger.error("Failed to retrieve credential",
+            # Valkey or the record unreachable: an outage, never "not found".
+            logger.error("vault_read_unavailable",
                         principal_id=request.principal_id,
                         credential_key=request.credential_key,
+                        tenant_id=request.tenant_id,
                         error=str(e),
+                        error_type=type(e).__name__,
                         exc_info=True)
-            return CredentialAccessResponse(
-                success=False,
-                error_message=f"Internal error: {str(e)}"
-            )
+            raise VaultUnavailable(request.credential_key, request.tenant_id, f"{type(e).__name__}: {e}") from e
     
     def _clean_metadata_for_parsing(self, metadata_data: Dict[str, Any]) -> Dict[str, Any]:
         """Clean metadata data for Pydantic parsing."""
@@ -1053,9 +811,6 @@ class DistributedVaultService:
         # Handle string 'None' values
         if cleaned.get("expires_at") == "None":
             cleaned["expires_at"] = None
-        
-        if cleaned.get("last_accessed_at") == "None":
-            cleaned["last_accessed_at"] = None
         
         # Parse datetime strings
         created_at = cleaned.get("created_at")
@@ -1072,13 +827,6 @@ class DistributedVaultService:
             except (ValueError, TypeError):
                 cleaned["expires_at"] = None
         
-        last_accessed_at = cleaned.get("last_accessed_at")
-        if isinstance(last_accessed_at, str) and last_accessed_at != "None":
-            try:
-                cleaned["last_accessed_at"] = datetime.fromisoformat(last_accessed_at)
-            except (ValueError, TypeError):
-                cleaned["last_accessed_at"] = None
-        
         # Parse tags from JSON string
         tags_raw = cleaned.get("tags")
         if isinstance(tags_raw, str):
@@ -1086,14 +834,7 @@ class DistributedVaultService:
                 cleaned["tags"] = json.loads(tags_raw)
             except (json.JSONDecodeError, TypeError):
                 cleaned["tags"] = []
-        
-        # Parse access_count as integer
-        if cleaned.get("access_count"):
-            try:
-                cleaned["access_count"] = int(cleaned["access_count"])
-            except (ValueError, TypeError):
-                cleaned["access_count"] = 0
-        
+
         return cleaned
 
     def _check_authorization(
@@ -1119,10 +860,17 @@ class DistributedVaultService:
                 return (metadata.get("tenant_id") == request.tenant_id and
                         request.tenant_id is not None)
             
-            # Motet scope - accessible to principals in the same motet
-            if credential_scope == CredentialScope.MOTET:
-                return (metadata.get("motet_id") == request.motet_id and
-                        request.motet_id is not None)
+            # Project scope - accessible to principals in the same project of the
+            # same tenant. A caller that carries a tenant must match the row's;
+            # project ids repeat across tenants ("default"), so alone they are
+            # not an authorization boundary.
+            if credential_scope == CredentialScope.PROJECT:
+                if is_usable_tenant_id(request.tenant_id) and (
+                    metadata.get("tenant_id") != request.tenant_id
+                ):
+                    return False
+                return (metadata.get("project_id") == request.project_id and
+                        request.project_id is not None)
             
             return False
             
@@ -1131,60 +879,26 @@ class DistributedVaultService:
                         principal_id=request.principal_id,
                         error=str(e))
             return False
-    
-    def _update_access_tracking(
-        self,
-        request: CredentialAccessRequest,
-        metadata: Dict[str, Any]
-    ) -> None:
-        """Update access tracking and audit logs."""
-        try:
-            # Update metadata with access information
-            metadata_key = self._resolve_vault_key(
-                self._make_metadata_logical(request.credential_key), request.tenant_id
-            )
-            metadata["last_accessed_at"] = datetime.utcnow().isoformat()
-            metadata["access_count"] = metadata.get("access_count", 0) + 1
-            
-            store_structured_data_sync("vault_service", metadata_key, metadata, format_type="hash")
-            
-            # Create audit log entry
-            audit_entry = {
-                "credential_id": request.credential_key,
-                "principal_id": request.principal_id,
-                "tenant_id": request.tenant_id,
-                "motet_id": request.motet_id,
-                "access_time": datetime.utcnow().isoformat(),
-                "action": "retrieve",
-                "security_level": metadata.get("security_level")
-            }
-            
-            audit_key = self._make_audit_key(request.credential_key)
-            pipe = self.redis.pipeline()
-            pipe.lpush(audit_key, json.dumps(audit_entry))
-            pipe.expire(audit_key, 86400 * 30)  # Keep audit logs for 30 days
-            pipe.execute()
-            
-        except Exception as e:
-            logger.error("Failed to update access tracking",
-                        principal_id=request.principal_id,
-                        error=str(e))
-    
+
     def list_credentials(
         self,
         principal_id: str,
         tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         credential_type: Optional[CredentialType] = None,
         include_all: bool = False
     ) -> List[CredentialMetadata]:
         """
         List credentials accessible to the principal.
+
+        Which rows exist comes from the record: a known tenant's rows and the
+        platform's, or every row for a caller without a tenant. Each row's
+        metadata is read through Valkey.
         
         Args:
             principal_id: Principal ID for authorization checks
             tenant_id: Optional tenant ID filter
-            motet_id: Optional motet ID filter
+            project_id: Optional project ID filter
             credential_type: Optional credential type filter
             include_all: If True, bypass authorization checks and return all credentials
                         (useful for ops dashboard/admin views)
@@ -1193,12 +907,15 @@ class DistributedVaultService:
             List of credential metadata
         """
         try:
+            homes: Optional[List[str]] = None
+            if is_usable_tenant_id(tenant_id):
+                homes = [normalize_tenant_id(tenant_id), PLATFORM_HOME]
             accessible_credentials = []
-            for credential_id, idx_tenant in self._iter_indexed_credentials(tenant_id):
-                key = self._make_metadata_key(credential_id, idx_tenant)
-                metadata_data = retrieve_structured_data_sync("vault_service", key, format_type="hash")
-                if not metadata_data:
+            for home, credential_id in self.record.list_ids(homes):
+                found = self._read_row(home, credential_id)
+                if found is None:
                     continue
+                metadata_data = dict(found[0])
                 
                 # Skip authorization check if include_all is True
                 if not include_all:
@@ -1206,7 +923,7 @@ class DistributedVaultService:
                     request = CredentialAccessRequest(
                         principal_id=principal_id,
                         tenant_id=tenant_id,
-                        motet_id=motet_id,
+                        project_id=project_id,
                         credential_key=metadata_data.get("credential_id", "")
                     )
                     
@@ -1219,16 +936,26 @@ class DistributedVaultService:
                 
                 # Clean up the metadata data for Pydantic parsing
                 cleaned_data = self._clean_metadata_for_parsing(metadata_data)
-                accessible_credentials.append(CredentialMetadata(**cleaned_data))
-            
+                try:
+                    accessible_credentials.append(CredentialMetadata(**cleaned_data))
+                except ValidationError as exc:
+                    # One row whose metadata does not validate is left out (logged), so it cannot hide the rest.
+                    logger.warning("vault_list_row_metadata_invalid", home=home, credential_id=credential_id,
+                                   errors=[e.get("msg") for e in exc.errors()])
+
             return accessible_credentials
-            
+
+        except RecordUnreadable:
+            raise
         except Exception as e:
-            logger.error("Failed to list credentials",
+            # Valkey or the record unreachable: an outage, never "no credentials".
+            logger.error("vault_list_unavailable",
                         principal_id=principal_id,
                         include_all=include_all,
-                        error=str(e))
-            return []
+                        error=str(e),
+                        error_type=type(e).__name__,
+                        exc_info=True)
+            raise VaultUnavailable("(list)", tenant_id, f"{type(e).__name__}: {e}") from e
     
     def delete_credential(
         self,
@@ -1236,16 +963,12 @@ class DistributedVaultService:
         principal_id: str,
         tenant_id: Optional[str] = None,
     ) -> bool:
-        """Delete a credential from the vault."""
+        """Delete a credential: the record's row, then its Valkey copy, then every process's copy."""
         try:
-            # Check if principal has permission to delete
-            metadata_key = self._resolve_vault_key(
-                self._make_metadata_logical(credential_id), tenant_id
-            )
-            metadata_data = retrieve_structured_data_sync("vault_service", metadata_key, format_type="hash")
-            
-            if not metadata_data:
+            found = self._find_row(credential_id, tenant_id)
+            if found is None:
                 return False
+            home, metadata_data, _ = found
             
             # Authorization check:
             # - Global credentials (empty stored principal_id) can be deleted by any authenticated user
@@ -1261,106 +984,43 @@ class DistributedVaultService:
                               stored_principal_id=stored_principal_id)
                 return False
             
-            # Use distributed lock for atomic deletion
-            lock_key = f"lock:vault:delete:{credential_id}"
-            lock = acquire_distributed_lock_sync(
-                "vault_service", 
-                lock_key, 
-                lock_value=_get_process_instance_id(),  # Use unique instance ID instead of PID
-                ttl_seconds=self._lock_ttl
-            )
-            
-            if not lock:
+            self.record.delete(home, credential_id)
+            invalidated = self._invalidate_row_retrying(home, credential_id)
+
+            self._announce_change(home, credential_id, "deleted")
+            if not invalidated:
                 return False
-            
-            # Register lock in Redis for cleanup on shutdown (thread-safe, distributed)
-            _register_lock_in_redis(lock_key)
-            
-            try:
-                # Delete credential data and metadata
-                stored_tenant = str(metadata_data.get("tenant_id") or "") or None
-                delete_candidate_keys(
-                    self.redis,
-                    tenant_key(stored_tenant, self._make_credential_logical(credential_id))
-                    if stored_tenant
-                    else self._make_credential_logical(credential_id),
-                )
-                delete_candidate_keys(
-                    self.redis,
-                    tenant_key(stored_tenant, self._make_metadata_logical(credential_id))
-                    if stored_tenant
-                    else self._make_metadata_logical(credential_id),
-                )
-                delete_candidate_keys(
-                    self.redis,
-                    self._locate_key(credential_id),
-                )
-                index_tenant = stored_tenant if is_usable_tenant_id(stored_tenant) else None
-                self._index_remove(credential_id, index_tenant)
-                
-                self._clear_credential_cache(credential_id)
-                
-                logger.info("Credential deleted successfully",
-                           credential_id=credential_id,
-                           principal_id=principal_id)
-                
-                return True
-                
-            finally:
-                # Unregister lock from Redis and release it
-                _unregister_lock_from_redis(lock_key)
-                lock.release_sync()
+            logger.info("Credential deleted successfully",
+                       credential_id=credential_id,
+                       home=home,
+                       principal_id=principal_id)
+            return True
                 
         except Exception as e:
             logger.error("Failed to delete credential",
                         credential_id=credential_id,
                         principal_id=principal_id,
-                        error=str(e))
+                        error=str(e),
+                        exc_info=True)
             return False
 
+    def forget_deleted_rows(self, home: str, credential_ids: Iterable[str]) -> int:
+        """Rows of ``home`` were deleted from the record in bulk (a tenant delete): drop every copy of each.
 
-# Convenience functions for easy integration
-def store_credential_for_principal(
-    credential_id: str,
-    credential_data: Dict[str, Any],
-    credential_type: CredentialType,
-    principal_id: str,
-    tenant_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
-    scope: CredentialScope = CredentialScope.PRINCIPAL,
-    security_level: CredentialSecurityLevel = CredentialSecurityLevel.CONFIDENTIAL
-) -> bool:
-    """Convenience function to store a credential for a principal."""
-    vault = DistributedVaultService()
-    return vault.store_credential(
-        credential_id=credential_id,
-        credential_data=credential_data,
-        credential_type=credential_type,
-        scope=scope,
-        security_level=security_level,
-        principal_id=principal_id,
-        tenant_id=tenant_id,
-        motet_id=motet_id
-    )
-
-
-def get_credential_for_principal(
-    credential_key: str,
-    principal_id: str,
-    tenant_id: Optional[str] = None,
-    motet_id: Optional[str] = None
-) -> Optional[Dict[str, Any]]:
-    """Convenience function to get a credential for a principal."""
-    vault = DistributedVaultService()
-    request = CredentialAccessRequest(
-        principal_id=principal_id,
-        tenant_id=tenant_id,
-        motet_id=motet_id,
-        credential_key=credential_key
-    )
-    
-    response = vault.retrieve_credential(request)
-    return response.credential_data if response.success else None
+        What ``delete_credential`` does after its record delete, per id: the
+        Valkey copy (generation first), then ``vault.credential_changed`` so
+        every process drops its in-process copy, a tenant's KEK included.
+        Without it a deleted tenant's KEK stays cached in every API and
+        platform process, and a tenant created again under the same id has
+        its commands sealed with a key its seats cannot read. Returns how
+        many Valkey copies could not be dropped (0 when all were).
+        """
+        refused = 0
+        for credential_id in credential_ids:
+            if not self._invalidate_row_retrying(home, credential_id):
+                refused += 1
+            self._announce_change(home, credential_id, "deleted")
+        return refused
 
 
 # Export main classes and functions
@@ -1368,11 +1028,9 @@ __all__ = [
     'DistributedVaultService',
     'CredentialType',
     'CredentialScope', 
-    'CredentialSecurityLevel',
     'CredentialMetadata',
     'CredentialAccessRequest',
     'CredentialAccessResponse',
-    'store_credential_for_principal',
-    'get_credential_for_principal'
+    'VAULT_CHANGED_EVENT',
 ]
 

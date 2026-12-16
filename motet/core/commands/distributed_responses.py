@@ -5,10 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-08
 
 Description:
     success/error response helpers for DistributedCommand (issue #158).
+    An error envelope's ``details`` carry the command's ids and the
+    exception's public attributes that are plain JSON data; anything else
+    (an SDK's HTTP request or response object) is left out, so the
+    envelope always serializes. An exception's own boolean ``retryable``
+    decides ``recoverable``.
 
 Usage:
     Mixed into DistributedCommand; not used standalone.
@@ -17,18 +22,45 @@ Usage:
 from __future__ import annotations
 
 from datetime import datetime
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import structlog
 
 from motet.core.commands.distributed_types import DistributedCommandContext
 from motet.core.commands.response_models import (
+    spend_amount,
     BaseCommandResponse,
     CommandError,
     CommandMetadata,
 )
 
 logger = structlog.get_logger(__name__)
+
+_UNSAFE = object()
+_SAFE_DEPTH = 4
+
+
+def _json_safe(value: Any, depth: int = 0) -> Any:
+    """``value`` when it is plain JSON data (enums by value), else ``_UNSAFE``."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Enum):
+        return _json_safe(value.value, depth)
+    if depth >= _SAFE_DEPTH:
+        return _UNSAFE
+    if isinstance(value, (list, tuple)):
+        items = [_json_safe(v, depth + 1) for v in value]
+        return _UNSAFE if any(v is _UNSAFE for v in items) else items
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            safe = _json_safe(v, depth + 1)
+            if not isinstance(k, str) or safe is _UNSAFE:
+                return _UNSAFE
+            out[k] = safe
+        return out
+    return _UNSAFE
 
 
 class DistributedCommandResponseMixin:
@@ -51,6 +83,12 @@ class DistributedCommandResponseMixin:
         def _estimate_data_size(self, data: Any) -> int: ...
 
         def _get_stream_event_count(self) -> int: ...
+
+    def _component(self) -> str:
+        """The component this command belongs to (``component_of``), for the response metadata."""
+        from motet.core.workers.components import command_component
+
+        return command_component(self)
 
     def _get_worker_id(self) -> Optional[str]:
         """
@@ -97,9 +135,10 @@ class DistributedCommandResponseMixin:
             execution_time_ms=execution_time_ms,
             worker_id=self._get_worker_id(),
             retry_count=self.retry_count,
-            capabilities_used=list(self.distributed_context.required_capabilities),
+            component=self._component(),
             resource_usage=resource_usage,
             data_size_bytes=self._estimate_data_size(data) if isinstance(data, dict) else None,
+            spend_usd=spend_amount(getattr(self, "_spend_usd", None)),
             queue_time_ms=self.queue_time_ms,
             network_time_ms=self.network_time_ms,
             streaming_enabled=streaming,
@@ -135,6 +174,11 @@ class DistributedCommandResponseMixin:
         Returns:
             bool: True if error is recoverable, False otherwise
         """
+        # An error that says whether it can be retried (ProviderError) decides.
+        retryable = getattr(error, "retryable", None)
+        if isinstance(retryable, bool):
+            return retryable
+
         # Check for specific recoverable error types
         recoverable_types = (
             TimeoutError,
@@ -184,13 +228,16 @@ class DistributedCommandResponseMixin:
             "task_id": self.distributed_context.task_id,
         }
         
-        # Add error attributes if available (filter out private attributes)
+        # Add the error's public attributes that are plain data. An SDK
+        # exception can hold its HTTP request and response; those are dropped
+        # so the envelope always serializes.
         if hasattr(error, '__dict__'):
-            error_attrs = {
-                k: v for k, v in error.__dict__.items() 
-                if not k.startswith('_')
-            }
-            details.update(error_attrs)
+            for key, value in error.__dict__.items():
+                if key.startswith('_'):
+                    continue
+                safe = _json_safe(value)
+                if safe is not _UNSAFE:
+                    details[key] = safe
         
         return details
 
@@ -208,7 +255,7 @@ class DistributedCommandResponseMixin:
         Automatically includes:
         - Standard status field ("success")
         - Command-specific result data
-        - Execution metadata (timing, worker, capabilities)
+        - Execution metadata (timing, worker, component)
         - Streaming metadata (if streaming was enabled)
         - Optional warnings for non-fatal issues
         

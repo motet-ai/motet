@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-04
 
 Description:
     Native Gemini adapter targeting the **generateContent** / **streamGenerateContent** API
@@ -22,6 +22,12 @@ Notes:
       that MUST be replayed with the call on later turns (400 otherwise). Captured as
       base64url on `ToolCallRequest.thought_signature` / `ToolCallCompleteEvent`, persisted
       in the canonical tool_call dict, and re-attached to the Part on replay.
+    - The turn's per-turn system text (``cache_volatile``: memory facts, Files, notes) is
+      rendered at the start of the turn's user message, not in ``system_instruction``, so the
+      prefix before the history is the same every turn and the implicit cache reaches it.
+    - A stream that fails ends with `provider_error_event`: a provider SDK's error
+      becomes a coded `ErrorEvent` (`provider_*` code, status, `retryable`), never the
+      SDK exception's text with its request and response.
 """
 
 from __future__ import annotations
@@ -50,8 +56,10 @@ from ....types import (
     ToolCallRequest,
     UsageEvent,
 )
+from ..provider_errors import provider_error_event
+from ..prompt_caching import move_turn_notes_into_user_message
 from ..async_sdk import await_sdk, build_gemini_client, iter_sdk_stream
-from ..base import CapabilityDescriptor
+from ..base import CapabilityDescriptor, request_model_name, require_model_name
 from ...registry import get_model_spec
 from ...specs import (
     CAP_JSON_MODE,
@@ -139,9 +147,15 @@ def _call_id_sort_key(call_id: str) -> int:
 
 
 def _extract_system_instruction(messages: List[Message]) -> Tuple[Optional[str], List[Message]]:
+    """The system text for ``system_instruction`` and the other messages.
+
+    The turn's per-turn system text (``cache_volatile``) goes into the turn's
+    user message first, so ``system_instruction`` stays the same from turn to
+    turn and Gemini's implicit cache reaches into the history.
+    """
     sys_chunks: List[str] = []
     remaining: List[Message] = []
-    for m in messages:
+    for m in move_turn_notes_into_user_message(messages):
         if m.role in {"system", "developer"}:
             if m.content:
                 sys_chunks.append(m.content)
@@ -174,7 +188,7 @@ def _image_parts_to_gemini(
 
     tenant_id = getattr(request_context, "tenant_id", None)
     principal_id = getattr(request_context, "principal_id", None)
-    motet_id = getattr(request_context, "motet_id", None)
+    project_id = getattr(request_context, "project_id", None)
     if not tenant_id or not principal_id:
         return []
 
@@ -214,7 +228,7 @@ def _image_parts_to_gemini(
                 str(artifact_id),
                 tenant_id=str(tenant_id),
                 principal_id=str(principal_id),
-                motet_id=str(motet_id) if motet_id else None,
+                project_id=str(project_id) if project_id else None,
             )
             if not isinstance(payload, (bytes, bytearray)):
                 continue
@@ -438,7 +452,7 @@ def _build_config(
     max_out = resolve_max_output_tokens(
         settings,
         provider="gemini",
-        model_name=settings.get("model_name") or settings.get("model"),
+        model_name=settings.get("model_name"),
         fallback=None,
     )
     temp_raw = settings.get("temperature", 0.2)
@@ -502,14 +516,12 @@ class GeminiGenerateContentAdapter:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         try:
-            from google import genai
+            pass
         except Exception as exc:
             raise RuntimeError("google-genai package not available") from exc
 
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for Gemini adapter")
+        model_name = require_model_name(request, adapter="Gemini")
 
         safe_messages, sanitize_stats = sanitize_orphan_tool_call_messages(request.messages)
         if sanitize_stats["removed_assistant_calls"] > 0 or sanitize_stats["removed_tool_messages"] > 0:
@@ -550,14 +562,14 @@ class GeminiGenerateContentAdapter:
 
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         try:
-            from google import genai
+            pass
         except Exception as exc:
             yield ErrorEvent(error_type="ImportError", message=str(exc))
             yield StopEvent(reason=StopReason.ERROR)
             return
 
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
+        model_name = request_model_name(request)
         if not model_name:
             yield ErrorEvent(error_type="ValueError", message="model_name required")
             yield StopEvent(reason=StopReason.ERROR)
@@ -634,7 +646,7 @@ class GeminiGenerateContentAdapter:
             yield StopEvent(reason=stop)
         except Exception as exc:
             logger.error("gemini_stream_failed", error=str(exc), error_type=type(exc).__name__, exc_info=True)
-            yield ErrorEvent(error_type=type(exc).__name__, message=str(exc))
+            yield provider_error_event(exc, self.provider)
             yield StopEvent(reason=StopReason.ERROR)
 
 

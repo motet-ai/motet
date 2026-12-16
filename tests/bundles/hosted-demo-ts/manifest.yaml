@@ -1,0 +1,11 @@
+format_version: "1"
+type: tools
+namespace: "hosted-demo-ts"
+name: "hosted-demo-ts"
+version: "0.1.1"
+description: "hosted-demo in TypeScript: format_table, upcall_bench and table_tool on the TypeScript SDK (@motet/sdk)."
+load_order:
+  - commands
+  - tools
+# What the code may reach through the motet context: nothing beyond its own parts.
+permissions: {}

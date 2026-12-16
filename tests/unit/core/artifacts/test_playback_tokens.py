@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for ADR-0118 Phase A.2 playback tokens: mint/verify roundtrip,
@@ -34,7 +34,7 @@ def _mint(**overrides) -> str:
         artifact_id="art-1",
         tenant_id="tenant-1",
         principal_id="principal-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         ttl_seconds=60,
         secret=SECRET,
     )
@@ -48,7 +48,7 @@ def test_mint_verify_roundtrip():
     assert claims.artifact_id == "art-1"
     assert claims.tenant_id == "tenant-1"
     assert claims.principal_id == "principal-1"
-    assert claims.motet_id == "motet-1"
+    assert claims.project_id == "motet-1"
     assert claims.expires_at > time.time()
 
 

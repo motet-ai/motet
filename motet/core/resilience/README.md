@@ -10,12 +10,12 @@
 
 ### Components
 - `breaker.py`: `CircuitBreaker`, `CircuitState`, `get_breaker`, `get_breaker_configured` with Prometheus metrics for transitions and blocked calls.
-- `retry.py`: `retry`, `retry_async`, `exponential_backoff` with jitter and caps.
-- `bulkhead.py`: `Bulkhead` and `bulkhead_async` decorator using asyncio.Semaphore.
+- `retry.py`: `retry` and `exponential_backoff` with jitter and caps; waits use `worker_sleep`.
+- `bulkhead.py`: `Bulkhead` and the `bulkhead_sync` decorator, on a `WorkerSemaphore`.
 
 ### Implemented
 - Circuit breaker transitions and blocked counters; integrated in tools/models.
-- Sync/async retry with exponential backoff; deterministic tests.
+- Retry with exponential backoff; deterministic tests.
 - Bulkhead concurrency limiting and decorator; concurrency tests.
 
 ### Planned

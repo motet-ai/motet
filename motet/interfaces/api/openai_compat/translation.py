@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-05
 
 Description:
     Translation between the OpenAI wire format and Motet canonical types for the
@@ -62,6 +62,7 @@ from ....core.models.adapters.provider_builtin_tools import (
 )
 from ....core.models.registry import list_models_with_keys
 from ....core.security.facade_policy import FacadePolicy
+from ....core.utils.env import parse_flag
 from ....core.types import (
     CanonicalToolSchema,
     ContentPart,
@@ -468,9 +469,7 @@ def parse_thinking_opt_in(req: ChatCompletionRequest) -> Optional[str]:
     opted_in = False
     if isinstance(effort_raw, str) and effort_raw.strip():
         opted_in = True
-    elif motet_enable is True or (
-        isinstance(motet_enable, str) and motet_enable.strip().lower() in {"1", "true", "yes"}
-    ):
+    elif parse_flag(motet_enable):
         opted_in = True
     elif reasoning is not None and reasoning is not False:
         # Cursor sends reasoning: {effort: "..."} or similar; an empty dict still

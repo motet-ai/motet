@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-05
 
 Description:
     Verifies deterministic transcript sequence behavior and finalize storage path.
-    Ensures pre-reserved transcript_sequence is honored, first-turn system-message
-    inclusion remains correct, empty tool_summaries are stored, in-thread
+    Ensures pre-reserved transcript_sequence is honored, system messages are
+    never stored, empty tool_summaries are stored, in-thread
     rows do not ingest another agent's tool invocations, and a journal
-    re-entry still issues memory.store so the recorded do() hydrates.
+    re-entry still issues memory.store_row so the recorded do() hydrates.
 
 Dependencies:
     - pytest: test framework
@@ -39,8 +39,8 @@ class FakeMemory:
     def __init__(self) -> None:
         self._items: Dict[str, Dict[str, Any]] = {}
 
-    def store(self, **kwargs: Any) -> Dict[str, Any]:
-        item_id = str(kwargs["item_id"])
+    def store_row(self, **kwargs: Any) -> Dict[str, Any]:
+        item_id = str(kwargs.get("item_id") or f"row-{len(self._items) + 1}")
         self._items[item_id] = {
             "id": item_id,
             "content": kwargs.get("content", ""),
@@ -51,7 +51,7 @@ class FakeMemory:
         return {"id": item_id}
 
     def store_memory(self, **kwargs: Any) -> Dict[str, Any]:
-        return self.store(**kwargs)
+        return self.store_row(**kwargs)
 
     def recall_conversation(self, *, conversation_id: str, types: List[str], limit: int) -> List[Any]:
         rows = [
@@ -135,7 +135,7 @@ def test_store_uses_explicit_transcript_sequence(monkeypatch: pytest.MonkeyPatch
     assert md.get("items")
 
 
-def test_first_turn_with_explicit_sequence_keeps_system_message(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_first_turn_never_stores_system_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     mem = FakeMemory()
     motet = _fake_motet(mem)
 
@@ -147,6 +147,7 @@ def test_first_turn_with_explicit_sequence_keeps_system_message(monkeypatch: pyt
         assistant_response: str,
         agent_id: str | None = None,
         pending_action: Dict[str, Any] | None = None,
+        assistant_metadata: Any = None,
     ) -> List[Message]:
         captured_roles[:] = [m.role for m in turn_messages]
         return [Message(role="assistant", content=assistant_response, agent_id=agent_id)]
@@ -166,8 +167,8 @@ def test_first_turn_with_explicit_sequence_keeps_system_message(monkeypatch: pyt
         transcript_sequence=777,
     )
 
-    # Sequence reservation metadata must not affect first-turn system inclusion.
-    assert captured_roles == ["system", "user"]
+    # The agent prompt and skill catalog are rebuilt each turn; only the user message is stored.
+    assert captured_roles == ["user"]
 
 
 def test_store_turn_transcript_duplicate_replay_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,15 +208,15 @@ def test_store_turn_transcript_replaying_still_calls_memory_store() -> None:
     """Journal re-entry must issue do(memory_store) even after a committed row.
 
     Spawn briefs write a transcript before the join wait. A duplicate-commit
-    short-circuit that skipped store() made the next composition call
+    short-circuit that skipped store_row() made the next composition call
     (join:core.gather) mismatch the recorded memory_store.
     """
     store_calls: List[Dict[str, Any]] = []
 
     class _CountingMemory(FakeMemory):
-        def store(self, **kwargs: Any) -> Dict[str, Any]:
+        def store_row(self, **kwargs: Any) -> Dict[str, Any]:
             store_calls.append(kwargs)
-            return super().store(**kwargs)
+            return super().store_row(**kwargs)
 
     mem = _CountingMemory()
     motet = _fake_motet(mem)
@@ -283,13 +284,65 @@ def test_store_turn_transcript_persists_thinking_text(monkeypatch: pytest.Monkey
         agent_id="core.default",
         transcript_sequence=9,
         thinking_text="  I should greet the user.  ",
+        thinking_ms=3400,
+        model_calls=[{"step": 1, "label": "Calling the model", "status": "done", "duration_ms": 900}],
     )
 
     assert result["canonical_transcript_stored"] is True
     rows = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)
     md = rows[0].metadata
     assert md.get("thinking_text") == "I should greet the user."
+    assert md.get("thinking_ms") == 3400
+    assert md.get("model_calls") == [{"label": "Calling the model", "status": "done", "step": 1, "duration_ms": 900}]
     assert all(item.get("content") != "I should greet the user." for item in md.get("items") or [])
+
+
+def test_thinking_ms_is_stored_only_with_thinking_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    monkeypatch.setattr(transcript_service, "parse_and_dedupe_tool_invocation_memories", lambda *a, **k: [])
+    monkeypatch.setattr(
+        transcript_codec,
+        "serialize_transcript_items",
+        lambda items: [{"role": i.role, "content": i.content} for i in items],
+    )
+
+    transcript_storage.store_turn_transcript(
+        motet,
+        messages=[Message(role="user", content="hello")],
+        assistant_response="world",
+        agent_id="core.default",
+        transcript_sequence=10,
+        thinking_ms=3400,
+    )
+
+    md = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)[0].metadata
+    assert "thinking_ms" not in md
+
+
+def test_coerce_model_calls_keeps_the_rows_a_client_shows() -> None:
+    rows = transcript_storage.coerce_model_calls([
+        {"step": 2, "label": " Calling the model ", "status": "done", "duration_ms": 1700.4, "model": "claude-haiku-5-5"},
+        {"label": "Calling the model", "status": "failed", "step": True},
+        {"label": "", "status": "done"},
+        "not a row",
+    ])
+    assert rows == [
+        {"label": "Calling the model", "status": "done", "step": 2, "duration_ms": 1700, "model": "claude-haiku-5-5"},
+        {"label": "Calling the model", "status": "failed"},
+    ]
+    assert transcript_storage.coerce_model_calls(None) == []
+
+
+def test_coerce_thinking_ms_keeps_positive_numbers_only() -> None:
+    assert transcript_storage.coerce_thinking_ms(3400) == 3400
+    assert transcript_storage.coerce_thinking_ms(1234.6) == 1235
+    assert transcript_storage.coerce_thinking_ms(0) is None
+    assert transcript_storage.coerce_thinking_ms(-5) is None
+    assert transcript_storage.coerce_thinking_ms(True) is None
+    assert transcript_storage.coerce_thinking_ms("3400") is None
+    assert transcript_storage.coerce_thinking_ms(None) is None
 
 
 def test_store_turn_transcript_persists_tool_summaries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -363,7 +416,7 @@ def test_store_turn_transcript_persists_display_media(monkeypatch: pytest.Monkey
                 "artifact_id": "art-shot-1",
                 "data": "should-not-persist",
             },
-            {"artifact_id": "art-shot-1", "mime_type": "image/png"},
+            {"kind": "file", "artifact_id": "art-shot-1", "mime_type": "image/png"},
             {"mime_type": "image/png"},
         ],
     )
@@ -380,6 +433,76 @@ def test_store_turn_transcript_persists_display_media(monkeypatch: pytest.Monkey
         },
     ]
     assert "should-not-persist" not in str(md)
+
+
+def test_store_turn_transcript_persists_the_turns_file_citations_without_passage_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    monkeypatch.setattr(transcript_service, "parse_and_dedupe_tool_invocation_memories", lambda *a, **k: [])
+    monkeypatch.setattr(
+        transcript_codec,
+        "serialize_transcript_items",
+        lambda items: [{"role": i.role, "content": i.content} for i in items],
+    )
+    passage = "Except for breach of confidentiality, total liability is limited to USD 2,400,000."
+
+    transcript_storage.store_turn_transcript(
+        motet,
+        messages=[Message(role="user", content="What is the cap?")],
+        assistant_response="The cap is USD 2,400,000 (msa.pdf, page 81).",
+        agent_id="core.default",
+        transcript_sequence=12,
+        tool_summaries=[{"tool_name": "core.search_artifacts", "status": "success", "sources": [
+            {"kind": "file", "artifact_id": "a1", "file": "msa.pdf", "page": 81, "passage": passage, "query": "liability cap"},
+            {"kind": "file", "artifact_id": "a1", "file": "msa.pdf", "page": 3, "passage": "Definitions.", "query": "liability cap"},
+        ]}],
+    )
+
+    md = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)[0].metadata
+    assert [(c["citation_id"], c["page"], c["cited"]) for c in md["citations"]] == [("S1", 81, True), ("S2", 3, False)]
+    assert md["citations"][0]["snippet"] == passage
+    assert md["citations"][0]["api_path"] == "/api/v1/artifacts/a1/download"
+    assert "passage" not in str(md["citations"]) and "sources" not in str(md["tool_summaries"])
+
+
+def test_store_turn_transcript_keeps_link_citations_for_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    monkeypatch.setattr(transcript_service, "parse_and_dedupe_tool_invocation_memories", lambda *a, **k: [])
+    monkeypatch.setattr(
+        transcript_codec,
+        "serialize_transcript_items",
+        lambda items: [{"role": i.role, "content": i.content} for i in items],
+    )
+
+    transcript_storage.store_turn_transcript(
+        motet,
+        messages=[Message(role="user", content="What is new?")],
+        assistant_response="Python 3.13 frees the GIL (docs.python.org).",
+        agent_id="core.default",
+        transcript_sequence=12,
+        tool_summaries=[{"tool_name": "core.web_search", "status": "success", "sources": [
+            {"kind": "link", "title": "What's New In Python 3.13", "url": "https://docs.python.org/3/whatsnew/3.13.html",
+             "source": "core.web_search", "passage": "It frees the GIL.", "query": "python"},
+            {"kind": "link", "title": "Refund policy", "record_id": "KB-7", "source": "acme"},
+            {"kind": "link", "title": "", "url": "https://x.example/"},
+        ]}],
+    )
+
+    md = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)[0].metadata
+    assert md["citations"] == [
+        {"citation_id": "S1", "kind": "link", "title": "What's New In Python 3.13",
+         "url": "https://docs.python.org/3/whatsnew/3.13.html", "source": "core.web_search",
+         "snippet": "It frees the GIL.", "label": "What's New In Python 3.13", "tool_name": "core.web_search",
+         "cited": True},
+        {"citation_id": "S2", "kind": "link", "title": "Refund policy", "record_id": "KB-7", "source": "acme",
+         "label": "Refund policy", "tool_name": "core.web_search", "cited": False},
+    ]
+    assert transcript_storage.coerce_display_citations(md["citations"]) == md["citations"]
 
 
 def test_store_turn_transcript_persists_priced_cost(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,6 +526,31 @@ def test_store_turn_transcript_persists_priced_cost(monkeypatch: pytest.MonkeyPa
     )
     md = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)[0].metadata
     assert md.get("cost_usd") == pytest.approx(0.0124)
+
+
+def test_store_turn_transcript_persists_history_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    monkeypatch.setattr(transcript_service, "parse_and_dedupe_tool_invocation_memories", lambda *a, **k: [])
+    monkeypatch.setattr(
+        transcript_codec,
+        "serialize_transcript_items",
+        lambda items: [{"role": i.role, "content": i.content} for i in items],
+    )
+
+    transcript_storage.store_turn_transcript(
+        motet,
+        messages=[Message(role="user", content="hello")],
+        assistant_response="world",
+        agent_id="core.default",
+        transcript_sequence=13,
+        history_sent={"tokens": 24_100, "size": 80_000, "limited_by": "setting", "turns_sent": 12,
+                      "turns_left_out": 0, "prompt_tokens": 51_000, "cache_read_tokens": 49_980, "junk": 1},
+    )
+    md = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)[0].metadata
+    assert md["history_sent"] == {"tokens": 24_100, "size": 80_000, "limited_by": "setting", "turns_sent": 12,
+                                  "turns_left_out": 0, "prompt_tokens": 51_000, "cache_read_tokens": 49_980}
 
 
 def test_store_turn_transcript_omits_unpriced_cost(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -625,7 +773,7 @@ def test_store_turn_transcript_items_exclude_other_agent_tools() -> None:
         tool_call_id="call-parent",
         agent_id="core.default",
     )
-    mem.store(
+    mem.store_row(
         content="Executed tool 'core.tools_search': success",
         type="tool_invocation",
         item_id="tool_invocation:conv-1:call-parent",
@@ -648,3 +796,31 @@ def test_store_turn_transcript_items_exclude_other_agent_tools() -> None:
     items = transcript_codec.deserialize_transcript_items(md.get("items"))
     tool_names = [getattr(item, "tool_name", None) for item in items]
     assert "core.tools_search" not in tool_names
+
+
+def test_a_failed_transcript_write_is_reported_as_an_error_and_on_the_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reply already reached the user, so the turn goes on; the lost row is an error log and a result field."""
+    import structlog.testing
+
+    class _BrokenMemory(FakeMemory):
+        def store_row(self, **kwargs: Any) -> Dict[str, Any]:
+            raise ConnectionError("valkey unreachable")
+
+    mem = _BrokenMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    monkeypatch.setattr(transcript_service, "parse_and_dedupe_tool_invocation_memories", lambda *a, **k: [])
+    monkeypatch.setattr(
+        transcript_codec,
+        "serialize_transcript_items",
+        lambda items: [{"role": i.role, "content": i.content} for i in items],
+    )
+    with structlog.testing.capture_logs() as logs:
+        result = transcript_storage.store_turn_transcript(
+            motet, messages=[Message(role="user", content="hello")], assistant_response="world",
+            transcript_sequence=7,
+        )
+    assert "valkey unreachable" in str(result.get("canonical_transcript_error"))
+    assert result.get("canonical_transcript_stored") is not True
+    failed = [entry for entry in logs if entry.get("event") == "store_turn_transcript_failed"]
+    assert failed and failed[0]["log_level"] == "error"

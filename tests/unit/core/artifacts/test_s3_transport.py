@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-10-04
 
 Description:
     Unit tests for the obstore object transport and injected-fake adapter
@@ -95,6 +95,11 @@ class FakeObstoreStore:
 
     def delete(self, key: str) -> None:
         self.objects.pop(key, None)
+
+    def list(self, prefix: str = "") -> Any:
+        # obstore yields batches of object metadata dicts.
+        keys = sorted(k for k in self.objects if k.startswith(prefix))
+        return iter([[{"path": k} for k in keys[:2]], [{"path": k} for k in keys[2:]]])
 
 
 class AsyncFakeObstoreStore(FakeObstoreStore):
@@ -283,3 +288,23 @@ def test_obstore_transport_uses_run_async_safe_when_async_exists() -> None:
 
     assert hops == ["coroutine", "coroutine", "coroutine", "coroutine"]
     assert created[0].async_calls == ["put_async", "get_async", "get_range_async", "delete_async"]
+
+
+def test_both_transports_list_a_prefix_across_pages() -> None:
+    fake = FakeS3Client()
+    injected = InjectedS3Transport(fake, "bucket")
+    obstore_like = ObstoreS3Transport("bucket", {}, FakeObstoreStore)
+    for transport in (injected, obstore_like):
+        for key in ("t/a/1.json", "t/a/1.metadata.json", "t/a/2.json", "t/b/9.json"):
+            transport.put(key, b"x")
+    def _list_objects_v2(*, Bucket: str, Prefix: str, ContinuationToken: str = "") -> Dict[str, Any]:
+        keys = sorted(k for b, k in fake.objects if b == Bucket and k.startswith(Prefix))
+        start = int(ContinuationToken or 0)
+        more = start + 2 < len(keys)
+        return {"Contents": [{"Key": k} for k in keys[start:start + 2]], "IsTruncated": more,
+                **({"NextContinuationToken": str(start + 2)} if more else {})}
+    fake.list_objects_v2 = _list_objects_v2  # type: ignore[attr-defined]
+
+    expected = ["t/a/1.json", "t/a/1.metadata.json", "t/a/2.json"]
+    assert sorted(injected.list_keys("t/a/")) == expected
+    assert sorted(obstore_like.list_keys("t/a/")) == expected

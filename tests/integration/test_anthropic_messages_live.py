@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-12
 
 Description:
     Live integration tests that exercise the Anthropic **Messages API** via the
     `AnthropicMessagesAdapter` (ADR-0064).
 
     These tests are skipped automatically unless an Anthropic API key is provided
-    (via `ANTHROPIC_API_KEY` or `MOTET_ANTHROPIC_API_KEY`).
+    (via `MOTET_ANTHROPIC_API_KEY`).
 
 Dependencies:
     - pytest
@@ -33,7 +33,7 @@ import pytest
 
 
 def _get_anthropic_api_key() -> str | None:
-    return os.getenv("MOTET_ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
+    return os.getenv("MOTET_ANTHROPIC_API_KEY")
 
 
 def _discover_sonnet_3_5_model_id(*, api_key: str) -> str | None:
@@ -84,7 +84,7 @@ def _discover_sonnet_3_5_model_id(*, api_key: str) -> str | None:
 def test_anthropic_messages_adapter_complete_live() -> None:
     api_key = _get_anthropic_api_key()
     if not api_key:
-        pytest.skip("ANTHROPIC_API_KEY/MOTET_ANTHROPIC_API_KEY not set; skipping live Anthropic integration test.")
+        pytest.skip("MOTET_ANTHROPIC_API_KEY not set; skipping live Anthropic integration test.")
 
     from motet.core.models.adapters.providers.anthropic_messages import AnthropicMessagesAdapter
     from motet.core.types import LLMRequest, Message

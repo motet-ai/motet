@@ -125,7 +125,7 @@ def test_try_build_budget_continue_loop_data_applies_fresh_budget() -> None:
         checkpoint_id="budget-xyz",
         checkpoint_kind=CheckpointKind.BUDGET_CONTINUE,
         budget_stop_reason="max_iterations",
-        motet_id="default",
+        project_id="default",
         tenant_id="tenant-a",
         principal_id="user-1",
         conversation_id="conv-1",
@@ -146,7 +146,7 @@ def test_try_build_budget_continue_loop_data_applies_fresh_budget() -> None:
     motet = SimpleNamespace(
         conversation_id="conv-1",
         tenant_id="tenant-a",
-        motet_id="default",
+        project_id="default",
         principal_id="user-1",
         task_id="task-9",
     )
@@ -187,7 +187,7 @@ def test_try_build_budget_continue_loop_data_miss_returns_none() -> None:
     motet = SimpleNamespace(
         conversation_id="conv-missing",
         tenant_id="tenant-a",
-        motet_id="default",
+        project_id="default",
         principal_id="user-1",
     )
     with patch(
@@ -222,7 +222,7 @@ def test_budget_stop_result_attaches_checkpoint_id() -> None:
         used_tool_names=["core.help"],
     )
     motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="t",
         principal_id="p",
         task_id="task",
@@ -271,7 +271,7 @@ def test_budget_stop_skips_continue_for_nested_subagent() -> None:
         parent_agent_id="core.default",
     )
     motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="t",
         principal_id="p",
         task_id="task",
@@ -319,7 +319,7 @@ def test_budget_stop_continue_uses_parent_not_spawn_name() -> None:
         agent_id="core.default.spawn-2",
     )
     motet = SimpleNamespace(
-        motet_id="default",
+        project_id="default",
         tenant_id="t",
         principal_id="p",
         task_id="task",

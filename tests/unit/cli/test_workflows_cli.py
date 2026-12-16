@@ -5,16 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-07
+Last Modified: 2026-11-30
 
 Description:
-    Unit tests for ``motet-cli workflows`` template and run-control commands
+    Unit tests for ``motet workflows`` template and run-control commands
     (list/validate/register/unregister/execute and runs list/get/pause/cancel/resume).
 
 Dependencies:
     - pytest: Test framework
     - click.testing: CliRunner
-    - motet.cli.workflows: workflows_group (SDK re-export)
+    - motet_sdk.cli.workflows: workflows_group
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from typing import Any, Dict, List
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.workflows import workflows_group
+from motet_sdk.cli.workflows import workflows_group
 
 API = "http://localhost:8000"
 
@@ -182,6 +182,15 @@ def test_workflows_unregister(monkeypatch: pytest.MonkeyPatch) -> None:
         "DELETE",
         f"{API}/api/v1/workflows/user.acme.demo",
     )
+
+
+def test_workflows_share_and_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _patch_api(monkeypatch, {"workflow_id": "user.k3x9q2a1.demo", "shared": True})
+    assert _invoke(["share", "user.k3x9q2a1.demo", "--api-url", API]).exit_code == 0
+    assert captured["args"][:2] == ("POST", f"{API}/api/v1/workflows/user.k3x9q2a1.demo/share")
+    assert captured["kwargs"]["json"] == {"shared": True}
+    assert _invoke(["share", "user.k3x9q2a1.demo", "--stop", "--api-url", API]).exit_code == 0
+    assert captured["kwargs"]["json"] == {"shared": False}
 
 
 def test_workflows_execute_with_steps_json(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -458,3 +467,25 @@ def test_workflows_runs_resume_payload_overrides_kind_flags(
     )
     assert result.exit_code == 0, result.output
     assert captured["kwargs"]["json"] == payload
+
+
+def test_runs_watch_streams_the_run_with_follow_and_the_last_frame_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = ["id: task-a:1-0", "event: task_end", 'data: {"status": "paused"}', "",
+             "id: task-b:2-0", "event: task_end", 'data: {"status": "completed"}', ""]
+    captured: Dict[str, Any] = {}
+
+    class _Stream:
+        def iter_lines(self, decode_unicode: bool = False) -> Any:
+            return iter(lines)
+
+    def _fake(*args: Any, **kwargs: Any) -> _Stream:
+        captured["args"], captured["kwargs"] = args, kwargs
+        return _Stream()
+
+    monkeypatch.setattr("motet_sdk.cli.workflows.get_api_headers", lambda: {"Authorization": "Bearer t"})
+    monkeypatch.setattr("motet_sdk.cli.workflows.api_request", _fake)
+    result = _invoke(["runs", "watch", "wr-1", "--follow", "--after", "task-a:0-5", "--api-url", API])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ['task-a:1-0 task_end: {"status": "paused"}', 'task-b:2-0 task_end: {"status": "completed"}']
+    assert captured["args"] == ("GET", f"{API}/api/v1/workflows/runs/wr-1/events")
+    assert captured["kwargs"]["params"] == {"follow": "true"} and captured["kwargs"]["headers"]["Last-Event-ID"] == "task-a:0-5"

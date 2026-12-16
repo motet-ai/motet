@@ -2,10 +2,10 @@
  * Motet - Motet UI Common - Conversation Auth Identity
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Stable principal identity and conversation-list sync decisions for the
@@ -17,6 +17,7 @@
  *
  * Dependencies:
  *     - AuthState: credential fields used to derive identity
+ *     - tabOrganization: the tab's organization, part of a JWT identity
  *
  * Usage:
  *     const identity = authIdentityKey(auth);
@@ -28,13 +29,17 @@
  *     });
  *
  * Notes:
- *     - JWT identity uses the `sub` claim so rotation of the same principal is a
- *       no-op for the sidebar.
+ *     - JWT identity uses `sub` plus tenant (the token's tenant claim, else the
+ *       tab's organization) so rotation of the same principal is a no-op, but
+ *       another organization for that person still resets the sidebar.
  *     - First authenticated mount keeps the already-hydrated cache visible and
  *       replaces from the API when the response arrives.
  *     - Logout, a different principal, or a method switch still resets locally
  *       so one principal does not inherit another's list.
  */
+
+import { decodeJwtPayload } from "./jwtClaims";
+import { tabOrganizationFor } from "./tabOrganization";
 
 import type { AuthState } from "../types";
 
@@ -53,17 +58,24 @@ export function isAuthenticated(auth: AuthState | null | undefined): boolean {
  * well-formed JWT with a string subject.
  */
 export function jwtSubject(jwt: string): string | null {
-  try {
-    const parts = jwt.split(".");
-    if (parts.length !== 3) return null;
-    const payloadPart = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const padded = payloadPart + "=".repeat((4 - (payloadPart.length % 4)) % 4);
-    const payload = JSON.parse(atob(padded));
-    const sub = typeof payload?.sub === "string" ? payload.sub.trim() : "";
-    return sub || null;
-  } catch {
-    return null;
+  const payload = decodeJwtPayload(jwt);
+  const sub = typeof payload?.sub === "string" ? payload.sub.trim() : "";
+  return sub || null;
+}
+
+const TENANT_CLAIM_KEYS = ["tenant_id", "tid", "org_id", "org", "tenant"] as const;
+
+/** Tenant id from JWT claims, or null when the token has no string tenant. */
+export function jwtTenant(jwt: string): string | null {
+  const payload = decodeJwtPayload(jwt);
+  if (!payload) return null;
+  for (const key of TENANT_CLAIM_KEYS) {
+    const value = payload[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
   }
+  return null;
 }
 
 /**
@@ -74,7 +86,11 @@ export function authIdentityKey(auth?: AuthState | null): string {
   if (!auth || !isAuthenticated(auth)) return "";
   if (auth.jwt && auth.jwt.trim().length > 20) {
     const sub = jwtSubject(auth.jwt);
-    return sub ? `jwt:${sub}` : "jwt";
+    // One sign-in serves several organizations: the tab's is part of who it is.
+    const tenant = jwtTenant(auth.jwt) || tabOrganizationFor(auth.jwt);
+    if (sub && tenant) return `jwt:${sub}:${tenant}`;
+    if (sub) return `jwt:${sub}`;
+    return "jwt";
   }
   if (auth.serviceAccountToken && auth.serviceAccountToken.trim()) {
     return `sa:${auth.serviceAccountToken.trim()}`;

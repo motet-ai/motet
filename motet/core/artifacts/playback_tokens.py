@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-11
 
 Description:
     Stateless, short-lived HMAC-signed playback tokens for artifact streaming. Browser media elements (<video>, <audio>) cannot
@@ -15,7 +15,7 @@ Description:
 
     Token format: base64url(claims_json) + "." + hex(HMAC-SHA256(secret, claims_json))
 
-    Claims carry the artifact id, the tenant/principal/motet scope resolved at
+    Claims carry the artifact id, the tenant/principal/project scope resolved at
     mint time, and an expiry. Verification checks the signature, expiry, and
     artifact-id binding — the stream endpoint then reads its access scope from
     the verified claims rather than trusting the caller.
@@ -31,7 +31,7 @@ Usage:
 
     token = mint_playback_token(
         artifact_id="art-1", tenant_id="t1", principal_id="p1",
-        motet_id="m1", ttl_seconds=300,
+        project_id="m1", ttl_seconds=300,
     )
     claims = verify_playback_token(token, artifact_id="art-1")  # raises on failure
 
@@ -73,7 +73,7 @@ class PlaybackTokenClaims:
     artifact_id: str
     tenant_id: Optional[str]
     principal_id: Optional[str]
-    motet_id: Optional[str]
+    project_id: Optional[str]
     expires_at: float
 
 
@@ -82,9 +82,9 @@ def _resolve_secret(secret: Optional[str] = None) -> bytes:
     if secret:
         return secret.encode("utf-8")
     try:
-        from ..config import Config
+        from ..config import get_config
 
-        configured = getattr(Config(), "artifact_playback_token_secret", None)
+        configured = getattr(get_config(), "artifact_playback_token_secret", None)
         if configured:
             return str(configured).encode("utf-8")
     except Exception as e:
@@ -105,7 +105,7 @@ def mint_playback_token(
     artifact_id: str,
     tenant_id: Optional[str],
     principal_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     ttl_seconds: int,
     secret: Optional[str] = None,
 ) -> str:
@@ -115,7 +115,7 @@ def mint_playback_token(
         artifact_id: Artifact the token grants streaming access to.
         tenant_id: Tenant scope resolved for the minting principal.
         principal_id: Principal scope (None for admin tenant-wide scope).
-        motet_id: Motet/environment scope.
+        project_id: project scope.
         ttl_seconds: Token lifetime in seconds.
         secret: Optional explicit secret (tests); defaults to config/process secret.
 
@@ -126,7 +126,7 @@ def mint_playback_token(
         "aid": artifact_id,
         "tid": tenant_id,
         "pid": principal_id,
-        "mid": motet_id,
+        "mid": project_id,
         "exp": time.time() + max(1, int(ttl_seconds)),
     }
     payload = json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -174,6 +174,6 @@ def verify_playback_token(
         artifact_id=artifact_id,
         tenant_id=claims.get("tid"),
         principal_id=claims.get("pid"),
-        motet_id=claims.get("mid"),
+        project_id=claims.get("mid"),
         expires_at=expires_at,
     )

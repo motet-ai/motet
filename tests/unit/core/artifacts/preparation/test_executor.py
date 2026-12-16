@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the ADR-0110 preparation executor, including fallback
@@ -48,7 +48,7 @@ def _chunk(confidence: float = 0.95) -> PreparedArtifactChunk:
         coordinates=TextCoord(byte_start=0, byte_end=5),
         tenant_id="tenant",
         principal_id="principal",
-        motet_id="motet",
+        project_id="motet",
         conversation_id="conv",
         confidence=confidence,
         prep_strategy_id="text_default",
@@ -79,7 +79,7 @@ def test_executor_marks_fallback_results_partial() -> None:
         payload_info=ArtifactPayloadInfo(content_type="text/plain", bytes=5),
         tenant_id="tenant",
         principal_id="principal",
-        motet_id="motet",
+        project_id="motet",
     )
 
     result = ArtifactPrepExecutor().execute(strategy=_Strategy(), plan=plan, context=context)
@@ -98,7 +98,7 @@ def test_executor_rejects_strategy_plan_mismatch() -> None:
         payload_info=ArtifactPayloadInfo(content_type="application/json", bytes=2),
         tenant_id="tenant",
         principal_id="principal",
-        motet_id="motet",
+        project_id="motet",
     )
 
     try:

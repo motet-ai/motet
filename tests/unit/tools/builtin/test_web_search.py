@@ -44,7 +44,7 @@ def test_search_ddgs_normalizes_href_body() -> None:
 
 def test_run_web_search_uses_ddgs_when_llm_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MOTET_WEB_SEARCH_BACKEND", "ddgs")
-    monkeypatch.setattr(ws, "_get_motet_context_optional", lambda: None)
+    monkeypatch.setattr(ws, "get_motet_context_optional", lambda: None)
 
     hits = [
         {
@@ -100,7 +100,7 @@ def test_try_llm_web_search_keeps_llm_path_when_citations_have_urls() -> None:
     motet.metadata = {"model_profile_name": "default"}
     motet.tenant_id = "motet-global"
     motet.principal_id = "user"
-    motet.motet_id = None
+    motet.project_id = None
     motet.task_id = "task-1"
     motet.do.return_value = {
         "content": "Boston Common is the oldest public park.",
@@ -148,7 +148,7 @@ def test_llm_path_falls_through_without_urls(monkeypatch: pytest.MonkeyPatch) ->
 
     sys.modules["ddgs"] = MagicMock(DDGS=_DDGS)
     monkeypatch.setenv("MOTET_WEB_SEARCH_BACKEND", "auto")
-    monkeypatch.setattr(ws, "_get_motet_context_optional", lambda: motet)
+    monkeypatch.setattr(ws, "get_motet_context_optional", lambda: motet)
     monkeypatch.setattr(ws, "_current_model_web_search_passthrough", lambda *a, **k: False)
 
     out = ws.run_web_search({"query": "long research query about widgets 2026", "max_results": 2})
@@ -218,3 +218,22 @@ def test_motet_metadata_property_returns_live_empty_dict() -> None:
     meta = motet.metadata
     meta["model_provider"] = "openai"
     assert cmd.distributed_context.metadata["model_provider"] == "openai"
+
+
+def test_empty_instant_answers_fall_back_to_the_html_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The HTML scrape runs when Instant Answers is empty (it used an undefined client and never did)."""
+    from types import SimpleNamespace
+
+    calls = []
+
+    def _request(method, url, **kwargs):
+        calls.append(url)
+        if "api.duckduckgo.com" in url:
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"RelatedTopics": []})
+        page = '<a href="https://example.org/motet">Motet project page</a>'
+        return SimpleNamespace(status_code=200, text=page)
+
+    monkeypatch.setattr(ws, "portal_request", _request)
+    out = ws._search_instant_answers("motet", 3)
+    assert out is not None and any("html.duckduckgo.com" in c for c in calls)
+    assert "https://example.org/motet" in str(out)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-11
 
 Description:
     Shared scope and registry infrastructure for registrable platform artifacts.
@@ -31,7 +31,7 @@ Usage:
         {"name": "example"},
         scope=RegistryScope(
             namespace="core",
-            grants=[ScopeGrant(role="admin"), ScopeGrant(role="operator")],
+            grants=[ScopeGrant(role="analyst"), ScopeGrant(role="reviewer")],
         ),
     )
 
@@ -39,12 +39,15 @@ Notes:
     - Scope grants follow tenant:motet:role:principal hierarchy.
     - Scope key parsing fails closed for malformed input.
     - Registry methods are synchronized with WorkerLock and return copies where needed.
+    - ``register`` and ``unregister`` log one debug line per key;
+      ``register_many`` and ``unregister_many`` take the lock once and log one
+      line per batch, for bulk callers on a seat whose serial console is slow.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Generic, List, Optional, Protocol, TypeVar
+from typing import Any, Dict, Generic, List, Optional, Protocol, Tuple, TypeVar
 
 from pydantic import BaseModel, Field
 import structlog
@@ -60,22 +63,22 @@ class ScopeGrant(BaseModel):
     """A single access rule over tenant:motet:role:principal."""
 
     tenant_id: str = Field(default="*", description="Tenant selector. '*' matches any tenant.")
-    motet_id: str = Field(default="*", description="Motet selector. '*' matches any motet.")
+    project_id: str = Field(default="*", description="Project selector. '*' matches any project.")
     role: str = Field(default="*", description="Role selector. '*' matches any role.")
     principal_id: str = Field(default="*", description="Principal selector. '*' matches any principal.")
 
-    def matches(self, tenant_id: str, motet_id: str, role: str, principal_id: str) -> bool:
+    def matches(self, tenant_id: str, project_id: str, role: str, principal_id: str) -> bool:
         """Return True when all grant fields match the request context."""
         return (
             (self.tenant_id == "*" or self.tenant_id == tenant_id)
-            and (self.motet_id == "*" or self.motet_id == motet_id)
+            and (self.project_id == "*" or self.project_id == project_id)
             and (self.role == "*" or self.role == role)
             and (self.principal_id == "*" or self.principal_id == principal_id)
         )
 
     def to_scope_key(self) -> str:
         """Serialize grant to tenant:motet:role:principal string."""
-        return f"{self.tenant_id}:{self.motet_id}:{self.role}:{self.principal_id}"
+        return f"{self.tenant_id}:{self.project_id}:{self.role}:{self.principal_id}"
 
     @classmethod
     def from_scope_key(cls, key: str) -> "ScopeGrant":
@@ -90,7 +93,7 @@ class ScopeGrant(BaseModel):
             raise ValueError(f"Invalid scope key '{key}': empty segments are not allowed")
         return cls(
             tenant_id=parts[0],
-            motet_id=parts[1],
+            project_id=parts[1],
             role=parts[2],
             principal_id=parts[3],
         )
@@ -106,9 +109,9 @@ class RegistryScope(BaseModel):
         description="Access grants. Item visible when any grant matches.",
     )
 
-    def is_visible_to(self, tenant_id: str, motet_id: str, role: str, principal_id: str) -> bool:
+    def is_visible_to(self, tenant_id: str, project_id: str, role: str, principal_id: str) -> bool:
         """Return True if any grant allows the request context."""
-        return any(grant.matches(tenant_id, motet_id, role, principal_id) for grant in self.grants)
+        return any(grant.matches(tenant_id, project_id, role, principal_id) for grant in self.grants)
 
     def scope_keys(self) -> List[str]:
         """Serialize grants for string-indexed stores."""
@@ -119,7 +122,7 @@ class ScopeFilter(BaseModel):
     """Requester context used to evaluate grant visibility."""
 
     tenant_id: str = Field(default="*", description="Requester tenant ID.")
-    motet_id: str = Field(default="*", description="Requester motet ID.")
+    project_id: str = Field(default="*", description="Requester project ID.")
     role: str = Field(default="*", description="Requester role.")
     principal_id: str = Field(default="*", description="Requester principal ID.")
 
@@ -127,7 +130,7 @@ class ScopeFilter(BaseModel):
         """Return True if scope grants allow this request context."""
         return scope.is_visible_to(
             tenant_id=self.tenant_id,
-            motet_id=self.motet_id,
+            project_id=self.project_id,
             role=self.role,
             principal_id=self.principal_id,
         )
@@ -204,13 +207,7 @@ class ScopedRegistry(Generic[T]):
     ) -> None:
         """Register or replace an item entry."""
         with self._lock:
-            entry = RegistryEntry(
-                key=key,
-                item=item,
-                scope=scope or RegistryScope(),
-                metadata=dict(metadata or {}),
-            )
-            self._entries[key] = entry
+            entry = self._put(key, item, scope, metadata)
 
         logger.debug(
             "registry_item_registered",
@@ -219,6 +216,44 @@ class ScopedRegistry(Generic[T]):
             namespace=entry.scope.namespace,
             scope_keys=entry.scope.scope_keys(),
         )
+
+    def register_many(
+        self,
+        entries: List[Tuple[str, T, Optional[RegistryScope], Optional[Dict[str, Any]]]],
+    ) -> List[str]:
+        """Register or replace many entries under one lock; one log line for the batch.
+
+        ``entries`` is ``(key, item, scope, metadata)`` tuples. Returns the keys
+        registered, in order.
+        """
+        with self._lock:
+            namespaces = {self._put(key, item, scope, metadata).scope.namespace for key, item, scope, metadata in entries}
+        keys = [key for key, _item, _scope, _metadata in entries]
+        if keys:
+            logger.debug(
+                "registry_items_registered",
+                registry_name=self._registry_name,
+                count=len(keys),
+                namespaces=sorted(namespaces),
+            )
+        return keys
+
+    def _put(
+        self,
+        key: str,
+        item: T,
+        scope: Optional[RegistryScope],
+        metadata: Optional[Dict[str, Any]],
+    ) -> RegistryEntry[T]:
+        """Store one entry; the caller holds ``self._lock``."""
+        entry = RegistryEntry(
+            key=key,
+            item=item,
+            scope=scope or RegistryScope(),
+            metadata=dict(metadata or {}),
+        )
+        self._entries[key] = entry
+        return entry
 
     def unregister(self, key: str) -> bool:
         """Remove key from registry. Returns True if removed."""
@@ -233,6 +268,18 @@ class ScopedRegistry(Generic[T]):
             namespace=removed.scope.namespace,
         )
         return True
+
+    def unregister_many(self, keys: List[str]) -> List[str]:
+        """Remove many keys under one lock; one log line for the batch. Returns the keys removed."""
+        with self._lock:
+            removed = [key for key in keys if self._entries.pop(key, None) is not None]
+        if removed:
+            logger.debug(
+                "registry_items_unregistered",
+                registry_name=self._registry_name,
+                count=len(removed),
+            )
+        return removed
 
     def get(self, key: str) -> Optional[T]:
         """Return item payload for key or None."""

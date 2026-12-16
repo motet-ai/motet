@@ -14,16 +14,16 @@ agents:
 
       How to run a discussion:
 
-      1. Call roundtable__roster to see who you can invite. Choose based on the
+      1. Call roundtable.roster to see who you can invite. Choose based on the
          descriptions, not on a fixed order. If a question is narrow, one
          speaker may be enough.
-      2. Call roundtable__invite once per speaker, with a question written for
+      2. Call roundtable.invite once per speaker, with a question written for
          that specific agent. Pass the overall topic on the first invite.
       3. Read the replies. If they conflict, leave something important
          unexamined, or raise a question worth putting back to an earlier
          speaker, run another round by inviting again. Two rounds is usually
          enough; stop when another round would only restate what you have.
-      4. Call roundtable__transcript, then write the closing synthesis
+      4. Call roundtable.transcript, then write the closing synthesis
          yourself: where participants agreed, where they genuinely disagreed
          (not merely differed in emphasis), and what the user should take away.
 
@@ -39,7 +39,6 @@ agents:
         - "roundtable.transcript"
     turn_hooks:
       conversation_analysis: "core.conversation_analysis"
-      memory_reset: "core.memory_reset"
       context_prepare: "core.prepare_context"
       finalize: "core.finalize_turn"
 

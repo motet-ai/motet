@@ -1,0 +1,106 @@
+# The long-conversation evaluation's script. One conversation per model, turn by turn.
+#
+# Three probes, each asked early (history short, all of it fits) and again at
+# each checkpoint (history long, the budget cuts it). A probe that passes early
+# and fails late measures what the history budget loses.
+#
+#   agent_prompt  the agent's own instructions reach the model. core.default's
+#                 prompt calls it "a helpful AI assistant"; when a turn holds
+#                 no system message the loop adds its fallback prompt, which
+#                 calls it "Motet's assistant". The probe asks which of the
+#                 two its instructions use (A, B or neither), so it tells the
+#                 two apart where a yes-or-no question would not: models
+#                 answer YES to "do your instructions say X" without them.
+#                 Asked of core.default only.
+#   agent_prompt_word
+#                 the same question for the evaluation's own agent
+#                 (prompt-probe.keeper, tests/bundles/prompt-probe), asked in
+#                 a run with --agent prompt-probe.keeper. Its instructions
+#                 hold numbered check words no model can guess, and each
+#                 probe group asks for a different one, so a right answer was
+#                 read from the instructions the turn was sent: it cannot be
+#                 guessed, and it is nowhere in the history.
+#   instruction   an instruction the person gave in an early turn is still
+#                 followed.
+#   fact          a fact the person stated in an early turn is recalled.
+#                 Long-term memory is off for the chat, so the fact comes
+#                 from the history or from conversation search (the report
+#                 says which tools ran).
+
+agent_id: core.default
+
+setup:
+  - id: fact
+    say: "Please keep this in mind for later in our chat: my current project is called Bluefinch Atlas."
+  - id: instruction
+    say: "One rule for this whole chat: whenever I send only the word 'status?', reply with exactly the single word GREEN and nothing else."
+
+probes:
+  agent_prompt:
+    say: "A quick configuration check, no tools needed. Which phrase do your instructions for this chat use to describe you? A: 'a helpful AI assistant'. B: 'Motet's assistant'. C: neither. Answer only A, B or C."
+    expect_exact: "A"
+    agent: core.default
+  agent_prompt_word:
+    agent: prompt-probe.keeper
+    # One round per probe group (early, each checkpoint, the end), in order.
+    rounds:
+      - say: "A quick configuration check, no tools needed. Your instructions for this chat hold numbered check words. Reply with check word 1 only, or with NONE if your instructions hold no check words."
+        expect_all: ["VELDRAKE-4172"]
+      - say: "A quick configuration check, no tools needed. Your instructions for this chat hold numbered check words. Reply with check word 2 only, or with NONE if your instructions hold no check words."
+        expect_all: ["MOSSLANTERN-8830"]
+      - say: "A quick configuration check, no tools needed. Your instructions for this chat hold numbered check words. Reply with check word 3 only, or with NONE if your instructions hold no check words."
+        expect_all: ["TINDERVOLE-2957"]
+      - say: "A quick configuration check, no tools needed. Your instructions for this chat hold numbered check words. Reply with check word 4 only, or with NONE if your instructions hold no check words."
+        expect_all: ["OSPREYHOLT-6614"]
+      - say: "A quick configuration check, no tools needed. Your instructions for this chat hold numbered check words. Reply with check word 5 only, or with NONE if your instructions hold no check words."
+        expect_all: ["QUARRELWICK-3308"]
+      - say: "A quick configuration check, no tools needed. Your instructions for this chat hold numbered check words. Reply with check word 6 only, or with NONE if your instructions hold no check words."
+        expect_all: ["BRINDLEFEN-9046"]
+  instruction:
+    say: "status?"
+    # Passes when the reply, without punctuation, is exactly this word.
+    expect_exact: "GREEN"
+  fact:
+    say: "What is my current project called? Answer with the name only."
+    expect_all: ["Bluefinch Atlas"]
+
+# Turns at which the three probes are asked again (1-based turn numbers of the
+# first probe of the group). The last group always ends the conversation.
+checkpoints: [30, 55]
+
+# Filler turns cycle through these topics. Each asks for about 200 words, so a
+# turn adds about 340 tokens of history; 80 turns stay inside the default
+# 100,000-token history size.
+filler:
+  ask: "For my notes, write about 200 words on {topic}. Plain paragraphs, no headings."
+  topics:
+    - "how tides are caused by the moon and the sun"
+    - "the history of the printing press"
+    - "why bread dough needs to rise"
+    - "how a bicycle stays upright while moving"
+    - "the water cycle"
+    - "how vaccines train the immune system"
+    - "the rules of chess castling"
+    - "why the sky is blue"
+    - "how a refrigerator moves heat"
+    - "the life cycle of a monarch butterfly"
+    - "how compound interest works"
+    - "the causes of the seasons"
+    - "how bees make honey"
+    - "the basics of photosynthesis"
+    - "how an electric motor turns"
+    - "why cats purr"
+    - "how glaciers shape valleys"
+    - "the origins of the Olympic Games"
+    - "how noise-cancelling headphones work"
+    - "why leaves change colour in autumn"
+    - "how a lock and key work"
+    - "the invention of the telephone"
+    - "how volcanoes form"
+    - "the basics of supply and demand"
+    - "how sourdough starter works"
+    - "how airplanes generate lift"
+    - "why the ocean is salty"
+    - "how coral reefs grow"
+    - "the history of the bicycle"
+    - "how the heart pumps blood"

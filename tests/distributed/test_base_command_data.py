@@ -1,14 +1,31 @@
 """
-Tests for BaseCommandData class.
+Motet - Base Command Data Tests
 
-This module tests the BaseCommandData class as described in ADR-0014,
-including common functionality, validation, and serialization methods.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-11
+
+Description:
+    Unit tests for BaseCommandData, the common fields every command payload
+    carries (conversation history, reasoning task and context, metadata,
+    execution hints): defaults, the reasoning context summary, context
+    detection, validation, and serialization.
+
+Dependencies:
+    - pytest: test framework
+    - motet.core.commands.base_command_data: BaseCommandData under test
+
+Usage:
+    pytest tests/distributed/test_base_command_data.py -q
+
+Notes:
+    - reasoning_context is free-form; get_reasoning_context_summary keeps
+      only intent, confidence, strategy and complexity.
 """
 
 import pytest
-import json
-from dataclasses import dataclass
-from typing import List, Dict, Any, Optional
 
 from motet.core.commands.base_command_data import BaseCommandData
 
@@ -30,7 +47,7 @@ class TestBaseCommandData:
         """Test initialization with provided values."""
         conversation_history = [{"role": "user", "content": "Hello"}]
         reasoning_task = {"task": "analyze"}
-        reasoning_context = {"strategy": "chain_of_thought"}
+        reasoning_context = {"strategy": "auto"}
         metadata = {"source": "test"}
         execution_hints = {"priority": "high"}
         
@@ -51,75 +68,6 @@ class TestBaseCommandData:
         assert data.metadata == metadata
         assert data.execution_hints == execution_hints
     
-    def test_get_conversation_context_empty(self):
-        """Test conversation context extraction with empty history."""
-        data = BaseCommandData()
-        context = data.get_conversation_context()
-        assert context == ""
-    
-    def test_get_conversation_context_with_messages(self):
-        """Test conversation context extraction with messages."""
-        messages = [
-            {"role": "user", "content": "Hello, how are you?"},
-            {"role": "assistant", "content": "I'm doing well, thank you!"},
-            {"role": "user", "content": "Can you help me with something?"},
-            {"role": "assistant", "content": "Of course, I'd be happy to help."},
-            {"role": "user", "content": "What's the weather like?"},
-            {"role": "assistant", "content": "I don't have access to real-time weather data."},
-            {"role": "user", "content": "That's okay, thanks anyway."}
-        ]
-        
-        data = BaseCommandData(conversation_history=messages)
-        context = data.get_conversation_context()
-        
-        # Should only include last 5 messages
-        lines = context.split('\n')
-        assert len(lines) == 5
-        
-        # Check that the last 5 messages are included
-        assert "That's okay, thanks anyway." in context
-        assert "I don't have access to real-time weather data." in context
-        assert "What's the weather like?" in context
-        assert "Of course, I'd be happy to help." in context
-        assert "Can you help me with something?" in context
-        
-        # First message should not be included
-        assert "Hello, how are you?" not in context
-    
-    def test_get_conversation_context_with_message_objects(self):
-        """Test conversation context extraction with message objects."""
-        class MockMessage:
-            def __init__(self, role, content):
-                self.role = role
-                self.content = content
-        
-        messages = [
-            MockMessage("user", "Hello"),
-            MockMessage("assistant", "Hi there!"),
-            MockMessage("user", "How are you?")
-        ]
-        
-        data = BaseCommandData(conversation_history=messages)
-        context = data.get_conversation_context()
-        
-        lines = context.split('\n')
-        assert len(lines) == 3
-        assert "user: Hello" in context
-        assert "assistant: Hi there!" in context
-        assert "user: How are you?" in context
-    
-    def test_get_conversation_context_truncates_long_messages(self):
-        """Test that long messages are truncated."""
-        long_message = "x" * 300  # 300 characters
-        messages = [{"role": "user", "content": long_message}]
-        
-        data = BaseCommandData(conversation_history=messages)
-        context = data.get_conversation_context()
-        
-        # Should be truncated to 200 characters
-        assert len(context.split(': ')[1]) == 200
-        assert context.endswith('x' * 200)
-    
     def test_get_reasoning_context_summary_empty(self):
         """Test reasoning context summary with empty context."""
         data = BaseCommandData()
@@ -131,7 +79,7 @@ class TestBaseCommandData:
         reasoning_context = {
             "intent": "analyze_complexity",
             "confidence": 0.85,
-            "strategy": "chain_of_thought",
+            "strategy": "auto",
             "complexity": "high",
             "extra_field": "ignored"
         }
@@ -142,7 +90,7 @@ class TestBaseCommandData:
         expected = {
             "intent": "analyze_complexity",
             "confidence": 0.85,
-            "strategy": "chain_of_thought",
+            "strategy": "auto",
             "complexity": "high"
         }
         assert summary == expected

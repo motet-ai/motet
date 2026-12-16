@@ -1,0 +1,223 @@
+# Lockbox templates: the services a person can make an entry for.
+#
+# One block per service, keyed by the entry's id. Loaded by
+# motet/core/security/lockbox_templates.py.
+#
+#   title    what the screens call the service
+#   description  one line on what the service is for
+#   kinds    the kinds of entry it accepts: token (a pasted token) or sign_in
+#   sign_in  how a person signs in; present exactly when kinds has sign_in.
+#            The addresses come only from this file (https only). An MCP
+#            server that uses the sign-in names this entry and defines none
+#            of it.
+#              provider           the provider's name
+#              auth_url           where the person is sent to authorize
+#              token_url          where a code or a refresh token is exchanged
+#              revoke_url         where a token is revoked (optional)
+#              tokeninfo_url      where an access token is checked (optional)
+#              scopes             what a sign-in asks for, and the most a
+#                                 reconnect may ask for
+#              params             extra query parameters of the authorization
+#              app                a sign-in through an app the platform registers
+#                                 (a GitHub App), which reaches only the accounts
+#                                 the app is installed on:
+#                reach              what the screens say a sign-in reaches
+#                install_url        where a person installs the app; {slug} is
+#                                   the app's slug from the platform's client
+#                installations_url  asked with the sign-in's token, as check asks,
+#                                   for the installations it can use
+#                list_field, account_field, selection_field
+#                                   where the answer lists them, names each
+#                                   account, and says all or selected repositories
+#            A service may take both kinds. Its sign-in is offered only where the
+#            platform's client for it is configured; a pasted token always is.
+#   help     how to make a token, shown beside the token field
+#   check    one request that says whose token it is. The address comes only
+#            from this file, never from a person or an organization.
+#              method, url        the request (https only)
+#              auth_header        the header the token is sent in
+#              auth_scheme        the word before the token ("Bearer"); "" for none
+#              headers            other headers to send
+#              account_field      the field of the JSON answer that names the account
+#              timeout_seconds    how long the one request may take
+#            200 names the account; 401 means the token is dead; anything
+#            else decides nothing.
+#   expiry   how the provider reports when the token expires
+#              header             a response header of the check request
+#   proxy    where the service's entries may be used from a workspace: the
+#            workspace's egress proxy adds the credential to requests for
+#            these hosts, and the code never holds it. The hosts come only
+#            from this file.
+#              reaches            what the screens and the agent are told it
+#                                 reaches. It names a program only where that
+#                                 program is how people reach the service
+#                                 ("`gh` and `git` to github.com"); otherwise
+#                                 the service and its hosts ("requests to
+#                                 Google's APIs (*.googleapis.com)")
+#              hosts              every host the service needs: the ones that
+#                                 carry the credential and the ones it
+#                                 redirects to with none
+#              rules              per credentialed host: header, and format
+#                                 ({scheme: token} writes "token <value>",
+#                                 {basic_user: name} writes Basic
+#                                 base64(name:<value>), raw the value as it
+#                                 is); "on": always (the default) or placeholder
+#                                 (only a request that carried a placeholder
+#                                 gets the header). A host may be *. and a name
+#                                 with at least two labels; the star is exactly
+#                                 one label
+#              env                placeholder variables a command-line program
+#                                 has to see; each value starts with
+#                                 motet-placeholder-
+#              levels.read        what the read access level admits, as
+#                                 matchers (host, methods, path, not_path,
+#                                 query, not_headers, graphql: query). A request
+#                                 that sends a header not_headers names is not
+#                                 admitted. write admits everything a rule's
+#                                 host takes.
+#
+# GitHub, checked against GitHub's documentation on 2026-11-12:
+#   - GET https://api.github.com/user answers the authenticated account; its
+#     schema requires "login". An invalid token answers 401. The examples
+#     send "Authorization: Bearer <token>" and recommend
+#     "Accept: application/vnd.github+json".
+#     (docs.github.com/en/rest/users/users, .../rest/authentication/authenticating-to-the-rest-api)
+#   - The expiry header is named GitHub-Authentication-Token-Expiration.
+#     Only the changelog of 2021-07-26 names it
+#     (github.blog/changelog/2021-07-26-expiration-options-for-personal-access-tokens);
+#     docs.github.com does not document it, its date format, or whether a
+#     token with no expiry sends it. The format is therefore not confirmed
+#     from documentation. The loader's parser accepts
+#     "YYYY-MM-DD HH:MM:SS UTC", the same with a numeric offset
+#     ("YYYY-MM-DD HH:MM:SS -0400"), ISO 8601 and an HTTP date; a missing
+#     header or a value none of them reads records no expiry and is logged.
+#     Read one real response on the first hosted run and narrow this note.
+#
+# GitHub's sign-in, a GitHub App's user access token, checked against GitHub's
+# documentation on 2026-11-20:
+#   - The authorization is https://github.com/login/oauth/authorize; the exchange
+#     and the refresh are POSTs to https://github.com/login/oauth/access_token with
+#     the client id and secret. "GitHub Apps do not request scopes": the token has
+#     the app's permissions where the person has them too, and reaches only the
+#     installations of the app (scope is always ""). With expiring tokens on, a
+#     token lasts 8 hours (expires_in 28800) and comes with a refresh token
+#     (6 months). A refresh token is single use: each refresh answers a new one.
+#     (docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/
+#     generating-a-user-access-token-for-a-github-app, .../refreshing-user-access-tokens)
+#   - A refused refresh answers the error bad_refresh_token; the page does not
+#     say with which status, so the OAuth manager takes an "error" in a 200
+#     answer as a refusal too.
+#   - GET https://api.github.com/user/installations lists the installations the
+#     user access token can use: installations[].account.login and
+#     repository_selection (all or selected). (docs.github.com/en/rest/apps/installations)
+#   - The install link is https://github.com/apps/<slug>/installations/new.
+#     (docs.github.com/en/apps/sharing-github-apps/sharing-your-github-app)
+#   - A user token is revoked with DELETE /applications/{client_id}/token, which
+#     is not the form-post revocation a sign-in's revoke_url names: no revoke_url,
+#     and removing the entry deletes it here only.
+#
+# Google Workspace, checked against Google's documentation on 2026-11-18:
+#   - X-HTTP-Method-Override is a system parameter of Google's APIs: "The
+#     intended HTTP method for the request". The page does not say which methods
+#     it applies to, so read refuses any request that sends it.
+#     (docs.cloud.google.com/apis/docs/system-parameters)
+templates:
+  github:
+    title: GitHub
+    description: Repositories, issues and pull requests, with gh, git and the GitHub tools
+    kinds: [token, sign_in]
+    help: >-
+      Create a personal access token at https://github.com/settings/personal-access-tokens
+      (fine-grained) or https://github.com/settings/tokens (classic), with the
+      repositories and permissions you want agents to have, and paste it here.
+    sign_in:
+      provider: github
+      auth_url: https://github.com/login/oauth/authorize
+      token_url: https://github.com/login/oauth/access_token
+      # A GitHub App asks for no scopes: its permissions are set where it is registered.
+      scopes: []
+      app:
+        reach: >-
+          A sign-in reaches only the accounts and organizations where this
+          platform's GitHub app is installed, and only the repositories it was
+          given there.
+        install_url: https://github.com/apps/{slug}/installations/new
+        installations_url: https://api.github.com/user/installations
+        list_field: installations
+        account_field: account.login
+        selection_field: repository_selection
+    check:
+      method: GET
+      url: https://api.github.com/user
+      auth_header: Authorization
+      auth_scheme: Bearer
+      headers:
+        Accept: application/vnd.github+json
+        User-Agent: motet-lockbox
+      account_field: login
+      timeout_seconds: 5
+    expiry:
+      header: GitHub-Authentication-Token-Expiration
+    proxy:
+      reaches: "`gh` and `git` to github.com"
+      # The rules' hosts, and the signed download hosts GitHub redirects to, which carry no credential.
+      hosts:
+        - api.github.com
+        - uploads.github.com
+        - github.com
+        - codeload.github.com
+        - objects.githubusercontent.com
+      rules:
+        - {host: api.github.com, header: Authorization, format: {scheme: token}}
+        - {host: uploads.github.com, header: Authorization, format: {scheme: token}}
+        # git's smart HTTP sends no credential until it has been refused: set it on every request.
+        - {host: github.com, header: Authorization, format: {basic_user: x-access-token}}
+      env:
+        GH_TOKEN: motet-placeholder-github
+      levels:
+        read:
+          # REST reads. /graphql is left out: a document can ride a GET's query string, where no body check sees it.
+          - {host: api.github.com, methods: [GET, HEAD], not_path: /graphql}
+          - {host: api.github.com, methods: [POST], path: /graphql, graphql: query}
+          # A clone or a fetch: the ref advertisement and the upload-pack service. A push is git-receive-pack.
+          - {host: github.com, methods: [GET], path: "/*/*/info/refs", query: {service: git-upload-pack}}
+          - {host: github.com, methods: [POST], path: "/*/*/git-upload-pack"}
+          # Nothing for uploads.github.com: it only takes writes.
+  google_workspace:
+    title: Google Workspace
+    description: Access Gmail, Drive, Calendar, Docs, and other Google services
+    kinds: [sign_in]
+    sign_in:
+      provider: google
+      auth_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      revoke_url: https://oauth2.googleapis.com/revoke
+      tokeninfo_url: https://www.googleapis.com/oauth2/v3/tokeninfo
+      scopes:
+        # The address alone, so the token check (tokeninfo) names the account a person signed in as.
+        - https://www.googleapis.com/auth/userinfo.email
+        - https://www.googleapis.com/auth/gmail.send
+        - https://www.googleapis.com/auth/gmail.readonly
+        - https://www.googleapis.com/auth/calendar
+        - https://www.googleapis.com/auth/drive
+        - https://www.googleapis.com/auth/documents
+        - https://www.googleapis.com/auth/spreadsheets
+      # Offline access and a consent screen each time, so Google issues a refresh token.
+      params:
+        access_type: offline
+        prompt: consent
+    proxy:
+      # Any program reaches Google's APIs with the placeholder, so the words name the service, not one CLI.
+      reaches: "requests to Google's APIs (*.googleapis.com)"
+      hosts:
+        - "*.googleapis.com"
+      rules:
+        # gws fetches each API's discovery document with no credential on purpose: only a request that carried the
+        # placeholder gets the header.
+        - {host: "*.googleapis.com", header: Authorization, format: {scheme: Bearer}, "on": placeholder}
+      env:
+        GOOGLE_WORKSPACE_CLI_TOKEN: motet-placeholder-google
+      levels:
+        read:
+          # A POST is refused even where Google reads with one (a batch get, a query): its body says what it does.
+          - {host: "*.googleapis.com", methods: [GET, HEAD], not_headers: [X-HTTP-Method-Override]}

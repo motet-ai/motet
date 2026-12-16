@@ -5,38 +5,52 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-12-11
 
 Description:
         Transport (_call / _gather / _map) and public composition
     (do / join / apply / maybe / dispatch) mixed into MotetContext.
     Authors use the public helpers; transport is internal. Continuation
-    children enqueue in one kick-loop gather.
+    children enqueue in one kick-loop gather. ``dispatch`` routes and
+    enqueues its children in the caller, with no coordinator command.
 
 Dependencies:
     - DistributedCommand: instance / class composition targets
     - response_models: envelope parse and typed execution errors
-    - GatherCommand / MapCommand / DispatchCommand: fan-out primitives
+    - GatherCommand / MapCommand: fan-out primitives; ``_route_children``
+      (``concurrency``) routes a dispatch's children
 
 Usage:
-    from motet.core.commands.motet_context import MotetContext, get_motet_context
+    from motet.core.commands.context import MotetContext, get_motet_context
     from motet.core.commands.decorator import MotetContext, get_motet_context
 
 Notes:
     - Must not import decorator at module level (avoids circular imports).
     - Builtin command imports stay lazy inside Motet*Helper methods.
+    - In a resumable body every call takes a journal index and leaves an
+      entry: its envelope, its awaited children, or the exception it raised
+      (``_journal_raises``), so a body that catches a failed call and goes
+      on keeps the journal in call order and replays the same raise.
     - Continuation children collect routed jobs then enqueue in one gather.
+      Each child is routed with the invoker's ``route_waking`` (a released
+      seat is woken once) before the continuation node is written.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type, Union
 
 import structlog
 
 from motet.core.commands.distributed import DistributedCommand
+from motet.core.commands.response_models import metadata_spend
+from motet.core.workers.concurrency_primitives import WorkerLock
 
 logger = structlog.get_logger(__name__)
+
+# Bundle upcalls and tool threads can add to one command's spend at once.
+_SPEND_LOCK = WorkerLock()
 
 def _error_dict_from_envelope(envelope: Dict[str, Any]) -> Dict[str, Any]:
     """Extract a plain error dict from an ADR-0029 envelope dict or model dump."""
@@ -54,6 +68,9 @@ def _error_dict_from_envelope(envelope: Dict[str, Any]) -> Dict[str, Any]:
 
 def unwrap_child_envelope(result: Any) -> Any:
     """Unwrap one gather/map child: data on success, ``{_error: True, ...}`` on failure.
+
+    A failure part carries ``error_type``, ``message``, ``details`` and the
+    failed child's ``command_id``.
 
     Used by ``join`` and ``apply`` so authors never see child envelopes.
     ``join`` attaches the same unwrapped list to ``GatherExecutionError.partial_results``.
@@ -75,6 +92,7 @@ def unwrap_child_envelope(result: Any) -> Any:
         "error_type": error_info["type"],
         "message": error_info["message"],
         "details": error_info["details"],
+        "command_id": envelope.metadata.command_id,
     }
 
 
@@ -143,7 +161,7 @@ class MotetCompositionMixin:
                 'conversation_id': ctx.conversation_id,
                 'tenant_id': ctx.tenant_id,
                 'principal_id': ctx.principal_id,
-                'motet_id': ctx.motet_id,
+                'project_id': ctx.project_id,
                 'parent_command_id': ctx.parent_command_id,
                 'cancel_scopes': list(getattr(ctx, 'cancel_scopes', None) or []),
                 'metadata': ctx.metadata.copy() if ctx.metadata else {},
@@ -165,15 +183,15 @@ class MotetCompositionMixin:
             'task_id': self.task_id,
             'parent_command_id': self.command_id,  # Always update parent
         }
-        # Only override conversation_id, tenant_id, principal_id, motet_id if instance has empty values
+        # Only override conversation_id, tenant_id, principal_id, project_id if instance has empty values
         if not merged_context.get('conversation_id'):
             motet_context['conversation_id'] = self.conversation_id
         if not merged_context.get('tenant_id'):
             motet_context['tenant_id'] = self.tenant_id
         if not merged_context.get('principal_id'):
             motet_context['principal_id'] = self.principal_id
-        if not merged_context.get('motet_id'):
-            motet_context['motet_id'] = self.motet_id
+        if not merged_context.get('project_id'):
+            motet_context['project_id'] = self.project_id
         merged_context.update(motet_context)
         
         # 3. Override with explicit kwargs (highest priority)
@@ -190,7 +208,7 @@ class MotetCompositionMixin:
         argument collisions in gather/dispatch tuple paths.
         """
         sanitized = dict(distributed_kwargs or {})
-        immutable_fields = ("tenant_id", "motet_id", "principal_id")
+        immutable_fields = ("tenant_id", "project_id", "principal_id")
         for field in immutable_fields:
             if field not in sanitized:
                 continue
@@ -204,6 +222,23 @@ class MotetCompositionMixin:
                     f"(current={current!r}, requested={requested!r})"
                 )
         return sanitized
+
+    @staticmethod
+    def _pin_coordinator_to_current_worker(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """Run gather/map on this worker so apply/join from LCM can fan out."""
+        if kwargs.get("target_worker_id"):
+            return kwargs
+        try:
+            from motet.core.workers.worker_utils import get_worker_id
+
+            worker_id = get_worker_id()
+        except Exception:
+            worker_id = None
+        if not worker_id:
+            return kwargs
+        pinned = dict(kwargs)
+        pinned["target_worker_id"] = worker_id
+        return pinned
 
     def _build_child_command(
         self,
@@ -254,7 +289,7 @@ class MotetCompositionMixin:
             
             # For function/class paths, data is required
             if data is None:
-                raise ValueError(f"data parameter is required when using decorated functions or command classes")
+                raise ValueError("data parameter is required when using decorated functions or command classes")
             
             # Get data class and create instance (decorated commands have _get_data_class on the class)
             data_class = getattr(command_class, "_get_data_class", lambda: None)()
@@ -271,13 +306,13 @@ class MotetCompositionMixin:
             else:
                 raise ValueError(f"Expected {data_class.__name__} or dict, got {type(data).__name__}")
             
-            # Build context for function/class paths (include motet_id for memory/encryption scope)
+            # Build context for function/class paths (include project_id for memory/encryption scope)
             context_kwargs = self._with_composition_timeout({
                 'task_id': self.task_id,
                 'conversation_id': self.conversation_id,
                 'tenant_id': self.tenant_id,
                 'principal_id': self.principal_id,
-                'motet_id': self.motet_id,
+                'project_id': self.project_id,
                 'parent_command_id': self.command_id,
                 **self._composition_cancel_kwargs(),
                 **distributed_kwargs
@@ -285,6 +320,10 @@ class MotetCompositionMixin:
             # Propagate metadata so child commands inherit model_provider/model_name (e.g. web_search LLM path)
             if self.metadata and 'metadata' not in distributed_kwargs:
                 context_kwargs['metadata'] = self.metadata
+
+        twid = getattr(command_data, "target_worker_id", None)
+        if twid and not context_kwargs.get("target_worker_id"):
+            context_kwargs["target_worker_id"] = twid
         
         # Create command with proper context inheritance
         cmd = command_class(
@@ -305,11 +344,20 @@ class MotetCompositionMixin:
         Authors use ``motet.do()``. This method is the Redis/invoker primitive
         that ``do`` / ``maybe`` wrap with typed ``BaseCommandResponse`` unwrap.
         """
+        from motet.core.commands.local_waits import runs_in_this_slice
         from motet.core.workers.invoker_context import get_distributed_invoker
 
         cmd = self._build_child_command(
             command_func_or_class_or_instance, data=data, **distributed_kwargs
         )
+
+        worker_context = getattr(self, "_worker_context", None)
+        if runs_in_this_slice(cmd, worker_context=worker_context):
+            # A core command this worker would run itself: run it here, as a command, with no queue hop.
+            from motet.core.workers.command_tasks import run_command_in_slice
+
+            envelope = run_command_in_slice(cmd, worker_context=dict(worker_context or {}))
+            return self._transport_payload(envelope)
 
         # Execute via distributed invoker (blocks)
         # Result is already fully rehydrated by the invoker
@@ -339,6 +387,25 @@ class MotetCompositionMixin:
         return bool(journal is not None and getattr(journal, "replaying", False))
 
     @staticmethod
+    @contextmanager
+    def _journal_raises(journal: Any, index: Optional[int], helper: str,
+                        command_type: str) -> Iterator[None]:
+        """Record a live call that raises at its journal index, then re-raise.
+
+        The index is taken before the call is built, so any raise in between
+        (building or routing the child, the transport, an envelope that does
+        not parse) would otherwise leave it unrecorded and put every later
+        call one index past the journal. ``CommandSuspended`` is a
+        ``BaseException`` and passes through unrecorded.
+        """
+        try:
+            yield
+        except Exception as exc:
+            if journal is not None and index is not None:
+                journal.record_raised(index, helper, command_type, exc)
+            raise
+
+    @staticmethod
     def _journal_command_type(
         command_func_or_class_or_instance: Union[Callable, Type['DistributedCommand'], 'DistributedCommand'],
     ) -> str:
@@ -351,6 +418,12 @@ class MotetCompositionMixin:
                 return command_func_or_class_or_instance.get_command_type()
             except Exception:
                 pass
+        # A decorated command's class from the registry (a workflow step's command):
+        # every such class is named ``DecoratedCommand``, so its name would match any
+        # other step's recorded call; it carries its type for this.
+        class_type = getattr(command_func_or_class_or_instance, "command_type_name", None)
+        if isinstance(command_func_or_class_or_instance, type) and isinstance(class_type, str) and class_type:
+            return class_type
         return getattr(command_func_or_class_or_instance, "__name__",
                        type(command_func_or_class_or_instance).__name__)
 
@@ -361,10 +434,13 @@ class MotetCompositionMixin:
     ) -> List[str]:
         """Enqueue continuation children without a parked wait.
 
-        Writes the provisional continuation node (barrier = N) before any
-        child is enqueued so a fast child cannot decrement a missing node,
-        tags each child with ``continuation_parent_id``, routes through the
-        standard worker router, and enqueues onto ``worker.{id}``.
+        Tags each child with ``continuation_parent_id`` and routes it with
+        the invoker's ``route_waking`` (a released seat is woken once, as a
+        parked dispatch wakes it). Then writes the provisional continuation
+        node (barrier = N), before any child is enqueued so a fast child
+        cannot decrement a missing node, and enqueues onto ``worker.{id}``.
+        A child that cannot be routed raises ``CommandDispatchError`` before
+        the node exists.
         """
         import time as _time
         import uuid as _uuid
@@ -387,38 +463,17 @@ class MotetCompositionMixin:
             except Exception:
                 parent_type = ""
 
-        child_ids = [cmd.command_id for cmd in child_commands]
-        cont.create_provisional_node(
-            self.command_id,
-            barrier=len(child_commands),
-            child_command_ids=child_ids,
-            tenant_id=self.tenant_id,
-            motet_id=self.motet_id,
-            cancel_scopes=list(getattr(self, "cancel_scopes", None) or []),
-            command_type=parent_type,
-            deadline_at=deadline_at,
-        )
-
         invoker = get_distributed_invoker()
-        if not getattr(invoker, "_initialized", False):
-            invoker.initialize()
-        router = invoker.command_executor.worker_router
-
         jobs: List[Dict[str, str]] = []
         for cmd in child_commands:
             cmd.distributed_context.continuation_parent_id = self.command_id
-            target = getattr(cmd.distributed_context, "target_worker_id", None)
-            decision = router.route_command(cmd, target, None)
-            worker = decision.selected_worker
-            if not worker or not worker.get("worker_id"):
-                raise RuntimeError(
-                    f"No suitable worker for suspended {helper} child "
-                    f"{cmd.get_command_type()} ({decision.error or 'no workers'})"
-                )
-            queue_name = f"worker.{worker['worker_id']}"
+            worker_id = invoker.route_waking(cmd, getattr(cmd.distributed_context, "target_worker_id", None))
+            from motet.core.distributed.worker_readiness import command_stream_for
+
+            queue_name = command_stream_for(cmd, worker_id)
             jobs.append(
                 {
-                    "command_data": cmd.serialize_for_transport(),
+                    "command_data": cmd.serialize_for_transport(target_worker_id=worker_id),
                     "queue_name": queue_name,
                     "task_id": str(_uuid.uuid4()),
                 }
@@ -431,6 +486,18 @@ class MotetCompositionMixin:
                 queue_name=queue_name,
                 helper=helper,
             )
+
+        child_ids = [cmd.command_id for cmd in child_commands]
+        cont.create_provisional_node(
+            self.command_id,
+            barrier=len(child_commands),
+            child_command_ids=child_ids,
+            tenant_id=self.tenant_id,
+            project_id=self.project_id,
+            cancel_scopes=list(getattr(self, "cancel_scopes", None) or []),
+            command_type=parent_type,
+            deadline_at=deadline_at,
+        )
         enqueue_process_commands(jobs)
         return child_ids
 
@@ -542,7 +609,7 @@ class MotetCompositionMixin:
                 # Create command instance with proper context (decorated commands have _get_data_class on the class)
                 data_class = getattr(command_class, "_get_data_class", lambda: None)()
                 if not data_class:
-                    raise ValueError(f"Command class has no _get_data_class")
+                    raise ValueError("Command class has no _get_data_class")
                 if isinstance(data, dict):
                     command_data = data_class(**data)
                 elif isinstance(data, data_class):
@@ -562,7 +629,7 @@ class MotetCompositionMixin:
                     conversation_id=self.conversation_id,
                     tenant_id=self.tenant_id,
                     principal_id=self.principal_id,
-                    motet_id=self.motet_id,
+                    project_id=self.project_id,
                     parent_command_id=self.command_id,
                     **self._composition_cancel_kwargs(),
                     **child_kwargs
@@ -585,17 +652,15 @@ class MotetCompositionMixin:
             principal_id=self.principal_id,
             parent_command_id=self.command_id,
             metadata=self.metadata or {},
-            **self._with_composition_timeout(self._composition_cancel_kwargs()),
+            **self._pin_coordinator_to_current_worker(
+                self._with_composition_timeout(self._composition_cancel_kwargs())
+            ),
         )
         
         # Execute via distributed invoker (blocks until all complete)
         invoker = get_distributed_invoker()
         execution_result = invoker.execute_command(gather_cmd)
         return self._transport_payload(execution_result)
-    
-    def _group(self, commands: List[DistributedCommand], **kwargs) -> Dict[str, Any]:
-        """Transport alias for ``_gather`` (parallel fan-out naming)."""
-        return self._gather(commands, **kwargs)  # type: ignore[arg-type]
     
     def dispatch(
         self,
@@ -604,43 +669,36 @@ class MotetCompositionMixin:
         **distributed_kwargs
     ) -> List[str]:
         """
-        Dispatch multiple commands without waiting (fire-and-forget).
-        
-        Uses DispatchCommand under the hood. Returns immediately with command IDs.
-        
+        Send commands without waiting for them (fire-and-forget); their command ids.
+
+        Each child is built with this command's context, permitted, routed by
+        the worker router (a released seat a child needs is woken once, as
+        for a gather child) and enqueued on its worker's queue, here: no
+        coordinator command carries them, so the caller pays the routing and
+        one enqueue, not a command round trip. A child that cannot be routed
+        is not enqueued and adds a warning to this command's envelope; when
+        none can be routed it raises ``CommandDispatchError``
+        (``no_worker_route``). ``max_parallel`` is accepted and has no
+        effect: every child is enqueued at once.
+
         Args:
             commands: List of either:
                       - DistributedCommand instances (pre-created)
                       - (function, data) tuples for decorated commands
                       - (DistributedCommand class, data) tuples for class-based commands
-            max_parallel: Limit concurrent execution
+            max_parallel: Accepted; every child is enqueued at once
             **distributed_kwargs: Additional parameters for tuple syntax
-            
+
         Returns:
-            List of dispatched command IDs
-            
-        Example 1: Tuple syntax with decorated functions
+            The enqueued children's command ids
+
+        Example:
             task_ids = motet.dispatch([
                 (send_email, {"to": "user@example.com"}),
                 (update_cache, {"key": "results"})
             ])
-            
-        Example 2: Tuple syntax with class-based commands
-            from motet.core.commands.builtin.tool import ToolExecutionCommand
-            task_ids = motet.dispatch([
-                (ToolExecutionCommand, ToolExecutionData(tool_name="search", ...)),
-                (ModelInferenceCommand, ModelInferenceData(...))
-            ])
-            
-        Example 3: Mixed usage
-            task_ids = motet.dispatch([
-                my_cmd_instance,  # Pre-created
-                (send_notification, {"msg": "..."}),  # Decorated function
-                (ToolExecutionCommand, ToolExecutionData(...))  # Class-based
-            ])
         """
-        from motet.core.commands.concurrency import DispatchCommand
-        from motet.core.workers.invoker_context import get_distributed_invoker
+        self._permit_children(commands)
         distributed_kwargs = self._sanitize_distributed_kwargs(distributed_kwargs)
 
         # Resumable bodies journal dispatch too: fire-and-forget must not
@@ -655,109 +713,52 @@ class MotetCompositionMixin:
                 payload = hit.get("payload") or {}
                 return list(payload.get("dispatched") or [])
 
-        # Convert tuples to commands (same dual-path logic as gather)
-        command_instances = []
-        for item in commands:
-            if isinstance(item, DistributedCommand):
-                # ✅ Pass through pre-created DistributedCommand instances
-                # Re-parent them to this command for proper hierarchy
-                command_class, command_data, context_kwargs = self._extract_from_instance(
-                    item,
-                    **distributed_kwargs
-                )
-                cmd = command_class(
-                    data=command_data,
-                    **context_kwargs
-                )
-                command_instances.append(cmd)
-            elif isinstance(item, tuple):
-                func_or_class, data = item
-                
-                # Check if it's a decorated function (has __command_type__ attribute)
-                command_type = getattr(func_or_class, '__command_type__', None)
-                
-                if command_type:
-                    # ✅ Decorated command path - use new CommandTypeRegistry
-                    DistributedCommand._ensure_commands_registered()
-                    from motet.core.commands.command_type_registry import command_type_registry
-                    registration = command_type_registry.get(command_type)
-                    if not registration:
-                        available_types = command_type_registry.get_command_types()
-                        raise ValueError(f"Command type '{command_type}' not registered. Available: {', '.join(available_types)}")
-                    command_class = registration.implementation
-                
-                elif isinstance(func_or_class, type) and issubclass(func_or_class, DistributedCommand):
-                    # ✅ Class-based command path
-                    command_class = func_or_class
-                
-                else:
-                    # ❌ Neither - raise clear error
-                    raise ValueError(
-                        f"Expected decorated command function or DistributedCommand class in tuple, "
-                        f"got {type(func_or_class).__name__}"
-                    )
-                
-                # Create command instance with proper context (decorated commands have _get_data_class on the class)
-                data_class = getattr(command_class, "_get_data_class", lambda: None)()
-                if not data_class:
-                    raise ValueError(f"Command class has no _get_data_class")
-                if isinstance(data, dict):
-                    command_data = data_class(**data)
-                elif isinstance(data, data_class):
-                    command_data = data
-                else:
-                    raise ValueError(f"Expected {data_class.__name__} or dict, got {type(data).__name__}")
-                
-                # Propagate metadata so children inherit model/chat context
-                # (e.g., model_provider/model_name/model_profile_name).
-                child_kwargs = self._with_composition_timeout(dict(distributed_kwargs))
-                if self.metadata and 'metadata' not in child_kwargs:
-                    child_kwargs['metadata'] = self.metadata
-
-                cmd = command_class(
-                    task_id=self.task_id,
-                    data=command_data,
-                    conversation_id=self.conversation_id,
-                    tenant_id=self.tenant_id,
-                    principal_id=self.principal_id,
-                    motet_id=self.motet_id,
-                    parent_command_id=self.command_id,
-                    **self._composition_cancel_kwargs(),
-                    **child_kwargs
-                )
-                command_instances.append(cmd)
-            else:
-                raise ValueError(
-                    f"Expected DistributedCommand instance or (function/class, data) tuple, "
-                    f"got {type(item).__name__}"
-                )
-        
-        # Create DispatchCommand
-        dispatch_cmd = DispatchCommand.create(
-            commands=command_instances,
-            max_parallel=max_parallel,
-            task_id=self.task_id,
-            conversation_id=self.conversation_id,
-            tenant_id=self.tenant_id,
-            principal_id=self.principal_id,
-            parent_command_id=self.command_id,
-            metadata=self.metadata or {},
-            **self._with_composition_timeout(self._composition_cancel_kwargs()),
-        )
-        
-        # Execute via distributed invoker (returns immediately)
-        invoker = get_distributed_invoker()
-        result = invoker.execute_command(dispatch_cmd)
-        payload = self._transport_payload(result)
-        dispatched: List[str] = []
-        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-            dispatched = payload["data"].get("dispatched", [])
+        with self._journal_raises(journal, journal_index, "dispatch", "core.dispatch"):
+            children = self._build_join_children(commands, **distributed_kwargs)
+            dispatched = self._route_and_enqueue(children) if children else []
         if journal is not None:
             journal.record_completed(
                 journal_index, "dispatch", "core.dispatch",
                 {"dispatched": list(dispatched)},
             )
         return dispatched
+
+    def _fan_out_router(self) -> Any:
+        """The worker router: this worker's, else the invoker's (an API process)."""
+        router = (getattr(self, "_worker_context", None) or {}).get("worker_router")
+        if router is not None:
+            return router
+        from motet.core.workers import global_invoker
+
+        global_invoker.initialize()
+        node = getattr(global_invoker, "primary_node", None) or global_invoker
+        return getattr(node, "worker_router", None)
+
+    def _route_and_enqueue(self, children: List['DistributedCommand']) -> List[str]:
+        """Route each child and enqueue the routed ones in one kick-loop hop; their command ids.
+
+        Raises ``CommandDispatchError`` (``no_worker_route``) when no child
+        could be routed; a partial miss is logged and added to this
+        command's warnings.
+        """
+        from motet.core.commands.concurrency import _route_children, _unroutable_result
+        from motet.core.commands.public_errors import CommandDispatchError, DispatchErrorCode
+        from motet.core.workers.taskiq_app import enqueue_process_commands
+
+        tasks = _route_children(children, self._fan_out_router(), log_prefix="dispatch")
+        unroutable = [_unroutable_result(cmd, task) for cmd, task in zip(children, tasks) if "routing_error" in task]
+        if unroutable and len(unroutable) == len(children):
+            first = unroutable[0]
+            raise CommandDispatchError(str(first["error"]["message"]), code=DispatchErrorCode.NO_WORKER_ROUTE.value,
+                                       command_type=str(first["command_type"]))
+        routed = [(cmd, task) for cmd, task in zip(children, tasks) if "routing_error" not in task]
+        enqueue_process_commands([task for _, task in routed])
+        if unroutable:
+            logger.warning("dispatch_children_unroutable", command_id=self.command_id,
+                           failed=[{"command_id": r["command_id"], "command_type": r["command_type"],
+                                    "error": r["error"]["message"]} for r in unroutable])
+            self.add_warning(f"{len(unroutable)} of {len(children)} dispatched commands could not be routed")
+        return [str(cmd.command_id) for cmd, _ in routed]
     
     def _map(
         self,
@@ -906,8 +907,9 @@ class MotetCompositionMixin:
             tenant_id=self.tenant_id,
             principal_id=self.principal_id,
             parent_command_id=self.command_id,
-            **self._composition_cancel_kwargs(),
-            **map_kwargs
+            **self._pin_coordinator_to_current_worker(
+                {**self._composition_cancel_kwargs(), **map_kwargs}
+            ),
         )
         
         # Execute via distributed invoker (blocks until all complete)
@@ -915,6 +917,36 @@ class MotetCompositionMixin:
         execution_result = invoker.execute_command(map_cmd)
         return self._transport_payload(execution_result)
     
+    # === Bundle permissions ===
+
+    @staticmethod
+    def _child_type_and_data(item: Any, data: Any = None) -> Tuple[Optional[str], Any]:
+        """A child as (command type, data): an instance, a decorated function, a handle or a class."""
+        if isinstance(item, DistributedCommand):
+            return item.get_command_type(), getattr(item, "data", None)
+        command_type = getattr(item, "__command_type__", None)
+        if not isinstance(command_type, str) and isinstance(item, type) and issubclass(item, DistributedCommand):
+            from motet.core.commands.command_type_registry import command_type_registry
+
+            command_type = next(
+                (ct for ct, reg in command_type_registry.get_all_registrations().items() if reg.implementation is item),
+                None,
+            )
+        return (command_type if isinstance(command_type, str) and command_type else None), data
+
+    def _permit_children(self, items: Any, data: Any = None) -> None:
+        """Refuse a child the running bundle's manifest does not let it send (``permissions``, ``depends_on``)."""
+        from motet.core.bundles.permissions import require_command
+
+        if isinstance(items, list):
+            pairs = [(i[0], i[1]) if isinstance(i, tuple) else (i, None) for i in items]
+        else:
+            pairs = [(items, data)]
+        for item, item_data in pairs:
+            command_type, child_data = self._child_type_and_data(item, item_data)
+            if command_type:
+                require_command(self, command_type, child_data)
+
     # === Concise Command Composition Helpers (ADR-0052) ===
     
     def do(
@@ -935,6 +967,7 @@ class MotetCompositionMixin:
         Example:
             data = motet.do(fetch_data, FetchData(source="api"))
         """
+        self._permit_children(command_func_or_class_or_instance, data)
         from motet.core.commands.response_models import CommandExecutionError
 
         journal = self._continuation_state()
@@ -952,6 +985,7 @@ class MotetCompositionMixin:
             hit = journal.lookup(journal_index, "do", journal_ctype)
             if hit is not None:
                 envelope = self._parse_envelope(hit["payload"])
+                self.add_spend(metadata_spend(envelope.metadata))
                 return self._unwrap_do_envelope(envelope, CommandExecutionError)
 
         if suspend and journal is not None:
@@ -963,15 +997,19 @@ class MotetCompositionMixin:
             else:
                 from motet.core.commands.continuation import CommandSuspended
 
-                child = self._build_child_command(
-                    command_func_or_class_or_instance, data=data, **distributed_kwargs
-                )
-                child_ids = self._suspend_enqueue_children("do", [child])
+                with self._journal_raises(journal, journal_index, "do", journal_ctype or ""):
+                    child = self._build_child_command(
+                        command_func_or_class_or_instance, data=data, **distributed_kwargs
+                    )
+                    child_ids = self._suspend_enqueue_children("do", [child])
                 journal.record_awaiting(journal_index, "do", journal_ctype, child_ids)
                 raise CommandSuspended()
 
-        response = self._call(command_func_or_class_or_instance, data=data, **distributed_kwargs)
-        envelope = self._parse_envelope(response)
+        with self._journal_raises(journal, journal_index, "do", journal_ctype or ""):
+            response = self._call(command_func_or_class_or_instance, data=data, **distributed_kwargs)
+            envelope = self._parse_envelope(response)
+        # Before the unwrap raises: a child that failed after spending still counts.
+        self.add_spend(metadata_spend(envelope.metadata))
         if journal is not None:
             journal.record_completed(
                 journal_index, "do", journal_ctype,
@@ -1019,6 +1057,7 @@ class MotetCompositionMixin:
                 (fetch_stock, {"symbol": "AAPL"})
             ])
         """
+        self._permit_children(commands)
         journal = self._continuation_state()
         if suspend and journal is None:
             raise ValueError(
@@ -1036,13 +1075,15 @@ class MotetCompositionMixin:
         if suspend and journal is not None and self._suspend_supported_here():
             from motet.core.commands.continuation import CommandSuspended
 
-            children = self._build_join_children(commands, **distributed_kwargs)
-            child_ids = self._suspend_enqueue_children("join", children)
+            with self._journal_raises(journal, journal_index, "join", "core.gather"):
+                children = self._build_join_children(commands, **distributed_kwargs)
+                child_ids = self._suspend_enqueue_children("join", children)
             journal.record_awaiting(journal_index, "join", "core.gather", child_ids)
             raise CommandSuspended()
 
-        response = self._gather(commands, fail_fast=fail_fast, **distributed_kwargs)
-        envelope = self._parse_envelope(response)
+        with self._journal_raises(journal, journal_index, "join", "core.gather"):
+            response = self._gather(commands, fail_fast=fail_fast, **distributed_kwargs)
+            envelope = self._parse_envelope(response)
         if journal is not None:
             journal.record_completed(
                 journal_index, "join", "core.gather",
@@ -1050,12 +1091,49 @@ class MotetCompositionMixin:
             )
         return self._unwrap_join_envelope(envelope)
 
+    def add_spend(self, amount_usd: Any) -> None:
+        """Add priced model spend to this command's running total. Runtime only.
+
+        The model commands add each call they price, and ``do`` / ``join`` /
+        ``apply`` / ``maybe`` add what each child's envelope reports. The total
+        is written to this command's own envelope as ``metadata.spend_usd``.
+        Anything that is not a finite number at or above zero adds nothing.
+        """
+        from motet.core.commands.response_models import merge_spend
+
+        command = getattr(self, "_command", None)
+        holder: Any = command if command is not None else self
+        with _SPEND_LOCK:
+            holder._spend_usd = merge_spend(getattr(holder, "_spend_usd", None), amount_usd)
+
+    @property
+    def spend_usd(self) -> Optional[float]:
+        """Priced model spend under this command so far; None when nothing was priced. Runtime only."""
+        command = getattr(self, "_command", None)
+        holder: Any = command if command is not None else self
+        return getattr(holder, "_spend_usd", None)
+
+    def _add_children_spend(self, results: List[Any]) -> None:
+        """Add each child's ``metadata.spend_usd`` from a join or apply result list.
+
+        The children's own envelopes are read, live and on a journal replay
+        alike, so the coordinator's envelope (a gather, a map, or the one a
+        suspended wait is rebuilt as) needs no total of its own.
+        """
+        for result in results:
+            if isinstance(result, dict):
+                self.add_spend(metadata_spend(result.get("metadata")))
+
     def _unwrap_join_envelope(self, envelope) -> List[Any]:
         """ADR-0133 join unwrap shared by live and journaled replay paths."""
         from motet.core.commands.response_models import GatherExecutionError
 
         results_data = envelope.data or {}
         results = results_data.get("results", []) if isinstance(results_data, dict) else []
+        self._last_join_metadata = [
+            result.get("metadata") if isinstance(result, dict) else None for result in results
+        ]
+        self._add_children_spend(results)
 
         unwrapped = [unwrap_child_envelope(result) for result in results]
         if envelope.status == "success":
@@ -1118,7 +1196,8 @@ class MotetCompositionMixin:
                 extract_text, inputs=[{"file": f"doc{i}.pdf"} for i in range(10)]
             )
         """
-        from motet.core.commands.response_models import ApplyExecutionError
+        for item_input in inputs or [None]:
+            self._permit_children(command_func_or_class_or_instance, item_input)
 
         journal = self._continuation_state()
         if suspend and journal is None:
@@ -1142,26 +1221,28 @@ class MotetCompositionMixin:
             from motet.core.commands.continuation import CommandSuspended
 
             template = command_template or {}
-            children = [
-                self._build_child_command(
-                    command_func_or_class_or_instance,
-                    data={**template, **item},
-                    **distributed_kwargs,
-                )
-                for item in inputs
-            ]
-            child_ids = self._suspend_enqueue_children("apply", children)
+            with self._journal_raises(journal, journal_index, "apply", journal_ctype or ""):
+                children = [
+                    self._build_child_command(
+                        command_func_or_class_or_instance,
+                        data={**template, **item},
+                        **distributed_kwargs,
+                    )
+                    for item in inputs
+                ]
+                child_ids = self._suspend_enqueue_children("apply", children)
             journal.record_awaiting(journal_index, "apply", journal_ctype, child_ids)
             raise CommandSuspended()
 
-        response = self._map(
-            command_func_or_class_or_instance,
-            inputs=inputs,
-            command_template=command_template,
-            batch_size=batch_size,
-            **distributed_kwargs
-        )
-        envelope = self._parse_envelope(response)
+        with self._journal_raises(journal, journal_index, "apply", journal_ctype or ""):
+            response = self._map(
+                command_func_or_class_or_instance,
+                inputs=inputs,
+                command_template=command_template,
+                batch_size=batch_size,
+                **distributed_kwargs
+            )
+            envelope = self._parse_envelope(response)
         if journal is not None:
             journal.record_completed(
                 journal_index, "apply", journal_ctype,
@@ -1180,6 +1261,7 @@ class MotetCompositionMixin:
         error_info = _error_dict_from_envelope(envelope.model_dump(mode="json"))
         command_type = metadata.command_type if metadata else "core.map"
         command_id = metadata.command_id if metadata else ""
+        self._add_children_spend(results)
 
         if status in ("success", "partial_success"):
             unwrapped = []
@@ -1240,7 +1322,9 @@ class MotetCompositionMixin:
         Convenience wrapper for optional error handling that returns errors as values
         instead of raising exceptions. Useful for graceful degradation patterns.
         Delegates to ``do`` so resumable bodies journal the call: on replay a
-        recorded error surfaces as the same (None, error) tuple, and
+        recorded error surfaces as the same (None, error) tuple, a call
+        that raised something other than ``CommandExecutionError`` raises it
+        again, and
         ``suspend=True`` releases the worker slot exactly as it does for ``do``.
         
         Args:

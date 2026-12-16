@@ -5,11 +5,11 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-11
 
 Description:
     Metrics collection system for the Motet distributed framework.
-    Provides Prometheus-compatible metrics with histogram, counter, and gauge support.
+    Provides Prometheus histograms and counters for tool and model calls.
 
 Dependencies:
     - prometheus_client: Metrics collection and export
@@ -17,17 +17,19 @@ Dependencies:
     - Optional dependencies with graceful fallbacks
 
 Usage:
-    from motet.core.observability.metrics import get_histogram, get_counter
-    
-    # Create metrics
-    hist = get_histogram("operation_duration", "Operation duration in seconds")
-    counter = get_counter("operations_total", "Total number of operations")
+    from motet.core.observability.metrics import increment_tool_requests, observe_tool_latency
+
+    increment_tool_requests("core.http_get")
+    observe_tool_latency("core.http_get", 0.42)
 
 Notes:
     - Supports Prometheus metrics with optional dependencies
     - Includes graceful fallbacks when prometheus_client is unavailable
     - Provides thread-safe metric collection
-    - Integrates with distributed architecture
+    - Each process records into its own registry. ``/metrics`` serves the
+      API process's registry only; what a seat or a worker records here stays
+      in that process. The fleet's model and tool call totals on ``/metrics``
+      come from the command audit record (``motet/core/audit/totals.py``)
 """
 
 from __future__ import annotations
@@ -36,14 +38,13 @@ from typing import Any, Dict, Optional, cast
 
 _PROMETHEUS_AVAILABLE = False
 try:
-    from prometheus_client import CollectorRegistry, Histogram, Counter, Gauge
+    from prometheus_client import CollectorRegistry, Histogram, Counter
 
     _PROMETHEUS_AVAILABLE = True
 except Exception:  # pragma: no cover
     CollectorRegistry = object  # type: ignore[misc, assignment]
     Histogram = object  # type: ignore[misc, assignment]
     Counter = object  # type: ignore[misc, assignment]
-    Gauge = object  # type: ignore[misc, assignment]
 
 _registry: Optional[Any] = None
 _histograms_by_registry: Dict[int, Dict[str, Any]] = {}
@@ -84,46 +85,16 @@ def _get_counter(name: str, documentation: str, labelnames: list[str]) -> Option
     return ctr
 
 
-def _get_gauge(name: str, documentation: str, labelnames: list[str]) -> Optional[Any]:
-    if _registry is None or not _PROMETHEUS_AVAILABLE:
-        return None
-    reg_id = id(_registry)
-    cache = _gauges_by_registry.setdefault(reg_id, {})
-    if name in cache:
-        return cache[name]
-    g = cast(Any, Gauge)(name, documentation, labelnames, registry=_registry)
-    cache[name] = g
-    return g
-
-
 def observe_tool_latency(tool_name: str, seconds: float) -> None:
     hist = _get_hist("motet_tool_latency_seconds", "Tool execution latency", ["tool"])
     if hist is not None:
         hist.labels(tool=tool_name).observe(seconds)
-    
-    try:
-        import os
-        from .distributed_metrics import push_tool_latency_metric
-        
-        worker_id = os.getenv("MOTET_WORKER_ID", f"worker_{os.getpid()}")
-        push_tool_latency_metric(worker_id, tool_name, seconds)
-    except Exception:
-        pass  # distributed push optional; local metrics sufficient
 
 
 def increment_tool_requests(tool_name: str) -> None:
     ctr = _get_counter("motet_tool_requests_total", "Tool requests by tool", ["tool"])
     if ctr is not None:
         ctr.labels(tool=tool_name).inc()
-    
-    try:
-        import os
-        from .distributed_metrics import push_tool_request_metric
-        
-        worker_id = os.getenv("MOTET_WORKER_ID", f"worker_{os.getpid()}")
-        push_tool_request_metric(worker_id, tool_name)
-    except Exception:
-        pass  # distributed push optional; local metrics sufficient
 
 
 def increment_tool_errors(tool_name: str, reason: str) -> None:
@@ -137,15 +108,6 @@ def observe_model_latency(provider: str, model: str, seconds: float) -> None:
     hist = _get_hist("motet_model_latency_seconds", "Model completion latency", ["provider", "model"])
     if hist is not None:
         hist.labels(provider=provider, model=model).observe(seconds)
-    
-    try:
-        import os
-        from .distributed_metrics import push_model_latency_metric
-        
-        worker_id = os.getenv("MOTET_WORKER_ID", f"worker_{os.getpid()}")
-        push_model_latency_metric(worker_id, provider, model, seconds)
-    except Exception:
-        pass  # distributed push optional; local metrics sufficient
 
 
 def increment_model_errors(provider: str, model: str, reason: str) -> None:
@@ -153,27 +115,6 @@ def increment_model_errors(provider: str, model: str, reason: str) -> None:
     if ctr is None:
         return
     ctr.labels(provider=provider, model=model, reason=reason).inc()
-
-
-def increment_summaries_created(count: int = 1) -> None:
-    ctr = _get_counter("motet_summaries_created_total", "Number of summaries created", [])
-    if ctr is None:
-        return
-    ctr.inc(count)
-
-
-def observe_scheduler_queue_wait(seconds: float) -> None:
-    hist = _get_hist("motet_scheduler_queue_wait_seconds", "Time tasks waited in the scheduler queue", [])
-    if hist is None:
-        return
-    hist.observe(seconds)
-
-
-def set_scheduler_queue_length(length: int) -> None:
-    g = _get_gauge("motet_scheduler_queue_length", "Current orchestrator scheduler queue length", [])
-    if g is None:
-        return
-    g.set(float(length))
 
 
 __all__ = [
@@ -184,9 +125,6 @@ __all__ = [
     "increment_tool_errors",
     "observe_model_latency",
     "increment_model_errors",
-    "increment_summaries_created",
-    "observe_scheduler_queue_wait",
-    "set_scheduler_queue_length",
 ]
 
 

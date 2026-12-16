@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-24
 
 Description:
     Defines the canonical artifact preparation contract used by
@@ -23,8 +23,8 @@ Usage:
 
 Notes:
     - Retrieval scores live on ArtifactChunkSearchResult in motet.core.rag.types.
-    - Worker capability routing remains on RegisteredTool.required_capabilities;
-      the preparation manifest intentionally does not duplicate that field.
+    - Where a strategy runs follows from its tool's component
+      (``motet.core.workers.components``), not from the manifest.
 """
 
 from __future__ import annotations
@@ -197,8 +197,12 @@ class PreparedArtifactChunk(BaseModel):
     coordinates: ChunkCoordinate = Field(..., description="Type-specific source coordinate")
     tenant_id: str = Field(..., description="Tenant isolation identifier")
     principal_id: str = Field(..., description="Principal isolation identifier")
-    motet_id: str = Field(..., description="Motet/environment isolation identifier")
+    project_id: str = Field(..., description="The project inside the organization that owns the artifact")
     role: str = Field(default="user", description="Policy role for retrieval filtering")
+    shared: bool = Field(
+        default=False,
+        description="The source file is shared with its project: everyone in the project can search it",
+    )
     conversation_id: str = Field(default="", description="Conversation scope identifier")
     content_type: str = Field(default="text/plain", description="Source artifact content type")
     filename: Optional[str] = Field(default=None, description="Original filename for citation display")
@@ -236,3 +240,21 @@ class DerivedSetStatus(BaseModel):
     prep_state: ArtifactPrepState = Field(default="prep_pending", description="Preparation state")
     confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="Preparation confidence")
 
+
+# How many levels of a chunk's heading path lead its embedding input; deeper paths keep their last levels so
+# the section's own name is always there and a long path never crowds the body out of the model's window.
+EMBEDDING_HEADING_LEVELS = 3
+
+
+def embedding_text(chunk: "PreparedArtifactChunk") -> str:
+    """What the embedding model reads for a chunk: its section's heading path, then its text.
+
+    The headings are the document's own name for the topic, so a question
+    in other words lands on the right section; a chunk with no headings
+    embeds its text alone. The stored text, the citation and the term
+    index are unchanged.
+    """
+    path = [str(part).strip() for part in (getattr(chunk.coordinates, "heading_path", None) or []) if str(part).strip()]
+    if not path:
+        return chunk.content_text
+    return " > ".join(path[-EMBEDDING_HEADING_LEVELS:]) + "\n" + chunk.content_text

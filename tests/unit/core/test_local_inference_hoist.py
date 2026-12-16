@@ -1,24 +1,24 @@
 """
-Motet - Local Inference Manager Hoist Tests (ADR-0105)
+Motet - Local Inference Manager Addressing Tests
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-11
 
 Description:
-    Unit tests pinning the hoist of LocalInferenceManager out of the Taskiq
-    worker lifecycle. The architectural contract under test:
+    Unit tests pinning how LocalInferenceClient and LocalInferenceManager
+    find each other outside the Taskiq worker lifecycle. The contract under
+    test:
 
       1. Client and manager address Redis Streams by a shared ``manager_id`` (the
          MOTET_LOCAL_INFERENCE_MANAGER_ID routing prefix), NOT a per-worker ``worker_id``.
          This is what lets one hoisted manager serve N workers and survive worker restarts.
       2. ``worker_id`` is observability-only: it rides in the request body but is not part
          of the bus address.
-      3. The per-worker subprocess spawn path is deleted — there is no
-         ``worker_local_inference_startup`` module and no worker-ready handler that
-         spawns the manager.
+      3. Importing ``motet.core.models.local.reasoning`` does not load the
+         inference manager.
 
 Dependencies:
     - pytest: test runner
@@ -125,24 +125,6 @@ def test_manager_id_defaults_independently_of_worker_id(monkeypatch):
     assert manager.manager_id == "local-inference-default"
     # worker_id falls back to MOTET_WORKER_ID for status attribution only.
     assert manager.worker_id == "worker-1"
-
-
-def test_in_worker_spawn_path_is_deleted():
-    """ADR-0105 §R0: the per-worker subprocess spawn module no longer exists."""
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("motet.core.distributed.worker_local_inference_startup")
-
-
-def test_celery_app_module_is_removed():
-    """Command transport no longer ships a Celery app module."""
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("motet.core.workers.celery_app")
-
-
-def test_worker_boot_has_no_local_inference_spawn_handler():
-    """Worker boot does not spawn a per-worker local-inference manager."""
-    boot = importlib.import_module("motet.core.workers.worker_boot")
-    assert not hasattr(boot, "start_local_inference_manager_in_parent_process")
 
 
 def test_reasoning_submodule_import_does_not_eager_load_manager():

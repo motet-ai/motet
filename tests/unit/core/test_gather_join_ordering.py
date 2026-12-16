@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-19
+Last Modified: 2026-12-12
 
 Description:
     Ensures GatherCommand._aggregate_all_results emits results in submission
@@ -127,3 +127,39 @@ def test_aggregate_all_results_keeps_failures_in_submission_slots() -> None:
     assert aggregated["results"][1]["error"]["type"] == "MissingResult"
     assert len(aggregated["failed_commands"]) == 1
     assert aggregated["failed_commands"][0]["metadata"]["command_id"] == "id-b"
+
+
+def test_a_child_whose_body_failed_keeps_its_own_error() -> None:
+    """The wait outcome says the command ran; its envelope's error is the reason."""
+    children = [
+        SimpleNamespace(command_id="id-a", get_command_type=lambda: "cmd.a"),
+        SimpleNamespace(command_id="id-b", get_command_type=lambda: "cmd.b"),
+    ]
+    results = [
+        {
+            "command_id": "id-a",
+            "command_type": "cmd.a",
+            "status": "success",
+            "result": {
+                "status": "error",
+                "error": {"type": "ValueError", "message": "parse failed: not JSON", "details": {"step": "a"}},
+                "metadata": {},
+            },
+        },
+        {
+            "command_id": "id-b",
+            "command_type": "cmd.b",
+            "status": "success",
+            "result": "not an envelope",
+        },
+    ]
+
+    gather = GatherCommand.__new__(GatherCommand)
+    aggregated = GatherCommand._aggregate_all_results(gather, results, children)  # type: ignore[arg-type]
+
+    assert aggregated["failed"] == 2
+    first, second = aggregated["results"]
+    assert first["error"]["type"] == "ValueError"
+    assert first["error"]["message"] == "parse failed: not JSON"
+    assert first["error"]["details"]["step"] == "a"
+    assert second["error"]["type"] == "InvalidCommandResponse"

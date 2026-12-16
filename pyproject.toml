@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "motet"
-version = "0.2.3"
-description = "Motet runtime — distributed AI command and control framework"
+version = "0.5.0"
+description = "Build the agent, not the platform: Motet runs your team's AI agents, each organization on machines of its own."
 readme = "README.md"
 license = { text = "FSL-1.1-ALv2" }
-requires-python = ">=3.11"
+# Capped below 3.15: torch (macOS) and triton (Linux) ship no sdist and no cp315
+# wheels yet, and uv >= 0.12 refuses to lock a Python it cannot install them on.
+# Raise the cap once both publish cp315 wheels, then run `uv lock`.
+requires-python = ">=3.14,<3.15"
 authors = [{ name = "Motet Contributors", email = "matt@motet.dev" }]
 keywords = ["motet", "ai", "distributed", "agent", "llm", "orchestration"]
 classifiers = [
@@ -18,18 +21,369 @@ classifiers = [
     "License :: Other/Proprietary License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    # Core
+    # The union of the runtime image groups below; a unit test keeps it so.
+    "aiofiles>=23.0.0",
+    "aiohttp>=3.10.11",
+    "alembic>=1.12.0",
+    "anthropic>=0.110.0",
+    "asgiref>=3.7.0",
+    "asyncio-mqtt>=0.16.0",
+    "boto3>=1.42.97",
+    "click-log>=0.4.0",
+    "click>=8.1.0",
+    "croniter>=1.4.0",
+    "cryptography>=41.0.0",
+    "ddgs>=9.0.0",
+    "fastapi>=0.115.12",
+    "google-genai>=1.0.0",
+    "greenback>=1.2.0",
+    "httpx>=0.25.0",
+    "jinja2>=3.1.0",
+    "jsonschema>=4.20.0",
+    "mcp>=1.13,<2",
+    "msgpack>=1.0.0",
+    "nltk>=3.8",
+    "numpy>=1.24.0",
+    "obstore>=0.8.0",
+    "odfpy>=1.4.1",
+    "openai>=2.0.0",
+    "openpyxl>=3.1",
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
+    "opentelemetry-exporter-otlp>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+    "passlib>=1.7.0",
+    "pdfplumber>=0.10",
+    "Pillow>=11.3.0",
+    "playwright>=1.40.0",
+    "prometheus-client>=0.18.0",
+    "psutil>=5.9.0",
+    "psycopg[binary]>=3.1.0",
+    "pydantic-settings>=2.0.0",
+    "pydantic>=2.0.0",
+    "PyJWT>=2.10.1",
+    "pynvml>=11.5.0",
+    "pypdfium2>=4.0.0",
+    "python-dateutil>=2.8.0",
+    "python-docx>=1.1",
+    "python-dotenv>=1.0.0",
+    "python-multipart>=0.0.6",
+    "python-pptx>=1.0.2",
+    "pyyaml>=6.0.0",
+    "redis>=4.5.0",
+    "hiredis>=3.2",
+    "requests>=2.31.0",
+    "rich>=13.0.0",
+    "schedule>=1.2.0",
+    "sqlalchemy>=2.0.0",
+    "striprtf>=0.0.32",
+    "structlog>=23.0.0",
+    "taskiq-redis>=1.2.0,<1.3",
+    "taskiq>=0.12.0,<0.13",
+    "toml>=0.10.0",
+    "tree-sitter-bash>=0.25,<0.26",
+    "tree-sitter>=0.25,<0.27",
+    "typing-extensions>=4.0.0",
+    "uv>=0.11.7",
+    "uvicorn>=0.24.0",
+    "uvloop>=0.22.1",
+    "websockets>=11.0.0",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "pynvml>=11.5.0",
+    "torch>=2.0.0",
+    "transformers>=5.20.0",
+]
+
+# Image dependency groups. uv.lock pins every one of them; each Motet image
+# installs docker/locked/<group>.txt (scripts/export_image_locks.py) with hashes.
+# A local path dependency such as motet-sdk is locked for its dependencies and
+# installed from source by the image with --no-deps. motet-resp (the Valkey
+# gateway's compiled RESP framers, C) is built into a wheel in a stage of its
+# own with the resp-build group and a compiler; the image installs the wheel.
+# Groups include one another where an image is a strict superset of another.
+[dependency-groups]
+# `uv sync` installs the runtime (editable) plus this group: tests, linters,
+# and the sibling source packages named in [tool.uv.sources].
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.21.0",
+    "pytest-cov>=4.1.0",
+    "pytest-timeout>=2.2.0",
+    "pytest-xdist>=3.5.0",
+    "black>=23.0.0",
+    "isort>=5.12.0",
+    "flake8>=6.0.0",
+    "mypy>=1.5.0",
+    "libtmux>=0.25.0",
+    "fastmcp==2.12.4",
+    "motet-sdk[cli]",
+    "motet-device",
+    "motet-resp",
+    { include-group = "glide" },
+]
+# The slim worker profile (worker-base image; bundle worker images build on
+# it): what the worker boot path imports. motet.core.workers.boot_check runs
+# that path, and a unit test blocks everything outside this group.
+base = [
+    "taskiq>=0.12.0,<0.13",  # 0.13 dropped taskiq.compat.model_dump, which taskiq-redis 1.2 imports
+    "taskiq-redis>=1.2.0,<1.3",  # StampedStreamBroker copies 1.2's stream listen loop
+    "greenback>=1.2.0",
+    "redis>=4.5.0",
+    # redis-py parses replies and packs commands in C when hiredis >= 3.2 is installed
+    # (RESP2 and RESP3); without it every reply is parsed in Python.
+    "hiredis>=3.2",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
     "typing-extensions>=4.0.0",
-
-    # Web and API
+    "structlog>=23.0.0",
+    "httpx>=0.25.0",
+    "cryptography>=41.0.0",
+    "PyJWT>=2.10.1",  # user grants: the platform hands seats the keys, seats verify on command acceptance
+    "msgpack>=1.0.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.0",
+    "psutil>=5.9.0",
+    "prometheus-client>=0.18.0",
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
+    # The artifact store's object storage driver. Every seat serves artifact
+    # puts on an S3-backed stack (a bundle's upcall included); the deployer
+    # writes bundle packages there.
+    "obstore>=0.8.0",
+    # motet_sdk.shell_rules: the command rules a turn and the device broker seat (worker-base) hold
+    # core.device_shell to.
+    "tree-sitter>=0.25,<0.27",
+    "tree-sitter-bash>=0.25,<0.26",
+    # The Valkey gateway (it runs from worker-base on every host) and the seats' RESP framing:
+    # uvloop is the gateway's event loop; motet-resp its compiled framers.
+    "uvloop>=0.22.1",
+    "motet-resp",
+]
+# What builds motet-resp's wheel in the images that install it (with gcc, in a stage of its own).
+resp-build = [
+    "setuptools>=77",
+]
+# Valkey GLIDE (Rust-core client), opt-in with MOTET_VALKEY_CLIENT=glide. No
+# image installs it: redis-py is the client everywhere, the gateway's upstream
+# is raw RESP, and a single-node ElastiCache gives GLIDE's cluster routing and
+# replica reads nothing to do. It belongs in the gateway's upstream once that
+# is pooled and ElastiCache is clustered.
+glide = [
+    "valkey-glide>=2.5.0",
+    "valkey-glide-sync>=2.5.0",
+]
+core = [
+    { include-group = "base" },
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "aiohttp>=3.10.11",
+    "python-multipart>=0.0.6",
+    "aiofiles>=23.0.0",
+    "psycopg[binary]>=3.1.0",
+    "asyncio-mqtt>=0.16.0",
+    "opentelemetry-exporter-otlp>=1.27.0",
+    "rich>=13.0.0",
+    "click>=8.1.0",
+    "passlib>=1.7.0",
+    "schedule>=1.2.0",
+    "python-dateutil>=2.8.0",
+    "croniter>=1.4.0",
+    "toml>=0.10.0",
+    "asgiref>=3.7.0",
+    "jsonschema>=4.20.0",  # core.schedule checks a bundle target's data against its catalog descriptor
+    "boto3>=1.42.97",  # the platform signs boot manifests in KMS (motet.core.security.boot_signing)
+]
+# The standard worker runs model calls and tools: the LLM SDKs live here, not in
+# core, so the platform worker (lifecycle, deploys) does not carry them.
+worker = [
+    { include-group = "core" },
+    "openai>=2.0.0",
+    "anthropic>=0.110.0",
+    "google-genai>=1.0.0",
+    "mcp>=1.13,<2",
+    "nltk>=3.8",
+    "websockets>=11.0.0",
+    "numpy>=1.24.0",
+    "pdfplumber>=0.10",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "Pillow>=11.3.0",
+    "pypdfium2>=4.0.0",
+    "python-pptx>=1.0.2",
+    "odfpy>=1.4.1",
+    "striprtf>=0.0.32",
+    "playwright>=1.40.0",
+    "ddgs>=9.0.0",
+    "pynvml>=11.5.0",
+]
+api = [
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "httpx>=0.25.0",
+    "structlog>=23.0.0",
+    "prometheus-client>=0.18.0",
+    "redis>=4.5.0",
+    "hiredis>=3.2",
+    "taskiq>=0.12.0,<0.13",
+    "taskiq-redis>=1.2.0,<1.3",
+    "greenback>=1.2.0",
+    "asgiref>=3.7.0",
+    "psycopg[binary]>=3.1.0",
+    "sqlalchemy>=2.0.0",
+    "alembic>=1.12.0",
+    "pydantic>=2.0.0",
+    "typing-extensions>=4.0.0",
+    "pydantic-settings>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "PyJWT>=2.10.1",
+    "cryptography>=41.0.0",  # vault encryption
+    "requests>=2.31.0",  # JWKS fetch in motet.core.security.auth
+    "pyyaml>=6.0.0",
+    "toml>=0.10.0",
+    "python-multipart>=0.0.6",
+    "croniter>=1.4.0",
+    "aiohttp>=3.10.11",
+    "jinja2>=3.1.0",
+    "aiofiles>=23.0.0",
+    "websockets>=11.0.0",
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+    "opentelemetry-exporter-otlp>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
+    "msgpack>=1.0.0",
+    "click>=8.1.0",
+    "rich>=13.0.0",
+    "boto3>=1.42.97",
+    "obstore>=0.8.0",
+    "Pillow>=11.3.0",
+    "uv>=0.11.7",
+]
+seat-runtime = [
+    "aiohttp>=3.10.11",
+    "cryptography>=41.0.0",
+    "httpx>=0.25.0",
+    "msgpack>=1.0.0",
+    "psutil>=5.9.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.0",
+    "redis>=4.5.0",
+    "hiredis>=3.2",
+    "structlog>=23.0.0",
+    "typing-extensions>=4.0.0",
+    "motet-resp",  # the tenant Valkey seat's RESP framing
+]
+scheduler = [
+    "taskiq>=0.12.0,<0.13",
+    "taskiq-redis>=1.2.0,<1.3",
+    "greenback>=1.2.0",
+    "redis>=4.5.0",
+    "hiredis>=3.2",
+    "structlog>=23.0.0",
+    "python-dotenv>=1.0.0",
+    "click>=8.1.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "typing-extensions>=4.0.0",
+    "croniter>=1.4.0",
+    "msgpack>=1.0.0",
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "cryptography>=41.0.0",
+    "aiofiles>=23.0.0",
+    "httpx>=0.25.0",
+    "pyyaml>=6.0.0",  # motet-sdk requires it; the image installs the SDK with --no-deps
+]
+migrator = [
+    "motet-sdk[cli]",
+    "alembic>=1.12.0",
+    "click>=8.1.0",
+    "click-log>=0.4.0",
+    "psycopg[binary]>=3.1.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.0",
+    "redis>=4.5.0",
+    "hiredis>=3.2",
+    "sqlalchemy>=2.0.0",
+    "structlog>=23.0.0",
+    "typing-extensions>=4.0.0",
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "cryptography>=41.0.0",
+    "msgpack>=1.0.0",
+    "aiofiles>=23.0.0",
+    "httpx>=0.25.0",
+    "requests>=2.31.0",
+]
+vault-init = [
+    "motet-sdk[cli]",
+    "redis>=4.5.0",
+    "hiredis>=3.2",
+    "structlog>=23.0.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "typing-extensions>=4.0.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.0",
+    "click>=8.1.0",
+    "cryptography>=41.0.0",
+    "passlib>=1.7.0",
+    "fastapi>=0.115.12",
+    "msgpack>=1.0.0",
+    # Seeds the platform's credentials into the vault's record (Postgres).
+    "psycopg[binary]>=3.1.0",
+]
+embedding = [
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "typing-extensions>=4.0.0",
+    "structlog>=23.0.0",
+    "numpy>=1.24.0",
+    "torch>=2.0.0",
+    # EmbeddingGemma 2 (the stack's text model) needs transformers 5.20 and the image extras; torchvision
+    # comes from the PyTorch CPU index like torch, so the sidecar never pulls a CUDA build.
+    "torchvision>=0.29.0",
+    "Pillow>=11.3.0",
+    "sentence-transformers>=6.1.0",
+    "transformers>=5.20.0",
+]
+# Tools the bundle worker image build runs in a throwaway stage: uv resolves
+# the bundle's requirements against the base image, pip-audit scans them,
+# cyclonedx-bom writes the SBOM. Never installed into a runtime image.
+bundle-build = [
+    "uv>=0.11.7",
+    "pip-audit>=2.9.0",
+    "cyclonedx-bom>=7.0.0",
+]
+# What `motet-cli bundle test` adds to a bundle's image to run the bundle's own
+# tests (in /opt/bundle-test, after the bundle's packages). Never in a seat.
+bundle-test = [
+    "pytest>=8.0.0",
+]
+# Opt-in worker build (INSTALL_WHISPER=1): Whisper CLI for video transcripts.
+whisper = [
+    "openai-whisper>=20250625",
+    "torch>=2.0.0",
+]
+test = [
+    "numpy>=1.24.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "typing-extensions>=4.0.0",
     "fastapi>=0.104.0",
     "uvicorn>=0.24.0",
     "websockets>=11.0.0",
@@ -39,128 +393,84 @@ dependencies = [
     "aiofiles>=23.0.0",
     "jinja2>=3.1.0",
     "ddgs>=9.0.0",
-
-    # Distributed task execution
-    "taskiq>=0.12.0",
-    "taskiq-redis>=1.2.0",
+    "taskiq>=0.12.0,<0.13",
+    "taskiq-redis>=1.2.0,<1.3",
     "greenback>=1.2.0",
     "redis>=4.5.0",
-    "valkey-glide>=2.5.0",
-    "valkey-glide-sync>=2.5.0",
-
-    # Database and storage
+    "hiredis>=3.2",
     "sqlalchemy>=2.0.0",
     "alembic>=1.12.0",
     "psycopg[binary]>=3.1.0",
     "boto3>=1.42.97",
+    # hosting.deployer OVH modules (the motet-host CLI declares it for the Mac).
+    "ovh>=1.2",
     "obstore>=0.8.0",
-
-    # LLM providers
-    "openai>=2.0.0",
-    "anthropic>=0.110.0",
-    "google-genai>=1.0.0",
-    "langchain>=0.1.0",
-    "langchain-community>=0.0.10",
-
-    # Vector databases and embeddings
-    "sentence-transformers>=2.2.0",
-    "chromadb>=0.4.0",
-    "weaviate-client>=3.25.0",
-    "pinecone-client>=2.2.0",
-    "bm25-chroma>=0.1.0",
-
-    # Observability
     "structlog>=23.0.0",
     "prometheus-client>=0.18.0",
     "opentelemetry-api>=1.27.0",
     "opentelemetry-sdk>=1.27.0",
     "opentelemetry-exporter-otlp>=1.27.0",
     "opentelemetry-exporter-otlp-proto-http>=1.27.0",
-
-    # Data processing
-    "pandas>=2.0.0",
-    "numpy>=1.24.0",
-    "msgpack>=1.0.0",
-
-    # Host integration (local edge clipboard)
-    "pyclip>=0.7.0",
-
-    # CLI and utilities
+    "python-dotenv>=1.0.0",
+    "rich>=13.0.0",
     "click>=8.1.0",
     "click-log>=0.4.0",
-    "rich>=13.0.0",
-    "python-dotenv>=1.0.0",
-
-    # Security
-    "cryptography>=41.0.0",
-    "passlib>=1.7.0",
-    "PyJWT>=2.10.1",
-
-    # Scheduling
-    "schedule>=1.2.0",
-    "python-dateutil>=2.8.0",
-    "croniter>=1.4.0",
-
-    # Configuration
     "pyyaml>=6.0.0",
     "toml>=0.10.0",
-
-    # Monitoring
-    "psutil>=5.9.0",
-
-    # Concurrency
-    "asgiref>=3.7.0",
-
-    # MCP (Model Context Protocol)
-    "mcp>=1.13,<2",
-    # OpenAPI → MCP stdio adapter (motet.core.tools.mcp_adapters.openapi_adapter_server)
-    "fastmcp==2.12.4",
-
-    # System management
-    "libtmux>=0.25.0",
-
-    # Browser automation
-    "playwright>=1.40.0",
-
-    # Document extraction and image processing (ADR-0062)
-    "pdfplumber>=0.10",
-    "python-docx>=1.1",
-    "python-pptx>=1.0.2",
-    "odfpy>=1.4.1",
-    "striprtf>=0.0.32",
-    "openpyxl>=3.1",
-    "pypdfium2>=4.0.0",
-    "pytesseract>=0.3",
-    "Pillow>=11.3.0",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=7.4.0",
+    "msgpack>=1.0.0",
+    "pytest>=8.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.1.0",
     "pytest-timeout>=2.2.0",
-    "blockbuster>=1.5.0",
-    "black>=23.0.0",
-    "isort>=5.12.0",
-    "flake8>=6.0.0",
-    "mypy>=1.5.0",
-    "motet-host @ file:hosting/motet-host",
-]
-docs = [
-    "sphinx>=5.0.0",
-    "sphinx-rtd-theme>=1.2.0",
-]
-gpu = [
-    "pynvml>=11.5.0",
-    "torch>=2.0.0",
-    "transformers>=4.30.0",
+    "pytest-xdist>=3.5.0",
+    "anyio>=4.0.0",
+    "cryptography>=41.0.0",
+    "passlib>=1.7.0",
+    "schedule>=1.2.0",
+    "python-dateutil>=2.8.0",
+    "croniter>=1.4.0",
+    "pdfplumber>=0.10",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "pypdfium2>=4.0.0",
+    "Pillow>=11.3.0",
+    "psutil>=5.9.0",
+    "mcp>=1.13,<2",
+    "fastmcp==2.12.4",
+    "asgiref>=3.7.0",
+    "libtmux>=0.25.0",
+    "requests>=2.31.0",
+    "uv>=0.11.7",
+    "tree-sitter>=0.25,<0.27",
+    "tree-sitter-bash>=0.25,<0.26",
+    # The test stack's Valkey gateway runs from the test runner's image.
+    "uvloop>=0.22.1",
+    "motet-resp",
+    { include-group = "glide" },
 ]
 
+[tool.uv]
+# Images are Linux (arm64 and amd64); developers run macOS or Linux.
+environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
+
+# Linux torch comes from the CPU wheel index so no image pulls CUDA.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+motet-sdk = { path = "motet-sdk", editable = true }
+motet-device = { path = "motet-device", editable = true }
+# Not editable: uv builds the C extension into a wheel (again when its source changes).
+motet-resp = { path = "motet-resp" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [project.scripts]
-motet = "motet.cli:main"
+motet = "motet_sdk.cli:main"
 motet-api = "motet.server:main"
-motet-cli = "motet.cli:main"
+motet-cli = "motet_sdk.cli:main"
 
 [project.urls]
 Homepage = "https://motet.dev"
@@ -193,6 +503,8 @@ markers = [
     "requires_redis: Tests requiring Redis connection",
     "requires_vault: Tests requiring vault infrastructure",
     "requires_external: Tests requiring external services",
+    "requires_kvm: Live Firecracker host-agent tests gated by MOTET_FC_AGENT_URL (KVM host)",
+    "requires_docker: Docker workspace seat tests gated by a Docker daemon and MOTET_LIFECYCLE_DOCKER_WORKSPACE_NETWORK",
     "stress: Stress tests with high resource usage",
     "ui: UI and interface tests",
     "health: Health monitoring tests",
@@ -200,9 +512,10 @@ markers = [
     "alerting: Alerting system tests",
     "local_models: Live local GGUF model smoke tests gated by MOTET_RUN_LOCAL_MODEL_TESTS=1",
     "live_llm: Live provider API adapter matrix gated by MOTET_LIVE_ADAPTER_MATRIX=1",
+    "docs_live: Onboarding doc samples run against a live stack, gated by MOTET_DOCS_LIVE=1",
     "timeout: Tests with custom timeout settings",
 ]
-addopts = "--strict-markers --strict-config --verbose --tb=short --durations=10 --maxfail=5"
+addopts = "--strict-markers --strict-config --verbose --tb=short --durations=10"
 timeout = 30
 timeout_method = "thread"
 timeout_func_only = true
@@ -238,14 +551,14 @@ exclude_lines = [
 
 [tool.black]
 line-length = 120
-target-version = ["py311"]
+target-version = ["py314"]
 
 [tool.isort]
 profile = "black"
 line_length = 120
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.14"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true

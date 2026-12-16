@@ -20,19 +20,21 @@ Media files (user uploads, tool artifacts) are stored in two places:
 When a media file is uploaded or produced by a tool, background commands run to create derived artifacts:
 
 **Text Extraction** (`derive_upload_text`):
-- Extract text from PDFs, DOCX, XLSX, TXT, JSON, XML.
+- Extract text from PDFs, DOCX, XLSX, TXT, JSON, XML. Parsing runs on a thread (`run_blocking_io`), so a large file does not hold the worker loop.
 - Stored as `DERIVED_TEXT` artifacts.
 - For PDFs, this command additionally:
- - Creates per-page images (`DERIVED_PAGE_IMAGE`) via `derive_pdf_page_images`
- - Runs per-page vision OCR via `ocr_image_page` (parallelized using `motet.apply` / MapCommand)
- - Combines text layer + OCR into the final `DERIVED_TEXT`
+ - Picks the pages a vision model must read in the same pass that reads the text layer (`pdf_text_layers_and_ocr_pages`): a text layer under 100 characters, or embedded images over 15% of the page. A page with a substantial text layer and no large image is read from its layer only, so a text PDF makes no OCR calls. The pass runs on a thread (`run_blocking_io`) so the worker loop keeps ticking, and closes each page once it is read, so a 300-page PDF peaks near 100 MB instead of holding every parsed page.
+ - Renders only those pages (`DERIVED_PAGE_IMAGE`) via `derive_pdf_page_images` (`pages=`), one page in memory at a time. Rendering and PNG encoding run on a thread; every PDFium call holds one process-wide lock, because PDFium is not thread-safe.
+ - Runs vision OCR on them via `ocr_image_page` (parallelized using `motet.apply` / MapCommand); the map's deadline is the per-page timeout (`MOTET_PDF_OCR_TIMEOUT_SECONDS`, default 180) plus 4 s per page, inside the command's 30-minute budget
+ - Combines text layer + OCR into the final `DERIVED_TEXT` (`derivation_method` `pdf_text_layer` when no page needed OCR)
 
 **Video Processing** (`derive_video_visuals` + `derive_video_transcript`, /):
-- Triggered automatically for `video/*` uploads on workers with `MEDIA_PROCESSING` (ffmpeg/ffprobe present).
+- Triggered automatically for `video/*` uploads. Both commands belong to the `core.media` component and run on the tenant's media seat (a worker built from the `media` image target, the only image with `ffmpeg` and `ffprobe`); a bundle reaches them by listing them under `permissions.commands`. The `whisper_cli` backend needs Whisper in that image (build arg `INSTALL_WHISPER`, set by `MOTET_MEDIA_INSTALL_WHISPER` in local compose).
 - The two commands are dispatched **in parallel** from `create_artifact`: visuals extract a poster frame (`DERIVED_VIDEO_POSTER`) and scene/interval keyframes (`DERIVED_VIDEO_KEYFRAME`); the transcript command extracts audio and produces an optional transcript (`DERIVED_VIDEO_TRANSCRIPT`) via a pluggable backend (`MOTET_VIDEO_TRANSCRIPTION_BACKEND=none|whisper_cli|openai_api`).
-- The `openai_api` backend posts extracted audio to OpenAI `/v1/audio/transcriptions` (chunked under the 25 MB upload limit, segment timestamps preserved) through the worker HTTP helper so the command loop stays free; it skips with a structured log when `OPENAI_API_KEY` is missing. Selecting it is the deployment's explicit authorization for audio egress.
+- The `openai_api` backend posts extracted audio to OpenAI `/v1/audio/transcriptions` (chunked under the 25 MB upload limit, segment timestamps preserved) through the worker HTTP helper so the command loop stays free; it skips with a structured log when `MOTET_OPENAI_API_KEY` is missing. Selecting it is the deployment's explicit authorization for audio egress.
 - **Speaker diarization** (`openai_api` only): set `MOTET_VIDEO_TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize` and the backend requests `diarized_json`, populating `TranscriptSegment.speaker`; rendered transcripts emit `[start-end] Speaker: text` lines so RAG chunks and context injection carry who-said-what for free. Labels are assigned per request — videos long enough to span multiple upload chunks log `video_transcription_diarization_chunked` because labels are not guaranteed consistent across chunks.
 - Keyframes are ordinary JPEG artifacts — vision models consume them via existing image paths; transcripts index through artifact RAG. Poster and keyframe extraction downscales to a 1024px longest side at derivation time: these frames serve as LLM prompt images, and native 1080p/4K frames produced oversized provider requests. The original video remains the archival source.
+- `python -m motet.core.media.smoke` checks a media image or seat end to end, offline: it makes a short test video with ffmpeg and runs it through `ffprobe_json`, `extract_poster`, `extract_keyframes` and `extract_audio_wav`. The media image runs it at build. `--transcribe` adds the `whisper_cli` backend (`--audio <file> --expect "<words>"` to check a spoken sample; the first run downloads the Whisper model).
 - Browser playback uses HTTP `Range` on `GET /api/v1/artifacts/{id}/download` and `/preview`.
 - For `<video>` elements (which cannot send auth headers), clients mint a short-lived token via
  `POST /api/v1/artifacts/{id}/playback-token` and stream inline from
@@ -44,7 +46,7 @@ When a media file is uploaded or produced by a tool, background commands run to 
  - **base**: 1600px max side (default for LLM input, cost/quality balance)
  - **detail**: 2048px max side (high-res for text extraction, OCR tasks)
 - Stored as `DERIVED_IMAGE_THUMB`, `DERIVED_IMAGE_BASE`, `DERIVED_IMAGE_DETAIL` artifacts.
-- All derivations are generated eagerly on upload for simplicity and immediate availability.
+- All derivations are generated eagerly on upload for simplicity and immediate availability. Resizing runs on a thread (`run_blocking_io`).
 - The model-rendering boundary (`normalize_model_image_bytes`) also fits either
   side to 4096px (`MODEL_VISION_MAX_SIDE`, DCI 4K width) when sending pixels to a provider,
   so a tall tool screenshot cannot exceed vendor dimension limits (8000px).
@@ -140,6 +142,5 @@ or decode HEIC.
 - `image_processing.py`: Image resizing and processing utilities (Pillow-based).
 - `derivation_policy.py`: Policy logic for selecting image derivations (base/detail) based on task context.
 - `derivation_service.py`: Orchestration of extraction/processing and storage.
-- `..motet/core/commands/builtin/derivation.py`: Distributed derivation commands (async via dispatch).
-"""
+- `motet/core/commands/builtin/derivation.py`: Distributed derivation commands (async via dispatch).
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-22
+Last Modified: 2026-10-12
 
 Description:
     Modular conversation analysis system using parallel decorated commands.
@@ -43,6 +43,9 @@ Notes:
     - Main entry point: conversation_analysis() orchestrator
     - All dimensions execute in parallel via motet.join()
     - Service class provides convenience wrapper for command creation
+    - The five dimensions share one model-call body,
+      ``classifier.run_classifier``, and one history formatter,
+      ``classifier.history_block``
 """
 
 from typing import List, Optional
@@ -72,7 +75,7 @@ from motet.core.commands.builtin.conversation_analysis.data_classes import (
     UserProfileAnalysisResult
 )
 
-# Export types from core (for backward compatibility)
+# Message type used by the service API (also exported)
 from motet.core.types import Message
 
 

@@ -2,10 +2,10 @@
  * Motet - Motet UI Common
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-07
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Shared UI components, hooks, types, and utilities for Motet applications.
@@ -17,43 +17,69 @@
  */
 
 // Types
-export type { AuthState, SSEvent } from "./types";
+export type { AuthState } from "./types";
 export { defaultAuthState } from "./types";
-export type {
-  ReasoningStepEvent,
-  WorkflowStepEvent,
-  AgentStreamSlice,
-  AgentReasoningPanel,
-  ToolSummaryRow,
-  SpawnChildCard,
-} from "./types";
-export { DEFAULT_STREAM_AGENT_KEY } from "./types";
 export type { AttachmentState, DraftUploadItem, PresetIcons } from "./types";
 export { inferPresetIcon, inferFileCardProps } from "./types";
-export type { Overrides, ReasoningEffort } from "./types";
-export type { ArtifactRagScope, RagControlsValue } from "./types";
-export {
-  defaultRagControlsValue,
-  ragControlsIsCustom,
-  ragScopeShortLabel,
-  summarizeRagControls,
-} from "./types";
 
 // Hooks
 export { useAuth, buildHeaders, buildAuthHeaders } from "./hooks";
 export type { UseAuthOptions } from "./hooks";
+export {
+  clearSsoTokens,
+  preferredSsoAccessToken,
+  readSsoTokens,
+  ssoTokenKeys,
+  writeSsoTokens,
+} from "./hooks";
+export type { SsoTokenKeys, SsoTokens } from "./hooks";
+export type { AdoptOrganizationOptions, PathOrganization, PathOrganizationStatus } from "./hooks";
+export {
+  adoptOrganizationFromUrl,
+  enterOrganizationFromUrl,
+  chooseOrganization,
+  decodeJwtPayload,
+  jwtMemberships,
+  organizationUrl,
+  ORGANIZATION_HEADER,
+  ORGANIZATION_ID_PATTERN,
+  organizationBasePath,
+  organizationFromPath,
+  resolvePathOrganization,
+  readTabOrganization,
+  SSO_TOKEN_PREFIX,
+  switchOrganization,
+  tabOrganizationFor,
+  writeTabOrganization,
+} from "./hooks";
+export {
+  createAuthSession,
+  getAuthSession,
+  installAuthSession,
+  sessionExpiredResponse,
+  SESSION_EXPIRED_CODE,
+  SESSION_EXPIRED_MESSAGE,
+} from "./hooks";
+export type {
+  AuthSession,
+  AuthSessionEvent,
+  AuthSessionListener,
+  AuthSessionOptions,
+} from "./hooks";
 export { useEventBus } from "./hooks";
 export type { UseEventBusOptions } from "./hooks";
-export { useThrottle } from "./hooks";
 export { useAttachments } from "./hooks";
-export { useConversationManager, computeInitialConversations } from "./hooks";
-export { normalizeAgentId } from "./hooks";
+export { useConversationManager, computeInitialConversations, scopeStorageKey } from "./hooks";
+export { normalizeAgentId, jwtTenant, authIdentityKey } from "./hooks";
+export { claimConversationCaches, clearConversationCaches, conversationCachePrefix } from "./hooks";
 export type {
   ConversationEntry,
   ConversationStore,
   ConversationListScope,
   UseConversationManagerOptions,
 } from "./hooks";
+export { useProjectSelection, showsProjectPicker, withRequestProject } from "./hooks";
+export type { UseProjectSelectionOptions, ProjectOption } from "./hooks";
 export { useRequestContext } from "./hooks";
 export type { UseRequestContextOptions } from "./hooks";
 export {
@@ -62,114 +88,58 @@ export {
   isSavedOverrideModelUsable,
 } from "./hooks";
 export type { OverrideCatalogModel, OverridesByConversation } from "./hooks";
-export { useLiveTurns } from "./hooks";
+export { RecordsFeedProvider, useRecordsChanged } from "./hooks";
+export type { RecordsFeedProviderProps, UseRecordsChangedOptions } from "./hooks";
 
 // Components
 export {
   AuthModal,
-  LoginRequiredModal,
+  UserIdentityLabel,
+  formatSignedInAs,
+  formatUserIdentity,
+  organizationLabel,
   SignedOutPage,
-  RequireRole,
-  hasAnyRole,
-  ADMIN_ROLES,
+  RequireAuthority,
+  authorityFromIdentity,
+  hasAuthority,
+  NO_AUTHORITY,
   SIGNED_OUT_STORAGE_KEY,
+  signedOutStorageKey,
   markSignedOut,
   clearSignedOutFlag,
   wasSignedOut,
+  signedOutReason,
   appLogoutRedirectUri,
   finishRemoteLogout,
+  organizationChoiceLabel,
+  organizationMenuItems,
+  useOwnOrganizations,
+  NotInOrganizationPage,
+  usePathOrganization,
 } from "./components";
 export type {
   AuthModalProps,
-  LoginRequiredModalProps,
+  UserIdentityLabelProps,
   SignedOutPageProps,
   SignedOutVariant,
-  RequireRoleProps,
+  Authority,
+  AuthorityNeed,
+  IgnoredRole,
+  RequireAuthorityProps,
+  OwnOrganization,
+  NotInOrganizationPageProps,
 } from "./components";
 export { MermaidBlock, renderMarkdownWithMermaid } from "./components";
 export { RenameModal } from "./components";
 export type { RenameModalProps } from "./components";
-export { RagControls } from "./components";
-export type { RagControlsProps, RagArtifactOption } from "./components";
-export { MediaRenderer } from "./components";
-export type { MediaRendererProps } from "./components";
+export { MediaRenderer, TurnSources } from "./components";
+export type { MediaRendererProps, TurnSourcesProps } from "./components";
 
 // Utils
-export { randomId, debugLog, parseSseBuffer, consumeChatSse } from "./utils";
-export {
-  LiveTurnRegistry,
-  chatOutputConversationId,
-  isRenderableLiveMessage,
-  shouldClearLiveTurn,
-  shouldKeepLiveStreamOverHistory,
-  tagChatOutputConversation,
-} from "./utils";
-export type { LiveTurn } from "./utils";
-export {
-  shortAgentLabel,
-  resolveAgentDisplayName,
-  isSpawnAgentId,
-  spawnAgentOrdinal,
-  assistantTurnSlices,
-  assistantTranscriptTurnSlice,
-  asSpawnChildCards,
-  groupTranscriptAssistantTurns,
-  resolvePrimaryAgentKey,
-  resolveTranscriptPrimaryAgentKey,
-  spawnCardsForTurn,
-  peerSpeakerSlices,
-  spawnAgentKeyForChildConversation,
-  projectLiveSpawnChildMessage,
-  resolveDisplayedLiveMessage,
-} from "./utils";
-export type { AgentRegistryEntry, AssistantTurnSlice, TranscriptHistoryMessage } from "./utils";
-export {
-  formatCostUsd,
-  formatExecutionStatusLine,
-  groupToolSummariesIntoSteps,
-  isConductorSidebarThought,
-  knownCostUsd,
-  positiveLoopStep,
-  stepsFromAgentStreamSlice,
-  sumKnownCostUsd,
-  toolExecutionsToSummaries,
-  toolSummaryStatusLines,
-} from "./utils";
-export { CORE_NAMESPACE, namespaceFromQualifiedName, qualifyWithCoreNamespace } from "./utils";
-export { isAlwaysOnThinkingModel, treatsThinkingAsAlwaysOn } from "./utils";
-
-// API clients
-export {
-  listConversations,
-  getConversation,
-  getConversationCost,
-  updateConversationTitle,
-  deleteConversation,
-  mapHistoryToMessages,
-} from "./api";
-export type {
-  ConversationItem,
-  ConversationListResponse,
-  ConversationHistoryAttachment,
-  ConversationHistoryItem,
-  ConversationDetailResponse,
-  ListConversationsParams,
-  ConversationCostResponse,
-} from "./api";
-
-// Chat protocol (framework-agnostic SSE reducer)
-export {
-  reduceChatEvent,
-  streamAgentKeyFromData,
-  withAgentStream,
-  CONTINUE_AFTER_BUDGET_USER_MESSAGE,
-  BUDGET_STOP_REASONS,
-  isBudgetStopReason,
-} from "./api";
-export type {
-  ChatMessage,
-  ChatInput,
-  ChatOutput,
-  ReduceResult,
-  MediaPart,
-} from "./api";
+export { randomId, debugLog } from "./utils";
+export { RECORDS_FALLBACK_MS, pollEvery } from "./utils";
+export { IdleWatch, recordActivity, lastSharedActivity, ACTIVITY_STORAGE_KEY } from "./utils";
+export type { IdleWatchOptions } from "./utils";
+export { useIdleSignOut, useActivityStamp } from "./hooks";
+export type { UseIdleSignOutOptions } from "./hooks";
+export type { SignedOutReason } from "./components/auth";

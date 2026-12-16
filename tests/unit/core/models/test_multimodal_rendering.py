@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for provider-agnostic multimodal rendering (ADR-0062/ADR-0064).
@@ -47,7 +47,7 @@ class _FakeArtifactStore:
         artifact_id: str,
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Optional[Any]:
         # Fail-closed simulation: require tenant + principal to be present.
         if not tenant_id or not principal_id:
@@ -77,7 +77,7 @@ def test_canonical_renderer_text_parts() -> None:
         model_name="gpt-4o-mini",
         tenant_id="t1",
         principal_id="p1",
-        motet_id="f1",
+        project_id="f1",
         artifact_store=_FakeArtifactStore({}),
     )
 
@@ -106,7 +106,7 @@ def test_canonical_renderer_image_part_materializes_base64() -> None:
         model_name="gpt-4o-mini",
         tenant_id="t1",
         principal_id="p1",
-        motet_id="f1",
+        project_id="f1",
         artifact_store=store,
         max_images=4,
         max_image_bytes=1024 * 1024,
@@ -131,7 +131,7 @@ def test_canonical_renderer_enforces_max_images() -> None:
         model_name="gpt-4o-mini",
         tenant_id="t1",
         principal_id="p1",
-        motet_id="f1",
+        project_id="f1",
         artifact_store=store,
         max_images=0,
     )

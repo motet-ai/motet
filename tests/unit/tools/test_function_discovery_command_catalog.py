@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-22
+Last Modified: 2026-10-21
 
 Description:
     Regression coverage for #194: every registered core command must carry a
@@ -17,7 +17,7 @@ Description:
 Dependencies:
     - motet.core.commands.distributed: loads the built-in command catalog
     - motet.core.commands.command_type_registry: registered command types
-    - motet.core.tools.function_discovery_vector_store: indexing helpers under test
+    - motet.core.tools.function_discovery_vector_store: the store; its indexing helpers are in fd_indexing
     - pytest: test runner
 
 Usage:
@@ -73,7 +73,7 @@ _BUILTIN_COMMAND_MODULES = (
     "motet.core.commands.builtin.model",
     "motet.core.commands.builtin.rag",
     "motet.core.commands.builtin.schedule",
-    "motet.core.commands.builtin.test_decorator_command",
+    "tests.fixtures.commands.decorator_echo",
     "motet.core.commands.builtin.tool",
     "motet.core.commands.builtin.transform",
     "motet.core.commands.builtin.worker_lifecycle",
@@ -153,11 +153,10 @@ def _keyword_only_search_functions(store: FunctionDiscoveryVectorStore):
         query: str,
         top_k: int = 10,
         *,
-        enable_boosting: bool = True,
         conversation_history: Any = None,
         search_types: Any = None,
     ) -> List[Dict[str, Any]]:
-        del enable_boosting, conversation_history, search_types
+        del conversation_history, search_types
         items: List[Dict[str, Any]] = []
         for score, command_type in _keyword_command_ranks(store, query)[: top_k * 2]:
             entry = next(
@@ -337,7 +336,7 @@ def test_command_catalog_descriptions_are_mostly_unique() -> None:
 @pytest.mark.parametrize(
     "command_type,needle",
     [
-        ("core.memory_store", "tenant-isolated memory"),
+        ("core.memory_store", "memory row in the caller's tenant"),
         ("core.schedule", "schedule"),
         ("core.tool_execution", "tool"),
     ],
@@ -402,7 +401,7 @@ def test_indexed_command_descriptions_are_in_keyword_searchable_text() -> None:
     "query,expected_command",
     [
         (
-            "store a note in tenant-isolated memory with tags",
+            "store a memory fact with its source, kind and subject",
             "core.memory_store",
         ),
         (
@@ -444,9 +443,9 @@ def test_keyword_half_ranks_commands_by_indexed_description(
     "query,expected_command,needle",
     [
         (
-            "store a note in tenant-isolated memory with tags",
+            "store a memory fact with its source, kind and subject",
             "core.memory_store",
-            "tenant-isolated",
+            "fact with source",
         ),
         (
             "schedule a distributed command to run later or on a cron",

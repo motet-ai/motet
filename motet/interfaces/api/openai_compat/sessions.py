@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-03
 
 Description:
     Mapping between OpenAI session primitives and Motet conversations.
@@ -83,6 +83,7 @@ Notes:
 
 from __future__ import annotations
 
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 import asyncio
 import hashlib
 import json
@@ -104,7 +105,7 @@ from ....core.distributed.redis_manager import (
     store_structured_data,
 )
 from ....core.distributed.tenant_keys import (
-    maybe_tenant_key,
+    tenant_or_platform_key,
     retrieve_structured_data_tenant,
 )
 from .errors import FacadeError
@@ -153,7 +154,7 @@ class ResolvedConversation:
 
 
 def _principal_tenant(principal: Any) -> str:
-    return str(getattr(principal, "tenant_id", "") or "").strip()
+    return normalize_tenant_id(getattr(principal, "tenant_id", ""))
 
 
 def _response_logical(response_id: str) -> str:
@@ -161,7 +162,7 @@ def _response_logical(response_id: str) -> str:
 
 
 def _response_key(response_id: str, tenant_id: Optional[str] = None) -> str:
-    return maybe_tenant_key(tenant_id, _response_logical(response_id))
+    return tenant_or_platform_key(tenant_id, _response_logical(response_id))
 
 
 def _conversation_from_field(value: Any) -> Optional[str]:
@@ -398,7 +399,7 @@ def _transcript_logical(fingerprint: str) -> str:
 
 
 def _transcript_key(fingerprint: str, tenant_id: Optional[str] = None) -> str:
-    return maybe_tenant_key(tenant_id, _transcript_logical(fingerprint))
+    return tenant_or_platform_key(tenant_id, _transcript_logical(fingerprint))
 
 
 def _infer_enabled(cfg: Any) -> bool:
@@ -719,15 +720,15 @@ async def ensure_conversation_access(conversation_id: str, principal: Any) -> No
     """
     cid = (conversation_id or "").strip()
     principal_id = str(getattr(principal, "id", "") or "").strip()
-    tenant_id = str(getattr(principal, "tenant_id", "") or "").strip()
-    motet_id = str(getattr(principal, "motet_id", "") or "").strip() or "default"
+    tenant_id = normalize_tenant_id(getattr(principal, "tenant_id", ""))
+    project_id = str(getattr(principal, "project_id", "") or "").strip() or "default"
     if not cid or not principal_id or not tenant_id:
         return
 
     try:
         await asyncio.to_thread(
             require_not_owned_by_other_sync,
-            motet_id=motet_id,
+            project_id=project_id,
             tenant_id=tenant_id,
             principal_id=principal_id,
             conversation_id=cid,

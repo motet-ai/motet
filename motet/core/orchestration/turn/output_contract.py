@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-30
 
 Description:
     Resolves and applies OutputContract on an agent turn. Per-call
@@ -31,7 +31,7 @@ Usage:
         validate_contract_text,
     )
 
-    contract = resolve_output_contract(data, context, agent_config)
+    contract = resolve_output_contract(data, agent_config)
     if contract is not None:
         text, result = apply_output_contract(motet, history, result, contract, ...)
 
@@ -58,15 +58,10 @@ from motet.core.types import Message, OutputContract
 logger = structlog.get_logger(__name__)
 
 
-def resolve_output_contract(
-    data: Any,
-    context: Optional[Dict[str, Any]],
-    agent_config: Any,
-) -> Optional[OutputContract]:
-    """Per-call wins, then context, then the agent default."""
+def resolve_output_contract(data: Any, agent_config: Any) -> Optional[OutputContract]:
+    """The turn's own contract (``AgentTurnData.output_contract``) wins over the agent default."""
     for candidate in (
         getattr(data, "output_contract", None),
-        (context or {}).get("output_contract"),
         getattr(agent_config, "output_contract", None),
     ):
         contract = _coerce_contract(candidate)

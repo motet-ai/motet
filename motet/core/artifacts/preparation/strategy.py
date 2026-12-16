@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-08
+Last Modified: 2026-10-10
 
 Description:
     Defines the small runtime protocol used by built-in and tool-registered
@@ -49,7 +49,7 @@ class ArtifactPrepContext(BaseModel):
     artifact_tags: list[str] = Field(default_factory=list, description="Tags copied from merged source/derived metadata")
     tenant_id: str = Field(..., description="Tenant ID")
     principal_id: str = Field(..., description="Principal ID")
-    motet_id: str = Field(..., description="Motet ID")
+    project_id: str = Field(..., description="The project inside the organization that owns the artifact")
     conversation_id: str = Field(default="", description="Conversation ID")
     role: str = Field(default="user", description="Policy role")
     hints: ArtifactPrepHints = Field(default_factory=ArtifactPrepHints, description="Caller preparation hints")

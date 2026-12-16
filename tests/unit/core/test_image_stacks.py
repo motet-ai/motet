@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-17
 
 ADR-0101 §"Platform-managed image stacks" — unit tests for
 ``motet.core.execution.image_stacks``.
@@ -50,14 +50,31 @@ def test_builtins_present_in_empty_env() -> None:
 
 
 def test_python_minimal_default_is_pinned() -> None:
-    """python-minimal ships with python:3.11-slim as its default ref so that
+    """python-minimal ships with python:3.14-slim as its default ref so that
     the deployer build is functional out of the box without any operator
     env config — the in-repo Dockerfile uses the same default."""
     stack = resolve_image_stack("python-minimal", env={})
     assert stack is not None
     assert stack.is_pinned
-    assert stack.oci_image_ref == "python:3.11-slim"
+    assert stack.oci_image_ref == "python:3.14-slim"
     assert stack.capabilities == ("python",)
+
+
+def test_code_stack_is_pinned_to_the_release_tag_local_compose_builds() -> None:
+    """``code`` is Motet-built: its default ref is the release tag the compose
+    ``code-stack`` service builds, and a deployed stack re-pins it by env."""
+    from motet._version import get_version
+
+    stack = resolve_image_stack("code", env={})
+    assert stack is not None and stack.builtin and stack.is_pinned
+    assert stack.oci_image_ref == f"ghcr.io/motet-ai/code-stack:v{get_version()}"
+    mirror = resolve_image_stack("code", env={"MOTET_IMAGE_REGISTRY": "reg.example/motet/"})
+    assert mirror is not None and mirror.oci_image_ref == f"reg.example/motet/code-stack:v{get_version()}"
+    assert {"python", "uv", "node", "git", "soffice", "poppler", "pandoc"} <= set(stack.capabilities)
+    pinned = resolve_image_stack("code", env={"MOTET_IMAGE_STACK_CODE": "reg.example/dev/code-stack:abc123"})
+    assert pinned is not None and pinned.oci_image_ref == "reg.example/dev/code-stack:abc123"
+    # A bundle asking only for python still gets the smallest stack.
+    assert resolve_image_stack_for_capabilities(["python"], env={}).stack.name == "python-minimal"
 
 
 def test_aspirational_builtins_are_unpinned_by_default() -> None:
@@ -201,12 +218,14 @@ def test_resolve_image_stack_for_capabilities_prefers_smallest_pinned_match() ->
 
 
 def test_resolve_image_stack_for_capabilities_reports_missing_when_unpinned() -> None:
-    resolution = resolve_image_stack_for_capabilities(["libreoffice"], env={})
+    resolution = resolve_image_stack_for_capabilities(["playwright"], env={})
 
     assert not resolution.matched
     assert resolution.stack is None
-    assert resolution.required_capabilities == ("libreoffice",)
-    assert resolution.missing_capabilities == ("libreoffice",)
+    assert resolution.required_capabilities == ("playwright",)
+    assert resolution.missing_capabilities == ("playwright",)
+    # LibreOffice is in the pinned code stack out of the box.
+    assert resolve_image_stack_for_capabilities(["libreoffice"], env={}).stack.name == "code"
 
 
 # ---------------------------------------------------------------------------
@@ -227,3 +246,33 @@ def test_malformed_env_keys_ignored(bad_key: str) -> None:
     # Bad keys MUST NOT crash the registry; builtins must still be present.
     stacks = list_image_stacks(env=env)
     assert any(s.name == "python-minimal" for s in stacks)
+
+
+# ---------------------------------------------------------------------------
+# The code stack's command-line programs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("program, arg", [("gh", "GH"), ("gws", "GWS")])
+def test_the_code_stack_names_each_cli_it_carries_and_its_image_pins_it_by_digest(program: str, arg: str) -> None:
+    """A CLI the stack names is on its image, pinned by version and by a digest per architecture that the
+    build checks, with its version recorded and its license shipped."""
+    import re
+    from pathlib import Path
+
+    stack = resolve_image_stack("code", env={})
+    assert stack is not None and stack.carries(program)
+    assert f"({program})" in stack.description
+
+    root = Path(__file__).resolve().parents[3]
+    dockerfile = (root / "docker" / "images" / "code" / "Dockerfile").read_text()
+    assert re.search(rf"^ARG {arg}_VERSION=\d+\.\d+\.\d+$", dockerfile, re.M)
+    for architecture in ("AMD64", "ARM64"):
+        assert re.search(rf"^ARG {arg}_SHA256_{architecture}=[0-9a-f]{{64}}$", dockerfile, re.M), architecture
+    assert f"/tmp/{program}.tar.gz\" | sha256sum -c -" in dockerfile  # the download is checked before it is used
+    assert f"/usr/local/bin/{program}" in dockerfile
+    assert f"/usr/share/motet/licenses/{program}/LICENSE" in dockerfile
+    assert f"{program} --version > /usr/share/motet/{arg}_VERSION.txt" in dockerfile
+    assert f"{program} --version | head -n 1" in dockerfile  # the build fails without it
+    notices = (root / "docker" / "images" / "code" / "NOTICES").read_text()
+    assert f"{arg}_VERSION.txt" in notices and f"licenses/{program}/LICENSE" in notices

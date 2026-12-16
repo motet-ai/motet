@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-05
 
 Description:
     Local model cache with LRU eviction for efficient memory management.
@@ -44,6 +44,7 @@ import structlog
 from pydantic import BaseModel, Field
 
 from motet.core.workers.concurrency_primitives import WorkerLock
+from motet.core.utils.env import env_int
 
 logger = structlog.get_logger(__name__)
 
@@ -67,15 +68,10 @@ DEFAULT_LLAMA_N_CTX = 16384
 
 def _resolve_default_n_ctx() -> int:
     """Resolve the llama.cpp context window, honoring ``MOTET_LOCAL_N_CTX``."""
-    raw = os.environ.get("MOTET_LOCAL_N_CTX")
-    if raw:
-        try:
-            value = int(raw)
-            if value > 0:
-                return value
-            logger.warning("local.n_ctx.invalid_env", value=raw, fallback=DEFAULT_LLAMA_N_CTX)
-        except ValueError:
-            logger.warning("local.n_ctx.invalid_env", value=raw, fallback=DEFAULT_LLAMA_N_CTX)
+    value = env_int("MOTET_LOCAL_N_CTX", DEFAULT_LLAMA_N_CTX)
+    if value > 0:
+        return value
+    logger.warning("local.n_ctx.invalid_env", value=value, fallback=DEFAULT_LLAMA_N_CTX)
     return DEFAULT_LLAMA_N_CTX
 
 
@@ -623,28 +619,6 @@ class LocalModelCache:
         
         # Default conservative estimate
         return 20.0
-    
-    def get_cache_stats(self) -> Dict[str, Any]:
-        """Get cache statistics for monitoring"""
-        return {
-            'loaded_models': list(self.loaded_models.keys()),
-            'model_count': len(self.loaded_models),
-            'max_cache_size': self.cache_size,
-            'current_memory_gb': round(self.current_memory_gb, 2),
-            'max_memory_gb': self.max_memory,
-            'memory_utilization': round(self.current_memory_gb / self.max_memory, 2) if self.max_memory > 0 else 0,
-            'engine': self.engine,
-            'models_metadata': {
-                model_id: {
-                    'size_gb': round(meta.size_gb, 2),
-                    'load_time_seconds': round(meta.load_time_seconds, 2),
-                    'last_used_seconds_ago': round(time.time() - meta.last_used, 1),
-                    'engine': meta.engine,
-                    'quantization': meta.quantization
-                }
-                for model_id, meta in self.model_metadata.items()
-            }
-        }
     
     def clear_cache(self):
         """Clear all models from cache"""

@@ -5,15 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-12-14
 
 Description:
     Model specifications, capability definitions, and model registry.
     Defines what capabilities each model supports, pricing configuration,
-    provenance, optional public release dates, and metadata about models.
-    Includes GPT-6 Astra, DeepSeek-V4.1-Flash (pinned `deepseek-v4.1-flash`,
-    floating `deepseek-flash`, plus V4 compatibility ids), Claude Opus 5,
-    Grok 4.6, and Meta Muse Spark.
+    provenance, optional public release dates, the context window
+    (`context_window_tokens`, which sizes a turn's history), and metadata about models.
+    Includes GPT-6 Astra and GPT-6 Luna, DeepSeek-V4.1-Flash (pinned `deepseek-v4.1-flash`,
+    floating `deepseek-flash`, plus V4 compatibility ids), Claude Fable 5.1,
+    Opus 5.5, Sonnet 5.5 and Haiku 5.5, Grok 4.6, and Meta Muse Spark.
     tags eligible hosted chat models with CAP_PROMPT_CACHING.
 
 Dependencies:
@@ -54,7 +55,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from ..cost.pricing import ModelPricing
+from ..cost.pricing import ModelPricing, PricingTier
 
 
 # Capability constants
@@ -154,6 +155,7 @@ class ModelSpec(BaseModel):
         display_name: Optional user-friendly display name (e.g., "GPT-4o Mini")
         capabilities: Set of supported capabilities (e.g., CAP_STREAM, CAP_VISION)
         max_output_tokens: Maximum tokens the model can generate
+        context_window_tokens: Longest prompt the model takes; None = not recorded
         base_url: Optional API base URL for this model (enables same model from different hosts)
         provenance: Optional origin/licensing facts; None = unknown provenance
         released_at: Optional public launch date; None = unknown / not yet recorded
@@ -163,6 +165,9 @@ class ModelSpec(BaseModel):
     display_name: Optional[str] = None  # User-friendly name for UI (e.g., "GPT-4o Mini")
     capabilities: Set[str]
     max_output_tokens: int
+    # The longest prompt the model takes, in tokens; None when the catalog does not record it. A conversation's
+    # history is held to half of it (core.prepare_context).
+    context_window_tokens: Optional[int] = None
 
     # Public provider launch date (calendar day). Used for recency sorting (e.g. live
     # adapter canaries). Best-effort — aliases share the parent model's date.
@@ -172,11 +177,8 @@ class ModelSpec(BaseModel):
 
     # ADR-0064: ModelSpec-driven routing (model registry chooses adapter/backend)
     #
-    # These fields are intentionally optional to support incremental rollout.
-    # - If `default_adapter` is set and that adapter exists in adapter_registry, model commands should prefer it.
-    # - `fallback_adapters` provide an ordered rollback chain (e.g., OpenAI responses -> chat_completions).
+    # - If `default_adapter` is set and that adapter exists in adapter_registry, model commands use it.
     default_adapter: Optional[str] = None
-    fallback_adapters: Optional[list[str]] = None
     default_model_settings: Optional[Dict[str, Any]] = None
 
     # ADR-0064: ModelSpec-driven adapter capability gating.
@@ -224,6 +226,25 @@ class ModelSpec(BaseModel):
 
 # Global model registry
 # Maps provider -> model_name -> ModelSpec
+
+def _openai_image_spec(name: str, display_name: str) -> "ModelSpec":
+    """An OpenAI image model: image output through the Images API, one price for all."""
+    return ModelSpec(
+        provider="openai",
+        name=name,
+        display_name=display_name,
+        capabilities={CAP_IMAGE_GENERATION},
+        max_output_tokens=0,
+        supported_adapters=["responses"],
+        default_adapter="responses",
+        pricing=ModelPricing(
+            input_per_1k=Decimal("0.005"),
+            output_per_1k=Decimal("0.03"),
+            cache_read_discount_pct=Decimal("75.0"),
+        ),
+    )
+
+
 MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
     "mock": {
         "mock-small": ModelSpec(
@@ -240,50 +261,37 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=512,
             supported_adapters=["mock"],
             default_adapter="mock",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,  # Free (mock)
-        )
+        ),
+        # A bench's stand-in: plays the turn its ``bench-script:`` line states (model calls, tool calls, waits).
+        "mock-script": ModelSpec(
+            provider="mock",
+            name="mock-script",
+            display_name="Mock Script",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+            },
+            max_output_tokens=8192,
+            supported_adapters=["mock"],
+            default_adapter="mock",
+            supported_builtin_tools=[],
+            pricing=None,  # Free (mock)
+        ),
     },
     "openai": {
         # ADR-0113: image-generation models (image output, not chat). Routed to the
         # responses adapter, whose generate_images() targets the OpenAI Images API.
-        "gpt-image-1": ModelSpec(
-            provider="openai",
-            name="gpt-image-1",
-            display_name="GPT Image 1",
-            capabilities={CAP_IMAGE_GENERATION},
-            max_output_tokens=0,
-            supported_adapters=["responses"],
-            default_adapter="responses",
-        ),
-        "gpt-image-1.5": ModelSpec(
-            provider="openai",
-            name="gpt-image-1.5",
-            display_name="GPT Image 1.5",
-            capabilities={CAP_IMAGE_GENERATION},
-            max_output_tokens=0,
-            supported_adapters=["responses"],
-            default_adapter="responses",
-        ),
-        "gpt-image-2": ModelSpec(
-            provider="openai",
-            name="gpt-image-2",
-            display_name="GPT Image 2",
-            capabilities={CAP_IMAGE_GENERATION},
-            max_output_tokens=0,
-            supported_adapters=["responses"],
-            default_adapter="responses",
-        ),
-        "dall-e-3": ModelSpec(
-            provider="openai",
-            name="dall-e-3",
-            display_name="DALL·E 3",
-            capabilities={CAP_IMAGE_GENERATION},
-            max_output_tokens=0,
-            supported_adapters=["responses"],
-            default_adapter="responses",
-        ),
+        # gpt-image-2.6-sunburst is the default. gpt-image-2 is deprecated and shuts
+        # down Feb 10 2027; every earlier image model has shut down.
+        # Per 1M tokens, the same for all three: text input $5.00, image output
+        # $30.00, cached text input $1.25. The adapter reports one input count, so
+        # an edit's source-image tokens ($8.00 per 1M) are priced at the text rate.
+        "gpt-image-2.6-flare": _openai_image_spec("gpt-image-2.6-flare", "GPT Image 2.6 Flare"),
+        "gpt-image-2.6-sunburst": _openai_image_spec("gpt-image-2.6-sunburst", "GPT Image 2.6 Sunburst"),
+        "gpt-image-2": _openai_image_spec("gpt-image-2", "GPT Image 2"),
         "gpt-4o-mini": ModelSpec(
             provider="openai", 
             name="gpt-4o-mini",
@@ -296,32 +304,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION
             }, 
             max_output_tokens=16384,
+            context_window_tokens=128_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
-            supported_builtin_tools=["openai.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.00015"),
-                output_per_1k=Decimal("0.0006"),
-                cache_read_discount_pct=Decimal("50.0"),
-            ),
-        ),
-        # Alias: same model as gpt-4o-mini but forced to chat_completions adapter (spec.name = provider model ID).
-        "gpt-4o-mini-chat": ModelSpec(
-            provider="openai",
-            name="gpt-4o-mini",
-            display_name="GPT-4o Mini (Chat Completions)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_VISION,
-            },
-            max_output_tokens=16384,
-            supported_adapters=["chat_completions"],
-            default_adapter="chat_completions",
-            fallback_adapters=None,
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00015"),
@@ -341,56 +326,14 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION
             }, 
             max_output_tokens=16384,
+            context_window_tokens=128_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0025"),
                 output_per_1k=Decimal("0.01"),
                 cache_read_discount_pct=Decimal("50.0"),
-            ),
-        ),
-        "o3": ModelSpec(
-            provider="openai", 
-            name="o3",
-            display_name="o3",
-            capabilities={
-                CAP_STREAM, 
-                CAP_SYSTEM_PROMPT, 
-                CAP_REASONING
-            }, 
-            max_output_tokens=65536,
-            supported_adapters=["responses"],
-            default_adapter="responses",
-            fallback_adapters=None,
-            supported_builtin_tools=[],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.01"),
-                output_per_1k=Decimal("0.04"),
-                cache_read_discount_pct=Decimal("50.0"),
-                reasoning_per_1k=Decimal("0.04"),
-            ),
-        ),
-        "o3-mini": ModelSpec(
-            provider="openai", 
-            name="o3-mini",
-            display_name="o3 Mini",
-            capabilities={
-                CAP_STREAM, 
-                CAP_SYSTEM_PROMPT, 
-                CAP_REASONING
-            }, 
-            max_output_tokens=65536,
-            supported_adapters=["responses"],
-            default_adapter="responses",
-            fallback_adapters=None,
-            supported_builtin_tools=[],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0011"),
-                output_per_1k=Decimal("0.0044"),
-                cache_read_discount_pct=Decimal("50.0"),
-                reasoning_per_1k=Decimal("0.0044"),
             ),
         ),
         # GPT-6 Astra — current OpenAI flagship (GA September 3, 2026).
@@ -412,10 +355,10 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_050_000,
             released_at=date(2026, 9, 3),
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.01"),
@@ -423,12 +366,61 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 cache_read_discount_pct=Decimal("90.0"),
                 cache_write_per_1k=Decimal("0.0125"),
                 reasoning_per_1k=Decimal("0.05"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.02"),
+                        output_per_1k=Decimal("0.075"),
+                        cache_write_per_1k=Decimal("0.025"),
+                    ),
+                ),
+            ),
+        ),
+        # GPT-6 Luna — the GPT-6 generation's low-cost tier (GA September 22, 2026).
+        # 1.05M context, 128k max output, text+image in / text out; reasoning.effort
+        # none|low|medium (default)|high|xhigh|max. Responses default (Chat Completions
+        # takes function calls only at effort none).
+        # Pricing per 1M: $0.10 input / $0.01 cached / $0.125 cache write / $0.50 output.
+        "gpt-6-luna": ModelSpec(
+            provider="openai",
+            name="gpt-6-luna",
+            display_name="GPT-6 Luna",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_050_000,
+            released_at=date(2026, 9, 22),
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            supported_builtin_tools=["openai.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0001"),
+                output_per_1k=Decimal("0.0005"),
+                cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.000125"),
+                reasoning_per_1k=Decimal("0.0005"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.0002"),
+                        output_per_1k=Decimal("0.00075"),
+                        cache_write_per_1k=Decimal("0.00025"),
+                    ),
+                ),
             ),
         ),
         # GPT-5.6 family — previous OpenAI generation (GA July 9, 2026): Sol (flagship),
         # Terra (balanced), Luna (cost-efficient). All tiers: 1.05M context, 128k max
         # output, multimodal + reasoning-effort. Alias "gpt-5.6" routes to Sol.
-        # Pricing per 1M: Sol $5/$30, Terra $2.50/$15, Luna $1/$6; cache reads -90%.
+        # Pricing per 1M: Sol $5/$30, Terra $2/$12, Luna $0.20/$1.20; cache reads -90%; 2x input and 1.5x output above 272K.
         "gpt-5.6-sol": ModelSpec(
             provider="openai",
             name="gpt-5.6-sol",
@@ -442,16 +434,24 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_050_000,
             released_at=date(2026, 7, 9),
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.03"),
                 cache_read_discount_pct=Decimal("90.0"),
                 reasoning_per_1k=Decimal("0.03"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.01"),
+                        output_per_1k=Decimal("0.045"),
+                    ),
+                ),
             ),
         ),
         # Alias: OpenAI routes "gpt-5.6" to the Sol tier.
@@ -468,16 +468,24 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_050_000,
             released_at=date(2026, 7, 9),
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.03"),
                 cache_read_discount_pct=Decimal("90.0"),
                 reasoning_per_1k=Decimal("0.03"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.01"),
+                        output_per_1k=Decimal("0.045"),
+                    ),
+                ),
             ),
         ),
         "gpt-5.6-terra": ModelSpec(
@@ -493,16 +501,24 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_050_000,
             released_at=date(2026, 7, 9),
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
-                input_per_1k=Decimal("0.0025"),
-                output_per_1k=Decimal("0.015"),
+                input_per_1k=Decimal("0.002"),
+                output_per_1k=Decimal("0.012"),
                 cache_read_discount_pct=Decimal("90.0"),
-                reasoning_per_1k=Decimal("0.015"),
+                reasoning_per_1k=Decimal("0.012"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.004"),
+                        output_per_1k=Decimal("0.018"),
+                    ),
+                ),
             ),
         ),
         "gpt-5.6-luna": ModelSpec(
@@ -518,16 +534,24 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_050_000,
             released_at=date(2026, 7, 9),
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
-                input_per_1k=Decimal("0.001"),
-                output_per_1k=Decimal("0.006"),
+                input_per_1k=Decimal("0.0002"),
+                output_per_1k=Decimal("0.0012"),
                 cache_read_discount_pct=Decimal("90.0"),
-                reasoning_per_1k=Decimal("0.006"),
+                reasoning_per_1k=Decimal("0.0012"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.0004"),
+                        output_per_1k=Decimal("0.0018"),
+                    ),
+                ),
             ),
         ),
         # GPT-5.5 family — previous OpenAI flagship (released April 2026).
@@ -546,20 +570,28 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_050_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.03"),
                 cache_read_discount_pct=Decimal("90.0"),
                 reasoning_per_1k=Decimal("0.03"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.01"),
+                        output_per_1k=Decimal("0.045"),
+                    ),
+                ),
             ),
         ),
         # GPT-5.4 family — previous OpenAI flagship (released March 5, 2026).
         # Uses existing openai responses/chat_completions adapters unchanged.
-        # Pricing: $2.50/$10 per 1M tokens (flagship), $0.75/$3 (mini), $0.20/$0.80 (nano).
+        # Pricing: $2.50/$15 per 1M tokens (flagship), $0.75/$3 (mini), $0.20/$0.80 (nano).
         "gpt-5.4": ModelSpec(
             provider="openai",
             name="gpt-5.4",
@@ -573,15 +605,23 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=32768,
+            context_window_tokens=1_050_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0025"),
-                output_per_1k=Decimal("0.01"),
+                output_per_1k=Decimal("0.015"),
                 cache_read_discount_pct=Decimal("50.0"),
-                reasoning_per_1k=Decimal("0.01"),
+                reasoning_per_1k=Decimal("0.015"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.005"),
+                        output_per_1k=Decimal("0.0225"),
+                    ),
+                ),
             ),
         ),
         "gpt-5.4-mini": ModelSpec(
@@ -596,9 +636,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=16384,
+            context_window_tokens=272_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00075"),
@@ -617,9 +657,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_JSON_MODE,
             },
             max_output_tokens=8192,
+            context_window_tokens=272_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0002"),
@@ -640,9 +680,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING
             }, 
             max_output_tokens=16384,
+            context_window_tokens=400_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
@@ -664,82 +704,15 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING
             }, 
             max_output_tokens=16384,
+            context_window_tokens=400_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.004"),
                 output_per_1k=Decimal("0.016"),
                 cache_read_discount_pct=Decimal("50.0"),
                 reasoning_per_1k=Decimal("0.016"),
-            ),
-        ),
-        "gpt-5": ModelSpec(
-            provider="openai", 
-            name="gpt-5",
-            display_name="GPT-5",
-            capabilities={
-                CAP_STREAM, 
-                CAP_SYSTEM_PROMPT, 
-                CAP_TOOL_USE, 
-                CAP_JSON_MODE, 
-                CAP_VISION, 
-                CAP_REASONING
-            }, 
-            max_output_tokens=16384,
-            supported_adapters=["responses", "chat_completions"],
-            default_adapter="responses",
-            fallback_adapters=["chat_completions"],
-            supported_builtin_tools=["openai.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.003"),
-                output_per_1k=Decimal("0.012"),
-                cache_read_discount_pct=Decimal("50.0"),
-                reasoning_per_1k=Decimal("0.012"),
-            ),
-        ),
-        "gpt-5-mini": ModelSpec(
-            provider="openai", 
-            name="gpt-5-mini",
-            display_name="GPT-5 Mini",
-            capabilities={
-                CAP_STREAM, 
-                CAP_SYSTEM_PROMPT, 
-                CAP_TOOL_USE, 
-                CAP_JSON_MODE, 
-                CAP_VISION
-            }, 
-            max_output_tokens=16384,
-            supported_adapters=["responses", "chat_completions"],
-            default_adapter="responses",
-            fallback_adapters=["chat_completions"],
-            supported_builtin_tools=["openai.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0002"),
-                output_per_1k=Decimal("0.0008"),
-                cache_read_discount_pct=Decimal("50.0"),
-            ),
-        ),
-        "gpt-5-nano": ModelSpec(
-            provider="openai", 
-            name="gpt-5-nano",
-            display_name="GPT-5 Nano",
-            capabilities={
-                CAP_STREAM, 
-                CAP_SYSTEM_PROMPT, 
-                CAP_TOOL_USE, 
-                CAP_JSON_MODE
-            }, 
-            max_output_tokens=8192,
-            supported_adapters=["responses", "chat_completions"],
-            default_adapter="responses",
-            fallback_adapters=["chat_completions"],
-            supported_builtin_tools=["openai.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0001"),
-                output_per_1k=Decimal("0.0004"),
-                cache_read_discount_pct=Decimal("50.0"),
             ),
         ),
         "gpt-4.1": ModelSpec(
@@ -754,9 +727,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION
             }, 
             max_output_tokens=16384,
+            context_window_tokens=1_047_576,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.002"),
@@ -776,58 +749,13 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION
             }, 
             max_output_tokens=16384,
+            context_window_tokens=1_047_576,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["openai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0004"),
                 output_per_1k=Decimal("0.0016"),
-                cache_read_discount_pct=Decimal("50.0"),
-            ),
-        ),
-        # Alias: same model as gpt-4.1-mini but forced to chat_completions adapter (spec.name = provider model ID).
-        "gpt-4.1-mini-chat": ModelSpec(
-            provider="openai",
-            name="gpt-4.1-mini",
-            display_name="GPT-4.1 Mini (Chat Completions)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_VISION,
-            },
-            max_output_tokens=16384,
-            supported_adapters=["chat_completions"],
-            default_adapter="chat_completions",
-            fallback_adapters=None,
-            supported_builtin_tools=["openai.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0004"),
-                output_per_1k=Decimal("0.0016"),
-                cache_read_discount_pct=Decimal("50.0"),
-            ),
-        ),
-        "gpt-4.1-nano": ModelSpec(
-            provider="openai",
-            name="gpt-4.1-nano",
-            display_name="GPT-4.1 Nano",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["responses", "chat_completions"],
-            default_adapter="responses",
-            fallback_adapters=["chat_completions"],
-            # No Motet-wired provider built-ins; core.web_search uses DuckDuckGo.
-            supported_builtin_tools=[],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0001"),
-                output_per_1k=Decimal("0.0004"),
                 cache_read_discount_pct=Decimal("50.0"),
             ),
         ),
@@ -837,17 +765,20 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
         # are those returned by Anthropic's Models API (`GET /v1/models`) for at least one
         # real key we validated in Docker integration tests.
         #
-        # Current models (July 2026) — source: platform.claude.com/docs/about-claude/models
-        # and GET /v1/models (validated against a live key on 2026-07-25):
-        #   claude-fable-5    — next-gen top end for long-horizon agents (adaptive thinking always on)
-        #   claude-opus-5     — current Opus (alias ID, no date suffix required); thinking on by default
-        #   claude-sonnet-5   — current balanced (alias ID, no date suffix required)
-        #   claude-haiku-4-5  — current fastest (versioned: claude-haiku-4-5-20251001)
-        # claude-mythos-5 exists but is restricted (Project Glasswing) — intentionally unlisted.
+        # Current models (October 2026) — source: platform.claude.com/docs/about-claude/models
+        # and GET /v1/models (validated against a live key on 2026-10-11):
+        #   claude-fable-5-1  — top end for long-horizon agents (thinking always on)
+        #   claude-opus-5-5   — current Opus (thinking always on; effort default medium)
+        #   claude-sonnet-5-5 — current balanced (thinking off is between_tools)
+        #   claude-haiku-5-5  — current fastest (thinking on by default; effort default medium)
+        # Previous: claude-fable-5, claude-opus-5, claude-sonnet-5, claude-haiku-4-5-20251001.
+        # claude-mythos-5 / -5-1 exist but are restricted (Project Glasswing) — intentionally unlisted.
         # Extended output: Opus 4.7+/Sonnet 4.6+ support up to 300k output tokens
         #   via the `output-300k-2026-03-24` beta header on the Message Batches API.
-        # Deprecated: claude-sonnet-4-20250514, claude-opus-4-20250514
 
+        # Cache writes on every Anthropic model (and on Haiku 5.5's long-prompt card):
+        # 5-minute writes at 1.25x the input rate (cache_write_per_1k), 1-hour writes at
+        # 2x (cache_write_1h_per_1k). Cache reads are cache_read_discount_pct off input.
         # ── Current generation (5-series) ────────────────────────────────────────
         # Fable 5 (Jun 7, 2026): 1M context, 128k output, adaptive thinking always on.
         # Pricing: $10/M input, $50/M output.
@@ -864,15 +795,17 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             released_at=date(2026, 6, 7),
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.01"),
                 output_per_1k=Decimal("0.05"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.0125"),
+                cache_write_1h_per_1k=Decimal("0.02"),
                 reasoning_per_1k=Decimal("0.05"),
             ),
         ),
@@ -893,15 +826,17 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             released_at=date(2026, 7, 24),
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.025"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00625"),
+                cache_write_1h_per_1k=Decimal("0.01"),
                 reasoning_per_1k=Decimal("0.025"),
             ),
         ),
@@ -920,15 +855,17 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             released_at=date(2026, 5, 28),
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.025"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00625"),
+                cache_write_1h_per_1k=Decimal("0.01"),
                 reasoning_per_1k=Decimal("0.025"),
             ),
         ),
@@ -946,15 +883,17 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             released_at=date(2026, 5, 28),
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.025"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00625"),
+                cache_write_1h_per_1k=Decimal("0.01"),
                 reasoning_per_1k=Decimal("0.025"),
             ),
         ),
@@ -973,16 +912,156 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             released_at=date(2026, 6, 29),
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
                 output_per_1k=Decimal("0.015"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00375"),
+                cache_write_1h_per_1k=Decimal("0.006"),
                 reasoning_per_1k=Decimal("0.015"),
+            ),
+        ),
+
+        # ── 5.5 / 5.1 generation ──────────────────────────────────────────────────
+        # All four: 1M context, 128k output, adaptive thinking on by default, no
+        # temperature/top_p/top_k, no assistant prefill, `refusal` stop reason.
+        # Dates and limits from GET /v1/models (2026-10-11).
+        # Fable 5.1 (Aug 28, 2026): successor to Fable 5. Thinking always on (disabled and
+        # budget_tokens → 400); forced tool_choice any/tool → 400.
+        # Pricing: $10/M input, $50/M output, cache reads $0.25/M.
+        "claude-fable-5-1": ModelSpec(
+            provider="anthropic",
+            name="claude-fable-5-1",
+            display_name="Claude Fable 5.1",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 8, 28),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.01"),
+                output_per_1k=Decimal("0.05"),
+                cache_read_discount_pct=Decimal("97.5"),
+                cache_write_per_1k=Decimal("0.0125"),
+                cache_write_1h_per_1k=Decimal("0.02"),
+                reasoning_per_1k=Decimal("0.05"),
+            ),
+        ),
+        # Opus 5.5 (Sep 21, 2026): successor to Opus 5. Thinking always on (disabled → 400
+        # at every effort); effort is the only control, API default medium. Forced
+        # tool_choice any/tool → 400.
+        # Pricing: $4/M input, $20/M output, cache reads $0.20/M.
+        "claude-opus-5-5": ModelSpec(
+            provider="anthropic",
+            name="claude-opus-5-5",
+            display_name="Claude Opus 5.5",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 9, 21),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.004"),
+                output_per_1k=Decimal("0.02"),
+                cache_read_discount_pct=Decimal("95.0"),
+                cache_write_per_1k=Decimal("0.005"),
+                cache_write_1h_per_1k=Decimal("0.008"),
+                reasoning_per_1k=Decimal("0.02"),
+            ),
+        ),
+        # Sonnet 5.5 (Sep 28, 2026): successor to Sonnet 5. disabled → 400; thinking off is
+        # {type: between_tools} at effort high or below. Effort default high. Forced
+        # tool_choice any/tool → 400.
+        # Pricing: $2/M input, $10/M output, cache reads $0.20/M.
+        "claude-sonnet-5-5": ModelSpec(
+            provider="anthropic",
+            name="claude-sonnet-5-5",
+            display_name="Claude Sonnet 5.5",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 9, 28),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.002"),
+                output_per_1k=Decimal("0.01"),
+                cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.0025"),
+                cache_write_1h_per_1k=Decimal("0.004"),
+                reasoning_per_1k=Decimal("0.01"),
+            ),
+        ),
+        # Haiku 5.5 (Oct 7, 2026): successor to Haiku 4.5. Adaptive thinking on by default;
+        # disabled accepted at effort high or below; effort default medium. Forced
+        # tool_choice accepted (the call then skips thinking).
+        # Pricing: $0.10/M input, $0.50/M output for prompts up to 100K tokens (cache
+        # reads and writes included); $0.50/$2.50 above that (prompt_tiers).
+        "claude-haiku-5-5": ModelSpec(
+            provider="anthropic",
+            name="claude-haiku-5-5",
+            display_name="Claude Haiku 5.5",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 10, 7),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0001"),
+                output_per_1k=Decimal("0.0005"),
+                cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.000125"),
+                cache_write_1h_per_1k=Decimal("0.0002"),
+                reasoning_per_1k=Decimal("0.0005"),
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=100_000,
+                        input_per_1k=Decimal("0.0005"),
+                        output_per_1k=Decimal("0.0025"),
+                        cache_write_per_1k=Decimal("0.000625"),
+                        cache_write_1h_per_1k=Decimal("0.001"),
+                    ),
+                ),
             ),
         ),
 
@@ -1005,14 +1084,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.025"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00625"),
+                cache_write_1h_per_1k=Decimal("0.01"),
                 reasoning_per_1k=Decimal("0.025"),
             ),
         ),
@@ -1030,14 +1111,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=128000,
+            context_window_tokens=1_000_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.005"),
                 output_per_1k=Decimal("0.025"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00625"),
+                cache_write_1h_per_1k=Decimal("0.01"),
                 reasoning_per_1k=Decimal("0.025"),
             ),
         ),
@@ -1059,14 +1142,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=64000,
+            context_window_tokens=1_000_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
                 output_per_1k=Decimal("0.015"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00375"),
+                cache_write_1h_per_1k=Decimal("0.006"),
                 reasoning_per_1k=Decimal("0.015"),
             ),
         ),
@@ -1084,14 +1169,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=64000,
+            context_window_tokens=1_000_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
                 output_per_1k=Decimal("0.015"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00375"),
+                cache_write_1h_per_1k=Decimal("0.006"),
                 reasoning_per_1k=Decimal("0.015"),
             ),
         ),
@@ -1110,95 +1197,20 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=16000,
+            context_window_tokens=1_000_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.015"),
                 output_per_1k=Decimal("0.075"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.01875"),
+                cache_write_1h_per_1k=Decimal("0.03"),
                 reasoning_per_1k=Decimal("0.075"),
             ),
         ),
 
-        # ── Deprecated models (kept for backwards compatibility) ─────────────────
-        # claude-sonnet-4-20250514 and claude-opus-4-20250514 are deprecated by Anthropic.
-        # Migrate to claude-sonnet-4-6 / claude-opus-4-7. These will be removed in a future release.
-        # Deprecated — migrate to claude-sonnet-4-6
-        "claude-sonnet-4-20250514": ModelSpec(
-            provider="anthropic",
-            name="claude-sonnet-4-20250514",
-            display_name="Claude Sonnet 4 (deprecated)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_REASONING,
-                CAP_VISION,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["messages"],
-            default_adapter="messages",
-            fallback_adapters=None,
-            supported_builtin_tools=["anthropic.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.003"),
-                output_per_1k=Decimal("0.015"),
-                cache_read_discount_pct=Decimal("90.0"),
-                reasoning_per_1k=Decimal("0.015"),
-            ),
-        ),
-        # Deprecated — migrate to claude-opus-4-7
-        "claude-opus-4-20250514": ModelSpec(
-            provider="anthropic",
-            name="claude-opus-4-20250514",
-            display_name="Claude Opus 4 (deprecated)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_REASONING,
-                CAP_VISION,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["messages"],
-            default_adapter="messages",
-            fallback_adapters=None,
-            supported_builtin_tools=["anthropic.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.015"),
-                output_per_1k=Decimal("0.075"),
-                cache_read_discount_pct=Decimal("90.0"),
-                reasoning_per_1k=Decimal("0.075"),
-            ),
-        ),
-        "claude-opus-4-1-20250805": ModelSpec(
-            provider="anthropic",
-            name="claude-opus-4-1-20250805",
-            display_name="Claude Opus 4.1",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_REASONING,
-                CAP_VISION,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["messages"],
-            default_adapter="messages",
-            fallback_adapters=None,
-            supported_builtin_tools=["anthropic.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.015"),
-                output_per_1k=Decimal("0.075"),
-                cache_read_discount_pct=Decimal("90.0"),
-                reasoning_per_1k=Decimal("0.075"),
-            ),
-        ),
         "claude-sonnet-4-5-20250929": ModelSpec(
             provider="anthropic",
             name="claude-sonnet-4-5-20250929",
@@ -1212,14 +1224,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=8192,
+            context_window_tokens=200_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
                 output_per_1k=Decimal("0.015"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00375"),
+                cache_write_1h_per_1k=Decimal("0.006"),
                 reasoning_per_1k=Decimal("0.015"),
             ),
         ),
@@ -1235,14 +1249,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=8192,
+            context_window_tokens=200_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0008"),
                 output_per_1k=Decimal("0.004"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.001"),
+                cache_write_1h_per_1k=Decimal("0.0016"),
             ),
         ),
         "claude-opus-4-5-20251101": ModelSpec(
@@ -1258,14 +1274,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=8192,
+            context_window_tokens=200_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.015"),
                 output_per_1k=Decimal("0.075"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.01875"),
+                cache_write_1h_per_1k=Decimal("0.03"),
                 reasoning_per_1k=Decimal("0.075"),
             ),
         ),
@@ -1283,14 +1301,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             }, 
             max_output_tokens=8192,
+            context_window_tokens=200_000,
             supported_adapters=["messages"],
             default_adapter="messages",
-            fallback_adapters=None,
             supported_builtin_tools=["anthropic.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
                 output_per_1k=Decimal("0.015"),
                 cache_read_discount_pct=Decimal("90.0"),
+                cache_write_per_1k=Decimal("0.00375"),
+                cache_write_1h_per_1k=Decimal("0.006"),
                 reasoning_per_1k=Decimal("0.015"),
             ),
         ),
@@ -1315,9 +1335,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=65536,
+            context_window_tokens=256_000,
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
-            fallback_adapters=None,
             # Formula web_search being updated; use core.web_search / MCP until stable.
             supported_builtin_tools=[],
             pricing=ModelPricing(
@@ -1341,9 +1361,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=65536,
+            context_window_tokens=256_000,
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00095"),
@@ -1366,9 +1386,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=65536,
+            context_window_tokens=256_000,
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0019"),
@@ -1392,9 +1412,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=131072,
+            context_window_tokens=1_000_000,
             supported_adapters=["chat_completions"],
             default_adapter="chat_completions",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.003"),
@@ -1406,7 +1426,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
     },
     "xai": {
         # SpaceXAI / xAI Grok via OpenAI-compatible Responses API (ADR-0122).
-        # Credentials: vault key "xai" or config xai_api_key (MOTET_XAI_API_KEY / XAI_API_KEY).
+        # Credentials: vault key "xai" or config xai_api_key (MOTET_XAI_API_KEY).
         "grok-4.5": ModelSpec(
             provider="xai",
             name="grok-4.5",
@@ -1420,14 +1440,22 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=131072,
+            context_window_tokens=1_000_000,
             supported_adapters=["responses"],
             default_adapter="responses",
-            fallback_adapters=None,
             supported_builtin_tools=["xai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.002"),
                 output_per_1k=Decimal("0.006"),
                 cache_read_discount_pct=Decimal("75.0"),
+                # From 200K prompt tokens xAI bills every token of the request at the higher rate.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=199_999,
+                        input_per_1k=Decimal("0.004"),
+                        output_per_1k=Decimal("0.012"),
+                    ),
+                ),
             ),
             base_url="https://api.x.ai/v1",
         ),
@@ -1448,14 +1476,22 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=131072,
+            context_window_tokens=500_000,
             supported_adapters=["responses"],
             default_adapter="responses",
-            fallback_adapters=None,
             supported_builtin_tools=["xai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.002"),
                 output_per_1k=Decimal("0.006"),
                 cache_read_discount_pct=Decimal("75.0"),
+                # From 200K prompt tokens xAI bills every token of the request at the higher rate.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=199_999,
+                        input_per_1k=Decimal("0.004"),
+                        output_per_1k=Decimal("0.012"),
+                    ),
+                ),
             ),
             base_url="https://api.x.ai/v1",
             released_at=date(2026, 8, 12),
@@ -1464,7 +1500,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
     "meta": {
         # Meta Model API — Muse Spark via OpenAI-compatible Responses.
         # Credentials: vault key "meta" or config meta_api_key
-        # (MOTET_META_API_KEY / MODEL_API_KEY / META_API_KEY).
+        # (MOTET_META_API_KEY).
         # See https://ai.developer.meta.com/docs/models
         # Standard-tier pricing only; contributor (train-on-your-data) is not registered.
         "muse-spark-1.1": ModelSpec(
@@ -1480,9 +1516,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=131072,
+            context_window_tokens=500_000,
             supported_adapters=["responses"],
             default_adapter="responses",
-            fallback_adapters=None,
             supported_builtin_tools=["meta.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00125"),
@@ -1505,9 +1541,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=131072,
+            context_window_tokens=1_048_576,
             supported_adapters=["responses"],
             default_adapter="responses",
-            fallback_adapters=None,
             supported_builtin_tools=["meta.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00125"),
@@ -1521,7 +1557,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
     "deepseek": {
         # DeepSeek-V4.1-Flash via Responses (default; builtin web_search) with Chat
         # Completions fallback. Credentials: vault key "deepseek" or config
-        # deepseek_api_key (MOTET_DEEPSEEK_API_KEY / DEEPSEEK_API_KEY).
+        # deepseek_api_key (MOTET_DEEPSEEK_API_KEY).
         # See https://api-docs.deepseek.com/ — wire id is floating `deepseek-flash`.
         # Motet registry: pin the generation (`deepseek-v4.1-flash`); keep
         # `deepseek-flash` as a floating alias to current Flash (same pattern as
@@ -1541,9 +1577,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=384000,
+            context_window_tokens=1_000_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00015"),
@@ -1579,9 +1615,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=384000,
+            context_window_tokens=1_000_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00015"),
@@ -1617,9 +1653,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=384000,
+            context_window_tokens=1_000_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00015"),
@@ -1656,9 +1692,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=384000,
+            context_window_tokens=1_000_000,
             supported_adapters=["responses", "chat_completions"],
             default_adapter="responses",
-            fallback_adapters=["chat_completions"],
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00015"),
@@ -1697,9 +1733,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=65536,
+            context_window_tokens=1_048_576,
             supported_adapters=["generate_content"],
             default_adapter="generate_content",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0003"),
@@ -1718,9 +1754,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=65536,
+            context_window_tokens=1_048_576,
             supported_adapters=["generate_content"],
             default_adapter="generate_content",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0001"),
@@ -1740,9 +1776,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=65536,
+            context_window_tokens=1_048_576,
             supported_adapters=["generate_content"],
             default_adapter="generate_content",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.00125"),
@@ -1762,9 +1798,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=65536,
+            context_window_tokens=1_048_576,
             supported_adapters=["generate_content"],
             default_adapter="generate_content",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0005"),
@@ -1784,13 +1820,21 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=65536,
+            context_window_tokens=1_048_576,
             supported_adapters=["generate_content"],
             default_adapter="generate_content",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.002"),
                 output_per_1k=Decimal("0.012"),
+                # Above 200K prompt tokens Google charges the higher tier.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=200_000,
+                        input_per_1k=Decimal("0.004"),
+                        output_per_1k=Decimal("0.018"),
+                    ),
+                ),
             ),
         ),
         "gemini-3.1-flash-lite-preview": ModelSpec(
@@ -1805,9 +1849,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_VISION,
             },
             max_output_tokens=65536,
+            context_window_tokens=1_048_576,
             supported_adapters=["generate_content"],
             default_adapter="generate_content",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0001"),
@@ -1839,7 +1883,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -1863,7 +1906,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -1892,7 +1934,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -1913,7 +1954,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -1933,7 +1973,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -1960,7 +1999,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=4096,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -1979,7 +2017,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -2004,7 +2041,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             max_output_tokens=8192,
             supported_adapters=["local"],
             default_adapter="local",
-            fallback_adapters=None,
             supported_builtin_tools=[],
             pricing=None,
             provenance=ModelProvenance(
@@ -2140,19 +2176,12 @@ def _apply_default_provenance(registry: Dict[str, Dict[str, "ModelSpec"]]) -> No
 _MODEL_RELEASED_AT: Dict[Tuple[str, str], date] = {
     # mock
     ("mock", "mock-small"): date(2024, 1, 1),
+    ("mock", "mock-script"): date(2026, 12, 7),
     # openai — chat
     ("openai", "gpt-4o"): date(2024, 5, 13),
     ("openai", "gpt-4o-mini"): date(2024, 7, 18),
-    ("openai", "gpt-4o-mini-chat"): date(2024, 7, 18),
-    ("openai", "o3-mini"): date(2025, 1, 31),
     ("openai", "gpt-4.1"): date(2025, 4, 14),
     ("openai", "gpt-4.1-mini"): date(2025, 4, 14),
-    ("openai", "gpt-4.1-mini-chat"): date(2025, 4, 14),
-    ("openai", "gpt-4.1-nano"): date(2025, 4, 14),
-    ("openai", "o3"): date(2025, 4, 16),
-    ("openai", "gpt-5"): date(2025, 8, 7),
-    ("openai", "gpt-5-mini"): date(2025, 8, 7),
-    ("openai", "gpt-5-nano"): date(2025, 8, 7),
     ("openai", "gpt-5.1"): date(2025, 11, 13),
     ("openai", "gpt-5.2"): date(2025, 12, 11),
     ("openai", "gpt-5.4"): date(2026, 3, 5),
@@ -2160,14 +2189,8 @@ _MODEL_RELEASED_AT: Dict[Tuple[str, str], date] = {
     ("openai", "gpt-5.4-nano"): date(2026, 3, 5),
     ("openai", "gpt-5.5"): date(2026, 4, 23),
     # openai — image
-    ("openai", "dall-e-3"): date(2023, 10, 1),
-    ("openai", "gpt-image-1"): date(2025, 3, 25),
-    ("openai", "gpt-image-1.5"): date(2025, 12, 16),
     ("openai", "gpt-image-2"): date(2026, 4, 21),
     # anthropic — dates from GET /v1/models `released_at` (2026-07-23)
-    ("anthropic", "claude-sonnet-4-20250514"): date(2025, 5, 14),
-    ("anthropic", "claude-opus-4-20250514"): date(2025, 5, 14),
-    ("anthropic", "claude-opus-4-1-20250805"): date(2025, 8, 5),
     ("anthropic", "claude-sonnet-4-5-20250929"): date(2025, 9, 29),
     ("anthropic", "claude-sonnet-4.5"): date(2025, 9, 29),
     ("anthropic", "claude-haiku-4-5-20251001"): date(2025, 10, 15),

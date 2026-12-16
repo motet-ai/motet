@@ -5,21 +5,26 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-12-11
 
 Description:
     Anthropic provider adapter that targets the Anthropic **Messages API** and translates
     between Anthropic wire formats and Motet canonical protocol types.
-    Handles Claude Opus 5+ thinking-on-by-default by sending explicit ``thinking.type=disabled``
-    when Motet ``enable_thinking`` is false.
+    Builds the per-model request shape for the Claude 5 line: thinking-off shapes for
+    think-by-default models, always-on thinking for Fable / Mythos / Opus 5.5+, effort
+    defaults and ceilings, and structured output without forced ``tool_choice`` where
+    a model rejects it.
 
-    ``enable_prompt_caching`` is capability-gated (CAP_PROMPT_CACHING). When enabled,
-    marks the stable system prompt and the last tool schema with ``cache_control`` breakpoints.
+    ``enable_prompt_caching`` is capability-gated (CAP_PROMPT_CACHING). When enabled, it
+    places four ``cache_control`` points (Anthropic's limit), all five-minute: the stable
+    system prompt, the last tool schema, the end of the history carried from earlier turns
+    (the message before the turn's user message) and the newest message. Per-turn system
+    text (pending action, memory recall, hook output: ``cache_volatile`` in message
+    metadata) is rendered at the start of the turn's user message, after the history, so
+    neither it nor its changes reach the cached prefix; without caching it follows the
+    stable system text in ``system``.
     ``anthropic_cache_diagnostics`` (optional ``anthropic_previous_message_id``) opts into
     Anthropic cache diagnostics so a miss returns ``cache_miss_reason``.
-    Volatile per-turn system injections (pending action, memory recall, hook output — flagged
-    ``cache_volatile`` in message metadata) are emitted as separate uncached blocks after the
-    stable block so they cannot invalidate the cached prefix between turns.
 
     This adapter is translation-only:
     - Renders canonical `Message` history (including tool transcript messages) into Anthropic Messages input.
@@ -43,6 +48,11 @@ Usage:
     resp = adapter.complete(LLMRequest(messages=[Message(role="user", content="hi")], model_settings={"model_name": "claude-3-5-sonnet-latest"}))
 
 Notes:
+    - `stream` walks the SDK's events once: text deltas, thinking deltas when
+      thinking is on, and each local tool call's progress while the model
+      writes it (a `ToolCallDeltaEvent` with the canonical name when the
+      `tool_use` block starts, then one per `input_json_delta` fragment).
+      Completed calls still come from the final message.
     - Canonical `role="tool"` messages are translated to Anthropic `tool_result` content blocks inside `role="user"`.
     - Assistant `Message.tool_calls` may be OpenAI-shaped or standardized (tool_name/parameters); we translate both into `tool_use` blocks.
     - Multimodal/image parts are rendered when RequestContext.enable_multimodal is true.
@@ -54,16 +64,45 @@ Notes:
       verbatim signed `thinking`/`redacted_thinking` blocks are captured into `reasoning_blocks`
       (complete + stream). When thinking is enabled on a request, persisted blocks are replayed
       ahead of the assistant turn's text/tool_use blocks for chain-of-thought continuity.
-    - Opus/Sonnet 5+: thinking is on by default at the API, so when Motet `enable_thinking`
-      is false the adapter sends `thinking.type=disabled`. Opus 5+ additionally rejects
-      disabled thinking above `high` effort, so effort is clamped for that family only
-      (Sonnet 5 accepts disabled at `max`). Fable/Mythos reject `disabled` entirely.
-    - Adaptive-thinking Claude families default to `high` effort when the caller does not
-      specify one, matching Anthropic's own default; other models keep `medium`.
-    - Anthropic has no response_format/json_schema mode, so LLMRequest.output_contract
-      (format="json" + json_schema) is emulated by forcing a single tool whose input_schema is the
-      requested schema (tool_choice). The tool input is unwrapped back into plain JSON text. This is
-      gated: it is skipped (degraded to unconstrained) when caller tools or extended thinking are set.
+    - Thinking off: Opus 5, Sonnet 5+ and Haiku 5+ think by default, so when Motet
+      `enable_thinking` is false the adapter sends `thinking.type=disabled`, or
+      `thinking.type=between_tools` on Sonnet 5.5+ (which rejects `disabled`). Opus 5,
+      Haiku 5.5 and Sonnet 5.5 reject those shapes above `high` effort, so effort is
+      clamped there (Sonnet 5 accepts disabled at `max`). Fable, Mythos and Opus 5.5+
+      cannot turn thinking off: `thinking` is omitted and only an explicit
+      `reasoning_effort` is sent.
+    - Effort default when the caller sets none: Anthropic's own default — `medium` on
+      Opus 5.5+ and Haiku 5.5+, `high` on the other adaptive-thinking families, `medium`
+      on fixed-budget models.
+    - Sampling: `temperature` (default 0.2) is sent only to models that still accept it
+      (the pre-adaptive-thinking line: Opus 4.5, Sonnet 4.5, Haiku 4.5 and older)
+      and only with thinking off; adaptive-thinking models reject it with a 400. The
+      `anthropic` 1.x SDK has no typed `temperature` / `top_p` / `top_k` argument on
+      `messages.create` / `.stream`, so `_anthropic_sampling_body` puts it in
+      `extra_body`, which the SDK merges into the request JSON. `top_p` / `top_k` are
+      never sent.
+    - Structured output (LLMRequest.output_contract, format="json" + json_schema): models
+      that reject forced `tool_choice` (Fable 5.1+, Mythos 5.1+, Opus 5.5+, Sonnet 5.5+)
+      get `output_config.format` with the schema passed through the SDK's
+      `transform_schema`; this works with thinking on. Other models force a single tool
+      whose input_schema is the requested schema and the tool input is unwrapped back
+      into plain JSON text; that path is skipped when extended thinking is set. Both
+      degrade to unconstrained when caller tools are present.
+    - Beta headers: `interleaved-thinking-2025-05-14` is sent only with fixed-budget
+      thinking; adaptive thinking interleaves without it.
+    - Usage: canonical `prompt_tokens` is Anthropic's `input_tokens` plus
+      `cache_read_input_tokens` and `cache_creation_input_tokens` (the whole prompt),
+      which pricing uses for the uncached remainder and for prompt-length rate cards.
+      Cache breakpoints use the default 5-minute lifetime (no `ttl`); writes reported
+      under `usage.cache_creation.ephemeral_1h_input_tokens` become
+      `cache_creation_1h_tokens` so they are priced at the 1-hour write rate.
+    - SDK errors: `complete` raises `ProviderError` (plain fields: status, the provider's
+      error type and message, request id, a code such as `provider_billing`, `retryable`)
+      instead of the SDK exception, which holds the HTTP request and response; `stream`
+      ends with the same fields on its `ErrorEvent`.
+    - Refusals: `stop_reason: refusal` maps to `StopReason.SAFETY_FILTER`, its
+      `stop_details` are logged and copied onto `raw_provider_metadata`, and any partial
+      tool_use blocks in the declined turn are dropped.
     - Trailing assistant turns are rejected before the API call via the shared
       `assert_trailing_user_turn` (message_history_sanitizer). Anthropic reads them as an
       assistant prefill, which models from Opus 4.5 onward refuse; the canonical protocol has
@@ -79,6 +118,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -88,12 +128,10 @@ from ....types import (
     CanonicalToolSchema,
     Citation,
     CitationsEvent,
-    ErrorEvent,
     LLMRequest,
     LLMResponse,
     LLMStreamEvent,
     LLMUsage,
-    MediaPart,
     Message,
     OutputContract,
     ReasoningEffort,
@@ -104,14 +142,18 @@ from ....types import (
     TextDeltaEvent,
     TextPart,
     ToolCallCompleteEvent,
+    ToolCallDeltaEvent,
     ToolCallRequest,
     UsageEvent,
     normalize_reasoning_effort,
 )
+from ....observability.metrics import increment_model_errors, observe_model_latency
+from ..provider_errors import provider_error_event, provider_error_from
 from ..async_sdk import await_sdk, build_async_anthropic, iter_sdk_stream, sdk_stream_scope
-from ..base import CapabilityDescriptor
-from ..prompt_caching import prompt_caching_enabled
+from ..base import CapabilityDescriptor, require_model_name
+from ..prompt_caching import move_turn_notes_into_user_message, prompt_caching_enabled
 from ...registry import get_model_spec
+from ....utils.env import parse_flag
 from ...specs import (
     CAP_JSON_MODE,
     CAP_STREAM,
@@ -125,12 +167,15 @@ from .message_history_sanitizer import (
 )
 from ..tool_call_codec import (
     inbound_tool_call_request,
-    tool_call_requests_from_unknown,
     tool_call_requests_to_anthropic_blocks,
     tool_calls_from_message,
 )
 
 logger = structlog.get_logger(__name__)
+
+# Interleaved thinking (thinking between tool calls) for fixed-budget thinking.
+# Adaptive thinking enables it without a header.
+_ANTHROPIC_INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 
 # Anthropic prompt-cache divergence reporting (beta). Opt in via
 # model_settings.anthropic_cache_diagnostics; thread the prior response id as
@@ -188,7 +233,7 @@ def _image_parts_to_blocks(*, m: Message, request_context: Any) -> List[Dict[str
 
     tenant_id = getattr(request_context, "tenant_id", None)
     principal_id = getattr(request_context, "principal_id", None)
-    motet_id = getattr(request_context, "motet_id", None)
+    project_id = getattr(request_context, "project_id", None)
     if not tenant_id or not principal_id:
         return []
 
@@ -223,7 +268,7 @@ def _image_parts_to_blocks(*, m: Message, request_context: Any) -> List[Dict[str
             from ....artifacts import get_artifact_store
 
             store = get_artifact_store()
-            payload = store.get(str(artifact_id), tenant_id=str(tenant_id), principal_id=str(principal_id), motet_id=str(motet_id) if motet_id else None)
+            payload = store.get(str(artifact_id), tenant_id=str(tenant_id), principal_id=str(principal_id), project_id=str(project_id) if project_id else None)
             if not isinstance(payload, (bytes, bytearray)):
                 continue
             raw = bytes(payload)
@@ -236,11 +281,6 @@ def _image_parts_to_blocks(*, m: Message, request_context: Any) -> List[Dict[str
     return out
 
 
-# Sources of per-turn system injections predating the explicit cache_volatile flag;
-# kept for stored transcripts that carry only the source marker.
-_VOLATILE_SYSTEM_SOURCES = frozenset({"pending_action", "memory_recall"})
-
-
 def _is_volatile_system_message(m: Message) -> bool:
     """
     True for system messages whose content changes per turn (pending-action
@@ -248,11 +288,7 @@ def _is_volatile_system_message(m: Message) -> bool:
     block would invalidate the prompt-cache prefix on every turn (ADR-0124).
     """
     metadata = getattr(m, "metadata", None)
-    if not isinstance(metadata, dict):
-        return False
-    if metadata.get("cache_volatile"):
-        return True
-    return metadata.get("source") in _VOLATILE_SYSTEM_SOURCES
+    return isinstance(metadata, dict) and bool(metadata.get("cache_volatile"))
 
 
 def _system_text_chunks(m: Message) -> List[str]:
@@ -326,11 +362,6 @@ def _extract_system_and_messages(
     return (system_text or None), remaining
 
 
-def _tool_calls_to_tool_use_blocks(tool_calls: List[Any]) -> List[Dict[str, Any]]:
-    """Convert mixed assistant tool-call payloads into Anthropic tool_use blocks (ADR-0137)."""
-    return tool_call_requests_to_anthropic_blocks(tool_call_requests_from_unknown(tool_calls))
-
-
 def _is_replayable_thinking_block(block: Any) -> bool:
     """
     True when a block is an Anthropic thinking block that can be replayed verbatim:
@@ -391,7 +422,11 @@ def _format_messages_for_anthropic(
     Tool results:
         Canonical `role="tool"` becomes `role="user"` with a `tool_result` block.
     """
+    if enable_prompt_caching:
+        messages = move_turn_notes_into_user_message(messages)
     system, remaining = _extract_system_and_messages(messages, enable_prompt_caching=enable_prompt_caching)
+    turn_message = next((m for m in reversed(remaining) if m.role == "user"), None)
+    turn_index: Optional[int] = None
 
     out: List[Dict[str, Any]] = []
     for m in remaining:
@@ -435,9 +470,40 @@ def _format_messages_for_anthropic(
         if m.role == "assistant":
             blocks.extend(tool_call_requests_to_anthropic_blocks(tool_calls_from_message(m)))
 
+        if m is turn_message:
+            turn_index = len(out)
         out.append({"role": m.role, "content": blocks})
 
+    if enable_prompt_caching:
+        _mark_history_cache_points(out, turn_index)
     return system, out
+
+
+def _mark_cache_point(message: Dict[str, Any]) -> bool:
+    """Put a ``cache_control`` point on the message's last block that can carry one."""
+    blocks = message.get("content")
+    if not isinstance(blocks, list):
+        return False
+    for i in range(len(blocks) - 1, -1, -1):
+        block = blocks[i]
+        if isinstance(block, dict) and block.get("type") not in ("thinking", "redacted_thinking"):
+            blocks[i] = {**block, "cache_control": {"type": "ephemeral"}}
+            return True
+    return False
+
+
+def _mark_history_cache_points(out: List[Dict[str, Any]], turn_index: Optional[int]) -> None:
+    """Cache points at the end of the history carried from earlier turns and on the newest message.
+
+    With the system and tool points that is four, Anthropic's limit. The
+    history point is the prefix the next turn reads back; the newest one is
+    what this turn's next model call reads back.
+    """
+    if not out:
+        return
+    if turn_index is not None and turn_index > 0:
+        _mark_cache_point(out[turn_index - 1])
+    _mark_cache_point(out[-1])
 
 
 def _canonical_tools_to_anthropic(
@@ -497,6 +563,22 @@ def _structured_output_tool(request: LLMRequest) -> Optional[Dict[str, Any]]:
     }
 
 
+def _native_structured_output_format(request: LLMRequest) -> Optional[Dict[str, Any]]:
+    """Build ``output_config.format`` from a JSON OutputContract, or None.
+
+    Used for models that reject forced ``tool_choice``. The schema goes through the
+    SDK's ``transform_schema`` so it meets the structured-outputs subset
+    (``additionalProperties: false`` on every object; unsupported constraints moved
+    into descriptions); a raw schema outside that subset is a 400.
+    """
+    contract: Optional[OutputContract] = request.output_contract
+    if not contract or contract.format != "json" or not contract.json_schema:
+        return None
+    from anthropic import transform_schema
+
+    return {"type": "json_schema", "schema": transform_schema(contract.json_schema)}
+
+
 def _extract_forced_tool_json(tool_calls: List[ToolCallRequest]) -> Optional[str]:
     """Return the JSON text of the forced structured-output tool call, if present."""
     for tc in tool_calls:
@@ -506,6 +588,10 @@ def _extract_forced_tool_json(tool_calls: List[ToolCallRequest]) -> Optional[str
 
 
 def _stop_reason_to_canonical(stop_reason: Optional[str], *, has_tool_calls: bool) -> StopReason:
+    # A safety-classifier decline ends the turn; any tool_use blocks it carries are
+    # partial and must not run.
+    if stop_reason == "refusal":
+        return StopReason.SAFETY_FILTER
     if has_tool_calls:
         return StopReason.TOOL_CALLS
     mapped = {
@@ -517,6 +603,22 @@ def _stop_reason_to_canonical(stop_reason: Optional[str], *, has_tool_calls: boo
     return mapped
 
 
+def _log_anthropic_refusal(raw: Dict[str, Any], *, model_name: str, operation: str) -> Optional[Dict[str, Any]]:
+    """Log a ``stop_reason: refusal`` decline and return its ``stop_details``, if any."""
+    if raw.get("stop_reason") != "refusal":
+        return None
+    details = raw.get("stop_details")
+    details_dict = _as_dict(details) if details is not None else {}
+    logger.warning(
+        "anthropic_refusal",
+        model=model_name,
+        operation=operation,
+        category=details_dict.get("category"),
+        explanation=details_dict.get("explanation"),
+    )
+    return details_dict or None
+
+
 def _parse_usage(raw: Dict[str, Any]) -> Optional[LLMUsage]:
     """Parse Anthropic usage including prompt caching tokens."""
     usage = raw.get("usage")
@@ -524,38 +626,37 @@ def _parse_usage(raw: Dict[str, Any]) -> Optional[LLMUsage]:
         return None
     in_tok = usage.get("input_tokens")
     out_tok = usage.get("output_tokens")
-    total = None
-    try:
-        if isinstance(in_tok, int) and isinstance(out_tok, int):
-            total = in_tok + out_tok
-    except Exception:
-        total = None
-
-    # Prompt caching tokens (Anthropic-specific)
     cache_read = usage.get("cache_read_input_tokens")
     cache_creation = usage.get("cache_creation_input_tokens")
+    # Writes split by cache lifetime; the 1-hour part is priced at its own rate.
+    by_ttl = usage.get("cache_creation")
+    cache_creation_1h = by_ttl.get("ephemeral_1h_input_tokens") if isinstance(by_ttl, dict) else None
+
+    # Anthropic's input_tokens counts only the uncached tokens after the last cache
+    # breakpoint. Canonical prompt_tokens is the whole prompt, so add cache reads and
+    # writes back in (pricing subtracts them again and rate-cards on the total).
+    prompt = None
+    if isinstance(in_tok, int):
+        prompt = in_tok
+        for extra in (cache_read, cache_creation):
+            if isinstance(extra, int):
+                prompt += extra
+    total = prompt + out_tok if isinstance(prompt, int) and isinstance(out_tok, int) else None
 
     return LLMUsage(
-        prompt_tokens=in_tok if isinstance(in_tok, int) else None,
+        prompt_tokens=prompt,
         output_tokens=out_tok if isinstance(out_tok, int) else None,
         total_tokens=total,
         cache_read_tokens=cache_read if isinstance(cache_read, int) else None,
         cache_creation_tokens=cache_creation if isinstance(cache_creation, int) else None,
+        cache_creation_1h_tokens=cache_creation_1h if isinstance(cache_creation_1h, int) else None,
         provider_metadata=usage,
     )
 
 
-def _truthy_model_setting(value: Any) -> bool:
-    if value is True:
-        return True
-    if isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}:
-        return True
-    return False
-
-
 def _anthropic_cache_diagnostics_param(settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return the ``diagnostics`` body when cache diagnosis is opted in, else None."""
-    enabled = _truthy_model_setting(settings.get("anthropic_cache_diagnostics"))
+    enabled = parse_flag(settings.get("anthropic_cache_diagnostics"))
     if "anthropic_previous_message_id" in settings:
         enabled = True
     if not enabled:
@@ -802,14 +903,19 @@ def _normalise_anthropic_thinking_mode(value: Any) -> Optional[str]:
     return None
 
 
+# Anthropic output_config.effort takes the canonical ladder without ``none``.
+_ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
 def _normalise_anthropic_effort(
     value: Any,
     *,
     default: ReasoningEffort = "medium",
     supported: Optional[Iterable[str]] = None,
 ) -> ReasoningEffort:
-    """Map Motet reasoning effort onto Anthropic output_config.effort."""
-    return normalize_reasoning_effort(value, default=default, supported=supported)
+    """Map Motet reasoning effort onto Anthropic output_config.effort (``none`` becomes ``low``)."""
+    return normalize_reasoning_effort(value, default=default,
+                                      supported=supported if supported is not None else _ANTHROPIC_EFFORTS)
 
 
 def _normalise_anthropic_thinking_display(value: Any) -> str:
@@ -836,10 +942,36 @@ class _ClaudeModel:
     major: int
     minor: int
 
+    def at_least(self, major: int, minor: int = 0) -> bool:
+        """True when this model's version is ``major.minor`` or newer."""
+        return (self.major, self.minor) >= (major, minor)
+
     @property
     def is_always_on_thinking_family(self) -> bool:
-        """Fable/Mythos always think; they reject `thinking.type=disabled` outright."""
-        return self.family in {"fable", "mythos"}
+        """
+        Models whose thinking cannot be turned off.
+
+        Fable/Mythos and Opus 5.5+ reject ``thinking.type=disabled`` (and fixed budgets)
+        at every effort level; effort is the only control.
+        """
+        if self.family in {"fable", "mythos"}:
+            return True
+        return self.family == "opus" and self.at_least(5, 5)
+
+    @property
+    def rejects_forced_tool_choice(self) -> bool:
+        """
+        Models that return a 400 for ``tool_choice`` ``any`` / ``tool``.
+
+        Fable 5.1+, Mythos 5.1+, Opus 5.5+ and Sonnet 5.5+ accept only ``auto`` /
+        ``none``; schema-shaped output goes through ``output_config.format`` instead.
+        Haiku 5.5 still accepts forced tools.
+        """
+        if self.family in {"opus", "sonnet"}:
+            return self.at_least(5, 5)
+        if self.family in {"fable", "mythos"}:
+            return self.at_least(5, 1)
+        return False
 
 
 def _parse_claude_model(model_name: str) -> _ClaudeModel:
@@ -889,12 +1021,16 @@ def _anthropic_model_prefers_adaptive_thinking(model_name: str) -> bool:
 
 def _default_anthropic_effort(model_name: str) -> ReasoningEffort:
     """
-    Effort to use when the caller did not specify one.
+    Effort to use when the caller did not specify one: Anthropic's own default.
 
-    Anthropic tunes its adaptive-thinking families around a ``high`` default, so
-    Motet's generic ``medium`` would silently run them below the level the provider
-    recommends. Legacy fixed-budget models keep ``medium``.
+    Most adaptive-thinking families default to ``high``, so Motet's generic ``medium``
+    would silently run them below the level the provider recommends. Opus 5.5+ and
+    Haiku 5.5+ default to ``medium`` at the API, so Motet matches that. Legacy
+    fixed-budget models keep ``medium``.
     """
+    model = _parse_claude_model(model_name)
+    if model.family in {"opus", "haiku"} and model.at_least(5, 5):
+        return "medium"
     return "high" if _anthropic_model_prefers_adaptive_thinking(model_name) else "medium"
 
 
@@ -902,15 +1038,29 @@ def _anthropic_model_requires_explicit_thinking_disable(model_name: str) -> bool
     """
     Return True when turning thinking off requires sending ``thinking.type=disabled``.
 
-    Claude Opus 5 / Sonnet 5 think by default, so omitting the field leaves thinking
-    on and makes Motet's toggle a no-op. Fable/Mythos are excluded because they reject
-    ``disabled`` entirely ("Thinking defaults to adaptive mode when not specified").
-    Pre-5 opus/sonnet treat an omitted ``thinking`` field as off.
+    Claude Opus 5, Sonnet 5+ and Haiku 5+ think by default, so omitting the field
+    leaves thinking on and makes Motet's toggle a no-op. Fable/Mythos and Opus 5.5+
+    are excluded because they reject any thinking-off shape. Pre-5 models treat an
+    omitted ``thinking`` field as off.
     """
     model = _parse_claude_model(model_name)
     if model.is_always_on_thinking_family:
         return False
-    return model.family in {"opus", "sonnet"} and model.major >= 5
+    return model.family in {"opus", "sonnet", "haiku"} and model.major >= 5
+
+
+def _anthropic_thinking_off_config(model_name: str) -> Dict[str, Any]:
+    """
+    The ``thinking`` object that turns thinking off for a think-by-default model.
+
+    Sonnet 5.5+ rejects ``disabled`` with a 400; its lowest setting is
+    ``{"type": "between_tools"}`` (no other field allowed alongside it). Every other
+    think-by-default model takes ``{"type": "disabled"}``.
+    """
+    model = _parse_claude_model(model_name)
+    if model.family == "sonnet" and model.at_least(5, 5):
+        return {"type": "between_tools"}
+    return {"type": "disabled"}
 
 
 def _anthropic_effort_ceiling_when_thinking_disabled(model_name: str) -> Optional[Iterable[str]]:
@@ -918,12 +1068,14 @@ def _anthropic_effort_ceiling_when_thinking_disabled(model_name: str) -> Optiona
     Supported effort rungs alongside ``thinking.type=disabled``, or None when unrestricted.
 
     Opus 5 returns a 400 ("output_config.effort 'max' is not supported when thinking is
-    disabled on this model") above ``high``. The restriction is Opus-specific: Sonnet 5
-    accepts disabled at ``max``, so clamping it there would needlessly lower the caller's
-    requested effort.
+    disabled on this model") above ``high``; so do Haiku 5.5 with ``disabled`` and
+    Sonnet 5.5 with ``between_tools``. Sonnet 5 accepts disabled at ``max``, so
+    clamping it there would needlessly lower the caller's requested effort.
     """
     model = _parse_claude_model(model_name)
-    if model.family == "opus" and model.major >= 5:
+    if model.family in {"opus", "haiku"} and model.major >= 5:
+        return ("low", "medium", "high")
+    if model.family == "sonnet" and model.at_least(5, 5):
         return ("low", "medium", "high")
     return None
 
@@ -932,13 +1084,43 @@ def _anthropic_model_supports_temperature(model_name: str) -> bool:
     """
     Return False for Anthropic models that have deprecated the ``temperature`` parameter.
 
-    The adaptive-thinking Claude families (opus/sonnet 4.6+, mythos) reject any
-    request containing ``temperature`` with a 400
+    The adaptive-thinking Claude families (opus/sonnet 4.6+, haiku 5+, fable, mythos)
+    reject any request containing ``temperature`` with a 400
     ("`temperature` is deprecated for this model.") — even when thinking is
     disabled — so it must be omitted from the request entirely. Older models
     still accept it.
     """
     return not _anthropic_model_prefers_adaptive_thinking(model_name)
+
+
+def _anthropic_sampling_body(
+    *,
+    model_name: str,
+    settings: Dict[str, Any],
+    thinking_enabled: bool,
+) -> Dict[str, Any]:
+    """
+    Return the sampling fields to send as ``extra_body`` (empty when none apply).
+
+    This is the one place the adapter decides sampling. ``temperature`` goes only to
+    models that accept it and only with thinking off (thinking requires the API
+    default). The ``anthropic`` 1.x SDK dropped ``temperature`` / ``top_p`` / ``top_k``
+    from the typed ``messages.create`` / ``.stream`` signatures (passing one is a
+    ``TypeError``) while the API still honours them on the older models, so they
+    travel in ``extra_body``, which the SDK merges into the request JSON as-is.
+    """
+    requested = settings.get("temperature")
+    if thinking_enabled or not _anthropic_model_supports_temperature(model_name):
+        if requested is not None:
+            logger.debug(
+                "anthropic_temperature_dropped",
+                model=model_name,
+                requested_temperature=requested,
+                reason="thinking_enabled" if thinking_enabled else "model_rejects_temperature",
+            )
+        return {}
+    # temperature=0.0 is a valid setting; do not treat falsy as "unset".
+    return {"temperature": float(0.2 if requested is None else requested)}
 
 
 def _apply_anthropic_thinking_params(
@@ -953,14 +1135,27 @@ def _apply_anthropic_thinking_params(
     Supports both Anthropic APIs:
     - Fixed budget: `thinking={"type": "enabled", "budget_tokens": ...}`
     - Adaptive: `thinking={"type": "adaptive"}` plus `output_config={"effort": ...}`
-    - Thinking-on-by-default (Opus/Sonnet 5+): when Motet disables thinking, send
-      ``thinking={"type": "disabled"}``, clamping effort to ``high`` for families that
-      reject higher levels alongside disabled thinking (Opus 5+).
+    - Thinking-on-by-default (Opus 5, Sonnet 5+, Haiku 5+): when Motet disables
+      thinking, send the model's thinking-off shape (``disabled``, or ``between_tools``
+      on Sonnet 5.5+), clamping effort to ``high`` where higher levels are rejected
+      alongside it.
+    - Always-on (Fable, Mythos, Opus 5.5+): no thinking-off shape exists, so
+      ``thinking`` is omitted; an explicit ``reasoning_effort`` is still sent.
+
+    ``output_config`` is merged, never replaced, so a structured-output ``format``
+    set earlier survives.
 
     Returns True when thinking was enabled.
     """
     if not bool(settings.get("enable_thinking", False)):
-        if _anthropic_model_requires_explicit_thinking_disable(model_name):
+        model = _parse_claude_model(model_name)
+        if model.is_always_on_thinking_family:
+            if settings.get("reasoning_effort") is not None:
+                effort = _normalise_anthropic_effort(
+                    settings.get("reasoning_effort"), default=_default_anthropic_effort(model_name)
+                )
+                params.setdefault("output_config", {})["effort"] = effort
+        elif _anthropic_model_requires_explicit_thinking_disable(model_name):
             default_effort = _default_anthropic_effort(model_name)
             requested = _normalise_anthropic_effort(settings.get("reasoning_effort"), default=default_effort)
             effort = _normalise_anthropic_effort(
@@ -968,15 +1163,15 @@ def _apply_anthropic_thinking_params(
                 default=default_effort,
                 supported=_anthropic_effort_ceiling_when_thinking_disabled(model_name),
             )
-            params["thinking"] = {"type": "disabled"}
-            params["output_config"] = {"effort": effort}
-            params.pop("temperature", None)
+            params["thinking"] = _anthropic_thinking_off_config(model_name)
+            params.setdefault("output_config", {})["effort"] = effort
             logger.info(
                 "anthropic_thinking_explicitly_disabled",
                 model=model_name,
+                thinking_type=params["thinking"]["type"],
                 output_effort=effort,
                 effort_clamped_from=requested if effort != requested else None,
-                note="Model defaults thinking on; Motet enable_thinking=False requires explicit disabled.",
+                note="Model defaults thinking on; Motet enable_thinking=False requires an explicit thinking-off shape.",
             )
         return False
 
@@ -993,11 +1188,9 @@ def _apply_anthropic_thinking_params(
             "type": "adaptive",
             "display": _normalise_anthropic_thinking_display(settings.get("anthropic_thinking_display")),
         }
-        params["output_config"] = {
-            "effort": _normalise_anthropic_effort(
-                settings.get("reasoning_effort"), default=_default_anthropic_effort(model_name)
-            )
-        }
+        params.setdefault("output_config", {})["effort"] = _normalise_anthropic_effort(
+            settings.get("reasoning_effort"), default=_default_anthropic_effort(model_name)
+        )
     else:
         thinking_budget = settings.get("thinking_budget_tokens")
         params["thinking"] = {
@@ -1005,8 +1198,6 @@ def _apply_anthropic_thinking_params(
             "budget_tokens": thinking_budget if isinstance(thinking_budget, int) and thinking_budget > 0 else 10000,
         }
 
-    # Anthropic thinking modes do not accept arbitrary temperature controls.
-    params.pop("temperature", None)
     return True
 
 
@@ -1060,7 +1251,6 @@ def _log_anthropic_thinking_request(
         thinking_budget_tokens=thinking.get("budget_tokens"),
         output_effort=output_config.get("effort"),
         beta_features=list(beta_features),
-        temperature_present="temperature" in params,
     )
 
 
@@ -1129,7 +1319,8 @@ class AnthropicMessagesAdapter:
             supports_tool_call_id=True,  # tool_use.id exists
             supports_vision=CAP_VISION in caps,
             supports_json_mode=CAP_JSON_MODE in caps,
-            # ADR-0114: emulated via forced tool-use (tool_choice) over the schema.
+            # ADR-0114: output_config.format on models that reject forced tool_choice,
+            # forced tool-use over the schema elsewhere.
             supports_json_schema_strict=CAP_JSON_MODE in caps,
             supports_stateful_sessions=False,
             supports_builtin_tools=bool(getattr(spec, "supported_builtin_tools", None)),
@@ -1145,9 +1336,7 @@ class AnthropicMessagesAdapter:
         build provider params/beta headers, and construct the SDK client.
         """
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for Anthropic messages adapter")
+        model_name = require_model_name(request, adapter="Anthropic messages")
 
         api_key = (self.credentials or {}).get("anthropic_api_key") or (self.credentials or {}).get("api_key")
         if not api_key:
@@ -1179,18 +1368,25 @@ class AnthropicMessagesAdapter:
         )
         builtin_tool_names = _get_builtin_tool_names(request)
 
-        # ADR-0114: structured output is emulated by forcing a single schema tool.
-        # It cannot be combined with caller tools or extended thinking, so degrade
-        # (unconstrained) in those cases rather than send a contradictory request.
-        structured_tool = _structured_output_tool(request)
+        # ADR-0114: structured output. Models that reject forced tool_choice use the
+        # native ``output_config.format`` (compatible with thinking); the rest force a
+        # single schema tool, which cannot be combined with extended thinking. Caller
+        # tools degrade both paths (unconstrained) rather than send a contradictory request.
         wants_thinking = bool(settings.get("enable_thinking", False))
+        native_structured = _parse_claude_model(str(model_name)).rejects_forced_tool_choice
+        structured_tool = None if native_structured else _structured_output_tool(request)
+        structured_format = (
+            _native_structured_output_format(request) if native_structured and not anthropic_tools else None
+        )
         apply_structured = bool(structured_tool) and not anthropic_tools and not wants_thinking
-        if structured_tool and not apply_structured:
-            logger.warning(
-                "anthropic_structured_output_degraded",
-                model=model_name,
-                reason="tools_present" if anthropic_tools else "thinking_enabled",
-            )
+        contract = request.output_contract
+        if contract and contract.format == "json" and contract.json_schema:
+            if not apply_structured and structured_format is None:
+                logger.warning(
+                    "anthropic_structured_output_degraded",
+                    model=model_name,
+                    reason="tools_present" if anthropic_tools else "thinking_enabled",
+                )
 
         from ...output_limits import resolve_max_output_tokens
 
@@ -1208,10 +1404,6 @@ class AnthropicMessagesAdapter:
                 f"or register ModelSpec.max_output_tokens for {self.provider}/{model_name}"
             )
 
-        # IMPORTANT: temperature=0.0 is a valid setting; do not treat falsy as "unset".
-        temperature_raw = settings.get("temperature", 0.2)
-        temperature = float(0.2 if temperature_raw is None else temperature_raw)
-
         # Build extra headers for beta features
         beta_features: List[str] = []
         if enable_prompt_caching:
@@ -1221,21 +1413,12 @@ class AnthropicMessagesAdapter:
         if beta_features:
             extra_headers = {"anthropic-beta": ",".join(beta_features)}
 
-        client = build_async_anthropic(api_key=api_key, default_headers=extra_headers)
+        client = build_async_anthropic(api_key=api_key, default_headers=extra_headers, base_url=(self.credentials or {}).get("base_url"))
         params: Dict[str, Any] = {
             "model": model_name,
             "max_tokens": max_tokens,
             "messages": msgs,
         }
-        if _anthropic_model_supports_temperature(str(model_name)):
-            params["temperature"] = temperature
-        elif settings.get("temperature") is not None:
-            logger.debug(
-                "anthropic_temperature_dropped_deprecated",
-                model=model_name,
-                requested_temperature=settings.get("temperature"),
-                note="This model family rejects `temperature` with a 400; omitting it.",
-            )
         if system:
             params["system"] = system
         if anthropic_tools:
@@ -1244,11 +1427,27 @@ class AnthropicMessagesAdapter:
             params["tools"] = [structured_tool]
             params["tool_choice"] = {"type": "tool", "name": _STRUCTURED_TOOL_NAME}
             logger.info("anthropic_structured_output_constrained", model=model_name, operation=operation)
+        elif structured_format is not None:
+            params["output_config"] = {"format": structured_format}
+            logger.info(
+                "anthropic_structured_output_constrained",
+                model=model_name,
+                operation=operation,
+                mode="output_config.format",
+            )
 
         # Extended/adaptive thinking support. Enable via model_settings.enable_thinking = True.
         enable_thinking = _apply_anthropic_thinking_params(params=params, settings=settings, model_name=str(model_name))
+        sampling_body = _anthropic_sampling_body(
+            model_name=str(model_name), settings=settings, thinking_enabled=enable_thinking
+        )
+        if sampling_body:
+            params["extra_body"] = sampling_body
         if enable_thinking:
-            beta_features.append("interleaved-thinking-2025-05-14")
+            # Adaptive thinking interleaves on its own; the beta only applies to the
+            # fixed-budget shape (pre-4.6 models).
+            if (params.get("thinking") or {}).get("type") == "enabled":
+                beta_features.append(_ANTHROPIC_INTERLEAVED_THINKING_BETA)
             _log_anthropic_thinking_request(
                 operation=operation,
                 model_name=str(model_name),
@@ -1265,7 +1464,7 @@ class AnthropicMessagesAdapter:
 
         if beta_features:
             extra_headers = {"anthropic-beta": ",".join(beta_features)}
-            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers)
+            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers, base_url=(self.credentials or {}).get("base_url"))
 
         return _PreparedCall(
             client=client,
@@ -1284,16 +1483,28 @@ class AnthropicMessagesAdapter:
         enable_thinking = prepared.enable_thinking
         apply_structured = prepared.apply_structured
 
-        if prepared.use_beta_messages:
-            create_kwargs: Dict[str, Any] = dict(prepared.params)
-            if prepared.beta_features:
-                create_kwargs["betas"] = prepared.beta_features
-            result = await_sdk(prepared.client.beta.messages.create(**create_kwargs))
-        else:
-            result = await_sdk(prepared.client.messages.create(**prepared.params))
+        start = time.perf_counter()
+        try:
+            if prepared.use_beta_messages:
+                create_kwargs: Dict[str, Any] = dict(prepared.params)
+                if prepared.beta_features:
+                    create_kwargs["betas"] = prepared.beta_features
+                result = await_sdk(prepared.client.beta.messages.create(**create_kwargs))
+            else:
+                result = await_sdk(prepared.client.messages.create(**prepared.params))
+        except Exception as exc:
+            increment_model_errors(self.provider, model_name, type(exc).__name__)
+            mapped = provider_error_from(exc, self.provider)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        observe_model_latency(self.provider, model_name, time.perf_counter() - start)
         raw = _as_dict(result)
 
         output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw)
+        if raw.get("stop_reason") == "refusal":
+            # A declined turn's tool_use blocks are partial; never hand them to execution.
+            tool_calls = []
         if enable_thinking:
             logger.debug(
                 "anthropic_thinking_response_metadata",
@@ -1316,13 +1527,19 @@ class AnthropicMessagesAdapter:
 
         # ADR-0114: unwrap the forced structured-output tool call into plain JSON text
         # so downstream consumers see a normal (schema-conformant) text response.
+        refusal_details = _log_anthropic_refusal(raw, model_name=model_name, operation="complete")
+        if refusal_details:
+            raw_metadata["stop_details"] = refusal_details
+
         if apply_structured:
             structured_text = _extract_forced_tool_json(tool_calls)
             structured_items: List[Any] = [TextPart(text=structured_text)] if structured_text else []
             return LLMResponse(
                 output_text=structured_text or None,
                 output_items=structured_items,
-                stop_reason=StopReason.NATURAL_STOP,
+                stop_reason=(
+                    StopReason.SAFETY_FILTER if raw.get("stop_reason") == "refusal" else StopReason.NATURAL_STOP
+                ),
                 usage=usage,
                 raw_provider_metadata=raw_metadata,
             )
@@ -1356,11 +1573,12 @@ class AnthropicMessagesAdapter:
         enable_thinking = prepared.enable_thinking
         apply_structured = prepared.apply_structured
         builtin_tool_names = prepared.builtin_tool_names
+        start = time.perf_counter()
 
-        # Best-effort streaming:
-        # - emit thinking deltas when extended thinking is enabled
-        # - emit text deltas via text_stream when available
-        # - emit tool calls on completion by parsing the final message
+        # Best-effort streaming, from the SDK's events:
+        # - text deltas, and thinking deltas when extended thinking is enabled
+        # - each local tool call's progress while the model writes it
+        # - completed tool calls by parsing the final message
         try:
             stream_kwargs: Dict[str, Any] = dict(params)
             if prepared.use_beta_messages:
@@ -1401,21 +1619,32 @@ class AnthropicMessagesAdapter:
                     usage = _parse_usage(raw_final)
                     if usage is not None:
                         yield UsageEvent(usage=usage)
-                    yield StopEvent(reason=StopReason.NATURAL_STOP)
+                    _log_anthropic_refusal(raw_final, model_name=prepared.model_name, operation="stream")
+                    observe_model_latency(self.provider, prepared.model_name, time.perf_counter() - start)
+                    yield StopEvent(
+                        reason=(
+                            StopReason.SAFETY_FILTER
+                            if raw_final.get("stop_reason") == "refusal"
+                            else StopReason.NATURAL_STOP
+                        )
+                    )
                     return
 
                 # Track if we're in a thinking block for streaming
                 thinking_accumulated: List[str] = []
 
-                # Use event-based iteration for thinking support
-                if enable_thinking:
-                    for event in iter_sdk_stream(stream):
-                        event_dict = _as_dict(event)
-                        event_type = event_dict.get("type")
-                        block = event_dict.get("content_block", {})
-                        delta = event_dict.get("delta", {})
-                        block_type = _anthropic_content_type(block)
-                        delta_type = _anthropic_content_type(delta)
+                # One pass over the stream's events: text, thinking (when enabled) and
+                # the progress of each local tool call while the model writes it.
+                # Server tools (``server_tool_use``) run at Anthropic and are not tracked.
+                tool_call_by_index: Dict[Any, str] = {}
+                for event in iter_sdk_stream(stream):
+                    event_dict = _as_dict(event)
+                    event_type = event_dict.get("type")
+                    block = event_dict.get("content_block", {})
+                    delta = event_dict.get("delta", {})
+                    block_type = _anthropic_content_type(block)
+                    delta_type = _anthropic_content_type(delta)
+                    if enable_thinking:
                         logger.debug(
                             "anthropic_stream_event_metadata",
                             event_type=event_type,
@@ -1425,40 +1654,55 @@ class AnthropicMessagesAdapter:
                             text_delta_len=_anthropic_text_len(delta, "text"),
                         )
 
-                        if event_type == "content_block_start":
-                            if isinstance(block, dict) and block.get("type") == "thinking":
-                                logger.debug("anthropic_thinking_block_started", block_type=block_type)
-                        elif event_type == "content_block_delta":
-                            if isinstance(delta, dict):
-                                if delta_type == "thinking_delta":
-                                    thinking_text = delta.get("thinking", "")
-                                    if thinking_text:
-                                        thinking_accumulated.append(thinking_text)
-                                        logger.debug(
-                                            "anthropic_thinking_delta_received",
-                                            delta_len=len(thinking_text),
-                                            accumulated_len=sum(len(chunk) for chunk in thinking_accumulated),
-                                        )
-                                        yield ThinkingEvent(text=thinking_text, is_complete=False)
-                                elif delta_type == "text_delta":
-                                    text = delta.get("text", "")
-                                    if text:
-                                        yield TextDeltaEvent(text=text)
-                        elif event_type == "content_block_stop":
-                            # Thinking block complete - emit final event if we had thinking
-                            if thinking_accumulated:
-                                logger.debug(
-                                    "anthropic_thinking_block_completed",
-                                    accumulated_len=sum(len(chunk) for chunk in thinking_accumulated),
-                                )
-                                yield ThinkingEvent(text="", is_complete=True)
-                else:
-                    # Standard text streaming without thinking
-                    text_stream = getattr(stream, "text_stream", None)
-                    if text_stream is not None:
-                        for chunk in iter_sdk_stream(text_stream):
-                            if chunk:
-                                yield TextDeltaEvent(text=str(chunk))
+                    if event_type == "content_block_start":
+                        if block_type == "thinking":
+                            logger.debug("anthropic_thinking_block_started", block_type=block_type)
+                        elif block_type == "tool_use" and isinstance(block, dict) and block.get("id"):
+                            call_id = str(block["id"])
+                            tool_call_by_index[event_dict.get("index")] = call_id
+                            raw_name = str(block.get("name") or "")
+                            yield ToolCallDeltaEvent(
+                                call_id=call_id,
+                                tool_name=(
+                                    inbound_tool_call_request(
+                                        call_id=call_id, tool_name=raw_name, arguments_json="{}"
+                                    ).tool_name
+                                    if raw_name
+                                    else None
+                                ),
+                                arguments_delta=None,
+                            )
+                    elif event_type == "content_block_delta":
+                        if isinstance(delta, dict):
+                            if delta_type == "thinking_delta":
+                                thinking_text = delta.get("thinking", "")
+                                if thinking_text:
+                                    thinking_accumulated.append(thinking_text)
+                                    logger.debug(
+                                        "anthropic_thinking_delta_received",
+                                        delta_len=len(thinking_text),
+                                        accumulated_len=sum(len(chunk) for chunk in thinking_accumulated),
+                                    )
+                                    yield ThinkingEvent(text=thinking_text, is_complete=False)
+                            elif delta_type == "text_delta":
+                                text = delta.get("text", "")
+                                if text:
+                                    yield TextDeltaEvent(text=text)
+                            elif delta_type == "input_json_delta":
+                                fragment_call_id = tool_call_by_index.get(event_dict.get("index"))
+                                partial = delta.get("partial_json", "")
+                                if fragment_call_id and partial:
+                                    yield ToolCallDeltaEvent(
+                                        call_id=fragment_call_id, tool_name=None, arguments_delta=str(partial)
+                                    )
+                    elif event_type == "content_block_stop":
+                        # Thinking block complete - emit final event if we had thinking
+                        if thinking_accumulated:
+                            logger.debug(
+                                "anthropic_thinking_block_completed",
+                                accumulated_len=sum(len(chunk) for chunk in thinking_accumulated),
+                            )
+                            yield ThinkingEvent(text="", is_complete=True)
 
                 final_msg = None
                 getter = getattr(stream, "get_final_message", None)
@@ -1467,6 +1711,9 @@ class AnthropicMessagesAdapter:
 
                 raw_final = _as_dict(final_msg) if final_msg is not None else {}
                 output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw_final)
+                if raw_final.get("stop_reason") == "refusal":
+                    # A declined turn's tool_use blocks are partial; never hand them to execution.
+                    tool_calls = []
                 if enable_thinking:
                     logger.debug(
                         "anthropic_stream_final_message_metadata",
@@ -1517,11 +1764,15 @@ class AnthropicMessagesAdapter:
                     yield UsageEvent(usage=usage)
 
                 # Only consider local tool_use blocks for stop_reason (not server_tool_use)
+                _log_anthropic_refusal(raw_final, model_name=prepared.model_name, operation="stream")
                 stop_reason = _stop_reason_to_canonical(raw_final.get("stop_reason"), has_tool_calls=bool(tool_calls))
+                # The whole call, first byte to final message, as the other adapters time a stream.
+                observe_model_latency(self.provider, prepared.model_name, time.perf_counter() - start)
                 yield StopEvent(reason=stop_reason)
         except Exception as exc:
             logger.error("anthropic_stream_failed", error=str(exc), error_type=type(exc).__name__, exc_info=True)
-            yield ErrorEvent(error_type=type(exc).__name__, message=str(exc))
+            increment_model_errors(self.provider, prepared.model_name, type(exc).__name__)
+            yield provider_error_event(exc, self.provider)
             yield StopEvent(reason=StopReason.ERROR)
 
 

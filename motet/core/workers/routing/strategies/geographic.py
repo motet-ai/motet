@@ -1,25 +1,29 @@
 """
-Motet - Geographic
+Motet - Geographic Routing Strategy
 
 Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-01
 
 Description:
-    Routing geographic for the Motet distributed framework.
+    The geographic_proximity routing strategy. The WorkerRouter selects it
+    when the routing context names a preferred_region; it picks the least
+    loaded worker in that region and falls back to the least loaded worker
+    overall.
 
 Dependencies:
-    - typing: Type hints and annotations
-    - Base interfaces and implementations
+    - strategies.base: RoutingStrategy and RoutingContext
 
 Usage:
-    from motet.core.workers.routing.strategies.geographic import Geographic
+    from motet.core.workers.routing.strategies.geographic import GeographicProximityStrategy
+
+    worker = GeographicProximityStrategy().select_worker(workers, context)
 
 Notes:
-    - Provides core functionality
-    - Integrates with distributed architecture
+    - Registered in STRATEGY_REGISTRY as geographic_proximity.
+    - Matches on the worker's region field.
 """
 
 
@@ -53,51 +57,3 @@ class GeographicProximityStrategy(RoutingStrategy):
     
     def get_strategy_name(self) -> str:
         return "Geographic Proximity"
-
-
-class DataLocalityStrategy(RoutingStrategy):
-    """Route based on data locality requirements"""
-    
-    def select_worker(self, workers: List[Dict[str, Any]], context: RoutingContext) -> Optional[Dict[str, Any]]:
-        if not workers:
-            return None
-        
-        # Simple implementation - prefer workers with data locality indicators
-        local_workers = [w for w in workers if w.get('has_local_data', False)]
-        
-        if local_workers:
-            selected = min(local_workers, key=lambda w: w.get('current_load', 1.0))
-            selected = selected.copy()
-            selected['selection_reason'] = "Data locality optimization"
-            return selected
-        
-        return min(workers, key=lambda w: w.get('current_load', 1.0))
-    
-    def get_strategy_name(self) -> str:
-        return "Data Locality"
-
-
-class RegionalStrategy(RoutingStrategy):
-    """Route within specific regions with failover"""
-    
-    def __init__(self, region_priority: Optional[List[str]] = None):
-        self.region_priority = region_priority or []
-    
-    def select_worker(self, workers: List[Dict[str, Any]], context: RoutingContext) -> Optional[Dict[str, Any]]:
-        if not workers:
-            return None
-        
-        # Try regions in priority order
-        for region in self.region_priority:
-            regional_workers = [w for w in workers if w.get('region') == region]
-            if regional_workers:
-                selected = min(regional_workers, key=lambda w: w.get('current_load', 1.0))
-                selected = selected.copy()
-                selected['selection_reason'] = f"Regional priority: {region}"
-                return selected
-        
-        # No priority regions available, use any worker
-        return min(workers, key=lambda w: w.get('current_load', 1.0))
-    
-    def get_strategy_name(self) -> str:
-        return "Regional"

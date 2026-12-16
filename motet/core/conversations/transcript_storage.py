@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-15
 
 Description:
     Persist one turn's canonical transcript to conversation-scoped memory.
@@ -13,8 +13,24 @@ Description:
     Single place for: recall this agent's tool invocations, build transcript
     items, serialize, store. ``tool_summaries`` is always written (empty when
     this agent ran no tools) so conversation GET does not invent rail steps.
-    Optional ``media`` is display-only artifact-backed image parts for chat
-    reload (same list the live ``end`` event already carries).
+    ``thinking_ms`` (how long the agent thought) is stored beside
+    ``thinking_text`` and only with it. ``model_calls`` is the turn's model
+    calls as their activity rows read (``coerce_model_calls``), so a reload
+    shows the steps the live rail did. Optional ``media`` is display-only
+    artifact-backed image parts for chat
+    reload (same list the live ``end`` event already carries), ``history_sent``
+    (how much of the conversation the turn's model was sent, the ``end``
+    event's record) is stored beside ``cost_usd``, and the
+    turn's ``citations`` (file places and links) are built from its tool summaries and reply
+    the way the ``end`` event's are and stored beside it. The display
+    rows are the one place a failed tool summary (status ``error`` or
+    ``failed``) gets its preview: the fixed ``tool_failed_message``, on write
+    and on read, never the error text. A failed row keeps its ``code``
+    (``tool_failed``, ``timeout`` ...), the same code the stream frame had.
+
+    A row stores the turn's user message, tool items and assistant reply.
+    System messages are never stored: the agent prompt, skill catalog and
+    memory context are rebuilt each turn.
 
     Turn ordering is deterministic via a per-conversation monotonic ``sequence``
     reserved at turn start and passed into finalize_turn. Storage writes a single
@@ -22,12 +38,14 @@ Description:
     ``conversation_id`` overrides ``motet.conversation_id`` so a spawn child
     turn can be written on its isolated conversation. Optional ``spawn_children``
     is display-only card-pointer metadata on the parent row when the caller
-    passes it. While ``motet.replaying``, the writer re-issues ``memory.store``
+    passes it. While ``motet.replaying``, the writer re-issues ``memory.store_row``
     so a resumable journal hydrates and skips sequence allocation and the
     commit lock.
 
 Dependencies:
     - motet.core.types: MemoryScopeType
+    - motet.core.tools.citations: turn_citations (the row's citations)
+    - motet.core.conversations.history_sent: coerce_history_sent (the row's history-sent record)
     - motet.core.tools.transcript_service: parse_and_dedupe_tool_invocation_memories
     - motet.core.conversations.transcript_codec: build_transcript_items_for_turn, serialize_transcript_items
 
@@ -42,19 +60,27 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import structlog
+from pydantic import ValidationError
+
+from motet.core.conversations.history_sent import coerce_history_sent
+from motet.core.tools.citations import turn_citations
+from motet.core.utils.redis_decode import decode_bytes
 
 from ..types import MemoryScopeType, Message
 
 logger = structlog.get_logger(__name__)
 
-_TRANSCRIPT_SEQ_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+# How long a command's claim on a sequence and a turn's commit stamp are kept (re-entry and replay windows).
+_TRANSCRIPT_CLAIM_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 
 
-_TOOL_SUMMARY_PREVIEW_MAX = 160
+TOOL_SUMMARY_PREVIEW_MAX = 160
+# How much of what a command printed a tool summary keeps (its end), so a reload shows it under its step.
+TOOL_SUMMARY_OUTPUT_MAX = 16 << 10
 _AGENT_TAG_PREFIX = "agent:"
 
 
@@ -62,6 +88,48 @@ def _display_thinking_text(value: Any) -> Optional[str]:
     """Non-empty reasoning string for row metadata, or None."""
     text = str(value or "").strip()
     return text or None
+
+
+def coerce_thinking_ms(value: Any) -> Optional[int]:
+    """How long an agent thought, in whole milliseconds, or None when not recorded."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return int(round(value))
+
+
+def display_thinking_fields(thinking_text: Any, thinking_ms: Any = None) -> Dict[str, Any]:
+    """``thinking_text`` and, only beside it, ``thinking_ms``; empty when there is no thinking."""
+    text = _display_thinking_text(thinking_text)
+    if not text:
+        return {}
+    fields: Dict[str, Any] = {"thinking_text": text}
+    duration = coerce_thinking_ms(thinking_ms)
+    if duration is not None:
+        fields["thinking_ms"] = duration
+    return fields
+
+
+def coerce_model_calls(value: Any) -> List[Dict[str, Any]]:
+    """A turn's model calls as their activity rows read (label, status, and when known step, duration_ms, model)."""
+    if not isinstance(value, list):
+        return []
+    rows: List[Dict[str, Any]] = []
+    for raw in value:
+        if not isinstance(raw, dict) or not str(raw.get("label") or "").strip():
+            continue
+        row: Dict[str, Any] = {
+            "label": str(raw["label"]).strip(),
+            "status": "failed" if raw.get("status") == "failed" else "done",
+        }
+        for key in ("step", "duration_ms"):
+            number = raw.get(key)
+            if isinstance(number, (int, float)) and not isinstance(number, bool) and number >= 0:
+                row[key] = int(number)
+        model = str(raw.get("model") or "").strip()
+        if model:
+            row["model"] = model
+        rows.append(row)
+    return rows
 
 
 def coerce_cost_usd(value: Any) -> Optional[float]:
@@ -145,9 +213,10 @@ def _display_spawn_children(value: Any) -> Optional[List[Dict[str, Any]]]:
         cost = coerce_cost_usd(raw.get("cost_usd"))
         if cost is not None:
             row["cost_usd"] = cost
-        thinking = _display_thinking_text(raw.get("thinking_text"))
-        if thinking:
-            row["thinking_text"] = thinking
+        row.update(display_thinking_fields(raw.get("thinking_text"), raw.get("thinking_ms")))
+        model_calls = coerce_model_calls(raw.get("model_calls"))
+        if model_calls:
+            row["model_calls"] = model_calls
         summaries = _display_tool_summaries(raw.get("tool_summaries"))
         if summaries:
             row["tool_summaries"] = summaries
@@ -183,8 +252,70 @@ def _display_media(value: Any) -> Optional[List[Dict[str, Any]]]:
     return out or None
 
 
+_CITATION_TEXT_FIELDS = ("citation_id", "kind", "artifact_id", "file", "title", "url", "record_id", "source", "section",
+                         "snippet", "label", "tool_name", "api_path")
+
+
+def _display_citations(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """The turn's file and link citations for conversation reload (``motet.core.tools.citations``), or None."""
+    if not isinstance(value, list) or not value:
+        return None
+    out: List[Dict[str, Any]] = []
+    for raw in value:
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("kind") == "link":
+            if not str(raw.get("title") or "").strip() or not (raw.get("url") or raw.get("record_id")):
+                continue
+        elif raw.get("kind") != "file" or not str(raw.get("artifact_id") or "").strip():
+            continue
+        row: Dict[str, Any] = {key: str(raw[key]) for key in _CITATION_TEXT_FIELDS
+                               if isinstance(raw.get(key), str) and raw[key].strip()}
+        page = raw.get("page")
+        if isinstance(page, int) and not isinstance(page, bool) and page > 0:
+            row["page"] = page
+        row["cited"] = raw.get("cited") is True
+        if raw.get("project_file") is True:
+            row["project_file"] = True
+        out.append(row)
+    return out or None
+
+
+def coerce_display_citations(value: Any) -> List[Dict[str, Any]]:
+    """Sanitize display citations (file and link). Empty input → []."""
+    return list(_display_citations(value) or [])
+
+
+def invocation_summaries(invocations: List[Any]) -> List[Dict[str, Any]]:
+    """Display rows (name, status, preview) from finished tool invocation records, in the order they ran."""
+    def started(inv: Any) -> Tuple[float, int]:
+        at = getattr(inv, "started_at", None)
+        return (at.timestamp() if at else 0.0, getattr(inv, "tool_call_index", None) or 0)
+
+    rows: List[Dict[str, Any]] = []
+    for inv in sorted(invocations or [], key=started):
+        name = str(getattr(inv, "tool_name", "") or "").strip()
+        status = getattr(getattr(inv, "status", None), "value", getattr(inv, "status", None))
+        if not name or not status or status == "started":
+            continue
+        row: Dict[str, Any] = {"tool_name": name, "status": str(status)}
+        preview = getattr(inv, "preview_observation", None)
+        if isinstance(preview, str) and preview.strip():
+            row["preview"] = preview
+        rows.append(row)
+    return rows
+
+
 def _display_tool_summaries(value: Any) -> Optional[List[Dict[str, Any]]]:
-    """Name/status/preview rows for conversation reload, or None."""
+    """Name/label/status/code/preview/output rows for conversation reload, or None.
+
+    A failed row's preview is always the fixed failure message and its
+    ``code`` the public error code of the recorded outcome: these rows reach
+    clients, and the error text stays in the tool invocation record.
+    """
+    from motet.core.commands.public_errors import tool_failed_message
+    from motet.core.tools.result_formatting import FAILED_TOOL_STATUSES
+
     if not isinstance(value, list) or not value:
         return None
     out: List[Dict[str, Any]] = []
@@ -194,11 +325,23 @@ def _display_tool_summaries(value: Any) -> Optional[List[Dict[str, Any]]]:
         name = str(raw.get("tool_name") or "").strip()
         if not name:
             continue
-        status = str(raw.get("status") or "success").strip() or "success"
+        status = str(raw.get("status") or "").strip()
+        if not status:
+            continue
         row: Dict[str, Any] = {"tool_name": name, "status": status}
-        preview = raw.get("preview")
+        label = raw.get("label")
+        if isinstance(label, str) and label.strip():
+            row["label"] = label.strip()
+        failed = status in FAILED_TOOL_STATUSES
+        code = raw.get("code")
+        if failed and isinstance(code, str) and code.strip():
+            row["code"] = code.strip()
+        preview = tool_failed_message(name) if failed else raw.get("preview")
         if isinstance(preview, str) and preview.strip():
-            row["preview"] = preview.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
+            row["preview"] = preview.strip()[:TOOL_SUMMARY_PREVIEW_MAX]
+        output = raw.get("output")
+        if not failed and isinstance(output, str) and output:
+            row["output"] = output[-TOOL_SUMMARY_OUTPUT_MAX:]
         step = _summary_step(raw.get("step"))
         if step is not None:
             row["step"] = step
@@ -237,10 +380,9 @@ _TRANSCRIPT_COMMIT_LOCK_SECONDS = 30
 
 
 def _transcript_redis_key(logical_key: str, tenant_id: Optional[str]) -> str:
-    from ..distributed.tenant_keys import tenant_key
+    from ..distributed.tenant_keys import tenant_or_platform_key
 
-    tid = (tenant_id or "").strip()
-    return tenant_key(tid, logical_key) if tid else logical_key
+    return tenant_or_platform_key(tenant_id, logical_key)
 
 
 def allocate_transcript_sequence(
@@ -250,23 +392,12 @@ def allocate_transcript_sequence(
 ) -> int:
     """Reserve the next monotonic sequence number for a conversation transcript.
 
-    Uses Redis INCR for atomicity. TTL is set on the key to prevent unbounded
-    accumulation across conversations. When tenant_id is set, the key is
-    tenant-prefixed; an unprefixed legacy counter is renamed first so sequence
-    numbers stay continuous (ADR-0095 Phase 2).
+    Uses Redis INCR for atomicity. The counter never expires, as the
+    conversation does not; after Valkey loses it, the platform's rebuild
+    sets it to the highest sequence the change log holds.
     """
-    logical = f"conversation:{conversation_id}:transcript_seq"
-    seq_key = _transcript_redis_key(logical, tenant_id)
-    if tenant_id and seq_key != logical:
-        try:
-            if not redis_client.exists(seq_key) and redis_client.exists(logical):
-                redis_client.rename(logical, seq_key)
-        except Exception:
-            pass
-    seq = int(redis_client.incr(seq_key))
-    if seq == 1:
-        redis_client.expire(seq_key, _TRANSCRIPT_SEQ_TTL_SECONDS)
-    return seq
+    seq_key = _transcript_redis_key(f"conversation:{conversation_id}:transcript_seq", tenant_id)
+    return int(redis_client.incr(seq_key))
 
 
 def allocate_transcript_sequence_once(
@@ -288,10 +419,10 @@ def allocate_transcript_sequence_once(
     owner_key = _transcript_redis_key(logical, tenant_id)
     existing = redis_client.get(owner_key)
     if existing is not None:
-        raw = existing.decode() if isinstance(existing, bytes) else existing
+        raw = decode_bytes(existing)
         return int(raw)
     seq = allocate_transcript_sequence(conversation_id, redis_client, tenant_id)
-    redis_client.set(owner_key, str(seq), ex=_TRANSCRIPT_SEQ_TTL_SECONDS)
+    redis_client.set(owner_key, str(seq), ex=_TRANSCRIPT_CLAIM_TTL_SECONDS)
     return seq
 
 
@@ -364,13 +495,18 @@ def store_turn_transcript(
     parent_agent_id: Optional[str] = None,
     transcript_sequence: Optional[int] = None,
     pending_action_carry: Optional[Dict[str, Any]] = None,
+    assistant_metadata: Optional[Dict[str, Any]] = None,
     include_tool_invocations: bool = True,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[int] = None,
+    model_calls: Optional[List[Dict[str, Any]]] = None,
     tool_summaries: Optional[List[Dict[str, Any]]] = None,
     media: Optional[List[Dict[str, Any]]] = None,
     cost_usd: Optional[float] = None,
     conversation_id: Optional[str] = None,
     spawn_children: Optional[List[Dict[str, Any]]] = None,
+    history_sent: Optional[Dict[str, Any]] = None,
+    summaries_from_invocations: bool = False,
 ) -> Dict[str, Any]:
     """
     Persist this turn as one conversation_transcript memory (impl-070).
@@ -380,7 +516,9 @@ def store_turn_transcript(
     and recall_conversation. ``conversation_id`` overrides ``motet.conversation_id``
     when writing an isolated spawn-child turn. ``spawn_children`` is stored
     as display-only card pointers when the caller passes them. ``media`` is
-    stored as display-only artifact-backed image parts for chat reload.
+    stored as display-only artifact-backed image parts for chat reload. The
+    turn's citations are built from ``tool_summaries`` and the reply
+    (``turn_citations``) and stored the same way.
 
     ADR-0121 Phase 1 writer: when the assistant response ends with a question
     (tail-question heuristic), a heuristic ``pending_action`` marker carrying
@@ -389,7 +527,12 @@ def store_turn_transcript(
     ``pending_action_carry`` (an unconsumed deferred proposal, already
     incremented and cap-checked by the reader), that marker is re-attached so
     a deferral does not silently bury the pending proposal. Only root turns
-    write markers.
+    write markers. ``assistant_metadata`` (state the next turn reads, such as
+    the active skill ids) is stored on the same assistant Message.
+    ``summaries_from_invocations`` builds the display ``tool_summaries``
+    from the turn's recorded tool calls when the caller has none (a turn
+    the person stopped has no loop result to read them from); a call that
+    only started is not among them.
 
     Returns:
         Dict with canonical_transcript_stored, conversation_stored, items_stored (1),
@@ -400,7 +543,7 @@ def store_turn_transcript(
         "conversation_stored": False,
         "items_stored": 0,
     }
-    if not getattr(motet, "memory", None) or not hasattr(motet.memory, "store"):
+    if not getattr(motet, "memory", None) or not hasattr(motet.memory, "store_row"):
         return result
     if not hasattr(motet.memory, "recall_conversation"):
         return result
@@ -409,24 +552,19 @@ def store_turn_transcript(
         from ..tools.transcript_service import parse_and_dedupe_tool_invocation_memories
         from .transcript_codec import build_transcript_items_for_turn, serialize_transcript_items
 
-        from ..memory.constants import CONVERSATION_SCOPE_TAG_PREFIX
         cid = str(conversation_id or getattr(motet, "conversation_id", None) or "").strip() or None
-        conversation_tags = [f"{CONVERSATION_SCOPE_TAG_PREFIX}{cid}"] if cid else []
         if getattr(motet, "replaying", False):
             # First slice already reserved the sequence and wrote the row.
-            # Re-issue memory.store so a resumable journal hydrates; skip
+            # Re-issue memory.store_row so a resumable journal hydrates; skip
             # INCR / commit / lock (those would diverge or skip the do()).
-            motet.memory.store(
+            motet.memory.store_row(
                 content="Canonical transcript for replay.",
                 type="conversation_transcript",
-                tags=conversation_tags,
                 metadata={
                     "schema_version": "1.0",
                     "conversation_id": cid,
                     "task_id": motet.task_id,
                 },
-                item_id=str(uuid4()),
-                working=False,
                 scope=MemoryScopeType.CONVERSATION,
             )
             result["canonical_transcript_stored"] = True
@@ -455,22 +593,10 @@ def store_turn_transcript(
                 },
             )
 
-        # Persist turn-delta messages explicitly, avoiding cross-turn counters:
-        # - first stored turn: include system message(s) + current user message
-        # - subsequent turns: include only current user message
-        has_existing_transcript = False
-        if cid:
-            prev_transcripts = motet.memory.recall_conversation(
-                conversation_id=cid,
-                types=["conversation_transcript"],
-                limit=20,
-            )
-            has_existing_transcript = any(
-                isinstance(getattr(t, "metadata", None), dict)
-                and bool((getattr(t, "metadata", {}) or {}).get("items"))
-                for t in (prev_transcripts or [])
-            )
-
+        # Persist the turn delta: the current user message only. System
+        # messages (agent prompt, skill catalog, memory context) are rebuilt
+        # every turn and never stored, so history never carries them to a
+        # client and replay never prepends a stale prompt.
         normalized_messages: List[Message] = []
         for raw_msg in messages or []:
             if isinstance(raw_msg, Message):
@@ -479,8 +605,8 @@ def store_turn_transcript(
             if isinstance(raw_msg, dict):
                 try:
                     normalized_messages.append(Message.model_validate(raw_msg))
-                except Exception:
-                    continue  # skip malformed message during normalization
+                except ValidationError as e:
+                    logger.warning("store_turn_transcript_message_invalid", conversation_id=cid, error=str(e))
 
         current_user: Message | None = None
         for msg in reversed(normalized_messages):
@@ -489,8 +615,6 @@ def store_turn_transcript(
                 break
 
         turn_messages: List[Message] = []
-        if not has_existing_transcript:
-            turn_messages.extend([m for m in normalized_messages if m.role == "system"])
         include_current_user = True
         if root_turn is not None:
             include_current_user = bool(root_turn)
@@ -531,12 +655,18 @@ def store_turn_transcript(
             assistant_response,
             agent_id=resolved_author,
             pending_action=pending_marker,
+            assistant_metadata=assistant_metadata,
         )
         transcript_payload = serialize_transcript_items(items)
-        display_thinking = _display_thinking_text(thinking_text)
+        display_thinking = display_thinking_fields(thinking_text, thinking_ms)
+        display_model_calls = coerce_model_calls(model_calls)
+        if summaries_from_invocations and not tool_summaries:
+            tool_summaries = invocation_summaries(invs)
         display_summaries = _display_tool_summaries(tool_summaries) or []
         display_media = _display_media(media)
+        display_citations = _display_citations(turn_citations(tool_summaries, assistant_response))
         display_cost = coerce_cost_usd(cost_usd)
+        display_history_sent = coerce_history_sent(history_sent)
         display_spawn_children = _display_spawn_children(spawn_children)
 
         if transcript_sequence is not None:
@@ -557,12 +687,17 @@ def store_turn_transcript(
             "items": transcript_payload,
             "tool_summaries": display_summaries,
         }
-        if display_thinking:
-            hash_body["thinking_text"] = display_thinking
+        hash_body.update(display_thinking)
+        if display_model_calls:
+            hash_body["model_calls"] = display_model_calls
         if display_media:
             hash_body["media"] = display_media
+        if display_citations:
+            hash_body["citations"] = display_citations
         if display_cost is not None:
             hash_body["cost_usd"] = display_cost
+        if display_history_sent is not None:
+            hash_body["history_sent"] = display_history_sent
         if display_spawn_children:
             hash_body["spawn_children"] = display_spawn_children
         payload_hash = hashlib.sha256(
@@ -571,8 +706,6 @@ def store_turn_transcript(
 
         if redis_client is not None and cid:
             existing_raw = redis_client.get(commit_key)
-            if not existing_raw and commit_key != commit_logical:
-                existing_raw = redis_client.get(commit_logical)
             if existing_raw:
                 existing_text = (
                     existing_raw.decode("utf-8", errors="replace")
@@ -642,23 +775,25 @@ def store_turn_transcript(
             meta_body["parent_agent_id"] = str(parent_agent_id).strip()
         if resolved_author:
             meta_body["agent_id"] = resolved_author
-        if display_thinking:
-            meta_body["thinking_text"] = display_thinking
+        meta_body.update(display_thinking)
+        if display_model_calls:
+            meta_body["model_calls"] = display_model_calls
         meta_body["tool_summaries"] = display_summaries
         if display_media:
             meta_body["media"] = display_media
+        if display_citations:
+            meta_body["citations"] = display_citations
         if display_cost is not None:
             meta_body["cost_usd"] = display_cost
+        if display_history_sent is not None:
+            meta_body["history_sent"] = display_history_sent
         if display_spawn_children:
             meta_body["spawn_children"] = display_spawn_children
         try:
-            motet.memory.store(
+            motet.memory.store_row(
                 content="Canonical transcript for replay.",
                 type="conversation_transcript",
-                tags=conversation_tags,
                 metadata=meta_body,
-                item_id=str(uuid4()),
-                working=False,
                 scope=MemoryScopeType.CONVERSATION,
             )
             result["canonical_transcript_stored"] = True
@@ -666,17 +801,20 @@ def store_turn_transcript(
             result["items_stored"] = 1
             result["sequence"] = seq
             if redis_client is not None and cid:
-                redis_client.set(commit_key, payload_hash, ex=_TRANSCRIPT_SEQ_TTL_SECONDS)
+                redis_client.set(commit_key, payload_hash, ex=_TRANSCRIPT_CLAIM_TTL_SECONDS)
         finally:
             if redis_client is not None and cid:
                 try:
                     redis_client.delete(lock_key)
-                except Exception:
-                    pass
+                except Exception as unlock_err:
+                    # The lock expires on its own; a missed delete only delays the next writer.
+                    logger.warning("store_turn_transcript_unlock_failed", conversation_id=cid,
+                                   error=str(unlock_err), error_type=type(unlock_err).__name__)
     except Exception as e:
-        # Fail-closed: transcript storage failure must never break the turn for the user.
-        # Log so failures are visible, but do not re-raise — finalize_turn continues regardless.
-        logger.warning(
+        # The reply already reached the user; its transcript row did not land. The turn must still
+        # finish, so this is not re-raised, but it is an error (the conversation is now missing a
+        # turn) and finalize_turn copies it onto the command's envelope as a warning.
+        logger.error(
             "store_turn_transcript_failed",
             conversation_id=cid if "cid" in locals() else getattr(motet, "conversation_id", None),
             task_id=getattr(motet, "task_id", None),
@@ -693,8 +831,10 @@ __all__ = [
     "coerce_cost_usd",
     "coerce_spawn_children",
     "overlay_spawn_child_pointer",
+    "coerce_display_citations",
     "coerce_display_media",
     "coerce_tool_summaries",
+    "invocation_summaries",
     "conversation_title_from_text",
     "store_turn_transcript",
     "resolve_transcript_agent_id",

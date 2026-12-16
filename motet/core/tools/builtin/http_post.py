@@ -5,24 +5,29 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-07
 
 Description:
     HTTP POST tool for the Motet distributed framework.
     Provides a sync ``run`` that awaits ``httpx.AsyncClient`` on a Taskiq
     command portal so the worker loop is not stuck on the request.
 
+    The response body is read up to ``HTTP_POST_MAX_BYTES`` (1,000,000);
+    past that the read stops. The result shows the first 5,000 characters
+    of the body and says ``truncated`` whenever that is not all of it.
+
 Dependencies:
-    - motet.core.tools.portal_http: portal-aware HTTP
+    - motet.core.tools.portal_http: portal-aware HTTP with a byte cap
+    - motet.core.security.egress: egress_destination, the domain lists and the public-address rule
     - pydantic: Data validation and model definitions
     - typing: Type hints and annotations
     - Tool registry and protocol system
 
 Usage:
-    from motet.core.tools.builtin.http_post import run_http_post
+    from motet.core.tools.builtin.http_post import run
 
-    # POST data
-    result = run_http_post({
+    # POST data (registered as core.http_post by register())
+    result = run({
         "url": "https://api.example.com/data",
         "data": {"key": "value"},
         "timeout": 30
@@ -30,6 +35,11 @@ Usage:
 
 Notes:
     - Tool ``run`` stays sync. The POST awaits on a command portal.
+    - The address passes ``egress_destination`` first (the domain lists,
+      and public addresses only unless the stack allows private ones), and
+      the request connects to the addresses that were checked; an error in
+      the check refuses the request
+    - A POST does not follow redirects
     - Integrates with tool registry and protocol system
 """
 
@@ -40,7 +50,7 @@ from typing import Any, Dict, Optional
 import httpx
 from pydantic import BaseModel, Field
 
-from ...config import Config
+from ...security.egress import egress_destination
 from ...constants import HTTP_MAX_CONNECTIONS, HTTP_MAX_KEEPALIVE_CONNECTIONS
 from ..protocol import err
 from ..registry import ToolRegistry
@@ -49,33 +59,37 @@ from ..portal_http import portal_request
 
 HTTP_LIMITS = httpx.Limits(max_connections=HTTP_MAX_CONNECTIONS, max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS)
 
+#: The most bytes read of one response body. The result shows 5,000 characters,
+#: so this bounds only the worker's memory.
+HTTP_POST_MAX_BYTES = 1_000_000
+#: Characters of the body the result shows.
+HTTP_POST_SHOWN_CHARS = 5000
+
 
 class Params(BaseModel):
-    url: str
-    data: Optional[Dict[str, Any]] = None
-    json_body: Optional[Dict[str, Any]] = None
-    timeout: float = Field(default=10, ge=0.1, le=60)
+    """The URL, the body to send, and how long to wait."""
 
-
-def _parse(ln: str, trig: str) -> Dict[str, Any]:
-    return {"url": ln[len(trig):].strip()}
+    url: str = Field(..., description="Absolute http(s) URL to POST to.")
+    data: Optional[Dict[str, Any]] = Field(
+        default=None, description="Form fields, sent as application/x-www-form-urlencoded. Omit when sending json_body."
+    )
+    json_body: Optional[Dict[str, Any]] = Field(
+        default=None, description="JSON object to send as the request body (application/json). Omit when sending data."
+    )
+    timeout: float = Field(default=10, ge=0.1, le=60, description="Seconds to wait for the response (0.1-60, default 10).")
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """HTTP POST. Awaits the Taskiq loop when a command portal is open."""
     url = params.get("url")
     data = params.get("data")
-    json_body = params.get("json") or params.get("json_body")
+    json_body = params.get("json_body")
     timeout = float(params.get("timeout", 10))
     if not url:
         return err("url is required")
-    try:
-        cfg = Config()
-        from ...security import is_host_allowed
-        if not is_host_allowed(url, cfg.http_tool_allow_domains, cfg.http_tool_deny_domains):
-            return err("domain not allowed" if cfg.http_tool_allow_domains else "domain denied")
-    except Exception:
-        pass  # fail-open: proceed if config unavailable
+    refusal, addresses = egress_destination(url, tool_name="core.http_post")
+    if refusal:
+        return err(refusal)
     headers = {"User-Agent": "imf-bot/0.1"}
     try:
         from structlog.contextvars import get_contextvars  # type: ignore
@@ -93,23 +107,35 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         limits=HTTP_LIMITS,
         data=data,
         json=json_body,
+        max_bytes=HTTP_POST_MAX_BYTES,
+        pinned_addresses=addresses or None,
     )
-    return {"status": r.status_code, "headers": r.headers, "text": r.text[:5000]}
+    text = r.text
+    out: Dict[str, Any] = {"status": r.status_code, "headers": r.headers, "text": text[:HTTP_POST_SHOWN_CHARS]}
+    if getattr(r, "truncated", False) or len(text) > HTTP_POST_SHOWN_CHARS:
+        out["truncated"] = True  # the caller does not have the whole body
+    return out
 
 
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.http_post",
-        description="POST to a URL with optional form or JSON body",
+        description=(
+            "Send an HTTP POST with a form (data) or JSON (json_body) body. A "
+            "POST can change state on the remote server (submit, create, "
+            "trigger), so use it only when the user asked for that action or "
+            "the API documents POST for a read. Do not use it to read a page; "
+            "use core.http_get or core.http_get_browser. Returns the status "
+            "code, response headers and the first 5,000 characters of the body."
+        ),
         func=run,
         tool_schema=Params,
         triggers=["http_post:"],
         priority=4,
         estimate_tokens=lambda _: 100,
-        parse_params=_parse,
         category="http",
         # and do not include in system context unless explicitly enabled
-        contextualize_observation=False,
+        presentation={"activity": "Sending a web request"},
     )
 
 

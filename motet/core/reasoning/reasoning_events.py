@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-10-29
 
 Description:
     Shared helper to emit reasoning_step events for UI display and observability.
@@ -29,7 +29,10 @@ Usage:
     )
 
 Notes:
-    - Events are published to EventBus (system-wide) and optionally to Redis stream.
+    - The task stream (when ``stream_key`` is set) gets the whole step; the
+      event bus gets its metadata only (``BUS_FIELDS``: ids, step and
+      action), since the goal, thought and observation are the person's
+      content and the bus reaches other readers.
     - ``strategy`` is the executor label. The only remaining executor is
       ``agentic_loop``. The tool name goes on ``action``.
 """
@@ -42,6 +45,9 @@ from typing import Any, Optional
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+#: The fields of a reasoning step the event bus carries: metadata, never the step's text.
+BUS_FIELDS = ("kind", "task_id", "trace_id", "source", "strategy", "step", "action")
 
 
 def emit_reasoning_event(
@@ -92,8 +98,10 @@ def emit_reasoning_event(
         if spawn_children:
             event_data["spawn_children"] = spawn_children
 
-        # Publish to EventBus for system-wide observability
-        motet.publish_event(event_data)
+        # The event bus carries the step's metadata only: its text (the goal,
+        # the thought, a tool's observation, spawned briefs) is the person's
+        # content and reaches them on their own task stream below.
+        motet.publish_event({key: event_data[key] for key in BUS_FIELDS if key in event_data})
 
         # Stream to task/trace stream for frontend display when key is provided
         if stream_key:

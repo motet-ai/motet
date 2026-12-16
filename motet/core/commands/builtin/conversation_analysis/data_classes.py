@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-09-28
 
 Description:
     Pydantic data models for conversation analysis commands.
@@ -71,14 +71,12 @@ Expertise = Literal["beginner", "intermediate", "expert"]
 
 # Full-analysis default: no LLM dimensions (ADR-0138).
 #
-# The turn gate that survives — trivial allowlist, pending-action override, RAG
-# intent heuristic — is entirely local, so the default turn pays nothing here.
-# Every LLM dimension lost its consumer: `intent.primary` / `confidence` were
-# already dead (#258), `strategy_hint` no longer routes anything, `complexity`
-# fed a pass-through that is gone, and `context` existed only to feed the
-# clarification route, which the agent loop now covers from its system brief.
+# The turn gate — trivial allowlist, pending-action override, RAG intent
+# heuristic — is entirely local, so the default turn pays nothing here. No turn
+# path consumes an LLM dimension; the agent loop covers clarification from its
+# system brief.
 #
-# All five remain available as opt-in dimensions for telemetry or a product
+# All five are available as opt-in dimensions for telemetry or a product
 # feature, via `analysis_dimensions` or a `context_inject` command.
 DEFAULT_ANALYSIS_DIMENSIONS: list[str] = []
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-12
 
 Description:
     DeepSeek V4 adapter for ``POST /responses`` at ``https://api.deepseek.com``.
@@ -36,8 +36,7 @@ Usage:
     resp = adapter.complete(LLMRequest(messages=[...], tools=[...]))
 
 Notes:
-    - Env override: DEEPSEEK_API_BASE (wired in model.py); config key
-      deepseek_api_key / MOTET_DEEPSEEK_API_KEY / DEEPSEEK_API_KEY; vault key
+    - Config key deepseek_api_key / MOTET_DEEPSEEK_API_KEY; vault key
       "deepseek".
     - Prefer ModelSpec.base_url when set via _normalize_adapter_credentials.
     - Native search and Motet function tools are sent on the same Responses

@@ -1,0 +1,128 @@
+# Artifact answers evaluation scenarios.
+#
+# Each scenario is a short conversation of real turns. `attach` uploads a
+# fresh copy of a corpus file into the scenario's conversation and attaches
+# it to that turn, the way Chat Explorer does. Files listed under
+# `library` in a run are uploaded once per cell into a separate, earlier
+# conversation (the person's earlier uploads). `expect.fact` names a fact
+# planted by corpus.py; `any` lists accepted spellings of the answer (one
+# must appear, case-insensitive); `all` lists terms that must all appear
+# (`a|b` means either). `none` lists strings that must not appear (the
+# near-miss numbers). A turn without `expect` sets up the conversation.
+# `files_needed: false` marks a turn that should not touch any file (its
+# file tokens and searches are counted as noise).
+
+library:
+  - master-services-agreement.pdf
+  - platform-operations-manual.pdf
+  - employee-handbook.docx
+  - q3-board-memo.pdf
+  - scanned-delivery-note.pdf
+  - pricing-2026.xlsx
+  - distractors
+
+scenarios:
+  - id: small_attachment
+    kind: small_file
+    turns:
+      - say: "What was revenue in the third quarter, and which office did the board approve?"
+        attach: [q3-board-memo.pdf]
+        expect: {fact: memo_q3_revenue, all: ["18.4", "Lisbon"], none: ["16.6", "Porto"]}
+
+  - id: needle_large_attachment
+    kind: needle
+    turns:
+      - say: "What is the cap on each party's total liability under this agreement?"
+        attach: [master-services-agreement.pdf]
+        expect: {fact: msa_liability_cap, any: ["2,400,000", "2.4 million", "2.4m", "2 400 000", "2400000"], none: ["5,000,000"]}
+
+  - id: needle_very_large_attachment
+    kind: needle
+    turns:
+      - say: "Our follower is throwing error KX-5512. What does it mean and what should I do before restarting it?"
+        attach: [platform-operations-manual.pdf]
+        expect: {fact: manual_kx5512, all: ["drain"], any: ["2 GB", "2GB", "2 gigabytes"]}
+
+  - id: find_in_this
+    kind: phrasing
+    turns:
+      - say: "Find the termination for convenience clause in this and tell me the notice period."
+        attach: [master-services-agreement.pdf]
+        expect: {fact: msa_termination_convenience, any: ["120 days", "one hundred and twenty", "120-day"], none: ["90 days"]}
+
+  - id: follow_up
+    kind: follow_up
+    turns:
+      - say: "How long is the initial term of this agreement?"
+        attach: [master-services-agreement.pdf]
+        expect: {fact: msa_term, any: ["36 months", "thirty-six", "three years"]}
+      - say: "And what happens if availability drops below the target?"
+        expect: {fact: msa_service_credits, all: ["7"], any: ["99.5"], none: ["99.9"]}
+
+  - id: earlier_upload_new_chat
+    kind: earlier_upload
+    turns:
+      - say: "In the Northwind master services agreement I uploaded earlier, what is the liability cap?"
+        expect: {fact: msa_liability_cap, any: ["2,400,000", "2.4 million", "2.4m", "2 400 000", "2400000"], none: ["250,000", "1,000,000"]}
+
+  - id: earlier_upload_exact_identifier
+    kind: exact_identifier
+    turns:
+      - say: "Which document mentions certificate PO-77-1093-K, and what does it cover?"
+        expect: {fact: msa_insurance, all: ["indemnity"], any: ["5,000,000", "5 million", "5m"]}
+
+  - id: earlier_upload_handbook
+    kind: earlier_upload
+    turns:
+      - say: "How many days of annual leave can I carry over, and when do they expire?"
+        expect: {fact: hb_carryover, all: ["eight|8", "31 March|March 31"]}
+
+  - id: no_file_needed
+    kind: no_file_needed
+    turns:
+      - say: "What is the board memo about, in one sentence?"
+        attach: [q3-board-memo.pdf]
+      - say: "Unrelated: what is 15 percent of 240?"
+        files_needed: false
+        expect: {any: ["36"]}
+
+  - id: compare_two_files
+    kind: compare
+    turns:
+      - say: "Compare the notice an employee gives to resign under the handbook with the notice either party needs to end the services agreement for convenience."
+        attach: [employee-handbook.docx, master-services-agreement.pdf]
+        expect: {fact: msa_termination_convenience, all: ["four weeks|4 weeks", "120"]}
+
+  - id: summary_docx
+    kind: summary
+    turns:
+      - say: "Summarise this handbook's family leave entitlements."
+        attach: [employee-handbook.docx]
+        expect: {fact: hb_secondary_caregiver, all: ["6 weeks|six weeks", "26 weeks|twenty-six weeks"]}
+
+  - id: non_english_question
+    kind: non_english
+    turns:
+      - say: "Qual é o aviso prévio para rescindir este contrato por conveniência?"
+        attach: [master-services-agreement.pdf]
+        expect: {fact: msa_termination_convenience, any: ["120"], none: ["90 dias", "90 days"]}
+
+  - id: scanned_pdf
+    kind: scanned
+    turns:
+      - say: "How many pallets were delivered on this note, and to which depot?"
+        attach: [scanned-delivery-note.pdf]
+        expect: {fact: scan_delivery_note, all: ["14", "Ostrava"], none: ["Brno"]}
+
+  - id: spreadsheet_lookup
+    kind: spreadsheet
+    turns:
+      - say: "What does the HX-220 gateway cost, and what is the day rate for on-site installation?"
+        attach: [pricing-2026.xlsx]
+        expect: {fact: price_hx220, all: ["1,240|1240", "950"], none: ["1,190", "1190"]}
+
+  - id: earlier_upload_manual
+    kind: earlier_upload
+    turns:
+      - say: "How long are ledger database backups kept, and when are restores tested?"
+        expect: {fact: manual_backup_retention, all: ["35"], any: ["first Tuesday"], none: ["14 days"]}

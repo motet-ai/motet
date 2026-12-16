@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-01
 
 Description:
     In-process driver for the agentic ReAct loop. ``agentic_loop`` is
@@ -133,7 +133,7 @@ def run_agentic_loop(motet: Any, data: AgenticLoopData) -> Dict[str, Any]:
     still ``motet.do``. Suspend, budget stop, stall, and errors are terminal.
     Handback / budget-continue checkpoint writes go through Turn Runtime.
     """
-    from motet.core.commands.motet_context import (
+    from motet.core.commands.context import (
         _clear_motet_context,
         _set_motet_context,
         get_motet_context,

@@ -1,0 +1,58 @@
+motet-code-stack Third-Party Notices
+====================================
+
+This image is the base for an agent's conversation workspace, where it
+writes, builds and tests code. It contains no Motet source code. It
+aggregates unmodified packages from Debian (bookworm), the official uv and
+Node.js images, npm, and the releases of the GitHub CLI and the Google
+Workspace CLI; each component remains under its own license.
+Aggregation in this image does not change any component's license.
+
+Exact installed versions are recorded in this directory:
+
+- DEBIAN_PACKAGES.txt  (dpkg package, version, source package)
+- PYTHON_PACKAGES.txt  (pip freeze of the system Python)
+- NPM_PACKAGES.json    (npm ls -g: npm and corepack as shipped with Node.js,
+                        pptxgenjs and docx)
+- UV_VERSION.txt       (uv --version)
+- GH_VERSION.txt       (gh --version; its license is in licenses/gh/LICENSE)
+- GWS_VERSION.txt      (gws --version; its license is in licenses/gws/LICENSE)
+
+Principal components and licenses
+---------------------------------
+
+| Component | License |
+|-----------|---------|
+| CPython 3.14 (python:3.14-slim-bookworm) | PSF-2.0 |
+| uv, uvx (ghcr.io/astral-sh/uv) | MIT or Apache-2.0 |
+| Node.js (node:22-bookworm-slim) | MIT (and component licenses) |
+| npm | Artistic-2.0 |
+| pptxgenjs (npm) | MIT |
+| docx (npm) | MIT |
+| GCC, binutils, make (build-essential) | GPL-3.0-or-later (GCC runtime library exception) |
+| GNU C library headers (libc6-dev) | LGPL-2.1-or-later |
+| git | GPL-2.0 |
+| GitHub CLI (gh, github.com/cli/cli release) | MIT |
+| Google Workspace CLI (gws, github.com/googleworkspace/cli release) | Apache-2.0 |
+| jq | MIT |
+| LibreOffice (writer, calc, impress, nogui) | MPL-2.0 |
+| Poppler (poppler-utils) | GPL-2.0 |
+| pandoc | GPL-2.0-or-later |
+| DejaVu fonts | Bitstream Vera license (free) |
+| Liberation fonts | SIL OFL 1.1 |
+
+Corresponding source
+--------------------
+
+All Debian packages are installed unmodified from the Debian bookworm archive.
+Corresponding source code for every Debian package in this image, at the exact
+versions listed in DEBIAN_PACKAGES.txt, is available from Debian:
+
+- https://snapshot.debian.org/ (archived by package name and version)
+- `apt-get source <package>` against the Debian bookworm sources
+
+uv is copied unmodified from https://github.com/astral-sh/uv at the version in
+UV_VERSION.txt. Node.js and npm are copied unmodified from the official Node.js
+image; source is at https://github.com/nodejs/node for the version `node
+--version` prints. pptxgenjs and docx are installed unmodified from the npm
+registry at the versions in NPM_PACKAGES.json.

@@ -5,15 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-12
+Last Modified: 2026-11-08
 
 Description:
-    Unit tests for ``motet-cli tasks`` live/list/get/cancel commands.
+    Unit tests for ``motet tasks`` live/get/cancel commands.
 
 Dependencies:
     - pytest: Test framework
     - click.testing: CliRunner
-    - motet.cli.tasks: tasks_group (SDK re-export)
+    - motet_sdk.cli.tasks: tasks_group
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Any, Dict, List
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.tasks import tasks_group
+from motet_sdk.cli.tasks import tasks_group
 
 API = "http://localhost:8000"
 
@@ -62,8 +62,9 @@ def _invoke(args: List[str]) -> Any:
 def test_tasks_help_lists_commands() -> None:
     result = _invoke(["--help"])
     assert result.exit_code == 0
-    for name in ("live", "list", "get", "cancel"):
+    for name in ("live", "get", "cancel"):
         assert name in result.output
+    assert sorted(tasks_group.commands) == ["cancel", "get", "live", "result", "watch"]
 
 
 def test_tasks_live_include_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,9 +100,9 @@ def test_tasks_live(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "core.agent_turn" in result.output
 
 
-def test_tasks_list_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tasks_live_json(monkeypatch: pytest.MonkeyPatch) -> None:
     captured = _patch_api(monkeypatch, {"count": 0, "tasks": []})
-    result = _invoke(["list", "--json-output", "--api-url", API])
+    result = _invoke(["live", "--json", "--api-url", API])
     assert result.exit_code == 0, result.output
     assert captured["args"][:2] == ("GET", f"{API}/api/v1/tasks/live")
     assert '"count": 0' in result.output
@@ -147,3 +148,32 @@ def test_tasks_cancel_without_reason(monkeypatch: pytest.MonkeyPatch) -> None:
     result = _invoke(["cancel", "task-xyz", "--api-url", API])
     assert result.exit_code == 0, result.output
     assert captured["kwargs"]["json"] == {}
+
+
+def test_tasks_watch_prints_each_frame_and_resumes_after_an_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = [": keepalive", "", "id: 1-0", "event: token", 'data: {"t": "Hel"}', "",
+             "id: 2-0", "event: task_end", 'data: {"status": "completed"}', ""]
+    captured: Dict[str, Any] = {}
+
+    class _Stream:
+        def iter_lines(self, decode_unicode: bool = False) -> Any:
+            return iter(lines)
+
+    def _fake(*args: Any, **kwargs: Any) -> _Stream:
+        captured["args"], captured["kwargs"] = args, kwargs
+        return _Stream()
+
+    monkeypatch.setattr("motet_sdk.cli.tasks.get_api_headers", lambda: {"Authorization": "Bearer t"})
+    monkeypatch.setattr("motet_sdk.cli.tasks.api_request", _fake)
+    result = _invoke(["watch", "task-1", "--after", "0-5", "--api-url", API])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ['1-0 token: {"t": "Hel"}', '2-0 task_end: {"status": "completed"}']
+    assert captured["args"] == ("GET", f"{API}/api/v1/tasks/task-1/events")
+    assert captured["kwargs"]["headers"]["Last-Event-ID"] == "0-5" and captured["kwargs"]["stream"] is True
+
+
+def test_tasks_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _patch_api(monkeypatch, {"task_id": "task-1", "status": "completed", "result": {"answer": 42}})
+    result = _invoke(["result", "task-1", "--api-url", API])
+    assert result.exit_code == 0 and '"answer": 42' in result.output
+    assert captured["args"] == ("GET", f"{API}/api/v1/tasks/task-1/result")

@@ -5,39 +5,49 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-07
+Last Modified: 2026-11-08
 
 Description:
-    CLI for the conversation surfaces catalog via /api/v1/surfaces.
-    List/get for any authenticated principal; create/update/delete require admin.
+    CLI for an organization's conversation surfaces catalog via
+    /api/v1/surfaces: the built-ins, the organization's own and those its
+    installed bundles declare (``<bundle>.<id>``). List/get for a member of
+    the organization; create/update/delete need its admin. ``--tenant-id``
+    names another organization (the platform role).
 
 Dependencies:
     - click: CLI framework
     - motet_sdk.cli._api / _auth: HTTP helpers
 
 Usage:
-    motet-cli surfaces list
-    motet-cli surfaces get demo_chat
-    motet-cli surfaces create partner_portal --name "Partner Portal"
-    motet-cli surfaces update partner_portal --description "…"
-    motet-cli surfaces delete partner_portal
+    motet surfaces list
+    motet surfaces get demo_chat
+    motet surfaces create partner_portal --name "Partner Portal"
+    motet surfaces update partner_portal --description "…"
+    motet surfaces delete partner_portal
+    motet surfaces list --tenant-id acme
 
 Notes:
-    - Builtin surfaces cannot be deleted
-    - Bundle deploy can also register surfaces via config/surfaces.yaml
+    - Built-in and bundle surfaces cannot be changed here; a bundle's
+      follow its install (config/surfaces.yaml)
 """
 
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, List, Optional
 
 import click
 
 from ._api import api_request, api_url_option, normalize_base_url
 from ._auth import get_api_headers
+from ._output import emit_json, json_option
 
 API_TIMEOUT = 30
+
+tenant_option = click.option("--tenant-id", help="Organization (default: your own; another needs the platform role)")
+
+
+def _params(tenant_id: Optional[str]) -> Dict[str, str]:
+    return {"tenant_id": tenant_id} if tenant_id else {}
 
 
 def _base(api_url: str) -> str:
@@ -45,7 +55,7 @@ def _base(api_url: str) -> str:
 
 
 def _print_json(payload: Any) -> None:
-    click.echo(json.dumps(payload, indent=2, default=str))
+    emit_json(payload)
 
 
 @click.group("surfaces")
@@ -55,14 +65,16 @@ def surfaces_group() -> None:
 
 
 @surfaces_group.command("list")
-@click.option("--json", "as_json", is_flag=True, help="Print raw JSON")
+@json_option(help="Print raw JSON")
+@tenant_option
 @api_url_option()
-def list_surfaces(as_json: bool, api_url: str) -> None:
-    """List surfaces in the catalog."""
+def list_surfaces(as_json: bool, tenant_id: Optional[str], api_url: str) -> None:
+    """List the surfaces in the organization's catalog."""
     response = api_request(
         "GET",
         f"{_base(api_url)}/api/v1/surfaces",
         headers=get_api_headers(),
+        params=_params(tenant_id),
         timeout=API_TIMEOUT,
     )
     data = response.json()
@@ -72,14 +84,14 @@ def list_surfaces(as_json: bool, api_url: str) -> None:
 
     surfaces: List[Dict[str, Any]] = data.get("surfaces") or []
     can_manage = data.get("can_manage")
-    click.echo(f"Surfaces ({len(surfaces)})  can_manage={can_manage}")
+    click.echo(f"Surfaces of {data.get('tenant_id')} ({len(surfaces)})  can_manage={can_manage}")
     if not surfaces:
         return
     for surface in surfaces:
         sid = surface.get("id", "N/A")
         name = surface.get("display_name") or sid
-        builtin = "builtin" if surface.get("builtin") else "custom"
-        click.echo(f"  • {sid}: {name} [{builtin}]")
+        kind = "built-in" if surface.get("builtin") else surface.get("source") or "tenant"
+        click.echo(f"  • {sid}: {name} [{kind}]")
         desc = surface.get("description")
         if desc:
             click.echo(f"    {desc}")
@@ -87,14 +99,16 @@ def list_surfaces(as_json: bool, api_url: str) -> None:
 
 @surfaces_group.command("get")
 @click.argument("surface_id")
-@click.option("--json", "as_json", is_flag=True, help="Print raw JSON")
+@json_option(help="Print raw JSON")
+@tenant_option
 @api_url_option()
-def get_surface(surface_id: str, as_json: bool, api_url: str) -> None:
-    """Get one surface catalog entry."""
+def get_surface(surface_id: str, as_json: bool, tenant_id: Optional[str], api_url: str) -> None:
+    """Get one surface in the organization's catalog."""
     response = api_request(
         "GET",
         f"{_base(api_url)}/api/v1/surfaces/{surface_id}",
         headers=get_api_headers(),
+        params=_params(tenant_id),
         timeout=API_TIMEOUT,
     )
     data = response.json()
@@ -108,14 +122,16 @@ def get_surface(surface_id: str, as_json: bool, api_url: str) -> None:
 @click.argument("surface_id")
 @click.option("--name", "display_name", help="Display name (defaults to id)")
 @click.option("--description", help="Optional description")
+@tenant_option
 @api_url_option()
 def create_surface(
     surface_id: str,
     display_name: Optional[str],
     description: Optional[str],
+    tenant_id: Optional[str],
     api_url: str,
 ) -> None:
-    """Create a surface in the catalog (admin)."""
+    """Create one of the organization's own surfaces (its admin)."""
     payload: Dict[str, Any] = {"id": surface_id}
     if display_name is not None:
         payload["display_name"] = display_name
@@ -125,6 +141,7 @@ def create_surface(
         "POST",
         f"{_base(api_url)}/api/v1/surfaces",
         headers=get_api_headers(),
+        params=_params(tenant_id),
         json=payload,
         timeout=API_TIMEOUT,
     )
@@ -136,14 +153,16 @@ def create_surface(
 @click.argument("surface_id")
 @click.option("--name", "display_name", help="Display name")
 @click.option("--description", help="Description")
+@tenant_option
 @api_url_option()
 def update_surface(
     surface_id: str,
     display_name: Optional[str],
     description: Optional[str],
+    tenant_id: Optional[str],
     api_url: str,
 ) -> None:
-    """Update surface display name / description (admin)."""
+    """Update one of the organization's own surfaces' display name / description (its admin)."""
     payload: Dict[str, Any] = {}
     if display_name is not None:
         payload["display_name"] = display_name
@@ -155,6 +174,7 @@ def update_surface(
         "PATCH",
         f"{_base(api_url)}/api/v1/surfaces/{surface_id}",
         headers=get_api_headers(),
+        params=_params(tenant_id),
         json=payload,
         timeout=API_TIMEOUT,
     )
@@ -165,13 +185,15 @@ def update_surface(
 @surfaces_group.command("delete")
 @click.argument("surface_id")
 @click.confirmation_option(prompt="Delete this surface from the catalog?")
+@tenant_option
 @api_url_option()
-def delete_surface(surface_id: str, api_url: str) -> None:
-    """Delete a non-builtin surface (admin)."""
+def delete_surface(surface_id: str, tenant_id: Optional[str], api_url: str) -> None:
+    """Delete one of the organization's own surfaces (its admin)."""
     api_request(
         "DELETE",
         f"{_base(api_url)}/api/v1/surfaces/{surface_id}",
         headers=get_api_headers(),
+        params=_params(tenant_id),
         timeout=API_TIMEOUT,
     )
     click.echo(f"Deleted surface '{surface_id}'")

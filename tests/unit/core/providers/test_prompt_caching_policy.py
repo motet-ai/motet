@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-12-04
 
 Description:
     Unit tests for ADR-0124 provider prompt caching policy:
@@ -62,7 +62,7 @@ def test_cap_prompt_caching_tagged_on_hosted_chat_models() -> None:
 
 
 def test_cap_prompt_caching_absent_on_image_only_and_local() -> None:
-    image = MODEL_REGISTRY["openai"]["gpt-image-1"]
+    image = MODEL_REGISTRY["openai"]["gpt-image-2"]
     assert CAP_IMAGE_GENERATION in image.capabilities
     assert CAP_STREAM not in image.capabilities
     assert CAP_PROMPT_CACHING not in image.capabilities
@@ -94,7 +94,7 @@ def test_prompt_caching_enabled_requires_flag_and_capability() -> None:
     request_image = LLMRequest(
         messages=[Message(role="user", content="hi")],
         model_settings={
-            "model_name": "gpt-image-1",
+            "model_name": "gpt-image-2",
             "enable_prompt_caching": True,
         },
     )
@@ -173,8 +173,8 @@ def test_anthropic_system_cache_control_when_enabled() -> None:
 
 
 def test_anthropic_volatile_system_kept_out_of_cached_block() -> None:
-    """Per-turn injections must not be fused into the cached stable system block."""
-    system, _msgs = _format_messages_for_anthropic(
+    """Per-turn injections go into the turn's user message, never into the cached system block."""
+    system, msgs = _format_messages_for_anthropic(
         messages=[
             Message(role="system", content="You are helpful."),
             Message(
@@ -192,42 +192,17 @@ def test_anthropic_volatile_system_kept_out_of_cached_block() -> None:
         request_context=RequestContext(enable_multimodal=False),
         enable_prompt_caching=True,
     )
-    assert isinstance(system, list)
-    # Stable block first, carrying the breakpoint.
-    assert system[0]["text"] == "You are helpful."
-    assert system[0]["cache_control"] == {"type": "ephemeral"}
-    # Volatile blocks follow, uncached.
-    assert [b["text"] for b in system[1:]] == [
-        "A pending action awaits the user's decision.",
-        "Relevant context from memory:\n[Relevance: 0.57] foo",
-    ]
-    assert all("cache_control" not in b for b in system[1:])
-
-
-def test_anthropic_volatile_source_marker_without_flag_still_split() -> None:
-    """Stored transcripts predate the cache_volatile flag; the source marker suffices."""
-    system, _msgs = _format_messages_for_anthropic(
-        messages=[
-            Message(role="system", content="Base prompt."),
-            Message(
-                role="system",
-                content="Pending action text.",
-                metadata={"source": "pending_action"},
-            ),
-            Message(role="user", content="hi"),
-        ],
-        request_context=RequestContext(enable_multimodal=False),
-        enable_prompt_caching=True,
+    # The system field is the stable prompt alone, carrying the breakpoint.
+    assert system == [{"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}]
+    # The per-turn text leads the turn's user message, in order.
+    assert msgs[-1]["content"][0]["text"] == (
+        "A pending action awaits the user's decision.\n\n"
+        "Relevant context from memory:\n[Relevance: 0.57] foo\n\nhi"
     )
-    assert isinstance(system, list)
-    assert system[0]["text"] == "Base prompt."
-    assert "cache_control" in system[0]
-    assert system[1]["text"] == "Pending action text."
-    assert "cache_control" not in system[1]
 
 
-def test_anthropic_volatile_only_system_has_no_breakpoint() -> None:
-    system, _msgs = _format_messages_for_anthropic(
+def test_anthropic_volatile_only_system_has_no_system_field() -> None:
+    system, msgs = _format_messages_for_anthropic(
         messages=[
             Message(
                 role="system",
@@ -239,8 +214,8 @@ def test_anthropic_volatile_only_system_has_no_breakpoint() -> None:
         request_context=RequestContext(enable_multimodal=False),
         enable_prompt_caching=True,
     )
-    assert isinstance(system, list)
-    assert all("cache_control" not in b for b in system)
+    assert system is None
+    assert msgs[-1]["content"][0]["text"] == "Pending action text.\n\nhi"
 
 
 def test_anthropic_system_string_join_when_caching_disabled() -> None:

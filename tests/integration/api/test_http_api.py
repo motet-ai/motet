@@ -1,15 +1,15 @@
 """
-Motet - HTTP Health and Removed-Route Tests
+Motet - HTTP Health Tests
 
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-10-11
 
 Description:
-    In-process checks for /health, /health/vector, /metrics, /api/v1/tools,
-    and removed memory summarize routes. Chat dispatch lives in the Lane C
+    In-process checks for /health, /health/vector, /metrics and
+    /api/v1/tools. Chat dispatch lives in the Lane C
     suite (test_distributed_system_full / test_chat_api) so this file does
     not hang Lane B on agent_turn teardown.
 
@@ -74,17 +74,3 @@ async def test_health_metrics_and_tools():
             assert math_key is not None, f"math_eval not found in tools keys: {list(tools_data.keys())[:10]}"
             assert isinstance(tools_data[math_key], dict)
             assert "schema" in tools_data[math_key]
-
-
-@pytest.mark.integration
-async def test_summarize_endpoints_removed():
-    """Removed summarize routes stay 404."""
-    os.environ.setdefault("MOTET_API_KEY", "test-key")
-    app = create_app()
-    transport = httpx.ASGITransport(app=app)
-    headers = {"X-API-Key": os.environ.get("MOTET_API_KEY", "test-key")}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=10) as client:
-        r = await client.post("/api/v1/memories/summarize", headers=headers)
-        assert r.status_code == 404
-        r = await client.get("/api/v1/memories/summaries", headers=headers)
-        assert r.status_code == 404

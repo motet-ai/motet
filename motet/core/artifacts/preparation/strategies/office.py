@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-04
 
 Description:
     Provides the initial office-document preparation strategy family.
@@ -15,6 +15,7 @@ Description:
 
 Dependencies:
     - motet.core.media.text_extraction for document text extraction
+    - motet.core.utils.async_helpers.run_blocking_io: the extraction on a thread, off the worker loop
     - text strategy helpers for paragraph-aware chunk creation
     - preparation models for manifest and plan contracts
 
@@ -24,7 +25,12 @@ Usage:
 
 Notes:
     - Table-specific chunks are enabled where extractors emit table/range markers.
-    - Binary .doc remains deferred; .docx is supported directly.
+    - Binary .doc is not handled; .docx is supported directly.
+    - Page and slide separators the extraction writes set each chunk's page
+      number and are removed from its text (the shared text chunker).
+    - Indexing prefers an upload's derived text over this strategy: the text
+      derivation runs the same extraction and also OCRs PDF pages.
+    - The extraction is CPU work and runs through ``run_blocking_io``.
 """
 
 from __future__ import annotations
@@ -35,7 +41,7 @@ from ..strategy import ArtifactPrepContext
 from .text import chunk_text_to_prepared_chunks
 
 OFFICE_STRATEGY_ID = "office_document"
-OFFICE_STRATEGY_VERSION = "1.0.0"
+OFFICE_STRATEGY_VERSION = "1.2.0"
 
 OFFICE_CONTENT_TYPES = [
     "application/pdf",
@@ -86,10 +92,11 @@ class OfficeDocumentPreparationStrategy:
     def prepare(self, plan: ArtifactPrepPlan, context: ArtifactPrepContext) -> ArtifactPrepResult:
         from ....media.text_extraction import extract_text_from_bytes
         from ....media.utils import normalize_to_bytes
+        from ....utils.async_helpers import run_blocking_io
 
         payload_bytes = normalize_to_bytes(context.payload)
         try:
-            extracted = extract_text_from_bytes(payload_bytes, context.payload_info.content_type)
+            extracted = run_blocking_io(extract_text_from_bytes, payload_bytes, context.payload_info.content_type)
         except Exception as e:
             return ArtifactPrepResult(plan=plan, prep_state="prep_failed", diagnostics=[f"office_extract_failed: {e}"])
 
@@ -101,7 +108,7 @@ class OfficeDocumentPreparationStrategy:
             derived_artifact_id=None,
             tenant_id=context.tenant_id,
             principal_id=context.principal_id,
-            motet_id=context.motet_id,
+            project_id=context.project_id,
             conversation_id=context.conversation_id,
             role=context.role,
             content_type=context.payload_info.content_type,

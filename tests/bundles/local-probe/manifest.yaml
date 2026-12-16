@@ -1,0 +1,22 @@
+format_version: "1"
+type: tools
+namespace: "local-probe"
+name: "local-probe"
+version: "1.0.0"
+description: "Exercises the local runtime stand-in: state, memory, its own tool and command, models, the vault, events, a refusal and egress."
+load_order:
+  - commands
+  - tools
+# What the code may reach through MotetContext. core.web_search is not named, so a call to it is refused.
+permissions:
+  memory: read_write
+  models: infer
+  credentials: ["github"]
+  events: publish
+# A value its admin sets on the bundle; vault_probe reads it from the bundle's own space.
+secrets:
+  - name: api_token
+    description: A token the probe's admin sets
+    required: true
+  - name: region
+    description: An optional setting

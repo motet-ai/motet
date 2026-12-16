@@ -6,20 +6,20 @@ description: Basic test skill that runs a bundled Python script and returns JSON
 # Basic Script Skill
 
 Use this skill to verify that bundled skill files are deployed and that scripts inside
-the skill directory can run in the worker environment.
+the skill directory run in the skill's workspace.
 
 ## How To Use
 
 1. Run the script help first:
 
 ```bash
-python scripts/echo_payload.py --help
+python3 scripts/echo_payload.py --help
 ```
 
 2. Run the script with test text:
 
 ```bash
-python scripts/echo_payload.py --text "bundle-skill-smoke"
+python3 scripts/echo_payload.py --text "bundle-skill-smoke"
 ```
 
 ## Expected Behavior

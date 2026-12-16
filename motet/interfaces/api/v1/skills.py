@@ -5,16 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-15
+Last Modified: 2026-11-09
 
 Description:
     REST API for inspecting installed Agent Skills from deployed bundle catalogs.
-    Provides a top-level resource shape for the Manage UI and motet-cli instead
+    Provides a top-level resource shape for the Manage UI and motet instead
     of requiring clients to flatten /api/v1/deploy responses themselves.
 
 Dependencies:
     - fastapi: Web framework for REST API
-    - motet.core.bundles.deploy: bundle catalog Redis helpers
+    - motet.core.bundles.bundle_catalog: bundle catalog Redis helpers
     - interfaces.api.shared.auth: Principal authentication
 
 Usage:
@@ -24,8 +24,8 @@ Usage:
 Notes:
     - This endpoint reports installed bundle skills from Redis catalogs. Runtime
       per-turn activation remains model-driven through core.activate_skill.
-    - List visibility uses the authenticated principal's tenant/motet
-      (issue #214). A foreign tenant_id or motet_id filter returns 403
+    - List visibility uses the authenticated principal's tenant/project
+      (issue #214). A foreign tenant_id or project_id filter returns 403
       unless the caller has global tenant access.
 """
 
@@ -37,7 +37,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from ..shared.auth import get_current_principal, require_motet_access, require_tenant_access
+from ..shared.auth import get_authenticated_principal, require_tenant_access
 from ....core.types import Principal
 
 logger = structlog.get_logger(__name__)
@@ -62,6 +62,12 @@ class SkillInfo(BaseModel):
     requirements_path: str = Field(default="", description="Bundle Python requirements path, if declared")
     oci_image_ref: str = Field(default="", description="Pinned bundle execution image ref, if declared")
     execution_available: bool = Field(default=True, description="Whether workspace-shell execution is available after activation")
+    links: List[str] = Field(default_factory=list, description="Sibling skills of the bundle this skill reads by relative path; its workspace holds them beside it",
+                             json_schema_extra={"example": ["gws-shared"]})
+    requires_bins: List[str] = Field(default_factory=list, description="Programs the skill says it runs",
+                                     json_schema_extra={"example": ["gws"]})
+    missing_bins: List[str] = Field(default_factory=list, description="Required programs the bundle's image stack does not carry",
+                                    json_schema_extra={"example": []})
     targeting: Dict[str, Any] = Field(default_factory=dict, description="Bundle targeting metadata")
 
 
@@ -74,19 +80,13 @@ class SkillsListResponse(BaseModel):
 
 def _targeting_allows_context(
     targeting: Optional[Dict[str, Any]],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     tenant_id: Optional[str],
 ) -> bool:
-    """Return whether bundle targeting allows the request context."""
-    if not targeting:
-        return True
-    motet_ids = targeting.get("motet_ids") or []
-    tenant_ids = targeting.get("tenant_ids") or []
-    if not motet_ids and not tenant_ids:
-        return True
-    motet_ok = not motet_ids or (motet_id or "") in motet_ids
-    tenant_ok = not tenant_ids or (tenant_id or "") in tenant_ids
-    return motet_ok and tenant_ok
+    """Whether bundle targeting allows the request's tenant and project (empty targeting is global)."""
+    from motet.core.bundles.registry_views import targeting_allows
+
+    return targeting_allows(targeting, tenant_id=tenant_id, project_id=project_id)
 
 
 def _coerce_string(value: Any) -> str:
@@ -99,10 +99,33 @@ def _coerce_string_list(value: Any) -> List[str]:
     return [item for item in value if isinstance(item, str) and item.strip()]
 
 
+def _stack_lacks(exec_meta: Dict[str, Any], programs: List[str]) -> List[str]:
+    """The programs the stack the bundle's skills run on does not carry; [] when the stack is unknown."""
+    if not programs:
+        return []
+    from motet.core.execution.image_stacks import (
+        default_skill_image_stack,
+        resolve_image_stack,
+        resolve_image_stack_for_capabilities,
+    )
+
+    named = _coerce_string(exec_meta.get("base_image_stack")).strip()
+    asked = _coerce_string_list(exec_meta.get("runtime_capabilities"))
+    if named:
+        stack = resolve_image_stack(named)
+    elif asked:
+        stack = resolve_image_stack_for_capabilities(asked).stack
+    else:
+        stack = resolve_image_stack(default_skill_image_stack())
+    if stack is None:
+        return []
+    return [p for p in programs if not stack.carries(p) and p not in asked]
+
+
 def _skill_rows_from_catalogs(
     catalogs: Dict[str, Dict[str, Any]],
     *,
-    motet_id: Optional[str],
+    project_id: Optional[str],
     tenant_id: Optional[str],
     bundle_id_filter: Optional[str],
 ) -> List[SkillInfo]:
@@ -111,14 +134,15 @@ def _skill_rows_from_catalogs(
         if bundle_id_filter and bundle_id != bundle_id_filter:
             continue
         targeting = catalog.get("targeting") or {}
-        if not _targeting_allows_context(targeting, motet_id, tenant_id):
+        if not _targeting_allows_context(targeting, project_id, tenant_id):
             continue
-        exec_meta = catalog.get("exec") if isinstance(catalog.get("exec"), dict) else {}
+        raw_exec = catalog.get("exec")
+        exec_meta: Dict[str, Any] = raw_exec if isinstance(raw_exec, dict) else {}
         for index, skill in enumerate(catalog.get("skills") or []):
             if not isinstance(skill, dict):
                 continue
             name = _coerce_string(skill.get("name")) or _coerce_string(skill.get("dir")) or "skill"
-            skill_id = _coerce_string(skill.get("id")) or f"{bundle_id}.{name}"
+            skill_id = _coerce_string(skill.get("id")) or f"{catalog.get('namespace') or bundle_id}.{name}"
             rows.append(
                 SkillInfo(
                     skill_id=skill_id,
@@ -137,6 +161,9 @@ def _skill_rows_from_catalogs(
                     runtime_capabilities=_coerce_string_list(exec_meta.get("runtime_capabilities")),
                     requirements_path=_coerce_string(exec_meta.get("requirements_path")),
                     oci_image_ref=_coerce_string(exec_meta.get("oci_image_ref")),
+                    links=_coerce_string_list(skill.get("links")),
+                    requires_bins=_coerce_string_list(skill.get("requires_bins")),
+                    missing_bins=_stack_lacks(exec_meta, _coerce_string_list(skill.get("requires_bins"))),
                     targeting=targeting if isinstance(targeting, dict) else {},
                 )
             )
@@ -151,17 +178,17 @@ def _skill_rows_from_catalogs(
     responses={
         200: {"description": "Installed skills"},
         401: {"description": "Unauthorized"},
-        403: {"description": "Foreign tenant_id or motet_id without global scope"},
+        403: {"description": "Foreign tenant_id or project_id without global scope"},
         500: {"description": "Failed to list skills"},
     },
 )
 async def list_skills(
     bundle_id: Optional[str] = Query(None, description="Optional bundle_id filter"),
-    motet_id: Optional[str] = Query(
+    project_id: Optional[str] = Query(
         None,
         description=(
-            "Visibility filter by motet_id. Omitted uses the authenticated "
-            "principal's motet. A different motet requires global tenant access."
+            "Visibility filter by project_id, inside the tenant. Omitted means "
+            "every project."
         ),
     ),
     tenant_id: Optional[str] = Query(
@@ -171,20 +198,20 @@ async def list_skills(
             "principal's tenant. A different tenant requires global tenant access."
         ),
     ),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> SkillsListResponse:
     """List installed bundle-backed Agent Skills."""
     try:
         from ....core.distributed.redis_manager import get_sync_redis_client
-        from motet.core.bundles.deploy import _list_all_catalogs
+        from motet.core.bundles.bundle_catalog import _list_all_catalogs
 
         redis_client = get_sync_redis_client()
-        catalogs = _list_all_catalogs(redis_client)
         authorized_tenant = require_tenant_access(principal, tenant_id)
-        authorized_motet = require_motet_access(principal, motet_id)
+        catalogs = _list_all_catalogs(redis_client, tenant_id=authorized_tenant)
+        authorized_project = (project_id or "").strip() or None
         rows = _skill_rows_from_catalogs(
             catalogs,
-            motet_id=authorized_motet,
+            project_id=authorized_project,
             tenant_id=authorized_tenant,
             bundle_id_filter=bundle_id,
         )

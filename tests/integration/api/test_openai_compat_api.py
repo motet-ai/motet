@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-28
+Last Modified: 2026-10-10
 
 Description:
     Integration coverage for the OpenAI-compatible facade (ADR-0125) at the HTTP
@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 import pytest
@@ -55,6 +55,7 @@ from motet.core.types import Principal
 from motet.interfaces.api.openai_compat import sessions
 from motet.interfaces.api.openai_compat.errors import FacadeError
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 pytestmark = pytest.mark.integration
 
@@ -86,11 +87,11 @@ def sa_factory():
         tenant_id: str = "test-tenant",
         name: str = "test-openai-compat",
     ) -> str:
-        token = manager.create_service_account(
+        token = create_catalogued_service_account(manager,
             name=f"{name}-{uuid.uuid4().hex[:8]}",
             tenant_id=tenant_id,
-            motet_id="production",
-            roles=["admin", "user"],
+            project_id="production",
+            roles=["tenant-admin", "user"],
             created_by="test@example.com",
             expires_days=1,
             facade_mode=facade_mode,

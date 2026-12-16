@@ -5,16 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-21
 
 Description:
-    Unit tests for ADR-0095 Phase 2 tenant key prefixing, issue #218
-    collapsed live families, shared ``motet:`` product keys, AAD
-    historical-key retries, and tenant inference. Leftover ``imf:``
-    classifier tables were removed in issue #232.     Issue #233 adds
-    ``event_bus_channel`` and tenant-scoped ``events:``. Issue #228 slice B
-    adds task stream / control / live helpers. Issue #235 tenant-prefixes
-    MCP I/O streams (``{tid}:{manager}:mcp-…``).
+    Unit tests for tenant-prefixed Redis keys: ``tenant_key`` /
+    ``tenant_or_platform_key``, shared ``motet:`` product keys, the AAD logical
+    key, the tenant EventBus channel, task stream / control / live keys,
+    named streams kept under ``{tid}:stream:`` (``task_stream_key``),
+    reserved and unusable tenant ids, the tenant-scoped family list, vault
+    KEK and platform vault rows, command key scans, and tenant-prefixed MCP
+    I/O streams (``{tid}:mcp:{manager}:mcp-…``).
 
 Dependencies:
     - pytest
@@ -29,28 +29,18 @@ from __future__ import annotations
 import pytest
 
 from motet.core.distributed.tenant_keys import (
+    is_task_response_stream,
+    task_stream_key,
     TENANT_SCOPED_PREFIXES,
-    already_tenant_prefixed_key,
-    cmd_key_scan_patterns,
     command_id_from_cmd_key,
-    expand_legacy_logical_keys,
-    family_scan_patterns,
-    infer_tenant_id_from_key,
-    is_platform_vault_logical_key,
-    is_shared_key,
-    is_tenant_scoped_key,
     is_reserved_tenant_id,
     is_usable_tenant_id,
-    is_vault_kek_logical_key,
-    maybe_tenant_key,
-    payload_aad_key_candidates,
+    command_key,
+    tenant_or_platform_key,
     product_key,
-    vault_index_key,
-    vault_read_key_candidates,
     event_bus_channel,
     EVENT_BUS_LOGICAL_CHANNEL,
     EVENT_BUS_PSUBSCRIBE_PATTERN,
-    is_unified_task_response_stream,
     task_control_key,
     task_live_key,
     task_response_stream,
@@ -59,11 +49,7 @@ from motet.core.distributed.tenant_keys import (
     tasks_live_index_key,
     stable_aad_logical_key,
     strip_tenant_prefix,
-    tenant_acl_access_string,
-    tenant_acl_username,
     tenant_key,
-    vault_kek_tenant_id,
-    write_key,
 )
 
 
@@ -75,7 +61,6 @@ def test_tenant_key_prefixes_live_logicals_and_is_idempotent() -> None:
     assert tenant_key("acme", "tenant:meta") == "acme:tenant:meta"
     assert tenant_key("acme", "tenant:motet:prod") == "acme:tenant:motet:prod"
     assert tenant_key("acme", "openai_compat:response:r1") == "acme:openai_compat:response:r1"
-    assert tenant_key("acme", "auth:refresh_token:p1") == "acme:auth:refresh_token:p1"
     assert tenant_key("acme", "auth:service_account:sa_1") == "acme:auth:service_account:sa_1"
     assert tenant_key("acme", "vault:credential:encryption:tenant:acme") == (
         "acme:vault:credential:encryption:tenant:acme"
@@ -89,25 +74,6 @@ def test_tenant_key_rejects_empty() -> None:
         tenant_key("acme", "")
 
 
-def test_expand_legacy_logical_keys_for_aad() -> None:
-    assert expand_legacy_logical_keys("mem:default:mid", "acme") == (
-        "imf:mem:default:acme:mid",
-    )
-    assert expand_legacy_logical_keys("conv:default:p1", "acme") == (
-        "imf:conv:default:acme:p1",
-    )
-    assert expand_legacy_logical_keys("model_profiles:default", "acme") == (
-        "imf:model_profiles:acme:default",
-    )
-    assert expand_legacy_logical_keys("tenant:meta", "acme") == ("imf:tenant:meta:acme",)
-    assert expand_legacy_logical_keys("tenant:motet:prod", "acme") == (
-        "imf:tenant:motet:acme:prod",
-    )
-    assert expand_legacy_logical_keys("vault:credential:foo", "acme") == (
-        "imf:vault:credential:foo",
-    )
-
-
 def test_tenant_key_write_shape() -> None:
     assert tenant_key("t1", "conv:f1:p1") == "t1:conv:f1:p1"
     assert tenant_key("t1", "cmd:meta:abc") == "t1:cmd:meta:abc"
@@ -116,60 +82,19 @@ def test_tenant_key_write_shape() -> None:
 
 
 def test_strip_tenant_prefix() -> None:
-    assert strip_tenant_prefix("t1", "t1:imf:mem:default:t1:abc") == "imf:mem:default:t1:abc"
-    assert strip_tenant_prefix("t1", "imf:mem:default:t1:abc") == "imf:mem:default:t1:abc"
+    assert strip_tenant_prefix("t1", "t1:mem:default:abc") == "mem:default:abc"
+    assert strip_tenant_prefix("t1", "mem:default:abc") == "mem:default:abc"
 
 
-def test_payload_aad_key_candidates_include_stable_and_historical() -> None:
+def test_the_aad_binds_the_key_without_its_tenant() -> None:
     assert stable_aad_logical_key("t1:mem:default:abc", "t1") == "mem:default:abc"
-    assert stable_aad_logical_key("t1:imf:mem:default:t1:abc", "t1") == "mem:default:abc"
-    candidates = payload_aad_key_candidates("t1:mem:default:abc", "t1")
-    assert candidates[0] == "mem:default:abc"
-    assert "t1:mem:default:abc" in candidates
-    assert "t1:imf:mem:default:t1:abc" in candidates
-    assert "imf:mem:default:t1:abc" in candidates
-    artifact = payload_aad_key_candidates("acme:art:123", "acme")
-    assert artifact[0] == "art:123"
-    assert "acme:art:123" in artifact
-
-
-def test_shared_key_families() -> None:
-    assert is_shared_key("celery-task-meta-abc")
-    assert is_shared_key("_kombu.binding.default")
-    assert is_shared_key("motet:mcp:signals:mgr-1")
-    assert is_shared_key("motet:events:channel")
-    assert is_shared_key("worker:registration:w1")
-    assert is_shared_key("worker:registered")
-    assert is_shared_key("manager:status:mcp-local-default:mcp")
-    assert is_shared_key("manager:registered")
-    assert is_shared_key("healthcheck:probe")
-    assert is_shared_key("motet:surface:index")
-    assert is_shared_key("motet:tenant:index")
-    assert is_shared_key("motet:vault:credential:openai_api_key")
-    assert not is_shared_key("conv:default:t1:p1")
-    assert not is_shared_key("cmd:meta:abc")
-    assert not is_shared_key("acme:events:channel")
-    assert is_tenant_scoped_key("events:channel")
-    assert already_tenant_prefixed_key("acme:events:channel")
-    assert is_tenant_scoped_key("task:abc:response")
-    assert is_tenant_scoped_key("task:control:abc")
-    assert already_tenant_prefixed_key("acme:task:abc:response")
-    assert not is_shared_key("task:control:abc")
-
-
-def test_vault_index_key() -> None:
-    assert vault_index_key("acme") == "acme:vault:index"
-    assert vault_index_key("  acme  ") == "acme:vault:index"
-    assert vault_index_key(None) == "motet:vault:index"
-    assert vault_index_key("") == "motet:vault:index"
-    assert vault_index_key("motet") == "motet:vault:index"
+    assert stable_aad_logical_key("acme:art:123", "acme") == "art:123"
 
 
 def test_product_key() -> None:
     assert product_key("events:channel") == "motet:events:channel"
     assert product_key("motet:events:channel") == "motet:events:channel"
     assert product_key("tenant:index") == "motet:tenant:index"
-    assert product_key("mcp:signals:mgr-1") == "motet:mcp:signals:mgr-1"
     assert product_key("function_discovery:manifest") == "motet:function_discovery:manifest"
     assert product_key("surface:index") == "motet:surface:index"
     assert product_key("auth:check:ping") == "motet:auth:check:ping"
@@ -185,6 +110,9 @@ def test_event_bus_channel() -> None:
     assert event_bus_channel("motet") == "motet:events:channel"
     assert event_bus_channel("default") == "default:events:channel"
     assert event_bus_channel("motet-global") == "motet-global:events:channel"
+    # The shared MCP discovery identity is the platform's own: its events go on the platform channel, which the
+    # gateway places on the platform plane.
+    assert event_bus_channel("discovery-tenant") == "motet:events:channel"
 
 
 def test_task_key_helpers() -> None:
@@ -192,21 +120,39 @@ def test_task_key_helpers() -> None:
     assert task_response_stream("acme", "t-1", loop_id="loop-a") == (
         "acme:task:t-1:response:loop-a"
     )
-    assert task_response_stream(None, "t-1") == "task:t-1:response"
-    assert task_response_stream("", "t-1") == "task:t-1:response"
-    assert task_response_stream("motet", "t-1") == "task:t-1:response"
+    for missing in (None, "", "motet"):
+        with pytest.raises(ValueError, match="needs a tenant"):
+            task_response_stream(missing, "t-1")
     assert task_control_key("acme", "scope-1") == "acme:task:control:scope-1"
-    assert task_control_key(None, "scope-1") == "task:control:scope-1"
+    with pytest.raises(ValueError, match="needs a tenant"):
+        task_control_key(None, "scope-1")
     assert task_waiters_key("acme", "scope-1") == "acme:task:waiters:scope-1"
     assert task_live_key("acme", "t-1") == "acme:task:live:t-1"
     assert tasks_live_index_key("acme", "u1") == "acme:tasks:live:u1"
-    assert tasks_live_index_key(None, "u1") == "tasks:live:global:u1"
-    assert tasks_live_index_key("", "u1") == "tasks:live:global:u1"
-    assert is_unified_task_response_stream("task:t-1:response")
-    assert is_unified_task_response_stream("acme:task:t-1:response")
-    assert not is_unified_task_response_stream("cmd:meta:abc")
+    for no_tenant in (None, ""):
+        with pytest.raises(ValueError, match="needs a tenant"):
+            tasks_live_index_key(no_tenant, "u1")
+    assert is_task_response_stream("acme", "task:t-1:response")
+    assert is_task_response_stream("acme", "acme:task:t-1:response")
+    assert is_task_response_stream("acme", "acme:task:t-1:response:loop-a")
+    assert not is_task_response_stream("acme", "cmd:meta:abc")
+    assert not is_task_response_stream("acme", "acme:task:control:scope-1")
     with pytest.raises(ValueError, match="task_id"):
         task_response_stream("acme", "")
+
+
+def test_a_named_stream_never_reaches_the_tenants_data_keys() -> None:
+    # A stream write is XADD + trim + EXPIRE: a caller's name stays a task stream or goes under stream:.
+    assert task_stream_key("acme", "task:t-1:response") == "acme:task:t-1:response"
+    assert task_stream_key("acme", "acme:task:t-1:response:loop-a") == "acme:task:t-1:response:loop-a"
+    assert task_stream_key("acme", "sales:t-1:events") == "acme:stream:sales:t-1:events"
+    assert task_stream_key("acme", "acme:sales:t-1:events") == "acme:stream:sales:t-1:events"
+    assert task_stream_key("acme", "acme:stream:sales:t-1:events") == "acme:stream:sales:t-1:events"
+    for data_key in ("memory:summary_due", "acme:conversation:c1", "mem:fact:f1", "cmd:outcome:x",
+                     "task:control:scope-1", "task:waiters:scope-1", "task:live:t-1"):
+        assert task_stream_key("acme", data_key).startswith("acme:stream:"), data_key
+    with pytest.raises(ValueError, match="needs a tenant"):
+        task_stream_key(None, "sales:t-1:events")
 
 
 def test_task_response_stream_for_ignores_mock_stream_key() -> None:
@@ -220,7 +166,8 @@ def test_task_response_stream_for_ignores_mock_stream_key() -> None:
     class _Bare:
         task_id = "t-1"
 
-    assert task_response_stream_for(_Bare()) == "task:t-1:response"
+    with pytest.raises(ValueError, match="needs a tenant"):
+        task_response_stream_for(_Bare())
 
     class _Explicit:
         stream_key = "custom:stream"
@@ -244,49 +191,12 @@ def test_tenant_scoped_prefix_set() -> None:
     assert "openai_compat:" in TENANT_SCOPED_PREFIXES
     assert "events:" in TENANT_SCOPED_PREFIXES
     assert "task:" in TENANT_SCOPED_PREFIXES
+    assert "stream:" in TENANT_SCOPED_PREFIXES
     assert "tasks:live:" in TENANT_SCOPED_PREFIXES
     assert "user_wf:" in TENANT_SCOPED_PREFIXES
     assert "mcp:" in TENANT_SCOPED_PREFIXES
     assert "user_workflow:" not in TENANT_SCOPED_PREFIXES
     assert "user_workflows:" not in TENANT_SCOPED_PREFIXES
-    assert is_tenant_scoped_key("user_wf:user.acme.brief")
-    assert is_tenant_scoped_key("user_wf:index")
-    assert already_tenant_prefixed_key("acme:user_wf:user.acme.brief")
-    assert not is_shared_key("user_wf:user.acme.brief")
-    assert is_shared_key("edge_device:wg_peer_ip_counter")
-
-
-def test_tenant_scoped_and_already_prefixed() -> None:
-    assert is_tenant_scoped_key("conv:default:p1")
-    assert is_tenant_scoped_key("mem:default:mid")
-    assert is_tenant_scoped_key("tenant:meta")
-    assert is_tenant_scoped_key("vault:credential:foo")
-    assert is_tenant_scoped_key("cmd:meta:abc")
-    assert not is_tenant_scoped_key("motet:mcp:signals:m")
-    assert already_tenant_prefixed_key("t1:conv:default:p1")
-    assert already_tenant_prefixed_key("acme:mem:default:mid")
-    assert already_tenant_prefixed_key("acme:tenant:meta")
-    assert already_tenant_prefixed_key("acme:vault:credential:encryption:tenant:acme")
-    assert already_tenant_prefixed_key("acme:cost:conversation:acme:cid")
-    assert already_tenant_prefixed_key("acme:idx:art:tenant:acme")
-    assert not already_tenant_prefixed_key("conv:default:p1")
-    assert not already_tenant_prefixed_key("t1:motet:mcp:signals:m")
-    # First segment is a family name, not a tenant (cost: vs conversation:).
-    assert not already_tenant_prefixed_key("cost:conversation:acme:cid")
-    assert not already_tenant_prefixed_key("idx:art:tenant:acme")
-    assert not already_tenant_prefixed_key("meta:art:abc")
-    # conversation: transcripts must not be classified as conv: registry keys.
-    assert is_tenant_scoped_key("conversation:cid:transcript_seq")
-    assert not already_tenant_prefixed_key("conversation:cid:transcript_seq")
-
-
-def test_infer_tenant_id_from_known_shapes() -> None:
-    assert infer_tenant_id_from_key("budget:config:acme") == "acme"
-    assert infer_tenant_id_from_key("budget:usage:daily:acme:2026-08-16") == "acme"
-    assert infer_tenant_id_from_key("cost:summary:acme:2026-08-16") == "acme"
-    assert infer_tenant_id_from_key("turn_checkpoint:acme:default:cp1") == "acme"
-    assert infer_tenant_id_from_key("cmd:meta:abc") is None
-    assert infer_tenant_id_from_key("memvec:mid") is None
 
 
 def test_usable_tenant_id_rejects_sentinels() -> None:
@@ -294,6 +204,8 @@ def test_usable_tenant_id_rejects_sentinels() -> None:
     assert is_usable_tenant_id("tenant-a")
     assert is_usable_tenant_id("motet-global")
     assert not is_reserved_tenant_id("motet-global")
+    assert is_usable_tenant_id("platform")
+    assert not is_reserved_tenant_id("platform")
     assert is_reserved_tenant_id("motet")
     assert is_reserved_tenant_id("imf")
     assert is_reserved_tenant_id("worker")
@@ -309,93 +221,26 @@ def test_usable_tenant_id_rejects_sentinels() -> None:
     assert not is_usable_tenant_id("encryption:tenant:<MagicMock>")
 
 
-def test_infer_vault_kek_from_credential_id() -> None:
-    assert is_vault_kek_logical_key("imf:vault:credential:encryption:tenant:demo")
-    assert is_vault_kek_logical_key("vault:credential:encryption:tenant:demo")
-    assert is_vault_kek_logical_key("imf:vault:metadata:encryption:tenant:demo")
-    assert is_vault_kek_logical_key("imf:vault:audit:encryption:tenant:demo")
-    assert is_vault_kek_logical_key("imf:vault:cache:system:encryption:tenant:demo")
-    assert not is_vault_kek_logical_key("imf:vault:credential:openai_api_key")
-    assert not is_vault_kek_logical_key("imf:vault:metadata:langfuse")
-
-    assert vault_kek_tenant_id("imf:vault:credential:encryption:tenant:demo") == "demo"
-    assert vault_kek_tenant_id("vault:credential:encryption:tenant:demo") == "demo"
-    assert vault_kek_tenant_id("imf:vault:metadata:encryption:tenant:acme") == "acme"
-    assert vault_kek_tenant_id(
-        "imf:vault:cache:system:encryption:tenant:demo:t:demo"
-    ) == "demo"
-    assert vault_kek_tenant_id("imf:vault:metadata:encryption:tenant:None") is None
-    assert vault_kek_tenant_id("imf:vault:credential:openai_api_key") is None
-
-    assert infer_tenant_id_from_key("imf:vault:credential:encryption:tenant:demo") == "demo"
-    assert infer_tenant_id_from_key("vault:credential:encryption:tenant:demo") == "demo"
-    assert infer_tenant_id_from_key("imf:vault:metadata:encryption:tenant:demo") == "demo"
-    assert infer_tenant_id_from_key("imf:vault:audit:encryption:tenant:demo") == "demo"
-    assert infer_tenant_id_from_key("imf:vault:credential:openai_api_key") is None
-    assert infer_tenant_id_from_key("imf:vault:metadata:langfuse") is None
-    assert infer_tenant_id_from_key("vault:cache:alice:openai_api_key:t:acme") == "acme"
-    assert infer_tenant_id_from_key("imf:vault:metadata:encryption:tenant:None") is None
-
-
-def test_command_id_from_legacy_and_prefixed_cmd_keys() -> None:
+def test_command_id_from_cmd_keys() -> None:
     assert command_id_from_cmd_key("cmd:meta:abc-123") == "abc-123"
-    assert command_id_from_cmd_key("motet-global:cmd:meta:abc-123") == "abc-123"
+    assert command_id_from_cmd_key("platform:cmd:meta:abc-123") == "abc-123"
     assert command_id_from_cmd_key(b"acme:cmd:data:abc-123", kind="data") == "abc-123"
-    assert command_id_from_cmd_key("imf:conv:default:acme:p1") == ""
-    assert cmd_key_scan_patterns("meta") == ("cmd:meta:*", "*:cmd:meta:*")
+    assert command_id_from_cmd_key("acme:conv:default:p1") == ""
 
 
-def test_maybe_tenant_key_and_family_scan() -> None:
-    assert maybe_tenant_key("", "art:abc") == "art:abc"
-    assert maybe_tenant_key("None", "art:abc") == "art:abc"
-    assert maybe_tenant_key("acme", "art:abc") == "acme:art:abc"
+def test_tenant_or_platform_key_and_family_scan() -> None:
+    assert tenant_or_platform_key("", "art:abc") == "platform:art:abc"
+    assert tenant_or_platform_key(None, "art:abc") == "platform:art:abc"
+    assert tenant_or_platform_key("acme", "art:abc") == "acme:art:abc"
+    assert command_key(None, "outcome", "c1") == "platform:cmd:outcome:c1"
+    assert command_key("acme", "outcome", "c1") == "acme:cmd:outcome:c1"
 
 
-def test_vault_read_key_candidates_includes_leftovers() -> None:
-    keys = vault_read_key_candidates("vault:metadata:encryption:tenant:default", "default")
-    assert keys[0] == "default:vault:metadata:encryption:tenant:default"
-    assert "motet:vault:metadata:encryption:tenant:default" in keys
-    assert "None:vault:metadata:encryption:tenant:default" in keys
-    assert "vault:metadata:encryption:tenant:default" in keys
-    assert "imf:vault:metadata:encryption:tenant:default" in keys
-    assert "default:imf:vault:metadata:encryption:tenant:default" in keys
-    assert family_scan_patterns("art:") == ("art:*", "*:art:*")
-    assert family_scan_patterns("imf:vault:metadata:") == (
-        "imf:vault:metadata:*",
-        "*:imf:vault:metadata:*",
-    )
-    assert family_scan_patterns("vault:metadata:") == (
-        "vault:metadata:*",
-        "*:vault:metadata:*",
-    )
-    assert family_scan_patterns("auth:service_account:") == (
-        "auth:service_account:*",
-        "*:auth:service_account:*",
-    )
-
-
-def test_write_key_always_prefixed() -> None:
-    class _Fake:
-        def exists(self, key: str) -> bool:
-            return False
-
-    assert write_key(_Fake(), "acme", "cost:summary:acme:d") == "acme:cost:summary:acme:d"
-    assert write_key(_Fake(), "acme", "acme:cost:summary:acme:d") == "acme:cost:summary:acme:d"
-
-
-def test_tenant_acl_access_string() -> None:
-    assert tenant_acl_access_string("acme") == (
-        "on ~acme:* &acme:* +@read +@write -@dangerous"
-    )
-    with pytest.raises(ValueError, match="tenant_id"):
-        tenant_acl_access_string("  ")
-
-
-def test_mcp_io_stream_physical_key_matches_tenant_acl_glob() -> None:
+def test_mcp_io_stream_physical_key_matches_tenant_glob() -> None:
     """Issue #235: tenant-prefixed MCP I/O keys sit inside ~{tid}:*."""
     from fnmatch import fnmatch
 
-    from motet.core.tools.mcp_motet.protocol import (
+    from motet.core.mcp.protocol import (
         StreamType,
         Visibility,
         generate_stream_name,
@@ -403,44 +248,44 @@ def test_mcp_io_stream_physical_key_matches_tenant_acl_glob() -> None:
 
     acme = generate_stream_name(
         "weather",
-        Visibility.MOTET,
+        Visibility.PROJECT,
         "weather:acme:production",
         StreamType.REQUESTS,
-        manager_id="mcp-local-default",
+        routing_prefix="mcp-local-default",
     )
     other = generate_stream_name(
         "weather",
-        Visibility.MOTET,
+        Visibility.PROJECT,
         "weather:other:production",
         StreamType.REQUESTS,
-        manager_id="mcp-local-default",
+        routing_prefix="mcp-local-default",
     )
-    assert acme == "acme:mcp:mcp-local-default:mcp-weather-motet-acme:production-requests"
+    assert acme == "acme:mcp:mcp-local-default:mcp-weather-project-acme:production-requests"
     assert fnmatch(acme, "acme:*")
     assert not fnmatch(other, "acme:*")
-    assert is_shared_key("motet:mcp:signals:mcp-local-default")
-    assert not is_shared_key(acme)
-    assert is_tenant_scoped_key("mcp:mcp-local-default:mcp-weather-motet-acme:production-requests")
-    assert already_tenant_prefixed_key(acme)
     assert is_reserved_tenant_id("mcp")
     assert not is_usable_tenant_id("mcp")
 
 
-def test_tenant_acl_username() -> None:
-    assert tenant_acl_username("acme") == "motet-t-acme"
-    assert tenant_acl_username("acme", app_prefix="prod") == "prod-t-acme"
-    with pytest.raises(ValueError, match="tenant_id"):
-        tenant_acl_username("  ")
+def test_platform_shared_credential() -> None:
+    from motet.core.distributed.tenant_keys import is_platform_shared_credential
+
+    assert is_platform_shared_credential("openai_api_key")
+    assert is_platform_shared_credential("github_personal_token")
+    assert is_platform_shared_credential("system_config")
+    assert not is_platform_shared_credential("encryption:tenant:demo")
+    assert not is_platform_shared_credential("custom_api")
+    assert not is_platform_shared_credential("platform:user_grant_key")
 
 
-def test_platform_vault_logical_key() -> None:
-    assert is_platform_vault_logical_key("imf:vault:metadata:openai_api_key")
-    assert is_platform_vault_logical_key("motet:vault:metadata:openai_api_key")
-    assert is_platform_vault_logical_key("vault:metadata:openai_api_key")
-    assert is_platform_vault_logical_key("imf:vault:credential:github_personal_token")
-    assert is_platform_vault_logical_key("imf:vault:metadata:system_config")
-    assert not is_platform_vault_logical_key(
-        "imf:vault:credential:encryption:tenant:demo"
-    )
-    assert not is_platform_vault_logical_key("imf:vault:metadata:custom_api")
-    assert not is_platform_vault_logical_key("cmd:meta:abc")
+def test_normalize_tenant_id_is_the_one_spelling() -> None:
+    from motet.core.distributed.tenant_keys import normalize_tenant_id, tenant_key
+
+    assert normalize_tenant_id(" Acme ") == "acme"
+    assert normalize_tenant_id("acme") == "acme"
+    assert normalize_tenant_id(None) == ""
+    assert normalize_tenant_id("") == ""
+    # Keys and channels built from either spelling are the same key.
+    assert tenant_key(" Acme ", "conv:x") == tenant_key("acme", "conv:x") == "acme:conv:x"
+    assert event_bus_channel("ACME") == event_bus_channel("acme")
+    assert tenant_or_platform_key("Acme", "task:t") == "acme:task:t"

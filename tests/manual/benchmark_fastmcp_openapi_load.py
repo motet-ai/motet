@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-19
+Last Modified: 2026-10-19
 
 Description:
     Manual benchmark script to isolate whether a particular OpenAPI spec URL is slow
@@ -17,7 +17,7 @@ Description:
 Dependencies:
     - httpx: HTTP client used by FastMCP and the adapter loader
     - fastmcp: OpenAPI-to-tools generator
-    - motet.core.tools.mcp_adapters.openapi_adapter_server: shared spec loader with Redis caching
+    - motet.core.mcp.adapters.openapi_adapter_server: shared spec loader with Redis caching
     - motet.core.distributed.redis_manager: optional, used for cache inspection/clearing
 
 Usage:
@@ -49,7 +49,7 @@ from typing import Any, Dict, Optional, Tuple
 import httpx
 from fastmcp import FastMCP
 
-from motet.core.tools.mcp_adapters.openapi_adapter_server import load_spec
+from motet.core.mcp.adapters.openapi_adapter_server import load_spec
 
 
 def _try_get_redis_client() -> Optional[Any]:
@@ -170,7 +170,7 @@ def benchmark_openapi_to_fastmcp(
 
     try:
         t2 = time.perf_counter()
-        _mcp = FastMCP.from_openapi(openapi_spec=spec, client=client, name=name)
+        FastMCP.from_openapi(openapi_spec=spec, client=client, name=name)
         t3 = time.perf_counter()
         print(f"[timing] FastMCP.from_openapi: {t3 - t2:.3f}s")
         print(f"[timing] total: {t3 - t0:.3f}s")

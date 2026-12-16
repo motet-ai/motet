@@ -1,19 +1,33 @@
 """
-Unit tests for distributed infrastructure components.
+Motet - Distributed Infrastructure Tests
 
-Tests the core distributed system components including state-aware routing,
-command invoker, and worker coordination.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-11
+
+Description:
+    Unit tests for the distributed infrastructure: warm state type
+    definitions and their registry, the ephemeral state registry, and
+    DistributedCommand context and worker id resolution.
+
+Dependencies:
+    - pytest: test framework
+    - unittest.mock: Redis client stand-in for the state registry
+    - motet.core.distributed.state_registry: state types and registry
+    - motet.core.commands.distributed: DistributedCommand and its context
+
+Usage:
+    pytest tests/unit/core/test_distributed.py -q
+
+Notes:
+    - No test reaches Redis or a worker.
 """
 import pytest
-import asyncio
-from unittest.mock import Mock, MagicMock, AsyncMock, patch
-from typing import Dict, Any, Set
+from unittest.mock import MagicMock
+from typing import Dict, Any
 
-from motet.core.distributed.state_aware_routing import (
-    StateAwareRouter,
-    WorkerCandidate,
-    RoutingStrategy
-)
 from motet.core.distributed.state_registry import (
     EphemeralStateRegistry,
     WorkerState,
@@ -122,7 +136,7 @@ class TestWarmStateTypeRegistry:
         """Test that built-in state types are registered."""
         registry = WarmStateTypeRegistry()
         
-        type_names = [t.name for t in registry.list_state_types()]
+        type_names = list(registry.state_types)
         assert "mcp_connection" in type_names
         assert "model_cache" in type_names
         assert "database_pool" in type_names
@@ -176,7 +190,6 @@ class TestEphemeralStateRegistry:
     @pytest.mark.unit
     def test_register_worker_state(self, state_registry, mock_redis):
         """Test registering worker state."""
-        from datetime import datetime, timedelta
         
         mock_redis.setex.return_value = True
         
@@ -218,116 +231,6 @@ class TestEphemeralStateRegistry:
         assert workers[0].state_type == "mcp_connection"
 
 
-class TestWorkerCandidate:
-    """Test worker candidate for routing."""
-
-    @pytest.mark.unit
-    def test_worker_candidate_creation(self):
-        """Test creating worker candidate."""
-        from datetime import datetime, timedelta
-        warm = WorkerState(
-            worker_id="worker-1",
-            worker_pid=1,
-            state_type="mcp_connection",
-            expires_at=datetime.utcnow() + timedelta(seconds=300),
-            metadata={"server": "weather"}
-        )
-        candidate = WorkerCandidate(
-            worker_id="worker-1",
-            worker_pid=1,
-            capabilities={"tool_execution", "mcp_connection"},
-            current_load=0.3,
-            warm_states=[warm]
-        )
-        
-        assert candidate.worker_id == "worker-1"
-        assert "tool_execution" in candidate.capabilities
-        assert candidate.current_load == 0.3
-        assert candidate.has_state_type("mcp_connection")
-
-    @pytest.mark.unit
-    def test_worker_candidate_scoring(self):
-        """Test worker candidate state affinity and freshness."""
-        from datetime import datetime, timedelta
-        warm = WorkerState(
-            worker_id="worker-1",
-            worker_pid=1,
-            state_type="mcp_connection",
-            expires_at=datetime.utcnow() + timedelta(seconds=300),
-            metadata={"server": "weather"}
-        )
-        candidate = WorkerCandidate(
-            worker_id="worker-1",
-            worker_pid=1,
-            capabilities={"tool_execution"},
-            current_load=0.2,
-            warm_states=[warm]
-        )
-        
-        assert candidate.has_state_type("mcp_connection")
-        assert candidate.get_state_freshness("mcp_connection") > 0
-
-
-class TestStateAwareRouter:
-    """Test state-aware routing system."""
-
-    @pytest.fixture
-    def mock_state_registry(self):
-        """Mock state registry (sync)."""
-        reg = MagicMock()
-        reg.get_worker_states = MagicMock(return_value=[])
-        return reg
-
-    @pytest.fixture
-    def router(self, mock_state_registry):
-        """Create router with mocked dependencies."""
-        return StateAwareRouter(state_registry=mock_state_registry)
-
-    @pytest.fixture
-    def mock_command(self):
-        """Mock distributed command with required capabilities."""
-        cmd = MagicMock(spec=DistributedCommand)
-        cmd.get_required_capabilities = MagicMock(return_value={"tool_execution"})
-        return cmd
-
-    @pytest.mark.unit
-    def test_select_worker_with_state_affinity(self, router, mock_state_registry, mock_command):
-        """Test worker selection with state affinity (STATE_AWARE strategy)."""
-        from datetime import datetime, timedelta
-        warm = WorkerState(
-            worker_id="worker-1",
-            worker_pid=1,
-            state_type="mcp_connection",
-            expires_at=datetime.utcnow() + timedelta(seconds=300),
-        )
-        mock_state_registry.get_worker_states.side_effect = lambda wid: [warm] if wid == "worker-1" else []
-        
-        available_workers = [
-            {"worker_id": "worker-1", "worker_pid": 1, "current_load": 0.3, "capabilities": ["tool_execution"]},
-            {"worker_id": "worker-2", "worker_pid": 2, "current_load": 0.2, "capabilities": ["tool_execution"]},
-        ]
-        selected = router.select_optimal_worker(
-            mock_command, available_workers, strategy=RoutingStrategy.STATE_AWARE
-        )
-        
-        assert selected is not None
-        assert selected.worker_id in ("worker-1", "worker-2")
-
-    @pytest.mark.unit
-    def test_select_worker_load_balancing(self, router, mock_state_registry, mock_command):
-        """Test worker selection with load balancing strategy."""
-        available_workers = [
-            {"worker_id": "worker-1", "worker_pid": 1, "current_load": 0.8, "capabilities": ["tool_execution"]},
-            {"worker_id": "worker-2", "worker_pid": 2, "current_load": 0.2, "capabilities": ["tool_execution"]},
-        ]
-        selected = router.select_optimal_worker(
-            mock_command, available_workers, strategy=RoutingStrategy.LOAD_BALANCED
-        )
-        
-        assert selected is not None
-        assert selected.worker_id == "worker-2"
-
-
 class TestDistributedCommand:
     """Test distributed command system."""
 
@@ -349,7 +252,7 @@ class TestDistributedCommand:
     @pytest.mark.unit
     def test_distributed_command_serialization(self):
         """Test distributed command serialization."""
-        context = DistributedCommandContext(
+        DistributedCommandContext(
             principal_id="user-123",
             task_id="task-456"
         )
@@ -362,12 +265,6 @@ class TestDistributedCommand:
 
             def _do_execute(self, *args, **kwargs):
                 return None
-
-            def can_undo(self) -> bool:
-                return False
-
-            def undo(self):
-                pass
 
             def get_command_type(self) -> str:
                 return "test_command"
@@ -399,12 +296,6 @@ class TestDistributedCommand:
             def _do_execute(self, *args, **kwargs):
                 return None
 
-            def can_undo(self) -> bool:
-                return False
-
-            def undo(self):
-                pass
-
             def get_command_type(self) -> str:
                 return "test_command"
 
@@ -433,12 +324,6 @@ class TestDistributedCommand:
             def _do_execute(self, *args, **kwargs):
                 return None
 
-            def can_undo(self) -> bool:
-                return False
-
-            def undo(self):
-                pass
-
             def get_command_type(self) -> str:
                 return "test_command"
 
@@ -454,10 +339,10 @@ class TestDistributedCommand:
 
         monkeypatch.setattr(
             "motet.core.workers.invoker_context.get_worker_context",
-            lambda: {"worker_id": "cloud_from_invoker_ctx"},
+            lambda: {"worker_id": "core_from_invoker_ctx"},
         )
         cmd = TestCommand()
-        assert cmd._get_worker_id() == "cloud_from_invoker_ctx"
+        assert cmd._get_worker_id() == "core_from_invoker_ctx"
 
     @pytest.mark.unit
     def test_get_worker_id_falls_back_to_worker_utils(
@@ -469,12 +354,6 @@ class TestDistributedCommand:
 
             def _do_execute(self, *args, **kwargs):
                 return None
-
-            def can_undo(self) -> bool:
-                return False
-
-            def undo(self):
-                pass
 
             def get_command_type(self) -> str:
                 return "test_command"
@@ -495,25 +374,4 @@ class TestDistributedCommand:
         )
         monkeypatch.setenv("MOTET_WORKER_ID", "unit_meta_fallback")
         cmd = TestCommand()
-        assert cmd._get_worker_id() == "cloud_unit_meta_fallback"
-
-
-@pytest.mark.integration
-@pytest.mark.requires_redis
-class TestDistributedSystemIntegration:
-    """Integration tests for distributed system components."""
-
-    @pytest.mark.asyncio
-    async def test_end_to_end_state_aware_routing(self):
-        """Test complete state-aware routing workflow."""
-        # This would be an integration test that requires Redis
-        # and tests the complete workflow from command creation
-        # to worker selection and execution
-        pytest.skip("Integration test - requires Redis setup")
-
-    @pytest.mark.asyncio
-    async def test_worker_state_lifecycle(self):
-        """Test complete worker state lifecycle."""
-        # This would test worker registration, state updates,
-        # expiry, and cleanup
-        pytest.skip("Integration test - requires Redis setup")
+        assert cmd._get_worker_id() == "core_unit_meta_fallback"

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-12-08
 
 Description:
     Agent configuration registry and related types. Provides
@@ -46,6 +46,7 @@ from .registry import (
     resolve_tools,
 )
 from .discovery import (
+    agent_for_tenant,
     serialize_agent_config,
     sync_bundle_agents_into_registry,
     list_visible_agents,
@@ -75,6 +76,7 @@ __all__ = [
     "get_discovery_filter_metadata",
     "resolve_agent_id",
     "resolve_tools",
+    "agent_for_tenant",
     "serialize_agent_config",
     "sync_bundle_agents_into_registry",
     "list_visible_agents",

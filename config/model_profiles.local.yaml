@@ -1,0 +1,41 @@
+# Model Profiles Seed: local Compose only
+#
+# The local stack seeds its "acme" tenant, so local Compose seeds these
+# profiles after config/model_profiles.yaml
+# (MOTET_MODEL_PROFILE_SEED_FILE=/app/config/model_profiles.yaml,/app/config/model_profiles.local.yaml).
+# Hosted stacks have no "acme" and do not seed this file.
+
+profiles:
+  - tenant_id: "acme"
+    name: "default"
+
+    provider_defaults:
+      openai:
+        adapter: "responses"
+        tools_enabled: true
+        tool_allowlist:
+          - "openai.web_search"
+      anthropic:
+        adapter: "messages"
+        tools_enabled: true
+        tool_allowlist:
+          - "anthropic.web_search"
+
+    model_overrides: {}
+
+  - tenant_id: "acme"
+    name: "scheduled-default"
+
+    provider_defaults:
+      openai:
+        adapter: "responses"
+        tools_enabled: true
+        tool_allowlist:
+          - "openai.web_search"
+      anthropic:
+        adapter: "messages"
+        tools_enabled: true
+        tool_allowlist:
+          - "anthropic.web_search"
+
+    model_overrides: {}

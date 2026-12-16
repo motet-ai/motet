@@ -5,17 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-10-24
 
 Description:
     Runtime MotetContext package. Re-exports the context class, WorkerLocal
     accessors, resource helpers, and composition unwrap helpers. Import from
-    motet.core.commands.motet_context or motet.core.commands.decorator;
-    this package is the implementation.
+    this package or from motet.core.commands.decorator.
 
 Dependencies:
-    - core.py: MotetContext, get_motet_context
+    - core.py: MotetContext, get_motet_context, get_motet_context_optional
     - helpers.py: Motet*Helper facades
+    - state.py: MotetStateHelper (motet.state)
     - composition.py: unwrap_child_envelope, remaining timeout used by tests
     - observers.py: TemporaryObserver
 
@@ -23,7 +23,6 @@ Usage:
     from motet.core.commands.context import MotetContext, get_motet_context
 
 Notes:
-    - motet_context.py is a compatibility shim that re-exports this package.
     - Must not import decorator at module level (avoids circular imports).
 """
 
@@ -35,13 +34,15 @@ from motet.core.commands.context.core import (
     _clear_motet_context,
     _set_motet_context,
     get_motet_context,
+    get_motet_context_optional,
     remaining_command_timeout_seconds,
-    resolve_current_identity,
 )
 from motet.core.commands.context.helpers import (
+    CommandHandle,
     MotetAgentsHelper,
     MotetCommandsHelper,
     MotetConversationsHelper,
+    MotetEventsHelper,
     MotetMemoryHelper,
     MotetModelsHelper,
     MotetSchedulesHelper,
@@ -50,9 +51,11 @@ from motet.core.commands.context.helpers import (
     MotetWorkflowsHelper,
 )
 from motet.core.commands.context.observers import TemporaryObserver
+from motet.core.commands.context.state import MotetStateHelper
 
 __all__ = [
     "MotetContext",
+    "CommandHandle",
     "MotetToolsHelper",
     "MotetMemoryHelper",
     "MotetAgentsHelper",
@@ -62,11 +65,13 @@ __all__ = [
     "MotetCommandsHelper",
     "MotetConversationsHelper",
     "MotetVaultHelper",
+    "MotetEventsHelper",
+    "MotetStateHelper",
     "TemporaryObserver",
     "get_motet_context",
+    "get_motet_context_optional",
     "_set_motet_context",
     "_clear_motet_context",
     "remaining_command_timeout_seconds",
-    "resolve_current_identity",
     "unwrap_child_envelope",
 ]

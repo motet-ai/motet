@@ -48,6 +48,7 @@ def _loop_data(**overrides: Any) -> AgenticLoopData:
         usage_accumulator={"input_tokens": 10, "output_tokens": 4},
         media_accumulator=[{"artifact_id": "img-1"}],
         thinking_parts=["first look", "then decide"],
+        thinking_ms=4200,
         tool_summaries=[{"tool_name": "core.web_search", "status": "success"}],
         spawn_children=[{"child_conversation_id": "iso-abc", "title": "research"}],
         handback_tool_names=["client.tool"],
@@ -81,6 +82,7 @@ def test_from_loop_data_round_trip_preserves_fields() -> None:
     assert restored.usage_accumulator == data.usage_accumulator
     assert restored.media_accumulator == data.media_accumulator
     assert restored.thinking_parts == data.thinking_parts
+    assert restored.thinking_ms == 4200
     assert restored.tool_summaries == data.tool_summaries
     assert restored.spawn_children == data.spawn_children
     assert restored.stream_key == data.stream_key
@@ -115,7 +117,7 @@ def test_checkpoint_round_trip_via_codec() -> None:
     ).to_checkpoint_loop_fields()
 
     checkpoint = TurnCheckpoint(
-        motet_id="default",
+        project_id="default",
         tenant_id="t1",
         principal_id="p1",
         handed_back_tool_calls=[
@@ -150,6 +152,7 @@ def test_checkpoint_round_trip_via_codec() -> None:
     assert resumed.tools is not None
     assert resumed.usage_accumulator == {"input_tokens": 10, "output_tokens": 4}
     assert resumed.thinking_parts == ["first look", "then decide"]
+    assert resumed.thinking_ms == 4200
     assert resumed.tool_summaries == [{"tool_name": "core.web_search", "status": "success"}]
     assert resumed.spawn_children == [{"child_conversation_id": "iso-abc", "title": "research"}]
     assert resumed.observation_cache == data.observation_cache
@@ -171,7 +174,7 @@ def test_inject_meta_tools_false_survives_checkpoint() -> None:
     assert resumed.agent_id is None
 
     checkpoint = TurnCheckpoint(
-        motet_id="default",
+        project_id="default",
         tenant_id="t1",
         principal_id="p1",
         handed_back_tool_calls=[],
@@ -208,6 +211,7 @@ def test_with_fresh_budget_resets_counters_keeps_tools() -> None:
     assert fresh.stalled_iterations == 0
     assert fresh.usage_accumulator is None
     assert fresh.thinking_parts == []
+    assert fresh.thinking_ms == 0
     assert fresh.tool_summaries == []
     assert fresh.spawn_children == []
     assert fresh.used_tool_names == ["core.help"]

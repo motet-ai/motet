@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-11-30
 
 Description:
     The turn lifecycle: everything between "a request arrived" and "the
@@ -15,8 +15,8 @@ Description:
 
         agent_turn.py           `agent_turn` — one full turn, and the owner of its hooks
         resume_agent_turn.py    `resume_agent_turn` — continue a suspended turn
-        phases.py               the phases a turn passes through: memory_reset,
-                                prepare_context, finalize_turn, page_context
+        phases.py               the phases a turn passes through: prepare_context,
+                                finalize_turn, page_context
 
     Supporting helpers, which are plain functions rather than commands:
 
@@ -55,7 +55,6 @@ Notes:
 from motet.core.orchestration.turn.agent_turn import (
     agent_turn,
     get_motet_context,
-    _inherit_parent_context,
     _build_child_metadata,
     _resolve_transcript_primary,
     _suspended_turn_response,
@@ -76,18 +75,18 @@ from motet.core.orchestration.turn.hooks import (
 )
 from motet.core.orchestration.turn.phases import (
     finalize_turn,
-    memory_reset,
     page_context,
     prepare_context,
 )
 from motet.core.orchestration.turn.complete import (
     _collect_generated_media,
     _iter_tool_result_dicts,
-    _media_type_for_content_type,
     _validate_and_enrich_media,
     complete_agent_turn,
     extract_response_text,
     extract_thinking_text,
+    extract_thinking_ms,
+    extract_model_calls,
     extract_tool_summaries,
     extract_generated_media,
     extract_spawn_children,
@@ -104,17 +103,19 @@ from motet.core.orchestration.turn.outcome import (
     parse_handed_back_tool_calls,
 )
 from motet.core.orchestration.turn.prepare import (
-    _coerce_reasoning_effort,
+    coerce_reasoning_effort,
 )
 from motet.core.orchestration.turn.resume_agent_turn import (
     ResumeAgentTurnData,
     resume_agent_turn,
 )
+from motet.core.orchestration.turn.subagent_wait import ResumeSubagentData, resume_subagent
 
 __all__ = [
     "agent_turn",
     "resume_agent_turn",
-    "memory_reset",
+    "resume_subagent",
+    "ResumeSubagentData",
     "prepare_context",
     "finalize_turn",
     "page_context",
@@ -134,22 +135,22 @@ __all__ = [
     "parse_handed_back_tool_calls",
     "get_motet_context",
     "_leading_system_insert_at",
-    "_inherit_parent_context",
     "_build_child_metadata",
     "_resolve_transcript_primary",
     "_suspended_turn_response",
     "_collect_generated_media",
     "_iter_tool_result_dicts",
-    "_media_type_for_content_type",
     "_validate_and_enrich_media",
     "complete_agent_turn",
     "extract_response_text",
     "extract_thinking_text",
+    "extract_thinking_ms",
+    "extract_model_calls",
     "extract_tool_summaries",
     "extract_generated_media",
     "extract_spawn_children",
     "extract_turn_cost",
     "extract_turn_usage",
     "resolve_turn_model",
-    "_coerce_reasoning_effort",
+    "coerce_reasoning_effort",
 ]

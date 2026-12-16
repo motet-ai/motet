@@ -125,7 +125,6 @@ curl -X POST https://motet.example.com/api/v1/service-accounts \
  -H "Content-Type: application/json" \
  -d '{
  "name": "cursor-desktop",
- "roles": ["member"],
  "facade_mode": "passthrough",
  "allowed_models": ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4"],
  "force_thinking": true,
@@ -176,6 +175,12 @@ blast radius are the work this package does**.
  `MOTET_OPENAI_COMPAT_MAX_TOOL_ITERATIONS` and reports `finish_reason: length`.
 - **Issue facade tokens separately** from CLI and CI accounts so revoking one
  does not break the others, and so budget attribution stays clean.
+- **The organization's tool policy applies.** A tool the organization denies is
+ never offered and never runs. A tool it puts behind approval cannot wait
+ through this API (the client owns the response, and in agent mode runs its own
+ tools), so the call is refused with a message the agent passes on: the tool
+ needs approval, an admin can allow it, or the person can ask in a chat that
+ waits for approvals.
 
 Prompt injection is in scope for the deeper modes: content the model reads can
 try to invoke hosted tools. Keep the hosted allowlist to read-mostly tools unless
@@ -277,7 +282,7 @@ path.
 | `n > 1`, `logprobs`, `top_logprobs` | Rejected with 400. Accepting them silently would misreport what happened. |
 | Invalid `motet_mode` / `X-Motet-Facade-Mode` | Rejected with 400 (`invalid_facade_mode`). A typo must not silently run in a different mode. |
 | Unknown `previous_response_id` | 404 (`response_not_found`), never a silent fresh conversation. |
-| Mixed Motet + client tool calls in one turn | Whole turn returns as `tool_calls` (wire stays coherent). Agent mode and `hosted_tools` both checkpoint via Turn Runtime; at resume Motet runs its own calls and the client covers only client-owned ids (issue #159 /). Mixed hosted turns are also logged (`openai_compat_mixed_turn_handback`). |
+| Mixed Motet + client tool calls in one turn | Whole turn returns as `tool_calls` (wire stays coherent). Agent mode and `hosted_tools` both checkpoint via Turn Runtime; at resume Motet runs its own calls and the client covers only client-owned ids (issue #159 /). |
 | Client tool call in `agent` mode | The turn suspends and the calls return as `tool_calls`; resending with `role: "tool"` results resumes the same turn. Expired checkpoints fall through to a fresh turn; forged ids or missing client-owned observations return 400 (`invalid_tool_observations`). |
 | `reasoning_effort` / `reasoning` / `motet_enable_thinking` | Client opt-in for thinking. Honored only when the model has `CAP_REASONING`; otherwise silently left off. ORs with SA/config `force_thinking`. |
 | `top_p`, `seed`, `stop`, penalties | Forwarded into `model_settings`; not every adapter honors them yet. |

@@ -6,7 +6,7 @@ Tests the self-registration pattern and thread-safe registry operations.
 
 import pytest
 import threading
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from typing import Optional
 
 from motet.core.commands.command_data_registry import (
@@ -50,7 +50,6 @@ def clean_global_registry():
     """Clean the global registry before and after each test."""
     # Store original state
     original_registry = command_data_registry.get_all()
-    original_loaders = command_data_registry._lazy_loaders.copy()
     
     # Clear for test
     command_data_registry.clear()
@@ -61,7 +60,6 @@ def clean_global_registry():
     command_data_registry.clear()
     for cmd_type, data_class in original_registry.items():
         command_data_registry.register(cmd_type, data_class)
-    command_data_registry._lazy_loaders = original_loaders
 
 
 class TestCommandDataRegistryBasics:
@@ -138,63 +136,6 @@ class TestCommandDataRegistryDuplicates:
         assert registry.get("test_command_1") == SampleCommandData2
 
 
-class TestCommandDataRegistryLazyLoading:
-    """Test lazy loading functionality."""
-    
-    def test_register_lazy(self, registry):
-        """Test lazy loading registration."""
-        loaded = False
-        
-        def loader():
-            nonlocal loaded
-            loaded = True
-            return SampleCommandData1
-        
-        registry.register_lazy("test_command_lazy", loader)
-        
-        # Should not be loaded yet
-        assert not loaded
-        assert registry.is_registered("test_command_lazy")
-        
-        # Get should trigger loading
-        result = registry.get("test_command_lazy")
-        assert loaded
-        assert result == SampleCommandData1
-        
-        # Should be cached now
-        result2 = registry.get("test_command_lazy")
-        assert result2 == SampleCommandData1
-    
-    def test_lazy_loader_called_once(self, registry):
-        """Test lazy loader is only called once."""
-        call_count = 0
-        
-        def loader():
-            nonlocal call_count
-            call_count += 1
-            return SampleCommandData1
-        
-        registry.register_lazy("test_command_lazy", loader)
-        
-        # First get triggers load
-        registry.get("test_command_lazy")
-        assert call_count == 1
-        
-        # Second get uses cache
-        registry.get("test_command_lazy")
-        assert call_count == 1
-    
-    def test_lazy_loader_error_returns_none(self, registry):
-        """Test lazy loader error returns None and doesn't crash."""
-        def failing_loader():
-            raise RuntimeError("Loader failed")
-        
-        registry.register_lazy("test_command_lazy", failing_loader)
-        
-        result = registry.get("test_command_lazy")
-        assert result is None
-
-
 class TestCommandDataRegistryUnregister:
     """Test unregister functionality."""
     
@@ -211,15 +152,6 @@ class TestCommandDataRegistryUnregister:
         result = registry.unregister("nonexistent")
         assert result is False
     
-    def test_unregister_lazy_loader(self, registry):
-        """Test unregistering a lazy loader."""
-        registry.register_lazy("test_command_lazy", lambda: SampleCommandData1)
-        
-        result = registry.unregister("test_command_lazy")
-        assert result is True
-        assert not registry.is_registered("test_command_lazy")
-
-
 class TestCommandDataRegistryClear:
     """Test clear functionality."""
     
@@ -242,11 +174,8 @@ class TestCommandDataRegistryStats:
         """Test getting registry statistics."""
         registry.register("test_command_1", SampleCommandData1)
         registry.register("test_command_2", SampleCommandData2)
-        registry.register_lazy("test_command_lazy", lambda: SampleCommandData3)
-        
-        stats = registry.get_stats()
-        assert stats["registered"] == 2
-        assert stats["lazy_loaders"] == 1
+
+        assert registry.get_stats() == {"registered": 2}
 
 
 class TestCommandDataRegistryThreadSafety:

@@ -20,18 +20,19 @@ Panelists have **no tools at all** (`tool_filter.mode: explicit` with no `requir
 ## Quick Start
 
 ```bash
-motet-cli deploy dir-deploy motet-sdk/examples/bundles/roundtable
-motet-cli agents list   # should include the four roundtable.* agents
+motet deploy dir-deploy motet-sdk/examples/bundles/roundtable-tools   # its commands and tools
+motet deploy dir-deploy motet-sdk/examples/bundles/roundtable         # its agents and workflows
+motet agents list   # should include the four roundtable.* agents
 ```
 
 Then chat with the facilitator:
 
 ```bash
-motet-cli chat --stream --agent roundtable.facilitator \
-  "Should a mid-size engineering org adopt a four-day work week?"
+motet chat --stream --agent roundtable.facilitator \
+  --message "Should a mid-size engineering org adopt a four-day work week?"
 ```
 
-Or open **`/chat-explorer/`**, select **Roundtable Facilitator**, and ask the same question. Streaming is worth using — several agent turns run inside one facilitator turn, so a non-streaming client can hit its read timeout before the discussion finishes.
+Or open **`/chat/`**, select **Roundtable Facilitator**, and ask the same question. Streaming is worth using — several agent turns run inside one facilitator turn, so a non-streaming client can hit its read timeout before the discussion finishes.
 
 ## How Speaker Selection Works
 
@@ -68,7 +69,7 @@ This is the same capability other toolkits expose as a `GroupChat` class or a ha
 - **The facilitator** reads it via `transcript` before deciding whether another round is warranted and before writing the synthesis.
 - **Memory** holds a durable copy independently: each panelist's `finalize` hook tags its response `agent:<agent_id>`, so past discussions remain queryable after the transcript's 24-hour TTL expires.
 
-The transcript is stored in Redis under `roundtable:transcript:{conversation_id}` and falls back to a process-local dict when Redis is unavailable, so the helpers stay importable in unit tests.
+The transcript is kept in the bundle's state (`motet.state` key `transcript`, scope `conversation`, 24-hour TTL). With no context, as in unit tests, the helpers use a process-local dict, so they stay importable without a runtime.
 
 ## Bundle Structure
 
@@ -81,26 +82,28 @@ roundtable/
     ├── roster.py           # List invitable agents from the registry
     ├── invite.py           # Run one turn with a chosen agent — the selection primitive
     ├── transcript.py       # Read the discussion so far
-    └── _transcript.py      # Shared-channel store (Redis + fallback)
+    └── _transcript.py      # Shared-channel store (bundle state + fallback)
 ```
 
 No custom commands and no workflow. Everything is `agents.turn()` plus three tools.
 
 ## Inviting Agents From Other Bundles
 
-`roster` lists every agent visible to the caller, not just this bundle's, and `invite` accepts any id the registry resolves. With `expert-panel` also deployed, the facilitator can seat its agents alongside the local ones:
+`roster` lists the agents `invite` can reach: this bundle's panelists and the platform's own agents (`core.*`). A seat refuses any other bundle's agent unless that bundle is in `roundtable-tools`' `depends_on`, so `roster` leaves those out.
+
+To seat `expert-panel`'s optimist and skeptic, add `expert-panel` to `depends_on` in `roundtable-tools/manifest.yaml`, add `"expert-panel"` to `_INVITABLE_NAMESPACES` in `tools/roster.py`, and publish again. `roundtable` then needs `expert-panel` installed in the organization. A prompt to try:
 
 ```
 "Discuss the four-day work week, and include the expert panel's optimist and skeptic."
 ```
 
-Pass `bundle="roundtable"` to `roster` if you want to keep the panel to this bundle's cast.
+Pass `bundle="roundtable"` to `roster` to keep the panel to this bundle's cast.
 
 Be aware of two things when inviting outside agents. An agent that has tools of its own will use them, which is often what you want but makes the turn slower and less predictable. And an agent whose tools include a way to convene others can recurse — the guard here only refuses to invite the facilitator itself.
 
 ## Testing
 
-`tests/unit/bundles/test_roundtable_bundle.py` covers the transcript store and the tools' guard paths with no runtime, Redis, or LLM involved:
+`tests/unit/bundles/test_roundtable_bundle.py` covers the transcript store and the tools' guard paths with no runtime or LLM involved:
 
 ```bash
 pytest tests/unit/bundles/test_roundtable_bundle.py -q
@@ -112,7 +115,7 @@ pytest tests/unit/bundles/test_roundtable_bundle.py -q
 
 **Only one round happens.** That is often correct: the prompt says to stop when another round would only restate what it has. If you want to see rounds, ask something the panelists will disagree about, or say "run two rounds" outright.
 
-**`invite` returns "Unknown agent".** The bundle deployed but the agent ids are namespaced. Run `motet-cli agents list` and use the fully qualified id (`roundtable.researcher`, not `researcher`).
+**`invite` returns "Unknown agent".** The bundle deployed but the agent ids are namespaced. Run `motet agents list` and use the fully qualified id (`roundtable.researcher`, not `researcher`).
 
 **Panelists ignore what came before.** Check that `include_transcript` was not set to `false`, and note that only the last four turns are included by design — an agent invited late in a long discussion sees the recent thread, not the whole history.
 

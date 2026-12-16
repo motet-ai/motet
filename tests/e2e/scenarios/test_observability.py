@@ -1,6 +1,6 @@
 import os
 
-from motet import tracing
+from motet.core.observability import trace_store as tracing
 
 
 def test_file_trace_roundtrip(tmp_path):

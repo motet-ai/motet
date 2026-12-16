@@ -1,0 +1,11 @@
+format_version: "1"
+type: tools
+namespace: "hosted-demo"
+name: "hosted-demo"
+version: "1.0.1"
+description: "Hosted bundle test: a command and a tool that import tabulate, which only the bundle's worker image carries."
+load_order:
+  - commands
+  - tools
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-06
+Last Modified: 2026-12-11
 
 Description:
     Leave-pause path for WorkflowExecutor (issue #149 / #189): apply tagged
@@ -23,6 +23,9 @@ Usage:
 
 Notes:
     - Resume may re-enter execute_workflow on the facade.
+    - A later slice of a resume (a step's wait suspended it) continues from the
+      run's ``start_step_ids`` via ``_continue_from_start``, so its replayed step
+      calls line up with the journal.
     - Re-suspend after a nested child pause uses WorkflowSuspendMixin._suspend_workflow.
     - Do not import reasoning from this module.
 """
@@ -93,20 +96,27 @@ class WorkflowResumeMixin:
         resume the leaf first if the payload targets it; otherwise require the
         child to already be terminal and continue the parent (#189).
         """
-        from . import Workflow, WorkflowStatus
         from .checkpoint import (
-            WorkflowRunStatus,
             WorkflowSuspendReason,
             load_workflow_checkpoint,
         )
 
+        child_run_id = str(getattr(checkpoint, "child_workflow_run_id", None) or "").strip()
+
+        # A later slice of this resume (a step's wait suspended it): the run's record
+        # holds what earlier slices completed, but the journal replays from where the
+        # first slice started. Start there, with the payload already applied, so each
+        # replayed step call lines up with the one it recorded.
+        start = getattr(checkpoint, "start_step_ids", None)
+        if getattr(motet, "replaying", False) is True and start is not None and not child_run_id:
+            return self._continue_from_start(checkpoint, motet, list(start))
+
         # Parent waiting on child: if payload is for the leaf, resume leaf then
         # auto-continue parent in the same command.
-        child_run_id = str(getattr(checkpoint, "child_workflow_run_id", None) or "").strip()
         if child_run_id:
             child = load_workflow_checkpoint(
                 tenant_id=checkpoint.tenant_id,
-                motet_id=checkpoint.motet_id,
+                project_id=checkpoint.project_id,
                 workflow_run_id=child_run_id,
             )
             if child is not None and not child.is_terminal():
@@ -118,7 +128,7 @@ class WorkflowResumeMixin:
 
                 claimed_child = claim_workflow_run_for_resume(
                     tenant_id=checkpoint.tenant_id,
-                    motet_id=checkpoint.motet_id,
+                    project_id=checkpoint.project_id,
                     workflow_run_id=child_run_id,
                 )
                 if claimed_child is None:
@@ -143,7 +153,7 @@ class WorkflowResumeMixin:
                     or child_result.get("status") == "suspended"
                 ):
                     # Child re-suspended: keep parent paused on child; bubble leaf.
-                    from .checkpoint import PendingInteraction, WorkflowSuspendReason
+                    from .checkpoint import PendingInteraction
 
                     pending_raw = list(child_result.get("pending_interactions") or [])
                     interactions = []
@@ -296,7 +306,7 @@ class WorkflowResumeMixin:
 
         parent = load_workflow_checkpoint(
             tenant_id=child_checkpoint.tenant_id,
-            motet_id=child_checkpoint.motet_id,
+            project_id=child_checkpoint.project_id,
             workflow_run_id=parent_id,
         )
         if parent is None or not parent.child_workflow_run_id:
@@ -306,7 +316,7 @@ class WorkflowResumeMixin:
 
         claimed = claim_workflow_run_for_resume(
             tenant_id=child_checkpoint.tenant_id,
-            motet_id=child_checkpoint.motet_id,
+            project_id=child_checkpoint.project_id,
             workflow_run_id=parent_id,
         )
         if claimed is None:
@@ -339,6 +349,35 @@ class WorkflowResumeMixin:
             release_workflow_run_to_paused(claimed)
             raise
         return self._maybe_continue_parent_after_child(claimed, motet, parent_result)
+
+    def _continue_from_start(self, checkpoint, motet, start: List[str]) -> Dict[str, Any]:
+        """Run a resumed run again from the steps its resume started from.
+
+        The record's step definitions already carry the applied payload (a cleared
+        confirmation, edited parameters) and its start steps include the answered
+        ones, so the payload is not applied again. Results and context entries of
+        steps past the start are dropped: those steps replay from the journal.
+        """
+        workflow = self._workflow_from_checkpoint(checkpoint)
+        later = [sid for sid in workflow.steps if sid not in start]
+        for sid in later:
+            workflow.context.pop(sid, None)
+        step_results = {
+            sid: copy.deepcopy(res)
+            for sid, res in (checkpoint.step_results or {}).items()
+            if sid in start
+        }
+        result = self.execute_workflow(
+            workflow,
+            motet,
+            completed_step_ids=list(start),
+            step_results=step_results,
+            workflow_run_id=checkpoint.workflow_run_id,
+            skip_input_validation=True,
+            resume_epoch=int(checkpoint.resume_epoch or 0),
+            run_created_at=checkpoint.created_at,
+        )
+        return self._maybe_continue_parent_after_child(checkpoint, motet, result)
 
     def _workflow_from_checkpoint(self, checkpoint):
         from . import Workflow, WorkflowStatus
@@ -379,12 +418,6 @@ class WorkflowResumeMixin:
     ) -> None:
         from motet.core.checkpoints.redis_store import validate_handback_observations
         from .checkpoint import WorkflowSuspendReason
-
-        recorded_ids = {
-            str(i.interaction_id)
-            for i in checkpoint.pending_interactions
-            if i.interaction_id
-        }
 
         if kind == WorkflowSuspendReason.HANDBACK_TOOLS.value:
             handback_ids = {

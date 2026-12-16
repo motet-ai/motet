@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-10-12
 
 Description:
     Live API capability-test targets derived from MODEL_REGISTRY.
@@ -185,13 +185,13 @@ def resolve_credentials(provider: str) -> Optional[Dict[str, str]]:
     """Return adapter credentials dict or None if the provider key is missing."""
     p = (provider or "").strip().lower()
     env_map = {
-        "openai": ("MOTET_OPENAI_API_KEY", "OPENAI_API_KEY"),
-        "anthropic": ("MOTET_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
-        "gemini": ("MOTET_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
-        "moonshot": ("MOTET_MOONSHOT_API_KEY", "MOONSHOT_API_KEY"),
-        "deepseek": ("MOTET_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"),
-        "xai": ("MOTET_XAI_API_KEY", "XAI_API_KEY"),
-        "meta": ("MOTET_META_API_KEY", "MODEL_API_KEY", "META_API_KEY"),
+        "openai": ("MOTET_OPENAI_API_KEY",),
+        "anthropic": ("MOTET_ANTHROPIC_API_KEY",),
+        "gemini": ("MOTET_GEMINI_API_KEY",),
+        "moonshot": ("MOTET_MOONSHOT_API_KEY",),
+        "deepseek": ("MOTET_DEEPSEEK_API_KEY",),
+        "xai": ("MOTET_XAI_API_KEY",),
+        "meta": ("MOTET_META_API_KEY",),
     }
     names = env_map.get(p)
     if not names:

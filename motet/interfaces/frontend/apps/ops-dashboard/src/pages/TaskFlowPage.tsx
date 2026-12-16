@@ -5,20 +5,35 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-08
+ * Last Modified: 2026-10-27
  *
  * Description:
  *     In-app task flow view for a single task (main dashboard layout, not a popup).
- *     Opened from the Tasks table via "Flow", or from Cost events with
+ *     Opened from Activity › Runs via "Flow", or from Cost events with
  *     ?taskId=&commandId= to jump to a specific command detail.
- *     Keeps the Tasks page header for continuity.
+ *     Keeps the Runs page header for continuity.
  *     Cancel on a still-running or suspended task calls POST /api/v1/tasks/{task_id}/cancel.
+ *     The flow comes from the audit record (metadata only): each step's type,
+ *     status, timing, worker, what it acted on and its error class. "Show
+ *     inputs and result" reads a step's content through the access check
+ *     (GET /api/v1/audit/commands/{id}/content): from its working state for a
+ *     few minutes, else from the activity record while a case's diagnostics
+ *     part recorded it. The command's owner reads it; an admin reads another
+ *     person's inside a case covering them, or with a reason typed in the
+ *     row; nobody else when admin data access is off.
  *
  * Notes:
  *     Dark mode comes from ThemeContext (not hard-coded Ant token hex sniffing).
+ *     Tenant admins and platform admins open it. It reads the organization in
+ *     the URL (``tenant``), so links to it carry the task's organization. A
+ *     refused load (401, 403) shows its reason and stops auto-refresh with no
+ *     Retry; a task not recorded yet (404, rows arrive within a few seconds) and
+ *     a server failure keep both. It refetches when the records feed names
+ *     its task, and polls every 3 seconds only while the feed is down.
  */
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
+import { pollEvery, useRecordsChanged } from "@motet/ui-common";
 import {
   Typography,
   Card,
@@ -28,9 +43,9 @@ import {
   Alert,
   Tabs,
   Tag,
-  Select,
   theme,
   Popconfirm,
+  Input,
 } from "antd";
 import {
   ReloadOutlined,
@@ -40,22 +55,25 @@ import {
   StopOutlined,
 } from "@ant-design/icons";
 import { message } from "../antdApp";
+import { HttpError } from "../api/http";
 import { cancelLiveTask, taskStatusIsCancellable } from "./taskCancel";
+import type { Scope } from "../hooks/useScope";
+import { contentNote, refusalNote, type CommandContent } from "../api/commandContentRules";
+import { reasonValid, refusalCode } from "../api/adminAccessRules";
 import {
   fetchTaskFlow,
-  fetchCommandDebugData,
+  fetchCommandContent,
   COMMAND_FAMILY_LEGEND,
   getCommandFamilyColors,
   baseCommandType,
   getAgenticLoopIterationLabel,
+  getCommandSubject,
   getResumeEpochLabel,
   isCommandInProgressStatus,
   isCommandRunning,
   isCommandSuspended,
   type TaskFlowData,
   type TaskFlowCommand,
-  type TaskFlowEvent,
-  type CommandDebugData,
 } from "./taskFlowShared";
 import { TaskFlowGraph } from "./TaskFlowGraph";
 import { useTheme } from "../context/ThemeContext";
@@ -65,13 +83,11 @@ const { Title, Text } = Typography;
 function getStatusIconEmoji(status: string): string {
   switch (status?.toLowerCase()) {
     case "completed":
-    case "success":
       return "✅";
-    case "error":
     case "failed":
       return "❌";
-    case "running":
-    case "executing":
+    case "dispatched":
+    case "started":
       return "🔄";
     case "suspended":
       return "⏸";
@@ -83,13 +99,11 @@ function getStatusIconEmoji(status: string): string {
 function getStatusColorHex(status: string): string {
   switch (status?.toLowerCase()) {
     case "completed":
-    case "success":
       return "#28a745";
-    case "error":
     case "failed":
       return "#dc3545";
-    case "running":
-    case "executing":
+    case "dispatched":
+    case "started":
       return "#ffc107";
     case "suspended":
       return "#722ed1";
@@ -98,82 +112,12 @@ function getStatusColorHex(status: string): string {
   }
 }
 
-function getAdditionalInfo(cmd: TaskFlowCommand): string {
+/** What the step's subject is called in the detail line: Tool, Workflow or Model. */
+function getSubjectLabel(cmd: TaskFlowCommand): string {
   const base = baseCommandType(cmd.command_type);
-  const inputs = cmd.inputs as Record<string, unknown> | undefined;
-  const results = cmd.results as Record<string, unknown> | undefined;
-
-  if (base === "workflow_execution") {
-    const name =
-      (inputs?.workflow_name as string) ||
-      (results?.workflow_name as string) ||
-      "";
-    if (name && typeof name === "string" && name.trim()) return name;
-  }
-  if (base === "tool_execution") {
-    const toolName =
-      (inputs?.tool_name as string) ||
-      (inputs?.parameters as Record<string, unknown>)?.tool_name ||
-      (results?.tool_name as string) ||
-      "";
-    if (toolName && typeof toolName === "string" && toolName.trim()) return toolName;
-  }
-  if (base === "model_inference" || base === "model_stream") {
-    const modelSettings = (inputs?.model_settings || results?.model_settings) as Record<string, unknown> | undefined;
-    let modelName = "";
-    if (modelSettings && typeof modelSettings === "object") {
-      modelName =
-        (modelSettings.model as string) ||
-        (modelSettings.model_name as string) ||
-        "";
-    }
-    if (!modelName && results?.model) {
-      const m = String(results.model);
-      modelName = m.includes(":") ? m.split(":")[1]?.trim() ?? m : m;
-    }
-    if (modelName && typeof modelName === "string" && modelName.trim()) return modelName;
-  }
-  return "";
-}
-
-function getWorkflowNameDisplay(cmd: TaskFlowCommand): string {
-  if (baseCommandType(cmd.command_type) !== "workflow_execution") return "";
-  const name =
-    (cmd.inputs as Record<string, unknown>)?.workflow_name ||
-    (cmd.results as Record<string, unknown>)?.workflow_name ||
-    "";
-  return name && typeof name === "string" && name.trim() ? String(name) : "";
-}
-
-function getToolNameDisplay(cmd: TaskFlowCommand): string {
-  if (baseCommandType(cmd.command_type) !== "tool_execution") return "";
-  const inputs = cmd.inputs as Record<string, unknown> | undefined;
-  const toolName =
-    (inputs?.tool_name as string) ||
-    (inputs?.parameters as Record<string, unknown>)?.tool_name ||
-    (cmd.results as Record<string, unknown>)?.tool_name ||
-    "";
-  return toolName && typeof toolName === "string" && toolName.trim() ? String(toolName) : "";
-}
-
-function getModelNameDisplay(cmd: TaskFlowCommand): string {
-  const base = baseCommandType(cmd.command_type);
-  if (base !== "model_inference" && base !== "model_stream") return "";
-  const inputs = cmd.inputs as Record<string, unknown> | undefined;
-  const results = cmd.results as Record<string, unknown> | undefined;
-  const modelSettings = (inputs?.model_settings || results?.model_settings) as Record<string, unknown> | undefined;
-  let modelName = "";
-  if (modelSettings && typeof modelSettings === "object") {
-    modelName =
-      (modelSettings.model as string) ||
-      (modelSettings.model_name as string) ||
-      "";
-  }
-  if (!modelName && results?.model) {
-    const m = String(results.model);
-    modelName = m.includes(":") ? m.split(":")[1]?.trim() ?? m : m;
-  }
-  return modelName && typeof modelName === "string" && modelName.trim() ? String(modelName) : "";
+  if (base === "tool_execution") return "Tool";
+  if (base.includes("workflow")) return "Workflow";
+  return "Model";
 }
 
 function isCommandInProgress(cmd: TaskFlowCommand): boolean {
@@ -182,8 +126,8 @@ function isCommandInProgress(cmd: TaskFlowCommand): boolean {
 
 function getDurationDisplay(cmd: TaskFlowCommand): string {
   if (isCommandSuspended(cmd.status)) {
-    if (cmd.executed_at) {
-      const elapsed = Date.now() - new Date(cmd.executed_at).getTime();
+    if (cmd.started_at) {
+      const elapsed = Date.now() - new Date(cmd.started_at).getTime();
       if (!Number.isNaN(elapsed) && elapsed >= 0) {
         if (elapsed < 1000) return "waiting";
         if (elapsed < 60_000) return `waiting ${Math.round(elapsed / 1000)}s`;
@@ -197,18 +141,7 @@ function getDurationDisplay(cmd: TaskFlowCommand): string {
   return "N/A";
 }
 
-/** True when the task-flow endpoint truncated this command's inputs/results for display. */
-function isDisplayTruncated(cmd: TaskFlowCommand): boolean {
-  const inputs = cmd.inputs as Record<string, unknown> | undefined;
-  if (inputs && "..." in inputs) return true;
-  const results = cmd.results as Record<string, unknown> | undefined;
-  if (results && typeof results.content === "string" && results.content.endsWith("... [truncated]")) {
-    return true;
-  }
-  return false;
-}
-
-export function TaskFlowPage() {
+export function TaskFlowPage({ scope }: { scope: Scope }) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const taskId = searchParams.get("taskId") ?? "";
@@ -225,11 +158,12 @@ export function TaskFlowPage() {
   }, []);
 
   const handleBackToTasks = () => {
-    navigate("/tasks");
+    navigate("/activity/runs");
   };
   const [taskFlow, setTaskFlow] = useState<TaskFlowData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refused, setRefused] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [cancelling, setCancelling] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -237,8 +171,9 @@ export function TaskFlowPage() {
   const [activeTab, setActiveTab] = useState<string>(
     focusCommandId ? "commands" : "visualization"
   );
-  const [eventFilterType, setEventFilterType] = useState<string>("all");
-  const [fullCommandData, setFullCommandData] = useState<Record<string, CommandDebugData>>({});
+  const [fullCommandData, setFullCommandData] = useState<Record<string, CommandContent>>({});
+  const [reasonFor, setReasonFor] = useState<Record<string, string>>({});
+  const [needsReason, setNeedsReason] = useState<Record<string, boolean>>({});
   const [loadingFullData, setLoadingFullData] = useState<Record<string, boolean>>({});
   const [fullDataErrors, setFullDataErrors] = useState<Record<string, string>>({});
 
@@ -269,7 +204,7 @@ export function TaskFlowPage() {
     scrollToCommand(focusCommandId);
   }, [focusCommandId, taskFlow, loading, scrollToCommand]);
 
-  const loadFullCommandData = useCallback(async (commandId: string) => {
+  const loadFullCommandData = useCallback(async (commandId: string, reason?: string) => {
     setLoadingFullData((prev) => ({ ...prev, [commandId]: true }));
     setFullDataErrors((prev) => {
       const next = { ...prev };
@@ -277,33 +212,32 @@ export function TaskFlowPage() {
       return next;
     });
     try {
-      const data = await fetchCommandDebugData(commandId);
-      if (data && (data.command_data || data.result)) {
-        setFullCommandData((prev) => ({ ...prev, [commandId]: data }));
+      const data = await fetchCommandContent(commandId, scope, reason);
+      setNeedsReason((prev) => ({ ...prev, [commandId]: false }));
+      if (data.source === "none") {
+        setFullDataErrors((prev) => ({ ...prev, [commandId]: contentNote(data) ?? "No longer kept." }));
       } else {
-        setFullDataErrors((prev) => ({
-          ...prev,
-          [commandId]: "Full data unavailable (command data may have expired from Redis).",
-        }));
+        setFullCommandData((prev) => ({ ...prev, [commandId]: data }));
       }
     } catch (error) {
+      const code = refusalCode(error);
+      if (code === "reason_needed") setNeedsReason((prev) => ({ ...prev, [commandId]: true }));
       const message =
-        error instanceof Error && error.message
-          ? error.message
-          : "Failed to load full command data";
+        refusalNote(code) ??
+        (error instanceof Error && error.message ? error.message : "Failed to load the command's inputs and result");
       setFullDataErrors((prev) => ({ ...prev, [commandId]: message }));
     } finally {
       setLoadingFullData((prev) => ({ ...prev, [commandId]: false }));
     }
-  }, []);
+  }, [scope]);
 
   // Use ThemeContext — do not sniff hard-coded container hexes (theme tokens change).
   const isDarkMode = useTheme();
 
+  // Done when every recorded step has ended (none dispatched, started or suspended).
   const isTaskCompleted =
-    taskFlow?.events?.some(
-      (e) => e.kind === "task_completed" || (e.data && (e.data as Record<string, unknown>).kind === "task_completed")
-    ) ?? false;
+    (taskFlow?.commands?.length ?? 0) > 0 &&
+    (taskFlow?.commands ?? []).every((command) => !isCommandInProgressStatus(command.status));
   const hasActiveCommand = (taskFlow?.commands || []).some((command) =>
     taskStatusIsCancellable(command.status)
   );
@@ -315,21 +249,24 @@ export function TaskFlowPage() {
       else setIsRefreshing(true);
       setError(null);
       try {
-        const data = await fetchTaskFlow(taskId);
-        if (data) {
-          setTaskFlow(data);
-          setLastRefresh(new Date());
-        } else {
-          setError("Failed to load task flow");
-        }
+        const data = await fetchTaskFlow(taskId, scope);
+        setTaskFlow(data);
+        setLastRefresh(new Date());
+        setRefused(false);
       } catch (err) {
-        setError(String(err));
+        // A refusal does not change by asking again: stop auto-refresh. A task not
+        // recorded yet (404) appears within the ingest interval, so keep trying.
+        if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
+          setRefused(true);
+          setAutoRefresh(false);
+        }
+        setError(err instanceof Error && err.message ? err.message : "Failed to load task flow");
       } finally {
         setLoading(false);
         setIsRefreshing(false);
       }
     },
-    [taskId]
+    [taskId, scope]
   );
 
   const handleCancelTask = async () => {
@@ -350,20 +287,25 @@ export function TaskFlowPage() {
     fetchData(true);
   }, [fetchData]);
 
+  // The feed names this task when its rows are written (also after it ends: late rows).
+  const { live } = useRecordsChanged(["runs"], () => void fetchData(false), {
+    taskId,
+    enabled: autoRefresh && Boolean(taskId),
+  });
   useEffect(() => {
     if (!autoRefresh || isTaskCompleted || !taskId) return;
-    const t = setInterval(() => fetchData(false), 3000);
+    const t = setInterval(() => fetchData(false), pollEvery(live, 3000));
     return () => clearInterval(t);
-  }, [autoRefresh, isTaskCompleted, taskId, fetchData]);
+  }, [autoRefresh, isTaskCompleted, taskId, fetchData, live]);
 
   const tasksPageHeader = (
     <div className="page-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
       <div>
         <Title level={2}>
           <UnorderedListOutlined style={{ marginRight: 12 }} />
-          Tasks
+          Runs
         </Title>
-        <Text type="secondary">View recent command executions and task flows</Text>
+        <Text type="secondary">One run's flow: every command it ran, with its timing and outcome</Text>
       </div>
     </div>
   );
@@ -372,10 +314,10 @@ export function TaskFlowPage() {
     return (
       <div>
         {tasksPageHeader}
-        <Alert type="warning" title="Missing task ID" description="Open this page from the Tasks table using the “Flow” button for a specific task." />
+        <Alert type="warning" title="Missing task ID" description="Open this page from Runs with a run's “Flow” button." />
         <div style={{ marginTop: 16 }}>
           <Button icon={<ArrowLeftOutlined />} onClick={handleBackToTasks}>
-            Back to Tasks
+            Back to Runs
           </Button>
         </div>
       </div>
@@ -402,16 +344,16 @@ export function TaskFlowPage() {
         {tasksPageHeader}
         <Alert type="error" title="Failed to load task flow" description={error} />
         <div style={{ marginTop: 16 }}>
-          <Button onClick={() => fetchData(true)}>Retry</Button>
-          <Button icon={<ArrowLeftOutlined />} onClick={handleBackToTasks} style={{ marginLeft: 8 }}>
-            Back to Tasks
+          {refused ? null : <Button onClick={() => fetchData(true)} style={{ marginRight: 8 }}>Retry</Button>}
+          <Button icon={<ArrowLeftOutlined />} onClick={handleBackToTasks}>
+            Back to Runs
           </Button>
         </div>
       </div>
     );
   }
 
-  const { commands = [], events = [] } = taskFlow ?? {};
+  const { commands = [] } = taskFlow ?? {};
   const familyColors = getCommandFamilyColors(isDarkMode);
 
   const tabItems = [
@@ -546,7 +488,7 @@ export function TaskFlowPage() {
                     }}
                   >
                     {commands.map((cmd) => {
-                      const additionalInfo = getAdditionalInfo(cmd);
+                      const additionalInfo = getCommandSubject(cmd);
                       const iterationLabel = getAgenticLoopIterationLabel(cmd);
                       const epochLabel = getResumeEpochLabel(cmd);
                       const statusColor = getStatusColorHex(cmd.status);
@@ -610,20 +552,17 @@ export function TaskFlowPage() {
                 </div>
                 {/* Command detail blocks - matching task_flow_popup.html */}
                 {commands.map((cmd) => {
-                  const workflowName = getWorkflowNameDisplay(cmd);
-                  const toolName = getToolNameDisplay(cmd);
-                  const modelName = getModelNameDisplay(cmd);
+                  const subject = getCommandSubject(cmd);
                   const iterationLabel = getAgenticLoopIterationLabel(cmd);
                   const epochLabel = getResumeEpochLabel(cmd);
                   const childIds = childMap[cmd.command_id] ?? [];
                   const inProgress = isCommandInProgress(cmd);
                   const full = fullCommandData[cmd.command_id];
                   const fullError = fullDataErrors[cmd.command_id];
-                  const truncated = isDisplayTruncated(cmd);
-                  const displayInputs =
-                    (full?.command_data as Record<string, unknown> | undefined) ?? cmd.inputs;
-                  const displayResults =
-                    (full?.result as Record<string, unknown> | undefined) ?? cmd.results;
+                  const displayInputs = full?.data as Record<string, unknown> | undefined;
+                  const displayResults = full?.result as Record<string, unknown> | undefined;
+                  const fullNote = full ? contentNote(full) : null;
+                  const reasonDraft = reasonFor[cmd.command_id] ?? "";
                   return (
                     <div
                       key={cmd.command_id}
@@ -652,40 +591,56 @@ export function TaskFlowPage() {
                       <p style={{ margin: "0 0 8px 0", fontSize: 13 }}>
                         <strong>Status:</strong> {cmd.status} | <strong>Duration:</strong>{" "}
                         {getDurationDisplay(cmd)} | <strong>Worker:</strong> {cmd.worker_id ?? "N/A"}
-                        {workflowName ? <> | <strong>Workflow:</strong> {workflowName}</> : null}
-                        {toolName ? <> | <strong>Tool:</strong> {toolName}</> : null}
-                        {modelName ? <> | <strong>Model:</strong> {modelName}</> : null}
+                        {subject ? <> | <strong>{getSubjectLabel(cmd)}:</strong> {subject}</> : null}
+                        {cmd.error_class ? <> | <strong>Error:</strong> {cmd.error_class}</> : null}
                         {iterationLabel ? <> | <strong>Loop:</strong> {iterationLabel}</> : null}
                         {epochLabel ? <> | <strong>Resume:</strong> {epochLabel}</> : null}
                       </p>
                       <div style={{ marginBottom: 8, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        {full ? (
-                          <Tag color="success">Full data loaded</Tag>
-                        ) : (
+                        {full ? null : (
                           <Button
                             size="small"
                             loading={loadingFullData[cmd.command_id] ?? false}
-                            type={truncated ? "primary" : "default"}
                             onClick={() => loadFullCommandData(cmd.command_id)}
                           >
-                            Load full data
+                            Show inputs and result
                           </Button>
-                        )}
-                        {truncated && !full && (
-                          <Text type="warning" style={{ fontSize: 12 }}>
-                            Some fields were truncated for display
-                          </Text>
                         )}
                         {fullError && (
                           <Text type="danger" style={{ fontSize: 12 }}>
                             {fullError}
                           </Text>
                         )}
+                        {fullNote && (
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            {fullNote}
+                          </Text>
+                        )}
+                        {needsReason[cmd.command_id] && !full ? (
+                          <>
+                            <Input
+                              size="small"
+                              style={{ width: 320 }}
+                              placeholder="Why you need this command's inputs and result"
+                              value={reasonDraft}
+                              aria-label="Reason to read this command's inputs and result"
+                              onChange={(e) => setReasonFor((prev) => ({ ...prev, [cmd.command_id]: e.target.value }))}
+                            />
+                            <Button
+                              size="small"
+                              disabled={!reasonValid(reasonDraft)}
+                              loading={loadingFullData[cmd.command_id] ?? false}
+                              onClick={() => loadFullCommandData(cmd.command_id, reasonDraft.trim())}
+                            >
+                              Read with this reason
+                            </Button>
+                          </>
+                        ) : null}
                       </div>
                       {displayInputs != null && Object.keys(displayInputs).length > 0 && (
                         <details style={{ marginTop: 8 }} open>
                           <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
-                            Inputs ({Object.keys(displayInputs).length} keys{full?.command_data ? ", full" : ""})
+                            Inputs ({Object.keys(displayInputs).length} keys)
                           </summary>
                           <pre style={jsonContentStyle}>
                             {JSON.stringify(displayInputs, null, 2)}
@@ -719,7 +674,7 @@ export function TaskFlowPage() {
                       {displayResults != null && Object.keys(displayResults).length > 0 && (
                         <details style={{ marginTop: 8 }} open>
                           <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
-                            Results ({Object.keys(displayResults).length} keys{full?.result ? ", full" : ""})
+                            Result ({Object.keys(displayResults).length} keys)
                           </summary>
                           <pre style={jsonContentStyle}>
                             {JSON.stringify(displayResults, null, 2)}
@@ -733,138 +688,6 @@ export function TaskFlowPage() {
             ) : (
               <Text type="secondary">No commands</Text>
             )}
-          </div>
-        );
-      })(),
-    },
-    {
-      key: "events",
-      label: (
-        <span>
-          <UnorderedListOutlined /> Events ({events.length})
-        </span>
-      ),
-      children: (() => {
-        const eventTypes = [...new Set(events.map((e) => e.kind || "unknown"))].sort();
-        const filteredEvents =
-          eventFilterType === "all"
-            ? events
-            : events.filter((e) => (e.kind || "unknown") === eventFilterType);
-        const displayEvents = filteredEvents.slice(0, 100);
-        return (
-          <div style={{ paddingTop: 8 }}>
-            <div
-              style={{
-                marginBottom: 15,
-                display: "flex",
-                alignItems: "center",
-                gap: 15,
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span style={{ fontSize: 14 }}>Filter by type:</span>
-                <Select
-                  value={eventFilterType}
-                  onChange={setEventFilterType}
-                  options={[
-                    { value: "all", label: "All Events" },
-                    ...eventTypes.map((t) => ({ value: t, label: t })),
-                  ]}
-                  style={{ minWidth: 160 }}
-                  size="small"
-                />
-              </div>
-            </div>
-            <div>
-              {events.length > 0 ? (
-                <>
-                  {displayEvents.length > 0 ? (
-                    displayEvents.map((event: TaskFlowEvent, idx: number) => {
-                const commandId = event.command_id ?? (event.data?.command_id as string | undefined);
-                const commandType =
-                  event.command_type ?? (event.data?.command_type as string | undefined);
-                return (
-                  <Card
-                    key={idx}
-                    size="small"
-                    style={{ marginBottom: 8, background: token.colorBgElevated }}
-                    styles={{ body: { padding: 10 } }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        marginBottom: 6,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <Tag color="purple">{event.kind}</Tag>
-                      <Text type="secondary" style={{ fontSize: 11 }}>
-                        {event.timestamp
-                          ? new Date(event.timestamp).toLocaleString()
-                          : "—"}
-                      </Text>
-                      {commandType && (
-                        <Tag color="blue" style={{ fontSize: 10 }}>
-                          {commandType}
-                        </Tag>
-                      )}
-                      {commandId && (
-                        <Text code style={{ fontSize: 10 }}>
-                          {commandId.slice(0, 12)}...
-                        </Text>
-                      )}
-                    </div>
-                    {event.data && Object.keys(event.data).length > 0 && (
-                      <details>
-                        <summary
-                          style={{
-                            cursor: "pointer",
-                            fontSize: 12,
-                            color: token.colorPrimary,
-                          }}
-                        >
-                          Event Data ({Object.keys(event.data).length} fields)
-                        </summary>
-                        <pre
-                          style={{
-                            fontSize: 12,
-                            background: token.colorFillSecondary,
-                            padding: 10,
-                            borderRadius: 4,
-                            marginTop: 4,
-                            marginBottom: 0,
-                            whiteSpace: "pre-wrap",
-                            wordBreak: "break-all",
-                            fontFamily: "monospace",
-                          }}
-                        >
-                          {JSON.stringify(event.data, null, 2)}
-                        </pre>
-                      </details>
-                    )}
-                  </Card>
-                );
-              })
-                  ) : (
-                    <Text type="secondary" style={{ textAlign: "center", padding: 20, display: "block" }}>
-                      No events match the selected filter.
-                    </Text>
-                  )}
-                  {filteredEvents.length > 100 && (
-                    <Text type="secondary" style={{ display: "block", textAlign: "center", padding: 8 }}>
-                      Showing first 100 of {filteredEvents.length} events
-                    </Text>
-                  )}
-                </>
-              ) : (
-                <Text type="secondary" style={{ textAlign: "center", padding: 20, display: "block" }}>
-                  No events
-                </Text>
-              )}
-            </div>
           </div>
         );
       })(),
@@ -892,7 +715,7 @@ export function TaskFlowPage() {
             onClick={handleBackToTasks}
             style={{ paddingLeft: 0, marginBottom: 12, height: "auto" }}
           >
-            Back to Tasks
+            Back to Runs
           </Button>
           <Title level={4} style={{ margin: 0 }}>
             Task ID: <Text code copyable={{ text: taskId }}>{taskId.slice(0, 16)}…</Text>
@@ -977,12 +800,12 @@ export function TaskFlowPage() {
           </div>
           {(() => {
             const completed = commands.filter((c) =>
-              ["completed", "success"].includes((c.status || "").toLowerCase())
+              (c.status || "").toLowerCase() === "completed"
             ).length;
             const running = commands.filter((c) => isCommandRunning(c.status)).length;
             const suspended = commands.filter((c) => isCommandSuspended(c.status)).length;
             const failed = commands.filter((c) =>
-              ["failed", "error"].includes((c.status || "").toLowerCase())
+              (c.status || "").toLowerCase() === "failed"
             ).length;
             const total = commands.length;
             const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;

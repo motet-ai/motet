@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_external]
 
@@ -45,11 +46,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_conversations_api")
     sa_manager = ServiceAccountManager(redis_client)
 
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-conversations-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -73,6 +74,7 @@ def test_headers(test_service_account_token):
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches a conversations command to a worker
 def test_list_conversations(test_headers):
     """Test listing conversations."""
     with with_env({
@@ -102,6 +104,7 @@ def test_list_conversations(test_headers):
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches a conversations command to a worker
 def test_list_conversations_requires_auth():
     """Test that listing conversations requires authentication."""
     with with_env({
@@ -129,6 +132,7 @@ def test_list_conversations_requires_auth():
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches a conversations command to a worker
 def test_get_conversation_details(test_headers):
     """Test getting conversation details."""
     with with_env({
@@ -161,6 +165,7 @@ def test_get_conversation_details(test_headers):
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches a conversations command to a worker
 def test_get_conversation_details_requires_auth():
     """Test that getting conversation details requires authentication."""
     with with_env({
@@ -188,6 +193,7 @@ def test_get_conversation_details_requires_auth():
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches a conversations command to a worker
 def test_clear_conversation(test_headers, test_service_account_token):
     """Owner can clear a conversation they have claimed (issue #139)."""
     import uuid
@@ -196,7 +202,7 @@ def test_clear_conversation(test_headers, test_service_account_token):
 
     conversation_id = f"test-clear-{uuid.uuid4().hex[:12]}"
     # SA bearer identity wins over X-Principal-Id when insecure headers are off.
-    principal_id = f"service-account:test-conversations-api"
+    principal_id = "service-account:test-conversations-api"
 
     with with_env({
         "MOTET_API_KEY": "test-key",
@@ -205,7 +211,7 @@ def test_clear_conversation(test_headers, test_service_account_token):
     }):
         # Claim ownership before clear — clear uses bind_if_unclaimed=False.
         authorize_conversation_access_sync(
-            motet_id="production",
+            project_id="production",
             tenant_id="test-tenant",
             principal_id=principal_id,
             conversation_id=conversation_id,
@@ -236,6 +242,7 @@ def test_clear_conversation(test_headers, test_service_account_token):
 
 
 @pytest.mark.integration
+@pytest.mark.distributed  # dispatches a conversations command to a worker
 def test_clear_unowned_conversation_is_forbidden(test_headers):
     """Clearing an unclaimed / foreign conversation_id returns 403 (issue #139)."""
     import uuid

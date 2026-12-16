@@ -4,21 +4,55 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
+ * Author: Matt Chisholm <matt@motet.dev>
+ * Last Modified: 2026-12-07
+ *
  * Description:
  *     Collapsible right sidebar using Ant Design Layout.Sider.
- *     Contains AI assistant chat for contextual help.
+ *     Contains AI assistant chat for contextual help. Manage shows it to
+ *     the platform role only, whom its agent (``motet_admin``) serves.
+ *     Each message names the page it was sent from: ``current_page`` is the
+ *     route without its leading slash (``activity/runs``; core.page_context
+ *     maps it to a read) and
+ *     ``page_state.entry`` the navigation entry that holds it.
+ *
+ *     The conversation is ``useChat`` from ``@motet/react``: the same turn
+ *     runner, reattach and event reducer Chat Explorer uses. The panel
+ *     shows the stored conversation again when it reopens. The admin
+ *     assistant's turns do not read the stored conversation, so each turn
+ *     sends the messages so far with the new one (``sendTranscript``). A failed
+ *     turn (an ``error`` event, a refused request or a network failure) is
+ *     on the reply as a structured error and rendered as a notice, never as
+ *     the assistant's reply text. Retry sends the person's message again in
+ *     place of the failed exchange.
+ *
+ * Dependencies:
+ *     - antd: Layout.Sider, Card, List, Alert, Input
+ *     - @motet/react: MotetProvider, useChat
+ *     - @motet/client: turnErrorOf, retryAfterHint
+ *
+ * Usage:
+ *     <RightSidebar token={token} collapsed={c} setCollapsed={setC} scope={scope}
+ *       currentPath={path} buildHeaders={getAuthHeaders} darkMode={dark} />
+ *
+ * Notes:
+ *     The assistant conversation id lives under ADMIN_CONVERSATION_STORAGE_KEY;
+ *     Logout removes it so the next person starts a new conversation.
  */
 import { useMemo, useState, useRef, useEffect } from "react";
-import { Button, Layout, Space, Typography, Card, Input, List, Tag } from "antd";
+import { Alert, Button, Layout, Space, Typography, Card, Input, List, Tag } from "antd";
 import {
   MessageOutlined,
   ExpandAltOutlined,
   ShrinkOutlined,
   SendOutlined,
   PlusOutlined,
+  ReloadOutlined,
 } from "@ant-design/icons";
-import { parseSseBuffer } from "@motet/ui-common";
+import { retryAfterHint, turnErrorOf, type ChatTurnError } from "@motet/client";
+import { MotetProvider, useChat } from "@motet/react";
 import type { Scope } from "../hooks/useScope";
+import { entryKeyOf } from "./navModel";
 import { MarkdownWithMermaid } from "../components/MarkdownWithMermaid";
 
 const { Sider } = Layout;
@@ -35,12 +69,17 @@ interface RightSidebarProps {
   darkMode: boolean;
 }
 
-interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-}
+/** A turn that ended with no reply and no failure of its own. */
+const EMPTY_REPLY: ChatTurnError = {
+  code: "empty_reply",
+  message: "No response received.",
+  retryable: true,
+  retryAfterSeconds: null,
+};
 
-const STORAGE_KEY = "admin_dashboard_admin_conversation_id";
+/** localStorage key for the assistant conversation id; cleared on Logout. */
+export const ADMIN_CONVERSATION_STORAGE_KEY = "admin_dashboard_admin_conversation_id";
+const STORAGE_KEY = ADMIN_CONVERSATION_STORAGE_KEY;
 
 function makeConversationId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -50,23 +89,31 @@ function makeConversationId(): string {
 }
 
 function currentPageFromPath(path: string): string {
-  const normalized = (path || "").replace(/^\/+/, "");
-  if (!normalized) return "workers";
-  return normalized.split("/")[0] || "workers";
+  return (path || "").replace(/^\/+/, "").replace(/\/+$/, "") || "home";
 }
 
-export function RightSidebar({
+/** The sidebar, with the assistant's requests sent as the signed-in person. */
+export function RightSidebar(props: RightSidebarProps) {
+  const headers = useRef(props.buildHeaders);
+  headers.current = props.buildHeaders;
+  // One access for the sidebar's life: it asks for the headers before each request.
+  const access = useMemo(() => () => ({ headers: headers.current() }), []);
+  return (
+    <MotetProvider access={access}>
+      <AssistantSidebar {...props} />
+    </MotetProvider>
+  );
+}
+
+function AssistantSidebar({
   token,
   collapsed,
   setCollapsed,
   scope,
   currentPath,
-  buildHeaders,
   darkMode,
 }: RightSidebarProps) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
-  const [isSending, setIsSending] = useState(false);
   const [conversationId, setConversationId] = useState<string>(() => {
     const existing = localStorage.getItem(STORAGE_KEY);
     if (existing && existing.startsWith("admin:")) return existing;
@@ -76,7 +123,28 @@ export function RightSidebar({
   });
 
   const currentPage = useMemo(() => currentPageFromPath(currentPath), [currentPath]);
+  const currentEntry = useMemo(() => entryKeyOf(currentPath), [currentPath]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const { messages, busy: isSending, send, retry } = useChat({
+    conversationId,
+    agentId: "motet_admin",
+    surfaceId: "ops_dashboard",
+    resume: true,
+    // The admin assistant's turns do not read the stored conversation, so the page sends it.
+    sendTranscript: true,
+    context: () => ({
+      page_context: {
+        current_page: currentPage,
+        page_state: {
+          tenant_id: scope.tenantId,
+          project_id: scope.projectId,
+          route: currentPath,
+          entry: currentEntry,
+        },
+      },
+    }),
+  });
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -86,95 +154,13 @@ export function RightSidebar({
     const nextId = makeConversationId();
     setConversationId(nextId);
     localStorage.setItem(STORAGE_KEY, nextId);
-    setMessages([]);
   };
 
   const sendMessage = async () => {
     const text = input.trim();
     if (!text || isSending) return;
-
-    const nextMessages: ChatMessage[] = [...messages, { role: "user", content: text }];
-    setMessages(nextMessages);
     setInput("");
-    setIsSending(true);
-
-    let assistantText = "";
-    setMessages([...nextMessages, { role: "assistant", content: "" }]);
-
-    try {
-      const payload = {
-        stream: true,
-        agent_id: "motet_admin",
-        surface_id: "ops_dashboard",
-        conversation_id: conversationId,
-        messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
-        context: {
-          page_context: {
-            current_page: currentPage,
-            page_state: {
-              tenant_id: scope.tenantId,
-              motet_id: scope.motetId,
-              route: currentPath,
-            },
-          },
-        },
-      };
-
-      const response = await fetch("/api/v1/chat", {
-        method: "POST",
-        headers: buildHeaders(),
-        body: JSON.stringify(payload),
-      });
-      if (!response.ok || !response.body) {
-        throw new Error(`Chat request failed (${response.status})`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split("\n\n");
-        buffer = parts.pop() || "";
-        const events = parseSseBuffer(parts.join("\n\n"));
-        for (const ev of events) {
-          const dataObj = typeof ev.data === "object" && ev.data ? ev.data : null;
-          const tokenText =
-            typeof ev.data === "string"
-              ? ev.data
-              : dataObj?.t ?? dataObj?.text ?? dataObj?.delta ?? dataObj?.content ?? "";
-
-          if (ev.event === "token" || ev.event === "text_delta") {
-            assistantText += tokenText;
-            setMessages([...nextMessages, { role: "assistant", content: assistantText }]);
-          } else if (
-            ev.event === "message" &&
-            (dataObj?.type === "text_delta" || dataObj?.event === "text_delta")
-          ) {
-            assistantText += tokenText;
-            setMessages([...nextMessages, { role: "assistant", content: assistantText }]);
-          } else if (ev.event === "end" && !assistantText) {
-            const fallback =
-              (typeof ev.data === "object" && (ev.data?.content || ev.data?.final_response || ev.data?.response)) || "";
-            assistantText = String(fallback || "");
-            setMessages([...nextMessages, { role: "assistant", content: assistantText }]);
-          } else if (ev.event === "error") {
-            const errText = typeof ev.data === "string" ? ev.data : ev.data?.error || "unknown error";
-            assistantText = assistantText || `Error: ${errText}`;
-            setMessages([...nextMessages, { role: "assistant", content: assistantText }]);
-          }
-        }
-      }
-      if (!assistantText) {
-        setMessages([...nextMessages, { role: "assistant", content: "No response received." }]);
-      }
-    } catch (error: any) {
-      setMessages([...nextMessages, { role: "assistant", content: `Error: ${String(error?.message || error)}` }]);
-    } finally {
-      setIsSending(false);
-    }
+    await send(text);
   };
 
   return (
@@ -238,20 +224,59 @@ export function RightSidebar({
                   <>
                     <List
                       dataSource={messages}
-                      renderItem={(item) => (
-                        <List.Item style={{ display: "block", padding: "6px 0" }}>
-                          <Text strong={item.role === "user"}>
-                            {item.role === "user" ? "You" : "Admin Assistant"}
-                          </Text>
-                          <div style={{ marginTop: 4, fontSize: 12 }}>
-                            {item.role === "assistant" ? (
-                              <MarkdownWithMermaid content={item.content || ""} darkMode={darkMode} />
-                            ) : (
-                              item.content
+                      renderItem={(item, index) => {
+                        const streaming = isSending && index === messages.length - 1;
+                        const error = item.role !== "assistant" || streaming
+                          ? null
+                          : turnErrorOf(item) ?? (item.content.trim() ? null : EMPTY_REPLY);
+                        const failedOnly = error && !item.content.trim();
+                        const hint = error ? retryAfterHint(error) : "";
+                        return (
+                          <List.Item style={{ display: "block", padding: "6px 0" }}>
+                            {failedOnly ? null : (
+                              <Text strong={item.role === "user"}>
+                                {item.role === "user" ? "You" : "Admin Assistant"}
+                              </Text>
                             )}
-                          </div>
-                        </List.Item>
-                      )}
+                            <div style={{ marginTop: 4, fontSize: 12 }}>
+                              {item.role === "assistant" ? (
+                                item.content ? (
+                                  <MarkdownWithMermaid content={item.content} darkMode={darkMode} />
+                                ) : null
+                              ) : (
+                                item.content
+                              )}
+                            </div>
+                            {error ? (
+                              <Alert
+                                type={error.retryable ? "warning" : "error"}
+                                showIcon
+                                title="The reply could not be completed"
+                                description={
+                                  <>
+                                    <div>{error.message}</div>
+                                    {hint ? <div>{hint}</div> : null}
+                                  </>
+                                }
+                                action={
+                                  error.retryable && index === messages.length - 1 ? (
+                                    <Button
+                                      size="small"
+                                      icon={<ReloadOutlined />}
+                                      onClick={() => void retry()}
+                                      disabled={isSending}
+                                      aria-label="Retry the last message"
+                                    >
+                                      Retry
+                                    </Button>
+                                  ) : undefined
+                                }
+                                style={{ marginTop: 6 }}
+                              />
+                            ) : null}
+                          </List.Item>
+                        );
+                      }}
                     />
                     <div ref={messagesEndRef} />
                   </>

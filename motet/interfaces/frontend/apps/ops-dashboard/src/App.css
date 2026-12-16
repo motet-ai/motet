@@ -24,6 +24,19 @@ html, body, #root {
   z-index: 20;
 }
 
+/* The header's words stay on one line; where the header is narrow the brand label goes first. */
+.app-header .app-brand-label,
+.app-header .organization-name,
+.app-header .viewing-chip {
+  white-space: nowrap;
+}
+
+@media (max-width: 1024px) {
+  .app-brand-label {
+    display: none;
+  }
+}
+
 .app-shell > .app-body {
   flex: 1;
   min-height: 0;
@@ -276,13 +289,15 @@ html, body, #root {
     height: 100%;
   }
 
-  .ant-layout-sider-collapsed {
+  /* The left menu folds to its rail of icons in the page's flow, so it never covers the page; opened, it lies
+     over the page until a menu click or the fold button closes it. */
+  .app-sider.ant-layout-sider-collapsed {
+    position: relative;
+  }
+
+  .ant-layout-sider-collapsed:not(.app-sider) {
     width: 0 !important;
     min-width: 0 !important;
     flex: 0 0 0 !important;
-  }
-
-  .app-brand-label {
-    display: none;
   }
 }

@@ -11,7 +11,7 @@ import json
 import pytest
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import Mock, patch
 from fastapi import Request, HTTPException
 
 from motet.core.config import Config
@@ -72,8 +72,9 @@ def test_extract_principal_service_account(config, mock_request):
             name="ci-pipeline",
             principal_id="service-account:ci-pipeline",
             tenant_id="acme-corp",
-            motet_id="production",
+            project_id="production",
             roles=["admin", "ci"],
+            scope="api",
             created_at=datetime.utcnow(),
             expires_at=datetime.utcnow() + timedelta(days=365),
             created_by="alice@acme.com"
@@ -89,7 +90,8 @@ def test_extract_principal_service_account(config, mock_request):
             assert principal is not None
             assert principal.id == "service-account:ci-pipeline"
             assert principal.tenant_id == "acme-corp"
-            assert "admin" in principal.roles
+            assert principal.roles == ["ci"]
+            assert principal.claims["ignored_roles"] == ["admin"]
             assert principal.claims["type"] == "service_account"
 
 
@@ -105,7 +107,7 @@ def test_extract_principal_jwt_with_jwks(config, mock_request):
     public_key = private_key.public_key()
     
     # Serialize public key to JWK format
-    public_pem = public_key.public_bytes(
+    public_key.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
@@ -177,7 +179,8 @@ def test_extract_principal_jwt_with_static_key(config, mock_request):
     claims = {
         "sub": "user-123",
         "tenant_id": "acme-corp",
-        "roles": ["admin", "user"],
+        "roles": ["admin", "user", "offline_access", "default-roles-motet"],
+        "organization": {"acme-corp": {"groups": ["/roles/user"]}, "globex": {"groups": ["/roles/tenant-admin"]}},
         "iat": int(time.time()),
         "exp": int(time.time()) + 3600
     }
@@ -198,7 +201,19 @@ def test_extract_principal_jwt_with_static_key(config, mock_request):
     assert principal is not None
     assert principal.id == "user-123"
     assert principal.tenant_id == "acme-corp"
-    assert "admin" in principal.roles
+    # "user" from the organization's group; the realm "admin" grants nothing
+    # (Keycloak's default realm roles are not reported), and globex's admin
+    # group does not reach acme-corp.
+    assert principal.roles == ["user"]
+    assert principal.claims["ignored_roles"] == ["admin"]
+    assert "group roles/admin" in principal.claims["ignored_role_reasons"]["admin"]
+
+    # A token without roles or role groups has no roles: its OAuth scopes are not roles.
+    scoped = {k: v for k, v in claims.items() if k not in ("roles", "organization")}
+    scoped["scope"] = "openid email profile organization"
+    mock_request.headers = {"Authorization": f"Bearer {jwt.encode(scoped, private_key, algorithm='RS256')}"}
+    mock_request.state = SimpleNamespace()
+    assert extract_principal(config, mock_request).roles == []
 
 
 @pytest.mark.unit
@@ -217,8 +232,8 @@ def test_extract_principal_headers_dev_mode(config, mock_request):
     assert principal is not None
     assert principal.id == "dev-user"
     assert principal.tenant_id == "dev-tenant"
-    assert "admin" in principal.roles
-    assert "user" in principal.roles
+    assert principal.roles == ["user"]
+    assert principal.claims["ignored_roles"] == ["admin"]
     assert principal.claims["type"] == "header"
 
 
@@ -263,6 +278,24 @@ def test_extract_principal_from_claims_rejects_reserved_system_principal(config)
 
 
 @pytest.mark.unit
+def test_extract_principal_from_claims_requires_tenant(config):
+    """Missing tenant claim is rejected; azp is not a tenant."""
+    claims = {"sub": "user-123", "azp": "motet-ai-stack"}
+
+    with pytest.raises(ValueError, match="missing tenant"):
+        extract_principal_from_claims(claims, config)
+
+
+@pytest.mark.unit
+def test_extract_principal_from_claims_requires_a_subject(config):
+    """Claims with neither the subject claim nor client_id name no principal."""
+    claims = {"tenant_id": "acme-corp"}
+
+    with pytest.raises(ValueError, match="Unable to extract principal_id"):
+        extract_principal_from_claims(claims, config)
+
+
+@pytest.mark.unit
 def test_extract_principal_no_auth(config, mock_request):
     """Test principal extraction with no authentication."""
     mock_request.headers = {}
@@ -301,19 +334,85 @@ def test_extract_principal_tenant_mapping(config, mock_request):
 
 
 @pytest.mark.unit
-def test_extract_principal_global_tenant_scope(config, mock_request):
-    """Tenant scope is marked global when configured."""
-    config.tenant_id_map_json = json.dumps({"org-global": "motet-global"})
-    config.tenant_global_ids = "motet-global"
+def test_a_tenant_scope_claim_from_the_token_is_dropped(config, mock_request):
+    """The IdP cannot grant cross-tenant reads: ``tenant_scope`` in a token is ignored."""
+    config.tenant_id_map_json = json.dumps({"org-global": "platform"})
     mock_request.headers = {"Authorization": "Bearer global-token"}
-    
+
     with patch('motet.core.security.auth._verify_jwt_token') as mock_verify:
-        mock_verify.return_value = {"sub": "user-123", "tenant_id": "org-global"}
+        mock_verify.return_value = {"sub": "user-123", "tenant_id": "org-global", "tenant_scope": "global"}
         principal = extract_principal(config, mock_request)
-    
+
     assert principal is not None
-    assert principal.tenant_id == "motet-global"
-    assert principal.claims.get("tenant_scope") == "global"
+    assert principal.tenant_id == "platform"
+    assert "tenant_scope" not in principal.claims
+
+
+@pytest.mark.unit
+def test_motet_admin_applies_only_in_the_operator_tenant(config, mock_request):
+    """``motet-admin`` is kept for a principal of ``operator`` and ignored, with the reason, elsewhere (``platform`` included)."""
+    config.allow_insecure_principal_headers = True
+
+    mock_request.headers = {"X-Principal-Id": "root", "X-Tenant-Id": "operator", "X-Roles": "motet-admin"}
+    assert extract_principal(config, mock_request).roles == ["motet-admin"]
+
+    for tenant_id, roles, kept in (("acme", "motet-admin,tenant-admin", ["tenant-admin"]), ("platform", "motet-admin", [])):
+        other = Mock()
+        other.headers = {"X-Principal-Id": "root", "X-Tenant-Id": tenant_id, "X-Roles": roles}
+        other.client = mock_request.client
+        principal = extract_principal(config, other)
+        assert principal.roles == kept
+        assert principal.claims["ignored_roles"] == ["motet-admin"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("claims", [
+    {"sub": "u", "orgs": ["/orgs/acme", "/orgs/globex"]},
+    {"sub": "u", "tenant_id": ["acme", "globex"]},
+])
+def test_a_single_tenant_claim_naming_two_organizations_is_refused(config, mock_request, claims):
+    """A claim that should name one tenant is never resolved by claim order."""
+    config.jwt_tenant_claims = "tenant_id"
+    mock_request.headers = {"Authorization": "Bearer two-orgs"}
+
+    with patch("motet.core.security.auth._verify_jwt_token") as mock_verify:
+        mock_verify.return_value = claims
+        with pytest.raises(HTTPException) as refused:
+            extract_principal(config, mock_request)
+
+    assert refused.value.status_code == 403
+    assert "more than one organization" in refused.value.detail
+
+
+@pytest.mark.unit
+def test_a_membership_claim_naming_two_organizations_needs_one_named(config, mock_request):
+    """The membership claim lists every organization; the request names one, never a default."""
+    claims = {"sub": "u", "organization": {"acme": {"id": "1"}, "platform": {"id": "2"}}}
+    mock_request.headers = {"Authorization": "Bearer two-orgs"}
+
+    with patch("motet.core.security.auth._verify_jwt_token", return_value=dict(claims)):
+        with pytest.raises(HTTPException) as refused:
+            extract_principal(config, mock_request)
+    assert refused.value.status_code == 400
+    assert refused.value.error.code.value == "organization_required"
+
+    mock_request.headers = {"Authorization": "Bearer two-orgs", "X-Motet-Organization": "acme"}
+    mock_request.state = SimpleNamespace()
+    with patch("motet.core.security.auth._verify_jwt_token", return_value=dict(claims)):
+        assert extract_principal(config, mock_request).tenant_id == "acme"
+
+
+@pytest.mark.unit
+def test_a_token_naming_one_organization_object_resolves(config, mock_request):
+    """A membership claim with a single organization is that tenant."""
+    config.jwt_tenant_claims = "tenant_id"
+    mock_request.headers = {"Authorization": "Bearer one-org"}
+
+    with patch("motet.core.security.auth._verify_jwt_token") as mock_verify:
+        mock_verify.return_value = {"sub": "u", "organization": {"platform": {"id": "2"}}}
+        principal = extract_principal(config, mock_request)
+
+    assert principal.tenant_id == "platform"
 
 
 @pytest.mark.unit
@@ -365,7 +464,7 @@ def test_verify_jwt_token_with_jwks(config):
     
     # Generate test RSA key pair
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_key = private_key.public_key()
+    private_key.public_key()
     
     # Create test JWT
     claims = {
@@ -390,6 +489,78 @@ def test_verify_jwt_token_with_jwks(config):
         
         # Should return None if key not found
         assert result is None
+
+
+def _rsa_key_pair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+    return private_key, public_pem
+
+
+def _signed_token(private_key, **extra_claims) -> str:
+    import jwt
+
+    claims = {"sub": "user-123", "iat": int(time.time()), "exp": int(time.time()) + 3600, **extra_claims}
+    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "test-key-id"})
+
+
+def _verify_with_jwks(config, private_key, token):
+    import json as _json
+    from jwt.algorithms import RSAAlgorithm
+
+    jwk = _json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk["kid"] = "test-key-id"
+    config.jwt_jwks_url = "https://keycloak.example.com/realms/motet/protocol/openid-connect/certs"
+    with patch("requests.get") as mock_get:
+        mock_get.return_value.json.return_value = {"keys": [jwk]}
+        mock_get.return_value.raise_for_status = Mock()
+        return _verify_jwt_token(config, token, _JWKSCache())
+
+
+@pytest.mark.unit
+def test_jwks_token_with_the_configured_audience_verifies(config):
+    private_key, _ = _rsa_key_pair()
+    config.jwt_audience = "motet-ai-stack"
+
+    claims = _verify_with_jwks(config, private_key, _signed_token(private_key, aud="motet-ai-stack"))
+
+    assert claims is not None
+    assert claims["sub"] == "user-123"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("extra", [{"aud": "some-other-client"}, {}], ids=["wrong-aud", "no-aud"])
+def test_jwks_token_without_the_configured_audience_is_refused(config, extra):
+    private_key, _ = _rsa_key_pair()
+    config.jwt_audience = "motet-ai-stack"
+
+    assert _verify_with_jwks(config, private_key, _signed_token(private_key, **extra)) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "setting, extra",
+    [
+        ({"jwt_audience": "motet-ai-stack"}, {"aud": "some-other-client"}),
+        ({"jwt_issuer": "https://keycloak.example.com/realms/motet"}, {"iss": "https://evil.example.com"}),
+    ],
+    ids=["audience", "issuer"],
+)
+def test_static_key_token_checks_issuer_and_audience(config, setting, extra):
+    private_key, public_pem = _rsa_key_pair()
+    config.jwt_public_key_pem = public_pem
+    for name, value in setting.items():
+        setattr(config, name, value)
+
+    assert _verify_jwt_token(config, _signed_token(private_key, **extra)) is None
+    matching = {"aud": setting.get("jwt_audience")} if "jwt_audience" in setting else {"iss": setting["jwt_issuer"]}
+    assert _verify_jwt_token(config, _signed_token(private_key, **matching)) is not None
 
 
 @pytest.mark.unit
@@ -599,8 +770,7 @@ def test_extract_principal_multiple_roles(config, mock_request):
     assert principal is not None
     assert principal.id == "test-user"
     assert principal.tenant_id == "test-tenant"
-    assert len(principal.roles) == 4
-    assert "admin" in principal.roles
+    assert principal.roles == ["user", "developer", "viewer"]
     assert "user" in principal.roles
     assert "developer" in principal.roles
     assert "viewer" in principal.roles

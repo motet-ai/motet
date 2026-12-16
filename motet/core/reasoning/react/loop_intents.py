@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-25
 
 Description:
     Intent payloads the in-process ReAct iteration returns when Turn Runtime
@@ -41,6 +41,8 @@ TURN_INTENT_KEY = "__turn_intent__"
 INTENT_HANDBACK = "handback"
 INTENT_NESTED_WORKFLOW = "nested_workflow"
 INTENT_BUDGET_STOP = "budget_stop"
+INTENT_APPROVAL = "approval"
+INTENT_SPAWN_WAIT = "spawn_wait"
 
 
 def is_turn_intent(result: Any) -> bool:
@@ -71,6 +73,8 @@ def calls_require_handback(
 
 
 __all__ = [
+    "INTENT_APPROVAL",
+    "INTENT_SPAWN_WAIT",
     "INTENT_BUDGET_STOP",
     "INTENT_HANDBACK",
     "INTENT_NESTED_WORKFLOW",

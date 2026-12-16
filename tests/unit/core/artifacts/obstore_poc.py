@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-10-20
 
 Description:
     Shared live checks for the obstore S3 artifact transport. Writes a short-lived
@@ -84,6 +84,11 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 DEFAULT_BUCKET = "qa-ec2-artifacts-498735610895"
 DEFAULT_REGION = "us-east-1"
@@ -208,26 +213,26 @@ def run_qa_obstore_poc(
             kind="user_upload",
             tenant_id="poc-tenant",
             principal_id="poc-user",
-            motet_id="default",
+            project_id="default",
         )
         json_id = store.put(
             payload={"hello": "obstore"},
             content_type="application/json",
             tenant_id="poc-tenant",
             principal_id="poc-user",
-            motet_id="default",
+            project_id="default",
         )
         got_video = store.get(
-            video_id, tenant_id="poc-tenant", principal_id="poc-user", motet_id="default"
+            video_id, tenant_id="poc-tenant", principal_id="poc-user", project_id="default"
         )
         got_range = store.get_range(
-            video_id, 0, 15, tenant_id="poc-tenant", principal_id="poc-user", motet_id="default"
+            video_id, 0, 15, tenant_id="poc-tenant", principal_id="poc-user", project_id="default"
         )
         got_json = store.get(
-            json_id, tenant_id="poc-tenant", principal_id="poc-user", motet_id="default"
+            json_id, tenant_id="poc-tenant", principal_id="poc-user", project_id="default"
         )
         video_meta = store.get_metadata(
-            video_id, tenant_id="poc-tenant", principal_id="poc-user", motet_id="default"
+            video_id, tenant_id="poc-tenant", principal_id="poc-user", project_id="default"
         )
         store_object_key = None
         if video_meta is not None:
@@ -242,8 +247,8 @@ def run_qa_obstore_poc(
         if json_object_key:
             keys.append(json_object_key)
             keys.append(store._metadata_object_key(json_object_key))
-        store.delete(video_id, tenant_id="poc-tenant", principal_id="poc-user", motet_id="default")
-        store.delete(json_id, tenant_id="poc-tenant", principal_id="poc-user", motet_id="default")
+        store.delete(video_id, tenant_id="poc-tenant", principal_id="poc-user", project_id="default")
+        store.delete(json_id, tenant_id="poc-tenant", principal_id="poc-user", project_id="default")
 
         report.update(
             {

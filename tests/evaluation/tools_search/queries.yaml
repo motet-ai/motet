@@ -1,0 +1,336 @@
+# Tool search evaluation: what an agent asks core.tools_search, and the tool that should come back.
+#
+# `expect` names the tool(s) that answer the query; any one of them in the top 5 is a hit, and the
+# first of them found gives the reciprocal rank. Categories:
+#   intent        a paraphrased English intent, no tool name in it
+#   name          a fragment of the tool's name, as an agent that half-remembers it writes
+#   builtin       an intent a Motet builtin answers (the shipped descriptions are the catalog's)
+#   multilingual  the same kind of intent in another language, against English descriptions
+#   skill         a task an agent skill answers; `expect_skill` names it (by its SKILL.md name) and the hit is
+#                 that skill in the result's skill group (skills.py: the vendor fixtures, skills-demo, distractors)
+#   mixed         a task a tool and a skill both plausibly answer; `expect` and `expect_skill` both score
+
+queries:
+  # --- intent ---
+  - id: intent_email_report
+    category: intent
+    query: "email the quarterly report to the finance team"
+    expect: [mcp.google_workspace.send_gmail_message]
+  - id: intent_calendar_tomorrow
+    category: intent
+    query: "what is on my calendar tomorrow"
+    expect: [mcp.google_workspace.list_calendar_events]
+  - id: intent_book_meeting
+    category: intent
+    query: "book a meeting with Ana next Tuesday at ten"
+    expect: [mcp.google_workspace.create_calendar_event]
+  - id: intent_find_budget_sheet
+    category: intent
+    query: "find the spreadsheet with the Q3 budget in my drive"
+    expect: [mcp.google_workspace.search_drive_files]
+  - id: intent_write_numbers_sheet
+    category: intent
+    query: "put these numbers into the budget spreadsheet"
+    expect: [mcp.google_workspace.modify_sheet_values]
+  - id: intent_bug_report
+    category: intent
+    query: "open a bug report on the repo about the login crash"
+    expect: [mcp.github.create_issue]
+  - id: intent_pr_diff
+    category: intent
+    query: "show me what changed in pull request 42"
+    expect: [mcp.github.get_pull_request_diff]
+  - id: intent_merge_pr
+    category: intent
+    query: "merge the approved pull request"
+    expect: [mcp.github.merge_pull_request]
+  - id: intent_tell_team
+    category: intent
+    query: "tell the team in the ops channel that the deploy is done"
+    expect: [mcp.slack.post_message]
+  - id: intent_channel_this_morning
+    category: intent
+    query: "what did people say in the incidents channel this morning"
+    expect: [mcp.slack.get_channel_history]
+  - id: intent_ticket_done
+    category: intent
+    query: "move ticket PAY-123 to done"
+    expect: [mcp.jira.transition_issue]
+  - id: intent_open_tickets_project
+    category: intent
+    query: "list the open tickets in the payments project"
+    expect: [mcp.jira.search_issues]
+  - id: intent_crm_note
+    category: intent
+    query: "add a note to the customer's record in the CRM"
+    expect: [mcp.hubspot.create_note]
+  - id: intent_refund
+    category: intent
+    query: "refund the charge for order 8812"
+    expect: [mcp.stripe.refund_charge]
+  - id: intent_pro_plan_customers
+    category: intent
+    query: "how many customers are on the pro plan"
+    expect: [mcp.stripe.list_subscriptions]
+  - id: intent_wiki_onboarding
+    category: intent
+    query: "find the page about onboarding in our wiki"
+    expect: [mcp.notion.search_pages, mcp.confluence.search_pages]
+  - id: intent_rain_lisbon
+    category: intent
+    query: "is it going to rain in Lisbon tomorrow"
+    expect: [mcp.weather.get_forecast]
+  - id: intent_read_repo_config
+    category: intent
+    query: "read the config file from the main branch of the repo"
+    expect: [mcp.github.get_file_contents]
+  - id: intent_todo_dentist
+    category: intent
+    query: "add a to-do to call the dentist on Friday"
+    expect: [mcp.google_workspace.create_task]
+  - id: intent_reply_support
+    category: intent
+    query: "reply to the support ticket from Jane and mark it solved"
+    expect: [mcp.zendesk.update_ticket]
+  - id: intent_dm_colleague
+    category: intent
+    query: "send Rui a private message on Slack"
+    expect: [mcp.slack.send_direct_message]
+  - id: intent_last_emails_from
+    category: intent
+    query: "find the emails Marta sent me last week"
+    expect: [mcp.google_workspace.search_gmail_messages]
+
+  # --- name ---
+  - id: name_gmail_send
+    category: name
+    query: "gmail send"
+    expect: [mcp.google_workspace.send_gmail_message]
+  - id: name_github_create_issue
+    category: name
+    query: "github create_issue"
+    expect: [mcp.github.create_issue]
+  - id: name_calendar_update
+    category: name
+    query: "calendar event update"
+    expect: [mcp.google_workspace.update_calendar_event]
+  - id: name_slack_dm
+    category: name
+    query: "slack direct message"
+    expect: [mcp.slack.send_direct_message]
+  - id: name_jira_transition
+    category: name
+    query: "jira transition"
+    expect: [mcp.jira.transition_issue]
+  - id: name_sheet_read
+    category: name
+    query: "read_sheet_values"
+    expect: [mcp.google_workspace.read_sheet_values]
+  - id: name_stripe_payment_link
+    category: name
+    query: "stripe payment link"
+    expect: [mcp.stripe.create_payment_link]
+  - id: name_drive_content
+    category: name
+    query: "drive file content"
+    expect: [mcp.google_workspace.get_drive_file_content]
+
+  # --- builtin ---
+  - id: builtin_web_news
+    category: builtin
+    query: "search the web for today's news about the election"
+    expect: [core.web_search]
+  - id: builtin_remember_preference
+    category: builtin
+    query: "remember that I prefer short answers"
+    expect: [core.memory_store]
+  - id: builtin_what_you_know
+    category: builtin
+    query: "what do you already know about me"
+    expect: [core.memory_recall]
+  - id: builtin_forget_address
+    category: builtin
+    query: "forget my home address"
+    expect: [core.memory_forget]
+  - id: builtin_other_chat
+    category: builtin
+    query: "what did we decide last week in our other chat"
+    expect: [core.conversation_search]
+  - id: builtin_uploaded_docs
+    category: builtin
+    query: "look through the documents I uploaded for the termination clause"
+    expect: [core.search_artifacts]
+  - id: builtin_connect_google
+    category: builtin
+    query: "connect my Google account"
+    expect: [core.lockbox_ask]
+  - id: builtin_every_monday
+    category: builtin
+    query: "run this report every Monday at nine"
+    expect: [core.schedule_command]
+  - id: builtin_draw
+    category: builtin
+    query: "draw a picture of a lighthouse at night"
+    expect: [core.image_generation]
+  - id: builtin_parallel
+    category: builtin
+    query: "run these three research tasks at the same time"
+    expect: [core.spawn_agents]
+  - id: builtin_how_to_workflow
+    category: builtin
+    query: "how do I write a workflow in Motet"
+    expect: [core.docs_read, core.help]
+
+  # --- multilingual ---
+  - id: ml_es_email_boss
+    category: multilingual
+    query: "envía un correo a mi jefe con el informe"
+    expect: [mcp.google_workspace.send_gmail_message]
+  - id: ml_de_issue_crash
+    category: multilingual
+    query: "erstelle ein Issue im Repository für den Absturz beim Login"
+    expect: [mcp.github.create_issue]
+  - id: ml_fr_rendezvous
+    category: multilingual
+    query: "quels sont mes rendez-vous demain"
+    expect: [mcp.google_workspace.list_calendar_events]
+  - id: ml_pt_channel_post
+    category: multilingual
+    query: "publica uma mensagem no canal da equipa"
+    expect: [mcp.slack.post_message]
+  - id: ml_it_remember_vegetarian
+    category: multilingual
+    query: "ricorda che sono vegetariano"
+    expect: [core.memory_store]
+  - id: ml_nl_web_news
+    category: multilingual
+    query: "zoek op het web naar het laatste nieuws"
+    expect: [core.web_search]
+  # --- skill ---
+  - id: skill_merge_pdfs
+    category: skill
+    query: "merge these three PDFs into one file"
+    expect_skill: [pdf]
+  - id: skill_fill_pdf_form
+    category: skill
+    query: "fill out the PDF application form with my details"
+    expect_skill: [pdf]
+  - id: skill_board_deck
+    category: skill
+    query: "make a slide deck for the board meeting"
+    expect_skill: [pptx]
+  - id: skill_outline_to_slides
+    category: skill
+    query: "turn this outline into a PowerPoint presentation"
+    expect_skill: [pptx]
+  - id: skill_word_tracked_changes
+    category: skill
+    query: "edit the contract in Word with tracked changes"
+    expect_skill: [docx]
+  - id: skill_expense_formulas
+    category: skill
+    query: "build a spreadsheet with formulas that total monthly expenses"
+    expect_skill: [xlsx]
+  - id: skill_csv_pivot
+    category: skill
+    query: "open this csv and add a pivot table of sales by region"
+    expect_skill: [xlsx]
+  - id: skill_flow_field_art
+    category: skill
+    query: "draw a generative flow-field artwork with particles"
+    expect_skill: [algorithmic-art]
+  - id: skill_launch_poster
+    category: skill
+    query: "design a poster for our product launch event"
+    expect_skill: [canvas-design, frontend-design]
+  - id: skill_coffee_landing_page
+    category: skill
+    query: "build a landing page for a coffee shop with a distinctive look"
+    expect_skill: [frontend-design, web-artifacts-builder]
+  - id: skill_slack_gif
+    category: skill
+    query: "make a funny animated GIF for our team's Slack"
+    expect_skill: [slack-gif-creator]
+  - id: skill_leadership_status
+    category: skill
+    query: "write this week's status update for the leadership team"
+    expect_skill: [internal-comms]
+  - id: skill_design_doc
+    category: skill
+    query: "help me co-write a technical design doc for the new API"
+    expect_skill: [doc-coauthoring]
+  - id: skill_mcp_server
+    category: skill
+    query: "build an MCP server that wraps our ticketing API"
+    expect_skill: [mcp-builder]
+  - id: skill_new_skill
+    category: skill
+    query: "create a new agent skill that summarizes invoices"
+    expect_skill: [skill-creator]
+  - id: skill_test_login_page
+    category: skill
+    query: "test the login page of my local web app in a browser"
+    expect_skill: [webapp-testing]
+  - id: skill_theme_slides
+    category: skill
+    query: "apply a consistent color theme to these slides"
+    expect_skill: [theme-factory]
+  - id: skill_brand_colors
+    category: skill
+    query: "style this report in Anthropic's brand colors and fonts"
+    expect_skill: [brand-guidelines]
+  - id: skill_prompt_caching_script
+    category: skill
+    query: "write a Python script that calls Claude with prompt caching"
+    expect_skill: [claude-api]
+  - id: skill_react_artifact
+    category: skill
+    query: "build a multi-page React artifact with routing and shadcn components"
+    expect_skill: [web-artifacts-builder]
+  - id: skill_check_script_runs
+    category: skill
+    query: "check that bundled skill scripts deploy and run"
+    expect_skill: [basic-script-skill]
+  - id: skill_es_merge_pdfs
+    category: skill
+    query: "fusiona estos dos PDF en uno solo"
+    expect_skill: [pdf]
+  - id: skill_de_presentation
+    category: skill
+    query: "erstelle eine Präsentation über unsere Quartalszahlen"
+    expect_skill: [pptx]
+  - id: skill_fr_expense_sheet
+    category: skill
+    query: "crée un tableur Excel avec les dépenses du mois"
+    expect_skill: [xlsx]
+  # --- mixed ---
+  - id: mixed_drive_pdf_text
+    category: mixed
+    query: "read the text of the contract PDF in my Google Drive"
+    expect: [mcp.google_workspace.get_drive_file_content, mcp.google_workspace.search_drive_files]
+    expect_skill: [pdf]
+  - id: mixed_slack_status
+    category: mixed
+    query: "post this week's team status update in the ops Slack channel"
+    expect: [mcp.slack.post_message]
+    expect_skill: [internal-comms]
+  - id: mixed_slack_gif_upload
+    category: mixed
+    query: "make an animated GIF of the deploy chart and upload it to Slack"
+    expect: [mcp.slack.upload_file]
+    expect_skill: [slack-gif-creator]
+  - id: mixed_proposal_doc
+    category: mixed
+    query: "draft a project proposal as a new Google Doc"
+    expect: [mcp.google_workspace.create_doc]
+    expect_skill: [doc-coauthoring]
+  - id: mixed_sheet_budget
+    category: mixed
+    query: "build the quarterly budget spreadsheet with totals per department"
+    expect: [mcp.google_workspace.create_sheet, mcp.google_workspace.modify_sheet_values]
+    expect_skill: [xlsx]
+  - id: mixed_web_app_screenshot
+    category: mixed
+    query: "open my local web app in a browser and screenshot the home page"
+    expect: [core.http_get_browser]
+    expect_skill: [webapp-testing]

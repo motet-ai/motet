@@ -1,0 +1,46 @@
+workflow_id: navigate_screenshot
+name: Navigate and Screenshot
+description: Navigate to a URL and take a screenshot. Each run uses its own browser, so two captures in parallel
+  do not share a tab. Omits filename so @playwright/mcp returns PNG image content in-band (required for vision /
+  ui_verify). Passing filename writes under the MCP container only and suppresses the image payload.
+keywords:
+- browser
+- playwright
+- url
+- screenshot
+- navigate
+- website
+required_inputs:
+- url
+input_parameters:
+  url:
+    type: string
+    description: URL to navigate to and take a screenshot of
+    examples:
+    - https://example.com
+    - https://cantina.co
+conversation_scope: run
+steps:
+  navigate:
+    step_id: navigate
+    name: Navigate to URL
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.playwright.browser_navigate
+      parameters:
+        url: '{url}'
+    execution_context:
+      timeout_seconds: 30
+  screenshot:
+    step_id: screenshot
+    name: Take Screenshot
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.playwright.browser_take_screenshot
+      parameters:
+        type: png
+        fullPage: true
+    execution_context:
+      timeout_seconds: 10
+    dependencies:
+    - navigate

@@ -1,10 +1,28 @@
 """
-Integration tests for Workflows API endpoints.
+Motet - Workflows API integration tests
 
-Tests all workflow management endpoints including:
-- Workflow execution
-- Listing registered workflows
-- Validate / register / unregister / export (ADR-0129)
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-10
+
+Description:
+    The workflow routes on the HTTP app: executing a workflow given inline
+    (each step names a ``command_type`` and its ``command_data``), listing the
+    registered workflows, and validate, register, unregister and export.
+
+Dependencies:
+    - motet.interfaces.http: create_app
+    - httpx: the in-process ASGI client
+    - The Docker test stack's Valkey, Postgres and Keycloak
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner python -m pytest tests/integration/api/test_workflows_api.py -q
+
+Notes:
+    - No worker runs in the default test stack: an execution that needs one
+      ends in the route's timeout or unavailable answer, which the tests accept.
 """
 
 from __future__ import annotations
@@ -19,6 +37,7 @@ from contextlib import contextmanager
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -44,11 +63,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_workflows_api")
     sa_manager = ServiceAccountManager(redis_client)
     
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-workflows-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -91,9 +110,8 @@ def test_execute_workflow(test_headers):
                         {
                             "step_id": "step1",
                             "name": "Test Step",
-                            "module_name": "tools",
-                            "operation": "execute",
-                            "parameters": {"tool": "math_eval", "expression": "2+2"},
+                            "command_type": "core.tool_execution",
+                            "command_data": {"tool_name": "core.math_eval", "parameters": {"expression": "2+2"}},
                             "dependencies": [],
                             "timeout_seconds": 3  # Short timeout for fast failure
                         }

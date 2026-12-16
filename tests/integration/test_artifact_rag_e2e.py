@@ -5,12 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-06
+Last Modified: 2026-10-29
 
 Description:
-    Exercises the ADR-0063 text artifact RAG flow across real Redis artifact
-    storage, the ADR-0107 HTTP embedding service, Valkey Search indexing, scoped
-    retrieval, and RagContextProvider context injection.
+    Exercises the file flow end to end across real Redis artifact storage,
+    the HTTP embedding service and Valkey Search: indexing an upload, the
+    Files section that lists it, core.search_artifacts finding its passage,
+    and an attached file's text reaching the model through the attachment
+    content stage, over streaming and non-streaming HTTP chat.
 
 Dependencies:
     - pytest for Docker-backed integration execution
@@ -19,7 +21,8 @@ Dependencies:
     - motet.core.embedding for sibling-server embedding calls
     - motet.core.commands.builtin.rag for indexing and retrieval commands
     - motet.core.orchestration.orchestrator for HTTP chat streaming through agent_turn
-    - motet.core.orchestration.context.rag_context for final context injection
+    - motet.core.orchestration.context (FilesContextProvider, AttachmentContentProvider)
+    - motet.core.tools.builtin.search_artifacts for the agent's search
 
 Usage:
     docker compose -f tests/docker-compose.test.yml --profile workers up -d embedding-server
@@ -30,6 +33,8 @@ Usage:
 
 Notes:
     - The test skips when no embedding endpoint is configured or reachable.
+    - The HTTP tests put their tenant and project in the catalog first
+      (``provision_catalog_project``); the API refuses an unknown project.
     - The production-like HTTP test runs decorated command execution in-process
       to keep orchestration deterministic without requiring Taskiq workers.
 """
@@ -58,21 +63,20 @@ from motet.core.commands.command_data_classes import (
     PrepareArtifactIndexData,
     RagRetrieveContextData,
 )
-from motet.core.orchestration.context.rag_context import RagContextProvider
+from motet.core.orchestration.context.attachment_content import AttachmentContentProvider
+from motet.core.orchestration.context.files_context import FilesContextProvider
 from motet.core.orchestration.context.types import ContextPipelineState
 from motet.core.rag import ArtifactChunkRepository
-from motet.core.types import Message, Response, TextPart
+from motet.core.tools.builtin import search_artifacts
+from motet.core.tools.citations import tool_sources
+from motet.core.types import Message, Response
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import provision_catalog_project
 
 
 class _LoggerStub:
-    def warning(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class _OrchestratorStub:
-    def set_role(self, role: str) -> None:
-        return None
+    def __getattr__(self, _name: str) -> Any:
+        return lambda *args, **kwargs: None
 
 
 def _parse_sse_events(body: str) -> list[dict[str, Any]]:
@@ -129,13 +133,13 @@ def _require_embedding_endpoint() -> str:
 @pytest.mark.integration
 @pytest.mark.e2e
 @pytest.mark.requires_redis
-def test_text_artifact_rag_indexes_retrieves_and_injects_context(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_text_artifact_is_indexed_listed_and_searched(monkeypatch: pytest.MonkeyPatch) -> None:
     _require_embedding_endpoint()
 
     run_id = uuid.uuid4().hex
     tenant_id = f"tenant-rag-e2e-{run_id}"
     principal_id = f"principal-rag-e2e-{run_id}"
-    motet_id = "motet-rag-e2e"
+    project_id = "motet-rag-e2e"
     conversation_id = f"conversation-rag-e2e-{run_id}"
     service_name = f"artifact_store_rag_e2e_{run_id}"
 
@@ -144,7 +148,7 @@ def test_text_artifact_rag_indexes_retrieves_and_injects_context(monkeypatch: py
         raw_store,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     embedding_service = create_embedding_service(topology="sibling")
     repository = ArtifactChunkRepository(embedding_dim=embedding_service.get_embedding_dimension())
@@ -162,19 +166,20 @@ def test_text_artifact_rag_indexes_retrieves_and_injects_context(monkeypatch: py
         def __init__(self) -> None:
             self.tenant_id = tenant_id
             self.principal_id = principal_id
-            self.motet_id = motet_id
+            self.project_id = project_id
             self.conversation_id = conversation_id
             self.task_id = f"task-{run_id}"
             self.command_id = f"command-{run_id}"
             self.stack = SimpleNamespace(config=cfg)
             self.artifact_store = scoped_store
+            self.metadata: dict[str, Any] = {}
             self._worker_context = {"embedding_service": embedding_service}
 
         def log_fields(self, **extra: Any) -> dict[str, Any]:
             return {
                 "tenant_id": self.tenant_id,
                 "principal_id": self.principal_id,
-                "motet_id": self.motet_id,
+                "project_id": self.project_id,
                 "conversation_id": self.conversation_id,
                 **extra,
             }
@@ -185,6 +190,7 @@ def test_text_artifact_rag_indexes_retrieves_and_injects_context(monkeypatch: py
 
     motet = _MotetStub()
     monkeypatch.setattr(rag_commands, "get_motet_context", lambda: motet)
+    monkeypatch.setattr(search_artifacts, "get_motet_context_optional", lambda: motet)
 
     source_id = ""
     derived_id = ""
@@ -237,28 +243,23 @@ def test_text_artifact_rag_indexes_retrieves_and_injects_context(monkeypatch: py
             )
         )
         assert retrieve_result["chunk_count"] >= 1
-        assert "Neptune launch budget" in retrieve_result["context_text"]
+        assert "Neptune launch budget" in retrieve_result["chunks"][0]["content_text"]
         assert retrieve_result["chunks"][0]["source_artifact_id"] == source_id
 
-        message = Message(
-            role="user",
-            content="What is the Neptune launch budget?",
-            content_parts=[
-                TextPart(text="<attachment artifact_id='derived'>full document fallback</attachment>"),
-                TextPart(text="What is the Neptune launch budget?"),
-            ],
-        )
-        state = ContextPipelineState(messages=[message])
+        state = ContextPipelineState(messages=[Message(role="user", content="What is the Neptune launch budget?")])
+        out = FilesContextProvider().apply(state, data=SimpleNamespace(), motet=motet, logger=_LoggerStub())
 
-        out = RagContextProvider().apply(state, data=SimpleNamespace(), motet=motet, logger=_LoggerStub())
+        assert out.context_info["files_total"] == 1
+        assert [m.role for m in out.messages] == ["system", "system", "user"]
+        listing = out.messages[1].content
+        assert "neptune-launch.txt" in listing and source_id in listing and "this conversation" in listing
 
-        parts = out.messages[0].content_parts or []
-        texts = [part.text for part in parts if getattr(part, "type", None) == "text"]
-        assert out.context_info["rag_context_enabled"] is True
-        assert out.context_info["artifact_rag_chunk_count"] >= 1
-        assert texts[0].startswith("<artifact_rag_context>")
-        assert "Neptune launch budget" in texts[0]
-        assert all("<attachment " not in text for text in texts)
+        found = search_artifacts.run({"query": "What is the Neptune launch budget?"})
+        assert found["status"] == "ok" and found["scope"] == "principal"
+        assert found["passages"][0]["artifact_id"] == source_id
+        assert found["passages"][0]["this_conversation"] is True
+        assert "42 million credits" in found["passages"][0]["text"]
+        assert tool_sources("core.search_artifacts", found)[0]["artifact_id"] == source_id
     finally:
         if source_id:
             repository.delete_source_chunks(tenant_id=tenant_id, source_artifact_id=source_id)
@@ -276,7 +277,74 @@ def test_text_artifact_rag_indexes_retrieves_and_injects_context(monkeypatch: py
 @pytest.mark.integration
 @pytest.mark.e2e
 @pytest.mark.requires_redis
-def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citation(
+def test_another_persons_file_is_found_only_once_it_is_shared_with_the_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_embedding_endpoint()
+
+    run_id = uuid.uuid4().hex
+    tenant_id = f"tenant-rag-share-{run_id}"
+    project_id = "motet-rag-share"
+    service_name = f"artifact_store_rag_share_{run_id}"
+    raw_store = RedisArtifactStore(service_name=service_name)
+    embedding_service = create_embedding_service(topology="sibling")
+    repository = ArtifactChunkRepository(embedding_dim=embedding_service.get_embedding_dimension())
+    cfg = SimpleNamespace(artifact_rag_enabled=True, artifact_rag_top_k=3, artifact_rag_similarity_threshold=0.0,
+                          artifact_rag_chunk_size=3200, artifact_rag_chunk_overlap=400, artifact_rag_token_budget=1200)
+
+    def _motet(principal_id: str) -> Any:
+        return SimpleNamespace(
+            tenant_id=tenant_id, principal_id=principal_id, project_id=project_id,
+            conversation_id=f"conv-{principal_id}-{run_id}", task_id=f"task-{run_id}", command_id=f"cmd-{run_id}",
+            stack=SimpleNamespace(config=cfg), metadata={}, _worker_context={"embedding_service": embedding_service},
+            artifact_store=ScopedArtifactStore(raw_store, tenant_id=tenant_id, principal_id=principal_id,
+                                               project_id=project_id),
+            log_fields=lambda **extra: dict(tenant_id=tenant_id, **extra),
+            do=lambda command, data: _wrapped(rag_commands.rag_retrieve_context)(data),
+        )
+
+    bob, ada = _motet("bob"), _motet("ada")
+    source_id = ""
+    try:
+        monkeypatch.setattr(rag_commands, "get_motet_context", lambda: bob)
+        source_id = bob.artifact_store.put(
+            payload=b"Team handbook", content_type="text/plain", kind=ArtifactKind.USER_UPLOAD,
+            metadata={"filename": "team-handbook.txt", "conversation_id": bob.conversation_id, "role": "user"},
+            ttl_seconds=300)
+        derived_id = bob.artifact_store.put(
+            payload="The Orion carry-over allowance is seventeen days per year for every team member.",
+            content_type="text/plain", kind=ArtifactKind.DERIVED_TEXT, source_artifact_id=source_id,
+            metadata={"source_filename": "team-handbook.txt", "conversation_id": bob.conversation_id, "role": "user"},
+            ttl_seconds=300)
+        assert _wrapped(rag_commands.prepare_artifact_index)(PrepareArtifactIndexData(
+            source_artifact_id=source_id, derived_artifact_id=derived_id, force_reindex=True))["chunks_indexed"] >= 1
+
+        monkeypatch.setattr(rag_commands, "get_motet_context", lambda: ada)
+        monkeypatch.setattr(search_artifacts, "get_motet_context_optional", lambda: ada)
+        query = {"query": "How many carry-over days does the Orion allowance give?"}
+        assert search_artifacts.run(query)["passages"] == []  # bob's file is private
+
+        repository.set_source_shared(tenant_id=tenant_id, source_artifact_id=source_id, shared=True)
+        found = search_artifacts.run(query)["passages"]
+
+        assert found and found[0]["artifact_id"] == source_id and found[0]["project_file"] is True
+        assert "seventeen days" in found[0]["text"]
+        files = repository.indexed_files(tenant_id=tenant_id, project_id=project_id, principal_id="ada")
+        assert [(f.source_artifact_id, f.principal_id, f.shared) for f in files] == [(source_id, "bob", True)]
+
+        repository.set_source_shared(tenant_id=tenant_id, source_artifact_id=source_id, shared=False)
+        assert search_artifacts.run(query)["passages"] == []
+    finally:
+        if source_id:
+            repository.delete_source_chunks(tenant_id=tenant_id, source_artifact_id=source_id)
+        try:
+            repository._redis.execute_command("FT.DROPINDEX", repository.index_name(tenant_id), "DD")
+        except Exception:
+            pass
+
+
+@pytest.mark.integration
+@pytest.mark.e2e
+@pytest.mark.requires_redis
+def test_http_upload_to_streaming_chat_answers_from_the_attached_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_embedding_endpoint()
@@ -284,7 +352,7 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
     run_id = uuid.uuid4().hex
     tenant_id = f"tenant-rag-real-http-{run_id}"
     principal_id = f"principal-rag-real-http-{run_id}"
-    motet_id = "motet-rag-real-http"
+    project_id = "motet-rag-real-http"
     conversation_id = f"conversation-rag-real-http-{run_id}"
     service_name = f"artifact_store_rag_real_http_{run_id}"
 
@@ -293,7 +361,7 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
         raw_store,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     embedding_service = create_embedding_service(topology="sibling")
     repository = ArtifactChunkRepository(embedding_dim=embedding_service.get_embedding_dimension())
@@ -319,19 +387,6 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
     class _InProcessInvoker:
         def execute_command(self, command: Any) -> dict[str, Any]:
             command_type = command.get_command_type()
-            if command_type == "core.dispatch":
-                children = command._deserialize_child_commands(self._worker_context())
-                dispatched: list[str] = []
-                for child in children:
-                    dispatched.append(child.command_id)
-                    self.execute_command(child)
-                return {
-                    "status": "completed",
-                    "result": {
-                        "status": "success",
-                        "data": {"dispatched": dispatched, "total_commands": len(dispatched)},
-                    },
-                }
 
             result = command._do_execute(self._worker_context())
             data = result.get("data") if isinstance(result, dict) else None
@@ -360,7 +415,7 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
 
     in_process_invoker = _InProcessInvoker()
 
-    def _citation_mock_response(messages: list[Any]) -> str:
+    def _attachment_mock_response(messages: list[Any]) -> str:
         texts: list[str] = []
         for message in messages:
             texts.append(str(getattr(message, "content", "") or ""))
@@ -374,7 +429,7 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
                 "The uploaded Orion risk register requires escrow rotation every 30 days. "
                 "Citation: orion-risk-register.txt."
             )
-        return "No artifact citation was available."
+        return "The attached file did not reach the model."
 
     monkeypatch.setenv("MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS", "true")
     monkeypatch.setenv("MOTET_MODEL_PROVIDER", "mock")
@@ -384,12 +439,18 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
     monkeypatch.setattr("motet.core.artifacts.get_artifact_store", lambda: raw_store)
     monkeypatch.setattr("motet.core.media.derivation_service.get_artifact_store", lambda: raw_store)
     monkeypatch.setattr("motet.core.workers.global_invoker.execute_command", in_process_invoker.execute_command)
+    # motet.dispatch routes and enqueues its children in the caller: run them here instead.
+    monkeypatch.setattr(
+        "motet.core.commands.context.MotetContext._route_and_enqueue",
+        lambda self, children: [in_process_invoker.execute_command(child) and str(child.command_id)
+                                for child in children],
+    )
     monkeypatch.setattr(
         "motet.core.models.adapters.providers.mock._mock_response",
-        _citation_mock_response,
+        _attachment_mock_response,
     )
 
-    import motet.core as core_module
+    import motet.core.stack as core_module
 
     original_stack_cls = core_module.MotetStack
 
@@ -405,11 +466,12 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
 
     monkeypatch.setattr(core_module, "MotetStack", _tracked_stack)
 
+    provision_catalog_project(tenant_id, project_id)
     app = create_app()
     headers = {
         "X-Principal-Id": principal_id,
         "X-Tenant-Id": tenant_id,
-        "X-Motet-Id": motet_id,
+        "X-Project-Id": project_id,
     }
     source_id = ""
     try:
@@ -463,7 +525,6 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
                     ],
                     "conversation_id": conversation_id,
                     "stream": True,
-                    "artifact_rag_scope": "conversation",
                     "overrides": {
                         "model_provider": "mock",
                         "model_name": "mock-small",
@@ -491,11 +552,8 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
         assert "Citation: orion-risk-register.txt" in token_text
         assert end_events
         assert end_events[-1]["data"].get("content")
-        citations = end_events[-1]["data"].get("artifact_rag_citations")
-        assert isinstance(citations, list)
-        assert citations[0]["source_label"] == "orion-risk-register.txt"
-        assert citations[0]["artifact_id"] == source_id
-        assert citations[0]["api_path"] == f"/api/v1/artifacts/{source_id}"
+        # The mock model reads no files, so the turn cites none.
+        assert end_events[-1]["data"].get("citations") == []
     finally:
         for artifact_id in reversed(created_artifact_ids):
             scoped_store.delete(artifact_id)
@@ -515,13 +573,13 @@ def test_http_upload_to_streaming_chat_uses_real_agent_turn_with_artifact_citati
 @pytest.mark.integration
 @pytest.mark.e2e
 @pytest.mark.requires_redis
-def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_http_upload_to_chat_puts_the_attached_file_in_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
     _require_embedding_endpoint()
 
     run_id = uuid.uuid4().hex
     tenant_id = f"tenant-rag-http-{run_id}"
     principal_id = f"principal-rag-http-{run_id}"
-    motet_id = "motet-rag-http"
+    project_id = "motet-rag-http"
     conversation_id = f"conversation-rag-http-{run_id}"
     service_name = f"artifact_store_rag_http_{run_id}"
 
@@ -530,7 +588,7 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
         raw_store,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     embedding_service = create_embedding_service(topology="sibling")
     repository = ArtifactChunkRepository(embedding_dim=embedding_service.get_embedding_dimension())
@@ -555,7 +613,7 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
         def __init__(self) -> None:
             self.tenant_id = tenant_id
             self.principal_id = principal_id
-            self.motet_id = motet_id
+            self.project_id = project_id
             self.conversation_id = conversation_id
             self.task_id = f"task-{run_id}"
             self.command_id = f"command-{run_id}"
@@ -570,7 +628,7 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
             return {
                 "tenant_id": self.tenant_id,
                 "principal_id": self.principal_id,
-                "motet_id": self.motet_id,
+                "project_id": self.project_id,
                 "conversation_id": self.conversation_id,
                 **extra,
             }
@@ -611,30 +669,16 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
             self.config = config
             for key, value in vars(cfg).items():
                 setattr(self.config, key, value)
-            self.orchestrator = _OrchestratorStub()
 
         async def chat(self, messages: list[Message], context: dict[str, Any] | None = None) -> Response:
             core_messages = [
-                Message(role=getattr(message, "role", "user"), content=getattr(message, "content", ""))
+                Message(role=getattr(message, "role", "user"), content=getattr(message, "content", ""),
+                        attachments=getattr(message, "attachments", None))
                 for message in messages
             ]
             state = ContextPipelineState(messages=core_messages)
-            prepared = RagContextProvider().apply(
-                state,
-                data=SimpleNamespace(
-                    context=context or {},
-                    analysis_metadata={
-                        "rag": {
-                            "needs_rag": True,
-                            "artifact_intent": True,
-                            "artifact_action": "question",
-                            "suggested_scope": "conversation",
-                            "confidence": 0.95,
-                        }
-                    },
-                ),
-                motet=motet,
-                logger=_LoggerStub(),
+            prepared = AttachmentContentProvider().apply(
+                state, data=SimpleNamespace(context=context or {}), motet=motet, logger=_LoggerStub(),
             )
             captured_context_info.update(prepared.context_info)
             context_text = "\n".join(
@@ -642,10 +686,7 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
                 for part in (prepared.messages[0].content_parts or [])
                 if getattr(part, "type", None) == "text"
             )
-            return Response(
-                content=f"Prepared context:\n{context_text}",
-                raw={"artifact_rag_citations": prepared.context_info.get("artifact_rag_citations", [])},
-            )
+            return Response(content=f"Prepared context:\n{context_text}")
 
     monkeypatch.setenv("MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS", "true")
     monkeypatch.setattr(artifact_commands, "get_motet_context", lambda: motet)
@@ -653,13 +694,14 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
     monkeypatch.setattr(rag_commands, "get_motet_context", lambda: motet)
     monkeypatch.setattr("motet.core.media.derivation_service.get_artifact_store", lambda: raw_store)
     monkeypatch.setattr("motet.core.workers.global_invoker.execute_command", _execute_command)
-    monkeypatch.setattr("motet.core.MotetStack", _FakeMotetStack)
+    monkeypatch.setattr("motet.core.stack.MotetStack", _FakeMotetStack)
 
+    provision_catalog_project(tenant_id, project_id)
     app = create_app()
     headers = {
         "X-Principal-Id": principal_id,
         "X-Tenant-Id": tenant_id,
-        "X-Motet-Id": motet_id,
+        "X-Project-Id": project_id,
     }
     source_id = ""
     try:
@@ -702,18 +744,14 @@ def test_http_upload_to_chat_uses_artifact_rag_context(monkeypatch: pytest.Monke
                     ],
                     "conversation_id": conversation_id,
                     "stream": False,
-                    "artifact_rag_scope": "conversation",
                 },
             )
             assert chat.status_code == 200, chat.text
 
         chat_body = chat.json()
         body = chat_body["content"]
-        assert captured_context_info["rag_context_enabled"] is True
-        assert captured_context_info["artifact_rag_chunk_count"] >= 1
-        assert chat_body["citations"][0]["source_label"] == "orion-risk-register.txt"
-        assert chat_body["citations"][0]["artifact_id"] == source_id
-        assert "<artifact_rag_context>" in body
+        assert captured_context_info["attachments_whole"] == [source_id]
+        assert "<attachment " in body and "filename='orion-risk-register.txt'" in body
         assert "Orion risk register" in body
         assert "escrow rotation every 30 days" in body
     finally:

@@ -1,61 +1,26 @@
 """
 Motet - Core Module
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-11
 
 Description:
-    Core module for the Motet distributed framework.
-    Provides essential imports and re-exports for the core package.
+    Core package of the Motet runtime: commands, orchestration, workers,
+    distributed state, tools, memory, models and the rest of the business
+    logic that runs in the HTTP app and the Taskiq workers.
 
 Dependencies:
-    - Type definitions and configuration
-    - Memory management and orchestration
-    - Observability and tracing
+    - None at package level; each subpackage declares its own
 
 Usage:
-    from motet.core import MotetStack, Message, Config
+    from motet.core.config import Config
+    from motet.core.stack import MotetStack
+    from motet.core.types import Message
 
 Notes:
-    - Re-exports core types and classes
-    - Central module for core functionality
+    - The package exports nothing itself; import from the module that
+      defines a name, so importing ``motet.core`` loads no submodule.
 """
-
-from typing import Any
-import importlib
-
-from . import types as _types
-
-__all__ = list(getattr(_types, "__all__", [])) + [
-    "Config",
-    "InMemoryStore",
-    "MotetStack",
-    "tracing",
-]
-
-_LAZY_IMPORTS = {
-    "Config": ("motet.core.config", "Config"),
-    "InMemoryStore": ("motet.core.memory", "InMemoryStore"),
-    "MotetStack": ("motet.core.stack", "MotetStack"),
-    "tracing": ("motet.core.observability", "trace_store"),
-}
-
-
-def __getattr__(name: str) -> Any:
-    if name in _LAZY_IMPORTS:
-        module_name, attr_name = _LAZY_IMPORTS[name]
-        module = importlib.import_module(module_name)
-        try:
-            return getattr(module, attr_name)
-        except AttributeError:
-            # The target may be a submodule nothing has imported yet, in which
-            # case it is not yet an attribute of its parent package.
-            return importlib.import_module(f"{module_name}.{attr_name}")
-    if hasattr(_types, name):
-        return getattr(_types, name)
-    raise AttributeError(f"module 'motet.core' has no attribute '{name}'")
-
-

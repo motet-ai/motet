@@ -5,46 +5,55 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-04-25
+Last Modified: 2026-11-11
 
 Description:
-    Scans project, user, and configured `.agents/skills` directories for
-    agentskills-compatible SKILL.md files and registers them in the process-local
-    SkillRegistry for catalog disclosure and activation.
+    Scans the server's `.agents/skills` folders for agentskills-compatible
+    SKILL.md files and returns them as skill records for the per-turn skill
+    list. Nothing is registered: each turn's list reads the scan afresh.
+
+    The roots come from server configuration only:
+    - project: ``MOTET_PROJECT_ROOT`` (else the process's working directory)
+      plus ``/.agents/skills``
+    - user: the server user's ``~/.agents/skills``
+    - configured: each path in ``MOTET_SKILL_PATHS``
+
+    Discovery is off unless ``MOTET_ENABLE_FILESYSTEM_SKILLS`` is true. The
+    local development stack turns it on; hosted stacks and seats leave it off
+    and receive skills as bundles.
 
 Dependencies:
     - os, pathlib, typing
-    - motet.core.config.Config for optional discovery roots
-    - motet.core.skills.parser and registry for SKILL.md loading
+    - motet.core.config.Config for the switch and the roots
+    - motet.core.skills.parser and registry for SKILL.md loading and the record type
 
 Usage:
-    from motet.core.skills.filesystem import refresh_filesystem_skills
+    from motet.core.skills.filesystem import filesystem_skills
 
-    refresh_filesystem_skills(project_root=Path.cwd())
+    records = filesystem_skills(Config(enable_filesystem_skills=True, project_root="/srv/project"))
 
 Notes:
     - Filesystem skill IDs use stable synthetic namespaces: project.*, user.*,
-      and configured.*. Bundle skills keep their bundle_id.name IDs.
-    - Malformed filesystem skills are skipped with warnings so one bad local
-      skill does not break an agent turn.
+      and configuredN.*. Bundle skills keep their bundle_id.name IDs.
+    - Loading is lenient: frontmatter issues (``ParsedSkillDoc.issues``) and a
+      name that differs from its folder are logged at warning and the skill
+      loads. A skill the parser refuses (no description, unparseable YAML) is
+      skipped with a warning, so one bad local skill does not break a turn.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Tuple
 
 import structlog
 
-from motet.core.config import Config
-from motet.core.skills.parser import parse_skill_markdown
-from motet.core.skills.registry import RegisteredSkill, get_skill_registry
+from motet.core.config import Config, get_config
+from motet.core.skills.parser import catalog_description, parse_skill_markdown
+from motet.core.skills.registry import RegisteredSkill
 
 logger = structlog.get_logger(__name__)
-
-
-_FILESYSTEM_SOURCES = ("project", "user", "configured")
 
 
 def _split_configured_paths(raw: Optional[str]) -> List[Path]:
@@ -68,7 +77,7 @@ def _candidate_skill_dirs(root: Path) -> Iterable[Path]:
     return [child for child in sorted(root.iterdir()) if child.is_dir() and (child / "SKILL.md").is_file()]
 
 
-def _register_skill_dir(skill_dir: Path, *, source: str, namespace: str) -> Optional[RegisteredSkill]:
+def _skill_record(skill_dir: Path, *, source: str, namespace: str) -> Optional[RegisteredSkill]:
     md_path = skill_dir / "SKILL.md"
     try:
         doc = parse_skill_markdown(md_path)
@@ -81,6 +90,8 @@ def _register_skill_dir(skill_dir: Path, *, source: str, namespace: str) -> Opti
         )
         return None
 
+    for issue in doc.issues:
+        logger.warning("filesystem_skill_frontmatter_issue", source=source, path=str(md_path), issue=issue)
     if doc.name != skill_dir.name:
         logger.warning(
             "filesystem_skill_name_dir_mismatch",
@@ -90,69 +101,45 @@ def _register_skill_dir(skill_dir: Path, *, source: str, namespace: str) -> Opti
             name=doc.name,
         )
 
-    rec = RegisteredSkill(
+    return RegisteredSkill(
         skill_id=f"{namespace}.{doc.name}",
         bundle_id=namespace,
         name=doc.name,
-        description=doc.description,
+        description=catalog_description(doc.description),
         skill_md_path=md_path,
         source=source,
-        bundle_version=None,
     )
-    get_skill_registry().register(rec)
-    return rec
 
 
-def refresh_filesystem_skills(
-    *,
-    project_root: Optional[Path] = None,
-    configured_paths: Optional[Sequence[Path]] = None,
-    include_user: bool = True,
-    config: Optional[Config] = None,
-) -> List[RegisteredSkill]:
-    """
-    Refresh filesystem skill registrations and return the loaded records.
+def _roots(cfg: Config) -> List[Tuple[str, str, Path]]:
+    project = Path(cfg.project_root).expanduser() if cfg.project_root else Path.cwd()
+    roots = [
+        ("project", "project", project / ".agents" / "skills"),
+        ("user", "user", Path.home() / ".agents" / "skills"),
+    ]
+    for idx, path in enumerate(_split_configured_paths(cfg.skill_paths)):
+        roots.append(("configured", f"configured{idx + 1}", path))
+    return roots
 
-    The refresh is idempotent for filesystem sources: prior project/user/configured
-    records are removed before scanning current roots.
-    """
-    cfg = config or Config()
-    if not bool(getattr(cfg, "enable_filesystem_skills", True)):
+
+def filesystem_skills(config: Optional[Config] = None) -> List[RegisteredSkill]:
+    """The skills in the server's `.agents/skills` roots; empty while discovery is off."""
+    cfg = config or get_config()
+    if not cfg.enable_filesystem_skills:
         return []
 
-    reg = get_skill_registry()
-    for source in _FILESYSTEM_SOURCES:
-        reg.unregister_source(source)
-
-    roots: List[tuple[str, str, Path]] = []
-    configured_project_root = getattr(cfg, "project_root", None)
-    root = project_root or (Path(configured_project_root).expanduser() if configured_project_root else Path.cwd())
-    roots.append(("project", "project", root / ".agents" / "skills"))
-
-    if include_user:
-        roots.append(("user", "user", Path.home() / ".agents" / "skills"))
-
-    explicit_paths = list(configured_paths or [])
-    explicit_paths.extend(_split_configured_paths(getattr(cfg, "skill_paths", None)))
-    for idx, path in enumerate(explicit_paths):
-        roots.append(("configured", f"configured{idx + 1}", path.expanduser()))
-
-    registered: List[RegisteredSkill] = []
+    found: List[RegisteredSkill] = []
     seen_dirs = set()
-    for source, namespace, root_path in roots:
+    for source, namespace, root_path in _roots(cfg):
         for skill_dir in _candidate_skill_dirs(root_path):
-            try:
-                resolved = skill_dir.resolve()
-            except Exception:
-                resolved = skill_dir
+            resolved = skill_dir.resolve()
             if resolved in seen_dirs:
                 continue
             seen_dirs.add(resolved)
-            rec = _register_skill_dir(skill_dir, source=source, namespace=namespace)
+            rec = _skill_record(skill_dir, source=source, namespace=namespace)
             if rec:
-                registered.append(rec)
+                found.append(rec)
+    return found
 
-    return registered
 
-
-__all__ = ["refresh_filesystem_skills"]
+__all__ = ["filesystem_skills"]

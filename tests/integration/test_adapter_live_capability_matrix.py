@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-10-12
 
 Description:
     Opt-in live API suite that exercises Motet adapters against real provider
@@ -32,7 +32,7 @@ Description:
 
     Safety / spend control:
       export MOTET_LIVE_ADAPTER_MATRIX=1
-      export DEEPSEEK_API_KEY=...   # (and/or other provider keys)
+      export MOTET_DEEPSEEK_API_KEY=...   # (and/or other provider keys)
 
     Defaults to one canary per provider: newest ModelSpec.released_at month,
     then cheapest input price among stream+tool_use models (aliases skipped).
@@ -46,12 +46,12 @@ Dependencies:
 
 Usage:
     # Fast local (keys required; no Docker stack needed for adapter-only calls):
-    MOTET_LIVE_ADAPTER_MATRIX=1 DEEPSEEK_API_KEY=... \\
+    MOTET_LIVE_ADAPTER_MATRIX=1 MOTET_DEEPSEEK_API_KEY=... \\
       pytest tests/integration/test_adapter_live_capability_matrix.py -v
 
     # In Docker test-runner (AGENTS.md integration path):
     docker-compose -f tests/docker-compose.test.yml run --rm \\
-      -e MOTET_LIVE_ADAPTER_MATRIX=1 -e DEEPSEEK_API_KEY -e OPENAI_API_KEY \\
+      -e MOTET_LIVE_ADAPTER_MATRIX=1 -e MOTET_DEEPSEEK_API_KEY -e MOTET_OPENAI_API_KEY \\
       test-runner python -m pytest -q \\
       tests/integration/test_adapter_live_capability_matrix.py -v
 """

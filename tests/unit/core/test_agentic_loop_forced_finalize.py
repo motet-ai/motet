@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-10-10
 
 Description:
     Unit coverage for the tools-off write-up the loop issues after a rail
@@ -44,7 +44,7 @@ class _FakeMotet:
         self.fail: Optional[Exception] = None
         self.tenant_id = "t"
         self.principal_id = "p"
-        self.motet_id = "m"
+        self.project_id = "m"
         self.task_id = "task"
         self.command_id = "cmd"
         self.conversation_id = "c"

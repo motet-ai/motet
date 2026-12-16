@@ -1,11 +1,35 @@
+"""
+Motet - Schedule storage encryption tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-20
+
+Description:
+    A schedule's sensitive fields (``metadata``, ``last_error``) are sealed in the record row under the tenant's key,
+    read back decrypted, and sealed again when a run records its error.
+
+Dependencies:
+    - motet.core.orchestration.scheduling.storage: ScheduleStorage
+    - tests.fixtures.memory_catalog.MemoryScheduleRecord, tests.fixtures.memory_redis.MemoryRedis
+
+Usage:
+    pytest tests/integration/security/test_schedule_storage_encryption.py -q
+
+Notes:
+    - A dummy key service stands in for the vault's KEK wrap.
+"""
+
 import base64
-from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Dict
-from unittest.mock import patch
 
 from motet.core.orchestration.scheduling.models import ScheduleMetadata, ScheduleStatus, ScheduleType
 from motet.core.orchestration.scheduling.storage import ScheduleStorage
+from tests.fixtures.memory_catalog import MemoryScheduleRecord
+from tests.fixtures.memory_redis import MemoryRedis
 
 
 class DummyEncryptionService:
@@ -22,6 +46,19 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
+
+def _storage() -> ScheduleStorage:
+    storage = ScheduleStorage.__new__(ScheduleStorage)
+    storage._record = MemoryScheduleRecord()
+    storage._redis = MemoryRedis()
+    storage._encryption_service = DummyEncryptionService()
+    return storage
+
 
 def _build_schedule(**overrides: Any) -> ScheduleMetadata:
     defaults = dict(
@@ -33,57 +70,54 @@ def _build_schedule(**overrides: Any) -> ScheduleMetadata:
         tenant_id="tenant-abc",
         created_by="principal-xyz",
         metadata={"original_command_data": {"foo": "bar"}},
-        condition_expression="input.score > 0.9",
         last_error="previous failure",
     )
     defaults.update(overrides)
     return ScheduleMetadata(**defaults)
 
 
-@patch.object(ScheduleStorage, "_add_to_type_sets")
-@patch("motet.core.orchestration.scheduling.storage.store_structured_data_sync")
-def test_store_schedule_encrypts_sensitive_fields(mock_store, mock_add_sets):
-    storage = ScheduleStorage()
-    storage._encryption_service = DummyEncryptionService()
+def test_store_schedule_encrypts_sensitive_fields() -> None:
+    storage = _storage()
+    assert storage.store_schedule(_build_schedule()) is True
 
-    schedule = _build_schedule()
-    assert storage.store_schedule(schedule) is True
-
-    stored_data = mock_store.call_args[0][2]
-    assert stored_data["metadata"] is None
-    assert stored_data["condition_expression"] is None
-    assert stored_data["last_error"] is None
-    assert "_sensitive_envelope" in stored_data
-
-    envelope = stored_data["_sensitive_envelope"]
+    fields = storage.record.rows["sch-123"].fields
+    assert fields["metadata"] is None
+    assert fields["last_error"] is None
+    envelope = fields["_sensitive_envelope"]
     assert envelope["encrypted"] is True
     assert envelope["encryption_mode"] == "envelope-v1"
     assert "dek" in envelope
+    assert "foo" not in str(fields) and "previous failure" not in str(fields)
 
 
-@patch.object(ScheduleStorage, "_add_to_type_sets")
-@patch("motet.core.orchestration.scheduling.storage.retrieve_structured_data_sync")
-@patch("motet.core.orchestration.scheduling.storage.store_structured_data_sync")
-def test_retrieve_schedule_decrypts_sensitive_fields(
-    mock_store, mock_retrieve, mock_add_sets
-):
-    storage = ScheduleStorage()
-    storage._encryption_service = DummyEncryptionService()
-
-    schedule = _build_schedule(
+def test_retrieve_schedule_decrypts_sensitive_fields() -> None:
+    storage = _storage()
+    storage.store_schedule(_build_schedule(
         metadata={"original_command_data": {"messages": ["hello"]}},
-        condition_expression="context.ready",
         last_error="timeout",
-    )
-    storage.store_schedule(schedule)
+    ))
 
-    stored_payload = deepcopy(mock_store.call_args[0][2])
-    mock_retrieve.return_value = stored_payload
-
-    loaded = storage.retrieve_schedule(schedule.schedule_id)
+    loaded = storage.retrieve_schedule("sch-123")
     assert isinstance(loaded, ScheduleMetadata)
     assert loaded.metadata == {"original_command_data": {"messages": ["hello"]}}
-    assert loaded.condition_expression == "context.ready"
     assert loaded.last_error == "timeout"
     assert loaded.status == ScheduleStatus.ACTIVE
 
+    plain = storage.retrieve_schedule("sch-123", decrypt_sensitive=False)
+    assert plain.metadata == {} and plain.last_error is None
+
+
+def test_a_run_seals_its_error_again() -> None:
+    storage = _storage()
+    storage.store_schedule(_build_schedule(last_error=None))
+    schedule = storage.retrieve_schedule("sch-123")
+    schedule.record_failure("secret token leaked in an error")
+
+    assert storage.record_run(schedule)
+
+    fields = storage.record.rows["sch-123"].fields
+    assert "secret token" not in str(fields)
+    reloaded = storage.retrieve_schedule("sch-123")
+    assert reloaded.last_error == "secret token leaked in an error"
+    assert reloaded.metadata == {"original_command_data": {"foo": "bar"}}
+    assert reloaded.consecutive_failures == 1

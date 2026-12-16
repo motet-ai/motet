@@ -1,31 +1,19 @@
 """
-Motet - Canonical worker execution package
+Motet - Workspace execution package
 
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-27
 
 Description:
-    Stable internal API for argv-style execution in the worker domain.
-    Tools such as core.worker_exec and future skill runners build
-    ExecutionRequest values and call run_execution() (per-call) or
-    run_in_workspace.
+    Stable internal API for argv-style execution. Every command runs in a
+    workspace through ``run_in_workspace`` (``workspace_exec``):
+    core.code_shell and core.skill_shell resolve a workspace and pass an
+    argv. No command runs on the worker itself.
+
+    Import from the submodules: ``workspace_exec`` (the route),
+    ``workspace_seat_client`` (the seat link), ``models``, ``image_stacks``
+    and ``output_artifacts``.
 """
-
-from __future__ import annotations
-
-from .environment_manager import run_in_workspace, run_one_shot, run_stateful_in_workspace
-from .models import ExecutionInputFile, ExecutionRequest, ExecutionResult
-from .runner import run_execution
-
-__all__ = [
-    "ExecutionRequest",
-    "ExecutionResult",
-    "ExecutionInputFile",
-    "run_execution",
-    "run_in_workspace",
-    "run_one_shot",
-    "run_stateful_in_workspace",
-]

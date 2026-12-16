@@ -15,8 +15,8 @@ FSL runtime are not in place yet, so we will not merge outside code until they
 are.
 
 The way to extend Motet today is a **bundle** on the Apache 2.0 SDK, not a
-fork of `motet/`. Start with [Your first bundle](docs/developer_onboarding/15a-your-first-bundle.md)
-and the [SDK reference](docs/developer_onboarding/38-sdk-reference.md).
+fork of `motet/`. Start with [Your first bundle](docs/developer_onboarding/your-first-bundle.md)
+and the [SDK reference](docs/developer_onboarding/sdk-reference.md).
 
 ## Licensing
 
@@ -26,6 +26,9 @@ Motet uses a split license model:
   or a commercial license. Each published runtime version converts to Apache 2.0
   two years after that version is made available.
 - **SDK (`motet-sdk/`)**: [Apache License, Version 2.0](motet-sdk/LICENSE).
+- **Client packages (`@motet/client`, `@motet/react`) and their sample app
+  (`motet/interfaces/frontend/examples/app-on-motet/`)**:
+  [Apache License, Version 2.0](motet/interfaces/frontend/packages/motet-client/LICENSE).
 
 Working in this tree does not start an FSL conversion clock. Publication of a
 version does. File-header dates are not license dates.
@@ -37,10 +40,10 @@ and anyone we have invited). Style, tests, and setup still apply.
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.14 (the repo's `.python-version`; `uv sync` downloads it when it is not installed)
 - Docker and Docker Compose (for integration tests)
 - Redis (for distributed features)
-- PostgreSQL with pgvector (for vector memory)
+- PostgreSQL (the command audit record and catalogs)
 
 ### Development setup
 
@@ -49,12 +52,9 @@ and anyone we have invited). Style, tests, and setup still apply.
 git clone https://github.com/motet-ai/motet.git
 cd motet
 
-# Create a virtual environment
-python -m venv .venv
+# Create .venv from uv.lock: runtime and SDK editable, plus test and lint tools
+uv sync
 source .venv/bin/activate
-
-# Install in development mode (runtime + SDK)
-pip install -e . -e motet-sdk
 
 # Copy environment template
 cp .env.example .env  # Edit with your settings
@@ -87,7 +87,7 @@ mypy motet/
 ```
 
 Python files use the standardized header in
-[the contributing guide](docs/developer_onboarding/32-contributing-guide.md#file-headers).
+[the contributing guide](docs/developer_onboarding/contributing-guide.md#file-headers).
 Do not add a `Created:` date.
 
 ### Commit messages
@@ -101,4 +101,4 @@ Use conventional commits: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`,
 - Log errors with full context before re-raising.
 - Fail fast and loud.
 
-More detail: [Contributing guide](docs/developer_onboarding/32-contributing-guide.md).
+More detail: [Contributing guide](docs/developer_onboarding/contributing-guide.md).

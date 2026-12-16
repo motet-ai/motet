@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-11-14
 
 Description:
     Orchestration-owned resume entry for suspended agent turns (GitHub issue #147).
@@ -61,7 +61,8 @@ from pydantic import Field
 from motet import motet
 from motet.core.workers.observers import EventPriority
 from motet.core.commands.base_command_data import BaseCommandData
-from motet.core.commands.capabilities import WorkerCapability
+from motet.core.conversations.auth_stop import auth_stop_transcript_metadata
+from motet.core.skills.turn_skills import active_skills_transcript_metadata
 
 if TYPE_CHECKING:
     from motet.core.types import Message
@@ -96,6 +97,14 @@ class ResumeAgentTurnData(BaseCommandData):
             "message (OpenAI facade). When omitted, checkpoint history is restored."
         ),
     )
+    approval_id: Optional[str] = Field(
+        default=None,
+        description="Set when an approver's decision resumes a turn that waited for approval.",
+    )
+    parameter_overrides: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Arguments an approver edited, by tool_call_id: the call runs with these instead.",
+    )
 
 
 def get_motet_context() -> Any:
@@ -113,7 +122,6 @@ def get_motet_context() -> Any:
     description="Resume a suspended agent turn after elicitation, approval, or handback, then finalize and complete the turn under orchestration.",
     timeout_seconds=600,
     priority=EventPriority.HIGH,
-    required_capabilities=[WorkerCapability.REASONING, WorkerCapability.TOOL_EXECUTION],
     streaming_enabled=True,
 )
 def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
@@ -123,7 +131,7 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
     1. Re-enter the loop via Turn Runtime ``resume_turn``.
     2. Branch on ``TurnResult.kind``; classify ``.payload`` with ``TurnOutcome``.
     3. Suspended / auth_required → shared outcome gate (no finalize).
-    4. Complete / escalation → finalize_turn (when configured) + complete_agent_turn.
+    4. Complete → finalize_turn (when configured) + complete_agent_turn.
     """
     from motet.core.orchestration.turn.runtime import (
         ResumeTurnData,
@@ -137,6 +145,8 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
         complete_agent_turn,
         extract_response_text,
         extract_thinking_text,
+        extract_thinking_ms,
+        extract_model_calls,
         extract_tool_summaries,
         extract_generated_media,
         extract_spawn_children,
@@ -148,9 +158,6 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
     parent_command_id = getattr(
         getattr(motet, "distributed_context", None), "parent_command_id", None
     )
-    # A resume usually arrives on a fresh task, and the terminal `end` below has
-    # nowhere to go unless the stream exists (agent_turn does the same).
-    motet.ensure_stream(ttl_seconds=3600)
 
     turn_result = coerce_turn_result(
         resume_turn(
@@ -159,6 +166,8 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
                 tool_call_id=data.tool_call_id,
                 observations=list(data.observations or []),
                 conversation_history=data.conversation_history,
+                approval_id=data.approval_id,
+                parameter_overrides=dict(data.parameter_overrides or {}),
                 orchestrated=True,
             ),
         )
@@ -191,6 +200,8 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
             parent_command_id=parent_command_id,
             update_memory=False,
             thinking_text=extract_thinking_text(loop_result),
+            thinking_ms=extract_thinking_ms(loop_result),
+            model_calls=extract_model_calls(loop_result),
             tool_summaries=extract_tool_summaries(loop_result),
             media=extract_generated_media(loop_result, assistant_response),
             cost_usd=extract_turn_cost(loop_result),
@@ -232,6 +243,8 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
             parent_command_id=parent_command_id,
             update_memory=True,
             thinking_text=extract_thinking_text(loop_result),
+            thinking_ms=extract_thinking_ms(loop_result),
+            model_calls=extract_model_calls(loop_result),
             tool_summaries=extract_tool_summaries(loop_result),
             media=extract_generated_media(loop_result, final_response),
             cost_usd=extract_turn_cost(loop_result),
@@ -270,7 +283,7 @@ def _load_resume_checkpoint(
     try:
         return load_turn_checkpoint(
             tenant_id=getattr(motet, "tenant_id", None),
-            motet_id=getattr(motet, "motet_id", None) or "default",
+            project_id=getattr(motet, "project_id", None) or "default",
             checkpoint_id=checkpoint_id,
         )
     except Exception as e:
@@ -388,6 +401,8 @@ def _finalize_resume(
     parent_command_id: Optional[str],
     update_memory: bool,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[int] = None,
+    model_calls: Optional[List[Any]] = None,
     tool_summaries: Optional[List[Any]] = None,
     media: Optional[List[Any]] = None,
     cost_usd: Optional[float] = None,
@@ -438,7 +453,11 @@ def _finalize_resume(
                 update_memory=update_memory,
                 root_turn=finalize_root_turn,
                 root_agent_id=finalize_root_agent_id,
+                assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
+                                    **(auth_stop_transcript_metadata(motet.metadata) if not update_memory else {})},
                 thinking_text=thinking_text,
+                thinking_ms=thinking_ms,
+                model_calls=model_calls,
                 tool_summaries=tool_summaries,
                 media=media,
                 cost_usd=cost_usd,

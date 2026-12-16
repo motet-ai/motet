@@ -4,9 +4,13 @@ Motet SDK - Artifact Preparation Models
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
-Public models for bundle authors who register artifact preparation
-tools with @motet.tool(prep_manifest=...). These SDK shapes intentionally avoid
-runtime imports so bundles can construct manifests in local tests and CI.
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-19
+
+Description:
+    Public models for bundle authors who register artifact preparation
+    tools with @motet.tool(prep_manifest=...). These SDK shapes intentionally avoid
+    runtime imports so bundles can construct manifests in local tests and CI.
 """
 
 from __future__ import annotations

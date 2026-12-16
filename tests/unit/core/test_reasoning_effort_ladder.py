@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-10-23
 
 Description:
     Unit tests for the canonical reasoning-effort vocabulary shared by adapters and
@@ -33,7 +33,13 @@ from motet.core.types import REASONING_EFFORT_LADDER, normalize_reasoning_effort
 
 
 def test_ladder_is_ordered_cheapest_to_deepest() -> None:
-    assert REASONING_EFFORT_LADDER == ("low", "medium", "high", "xhigh", "max")
+    assert REASONING_EFFORT_LADDER == ("none", "low", "medium", "high", "xhigh", "max")
+
+
+def test_none_is_kept_or_degrades_to_the_cheapest_supported_rung() -> None:
+    assert normalize_reasoning_effort("none") == "none"
+    assert normalize_reasoning_effort("none", supported=("none", "low", "medium")) == "none"
+    assert normalize_reasoning_effort("none", supported=("low", "medium", "high", "xhigh")) == "low"
 
 
 @pytest.mark.parametrize(
@@ -83,14 +89,14 @@ def test_normalize_ignores_empty_supported_set() -> None:
 
 
 def test_orchestration_coercion_accepts_full_ladder() -> None:
-    from motet.core.orchestration.turn import _coerce_reasoning_effort
+    from motet.core.orchestration.turn import coerce_reasoning_effort
 
     for rung in REASONING_EFFORT_LADDER:
-        assert _coerce_reasoning_effort(rung) == rung
+        assert coerce_reasoning_effort(rung) == rung
 
 
 def test_orchestration_coercion_falls_back_for_unusable_values() -> None:
-    from motet.core.orchestration.turn import _coerce_reasoning_effort
+    from motet.core.orchestration.turn import coerce_reasoning_effort
 
-    assert _coerce_reasoning_effort(None) == "medium"
-    assert _coerce_reasoning_effort("banana") == "medium"
+    assert coerce_reasoning_effort(None) == "medium"
+    assert coerce_reasoning_effort("banana") == "medium"

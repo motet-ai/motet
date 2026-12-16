@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-01
 
 Description:
     Unit tests for task-local tool identity. Concurrent tool_execution
@@ -25,7 +25,7 @@ from unittest.mock import MagicMock, patch
 
 from motet.core.commands.builtin.tool import _execute_regular_tool
 from motet.core.commands.command_data_classes import ToolExecutionData
-from motet.core.commands.motet_context import (
+from motet.core.commands.context import (
     MotetContext,
     _clear_motet_context,
     _set_motet_context,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-02
 
 Description:
     Comprehensive cron utilities for the Motet distributed framework.
@@ -44,18 +44,39 @@ Notes:
 """
 
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 import structlog
-from croniter import croniter
 
 logger = structlog.get_logger(__name__)
+
+
+def _croniter(*args, **kwargs):
+    """croniter, imported on first use: workers load this module but only
+    the scheduler and API evaluate cron expressions, and the slim worker
+    image does not carry croniter."""
+    from croniter import croniter
+
+    return croniter(*args, **kwargs)
 
 
 class CronExpressionError(Exception):
     """Exception raised for invalid cron expressions"""
     pass
+
+
+def timezone_problem(name: Optional[str]) -> str:
+    """Why ``name`` is not an IANA time zone a cron schedule can be read in ("" when it is, or when there is none)."""
+    if not name:
+        return ""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return f"{name!r} is not a time zone (an IANA name such as America/New_York)"
+    return ""
 
 
 def validate_cron_expression(cron_expression: str) -> bool:
@@ -70,7 +91,7 @@ def validate_cron_expression(cron_expression: str) -> bool:
     """
     try:
         # Try to create a croniter instance to validate the expression
-        croniter(cron_expression)
+        _croniter(cron_expression)
         return True
     except Exception as e:
         logger.debug("Invalid cron expression",
@@ -79,30 +100,36 @@ def validate_cron_expression(cron_expression: str) -> bool:
         return False
 
 
-def get_next_execution_from_cron(cron_expression: str, 
-                                base_time: Optional[datetime] = None) -> Optional[datetime]:
+def get_next_execution_from_cron(cron_expression: str,
+                                base_time: Optional[datetime] = None,
+                                tz_name: Optional[str] = None) -> Optional[datetime]:
     """
     Calculate the next execution time from a cron expression.
-    
+
     Args:
         cron_expression: The cron expression (e.g., "0 9 * * MON-FRI")
         base_time: The base time to calculate from (defaults to current UTC time)
-        
+        tz_name: The IANA time zone the expression is read in (UTC when None): "0 9 * * *" in
+            America/New_York is 09:00 there, across daylight saving
+
     Returns:
-        The next execution datetime, or None if the cron expression is invalid
-        
+        The next execution datetime (in UTC when a time zone is named), or None if the cron expression is invalid
+
     Raises:
         CronExpressionError: If the cron expression is invalid
     """
     try:
         if base_time is None:
             base_time = datetime.utcnow()
-            
-        # Create croniter instance
-        cron = croniter(cron_expression, base_time)
-        
-        # Get the next execution time
-        next_execution = cron.get_next(datetime)
+        if tz_name:
+            from zoneinfo import ZoneInfo
+
+            aware = base_time if base_time.tzinfo else base_time.replace(tzinfo=timezone.utc)
+            cron = _croniter(cron_expression, aware.astimezone(ZoneInfo(tz_name)))
+            next_execution = cron.get_next(datetime).astimezone(timezone.utc)
+        else:
+            cron = _croniter(cron_expression, base_time)
+            next_execution = cron.get_next(datetime)
         
         logger.debug("Calculated next execution from cron",
                     cron_expression=cron_expression,
@@ -139,7 +166,7 @@ def get_previous_execution_from_cron(cron_expression: str,
             base_time = datetime.utcnow()
             
         # Create croniter instance
-        cron = croniter(cron_expression, base_time)
+        cron = _croniter(cron_expression, base_time)
         
         # Get the previous execution time
         previous_execution = cron.get_prev(datetime)

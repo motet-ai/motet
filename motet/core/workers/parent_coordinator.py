@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-11-05
 
 Description:
     Worker parent coordinator for the Motet distributed framework.
@@ -27,30 +27,35 @@ Usage:
         publish_worker_readiness_from_context,
     )
 
-    initialize_parent_coordination("cloud_worker1")
+    initialize_parent_coordination("core_worker1")
     publish_worker_readiness_from_context(worker_id, worker_context)
 
 Notes:
-    - Never marks a worker ready with empty/fallback capabilities (#151)
-    - Successful context rebuilds must rewrite Redis capabilities via
+    - Never marks a worker ready when it serves nothing (a fallback context, #151)
+    - Successful context rebuilds must rewrite the row's serves list via
       publish_worker_readiness_from_context
     - Integrates with distributed architecture
+    - ``MOTET_WORKER_INPROCESS=1`` marks this process as the heartbeat owner
+      when Taskiq listen runs in the same process as the guest entry
+    - ``resume_parent_coordination`` touches ready membership when the
+      registration hash still exists, otherwise republishes from cache,
+      then restarts heartbeat threads after a quiesced snapshot restore
 """
 
 
 import os
-import sys
 import time
 import threading
 import logging
 from typing import Dict, Any, Optional
 
 import psutil
+from motet.core.utils.env import env_flag, env_int
 
 logger = logging.getLogger(__name__)
 
 # Debug gating for noisy worker startup logs.
-DEBUG_WORKER_STARTUP = os.getenv("MOTET_DEBUG_WORKER_STARTUP", "false").lower() == "true"
+DEBUG_WORKER_STARTUP = env_flag("MOTET_DEBUG_WORKER_STARTUP")
 
 
 def _startup_log(msg: str) -> None:
@@ -77,7 +82,11 @@ def is_worker_parent_process() -> bool:
     True when this process owns heartbeat and readiness (Taskiq worker).
 
     The asyncio worker is one process, so the worker CLI is the parent.
+    ``MOTET_WORKER_INPROCESS=1`` covers listen started in-process (no
+    ``taskiq worker`` on the command line).
     """
+    if env_flag("MOTET_WORKER_INPROCESS"):
+        return True
     try:
         cmdline = " ".join(psutil.Process().cmdline())
         return "taskiq" in cmdline and "worker" in cmdline
@@ -90,14 +99,36 @@ def get_worker_concurrency_from_args() -> int:
     """
     Worker concurrency from env or CLI (``--max-async-tasks`` / ``--concurrency``).
 
+    Tenant-assigned workers with no explicit env/CLI setting advertise the
+    ``slots_per_worker`` from their tenant's compute-domain record, so tier
+    upgrades are a catalog edit plus worker restart — no image or template
+    change (ADR-0151).
+
     Returns:
         Parsed concurrency, or 20 when unset
     """
     try:
         import sys
-        env_conc = os.environ.get("MOTET_WORKER_CONCURRENCY")
-        if env_conc:
-            return int(env_conc)
+        if (os.environ.get("MOTET_WORKER_CONCURRENCY") or "").strip():
+            return env_int("MOTET_WORKER_CONCURRENCY", 20)
+        try:
+            from motet.core.workers.worker_assignment import assigned_product_tenant_id
+
+            assigned_tenant = assigned_product_tenant_id()
+            if assigned_tenant:
+                from motet.core.tenancy.tenant_domains import get_tenant_domain
+
+                domain = get_tenant_domain(assigned_tenant)
+                slots = int(getattr(domain, "slots_per_worker", 0) or 0) if domain else 0
+                if slots > 0:
+                    logger.info(
+                        "Worker concurrency from tenant domain: tenant=%s slots=%s",
+                        assigned_tenant,
+                        slots,
+                    )
+                    return slots
+        except Exception as e:
+            logger.debug("Tenant domain concurrency lookup failed: %s", e)
         for i, arg in enumerate(sys.argv):
             if arg.startswith('--concurrency='):
                 return int(arg.split('=')[1])
@@ -121,16 +152,15 @@ def _is_usable_worker_context(worker_context: Dict[str, Any]) -> bool:
     Return True when a worker context is safe to advertise as ready.
 
     Fallback contexts from ``_create_worker_context()`` set ``error`` and
-    ``capabilities=[]``. Marking those ready leaves Redis as
-    ``state=ready`` + ``capabilities=[]``, which CapabilityFilter rejects
-    even after later in-process recovery (#151).
+    ``serves=[]``. Marking those ready leaves Redis as ``state=ready`` with
+    nothing served, which no route selects even after a later in-process
+    recovery (#151).
     """
     if not worker_context:
         return False
     if worker_context.get("error"):
         return False
-    capabilities = worker_context.get("capabilities") or []
-    return len(capabilities) > 0
+    return len(worker_context.get("serves") or []) > 0
 
 
 def _count_mcp_tools(worker_context: Dict[str, Any]) -> int:
@@ -145,27 +175,31 @@ def _count_mcp_tools(worker_context: Dict[str, Any]) -> int:
 def publish_worker_readiness_from_context(
     worker_id: str,
     worker_context: Dict[str, Any],
+    *,
+    skip_stale_cleanup: bool = False,
 ) -> Dict[str, Any]:
     """
     Register a worker in Redis from an in-process context.
 
     Always writes a registration entry (so heartbeats have a key). Marks the
-    worker ready only when the context is usable (non-empty capabilities and
+    worker ready only when the context is usable (it serves something and is
     not a fallback/error context). Call this after any successful context
-    rebuild so Redis capabilities match in-process state (#151).
+    rebuild so the row matches in-process state (#151).
 
     Args:
         worker_id: Worker identifier
         worker_context: Context dict from ``_create_worker_context()``
+        skip_stale_cleanup: Skip fleet-wide stale-set prune (snapshot resume)
 
     Returns:
         Dict with registration outcome:
-        ``registered``, ``marked_ready``, ``capabilities``, ``tool_count``,
+        ``registered``, ``marked_ready``, ``serves``, ``implements``, ``tool_count``,
         ``mcp_tool_count``
     """
     from ..distributed.worker_readiness import get_readiness_service
 
-    capabilities = list(worker_context.get("capabilities") or [])
+    served = list(worker_context.get("serves") or [])
+    implements = list(worker_context.get("implements") or [])
     tool_count = int(worker_context.get("tool_count") or 0)
     mcp_tool_count = _count_mcp_tools(worker_context)
     pool_type = worker_context.get("pool_type", "unknown")
@@ -175,9 +209,11 @@ def publish_worker_readiness_from_context(
     readiness_service = get_readiness_service()
     readiness_service.register_worker(
         worker_id=worker_id,
-        capabilities=capabilities,
+        serves=served,
+        implements=implements,
         max_concurrency=initial_concurrency,
         pool_type=pool_type,
+        skip_stale_cleanup=skip_stale_cleanup,
     )
 
     marked_ready = False
@@ -190,21 +226,21 @@ def publish_worker_readiness_from_context(
         )
         marked_ready = True
         logger.info(
-            "✅ Worker %s registered and marked ready (capabilities=%s, tools=%s, mcp=%s)",
+            "✅ Worker %s registered and marked ready (serves=%s, tools=%s, mcp=%s)",
             worker_id,
-            len(capabilities),
+            served,
             tool_count,
             mcp_tool_count,
         )
     else:
-        # Keep STARTING so capability-gated routes do not select this worker.
+        # Keep STARTING so no route selects this worker.
         logger.warning(
-            "Worker %s registered but NOT marked ready: empty/fallback capabilities "
-            "(error=%s, capabilities=%s, tool_count=%s). Redis will be rewritten "
+            "Worker %s registered but NOT marked ready: it serves nothing "
+            "(error=%s, serves=%s, tool_count=%s). Redis will be rewritten "
             "after a successful context rebuild.",
             worker_id,
             worker_context.get("error"),
-            len(capabilities),
+            served,
             tool_count,
         )
 
@@ -226,7 +262,8 @@ def publish_worker_readiness_from_context(
     return {
         "registered": True,
         "marked_ready": marked_ready,
-        "capabilities": capabilities,
+        "serves": served,
+        "implements": implements,
         "tool_count": tool_count,
         "mcp_tool_count": mcp_tool_count,
         "pool_type": pool_type,
@@ -268,16 +305,16 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
     
     try:
         # Create worker context (ADR-0069: watcher started inside _create_worker_context for all processes)
-        logger.info(f"🔧 Creating worker context in parent process...")
+        logger.info("🔧 Creating worker context in parent process...")
         from .tasks import _create_worker_context
         _startup_log("Calling _create_worker_context()")
         worker_context = _create_worker_context()
         _startup_log("_create_worker_context() returned successfully")
         
-        capabilities = worker_context.get("capabilities", [])
+        served = worker_context.get("serves", [])
         tool_count = worker_context.get("tool_count", 0)
         pool_type = worker_context.get("pool_type", "unknown")  # ADR-0033: Get pool type
-        _startup_log(f"Extracted context data: tools={tool_count}, capabilities={len(capabilities)}, pool={pool_type}")
+        _startup_log(f"Extracted context data: tools={tool_count}, serves={served}, pool={pool_type}")
 
         logger.info(
             f"📝 Publishing worker {worker_id} readiness from parent context..."
@@ -291,13 +328,14 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
             f"(marked_ready={marked_ready})"
         )
         logger.info(f"   - Tools: {tool_count} ({mcp_tool_count} MCP)")
-        logger.info(f"   - Capabilities: {len(capabilities)}")
+        logger.info(f"   - Serves: {served}")
         logger.info(f"   - Max concurrency: {publish_result['max_concurrency']}")
         
         # Start coordination threads
         _start_parent_heartbeat(worker_id)
         _start_parent_health_check(worker_id)
         _start_parent_cleanup(worker_id)
+        _start_roster_publisher(worker_id)
         
         # Start thread health monitor (only once during initialization)
         _start_thread_health_monitor(worker_id)
@@ -305,10 +343,10 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
         _parent_coordination_initialized = True
         
         logger.info(f"✅ Parent process coordination initialized for {worker_id}")
-        logger.info(f"   - Heartbeat thread: Running (30s interval, sleep/wake resilient)")
-        logger.info(f"   - Health check thread: Running (2s interval)")
-        logger.info(f"   - Cleanup thread: Running (60s interval)")
-        logger.info(f"   - Thread health monitor: Running (60s check interval)")
+        logger.info("   - Heartbeat thread: Running (30s interval, sleep/wake resilient)")
+        logger.info("   - Health check thread: Running (2s interval)")
+        logger.info("   - Cleanup thread: Running (60s interval)")
+        logger.info("   - Thread health monitor: Running (60s check interval)")
         
         return {
             "status": "initialized",
@@ -316,7 +354,7 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
             "parent_pid": os.getpid(),
             "tool_count": tool_count,
             "mcp_tool_count": mcp_tool_count,
-            "capabilities": len(capabilities),
+            "serves": served,
             "marked_ready": marked_ready,
             "threads": {
                 "heartbeat": "running",
@@ -335,6 +373,63 @@ def initialize_parent_coordination(worker_id: str) -> Dict[str, Any]:
             "error": str(e),
             "worker_id": worker_id
         }
+
+
+def resume_parent_coordination(
+    worker_id: str,
+    *,
+    start_threads: bool = True,
+) -> Dict[str, Any]:
+    """Restart heartbeat threads and republish readiness after a socket quiesce."""
+    global _parent_coordination_initialized
+    from .tasks import get_usable_cached_worker_context
+
+    t0 = time.perf_counter()
+    context = get_usable_cached_worker_context()
+    if context is None:
+        return initialize_parent_coordination(worker_id)
+
+    from ..distributed.worker_readiness import get_readiness_service
+
+    readiness = get_readiness_service()
+    if readiness.touch_worker_ready(worker_id):
+        publish_result = {"marked_ready": True}
+        logger.info(
+            "parent_coordination_touched worker_id=%s seconds=%s",
+            worker_id,
+            round(time.perf_counter() - t0, 3),
+        )
+    else:
+        publish_result = publish_worker_readiness_from_context(
+            worker_id, context, skip_stale_cleanup=True
+        )
+        logger.info(
+            "parent_coordination_republished worker_id=%s seconds=%s",
+            worker_id,
+            round(time.perf_counter() - t0, 3),
+        )
+    if start_threads:
+        start_parent_coordination_threads(worker_id)
+    _parent_coordination_initialized = True
+    logger.info(
+        "parent_coordination_resumed worker_id=%s marked_ready=%s",
+        worker_id,
+        publish_result.get("marked_ready"),
+    )
+    return {
+        "status": "resumed",
+        "worker_id": worker_id,
+        "marked_ready": publish_result.get("marked_ready"),
+    }
+
+
+def start_parent_coordination_threads(worker_id: str) -> None:
+    """Start heartbeat / health / cleanup threads after readiness is published."""
+    _start_parent_heartbeat(worker_id)
+    _start_parent_health_check(worker_id)
+    _start_parent_cleanup(worker_id)
+    _start_roster_publisher(worker_id)
+    _start_thread_health_monitor(worker_id)
 
 
 def shutdown_parent_coordination(worker_id: str) -> Dict[str, Any]:
@@ -359,6 +454,7 @@ def shutdown_parent_coordination(worker_id: str) -> Dict[str, Any]:
         _stop_parent_heartbeat(worker_id)
         _stop_parent_health_check(worker_id)
         _stop_parent_cleanup(worker_id)
+        _stop_roster_publisher(worker_id)
         
         _parent_coordination_initialized = False
         
@@ -401,7 +497,7 @@ def _re_register_worker(worker_id: str) -> bool:
         worker_context = _create_worker_context()
 
         # If we only have a stale fallback cache, clear and retry once so recovery
-        # can rewrite real capabilities into Redis (#151).
+        # can rewrite the real serves list into Redis (#151).
         if not _is_usable_worker_context(worker_context):
             logger.warning(
                 "Re-register saw empty/fallback context for %s; clearing cache and retrying",
@@ -413,7 +509,7 @@ def _re_register_worker(worker_id: str) -> bool:
         publish_result = publish_worker_readiness_from_context(worker_id, worker_context)
         if not publish_result.get("marked_ready"):
             logger.error(
-                "❌ Re-register for %s did not mark ready (empty/fallback capabilities)",
+                "❌ Re-register for %s did not mark ready (it serves nothing)",
                 worker_id,
             )
             return False
@@ -533,16 +629,9 @@ def _parent_health_check_thread_func(worker_id: str, stop_event: threading.Event
     """
     logger.info(f"🏥 Starting parent health check thread for worker {worker_id}")
     
-    # Get parent PID for monitoring children
-    parent_pid = os.getpid()
-    
     while not stop_event.is_set():
         try:
             start_time = time.time()
-            
-            # Get all child worker processes
-            parent_process = psutil.Process(parent_pid)
-            child_processes = parent_process.children(recursive=False)
             
             from .worker_utils import detect_worker_pool_type
             pool_type = detect_worker_pool_type()
@@ -562,7 +651,7 @@ def _parent_health_check_thread_func(worker_id: str, stop_event: threading.Event
             utilization_summary = health_monitor.calculate_worker_utilization(process_metrics)
             
             # Store utilization data in Redis
-            health_monitor.store_utilization_data_sync(utilization_summary, process_metrics)
+            health_monitor.store_utilization_data_sync(utilization_summary)
             
             # Update worker capacity and tool information via WorkerReadinessService.
             try:
@@ -637,7 +726,12 @@ def _parent_cleanup_thread_func(worker_id: str, stop_event: threading.Event):
         stop_event: Threading event to signal when to stop
     """
     logger.info(f"🧹 Starting parent cleanup thread for worker {worker_id}")
-    
+    # Not tenant work: its pass over every tenant wakes no sleeping tenant Valkey.
+    _parent_cleanup_loop(worker_id, stop_event)
+    logger.info(f"🧹 Parent cleanup thread stopped for worker {worker_id}")
+
+
+def _parent_cleanup_loop(worker_id: str, stop_event: threading.Event) -> None:
     from ..distributed.worker_readiness import get_readiness_service
     
     while not stop_event.is_set():
@@ -647,32 +741,42 @@ def _parent_cleanup_thread_func(worker_id: str, stop_event: threading.Event):
             # Get readiness service
             readiness_service = get_readiness_service()
             
-            # Perform cleanup
-            readiness_service._cleanup_stale_workers()
+            # Fleet-wide maintenance touches other workers' and tenants'
+            # keys: only the platform worker runs it.
+            from .worker_assignment import serves_whole_fleet
+
+            fleet = serves_whole_fleet()
+            if fleet:
+                readiness_service._cleanup_stale_workers()
 
             # Continuation sweep (journaled re-entry): reap suspended
             # commands past their deadline and recover resumes lost to
             # worker death. Fleet-singleton via distributed lock; skipped
             # silently when another worker's cleanup thread holds it.
-            try:
-                from ..commands.continuation import run_continuation_sweep
+            if fleet:
+                try:
+                    from ..commands.continuation import run_continuation_sweep
 
-                sweep_stats = run_continuation_sweep()
-                if sweep_stats and (
-                    sweep_stats.get("expired")
-                    or sweep_stats.get("reenqueued")
-                    or sweep_stats.get("cleaned")
-                ):
-                    logger.info(f"🧹 Continuation sweep: {sweep_stats}")
-            except Exception as sweep_err:
-                logger.error(f"❌ Continuation sweep failed: {sweep_err}")
+                    sweep_stats = run_continuation_sweep()
+                    if sweep_stats and (
+                        sweep_stats.get("expired")
+                        or sweep_stats.get("reenqueued")
+                        or sweep_stats.get("cleaned")
+                    ):
+                        logger.info(f"🧹 Continuation sweep: {sweep_stats}")
+                except Exception as sweep_err:
+                    logger.error(f"❌ Continuation sweep failed: {sweep_err}")
 
             # Get stats
             all_workers = readiness_service.get_all_workers()
             
             from ..distributed.redis_manager import get_sync_redis_client
             sync_redis = get_sync_redis_client("worker_readiness_cleanup")
-            ready_set_size = sync_redis.scard(readiness_service.READY_WORKERS_SET)
+            # The fleet set's size is a fleet statistic: seats do not read it.
+            ready_set_size = (
+                sum(int(sync_redis.scard(readiness_service.ready_set(scope)) or 0) for scope in readiness_service.fleet_scopes())
+                if fleet else len(all_workers)
+            )
             
             cleanup_duration_ms = int((time.time() - start_time) * 1000)
             
@@ -685,8 +789,6 @@ def _parent_cleanup_thread_func(worker_id: str, stop_event: threading.Event):
         
         # Wait 60 seconds or until stop event
         stop_event.wait(60.0)
-    
-    logger.info(f"🧹 Parent cleanup thread stopped for worker {worker_id}")
 
 
 def _start_parent_heartbeat(worker_id: str):
@@ -710,7 +812,6 @@ def _start_parent_heartbeat(worker_id: str):
 
 def _stop_parent_heartbeat(worker_id: str):
     """Stop parent heartbeat thread."""
-    global _parent_heartbeat_thread, _parent_heartbeat_stop_event
     
     if _parent_heartbeat_stop_event:
         _parent_heartbeat_stop_event.set()
@@ -742,7 +843,6 @@ def _start_parent_health_check(worker_id: str):
 
 def _stop_parent_health_check(worker_id: str):
     """Stop parent health check thread."""
-    global _parent_health_thread, _parent_health_stop_event
     
     if _parent_health_stop_event:
         _parent_health_stop_event.set()
@@ -774,7 +874,6 @@ def _start_parent_cleanup(worker_id: str):
 
 def _stop_parent_cleanup(worker_id: str):
     """Stop parent cleanup thread."""
-    global _parent_cleanup_thread, _parent_cleanup_stop_event
     
     if _parent_cleanup_stop_event:
         _parent_cleanup_stop_event.set()
@@ -783,6 +882,38 @@ def _stop_parent_cleanup(worker_id: str):
         _parent_cleanup_thread.join(timeout=5.0)
     
     logger.info(f"🧹 Stopped parent cleanup thread for {worker_id}")
+
+
+_roster_publisher_thread: Optional[threading.Thread] = None
+_roster_publisher_stop_event: Optional[threading.Event] = None
+
+
+def _start_roster_publisher(worker_id: str) -> None:
+    """Publish the per-tenant rosters seats route from (the platform worker only)."""
+    global _roster_publisher_thread, _roster_publisher_stop_event
+    from .worker_assignment import serves_whole_fleet
+
+    if not serves_whole_fleet():
+        return
+    if _roster_publisher_thread and _roster_publisher_thread.is_alive():
+        return
+    from ..distributed.tenant_roster import run_publisher
+
+    _roster_publisher_stop_event = threading.Event()
+    _roster_publisher_thread = threading.Thread(
+        target=run_publisher,
+        args=(_roster_publisher_stop_event,),
+        daemon=True,
+        name=f"tenant-roster-{worker_id}",
+    )
+    _roster_publisher_thread.start()
+
+
+def _stop_roster_publisher(worker_id: str) -> None:
+    if _roster_publisher_stop_event:
+        _roster_publisher_stop_event.set()
+    if _roster_publisher_thread and _roster_publisher_thread.is_alive():
+        _roster_publisher_thread.join(timeout=5.0)
 
 
 # Thread health monitoring
@@ -805,7 +936,6 @@ def _thread_health_monitor_thread_func(worker_id: str, stop_event: threading.Eve
     
     while not stop_event.is_set():
         try:
-            global _parent_heartbeat_thread, _parent_health_thread, _parent_cleanup_thread
             
             # Check heartbeat thread
             if _parent_heartbeat_thread and not _parent_heartbeat_thread.is_alive():
@@ -821,6 +951,9 @@ def _thread_health_monitor_thread_func(worker_id: str, stop_event: threading.Eve
             if _parent_cleanup_thread and not _parent_cleanup_thread.is_alive():
                 logger.warning(f"⚠️ Cleanup thread died for {worker_id}, restarting...")
                 _start_parent_cleanup(worker_id)
+            if _roster_publisher_thread and not _roster_publisher_thread.is_alive():
+                logger.warning(f"⚠️ Tenant roster publisher died for {worker_id}, restarting...")
+                _start_roster_publisher(worker_id)
             
         except Exception as e:
             logger.error(f"❌ Thread health monitor error for {worker_id}: {e}")
@@ -852,7 +985,6 @@ def _start_thread_health_monitor(worker_id: str):
 
 def _stop_thread_health_monitor(worker_id: str):
     """Stop thread health monitoring thread."""
-    global _thread_health_monitor_thread, _thread_health_monitor_stop_event
     
     if _thread_health_monitor_stop_event:
         _thread_health_monitor_stop_event.set()

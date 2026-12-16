@@ -1,28 +1,29 @@
 # deep-research
 
-Multi-step research bundle demonstrating LLM-powered planning, parallel execution, content analysis, and memory persistence.
+Multi-step research bundle demonstrating LLM-powered planning, parallel execution, content analysis, and reports kept in the bundle's own state (`motet.state`).
 
 ## How to use
 
 ### 1. Deploy
 
-With the local stack running (`motet-cli local up`) and auth configured:
+With the local stack running (`motet local up`) and auth configured:
 
 ```bash
-motet-cli bundle lint motet-sdk/examples/bundles/deep-research
-motet-cli deploy dir-deploy motet-sdk/examples/bundles/deep-research
+motet bundle lint motet-sdk/examples/bundles/deep-research
+motet deploy dir-deploy motet-sdk/examples/bundles/deep-research-tools   # its commands and tools
+motet deploy dir-deploy motet-sdk/examples/bundles/deep-research         # its agents and workflows
 ```
 
 Confirm the bundle is loaded:
 
 ```bash
-motet-cli deploy list
-motet-cli workflows list   # should include deep-research.research
+motet deploy list
+motet workflows list   # should include deep-research.research
 ```
 
 ### 2. Chat demo (recommended)
 
-Open **http://localhost:5173/chat-explorer/** (or `/chat-explorer/` via the API), authenticate, then send:
+Open **http://localhost:5173/chat/** (or `/chat/` via the API), authenticate, then send:
 
 **Run the research workflow:**
 
@@ -32,9 +33,9 @@ The agent typically discovers the workflow via `core.tools_search`, then execute
 
 `plan_queries` → `gather_sources` (`core.web_search`) → `analyze_sources` (`core.http_get_browser`) → `synthesize`
 
-**Recall a stored report** (after a successful run with `store_in_memory=true`):
+**Recall a stored report** (after a successful run with `store_report=true`, the default):
 
-> Use the deep-research.recall_research tool to recall any previously stored deep research reports about Python programming. Summarize what you find from memory.
+> Use the deep-research.recall_research tool to recall any previously stored deep research reports about Python programming. Summarize what you find.
 
 Shorter natural-language prompts also work, for example:
 
@@ -45,7 +46,7 @@ Use smaller `num_queries` / `max_pages` for faster smoke tests; defaults are lar
 ### 3. CLI — run the workflow
 
 ```bash
-motet-cli command run core.workflow_execution --timeout 600 --data '{
+motet command run core.workflow_execution --timeout 600 --data '{
   "workflow_id": "deep-research.research",
   "workflow_name": "Deep Research",
   "context": {
@@ -55,7 +56,7 @@ motet-cli command run core.workflow_execution --timeout 600 --data '{
     "max_pages": 2,
     "provider": "openai",
     "model_name": "gpt-4o-mini",
-    "store_in_memory": true
+    "store_report": true
   }
 }'
 ```
@@ -63,7 +64,7 @@ motet-cli command run core.workflow_execution --timeout 600 --data '{
 ### 4. CLI — run a single command
 
 ```bash
-motet-cli command run deep-research.plan_queries --data '{
+motet command run deep-research.plan_queries --data '{
   "topic": "Python programming language",
   "num_queries": 2,
   "provider": "openai",
@@ -71,16 +72,16 @@ motet-cli command run deep-research.plan_queries --data '{
 }'
 ```
 
-Recall a stored report and check which scope answered:
+Recall a stored report and check how it was found:
 
 ```bash
-motet-cli command run core.tool_execution --timeout 60 --data '{
+motet command run core.tool_execution --timeout 60 --data '{
   "tool_name": "deep-research.recall_research",
   "parameters": {"topic": "Python programming language", "limit": 3}
 }'
 ```
 
-`recall_path` is `principal` when the principal-scoped read found the report, `hybrid_tagged` when it fell back to tagged recall.
+`recall_path` is `exact` when the topic's own key held a report, `topic_match` when the report came from another topic whose words cover the query, and `none` when nothing matched.
 
 ### 5. Wire / tool name (for agents)
 
@@ -97,18 +98,19 @@ motet-cli command run core.tool_execution --timeout 60 --data '{
 | **Parallel fan-out** (`motet.apply`) | `gather_sources` — searches all queries concurrently |
 | **Tool + LLM composition** | `extract_findings` — browser fetch + LLM extraction in one command |
 | **Nested parallelism** | `analyze_sources` — applies `extract_findings` across pages in parallel |
-| **Memory persistence** (`motet.memory`) | `synthesize` — stores the final report for later recall |
-| **Custom tool** (`@motet.tool`) | `recall_research` — retrieve past reports from memory |
+| **Bundle state** (`motet.state`, `user` scope) | `synthesize` — keeps the final report for later recall |
+| **Custom tool** (`@motet.tool`) | `recall_research` — retrieve past reports from the bundle's state |
 | **Workflow orchestration** | `research.yaml` — 4-step pipeline with data flow between steps |
 | **Reading tool output** | `search_source` — normalizes context-processed keys and scalars |
 | **Testing bundles** (`MockMotetContext`) | [`tests/unit/bundles/test_deep_research_bundle.py`](../../../../tests/unit/bundles/test_deep_research_bundle.py) |
 
 ## Pipeline
 
-```
-plan_queries ──▶ gather_sources ──▶ analyze_sources ──▶ synthesize
-   (LLM)         (parallel search)   (parallel fetch     (LLM synthesis
-                                      + LLM extract)      + memory store)
+```mermaid
+graph LR
+    P["plan_queries<br/>(LLM)"] --> G["gather_sources<br/>(parallel search)"]
+    G --> A["analyze_sources<br/>(parallel fetch + LLM extract)"]
+    A --> S["synthesize<br/>(LLM synthesis + report kept in state)"]
 ```
 
 ## Commands
@@ -131,12 +133,12 @@ Fetches one page with `core.http_get_browser` (page text arrives as `main_conten
 Uses `motet.apply(extract_findings, ...)` to fetch and analyze up to `max_pages` sources in parallel. Results are sorted by relevance.
 
 ### synthesize
-Calls `motet.models.infer()` to synthesize all findings into a markdown research report, then stores it in **principal-scoped** memory via `motet.memory.store(..., scope_type="principal")` with topic-derived tags (`research`, `deep-research`, …). The command returns `memory_id` and `memory_store_status` so callers can verify persistence (not just trust narrative text).
+Calls `motet.models.infer()` to synthesize all findings into a markdown research report, then keeps it under `report:<topic-slug>` in the **`user`** state scope (one person in one project) via `motet.state.set(..., scope="user")`, with the source URLs and counts. Running the research again on the same topic replaces the report. The command returns `state_key`, `store_status` (`stored`, `stored_truncated` when the report was cut to fit the 256 KB value limit, `error`, `not_requested`, or `skipped_no_findings`) and `store_error`, so callers can verify persistence (not just trust narrative text). `<topic-slug>` is the topic lowercased with each run of other characters turned into `-`; the helpers live in `commands/_reports.py`.
 
 ## Tools
 
 ### recall_research
-Custom bundle tool (`@motet.tool`) that retrieves previously completed research reports from **principal-scoped** memory (same scope synthesize writes). Prefers `recall_principal(query=..., tags=..., min_relevance=0.8)`, then falls back to tagged hybrid recall with the `deep-research` tag. Topic matching is done by the memory manager (query coverage, head-biased) — the tool only formats rows. Completes the research lifecycle — the workflow writes to memory, this tool reads from it across conversations.
+Custom bundle tool (`@motet.tool`) that retrieves previously completed research reports from the same `user` state scope `synthesize` writes. It reads the topic's own key first; failing that, it scores every `report:` key by how many of the query's words its slug holds and returns topics covering at least 80% of them. Each result has the report (`content`), `topic`, `source_urls`, counts, `created_at` and `state_key`. Completes the research lifecycle — the workflow writes the report, this tool reads it across conversations.
 
 ## Workflow
 
@@ -150,7 +152,7 @@ Registered as `deep-research.research` after deploy. See [How to use](#how-to-us
 
 ## Testing
 
-The bundle's commands are unit-tested without a running Motet stack, using the SDK's `MockMotetContext` to inject mocked LLM, tool, and memory resources:
+The bundle's commands are unit-tested without a running Motet stack, using the SDK's `MockMotetContext` to inject mocked LLM and tool resources; its `state` is an in-memory store, so report storage and recall run for real:
 
 ```bash
 pytest tests/unit/bundles/test_deep_research_bundle.py -q
@@ -173,9 +175,9 @@ Bundle modules aren't on the default `PYTHONPATH`, so the tests load them by fil
 
 | Symptom | Where to look |
 |---|---|
-| Report says "No verified findings were extracted" | `synthesize` returns `memory_store_status: skipped_no_findings`. Check `analyze_sources.analyzed` — pages fetched but empty means the sites blocked the browser; raise `num_queries` / `max_results_per_query` or pick a narrower topic. |
+| Report says "No verified findings were extracted" | `synthesize` returns `store_status: skipped_no_findings`. Check `analyze_sources.analyzed` — pages fetched but empty means the sites blocked the browser; raise `num_queries` / `max_results_per_query` or pick a narrower topic. |
 | Only one query was searched | `plan_queries` returned `planning_status: fallback_topic_only`, meaning the model didn't emit a JSON array. Retry, or use a model that follows JSON instructions. |
-| `recall_research` finds nothing after a successful run | Confirm `synthesize` returned `memory_store_status: stored` with a `memory_id`. Recall is topic-filtered, so use words from the original topic. |
+| `recall_research` finds nothing after a successful run | Confirm `synthesize` returned `store_status: stored` with a `state_key`. Recall is per user and topic-filtered, so ask as the same user and use words from the original topic. |
 | Sources list is empty | `search_source` returns `web_search_path` (`ddgs` or the native provider path) and `error` on failure — run it standalone to see which backend answered. |
 
 ## Configuration
@@ -190,4 +192,4 @@ Bundle modules aren't on the default `PYTHONPATH`, so the tests load them by fil
 | `fetch_timeout` | 30 | Browser timeout per page (seconds) |
 | `provider` | openai | LLM provider |
 | `model_name` | gpt-4o-mini | LLM model |
-| `store_in_memory` | true | Persist report in memory |
+| `store_report` | true | Keep the report in the bundle's state for `recall_research` |

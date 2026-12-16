@@ -5,13 +5,13 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-05
+ * Last Modified: 2026-10-24
  *
  * Description:
  *     Interactive task-flow graph using React Flow (@xyflow/react) with dagre layout.
  *     Replaces Mermaid for large command trees: pan/zoom, minimap, collapse/expand,
  *     and click-to-inspect. Used by TaskFlowPage. Commands stamped with
- *     `agentic_loop_iteration` are clustered and wrapped in a labeled group box.
+ *     `loop_iteration` are clustered and wrapped in a labeled group box.
  *
  * Dependencies:
  * - @xyflow/react: interactive node/edge canvas

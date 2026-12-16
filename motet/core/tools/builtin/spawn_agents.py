@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-06
 
 Description:
     Parallel sub-agent fan-out as an ordinary tool.
@@ -45,6 +45,10 @@ Usage:
     Returns one result block per task, in the order the tasks were given.
 
 Notes:
+    - A ``SpawnTask`` validator runs task tool names through
+      ``normalize_tool_name``, so the wire form the parent model sees in its
+      tool list (``core__web_search``) names the same tool as the canonical
+      form.
     - **Each task declares the tools its sub-agent needs.** Inheriting only the
       parent's filter left every child in discovery mode, starting blind and
       spending its whole budget on ``core.tools_search`` / ``core.tool_call``
@@ -111,6 +115,9 @@ Notes:
       transcript. Provider thinking, tool summaries, and cost on the child
       turn are for conversation reload and are not replayed as
       assistant content on the parent.
+    - A child's kept workspaces (its code workspace and each skill's) are
+      the parent conversation's (``workspace_exec.resolve_workspace``), so
+      children read the files the parent made and the parent sees theirs.
     - Width is capped by ``MAX_FANOUT_WIDTH``. Over the cap the call is rejected
       with the limit stated, rather than silently truncating declared work.
     - **Partial failure is recovered, not propagated.** ``join`` raises when any
@@ -134,10 +141,12 @@ from motet.core.agents.registry import (
     builtin_subagent_config,
     get_agent_registry,
 )
-from motet.core.types import Message
+from motet.core.types import AUTHORED_PROMPT_KEY, Message
 
+from ..presentation import normalize_tool_name
 from ..protocol import err, ok
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
 
 logger = structlog.get_logger(__name__)
 
@@ -213,6 +222,8 @@ def _persist_spawn_children(
             surface_id=surface_id,
             brief_written=child_cid in written,
             thinking_text=str(entry.get("thinking_text") or "") or None,
+            thinking_ms=entry.get("thinking_ms"),
+            model_calls=entry.get("model_calls"),
             tool_summaries=entry.get("tool_summaries") or None,
             cost_usd=entry.get("cost_usd"),
         )
@@ -236,7 +247,8 @@ class SpawnTask(BaseModel):
     tools: List[str] = Field(
         default_factory=list,
         description=(
-            "Exact tool names this sub-agent may use, e.g. 'core.web_search'. "
+            "Exact tool names this sub-agent may use, as your tool list shows "
+            "them (core.web_search) or as core.tools_search returned them. "
             "Naming them is the child's catalog — it cannot search for more "
             "unless discover is true. Leave empty only if the work needs no "
             "tools: a sub-agent that has to go find its own tools usually "
@@ -254,6 +266,12 @@ class SpawnTask(BaseModel):
             "they show up immediately."
         ),
     )
+
+    @field_validator("tools")
+    @classmethod
+    def _canonical_tool_names(cls, value: List[str]) -> List[str]:
+        """The model copies names from its tool list, in wire form; filters hold canonical names."""
+        return [normalize_tool_name(name) for name in value]
 
 
 class SpawnAgentsParams(BaseModel):
@@ -292,24 +310,14 @@ class SpawnAgentsParams(BaseModel):
         return value
 
 
-def _get_motet_context_optional() -> Any:
-    """Return the current MotetContext when running inside tool_execution."""
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
-
-
 def _subagent_config() -> AgentConfig:
     """Live ``core.subagent`` config, or the shipped builtin if unregistered."""
     try:
         cfg = get_agent_registry().get(CORE_SUBAGENT_ID)
         if cfg is not None:
             return cfg
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("spawn_agents_subagent_config_unread", error=str(exc), error_type=type(exc).__name__)
     return builtin_subagent_config()
 
 
@@ -329,7 +337,7 @@ def _child_conversation_history(*, discover: bool = False) -> List[Message]:
         stored = meta.get("discovery_system_prompt")
         if stored:
             prompt = str(stored)
-    return [Message(role="system", content=prompt)]
+    return [Message(role="system", content=prompt, metadata={AUTHORED_PROMPT_KEY: True})]
 
 
 def _subagent_loop_rails() -> Dict[str, Any]:
@@ -504,6 +512,20 @@ def _thinking_text(result: Any) -> str:
     return extract_thinking_text(result) or ""
 
 
+def _thinking_ms(result: Any) -> Optional[int]:
+    """How long a child loop thought, in milliseconds, or None."""
+    from motet.core.orchestration.turn.complete import extract_thinking_ms
+
+    return extract_thinking_ms(result)
+
+
+def _model_calls(result: Any) -> List[Dict[str, Any]]:
+    """A child loop's model calls as their activity rows read."""
+    from motet.core.orchestration.turn.complete import extract_model_calls
+
+    return extract_model_calls(result) or []
+
+
 def _tool_summaries(result: Any) -> List[Dict[str, Any]]:
     """Display-only tool name/status/preview rows from a child loop result."""
     from motet.core.orchestration.turn.complete import extract_tool_summaries
@@ -590,21 +612,19 @@ def _store_full_fanin(motet: Any, full_entries: List[Dict[str, Any]]) -> Optiona
         return None
     try:
         from motet.core.artifacts import ArtifactKind
-        from motet.core.config import Config
 
-        ttl = int(getattr(Config(), "tool_result_artifact_ttl_seconds", 604800) or 604800)
         metadata = {
             "source": TOOL_NAME,
             "task_id": getattr(motet, "task_id", None),
             "conversation_id": getattr(motet, "conversation_id", None),
         }
-        return store.put(
+        artifact_id: Optional[str] = store.put(
             payload={"results": full_entries},
             content_type="application/json",
             metadata={k: v for k, v in metadata.items() if v is not None},
-            ttl_seconds=ttl,
             kind=ArtifactKind.TOOL_ARTIFACT,
         )
+        return artifact_id
     except Exception as exc:
         logger.warning(
             "spawn_agents_artifact_store_failed",
@@ -688,7 +708,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             "Group related items, or run the fan-out in more than one call."
         )
 
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     if motet is None:
         return err(
             "spawn_agents requires a distributed command context and cannot run "
@@ -748,6 +768,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             create_child_conversation,
             parent_registry_scope,
         )
+        from motet.core.conversations.lineage import SPAWN_CHILD_KIND
 
         registry_agent, surface_id = parent_registry_scope(motet, parent_agent_id)
         command_id = str(getattr(motet, "command_id", None) or "").strip()
@@ -759,7 +780,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
                     registry_agent_id=registry_agent,
                     pointer_agent_id=spawn_child_id(parent_agent_id, index),
                     surface_id=surface_id,
-                    kind="spawn",
+                    kind=SPAWN_CHILD_KIND,
                     turn_agent_id=CORE_SUBAGENT_ID,
                     spawn_contract={
                         "discover": wants_discovery[index],
@@ -864,7 +885,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             calls.append((agent_loop, child_data))
 
     try:
-        from motet.core.reasoning.react.suspend_policy import suspend_turn_waits
+        from motet.core.commands.suspend_policy import suspend_turn_waits
 
         # When the hosting tool_execution is resumable and the flag is on,
         # release this slot for the child agent_loop barrier (no gather slice).
@@ -893,6 +914,80 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
         )
         return err(f"Parallel sub-agents failed: {exc}")
 
+    from motet.core.orchestration.turn.subagent_wait import waiting_child
+
+    waiting = {
+        index: approval
+        for index, approval in ((i, waiting_child(raw)) for i, raw in enumerate(results))
+        if approval is not None and index < len(child_cids) and child_cids[index]
+    }
+    if waiting:
+        return _wait_for_approvals(
+            motet, tasks=tasks, results=list(results), child_cids=child_cids, brief_written=brief_written,
+            parent_agent_id=str(parent_agent_id), undeclared=undeclared, waiting=waiting,
+        )
+    return finish_fan_in(
+        motet, tasks=tasks, results=list(results), child_cids=child_cids, brief_written=brief_written,
+        parent_agent_id=str(parent_agent_id), undeclared=undeclared, stream_key=stream_key,
+    )
+
+
+def _wait_for_approvals(
+    motet: Any,
+    *,
+    tasks: Sequence[SpawnTask],
+    results: List[Any],
+    child_cids: Sequence[str],
+    brief_written: Set[str],
+    parent_agent_id: str,
+    undeclared: int,
+    waiting: Dict[int, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Some sub-agents wait for approval: seal what the fan-in has and tell the parent loop to wait for them."""
+    from motet.core.orchestration.turn.subagent_wait import store_wait
+
+    rows: List[Dict[str, Any]] = [
+        {"index": index, "child_conversation_id": child_cids[index],
+         "approval_id": str(approval.get("approval_id") or ""), "tool_names": list(approval.get("tool_names") or []),
+         "you_decide": bool(approval.get("you_decide"))}
+        for index, approval in sorted(waiting.items())
+    ]
+    wait_id = store_wait(motet, state={
+        "tasks": [task.model_dump(mode="json") for task in tasks],
+        "results": results,
+        "child_cids": list(child_cids),
+        "brief_written": sorted(brief_written),
+        "parent_agent_id": parent_agent_id,
+        "undeclared": undeclared,
+        "waiting": rows,
+    })
+    tools = sorted({name for row in rows for name in row["tool_names"]})
+    logger.info("spawn_agents_waiting_for_approval", waiting=len(rows), tools=tools, wait_id=wait_id)
+    envelope = ok({"spawn_waiting": {"wait_id": wait_id, "waiting": rows}})
+    envelope["text"] = (f"{len(rows)} of {len(tasks)} sub-agents are waiting for approval to use "
+                        f"{', '.join(tools) or 'a tool'}; the others finished.")
+    return envelope
+
+
+def finish_fan_in(
+    motet: Any,
+    *,
+    tasks: Sequence[SpawnTask],
+    results: List[Any],
+    child_cids: Sequence[str],
+    brief_written: Set[str],
+    parent_agent_id: str,
+    undeclared: int,
+    stream_key: Optional[str],
+) -> Dict[str, Any]:
+    """Every sub-agent's result into the tool's envelope: rows, child replies and cards, the parent observation.
+
+    Called by the fan-in, and by a parent turn resuming after its sub-agents' approvals
+    (``motet.core.orchestration.turn.subagent_wait``) with the results it waited for.
+    """
+    from motet.core.reasoning.reasoning_events import emit_reasoning_event
+
+    parent_cid = str(getattr(motet, "conversation_id", None) or "").strip()
     entries: List[Dict[str, Any]] = []
     succeeded = 0
     incomplete = 0
@@ -941,6 +1036,8 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             "tools_used": _tools_used(raw),
             "stop_reason": stop_reason,
             "thinking_text": _thinking_text(raw),
+            "thinking_ms": _thinking_ms(raw),
+            "model_calls": _model_calls(raw),
             "tool_summaries": _tool_summaries(raw),
             "cost_usd": _cost_usd(raw),
         }
@@ -986,6 +1083,8 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
                     preview=str(entry.get("response") or ""),
                     cost_usd=entry.get("cost_usd"),
                     thinking_text=str(entry.get("thinking_text") or "") or None,
+                    thinking_ms=entry.get("thinking_ms"),
+                    model_calls=entry.get("model_calls"),
                     tool_summaries=entry.get("tool_summaries") or None,
                 )
             )
@@ -1080,7 +1179,11 @@ def register(registry: ToolRegistry) -> None:
             "Each task needs a self-contained instruction plus the names of "
             "the tools it requires; sub-agents cannot see the conversation or "
             "each other, and one left to find its own tools will usually run "
-            "out of budget first. Set discover=true on a task only when that "
+            "out of budget first. Sub-agents work in your workspaces: name the "
+            "paths of files you made with core.code_shell or a skill's tools "
+            "in the instruction and they can read them, and you see the files "
+            "they write; give each sub-agent its own output file or folder. "
+            "Set discover=true on a task only when that "
             "slice may need tools you cannot name. Do not use for steps that "
             "must happen in order."
         ),
@@ -1103,7 +1206,7 @@ def register(registry: ToolRegistry) -> None:
         ],
         tool_schema=SpawnAgentsParams,
         observation_formatter=_format_observation,
-        contextualize_observation=False,
+        presentation={"activity": "Running sub-agents"},
     )
 
 
@@ -1115,5 +1218,6 @@ __all__ = [
     "register",
     "resolve_child_tool_schemas",
     "run_spawn_agents",
+    "finish_fan_in",
     "spawn_child_id",
 ]

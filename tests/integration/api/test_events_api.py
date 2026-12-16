@@ -12,11 +12,12 @@ import asyncio
 import os
 import httpx
 import pytest
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -42,11 +43,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_events_api")
     sa_manager = ServiceAccountManager(redis_client)
     
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-events-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )

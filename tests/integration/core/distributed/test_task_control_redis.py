@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-02
 
 Description:
     Real-Redis integration tests for ADR-0131 task-level cooperative cancel
@@ -13,8 +13,10 @@ Description:
     ``{tenant}:task:control:{task_id}``, per-waiter BLPOP wakes
     (cancel + result), multi-waiter cancel fan-out, the live task index,
     ``cmd:outcome`` collection without EventBus completion events,
-    hydrate of ``cmd:result`` pointers on wait retrieve, and parallel
-    leftover waits.
+    parallel
+    leftover waits, and a failing command's give-up order (result signalled,
+    then its scope cancelled): its waiter reads completed, a descendant
+    waiter under the scope reads cancelled.
 
 Dependencies:
     - pytest, threading
@@ -48,6 +50,9 @@ from motet.core.distributed.tenant_keys import (
 )
 
 
+TENANT = "tenant-integration"
+
+
 def _unique_id(prefix: str = "tc") -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
@@ -56,7 +61,7 @@ def _cleanup_task_keys(
     task_id: str,
     *,
     waiter_ids: Optional[List[str]] = None,
-    tenant_id: Optional[str] = None,
+    tenant_id: str = TENANT,
     principal_id: Optional[str] = None,
 ) -> None:
     client = get_sync_redis_client("task_control")
@@ -66,21 +71,12 @@ def _cleanup_task_keys(
         task_live_key(tenant_id, task_id),
         task_response_stream(tenant_id, task_id),
     ]
-    if tenant_id:
-        keys.extend(
-            [
-                task_control_key(None, task_id),
-                task_waiters_key(None, task_id),
-                task_live_key(None, task_id),
-                task_response_stream(None, task_id),
-            ]
-        )
     for wid in waiter_ids or []:
         keys.extend(
             [
-                tc.cancel_wake_key(wid),
-                tc.result_wake_key(wid),
-                tc.result_done_key(wid),
+                tc.cancel_wake_key(wid, tenant_id),
+                tc.result_wake_key(wid, tenant_id),
+                tc.result_done_key(wid, tenant_id),
             ]
         )
     client.delete(*keys)
@@ -99,7 +95,7 @@ def test_real_redis_sticky_cancel_round_trip() -> None:
     waiter_id = _unique_id("w")
     client = get_sync_redis_client("task_control")
     try:
-        assert tc.is_task_cancelled(task_id) is False
+        assert tc.is_task_cancelled(task_id, tenant_id=TENANT) is False
         tc.register_live_task(
             task_id,
             tenant_id="tenant-integration",
@@ -120,7 +116,7 @@ def test_real_redis_sticky_cancel_round_trip() -> None:
         assert payload["action"] == "cancel"
         assert tc.is_task_cancelled(task_id, tenant_id="tenant-integration") is True
         assert client.exists(tc.control_key(task_id, tenant_id="tenant-integration")) == 1
-        assert client.llen(tc.cancel_wake_key(waiter_id)) >= 1
+        assert client.llen(tc.cancel_wake_key(waiter_id, TENANT)) >= 1
         assert client.xlen(task_response_stream("tenant-integration", task_id)) >= 1
     finally:
         _cleanup_task_keys(
@@ -147,14 +143,14 @@ def test_real_redis_cancel_wakes_waiting_thread() -> None:
             result[0] = tc.wait_for_command_outcome(
                 task_id,
                 waiter_id,
-                timeout_seconds=5.0,
+                timeout_seconds=5.0, tenant_id=TENANT,
             )
         except BaseException as e:
             errors.append(e)
 
     waiter_id = _unique_id("w")
     try:
-        assert tc.is_task_cancelled(task_id) is False
+        assert tc.is_task_cancelled(task_id, tenant_id=TENANT) is False
         t = threading.Thread(target=_waiter, name="task-cancel-waiter", daemon=True)
         t.start()
         assert started.wait(timeout=2.0)
@@ -164,7 +160,7 @@ def test_real_redis_cancel_wakes_waiting_thread() -> None:
             task_id,
             reason="wake waiter",
             principal_id="principal-integration",
-            source="integration_test",
+            source="integration_test", tenant_id=TENANT,
         )
         t.join(timeout=5.0)
         elapsed = time.time() - t0
@@ -175,7 +171,7 @@ def test_real_redis_cancel_wakes_waiting_thread() -> None:
         assert result[0].outcome == "cancelled"
         assert elapsed < 2.0, f"wake too slow: {elapsed:.3f}s"
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[waiter_id])
+        _cleanup_task_keys(task_id, waiter_ids=[waiter_id], tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -193,7 +189,7 @@ def test_real_redis_cancel_fans_out_to_multiple_waiters() -> None:
             barrier.wait(timeout=5)
             outcomes[idx] = tc.wait_for_command_outcome(
                 task_id, wid, timeout_seconds=5.0
-            )
+            , tenant_id=TENANT)
         except BaseException as e:
             errors.append(e)
 
@@ -204,13 +200,13 @@ def test_real_redis_cancel_fans_out_to_multiple_waiters() -> None:
         t2.start()
         barrier.wait(timeout=5)
         time.sleep(0.1)
-        tc.request_task_cancel(task_id, reason="fanout", source="integration_test")
+        tc.request_task_cancel(task_id, reason="fanout", source="integration_test", tenant_id=TENANT)
         t1.join(timeout=5)
         t2.join(timeout=5)
         assert not errors, f"waiters raised: {errors}"
         assert [o.outcome for o in outcomes] == ["cancelled", "cancelled"]
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[w1, w2])
+        _cleanup_task_keys(task_id, waiter_ids=[w1, w2], tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -226,7 +222,7 @@ def test_real_redis_result_wake_completes_wait() -> None:
         started.set()
         outcome_box[0] = tc.wait_for_command_outcome(
             task_id, waiter_id, timeout_seconds=5.0
-        )
+        , tenant_id=TENANT)
 
     try:
         t = threading.Thread(target=_waiter, daemon=True)
@@ -234,13 +230,68 @@ def test_real_redis_result_wake_completes_wait() -> None:
         assert started.wait(timeout=2.0)
         time.sleep(0.1)
         t0 = time.time()
-        tc.signal_command_result(waiter_id)
+        tc.signal_command_result(waiter_id, TENANT)
         t.join(timeout=5.0)
         assert outcome_box[0] is not None
         assert outcome_box[0].outcome == "completed"
         assert time.time() - t0 < 2.0
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[waiter_id])
+        _cleanup_task_keys(task_id, waiter_ids=[waiter_id], tenant_id=TENANT)
+
+
+@pytest.mark.integration
+@pytest.mark.requires_redis
+@pytest.mark.parametrize("parked", [True, False], ids=["parked", "late"])
+def test_real_redis_give_up_signals_result_before_scope_cancel(parked: bool) -> None:
+    """A failing root's caller completes; a descendant under its scope is cancelled."""
+    task_id = _unique_id("giveup")
+    root_scope = _unique_id("root")
+    scopes = [task_id, root_scope]
+    caller_id = _unique_id("caller")
+    descendant_id = _unique_id("descendant")
+    results: dict = {}
+
+    def _wait(waiter_id: str, timeout: float) -> None:
+        results[waiter_id] = tc.wait_for_command_outcome(
+            task_id, waiter_id, timeout_seconds=timeout,
+            cancel_scopes=scopes, tenant_id=TENANT,
+        )
+
+    def _registered(waiter_id: str) -> bool:
+        client = get_sync_redis_client("task_control")
+        return bool(client.sismember(task_waiters_key(TENANT, root_scope), waiter_id))
+
+    try:
+        threads = []
+        waiters = [caller_id, descendant_id] if parked else [descendant_id]
+        for wid in waiters:
+            t = threading.Thread(target=_wait, args=(wid, 5.0), daemon=True)
+            t.start()
+            threads.append(t)
+        deadline = time.time() + 2.0
+        while not all(_registered(w) for w in waiters) and time.time() < deadline:
+            time.sleep(0.01)
+        assert all(_registered(w) for w in waiters)
+        if not parked:
+            tc.register_command_waiter(task_id, caller_id, scopes=scopes, tenant_id=TENANT)
+
+        # The task layer's order for a command that gave up.
+        tc.signal_command_result(caller_id, TENANT)
+        tc.request_scope_cancel(root_scope, reason="command_error: boom",
+                                source="command_error", tenant_id=TENANT)
+        tc.request_scope_cancel(task_id, reason="command_error: boom",
+                                source="command_error", tenant_id=TENANT)
+
+        if not parked:
+            _wait(caller_id, 2.0)
+        for t in threads:
+            t.join(timeout=5.0)
+        assert results[caller_id].outcome == "completed"
+        assert results[descendant_id].outcome == "cancelled"
+        assert results[descendant_id].cancelled_scope in scopes
+    finally:
+        _cleanup_task_keys(task_id, waiter_ids=[caller_id, descendant_id], tenant_id=TENANT)
+        _cleanup_task_keys(root_scope, tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -253,25 +304,25 @@ def test_real_redis_subscribe_after_publish_still_sees_cancel() -> None:
             task_id,
             reason="published first",
             principal_id="principal-integration",
-            source="integration_test",
+            source="integration_test", tenant_id=TENANT,
         )
         t0 = time.time()
         waited = tc.wait_for_command_outcome(
             task_id,
             _unique_id("w"),
-            timeout_seconds=2.0,
+            timeout_seconds=2.0, tenant_id=TENANT,
         )
         elapsed = time.time() - t0
         assert waited.outcome == "cancelled"
         assert elapsed < 0.5, f"sticky entry check should be immediate, took {elapsed:.3f}s"
     finally:
-        _cleanup_task_keys(task_id)
+        _cleanup_task_keys(task_id, tenant_id=TENANT)
 
 
 @pytest.mark.integration
 @pytest.mark.requires_redis
 def test_real_redis_live_index_and_ownership() -> None:
-    """Live register → list → cancel status → unregister against real Redis."""
+    """Live register → list → cancel status → unregister (out of the listing, row kept ended) against real Redis."""
     task_id = _unique_id("live")
     tenant_id = f"tenant-{uuid.uuid4().hex[:8]}"
     principal_id = f"user-{uuid.uuid4().hex[:8]}"
@@ -306,7 +357,11 @@ def test_real_redis_live_index_and_ownership() -> None:
         tc.unregister_live_task(
             task_id, tenant_id=tenant_id, principal_id=principal_id
         )
-        assert tc.get_live_task(task_id, tenant_id=tenant_id) is None
+        # Out of the live listing; the row stays, ended, so its owner can still read the stream.
+        listed_after = tc.list_live_tasks(tenant_id=tenant_id, principal_id=principal_id, include_cancelled=True)
+        assert all(m.get("task_id") != task_id for m in listed_after)
+        ended = tc.get_live_task(task_id, tenant_id=tenant_id)
+        assert ended is not None and ended.get("status") == "ended"
     finally:
         _cleanup_task_keys(
             task_id, tenant_id=tenant_id, principal_id=principal_id
@@ -324,14 +379,14 @@ def test_real_redis_wait_times_out_when_not_cancelled() -> None:
         waited = tc.wait_for_command_outcome(
             task_id,
             waiter_id,
-            timeout_seconds=0.4,
+            timeout_seconds=0.4, tenant_id=TENANT,
         )
         elapsed = time.time() - t0
         assert waited.outcome == "timeout"
         assert elapsed < 2.5, f"timeout exit too slow: {elapsed:.3f}s"
-        assert tc.is_task_cancelled(task_id) is False
+        assert tc.is_task_cancelled(task_id, tenant_id=TENANT) is False
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[waiter_id])
+        _cleanup_task_keys(task_id, waiter_ids=[waiter_id], tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -349,23 +404,23 @@ def test_real_redis_wait_many_sticky_then_live_wake() -> None:
         outcome_box[0] = tc.wait_for_command_outcomes(
             task_id,
             [sticky_id, live_id],
-            timeout_seconds=5.0,
+            timeout_seconds=5.0, tenant_id=TENANT,
         )
 
     try:
-        tc.signal_command_result(sticky_id)
+        tc.signal_command_result(sticky_id, TENANT)
         t = threading.Thread(target=_waiter, daemon=True)
         t.start()
         assert started.wait(timeout=2.0)
         time.sleep(0.1)
-        tc.signal_command_result(live_id)
+        tc.signal_command_result(live_id, TENANT)
         t.join(timeout=5.0)
         waited = outcome_box[0]
         assert waited is not None
         assert waited[sticky_id].outcome == "completed"
         assert waited[live_id].outcome == "completed"
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[sticky_id, live_id])
+        _cleanup_task_keys(task_id, waiter_ids=[sticky_id, live_id], tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -383,7 +438,7 @@ def test_real_redis_wait_many_leftovers_complete_in_parallel() -> None:
         outcome_box[0] = tc.wait_for_command_outcomes(
             task_id,
             [waiter_a, waiter_b],
-            timeout_seconds=5.0,
+            timeout_seconds=5.0, tenant_id=TENANT,
         )
 
     try:
@@ -392,8 +447,8 @@ def test_real_redis_wait_many_leftovers_complete_in_parallel() -> None:
         t.start()
         assert started.wait(timeout=2.0)
         time.sleep(0.2)
-        tc.signal_command_result(waiter_a)
-        tc.signal_command_result(waiter_b)
+        tc.signal_command_result(waiter_a, TENANT)
+        tc.signal_command_result(waiter_b, TENANT)
         t.join(timeout=5.0)
         elapsed = time.time() - t0
         waited = outcome_box[0]
@@ -402,7 +457,7 @@ def test_real_redis_wait_many_leftovers_complete_in_parallel() -> None:
         assert waited[waiter_b].outcome == "completed"
         assert elapsed < 1.5
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[waiter_a, waiter_b])
+        _cleanup_task_keys(task_id, waiter_ids=[waiter_a, waiter_b], tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -421,7 +476,7 @@ def test_real_redis_wait_many_cancel_aborts_remaining() -> None:
             task_id,
             [first_id, leftover_id],
             timeout_seconds=5.0,
-            cancel_scopes=[task_id],
+            cancel_scopes=[task_id], tenant_id=TENANT,
         )
 
     try:
@@ -432,7 +487,7 @@ def test_real_redis_wait_many_cancel_aborts_remaining() -> None:
         tc.request_task_cancel(
             task_id,
             reason="abort remaining",
-            source="integration_test",
+            source="integration_test", tenant_id=TENANT,
         )
         t.join(timeout=5.0)
         waited = outcome_box[0]
@@ -440,7 +495,7 @@ def test_real_redis_wait_many_cancel_aborts_remaining() -> None:
         assert waited[first_id].outcome == "cancelled"
         assert waited[leftover_id].outcome == "cancelled"
     finally:
-        _cleanup_task_keys(task_id, waiter_ids=[first_id, leftover_id])
+        _cleanup_task_keys(task_id, waiter_ids=[first_id, leftover_id], tenant_id=TENANT)
 
 
 @pytest.mark.integration
@@ -479,6 +534,7 @@ def test_real_redis_collect_child_results_without_events() -> None:
                 "command_type": "cmd.a",
                 "result": {"status": "success", "data": {"v": "a"}, "metadata": {}},
             },
+            tenant_id=TENANT,
         )
         manager.store_command_wait_outcome(
             cmd_b,
@@ -488,9 +544,10 @@ def test_real_redis_collect_child_results_without_events() -> None:
                 "command_type": "cmd.b",
                 "result": {"status": "success", "data": {"v": "b"}, "metadata": {}},
             },
+            tenant_id=TENANT,
         )
-        tc.signal_command_result(waiter_a)
-        tc.signal_command_result(waiter_b)
+        tc.signal_command_result(waiter_a, TENANT)
+        tc.signal_command_result(waiter_b, TENANT)
 
         with patch(
             "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
@@ -503,6 +560,7 @@ def test_real_redis_collect_child_results_without_events() -> None:
                 child_commands=children,  # type: ignore[arg-type]
                 waiter_ids=[waiter_a, waiter_b],
                 timeout_seconds=5.0,
+                tenant_id=TENANT,
             )
         register_observer.assert_not_called()
         assert [item["command_id"] for item in collected] == [cmd_a, cmd_b]
@@ -516,76 +574,4 @@ def test_real_redis_collect_child_results_without_events() -> None:
             manager._command_key("meta", cmd_a),
             manager._command_key("meta", cmd_b),
         )
-        _cleanup_task_keys(task_id, waiter_ids=[waiter_a, waiter_b])
-
-
-@pytest.mark.integration
-@pytest.mark.requires_redis
-def test_real_redis_collect_child_hydrates_result_pointer() -> None:
-    """Gather fan-in follows cmd:result pointers stored in cmd:outcome."""
-    from types import SimpleNamespace
-
-    from unittest.mock import patch
-
-    from motet.core.commands.concurrency import collect_child_wait_results
-    from motet.core.distributed.redis_command_data_manager import (
-        RedisCommandDataManager,
-    )
-    from motet.core.distributed.redis_manager import get_sync_binary_redis_client
-
-    task_id = _unique_id("join-hydrate")
-    waiter_id = _unique_id("wh")
-    command_id = _unique_id("cmd-h")
-    manager = RedisCommandDataManager(
-        redis_client=get_sync_binary_redis_client("command_data_manager"),
-        enable_encryption=False,
-    )
-    domain = {
-        "status": "success",
-        "data": {"tool_name": "core.tools_search", "hits": 2},
-        "metadata": {},
-    }
-    result_key = manager.store_command_result(
-        command_id,
-        domain,
-        command_type="core.tool_execution",
-    )
-    children = [
-        SimpleNamespace(
-            command_id=command_id, get_command_type=lambda: "core.tool_execution"
-        ),
-    ]
-    try:
-        manager.store_command_wait_outcome(
-            command_id,
-            {
-                "status": "completed",
-                "command_id": command_id,
-                "command_type": "core.tool_execution",
-                "result": {"_redis_result_key": result_key},
-            },
-        )
-        tc.signal_command_result(waiter_id)
-
-        with patch(
-            "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
-            return_value=manager,
-        ):
-            collected = collect_child_wait_results(
-                task_id=task_id,
-                child_commands=children,  # type: ignore[arg-type]
-                waiter_ids=[waiter_id],
-                timeout_seconds=5.0,
-            )
-
-        assert collected[0]["status"] == "success"
-        assert collected[0]["result"]["data"]["tool_name"] == "core.tools_search"
-        assert collected[0]["result"]["data"]["hits"] == 2
-    finally:
-        client = get_sync_redis_client("task_control")
-        client.delete(
-            manager._command_key("outcome", command_id),
-            manager._command_key("result", command_id),
-            result_key,
-        )
-        _cleanup_task_keys(task_id, waiter_ids=[waiter_id])
+        _cleanup_task_keys(task_id, waiter_ids=[waiter_a, waiter_b], tenant_id=TENANT)

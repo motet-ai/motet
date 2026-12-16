@@ -18,6 +18,8 @@ export default defineConfig({
   resolve: {
     alias: {
       "@motet/ui-common": path.resolve(__dirname, "../../packages/motet-ui-common/src"),
+      "@motet/client": path.resolve(__dirname, "../../packages/motet-client/src"),
+      "@motet/react": path.resolve(__dirname, "../../packages/motet-react/src"),
       "@ant-design/x": antDesignXDir,
       "@ant-design/x-markdown": antDesignXMarkdownDir,
       cytoscape: cytoscapeDir
@@ -28,9 +30,10 @@ export default defineConfig({
     port: 5174,
     // Allow access from any host (needed for Docker proxy)
     allowedHosts: true,
-    // Ensure HMR works through proxy
+    // Ensure HMR works through proxy. A second dev server on another port
+    // (npm run dev -- --port 5182) sets VITE_HMR_CLIENT_PORT to that port.
     hmr: {
-      clientPort: 5174
+      clientPort: Number(process.env.VITE_HMR_CLIENT_PORT) || 5174
     },
     proxy: {
       "/api": {

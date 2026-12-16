@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-10
+Last Modified: 2026-09-28
 
 Description:
-    Unit tests for MCP tool keyword inference in worker_mcp_startup.
+    Unit tests for MCP tool keyword inference in the worker MCP watcher (motet.core.workers.mcp_watcher).
 
     Every MCP tool must get a generic keyword baseline from name tokenization
     (_mcp_name_keywords: snake_case / kebab-case / dotted / camelCase splitting
@@ -21,7 +21,7 @@ Description:
 
 Dependencies:
     - pytest
-    - motet.core.distributed.worker_mcp_startup
+    - motet.core.workers.mcp_watcher
 
 Usage:
     pytest tests/unit/core/distributed/test_mcp_keyword_inference.py
@@ -29,9 +29,8 @@ Usage:
 
 from __future__ import annotations
 
-import pytest
 
-from motet.core.distributed.worker_mcp_startup import (
+from motet.core.workers.mcp_watcher import (
     _infer_mcp_tool_capabilities,
     _mcp_name_keywords,
 )

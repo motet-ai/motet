@@ -16,7 +16,6 @@ agents:
       exclude_workflows: ["expert-panel.discuss"]
     turn_hooks:
       conversation_analysis: "core.conversation_analysis"
-      memory_reset: "core.memory_reset"
       context_prepare: "core.prepare_context"
       finalize: "core.finalize_turn"
 
@@ -38,7 +37,6 @@ agents:
       exclude_workflows: ["expert-panel.discuss"]
     turn_hooks:
       conversation_analysis: "core.conversation_analysis"
-      memory_reset: "core.memory_reset"
       context_prepare: "core.prepare_context"
       finalize: "core.finalize_turn"
 
@@ -58,7 +56,7 @@ agents:
       considerations for decision-makers.  Structure your synthesis with
       an executive summary, key trade-offs, and actionable takeaways.
 
-      Before writing your synthesis, use the expert-panel__recall_discussion
+      Before writing your synthesis, use the expert-panel.recall_discussion
       tool to check for prior panel discussions on this or related topics.
       If prior discussions exist, briefly reference how the current analysis
       builds on or differs from past assessments.
@@ -68,6 +66,5 @@ agents:
       required_tools: ["expert-panel.recall_discussion"]
     turn_hooks:
       conversation_analysis: "core.conversation_analysis"
-      memory_reset: "core.memory_reset"
       context_prepare: "core.prepare_context"
       finalize: "core.finalize_turn"

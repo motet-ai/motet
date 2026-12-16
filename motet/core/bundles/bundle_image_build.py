@@ -1,81 +1,172 @@
 """
-Motet - Deployer-side OCI image build orchestration for bundle exec artifacts
+Motet - Deployer-side bundle image builds
 
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-21
 
-Background
-----------
-§"Normative rules" originally read "**In-worker OCI build is forbidden.**"
-That rule is *correct for runtime workers* (which interpret LLM tool output and
-run tenant code, so adding ``docker build`` to their capability surface would
-collapse the Tier B/D isolation story). It is overstated for the **deployer
-worker** — a platform-owned worker class with the ``DEPLOYMENT`` capability that
-runs ``deploy``/``validate``/``publish``/``rollback``/``undeploy`` commands and
-specifically does **not** dispatch tenant tool calls.
+Description:
+    Builds the images a published bundle needs, on the deployer worker (the
+    platform worker, the platform component) at publish time, pushes
+    them to ``MOTET_DEPLOYER_BUILD_REGISTRY`` and pins them into the catalog
+    ``exec`` block by digest. Runtime workers never build images.
 
-This module implements the "deployer-as-build-orchestrator" position
-(documented as the 2026-04-21 amendment to): when explicitly enabled,
-the deployer worker MAY build a bundle exec image at publish time, push it to
-the configured registry, and write the resulting ``image@sha256:...`` ref into
-the catalog ``exec`` block — so the runtime workers continue to "pull pinned
-image, run argv" with no build capability at all.
+    - Exec image (``build_and_pin_exec_image``): a skill workspace runs
+      it. A bundle with ``config/exec.yaml`` ``requirements_path`` and no
+      ``oci_image_ref`` of its own gets its image stack (``base_image_stack``
+      / ``runtime_capabilities``, else ``python:3.14-slim``) plus its packages
+      in ``/opt/bundle``, built from
+      ``docker/images/bundle-exec-from-requirements/Dockerfile``. The catalog
+      ``exec`` block gains ``oci_image_ref`` and ``exec_build``. An
+      ``oci_image_ref`` the bundle declares always wins.
 
-Guardrails (intentionally conservative)
----------------------------------------
-1. **Off by default at the call site, opt-in via env.** ``MOTET_DEPLOYER_BUILD_ENABLED``
-   gates the entire path. (The current default is ``true`` for early adopters;
-   that default is expected to flip to ``false`` once SaaS deployments become
-   common — operators should opt in consciously.)
-2. **Bundle pin always wins.** If the bundle's ``config/exec.yaml`` already
-   declares ``oci_image_ref``, this module is a no-op. Operators retain the
-"build elsewhere, point Motet at the digest" workflow that §rule 7
-   originally mandated.
-3. **Allowed-Dockerfile only.** We invoke the in-repo
-   ``docker/images/bundle-exec-from-requirements/Dockerfile`` via the
-   ``scripts/bundle_exec_docker_build.sh`` wrapper. Bundle-supplied Dockerfiles
-   are NEVER executed — that would re-open the build-time tenant-code-escape
-   the original ADR rule was guarding against.
-4. **Pin by digest at the catalog.** After ``docker push`` we resolve the
-   pushed digest via ``docker inspect`` and store ``image@sha256:...`` in the
-   catalog. The mutable ``image:tag`` form is build/push convenience only and
-   MUST NOT end up in the catalog row.
-5. **Build failures are publish failures.** A failed build raises
-   ``BundleImageBuildError`` which the publish path surfaces cleanly; we
-   never half-publish a bundle whose declared dependencies could not be baked.
-6. **Bounded subprocess.** Build/push subprocesses run with strict timeouts and
-   captured-output caps so a misbehaving registry can't wedge the worker.
+      A skills bundle whose scripts declare packages in ``# /// script``
+      blocks (PEP 723) is built too, with or without ``requirements_path``:
+      the context adds ``inline.json`` (each script's path, block and
+      lockfile, never its code) and the build resolves each block with uv's
+      script mode, downloads its wheels by hash into ``/opt/bundle.wheels``,
+      checks and audits each script's set, and builds the ``exec-inline``
+      target, which holds uv offline on those wheels and checks that
+      ``uv run`` would install exactly the audited set. Such a bundle with
+      no stack named builds on ``code``; ``runtime_capabilities`` also ask
+      for ``uv``. ``exec_build.inline`` records each script's packages and
+      findings. A script whose ``requires-python`` excludes the stack's
+      Python gets the newest offered one it admits
+      (``image_stacks.script_python``, ``MOTET_SKILL_SCRIPT_PYTHONS``),
+      named in ``inline.json`` and installed by the build with
+      ``uv python install`` into ``/opt/bundle.python``.
 
-Future work (out of scope for v1)
----------------------------------
-- BuildKit / kaniko (rootless, no host docker socket required) is the obvious
-  next hardening step for SaaS deployments. The ``BuildBackend`` indirection
-  in this module is intentionally narrow — swapping the docker-CLI backend for
-  a BuildKit gRPC backend should not require touching the publish pipeline.
-- Image scanning / signing (Trivy, cosign) hooks at the build-output stage.
-- Future hardening of the stack ↔ digest resolution: today the registry
-  resolves ``base_image_stack`` to whatever ref the operator pinned in
-  ``MOTET_IMAGE_STACK_*`` (recommended ``image@sha256:...`` but not enforced
-  here). A follow-up should validate the resolved ref is digest-pinned at
-  registry-load time, and surface unpinned platform stacks in the ops UI as
-  a "needs operator action" status.
+      Publish passes the publisher's image index: the exec image's content
+      key (``exec_content_key``: the bundle, its requirements' bytes, its
+      ``inline.json``, the stack's name and image id, the exec build
+      tooling) is looked up first, and a pin this engine holds or can pull
+      is reused without a build (``exec_build.reused``), so the image, its
+      Firecracker disk and the packages the last version was tested with
+      stay. A miss builds and indexes the pin with ``exec_build``, which
+      the scheduled re-audit reads.
+    - Worker image (``build_and_pin_worker_image``): a hosted bundle's
+      bundle process runs on it. A hosted bundle (it ships command or tool
+      modules, or declares ``worker_requirements_path``) on a Python
+      runtime gets its runtime's interpreter-only base (beside the
+      ``MOTET_BUNDLE_BASE_IMAGE`` ref: ``bundle-base:py3.14-<tag>`` for
+      ``python3.14``; or the runtime's own variable) plus everything its
+      process imports in ``/opt/bundle``: this release's SDK (packed from
+      the platform's own, never fetched from a package index), the SDK's
+      dependencies and the bundle's requirements, built with the SDK's
+      recipe (``motet_sdk.bundle_build``: ``bundle.Dockerfile``, the one
+      ``motet bundle check`` builds on a laptop or in CI). The image
+      names no bundle and its content key (the requirement set, the SDK
+      wheel, the base's identity, the recipe) names none either, so
+      bundles with the same requirement set share one pin: every bundle
+      that declares no requirements runs on the same image. The catalog
+      ``exec`` block gains ``worker_image_ref`` and ``worker_build`` (with
+      the SDK and Python the image holds as ``sdk`` and ``python``).
+      Hosting is off unless ``MOTET_BUNDLE_HOSTING_ENABLED`` is set.
+
+      A Node runtime's worker image is its runtime's ``bundle-base-node``
+      (beside the bundle-base ref: ``bundle-base-node:26-<tag>`` for
+      ``node26``; or the runtime's own variable,
+      ``MOTET_BUNDLE_BASE_IMAGE_NODE26``) plus its lockfile installed
+      in ``/opt/bundle`` with ``npm ci --omit=dev --ignore-scripts`` and the
+      release's ``@motet/sdk`` frozen in beside it
+      (``motet_sdk.bundle_build``'s ``bundle-node.Dockerfile``). Its
+      packages are audited with OSV's npm ecosystem after the build (a
+      fixable HIGH or CRITICAL finding fails it), and its record names the
+      ``npm`` registry, which the daily re-audit reads. It is always built:
+      its packages hold its SDK.
+
+    - MCP server image (``pin_mcp_server_image``): an ``mcp`` bundle names
+      its server's image in ``server.yaml``; publish copies it into the
+      build registry as ``motet-mcp-{server}:{version}`` and pins
+      ``exec_image`` to the pushed digest (a tenant's image is copied even
+      when it names a digest, and refused when larger than
+      ``MOTET_MCP_IMAGE_MAX_BYTES`` or built for another platform than the
+      engine; ``platform_pinned_mcp_image`` tells the platform's own pin).
+      Nothing is built.
+
+    Both Python builds run the same step (``build_bundle_env.py`` with the tools in
+    ``bundle-build.txt``, both shipped in ``motet_sdk.bundle_build``) on the base image's
+    own interpreter: resolution (an exec image's constrained to its
+    stack's packages, a worker image's together with the SDK wheel),
+    hash-pinned, wheels only; ``pip check``; pip-audit (a HIGH or CRITICAL
+    finding with a fixed version fails the build); a CycloneDX SBOM. The
+    record lands in ``/opt/bundle.meta``, and the deployer copies its
+    ``summary.json`` (packages, findings, SBOM hash) into the catalog.
+
+    Only in-repo Dockerfiles run, over a scratch context that holds the
+    requirements file and the build's own inputs; bundle-supplied Dockerfiles
+    and bundle code never run at build time. A failed build is a failed
+    publish, and the image is pinned by digest.
+
+    The pin is a function of the image's content: builds run with
+    ``--provenance=false`` (the audit record and SBOM live in the image and
+    the catalog, not in an attestation), so identical inputs on one builder
+    give an identical digest, and a code-only publish (code is not in the
+    image) keeps the pin, the packages disk and the seats. Worker and exec
+    images are also indexed by their content key in the publisher's
+    registry, and a publish whose key is there reuses the pin without
+    building.
+
+Dependencies:
+    - docker CLI with BuildKit and an engine socket (build, tag, push, inspect, create, cp)
+    - motet_sdk.bundle_build: the hosted bundle recipe, the build context, the build command line
+    - motet.core.execution.image_stacks: exec image base resolution
+
+Usage:
+    updated = build_and_pin_exec_image(bundle_id=..., bundle_version=...,
+                                       bundle_files=files, exec_meta=exec_meta, image_index=index)
+    updated = build_and_pin_worker_image(bundle_id=..., bundle_version=...,
+                                         bundle_files=files, exec_meta=exec_meta, hosted=True)
+    server = pin_mcp_server_image(bundle_id="weather", bundle_version=..., server=catalog["server"])
+    key = current_worker_content_key(bundle_id=..., bundle_files=files, exec_meta=exec_meta)   # nothing built
+    # Each returns exec_meta with the pinned ref and build record added, or
+    # None when it does not apply; a failure raises BundleImageBuildError.
+
+Notes:
+    - Settings: MOTET_DEPLOYER_BUILD_ENABLED, MOTET_DEPLOYER_BUILD_REGISTRY,
+      MOTET_DEPLOYER_BUILD_TAG_PREFIX, MOTET_DEPLOYER_BUILD_TIMEOUT_SECONDS,
+      MOTET_DEPLOYER_PUSH_TIMEOUT_SECONDS, MOTET_BUNDLE_HOSTING_ENABLED,
+      MOTET_BUNDLE_BASE_IMAGE.
+    - ``reuse_or_build`` is the one content-key lookup the exec, worker,
+      Node worker and MCP package builds share: reuse a pin this engine
+      holds or can pull (``*_reused``), log one it cannot
+      (``*_reuse_unavailable``), else build and index the pin.
+      ``fixable_vulnerabilities`` words the refusal a fixable HIGH or
+      CRITICAL finding gives.
+    - ``current_worker_content_key`` is the key a publish of the files would
+      give a worker image now, without building: the installed-bundles
+      rebuild compares it with a version's recorded key to skip one already
+      on this release's base and SDK.
+    - ``_DockerCliBackend`` is the only backend; subprocesses run with
+      timeouts and capped output, off the command portal's loop
+      (``run_blocking_io``): a build that held the platform loop would stop
+      its member re-claiming the deploy's stream entry, and a peer would fail
+      the deploy as lost. Its build command line is
+      ``motet_sdk.bundle_build.build_argv``, the one the SDK's check uses,
+      and it reads the build summary out of the image with
+      ``motet_sdk.bundle_build.read_image_file``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import structlog
+
+from motet_sdk import bundle_build as sdk_build
+
+from motet.core.utils.async_helpers import run_blocking_io
+from motet.core.utils.env import env_flag, env_int
 
 logger = structlog.get_logger(__name__)
 
@@ -90,6 +181,23 @@ ENV_TAG_PREFIX = "MOTET_DEPLOYER_BUILD_TAG_PREFIX"
 ENV_BUILD_TIMEOUT = "MOTET_DEPLOYER_BUILD_TIMEOUT_SECONDS"
 ENV_PUSH_TIMEOUT = "MOTET_DEPLOYER_PUSH_TIMEOUT_SECONDS"
 
+ENV_HOSTING_ENABLED = "MOTET_BUNDLE_HOSTING_ENABLED"
+ENV_BUNDLE_BASE_IMAGE = "MOTET_BUNDLE_BASE_IMAGE"
+WORKER_IMAGE_PREFIX = "motet-bundle-worker"
+MCP_IMAGE_PREFIX = "motet-mcp"
+WORKER_DOCKERFILE = sdk_build.BUNDLE_DOCKERFILE
+WORKER_TARGET = sdk_build.BUNDLE_TARGET
+EXEC_DOCKERFILE = Path("docker/images/bundle-exec-from-requirements/Dockerfile")
+EXEC_TARGET = "exec"
+EXEC_INLINE_TARGET = "exec-inline"
+INLINE_SUMMARY_PATH = "/opt/bundle.meta/inline/summary.json"
+# The exec image's base when the bundle's stack does not resolve to a pinned image.
+EXEC_DEFAULT_BASE_IMAGE = "python:3.14-slim"
+# Raised when what goes into an exec image's content key changes meaning.
+EXEC_KEY_VERSION = 1
+BUILD_SUMMARY_PATH = sdk_build.SUMMARY_PATH
+BUILD_SBOM_PATH = sdk_build.SBOM_PATH
+
 DEFAULT_BUILD_TIMEOUT_SECONDS = 600
 DEFAULT_PUSH_TIMEOUT_SECONDS = 300
 SUBPROCESS_OUTPUT_CAP_BYTES = 16 * 1024
@@ -103,8 +211,16 @@ def _enabled() -> bool:
     set ``MOTET_DEPLOYER_BUILD_ENABLED=false`` and front the build with their
     own CI (the original ADR-0100 §rule 7 story).
     """
-    raw = os.environ.get(ENV_ENABLED, "true").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    return env_flag(ENV_ENABLED, default=True)
+
+
+def hosting_enabled() -> bool:
+    """Whether this deployment hosts bundles on bundle worker seats.
+
+    Off by default: a bundle that declares ``worker_requirements_path`` fails
+    validation until the operator turns hosting on.
+    """
+    return env_flag(ENV_HOSTING_ENABLED)
 
 
 def _registry() -> Optional[str]:
@@ -117,17 +233,11 @@ def _tag_prefix() -> str:
 
 
 def _build_timeout() -> int:
-    try:
-        return max(1, int(os.environ.get(ENV_BUILD_TIMEOUT, str(DEFAULT_BUILD_TIMEOUT_SECONDS))))
-    except ValueError:
-        return DEFAULT_BUILD_TIMEOUT_SECONDS
+    return max(1, env_int(ENV_BUILD_TIMEOUT, DEFAULT_BUILD_TIMEOUT_SECONDS))
 
 
 def _push_timeout() -> int:
-    try:
-        return max(1, int(os.environ.get(ENV_PUSH_TIMEOUT, str(DEFAULT_PUSH_TIMEOUT_SECONDS))))
-    except ValueError:
-        return DEFAULT_PUSH_TIMEOUT_SECONDS
+    return max(1, env_int(ENV_PUSH_TIMEOUT, DEFAULT_PUSH_TIMEOUT_SECONDS))
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +253,7 @@ class BundleImageBuildError(Exception):
     ``pip install`` (banned by ADR-0100 §rule 1), so the failure must be hard.
 
     The optional ``details`` mapping mirrors the convention used by
-    :class:`motet.core.bundles.deploy.BundleDeployError` so the
+    :class:`motet.core.bundles.deploy_models.BundleDeployError` so the
     wrapping site can pass it straight through.
     """
 
@@ -156,20 +266,74 @@ class BundleImageBuildError(Exception):
 # Backend abstraction (so a future BuildKit/kaniko swap doesn't ripple)
 # ---------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class BuildOutput:
-    image_ref_with_digest: str  # canonical "registry/name@sha256:..."
-    requirements_sha256: str    # echoed back from the build script for cross-check
+# {base image id: identity}: one identity read per base per process.
+_BASE_IDENTITIES: Dict[str, str] = {}
+
+
+class ImageIndex(Protocol):
+    """The publisher's index of its built images by content key (``bundle_registry`` image entries): worker,
+    exec and MCP server images."""
+
+    def get(self, content_key: str) -> Optional[Dict[str, Any]]: ...
+
+    def put(self, content_key: str, entry: Dict[str, Any]) -> None: ...
+
+
+def reuse_or_build(
+    *,
+    backend: Any,
+    image_index: Optional[ImageIndex],
+    key: str,
+    ref_field: str,
+    build_field: str,
+    event: str,
+    bundle_id: str,
+    bundle_version: str,
+    build: Callable[[], Tuple[str, Dict[str, Any], Dict[str, Any]]],
+    log_ref_as: str = "",
+    log_fields: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Dict[str, Any], bool]:
+    """The image a content key names in the publisher's index when this engine holds or can pull it, else a build.
+
+    Looks ``key`` up in ``image_index``: an entry whose ``ref_field`` pin
+    ``backend.ensure_local`` can get is reused (``{event}_reused``), with
+    its ``build_field`` record. A pin it cannot get is logged
+    (``{event}_reuse_unavailable``) and rebuilt. ``build`` returns the pin,
+    its record and any extra index fields (an audit); the pin is indexed
+    under ``key`` with ``built_at``. Returns ``(pin, record, reused)``; the
+    caller stamps the content key and ``reused`` onto its block. No index
+    or no key always builds and indexes nothing.
+    """
+    log_key = log_ref_as or ref_field
+    extra = dict(log_fields or {})
+    entry = image_index.get(key) if (image_index is not None and key) else None
+    found = str((entry or {}).get(ref_field) or "")
+    if found and backend.ensure_local(found):
+        logger.info(f"{event}_reused", bundle_id=bundle_id, bundle_version=bundle_version,
+                    content_key=key, **{log_key: found}, **extra)
+        return found, dict((entry or {}).get(build_field) or {}), True
+    if found:
+        logger.warning(f"{event}_reuse_unavailable", bundle_id=bundle_id, content_key=key, **{log_key: found})
+    pinned, record, index_extra = build()
+    if image_index is not None and key:
+        image_index.put(key, {"bundle_id": bundle_id, "bundle_version": bundle_version, ref_field: pinned,
+                              build_field: record, **index_extra, "built_at": time.time()})
+    return pinned, record, False
+
+
+def fixable_vulnerabilities(fixable: List[Dict[str, Any]]) -> str:
+    """The fixable HIGH or CRITICAL findings that refuse an image, as the refusal says them."""
+    return "vulnerabilities with a fix, HIGH or CRITICAL: " + ", ".join(
+        f"{f['package']} {f['version']} {f['id']} (fixed in {', '.join(f['fix_versions'])})" for f in fixable)
 
 
 class _DockerCliBackend:
-    """Default backend: shells out to ``docker build``/``docker push`` via the
-    in-repo ``scripts/bundle_exec_docker_build.sh``. Requires a reachable
-    docker engine (host socket mount or DinD); see ADR-0100 §"Deployer build
-    orchestration" for the security posture this implies."""
+    """Default backend: shells out to ``docker build`` (BuildKit), ``docker
+    push`` and ``docker inspect``. Requires a reachable docker engine (host
+    socket mount or DinD); see ADR-0100 §"Deployer build orchestration" for
+    the security posture this implies."""
 
-    def __init__(self, build_script: Path, build_timeout_s: int, push_timeout_s: int) -> None:
-        self.build_script = build_script
+    def __init__(self, build_timeout_s: int, push_timeout_s: int) -> None:
         self.build_timeout_s = build_timeout_s
         self.push_timeout_s = push_timeout_s
 
@@ -180,15 +344,12 @@ class _DockerCliBackend:
         timeout_s: int,
         env: Optional[Dict[str, str]] = None,
     ) -> subprocess.CompletedProcess[str]:
+        # Off the loop: a build runs for minutes, and the platform member that
+        # runs it re-claims its stream entries from the loop (a peer reclaims
+        # and fails an entry left idle past the reclaim idle).
         try:
-            return subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-                env=env,
-            )
+            return run_blocking_io(subprocess.run, argv, capture_output=True, text=True, timeout=timeout_s,
+                                   check=False, env=env)
         except subprocess.TimeoutExpired as e:
             raise BundleImageBuildError(
                 f"Subprocess {argv[0]!r} exceeded {timeout_s}s timeout",
@@ -200,57 +361,8 @@ class _DockerCliBackend:
                 details={"argv": argv, "error": str(e)},
             ) from e
 
-    def build_and_push(
-        self,
-        *,
-        context_dir: Path,
-        image_ref: str,
-        base_image_ref: Optional[str] = None,
-        base_image_stack: Optional[str] = None,
-    ) -> BuildOutput:
-        # --- build -----------------------------------------------------------
-        build_cmd = [str(self.build_script), str(context_dir), image_ref]
-        # ADR-0101 §"Platform-managed image stacks": when the caller resolved
-        # the bundle's declared ``base_image_stack`` against the registry,
-        # forward the chosen base image and stack name to the build script via
-        # env vars (rather than positional argv, to keep the script's
-        # backward-compatible 2-arg signature).
-        env = dict(os.environ)
-        if base_image_ref:
-            env["MOTET_BUILD_BASE_IMAGE"] = base_image_ref
-        if base_image_stack:
-            env["MOTET_BUILD_BASE_IMAGE_STACK"] = base_image_stack
-        logger.info(
-            "deployer_build_start",
-            argv=build_cmd,
-            image_ref=image_ref,
-            base_image_ref=base_image_ref,
-            base_image_stack=base_image_stack,
-        )
-        proc = self._run(build_cmd, timeout_s=self.build_timeout_s, env=env)
-        stdout_tail = (proc.stdout or "")[-SUBPROCESS_OUTPUT_CAP_BYTES:]
-        stderr_tail = (proc.stderr or "")[-SUBPROCESS_OUTPUT_CAP_BYTES:]
-        if proc.returncode != 0:
-            raise BundleImageBuildError(
-                f"Build script failed with exit code {proc.returncode}",
-                details={
-                    "image_ref": image_ref,
-                    "exit_code": proc.returncode,
-                    "stdout_tail": stdout_tail,
-                    "stderr_tail": stderr_tail,
-                },
-            )
-
-        # The build script echoes ``requirements_sha256=<hex>``; capture for
-        # cross-check against the value Motet computes from bundle bytes.
-        m = re.search(r"requirements_sha256=([0-9a-f]{64})", stdout_tail)
-        if not m:
-            raise BundleImageBuildError(
-                "Build script did not emit requirements_sha256=<hex>",
-                details={"image_ref": image_ref, "stdout_tail": stdout_tail},
-            )
-        req_sha = m.group(1)
-
+    def push_and_pin(self, image_ref: str) -> str:
+        """Push ``image_ref`` and return the pushed ``name@sha256:...``."""
         # --- push ------------------------------------------------------------
         push_cmd = ["docker", "push", image_ref]
         logger.info("deployer_push_start", argv=push_cmd)
@@ -267,9 +379,22 @@ class _DockerCliBackend:
 
         # --- resolve digest --------------------------------------------------
         # ``RepoDigests`` is populated *after* a successful push; pre-push it
-        # is empty even though the local image exists. We pick the digest that
-        # belongs to the registry/name we just pushed to (a single image can
-        # have multiple repo-digest entries when retagged across registries).
+        # is empty even though the local image exists.
+        matched = self.repo_digest(image_ref)
+        if not matched:
+            raise BundleImageBuildError(
+                "docker inspect returned no RepoDigest for the pushed image — "
+                "push may have silently failed despite exit-0",
+                details={"image_ref": image_ref},
+            )
+        return matched
+
+    def repo_digest(self, image_ref: str) -> str:
+        """The ``name@sha256:...`` the engine records for ``image_ref`` in its own registry, or "".
+
+        A single image can have several repo-digest entries when retagged
+        across registries; the one for the ref's own name is picked.
+        """
         inspect_cmd = ["docker", "inspect", "--format={{json .RepoDigests}}", image_ref]
         proc = self._run(inspect_cmd, timeout_s=30)
         if proc.returncode != 0:
@@ -281,41 +406,141 @@ class _DockerCliBackend:
                 },
             )
         # Output looks like: ["registry.example/foo@sha256:abcd...", ...]
-        import json as _json
         try:
-            repo_digests = _json.loads((proc.stdout or "").strip() or "[]")
+            repo_digests = json.loads((proc.stdout or "").strip() or "[]")
         except Exception as e:
             raise BundleImageBuildError(
                 f"Could not parse RepoDigests JSON from docker inspect: {e}",
                 details={"image_ref": image_ref, "stdout": proc.stdout},
             ) from e
-        # Match by the "name" portion of the ref we pushed (strip ":tag").
-        name_only = image_ref.rsplit(":", 1)[0] if ":" in image_ref else image_ref
-        matched = next(
+        # Match by the "name" portion of the ref (strip "@digest" or ":tag").
+        name_only = image_ref.split("@", 1)[0]
+        if ":" in name_only.rsplit("/", 1)[-1]:
+            name_only = name_only.rsplit(":", 1)[0]
+        return next(
             (d for d in (repo_digests or []) if isinstance(d, str) and d.startswith(name_only + "@sha256:")),
-            None,
+            "",
         )
-        if not matched:
+
+    def build_dockerfile(
+        self,
+        *,
+        context_dir: Path,
+        dockerfile: Path,
+        image_ref: str,
+        build_args: Dict[str, str],
+        target: Optional[str] = None,
+    ) -> str:
+        """``docker build -f dockerfile [--target]`` over ``context_dir`` with BuildKit; returns the output tail.
+
+        BuildKit builds only the stages ``target`` needs, so a multi-target
+        Dockerfile's other stages (and their COPY sources) stay out of the build.
+        The command line is ``motet_sdk.bundle_build.build_argv`` (with
+        ``--provenance=false``: an attestation would give two builds of the
+        same image two digests and every publish a new pin).
+        """
+        argv = sdk_build.build_argv(context_dir=context_dir, image_ref=image_ref, build_args=build_args,
+                                    dockerfile=dockerfile, target=target)
+        logger.info("deployer_build_start", argv=argv, image_ref=image_ref)
+        proc = self._run(argv, timeout_s=self.build_timeout_s, env={**os.environ, "DOCKER_BUILDKIT": "1"})
+        output = ((proc.stdout or "") + (proc.stderr or ""))[-SUBPROCESS_OUTPUT_CAP_BYTES:]
+        if proc.returncode != 0:
+            reason = sdk_build.build_failure_reason(output)
             raise BundleImageBuildError(
-                "docker inspect returned no RepoDigest for the pushed image — "
-                "push may have silently failed despite exit-0",
-                details={"image_ref": image_ref, "repo_digests": repo_digests},
+                f"docker build failed with exit code {proc.returncode}" + (f": {reason}" if reason else ""),
+                details={"image_ref": image_ref, "exit_code": proc.returncode, "output_tail": output},
+            )
+        return output
+
+    def tag(self, source_ref: str, target_ref: str) -> None:
+        """``docker tag source target``; a failure raises."""
+        proc = self._run(["docker", "tag", source_ref, target_ref], timeout_s=30)
+        if proc.returncode != 0:
+            raise BundleImageBuildError(
+                f"docker tag {source_ref!r} {target_ref!r} failed with exit code {proc.returncode}",
+                details={"source_ref": source_ref, "target_ref": target_ref,
+                         "stderr_tail": (proc.stderr or "")[-SUBPROCESS_OUTPUT_CAP_BYTES:]},
             )
 
-        return BuildOutput(image_ref_with_digest=matched, requirements_sha256=req_sha)
+    def image_id(self, image_ref: str) -> str:
+        """The local image's id, or "" when the engine does not hold it."""
+        proc = self._run(["docker", "image", "inspect", "--format", "{{.Id}}", image_ref], timeout_s=30)
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+    def image_facts(self, image_ref: str) -> Tuple[str, str, int]:
+        """A local image's architecture, OS and size in bytes; ("", "", 0) when the engine does not hold it."""
+        proc = self._run(["docker", "image", "inspect", "--format", "{{.Architecture}} {{.Os}} {{.Size}}", image_ref],
+                         timeout_s=30)
+        parts = (proc.stdout or "").split() if proc.returncode == 0 else []
+        if len(parts) != 3 or not parts[2].isdigit():
+            return "", "", 0
+        return parts[0], parts[1], int(parts[2])
+
+    def engine_platform(self) -> Tuple[str, str]:
+        """The engine's architecture and OS as images name them (``amd64``, ``linux``)."""
+        proc = self._run(["docker", "version", "--format", "{{.Server.Arch}} {{.Server.Os}}"], timeout_s=30)
+        parts = (proc.stdout or "").split() if proc.returncode == 0 else []
+        return (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+
+    def ensure_local(self, image_ref: str) -> bool:
+        """Whether ``image_ref`` is on this engine, pulling it when it is not."""
+        if self.image_id(image_ref):
+            return True
+        proc = self._run(["docker", "pull", image_ref], timeout_s=self.push_timeout_s)
+        if proc.returncode != 0:
+            logger.warning("deployer_image_pull_failed", image_ref=image_ref,
+                           stderr_tail=(proc.stderr or "")[-500:])
+        return proc.returncode == 0
+
+    def base_identity(self, base_image: str) -> str:
+        """The base's identity (``motet_sdk.bundle_build.identity`` run inside it), cached by image id."""
+        image_id = self.image_id(base_image)
+        if image_id and image_id in _BASE_IDENTITIES:
+            return _BASE_IDENTITIES[image_id]
+        try:
+            identity = str(run_blocking_io(sdk_build.read_base_identity, base_image)["identity"])
+        except (sdk_build.BuildError, KeyError, ValueError) as e:
+            raise BundleImageBuildError(f"could not read the identity of {base_image}: {e}",
+                                        details={"base_image": base_image, **getattr(e, "details", {})}) from e
+        image_id = image_id or self.image_id(base_image)
+        if image_id:
+            _BASE_IDENTITIES[image_id] = identity
+        return identity
+
+    def read_image_file(self, image_ref: str, path: str) -> bytes:
+        """One file out of a local image (``motet_sdk.bundle_build.read_image_file``)."""
+        try:
+            return run_blocking_io(sdk_build.read_image_file, image_ref, path)
+        except sdk_build.BuildError as e:
+            raise BundleImageBuildError(str(e), details={"image_ref": image_ref, "path": path, **e.details}) from e
 
 
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
-def _project_root() -> Path:
-    """Locate the repo root so we can reach ``scripts/bundle_exec_docker_build.sh``.
+def default_backend() -> "_DockerCliBackend":
+    """The Docker backend with the deployer's build and push timeouts."""
+    return _DockerCliBackend(build_timeout_s=_build_timeout(), push_timeout_s=_push_timeout())
+
+
+def mcp_server_registry(what: str, details: Dict[str, object]) -> str:
+    """The build registry an MCP server's image is pinned in; raises when the deployer is off or names none."""
+    if not _enabled():
+        raise BundleImageBuildError(f"{what} is pinned by the deployer; {ENV_ENABLED} is off", details=details)
+    registry = _registry()
+    if not registry:
+        raise BundleImageBuildError(f"{ENV_REGISTRY} is not set", details=details)
+    return registry
+
+
+def project_root() -> Path:
+    """Locate the repo root so we can reach the in-repo Dockerfiles and build inputs.
 
     This module lives at ``motet/core/bundles/bundle_image_build.py``, so the
     project root is three parents up. The index tracks this file's directory
     depth — moving this module to a different nesting level silently resolves
-    to the wrong root, surfacing as "Build script not found".
+    to the wrong root, surfacing as "build inputs missing".
     """
     return Path(__file__).resolve().parents[3]
 
@@ -333,6 +558,193 @@ def _resolve_image_ref(*, registry: str, bundle_id: str, bundle_version: str) ->
     return f"{registry}/{name}:{tag}"
 
 
+def exec_tooling_sha256() -> str:
+    """Hash of the exec image's recipe: its Dockerfile, the build steps and the locked build tools."""
+    return sdk_build.tooling_sha256((project_root() / EXEC_DOCKERFILE, *sdk_build.EXEC_CONTEXT_FILES))
+
+
+def exec_content_key(*, bundle_id: str, requirements: bytes, inline_index: bytes, stack_name: str,
+                     stack_identity: str, tooling: Optional[str] = None) -> str:
+    """The content key of a bundle's exec image (64 hex characters).
+
+    It names what decides the image: the bundle, its requirements' bytes,
+    its ``inline.json`` (each script's block, lockfile and the Python chosen
+    for it; ``b""`` without blocks), the stack's name and image id, and the
+    exec build tooling. ``kind`` keeps it apart from worker image keys in
+    the one image index.
+    """
+    material = {
+        "key_version": EXEC_KEY_VERSION,
+        "kind": "exec",
+        "bundle_id": str(bundle_id),
+        "requirements_sha256": hashlib.sha256(requirements).hexdigest(),
+        "inline_index_sha256": hashlib.sha256(inline_index).hexdigest(),
+        "stack": str(stack_name),
+        "stack_identity": str(stack_identity),
+        "tooling_sha256": tooling or exec_tooling_sha256(),
+    }
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+
+
+def _exec_key(backend: Any, *, bundle_id: str, requirements: bytes, inline_index: bytes, base_image: str,
+              stack_name: str, details: Dict[str, object]) -> str:
+    """The exec image's content key, or "" when the base's image id cannot be read (the build then goes unindexed)."""
+    identity = backend.image_id(base_image) if backend.ensure_local(base_image) else ""
+    if not identity:
+        logger.warning("deployer_exec_key_unavailable", base_image=base_image, **details)
+        return ""
+    return exec_content_key(bundle_id=bundle_id, requirements=requirements, inline_index=inline_index,
+                            stack_name=stack_name, stack_identity=identity)
+
+
+def _build_audited_image(
+    *,
+    backend: _DockerCliBackend,
+    dockerfile: Path,
+    target: str,
+    build_args: Dict[str, str],
+    image_ref: str,
+    requirements: bytes,
+    catalog_sha256: Optional[str],
+    details: Dict[str, object],
+    inline_index: Optional[bytes] = None,
+    sdk: bool = False,
+) -> tuple[str, Dict[str, Any]]:
+    """Build ``target`` of an in-repo Dockerfile, read its build summary, push and pin.
+
+    The context holds the requirements (as ``requirements.in``) and the
+    SDK's build inputs, nothing else from the bundle, so no bundle code
+    runs at build time. With ``sdk`` (a worker image) it also holds this
+    release's SDK wheel (``motet_sdk.bundle_build.write_context``). ``dockerfile`` is
+    relative to the project root (the exec image's) or absolute (the SDK's
+    bundle recipe). Before the push, the requirements hash the build recorded must
+    match the bundle's bytes and ``catalog_sha256`` (what validate recorded).
+    With ``inline_index`` (an exec image), the context also holds the inline
+    build step and ``inline.json``, and the build's inline record must name
+    that index's hash; ``summary.json`` then carries it as ``inline``.
+    Returns ``(name@sha256:..., summary.json)``.
+    """
+    dockerfile = project_root() / dockerfile
+    context_files = sdk_build.CONTEXT_FILES if sdk else sdk_build.EXEC_CONTEXT_FILES
+    missing = [str(p) for p in [dockerfile, *context_files] if not p.is_file()]
+    if missing:
+        raise BundleImageBuildError(f"Bundle image build inputs missing: {missing}", details=details)
+    slug = _normalize_tag_segment(str(details.get("bundle_id") or "bundle"))
+    with tempfile.TemporaryDirectory(prefix=f"motet-{target}-build-{slug}-") as tmp:
+        ctx = Path(tmp)
+        if sdk:
+            sdk_build.write_context(ctx, requirements)
+        else:
+            sdk_build.write_exec_context(ctx, requirements, inline_index)
+        backend.build_dockerfile(
+            context_dir=ctx, dockerfile=dockerfile, image_ref=image_ref, build_args=build_args, target=target
+        )
+    raw = backend.read_image_file(image_ref, BUILD_SUMMARY_PATH)
+    try:
+        summary = json.loads(raw.decode("utf-8"))
+    except ValueError as e:
+        raise BundleImageBuildError(f"{BUILD_SUMMARY_PATH} in {image_ref} is not JSON", details=details) from e
+    built_sha = summary.get("requirements_sha256")
+    for label, expected in (("bundle", hashlib.sha256(requirements).hexdigest()), ("catalog", catalog_sha256)):
+        if expected and built_sha != expected:
+            raise BundleImageBuildError(
+                f"requirements_sha256 mismatch between {label} and built image",
+                details={**details, f"{label}_sha256": expected, "build_sha256": built_sha},
+            )
+    if inline_index is not None:
+        try:
+            inline = json.loads(backend.read_image_file(image_ref, INLINE_SUMMARY_PATH).decode("utf-8"))
+        except ValueError as e:
+            raise BundleImageBuildError(f"{INLINE_SUMMARY_PATH} in {image_ref} is not JSON", details=details) from e
+        want = hashlib.sha256(inline_index).hexdigest()
+        if inline.get("index_sha256") != want:
+            raise BundleImageBuildError(
+                "inline.json hash mismatch between the build context and the built image",
+                details={**details, "index_sha256": want, "build_index_sha256": inline.get("index_sha256")},
+            )
+        summary = {**summary, "inline": inline}
+    return backend.push_and_pin(image_ref), summary
+
+
+def _build_record(summary: Dict[str, Any], *, base_image: str) -> Dict[str, Any]:
+    """The catalog's record of one audited bundle image build."""
+    return {
+        "base_image": base_image,
+        "packages": list(summary.get("packages") or []),
+        "findings": list(summary.get("findings") or []),
+        "sbom_sha256": summary.get("sbom_sha256"),
+        "sbom_path": BUILD_SBOM_PATH,
+    }
+
+
+def _resolve_exec_base(
+    bundle_id: str, exec_meta: Dict[str, Any], *, inline: bool = False,
+) -> tuple[Optional[str], Optional[str]]:
+    """``(stack image ref, stack name)`` for the exec image's base.
+
+    ``base_image_stack`` wins over ``runtime_capabilities``. An unknown or
+    unpinned stack, or capabilities no pinned stack satisfies, give no image
+    ref (the caller uses ``EXEC_DEFAULT_BASE_IMAGE``); validate has already
+    warned about it, and a working image is better than a blocked publish.
+    With ``inline`` (the bundle's scripts have ``# /// script`` blocks, which
+    run with ``uv``), a bundle that names neither builds on ``code``, and
+    ``runtime_capabilities`` also ask for ``uv``. Lint refuses a named stack
+    without ``uv``.
+    """
+    from motet.core.execution.image_stacks import (
+        CODE_STACK,
+        resolve_image_stack,
+        resolve_image_stack_for_capabilities,
+    )
+
+    declared_stack = str(exec_meta.get("base_image_stack") or "").strip() or None
+    runtime_capabilities = exec_meta.get("runtime_capabilities")
+    if inline and declared_stack is None:
+        if isinstance(runtime_capabilities, list) and runtime_capabilities:
+            runtime_capabilities = sorted({*(str(c) for c in runtime_capabilities), "uv"})
+        else:
+            declared_stack = CODE_STACK
+    if declared_stack is not None:
+        stack = resolve_image_stack(declared_stack)
+        if stack is None:
+            logger.warning("deployer_build_unknown_stack", bundle_id=bundle_id, base_image_stack=declared_stack,
+                           fallback=EXEC_DEFAULT_BASE_IMAGE)
+            return None, declared_stack
+        if not stack.is_pinned:
+            logger.warning("deployer_build_unpinned_stack", bundle_id=bundle_id, base_image_stack=declared_stack,
+                           fallback=EXEC_DEFAULT_BASE_IMAGE)
+            return None, declared_stack
+        return stack.oci_image_ref, declared_stack
+    if isinstance(runtime_capabilities, list) and runtime_capabilities:
+        resolution = resolve_image_stack_for_capabilities([str(c) for c in runtime_capabilities])
+        if resolution.matched and resolution.stack is not None:
+            logger.info("deployer_build_stack_resolved_from_capabilities", bundle_id=bundle_id,
+                        image_stack=resolution.stack.name, runtime_capabilities=runtime_capabilities)
+            return resolution.stack.oci_image_ref, resolution.stack.name
+        logger.warning("deployer_build_capability_stack_unresolved", bundle_id=bundle_id,
+                       runtime_capabilities=runtime_capabilities,
+                       missing_capabilities=resolution.missing_capabilities, fallback=EXEC_DEFAULT_BASE_IMAGE)
+    return None, None
+
+
+def _with_script_pythons(index: bytes, scripts: Any, details: Dict[str, object]) -> bytes:
+    """``inline.json`` with each script's Python: "" for the stack's own, else the minor version to install."""
+    from motet.core.execution.image_stacks import script_python
+
+    data = json.loads(index)
+    by_path = {s.path: s for s in scripts}
+    for entry in data.get("scripts") or []:
+        script = by_path.get(entry.get("path"))
+        python = script_python(script.requires_python if script is not None else "")
+        if python is None:
+            raise BundleImageBuildError(
+                f"{entry.get('path')}: requires-python admits no Python a skill script can run on",
+                details={**details, "requires_python": getattr(script, "requires_python", "")},
+            )
+        entry["python"] = python
+    return json.dumps(data, indent=2, sort_keys=True).encode("utf-8")
+
+
 def build_and_pin_exec_image(
     *,
     bundle_id: str,
@@ -340,207 +752,604 @@ def build_and_pin_exec_image(
     bundle_files: Dict[str, bytes],
     exec_meta: Optional[Dict[str, Any]],
     backend: Optional[_DockerCliBackend] = None,
+    image_index: Optional[ImageIndex] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build the bundle exec image (if applicable) and return an updated
-    ``exec_meta`` dict with ``oci_image_ref`` set to ``image@sha256:...``.
+    """Build (or reuse) the bundle exec image and return ``exec_meta`` with it pinned.
 
-    Returns ``None`` (i.e. *no change*) when:
+    Returns ``None`` (no change) when:
 
     - The orchestrator is disabled (``MOTET_DEPLOYER_BUILD_ENABLED=false``).
-    - The bundle did not declare ``config/exec.yaml`` (``exec_meta`` is empty).
-    - The bundle declared ``oci_image_ref`` itself — operator pin always wins
-      (ADR-0100 §rule 7).
-    - The bundle did not declare ``requirements_path`` — there is nothing to
-      install, so the platform image stack (resolved by the ADR-0101 stack
-      registry) is sufficient on its own.
+    - The bundle has no ``exec`` block (no ``config/exec.yaml`` and no
+      skill script with a ``# /// script`` block).
+    - The bundle declared ``oci_image_ref`` itself: its pin always wins.
+    - The bundle declared no ``requirements_path`` and its scripts have no
+      ``# /// script`` block: there is nothing to install, so the image
+      stack is sufficient on its own.
 
-    When the bundle declares ``base_image_stack`` and the registry knows
-    about it with a pinned ref, that ref is used as the Dockerfile FROM
-    line. Unknown or unpinned stacks log a warning and fall back to the
-    Dockerfile default (``python:3.11-slim``); we don't fail the build,
-    because the validate-time lint already surfaces the misconfiguration
-    and producing *some* image is better than blocking the publish.
+    Scripts with blocks add ``inline.json`` to the context and build the
+    ``exec-inline`` target (see the module notes); their hash must match
+    the catalog's ``inline_dependencies_sha256``, and ``exec_build`` gains
+    ``inline`` (each script's installed packages and findings).
 
-    Raises :class:`BundleImageBuildError` when the build/push/digest-resolution
-    pipeline fails. Callers MUST treat this as a publish failure (do not fall
+    With ``image_index`` (the publisher's), the content key
+    (``exec_content_key``) is looked up after those checks: a pin this
+    engine holds or can pull is reused with its build record (no build;
+    ``exec_build.reused``), and a miss builds and records the pin under
+    the key. Either way the block gains ``exec_content_key``.
+
+    Otherwise the image is the bundle's image stack (``_resolve_exec_base``,
+    else ``EXEC_DEFAULT_BASE_IMAGE``) plus the requirements in ``/opt/bundle``:
+    resolved against the stack's packages, hash-pinned, wheels only, audited
+    (a fixable HIGH or CRITICAL finding fails the build) and recorded with a
+    CycloneDX SBOM in ``/opt/bundle.meta``. The returned ``exec_meta`` gains
+    ``oci_image_ref`` (``name@sha256:...``) and ``exec_build`` (base image,
+    stack, installed packages, audit findings, SBOM hash).
+
+    Raises :class:`BundleImageBuildError` when the build, audit, push or
+    digest resolution fails, or when the built requirements hash differs from
+    the bundle's file or the catalog's. Callers MUST treat this as a publish failure (never fall
     back to runtime ``pip install``).
     """
     if not _enabled():
         logger.debug("deployer_build_skipped_disabled", bundle_id=bundle_id)
         return None
-
     if not exec_meta:
         logger.debug("deployer_build_skipped_no_exec_meta", bundle_id=bundle_id)
         return None
-
     if exec_meta.get("oci_image_ref"):
-        logger.info(
-            "deployer_build_skipped_bundle_pinned",
-            bundle_id=bundle_id,
-            oci_image_ref=exec_meta["oci_image_ref"],
-        )
+        logger.info("deployer_build_skipped_bundle_pinned", bundle_id=bundle_id,
+                    oci_image_ref=exec_meta["oci_image_ref"])
         return None
+    from motet_sdk.inline_script import inline_dependencies_sha256, inline_scripts
 
     requirements_path = exec_meta.get("requirements_path")
-    if not requirements_path:
-        logger.debug(
-            "deployer_build_skipped_no_requirements",
-            bundle_id=bundle_id,
-        )
+    scripts = inline_scripts(bundle_files)
+    if not requirements_path and not scripts:
+        logger.debug("deployer_build_skipped_no_requirements", bundle_id=bundle_id)
         return None
 
-    # Defensive — lint should have caught these, but we don't want a build
-    # crash to look like an arbitrary subprocess failure.
-    if requirements_path.startswith("/") or ".." in requirements_path.split("/"):
-        raise BundleImageBuildError(
-            "Unsafe requirements_path rejected at build time",
-            details={"bundle_id": bundle_id, "requirements_path": requirements_path},
-        )
-    req_blob = bundle_files.get(requirements_path)
-    if req_blob is None:
-        raise BundleImageBuildError(
-            f"requirements_path {requirements_path!r} not present in bundle files",
-            details={"bundle_id": bundle_id, "requirements_path": requirements_path},
-        )
-
+    details: Dict[str, object] = {"bundle_id": bundle_id, "requirements_path": requirements_path or ""}
+    req_blob = b""
+    if requirements_path:
+        # Defensive: lint should have caught these, but a build crash must not
+        # look like an arbitrary subprocess failure.
+        if requirements_path.startswith("/") or ".." in requirements_path.split("/"):
+            raise BundleImageBuildError("Unsafe requirements_path rejected at build time", details=details)
+        found = bundle_files.get(requirements_path)
+        if found is None:
+            raise BundleImageBuildError(
+                f"requirements_path {requirements_path!r} not present in bundle files", details=details
+            )
+        req_blob = found
+    inline_index: Optional[bytes] = None
+    if scripts:
+        inline_sha = inline_dependencies_sha256(scripts, bundle_files)
+        catalog_inline = str(exec_meta.get("inline_dependencies_sha256") or "")
+        if inline_sha != catalog_inline:
+            raise BundleImageBuildError(
+                "inline_dependencies_sha256 mismatch between catalog and bundle",
+                details={**details, "catalog_sha256": catalog_inline, "bundle_sha256": inline_sha},
+            )
+        inline_index = _with_script_pythons(sdk_build.inline_index(bundle_files), scripts, details)
+        details["inline_scripts"] = [s.path for s in scripts]
     registry = _registry()
     if not registry:
         raise BundleImageBuildError(
             f"Deployer build is enabled but {ENV_REGISTRY} is not set — refusing "
             "to build an image with no destination registry",
-            details={"bundle_id": bundle_id, "env_var": ENV_REGISTRY},
+            details={**details, "env_var": ENV_REGISTRY},
         )
-
-    image_ref = _resolve_image_ref(
-        registry=registry,
-        bundle_id=bundle_id,
-        bundle_version=bundle_version,
-    )
-
-    project_root = _project_root()
-    build_script = project_root / "scripts" / "bundle_exec_docker_build.sh"
-    if not build_script.exists():
-        raise BundleImageBuildError(
-            f"Build script not found at expected path: {build_script}",
-            details={"bundle_id": bundle_id, "build_script": str(build_script)},
-        )
-
     if backend is None:
-        backend = _DockerCliBackend(
-            build_script=build_script,
-            build_timeout_s=_build_timeout(),
-            push_timeout_s=_push_timeout(),
-        )
+        backend = default_backend()
 
-    # ADR-0101 §"Platform-managed image stacks": resolve the bundle's declared
-    # stack against the platform registry. Unknown / unpinned → log and let
-    # the Dockerfile default (python:3.11-slim) take over. The lint at
-    # validate time has already raised a warning for the unknown case.
-    declared_stack = str(exec_meta.get("base_image_stack") or "").strip() or None
-    runtime_capabilities = exec_meta.get("runtime_capabilities")
-    base_image_ref: Optional[str] = None
-    if declared_stack is not None:
-        try:
-            from motet.core.execution.image_stacks import resolve_image_stack
+    stack_image, stack_name = _resolve_exec_base(bundle_id, exec_meta, inline=bool(scripts))
+    base_image = stack_image or EXEC_DEFAULT_BASE_IMAGE
+    key = ""
+    if image_index is not None:
+        key = _exec_key(backend, bundle_id=bundle_id, requirements=req_blob, inline_index=inline_index or b"",
+                        base_image=base_image, stack_name=stack_name or "", details=details)
+    requirements_sha256 = hashlib.sha256(req_blob).hexdigest()
 
-            stack = resolve_image_stack(declared_stack)
-            if stack is None:
-                logger.warning(
-                    "deployer_build_unknown_stack",
-                    bundle_id=bundle_id,
-                    base_image_stack=declared_stack,
-                    fallback="dockerfile_default",
-                )
-            elif not stack.is_pinned:
-                logger.warning(
-                    "deployer_build_unpinned_stack",
-                    bundle_id=bundle_id,
-                    base_image_stack=declared_stack,
-                    fallback="dockerfile_default",
-                )
-            else:
-                base_image_ref = stack.oci_image_ref
-        except Exception as e:  # registry import/load shouldn't block builds
-            logger.warning(
-                "deployer_build_stack_resolve_failed",
-                bundle_id=bundle_id,
-                base_image_stack=declared_stack,
-                error=str(e),
-            )
-    elif isinstance(runtime_capabilities, list) and runtime_capabilities:
-        try:
-            from motet.core.execution.image_stacks import resolve_image_stack_for_capabilities
-
-            resolution = resolve_image_stack_for_capabilities([str(c) for c in runtime_capabilities])
-            if resolution.matched and resolution.stack is not None:
-                base_image_ref = resolution.stack.oci_image_ref
-                declared_stack = resolution.stack.name
-                logger.info(
-                    "deployer_build_stack_resolved_from_capabilities",
-                    bundle_id=bundle_id,
-                    image_stack=resolution.stack.name,
-                    runtime_capabilities=runtime_capabilities,
-                )
-            else:
-                logger.warning(
-                    "deployer_build_capability_stack_unresolved",
-                    bundle_id=bundle_id,
-                    runtime_capabilities=runtime_capabilities,
-                    missing_capabilities=resolution.missing_capabilities,
-                    fallback="dockerfile_default",
-                )
-        except Exception as e:
-            logger.warning(
-                "deployer_build_capability_stack_resolve_failed",
-                bundle_id=bundle_id,
-                runtime_capabilities=runtime_capabilities,
-                error=str(e),
-                fallback="dockerfile_default",
-            )
-
-    # Materialize requirements.txt at the root of an isolated build context.
-    # The wrapper script expects requirements.txt at ``${CTX}/requirements.txt``
-    # (see ``scripts/bundle_exec_docker_build.sh``). We do NOT copy other bundle
-    # files — the in-repo Dockerfile only needs requirements.txt, and limiting
-    # the context shrinks attack surface (no stray bundle scripts ending up
-    # in the build cache).
-    with tempfile.TemporaryDirectory(prefix=f"motet-build-{_normalize_tag_segment(bundle_id)}-") as tmp:
-        ctx = Path(tmp)
-        (ctx / "requirements.txt").write_bytes(req_blob)
-        try:
-            output = backend.build_and_push(
-                context_dir=ctx,
-                image_ref=image_ref,
-                base_image_ref=base_image_ref,
-                base_image_stack=declared_stack,
-            )
-        finally:
-            # Best-effort local cleanup — keep the registry copy, drop the
-            # local layer cache entry to keep the deployer-worker disk bounded.
-            shutil.rmtree(ctx, ignore_errors=True)
-
-    # Cross-check the digest hash the build computed against what Motet
-    # computed at validate-time. If they diverge something is very wrong
-    # (concurrent edit, disk corruption, etc.) — fail loud rather than
-    # silently shipping an image whose hash doesn't match the catalog.
-    expected_sha = exec_meta.get("requirements_sha256")
-    if expected_sha and expected_sha != output.requirements_sha256:
-        raise BundleImageBuildError(
-            "requirements_sha256 mismatch between catalog and built image",
-            details={
-                "bundle_id": bundle_id,
-                "catalog_sha256": expected_sha,
-                "build_sha256": output.requirements_sha256,
+    def _build() -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+        image_ref = _resolve_image_ref(registry=registry, bundle_id=bundle_id, bundle_version=bundle_version)
+        pinned, summary = _build_audited_image(
+            backend=backend,
+            dockerfile=EXEC_DOCKERFILE,
+            target=EXEC_INLINE_TARGET if scripts else EXEC_TARGET,
+            build_args={
+                "BASE_IMAGE": base_image,
+                "BASE_IMAGE_STACK": stack_name or "",
+                "REQUIREMENTS_SHA256": requirements_sha256,
             },
+            image_ref=image_ref,
+            requirements=req_blob,
+            catalog_sha256=exec_meta.get("requirements_sha256"),
+            details=details,
+            inline_index=inline_index,
         )
+        record: Dict[str, Any] = {**_build_record(summary, base_image=base_image), "base_image_stack": stack_name}
+        if scripts:
+            record["inline"] = [
+                {"path": s.get("path"), "lockfile": bool(s.get("lockfile")), "python": s.get("python") or "",
+                 "packages": [f"{name}=={version}" for name, version in sorted((s.get("installed") or {}).items())],
+                 "findings": list(s.get("findings") or []), "sbom_sha256": s.get("sbom_sha256")}
+                for s in (summary.get("inline") or {}).get("scripts") or []
+            ]
+        return pinned, record, {}
 
-    updated = dict(exec_meta)
-    updated["oci_image_ref"] = output.image_ref_with_digest
+    pinned, record, reused = reuse_or_build(
+        backend=backend, image_index=image_index, key=key, ref_field="oci_image_ref", build_field="exec_build",
+        event="deployer_exec_build", bundle_id=bundle_id, bundle_version=bundle_version, build=_build)
+    updated = _pinned_exec_meta(exec_meta, pinned, record, stack_name=stack_name, inline=bool(scripts))
+    if key and image_index is not None:
+        updated["exec_content_key"] = key
+        updated["exec_build"].update({"content_key": key, "reused": reused})
+    if reused:
+        return updated
     logger.info(
         "deployer_build_complete",
         bundle_id=bundle_id,
         bundle_version=bundle_version,
-        oci_image_ref=output.image_ref_with_digest,
-        requirements_sha256=output.requirements_sha256,
+        oci_image_ref=pinned,
+        base_image=base_image,
+        packages=len(updated["exec_build"]["packages"]),
+        findings=len(updated["exec_build"]["findings"]),
+        content_key=key,
     )
+    return updated
+
+
+def _pinned_exec_meta(exec_meta: Dict[str, Any], ref: str, record: Dict[str, Any], *, stack_name: Optional[str],
+                      inline: bool) -> Dict[str, Any]:
+    """``exec_meta`` with its image pinned to ``ref`` and its build record; a block-only bundle names its stack."""
+    updated = dict(exec_meta)
+    updated["oci_image_ref"] = ref
+    updated["exec_build"] = dict(record)
+    if inline and stack_name and not exec_meta.get("base_image_stack") and not exec_meta.get("runtime_capabilities"):
+        updated["base_image_stack"] = stack_name
+    return updated
+
+
+def mcp_server_image_ref(*, registry: str, bundle_id: str, bundle_version: str) -> str:
+    """``{registry}/motet-mcp-{server}:{version}`` (tag form, pre-digest)."""
+    name = _normalize_tag_segment(f"{MCP_IMAGE_PREFIX}-{bundle_id}").lower().replace("_", "-")
+    tag = _normalize_tag_segment(bundle_version) or "latest"
+    return f"{registry}/{name}:{tag}"
+
+
+def build_registry_host() -> str:
+    """The stack's build registry host ("" when unset)."""
+    return (_registry() or "").split("/", 1)[0].lower()
+
+
+def tenant_image_refusal(backend: Any, image_ref: str) -> str:
+    """Why a tenant's image is not copied: larger than the cap, or another architecture or OS than the engine."""
+    from motet.core.config import get_config
+
+    arch, os_name, size = backend.image_facts(image_ref)
+    engine_arch, engine_os = backend.engine_platform()
+    limit = int(get_config().mcp_image_max_bytes)
+    if size > limit:
+        return f"the image is {size / 2**30:.1f} GiB, more than the {limit / 2**30:.1f} GiB a server's image may be"
+    if not arch or (engine_arch and (arch, os_name) != (engine_arch, engine_os)):
+        return (f"the image is built for {os_name or '?'}/{arch or '?'}; this stack runs "
+                f"{engine_os or '?'}/{engine_arch or '?'}")
+    return ""
+
+
+def platform_pinned_mcp_image(bundle_id: str, image_ref: str) -> bool:
+    """Whether ``image_ref`` is the platform's own pin of this server (``{registry}/motet-mcp-{server}@sha256:...``)."""
+    registry = _registry()
+    if not registry:
+        return False
+    repo = mcp_server_image_ref(registry=registry, bundle_id=bundle_id, bundle_version="x").rsplit(":", 1)[0]
+    return str(image_ref or "").startswith(f"{repo}@sha256:")
+
+
+def pin_mcp_server_image(
+    *,
+    bundle_id: str,
+    bundle_version: str,
+    server: Dict[str, Any],
+    copy_digest: bool = False,
+    backend: Optional[_DockerCliBackend] = None,
+) -> Dict[str, Any]:
+    """An ``mcp`` bundle's server with its image pinned by digest in the stack's build registry.
+
+    The image ``server.yaml`` names (``exec_image``) is pulled when this
+    engine does not hold it, tagged ``{registry}/motet-mcp-{server}:{version}``
+    and pushed, and ``exec_image`` becomes the pushed ``name@sha256:...``: one
+    image per package version, in a registry every host of the stack reads.
+    A ref that is already a digest (a stored version published again) is
+    kept when the engine holds or can pull it, unless ``copy_digest`` asks
+    for it in the stack's registry too (a tenant's image: the platform
+    holds what its seats run); the platform's own pin is always kept.
+    Nothing is built.
+
+    Returns the server with ``exec_image`` pinned; the first pin also adds
+    ``image_source`` (the ref the bundle named). Raises
+    :class:`BundleImageBuildError` on any failure; publish fails with it.
+    """
+    declared = str((server or {}).get("exec_image") or "").strip()
+    details: Dict[str, object] = {"bundle_id": bundle_id, "exec_image": declared}
+    if not declared:
+        raise BundleImageBuildError(f"MCP server '{bundle_id}' names no exec_image", details=details)
+    registry = mcp_server_registry("An mcp bundle's image", details)
+    if backend is None:
+        backend = default_backend()
+    if not backend.ensure_local(declared):
+        raise BundleImageBuildError(f"MCP server image {declared!r} is not reachable", details=details)
+    pinned = dict(server)
+    if copy_digest and not platform_pinned_mcp_image(bundle_id, declared):
+        refusal = tenant_image_refusal(backend, declared)
+        if refusal:
+            raise BundleImageBuildError(f"MCP server '{bundle_id}': {refusal}", details=details)
+    if "@sha256:" in declared and (not copy_digest or platform_pinned_mcp_image(bundle_id, declared)):
+        logger.info("deployer_mcp_server_image_kept", bundle_id=bundle_id, bundle_version=bundle_version,
+                    exec_image=declared)
+        return pinned
+    target = mcp_server_image_ref(registry=registry, bundle_id=bundle_id, bundle_version=bundle_version)
+    backend.tag(declared, target)
+    pinned["exec_image"] = backend.push_and_pin(target)
+    pinned["image_source"] = declared
+    logger.info("deployer_mcp_server_image_pinned", bundle_id=bundle_id, bundle_version=bundle_version,
+                image_source=declared, exec_image=pinned["exec_image"])
+    return pinned
+
+
+def _worker_image_ref(*, registry: str, bundle_id: str, bundle_version: str) -> str:
+    """``{registry}/motet-bundle-worker-{bundle_id}:{version}`` (tag form, pre-digest): a Node runtime's image."""
+    name = _normalize_tag_segment(f"{WORKER_IMAGE_PREFIX}-{bundle_id}").lower()
+    tag = _normalize_tag_segment(bundle_version) or "latest"
+    return f"{registry}/{name}:{tag}"
+
+
+def _python_image_ref(*, registry: str, runtime: str, content_key: str) -> str:
+    """``{registry}/motet-bundle-worker-{runtime}:{key prefix}`` (tag form, pre-digest): a Python runtime's image
+    belongs to its content, not to one bundle."""
+    name = _normalize_tag_segment(f"{WORKER_IMAGE_PREFIX}-{runtime}").lower()
+    return f"{registry}/{name}:{content_key[:24]}"
+
+
+def runtime_base_image(runtime: str) -> str:
+    """A runtime's base image: the runtime's own variable (``MOTET_BUNDLE_BASE_IMAGE_NODE26``), else beside
+    ``MOTET_BUNDLE_BASE_IMAGE``; "" when neither names it."""
+    base = os.environ.get(ENV_BUNDLE_BASE_IMAGE, "").strip()
+    if not base:
+        return os.environ.get(sdk_build.runtime_base_env(runtime), "").strip()
+    return sdk_build.default_runtime_base_image(runtime, base)
+
+
+def _python_content_key(backend: Any, base_image: str, requirement_set: bytes, sdk_sha256: str) -> str:
+    """A Python runtime's worker image content key: the requirement set, the SDK wheel, the base's identity."""
+    return sdk_build.content_key(requirements=requirement_set, base_identity=backend.base_identity(base_image),
+                                 sdk_sha256=sdk_sha256)
+
+
+def _node_content_key(backend: Any, base_image: str, bundle_id: str, dependencies: bytes) -> str:
+    """A Node runtime's worker image content key: the bundle, its dependencies, the base's identity, the recipe."""
+    return sdk_build.content_key(bundle_id=bundle_id, requirements=dependencies,
+                                 base_identity=backend.base_identity(base_image),
+                                 tooling=sdk_build.tooling_sha256(sdk_build.NODE_TOOLING_FILES))
+
+
+def current_worker_content_key(
+    *,
+    bundle_id: str,
+    bundle_files: Dict[str, bytes],
+    exec_meta: Optional[Dict[str, Any]],
+    backend: Optional[_DockerCliBackend] = None,
+) -> str:
+    """The content key ``build_and_pin_worker_image`` would give a hosted bundle's files on this release.
+
+    The key of the image a publish would build or reuse now: this
+    release's SDK and the runtime's deployed base, with the bundle's
+    requirement set (a Node runtime's ``package.json`` and lockfile). A
+    version whose recorded ``worker_content_key`` equals it already runs
+    on this release's base and SDK. Nothing is built. Raises
+    :class:`BundleImageBuildError` when the key cannot be told: no base
+    named or reachable, a requirements file or lockfile the files lack,
+    an SDK that cannot be packed.
+    """
+    from motet_sdk.bundle_runtimes import DEFAULT_RUNTIME, LANGUAGE_NODE, RUNTIME_KEY, runtime_language
+
+    runtime = str((exec_meta or {}).get(RUNTIME_KEY) or DEFAULT_RUNTIME)
+    details: Dict[str, object] = {"bundle_id": bundle_id, "runtime": runtime}
+    base_image = runtime_base_image(runtime)
+    if not base_image:
+        raise BundleImageBuildError(f"{sdk_build.runtime_base_env(runtime)} is not set and {ENV_BUNDLE_BASE_IMAGE} "
+                                    f"names no bundle-base ref to find {runtime}'s base beside", details=details)
+    if backend is None:
+        backend = default_backend()
+    if not backend.ensure_local(base_image):
+        raise BundleImageBuildError(f"{runtime}'s base image {base_image!r} is not reachable",
+                                    details={**details, "base_image": base_image})
+    if runtime_language(runtime) == LANGUAGE_NODE:
+        try:
+            package_json, lockfile = sdk_build.node_dependencies_of(bundle_files)
+        except KeyError as e:
+            raise BundleImageBuildError(f"a {runtime} bundle needs worker_lockfile_path and its package.json; "
+                                        f"{e.args[0]!r} is missing", details=details) from e
+        return _node_content_key(backend, base_image, bundle_id,
+                                 sdk_build.node_dependencies_bytes(package_json, lockfile))
+    requirements_path = str((exec_meta or {}).get("worker_requirements_path") or "").strip()
+    req_blob = bundle_files.get(requirements_path) if requirements_path else b""
+    if req_blob is None:
+        raise BundleImageBuildError(
+            f"worker_requirements_path {requirements_path!r} not present in bundle files", details=details)
+    try:
+        wheel = sdk_build.sdk_wheel()
+    except RuntimeError as e:
+        raise BundleImageBuildError(f"this release's SDK could not be packed for the image: {e}", details=details) from e
+    return _python_content_key(backend, base_image, sdk_build.requirement_set(req_blob), wheel.sha256)
+
+
+def build_and_pin_worker_image(
+    *,
+    bundle_id: str,
+    bundle_version: str,
+    bundle_files: Dict[str, bytes],
+    exec_meta: Optional[Dict[str, Any]],
+    backend: Optional[_DockerCliBackend] = None,
+    image_index: Optional[ImageIndex] = None,
+    stored_pin: str = "",
+    hosted: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Build (or reuse) a hosted bundle's worker image and return ``exec_meta`` with it pinned.
+
+    A bundle is hosted when its catalog says so (``hosted``: it ships
+    command or tool modules) or its ``config/exec.yaml`` declares
+    ``worker_requirements_path``. A Python runtime's image is the
+    runtime's interpreter-only base plus ``/opt/bundle``: this release's
+    SDK, the SDK's dependencies and the packages that file names, built
+    from the SDK's ``bundle.Dockerfile`` (``motet_sdk.bundle_build``):
+    resolved together, hash-pinned, wheels only, audited (a fixable HIGH or
+    CRITICAL finding fails the build) and recorded with a CycloneDX SBOM in
+    ``/opt/bundle.meta``. A bundle that declares no requirements gets the
+    SDK and its dependencies alone.
+
+    ``stored_pin`` is the image a stored package version was published
+    with (an install or rollback publishes the version again): it is kept
+    when this engine holds or can pull it, so every tenant runs the image
+    the version was tested with, whatever the platform's base is now; a
+    pin the engine cannot get is a failure, never a rebuild.
+
+    The content key (``motet_sdk.bundle_build.content_key``: the
+    requirement set, the SDK wheel's hash, the base's identity, the build
+    tooling; no bundle) is looked up in ``image_index`` (the publisher's)
+    first. A hit whose image this engine holds or can pull reuses that pin
+    and its build record, whichever of the publisher's bundles built it: no
+    build, no new packages disk, no seat re-minted. A miss builds and
+    records the pin under the key.
+
+    Returns ``None`` when the bundle is not hosted. The returned ``exec_meta``
+    gains ``worker_image_ref`` (``name@sha256:...``), ``worker_content_key``
+    and ``worker_build`` (the installed packages, audit findings, SBOM hash,
+    the ``runtime``, the ``sdk`` and ``python`` the image holds, the
+    content key and whether it was ``reused``). Raises
+    :class:`BundleImageBuildError` on any failure; publish must fail with it.
+    """
+    requirements_path = str((exec_meta or {}).get("worker_requirements_path") or "").strip()
+    if not (hosted or requirements_path):
+        return None
+    details: Dict[str, object] = {"bundle_id": bundle_id, "worker_requirements_path": requirements_path}
+    if not hosting_enabled():
+        raise BundleImageBuildError(
+            f"Bundle '{bundle_id}' is hosted (it has code or worker requirements) but {ENV_HOSTING_ENABLED} is off",
+            details=details,
+        )
+    if not _enabled():
+        raise BundleImageBuildError(
+            f"A hosted bundle needs deployer builds; {ENV_ENABLED} is off", details=details
+        )
+    from motet_sdk.bundle_runtimes import DEFAULT_RUNTIME, LANGUAGE_NODE, RUNTIME_KEY, runtime_language
+
+    runtime = str((exec_meta or {}).get(RUNTIME_KEY) or DEFAULT_RUNTIME)
+    if runtime_language(runtime) == LANGUAGE_NODE:
+        return _build_and_pin_node_image(
+            bundle_id=bundle_id, bundle_version=bundle_version, bundle_files=bundle_files, exec_meta=exec_meta,
+            runtime=runtime, backend=backend, image_index=image_index, stored_pin=stored_pin)
+    details["runtime"] = runtime
+    if requirements_path.startswith("/") or ".." in requirements_path.split("/"):
+        raise BundleImageBuildError("Unsafe worker_requirements_path rejected at build time", details=details)
+    # A hosted bundle that declares no requirements gets the SDK and its dependencies alone.
+    req_blob = bundle_files.get(requirements_path) if requirements_path else b""
+    if req_blob is None:
+        raise BundleImageBuildError(
+            f"worker_requirements_path {requirements_path!r} not present in bundle files", details=details
+        )
+    registry = _registry()
+    if not registry:
+        raise BundleImageBuildError(f"{ENV_REGISTRY} is not set", details=details)
+    base_image = runtime_base_image(runtime)
+    if not base_image:
+        raise BundleImageBuildError(f"{sdk_build.runtime_base_env(runtime)} is not set and {ENV_BUNDLE_BASE_IMAGE} "
+                                    f"names no bundle-base ref to find {runtime}'s base beside", details=details)
+    catalog_sha256 = str((exec_meta or {}).get("worker_requirements_sha256") or "")
+    if catalog_sha256 and catalog_sha256 != hashlib.sha256(req_blob).hexdigest():
+        raise BundleImageBuildError("requirements_sha256 mismatch between catalog and bundle",
+                                    details={**details, "catalog_sha256": catalog_sha256})
+    if backend is None:
+        backend = default_backend()
+
+    if stored_pin:
+        return _keep_stored_pin(backend, exec_meta, stored_pin, bundle_id=bundle_id, bundle_version=bundle_version,
+                                details=details)
+    if not backend.ensure_local(base_image):
+        raise BundleImageBuildError(f"{runtime}'s base image {base_image!r} is not reachable",
+                                    details={**details, "base_image": base_image})
+    # What is built and keyed is the requirement set, so files that ask for the same packages share an image.
+    requirement_set = sdk_build.requirement_set(req_blob)
+    try:
+        wheel = sdk_build.sdk_wheel()
+    except RuntimeError as e:
+        raise BundleImageBuildError(f"this release's SDK could not be packed for the image: {e}", details=details) from e
+    key = _python_content_key(backend, base_image, requirement_set, wheel.sha256)
+    updated = dict(exec_meta or {})
+    updated["worker_content_key"] = key
+
+    def _build() -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+        pinned, summary = _build_audited_image(
+            backend=backend,
+            dockerfile=WORKER_DOCKERFILE,
+            target=WORKER_TARGET,
+            build_args={"BUNDLE_BASE_IMAGE": base_image, "BUNDLE_RUNTIME": runtime},
+            image_ref=_python_image_ref(registry=registry, runtime=runtime, content_key=key),
+            requirements=requirement_set,
+            catalog_sha256=None,
+            details=details,
+            sdk=True,
+        )
+        built_sdk = dict(summary.get("sdk") or {})
+        if built_sdk.get("sha256") != wheel.sha256:
+            raise BundleImageBuildError("the built image's SDK is not this release's",
+                                        details={**details, "sdk_sha256": wheel.sha256, "build_sdk": built_sdk})
+        record = {**_build_record(summary, base_image=base_image), "runtime": runtime, "sdk": built_sdk,
+                  "python": summary.get("python")}
+        return pinned, record, {}
+
+    pinned, record, reused = reuse_or_build(
+        backend=backend, image_index=image_index, key=key, ref_field="worker_image_ref", build_field="worker_build",
+        event="deployer_worker_build", bundle_id=bundle_id, bundle_version=bundle_version, build=_build,
+        log_fields={"runtime": runtime})
+    updated["worker_image_ref"] = pinned
+    updated["worker_build"] = {**record, "content_key": key, "reused": reused}
+    if reused:
+        return updated
+    logger.info(
+        "deployer_worker_build_complete",
+        bundle_id=bundle_id,
+        bundle_version=bundle_version,
+        content_key=key,
+        worker_image_ref=pinned,
+        runtime=runtime,
+        packages=len(updated["worker_build"]["packages"]),
+        findings=len(updated["worker_build"]["findings"]),
+        sdk=record.get("sdk"),
+    )
+    return updated
+
+
+def _keep_stored_pin(backend: _DockerCliBackend, exec_meta: Optional[Dict[str, Any]], stored_pin: str, *,
+                     bundle_id: str, bundle_version: str, details: Dict[str, object]) -> Dict[str, Any]:
+    """``exec_meta`` with the version's stored pin, which this engine holds or can pull; raises when it cannot."""
+    if not backend.ensure_local(stored_pin):
+        raise BundleImageBuildError(f"the version's pinned image {stored_pin} is not reachable",
+                                    details={**details, "worker_image_ref": stored_pin})
+    kept = dict(exec_meta or {})
+    kept["worker_image_ref"] = stored_pin
+    kept["worker_build"] = {**dict(kept.get("worker_build") or {}), "reused": True}
+    logger.info("deployer_worker_image_kept", bundle_id=bundle_id, bundle_version=bundle_version,
+                worker_image_ref=stored_pin)
+    return kept
+
+
+def _audit_npm(summary: Dict[str, Any], details: Dict[str, object]) -> Dict[str, Any]:
+    """The OSV npm audit of a Node build's packages; a fixable HIGH or CRITICAL finding raises."""
+    from motet.core.bundles.reaudit import fixable_high, osv_audit
+
+    packages = [p for p in summary.get("packages") or [] if not str(p).startswith("@motet/sdk==")]
+    try:
+        findings = osv_audit(packages, ecosystem="npm") if packages else []
+    except Exception as e:
+        logger.error("deployer_node_audit_failed", error=str(e), error_type=type(e).__name__, **details)
+        raise BundleImageBuildError(f"the npm audit could not run: {e}", details=details) from e
+    blocking = fixable_high(findings)
+    if blocking:
+        raise BundleImageBuildError(f"the bundle's packages have {fixable_vulnerabilities(blocking)}",
+                                    details={**details, "fixable": blocking})
+    return {"at": time.time(), "source": "osv", "findings": findings, "fixable": blocking}
+
+
+def _build_and_pin_node_image(
+    *,
+    bundle_id: str,
+    bundle_version: str,
+    bundle_files: Dict[str, bytes],
+    exec_meta: Optional[Dict[str, Any]],
+    runtime: str,
+    backend: Optional[_DockerCliBackend],
+    image_index: Optional[ImageIndex],
+    stored_pin: str,
+) -> Dict[str, Any]:
+    """A Node runtime's worker image: bundle-base-node plus its lockfile and the release's SDK, audited, pinned.
+
+    The content key covers the bundle, its ``package.json`` and lockfile,
+    bundle-base-node's identity (its Node and packed SDK included) and the
+    Node recipe. Raises :class:`BundleImageBuildError` on any failure.
+    """
+    from motet.core.bundles.bundle_catalog import NODE_DEPENDENCIES_SHA_KEY
+
+    details: Dict[str, object] = {"bundle_id": bundle_id, "runtime": runtime,
+                                  "worker_lockfile_path": str((exec_meta or {}).get("worker_lockfile_path") or "")}
+    if not hosting_enabled():
+        raise BundleImageBuildError(
+            f"Bundle '{bundle_id}' is hosted (it has code) but {ENV_HOSTING_ENABLED} is off", details=details)
+    if not _enabled():
+        raise BundleImageBuildError(f"A hosted bundle needs deployer builds; {ENV_ENABLED} is off", details=details)
+    try:
+        package_json, lockfile = sdk_build.node_dependencies_of(bundle_files)
+    except KeyError as e:
+        raise BundleImageBuildError(f"a {runtime} bundle needs worker_lockfile_path and its package.json; "
+                                    f"{e.args[0]!r} is missing", details=details) from e
+    dependencies = sdk_build.node_dependencies_bytes(package_json, lockfile)
+    dependencies_sha = hashlib.sha256(dependencies).hexdigest()
+    catalog_sha = str((exec_meta or {}).get(NODE_DEPENDENCIES_SHA_KEY) or "")
+    if catalog_sha and catalog_sha != dependencies_sha:
+        raise BundleImageBuildError("dependencies_sha256 mismatch between catalog and bundle",
+                                    details={**details, "catalog_sha256": catalog_sha})
+    registry = _registry()
+    if not registry:
+        raise BundleImageBuildError(f"{ENV_REGISTRY} is not set", details=details)
+    base_image = runtime_base_image(runtime)
+    if not base_image:
+        raise BundleImageBuildError(f"{sdk_build.runtime_base_env(runtime)} is not set and {ENV_BUNDLE_BASE_IMAGE} "
+                                    "names no bundle-base to find bundle-base-node beside", details=details)
+    if backend is None:
+        backend = default_backend()
+    if stored_pin:
+        return _keep_stored_pin(backend, exec_meta, stored_pin, bundle_id=bundle_id, bundle_version=bundle_version,
+                                details=details)
+    if not backend.ensure_local(base_image):
+        raise BundleImageBuildError(f"bundle-base-node {base_image!r} is not reachable",
+                                    details={**details, "base_image": base_image})
+    key = _node_content_key(backend, base_image, bundle_id, dependencies)
+    updated = dict(exec_meta or {})
+    updated["worker_content_key"] = key
+
+    def _build() -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+        image_ref = _worker_image_ref(registry=registry, bundle_id=bundle_id, bundle_version=bundle_version)
+        slug = _normalize_tag_segment(bundle_id)
+        with tempfile.TemporaryDirectory(prefix=f"motet-node-build-{slug}-") as tmp:
+            sdk_build.write_node_context(Path(tmp), package_json, lockfile)
+            backend.build_dockerfile(context_dir=Path(tmp), dockerfile=sdk_build.NODE_DOCKERFILE,
+                                     image_ref=image_ref,
+                                     build_args={"BUNDLE_BASE_IMAGE": base_image, "BUNDLE_ID": bundle_id,
+                                                 "BUNDLE_RUNTIME": runtime},
+                                     target=WORKER_TARGET)
+        raw = backend.read_image_file(image_ref, BUILD_SUMMARY_PATH)
+        try:
+            summary = json.loads(raw.decode("utf-8"))
+        except ValueError as e:
+            raise BundleImageBuildError(f"{BUILD_SUMMARY_PATH} in {image_ref} is not JSON", details=details) from e
+        if summary.get("dependencies_sha256") != dependencies_sha:
+            raise BundleImageBuildError("dependencies_sha256 mismatch between bundle and built image",
+                                        details={**details, "build_sha256": summary.get("dependencies_sha256")})
+        audit = _audit_npm(summary, details)
+        pinned = backend.push_and_pin(image_ref)
+        record = {**_build_record(summary, base_image=base_image), "registry": "npm", "runtime": runtime,
+                  "findings": audit["findings"], "sdk": summary.get("sdk"), "node": summary.get("node")}
+        return pinned, record, {"audit": audit}
+
+    pinned, record, reused = reuse_or_build(
+        backend=backend, image_index=image_index, key=key, ref_field="worker_image_ref", build_field="worker_build",
+        event="deployer_worker_build", bundle_id=bundle_id, bundle_version=bundle_version, build=_build,
+        log_fields={"runtime": runtime})
+    updated["worker_image_ref"] = pinned
+    updated["worker_build"] = {**record, "content_key": key, "reused": reused}
+    if reused:
+        return updated
+    logger.info("deployer_worker_build_complete", bundle_id=bundle_id, bundle_version=bundle_version, content_key=key,
+                worker_image_ref=pinned, runtime=runtime, packages=len(record["packages"]),
+                findings=len(record["findings"]), sdk=record.get("sdk"))
     return updated

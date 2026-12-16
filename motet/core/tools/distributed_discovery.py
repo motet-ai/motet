@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-02
 
 Description:
     Embedding-first tool discovery service.
@@ -54,6 +54,7 @@ import structlog
 from ..types import Message
 from ..registry import RegistryProtocol
 from .registry import RegisteredTool
+from motet.log_safety import content_shape
 
 logger = structlog.get_logger(__name__)
 
@@ -124,29 +125,24 @@ class ToolDiscoveryService:
         context_type: ToolDiscoveryContext = ToolDiscoveryContext.USER_PROMPT,
         max_tools: int = 5,
         conversation_history: Optional[List[Message]] = None,
-        reasoning_task: Optional[Any] = None,
-        **_: Any,
     ) -> List[ToolCandidate]:
         """
         Discover tools via embedding/semantic search only.
 
         Args:
             content: Natural-language query to match against indexed tools
-            context_type: Discovery context (retained for API compatibility)
+            context_type: Discovery context, recorded in logs and candidate reasoning
             max_tools: Maximum number of ToolCandidate results
             conversation_history: Optional history passed to the vector store
-            reasoning_task: Unused; kept for call-site compatibility
 
         Returns:
             Ranked ToolCandidate list, or [] when the store is missing/empty.
         """
-        del reasoning_task  # API compatibility only
-
         store = self.function_discovery_store
         if store is None:
             logger.info(
                 "tool_discovery_no_store",
-                query=content,
+                query=content_shape(content),
                 context_type=getattr(context_type, "value", str(context_type)),
                 note="FunctionDiscoveryVectorStore unavailable; returning no candidates",
             )
@@ -162,7 +158,7 @@ class ToolDiscoveryService:
         except Exception as exc:
             logger.error(
                 "tool_discovery_search_failed",
-                query=content,
+                query=content_shape(content),
                 error=str(exc),
                 error_type=type(exc).__name__,
                 exc_info=True,
@@ -172,7 +168,7 @@ class ToolDiscoveryService:
         if not isinstance(semantic_results, list):
             logger.error(
                 "tool_discovery_unexpected_result_type",
-                query=content,
+                query=content_shape(content),
                 result_type=type(semantic_results).__name__,
                 note="search_functions returned non-list; using empty list",
             )
@@ -181,7 +177,7 @@ class ToolDiscoveryService:
         if not semantic_results:
             logger.info(
                 "tool_discovery_no_results",
-                query=content,
+                query=content_shape(content),
                 context_type=getattr(context_type, "value", str(context_type)),
             )
             return []
@@ -245,7 +241,7 @@ class ToolDiscoveryService:
 
         logger.info(
             "tool_discovery_completed",
-            query=content,
+            query=content_shape(content),
             candidate_count=len(candidates),
             max_tools=max_tools,
             context_type=getattr(context_type, "value", str(context_type)),

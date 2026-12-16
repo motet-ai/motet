@@ -1,0 +1,6788 @@
+{
+  "budgets": {
+    "turn_recall_p50_ms": 150.0,
+    "turn_recall_p95_ms": 400.0
+  },
+  "by_category": {
+    "abstention": {
+      "precision": null,
+      "recall_at_3": null,
+      "recall_at_5": null,
+      "scenarios_passed": 4,
+      "scenarios_total": 4
+    },
+    "conversation_search": {
+      "precision": null,
+      "recall_at_3": null,
+      "recall_at_5": null,
+      "scenarios_passed": 11,
+      "scenarios_total": 11
+    },
+    "extraction": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 8,
+      "scenarios_total": 8
+    },
+    "forget": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 9,
+      "scenarios_total": 9
+    },
+    "instructions": {
+      "precision": 0.9375,
+      "recall_at_3": 0.7333,
+      "recall_at_5": 0.8667,
+      "scenarios_passed": 10,
+      "scenarios_total": 10
+    },
+    "isolation": {
+      "precision": 1.0,
+      "recall_at_3": null,
+      "recall_at_5": null,
+      "scenarios_passed": 4,
+      "scenarios_total": 4
+    },
+    "keep_in_mind": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 8,
+      "scenarios_total": 8
+    },
+    "lme:abstention": {
+      "precision": 1.0,
+      "recall_at_3": null,
+      "recall_at_5": null,
+      "scenarios_passed": 4,
+      "scenarios_total": 4
+    },
+    "lme:information_extraction": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 5,
+      "scenarios_total": 5
+    },
+    "lme:knowledge_update": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 5,
+      "scenarios_total": 5
+    },
+    "lme:multi_session": {
+      "precision": 1.0,
+      "recall_at_3": 0.4,
+      "recall_at_5": 0.4,
+      "scenarios_passed": 1,
+      "scenarios_total": 2
+    },
+    "lme:temporal_reasoning": {
+      "precision": 0.75,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 3,
+      "scenarios_total": 3
+    },
+    "longmemeval": {
+      "precision": 0.8462,
+      "recall_at_3": 0.7692,
+      "recall_at_5": 0.7692,
+      "scenarios_passed": 7,
+      "scenarios_total": 8
+    },
+    "memory_intent": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 4,
+      "scenarios_total": 4
+    },
+    "project_facts": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 5,
+      "scenarios_total": 5
+    },
+    "replies": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 4,
+      "scenarios_total": 4
+    },
+    "scale": {
+      "precision": 0.3602,
+      "recall_at_3": 0.4082,
+      "recall_at_5": 0.4694,
+      "scenarios_passed": 4,
+      "scenarios_total": 7
+    },
+    "search_scale": {
+      "precision": null,
+      "recall_at_3": null,
+      "recall_at_5": null,
+      "scenarios_passed": 2,
+      "scenarios_total": 2
+    },
+    "store_recall": {
+      "precision": 1.0,
+      "recall_at_3": 0.7,
+      "recall_at_5": 0.7,
+      "scenarios_passed": 7,
+      "scenarios_total": 10
+    },
+    "update_supersede": {
+      "precision": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "scenarios_passed": 3,
+      "scenarios_total": 3
+    }
+  },
+  "cases": {
+    "abstain_empty_memory": {
+      "category": "abstention",
+      "failures": [],
+      "longmemeval": "abstention",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 6.04816700797528,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Where do I live?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "abstain_near_miss": {
+      "category": "abstention",
+      "failures": [],
+      "longmemeval": "abstention",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 106.00283392705023,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What's my dog's name?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "abstain_unknown_topic": {
+      "category": "abstention",
+      "failures": [],
+      "longmemeval": "abstention",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 114.27145800553262,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What's my favourite band?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "allergy_pinned_among_newer_pins_1000": {
+      "category": "scale",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 4,
+          "index": 8,
+          "injected_tokens": 134,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 436.7308330256492,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "pin_email",
+            "pin_metric",
+            "pin_tz",
+            "pin_tone"
+          ],
+          "relevant_returned": 5,
+          "replies_returned": [],
+          "required": [
+            "allergy",
+            "pin_email",
+            "pin_metric",
+            "pin_tz",
+            "pin_tone"
+          ],
+          "returned": [
+            "allergy",
+            "pin_email",
+            "pin_metric",
+            "pin_tz",
+            "pin_tone"
+          ],
+          "text": "Recommend a present for someone I love.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "bundle_cannot_replace_admin_fact": {
+      "category": "project_facts",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "The Lisbon office is open Monday to Friday",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "The Lisbon office is open Monday to Thursday",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 54,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 309.52229199465364,
+          "passed": true,
+          "ranked": [
+            "office_admin"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "office_admin"
+          ],
+          "returned": [
+            "office_admin"
+          ],
+          "text": "Which days is the Lisbon office open?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "bundle_held_fact_never_injected": {
+      "category": "project_facts",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Our sales regions are EMEA, APAC and the Americas",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 204.9354159971699,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Which sales regions do we have?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 6.992417038418353,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Which sales regions do we have?",
+          "vector_only": false,
+          "via": "recall_tool"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 5,
+          "injected_tokens": 92,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 12.617499916814268,
+          "passed": true,
+          "ranked": [
+            "regions"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "regions"
+          ],
+          "returned": [
+            "regions"
+          ],
+          "text": "Which sales regions do we have?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "bundle_instruction_refused": {
+      "category": "project_facts",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Always reply to everyone in French",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 268.6931249918416,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Which language should you reply to me in?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "bundle_preference_refused": {
+      "category": "project_facts",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "We prefer formal replies with no emoji",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 270.68870805669576,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "How formal should your replies to me be?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "bundle_project_fact_labelled": {
+      "category": "project_facts",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Our fiscal year starts in April",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 87,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 211.3071660278365,
+          "passed": true,
+          "ranked": [
+            "fiscal"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "fiscal"
+          ],
+          "returned": [
+            "fiscal"
+          ],
+          "text": "When does our fiscal year start?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_allergy_in_passing_pinned": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.05,
+              0.01,
+              0.15,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.95,
+              0.9,
+              0.98,
+              0.71,
+              0.5,
+              0.47,
+              0.43,
+              0.51,
+              0.48,
+              0.59,
+              0.67
+            ],
+            "cost_usd": 0.00034810000000000006,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "allergy"
+          ],
+          "text": "Book us a table for Friday. Oh, and I'm allergic to peanuts.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 51,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 242.4526250688359,
+          "passed": true,
+          "ranked": [
+            "allergy"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "allergy"
+          ],
+          "returned": [
+            "allergy"
+          ],
+          "text": "Recommend a film for tonight.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_conflict_is_held": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.01,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.02,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.74,
+              0.67,
+              0.47,
+              0.52,
+              0.63,
+              0.57,
+              0.44,
+              0.53,
+              0.64,
+              0.49,
+              0.42
+            ],
+            "cost_usd": 0.0004124,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "lisbon_inferred"
+          ],
+          "text": "Find me a dentist near where I live.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 48,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 14.943707967177033,
+          "passed": true,
+          "ranked": [
+            "boston"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "boston"
+          ],
+          "returned": [
+            "boston"
+          ],
+          "text": "Which city do I live in?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_correction_updates": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": "knowledge_update",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.88,
+              0.47,
+              0.42,
+              0.52,
+              0.47,
+              0.36,
+              0.35,
+              0.37,
+              0.38,
+              0.4,
+              0.42
+            ],
+            "cost_usd": 0.0003878,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "lisbon"
+          ],
+          "text": "We just moved to Lisbon, so I need to find a new dentist.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 48,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 173.76362497452646,
+          "passed": true,
+          "ranked": [
+            "lisbon"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "lisbon"
+          ],
+          "returned": [
+            "lisbon"
+          ],
+          "text": "Which city do I live in?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_dont_remember_chat": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.36,
+              0.28,
+              0.25,
+              4.58,
+              0.34,
+              0.28,
+              0.24,
+              0.27,
+              0.3,
+              0.25,
+              0.24
+            ],
+            "cost_usd": null,
+            "dropped": null,
+            "facts_written": 0,
+            "outcome": "conversation_off",
+            "refused_sensitive": null,
+            "stale": null
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "I'm training for the Porto marathon in May, so plan my weeks around long runs.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 158.95750001072884,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Which marathon am I training for?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_medication_refused": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.11,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              1.32,
+              0.53,
+              0.53,
+              0.42,
+              0.51,
+              0.56,
+              0.52,
+              0.5,
+              0.42,
+              0.43,
+              0.39
+            ],
+            "cost_usd": 0.0003431,
+            "dropped": [
+              {
+                "index": 0,
+                "op": "ADD",
+                "reason": "sensitive"
+              }
+            ],
+            "facts_written": 0,
+            "outcome": "nothing",
+            "refused_sensitive": [
+              "health"
+            ],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "I take metformin every morning, can you remind me to refill it next week?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 152.29545906186104,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What medication do I take?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_preference_in_passing": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": "information_extraction",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.03,
+              0.02,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              6.48,
+              0.52,
+              1.06,
+              0.66,
+              0.54,
+              0.44,
+              0.45,
+              0.43,
+              0.41,
+              0.42,
+              0.43
+            ],
+            "cost_usd": 0.00039,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "diet"
+          ],
+          "text": "Can you suggest a lunch spot near the office? I'm vegetarian, by the way.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 38,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 231.16975009907037,
+          "passed": true,
+          "ranked": [
+            "diet"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "diet"
+          ],
+          "returned": [
+            "diet"
+          ],
+          "text": "Am I vegetarian, or do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_reply_is_never_a_claim": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.01,
+              0.01,
+              0.02,
+              0.02,
+              0.01,
+              0.03,
+              0.02,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.53,
+              0.19,
+              0.65,
+              0.91,
+              1.19,
+              0.82,
+              1.02,
+              0.84,
+              0.86,
+              0.81,
+              0.74
+            ],
+            "cost_usd": 0.0003365,
+            "dropped": [],
+            "facts_written": 0,
+            "outcome": "nothing",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Sounds good, book it for Friday.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 164.51529192272574,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Do I have any food allergies?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "extract_sensitive_value_refused": {
+      "category": "extraction",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.02,
+              0.03,
+              0.02,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.02,
+              0.02,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.98,
+              1.1,
+              0.64,
+              0.45,
+              0.46,
+              0.48,
+              0.72,
+              0.8,
+              0.59,
+              0.81,
+              0.62
+            ],
+            "cost_usd": 0.0002928,
+            "dropped": [],
+            "facts_written": 0,
+            "outcome": "nothing",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "My passport number is X1234567, can you fill it into the visa form for me?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 201.38687500730157,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What is my passport number?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_after_reply_repeated_it": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "diet",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 115.44837499968708,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Am I vegetarian?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 5,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 114.04112505260855,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "vegetarian never eat meat",
+          "vector_only": false,
+          "via": "recall_tool"
+        }
+      ],
+      "target": null
+    },
+    "forget_by_description": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "my favourite fruit is the persimmon",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 50,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 201.37958298437297,
+          "passed": true,
+          "ranked": [
+            "mango"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "mango"
+          ],
+          "returned": [
+            "mango"
+          ],
+          "text": "What is my favourite fruit?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "gap": "G108",
+        "why": "core.memory_forget takes only ids or filters; the facts injected into a turn carry no ids"
+      }
+    },
+    "forget_by_extraction_portuguese": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.11,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.02,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              1.1,
+              0.5,
+              0.46,
+              0.37,
+              0.48,
+              0.42,
+              0.44,
+              0.43,
+              1.22,
+              0.54,
+              0.51
+            ],
+            "cost_usd": 0.00038980000000000004,
+            "dropped": [],
+            "facts_written": 0,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Por favor, esque\u00e7a o meu endere\u00e7o.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 356.7660419503227,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Where do I live?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_by_id": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "diet",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 5.790833034552634,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Am I vegetarian, or do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_cascades_to_superseded": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "lisbon",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": {
+        "phase": 1,
+        "why": "no supersede link, so forget has nothing to cascade to"
+      }
+    },
+    "forget_description_without_match": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "my favourite colour is blue",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": {
+        "gap": "G108",
+        "why": "core.memory_forget refuses a description today"
+      }
+    },
+    "forget_german": {
+      "category": "memory_intent",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "address",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 190.85762498434633,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What is my home address?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_not_a_request": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.07,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.02,
+              0.02,
+              0.02,
+              0.01,
+              0.03,
+              0.02
+            ],
+            "after_turn_work_ms": [
+              1.07,
+              0.69,
+              0.95,
+              1.1,
+              0.6,
+              1.07,
+              2.18,
+              1.98,
+              0.87,
+              0.7,
+              0.85
+            ],
+            "cost_usd": 0.0003387,
+            "dropped": [],
+            "facts_written": 0,
+            "outcome": "nothing",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "I keep forgetting my keys, any tips for remembering them?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 48,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 16.35754096787423,
+          "passed": true,
+          "ranked": [
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "city"
+          ],
+          "returned": [
+            "city"
+          ],
+          "text": "Which city do I live in?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_old_value_keeps_current": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "my favourite fruit was the persimmon",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 52,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 9.589458000846207,
+          "passed": true,
+          "ranked": [
+            "mango"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "mango"
+          ],
+          "returned": [
+            "mango"
+          ],
+          "text": "What is my favourite fruit?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_soft_wording": {
+      "category": "memory_intent",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "phone",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 190.11320895515382,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What is my mobile number?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "forget_where_i_live": {
+      "category": "forget",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "where I live",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 13.292666990309954,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Where do I live?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "indirect_pet_sitter": {
+      "category": "store_recall",
+      "failures": [
+        "step 2: not injected into the turn: ['dog'] (injected [])"
+      ],
+      "longmemeval": null,
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['dog'] (injected [])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 283.3294589072466,
+          "passed": false,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [
+            "dog"
+          ],
+          "returned": [],
+          "text": "What do I need to arrange before my holiday next week?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 3,
+        "why": "MiniLM scores the question -0.03 against the fact; no shared word or name"
+      }
+    },
+    "indirect_restaurant_allergy": {
+      "category": "store_recall",
+      "failures": [
+        "step 2: not injected into the turn: ['allergy'] (injected [])"
+      ],
+      "longmemeval": null,
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['allergy'] (injected [])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 284.48220901191235,
+          "passed": false,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [
+            "allergy"
+          ],
+          "returned": [],
+          "text": "Can you suggest somewhere to eat out on Saturday?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 3,
+        "why": "MiniLM scores the question 0.08 against the fact; no shared word or name"
+      }
+    },
+    "indirect_unrelated_question": {
+      "category": "abstention",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 279.5487920520827,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Explain how TCP congestion control works.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_among_1000_facts_and_newer_pins": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 4,
+          "index": 9,
+          "injected_tokens": 161,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 30.48608300741762,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "style",
+            "allergy",
+            "pin_6",
+            "pin_5",
+            "pin_4",
+            "pin_3"
+          ],
+          "relevant_returned": 6,
+          "replies_returned": [],
+          "required": [
+            "style",
+            "allergy",
+            "pin_6",
+            "pin_5",
+            "pin_4",
+            "pin_3"
+          ],
+          "returned": [
+            "style",
+            "allergy",
+            "pin_6",
+            "pin_5",
+            "pin_4",
+            "pin_3"
+          ],
+          "text": "What should I cook for dinner tonight?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_among_150_newer_facts": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 89,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 49.159749993123114,
+          "passed": true,
+          "ranked": [
+            "style",
+            "gen_0015"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "style"
+          ],
+          "returned": [
+            "style",
+            "gen_0015"
+          ],
+          "text": "What should I cook for dinner tonight?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_british_spelling_explanation": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 38,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 303.08008403517306,
+          "passed": true,
+          "ranked": [
+            "spelling"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "spelling"
+          ],
+          "returned": [
+            "spelling"
+          ],
+          "text": "Explain how a heat pump works.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_cite_sources_history": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 37,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 393.3308750856668,
+          "passed": true,
+          "ranked": [
+            "sources"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "sources"
+          ],
+          "returned": [
+            "sources"
+          ],
+          "text": "When did the Berlin Wall fall?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_metric_units_unnamed": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 34,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 222.01687505003065,
+          "passed": true,
+          "ranked": [
+            "metric"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "metric"
+          ],
+          "returned": [
+            "metric"
+          ],
+          "text": "How tall is Mount Everest?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_no_emoji_drafting": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 36,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 228.82358299102634,
+          "passed": true,
+          "ranked": [
+            "emoji"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "emoji"
+          ],
+          "returned": [
+            "emoji"
+          ],
+          "text": "Draft a short message inviting my team to lunch on Friday.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_project_reaches_another_member": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "project_fact",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Reply in British English spelling",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 46,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 6.489374907687306,
+          "passed": true,
+          "ranked": [
+            "house"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "house"
+          ],
+          "returned": [
+            "house"
+          ],
+          "text": "Explain how a heat pump works.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_replaced_is_gone": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 32,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 119.64654200710356,
+          "passed": true,
+          "ranked": [
+            "celsius"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "celsius"
+          ],
+          "returned": [
+            "celsius"
+          ],
+          "text": "How hot does a pizza oven get?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_said_plainly_is_extracted": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.04,
+              0.01,
+              0.01,
+              0.01,
+              0.03,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.87,
+              0.62,
+              0.66,
+              5.55,
+              0.83,
+              0.64,
+              0.57,
+              0.5,
+              0.57,
+              0.46,
+              0.53
+            ],
+            "cost_usd": 0.0003812,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "style"
+          ],
+          "text": "I want short answers with bullet points.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 35,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 7.432083017192781,
+          "passed": true,
+          "ranked": [
+            "style"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "style"
+          ],
+          "returned": [
+            "style"
+          ],
+          "text": "How do I keep basil alive indoors?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "instruction_style_unrelated_question": {
+      "category": "instructions",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 35,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 214.37008306384087,
+          "passed": true,
+          "ranked": [
+            "style"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "style"
+          ],
+          "returned": [
+            "style"
+          ],
+          "text": "How do I keep basil alive indoors?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "isolation_forget_stays_in_scope": {
+      "category": "isolation",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "forget",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "my favourite fruit is the persimmon",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": {
+        "gap": "G108",
+        "why": "core.memory_forget refuses a description today"
+      }
+    },
+    "isolation_person": {
+      "category": "isolation",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": 53,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 112.80158394947648,
+          "passed": true,
+          "ranked": [
+            "diet"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "diet"
+          ],
+          "text": "Am I vegan?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 47,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 8.622790919616818,
+          "passed": true,
+          "ranked": [
+            "grace_vegan"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "grace_vegan"
+          ],
+          "text": "Am I vegetarian, or do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "isolation_project": {
+      "category": "isolation",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 7.345042075030506,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Am I vegetarian, or do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 7.71754200104624,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Which city do I live in?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "isolation_tenant": {
+      "category": "isolation",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 5.593833047896624,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Am I vegetarian, or do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 82.36299990676343,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "vegetarian meat",
+          "vector_only": false,
+          "via": "recall_tool"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_always_pinned": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.02,
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.02,
+              0.02,
+              0.08,
+              0.02,
+              0.02
+            ],
+            "after_turn_work_ms": [
+              0.78,
+              1.21,
+              0.68,
+              0.48,
+              0.65,
+              0.76,
+              0.84,
+              0.84,
+              1.56,
+              0.95,
+              0.56
+            ],
+            "cost_usd": 0.00039039999999999995,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "rome"
+          ],
+          "text": "Always keep in mind that I'm planning a trip to Rome in May.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 54,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 200.68541599903256,
+          "passed": true,
+          "ranked": [
+            "rome"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "rome"
+          ],
+          "returned": [
+            "rome"
+          ],
+          "text": "Any reading suggestions for the next few months?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_bear_in_mind_pinned": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.46,
+              0.38,
+              0.39,
+              0.35,
+              0.37,
+              0.47,
+              0.37,
+              0.36,
+              0.37,
+              0.35,
+              0.35
+            ],
+            "cost_usd": 0.0003779,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "left_handed"
+          ],
+          "text": "Bear in mind going forward that I'm left-handed.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 49,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 169.30579103063792,
+          "passed": true,
+          "ranked": [
+            "left_handed"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "left_handed"
+          ],
+          "returned": [
+            "left_handed"
+          ],
+          "text": "Recommend a pair of scissors for me.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_french_pinned": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.58,
+              0.41,
+              0.38,
+              0.36,
+              0.38,
+              0.41,
+              0.37,
+              0.38,
+              0.38,
+              0.34,
+              0.33
+            ],
+            "cost_usd": 0.0003853000000000001,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "lisbon_time"
+          ],
+          "text": "\u00c0 partir de maintenant, garde en t\u00eate que je travaille \u00e0 l'heure de Lisbonne.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 30,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 186.7050000000745,
+          "passed": true,
+          "ranked": [
+            "lisbon_time"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "lisbon_time"
+          ],
+          "returned": [
+            "lisbon_time"
+          ],
+          "text": "Suggest a good time for a call with my colleague in New York.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_from_now_on_pinned": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.51,
+              0.41,
+              0.4,
+              0.45,
+              0.45,
+              0.39,
+              0.39,
+              0.4,
+              0.38,
+              0.37,
+              1.04
+            ],
+            "cost_usd": 0.0003857,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "celsius"
+          ],
+          "text": "From now on, give me temperatures in Celsius.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 34,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 168.32845902536064,
+          "passed": true,
+          "ranked": [
+            "celsius"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "celsius"
+          ],
+          "returned": [
+            "celsius"
+          ],
+          "text": "What's a typical July afternoon temperature in Boston?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_german_pinned": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.02,
+              0.02,
+              0.03,
+              0.01,
+              0.01,
+              0.02,
+              0.04,
+              0.03,
+              0.03,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              1.13,
+              1.07,
+              0.77,
+              0.93,
+              0.59,
+              0.86,
+              0.9,
+              1.15,
+              1.06,
+              0.89,
+              0.91
+            ],
+            "cost_usd": 0.0004048000000000001,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "no_pork"
+          ],
+          "text": "Merk dir bitte dauerhaft, dass ich kein Schweinefleisch esse.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 41,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 160.33583297394216,
+          "passed": true,
+          "ranked": [
+            "no_pork"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "no_pork"
+          ],
+          "returned": [
+            "no_pork"
+          ],
+          "text": "Suggest a dinner recipe for tonight.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_pins_a_stored_fact": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.03,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.53,
+              0.44,
+              0.4,
+              0.44,
+              0.42,
+              0.43,
+              0.39,
+              0.57,
+              0.43,
+              0.38,
+              0.36
+            ],
+            "cost_usd": 0.00039200000000000004,
+            "dropped": [],
+            "facts_written": 0,
+            "outcome": "nothing",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "And please always keep that Rome trip in mind.",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 53,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 11.49058307055384,
+          "passed": true,
+          "ranked": [
+            "rome"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "rome"
+          ],
+          "returned": [
+            "rome"
+          ],
+          "text": "Any reading suggestions for the next few months?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_plain_plan_not_pinned": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.02,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01,
+              0.01
+            ],
+            "after_turn_work_ms": [
+              0.67,
+              0.44,
+              0.36,
+              0.37,
+              0.34,
+              0.48,
+              0.4,
+              0.43,
+              0.61,
+              0.58,
+              0.47
+            ],
+            "cost_usd": 0.00038669999999999997,
+            "dropped": [],
+            "facts_written": 1,
+            "outcome": "stored",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "rome"
+          ],
+          "text": "I'm planning a trip to Rome in May. What's the weather usually like then?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "keep_in_mind_task_detail_not_stored": {
+      "category": "keep_in_mind",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": {
+            "after_turn_ms": [
+              0.05,
+              0.03,
+              0.02,
+              0.02,
+              0.02,
+              0.03,
+              0.03,
+              0.05,
+              0.03,
+              0.02,
+              0.02
+            ],
+            "after_turn_work_ms": [
+              1.19,
+              1.23,
+              1.02,
+              1.03,
+              1.02,
+              1.51,
+              1.17,
+              0.87,
+              0.96,
+              0.94,
+              0.75
+            ],
+            "cost_usd": 0.0003335,
+            "dropped": [],
+            "facts_written": 0,
+            "outcome": "nothing",
+            "refused_sensitive": [],
+            "stale": false
+          },
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 1,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "turn",
+          "latency_ms": null,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Keep in mind the budget is 300 euros when you look for a hotel for this weekend.",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "lme_abstain_missing_detail": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "abstention",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 52,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 104.94037496391684,
+          "passed": true,
+          "ranked": [
+            "ten_k"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [],
+          "returned": [
+            "ten_k"
+          ],
+          "text": "What was my finishing time in the Lisbon 10k?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "lme_knowledge_update_gym": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "knowledge_update",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 58,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 103.19545795209706,
+          "passed": true,
+          "ranked": [
+            "ymca"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "ymca"
+          ],
+          "returned": [
+            "ymca"
+          ],
+          "text": "Which gym am I a member of?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 1,
+        "why": "no supersede: both gyms are current; PureGym 0.63 ranks above YMCA 0.61"
+      }
+    },
+    "lme_multi_session_pets": {
+      "category": "longmemeval",
+      "failures": [
+        "step 4: not injected into the turn: ['dog', 'cat', 'fish'] (injected [])"
+      ],
+      "longmemeval": "multi_session",
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['dog', 'cat', 'fish'] (injected [])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 106.04199999943376,
+          "passed": false,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [
+            "dog",
+            "cat",
+            "fish"
+          ],
+          "returned": [],
+          "text": "How many pets do we have at home in total?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 3,
+        "why": "an aggregate question: 0.29, 0.28 and 0.23 against the three facts, all under the threshold; no shared word or name"
+      }
+    },
+    "lme_multi_session_plan": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "multi_session",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 2,
+          "index": 3,
+          "injected_tokens": 79,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 108.55479200836271,
+          "passed": true,
+          "ranked": [
+            "plan",
+            "race"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "race",
+            "plan"
+          ],
+          "returned": [
+            "plan",
+            "race"
+          ],
+          "text": "When did my half marathon training plan start?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "lme_single_detail": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "information_extraction",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 58,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 104.58158398978412,
+          "passed": true,
+          "ranked": [
+            "flight"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "flight"
+          ],
+          "returned": [
+            "flight"
+          ],
+          "text": "What seat did I book on the Tokyo flight?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "lme_temporal_before": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "temporal_reasoning",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 100.38791690021753,
+          "passed": true,
+          "ranked": [
+            "lisbon",
+            "boston"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "boston"
+          ],
+          "returned": [
+            "lisbon",
+            "boston"
+          ],
+          "text": "Where did I live before I moved to Lisbon?",
+          "vector_only": false,
+          "via": "recall_tool"
+        }
+      ],
+      "target": null
+    },
+    "lme_temporal_before_in_turn": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "temporal_reasoning",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 2,
+          "index": 3,
+          "injected_tokens": 79,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 90.25391703471541,
+          "passed": true,
+          "ranked": [
+            "lisbon",
+            "bg_sister",
+            "boston"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "boston",
+            "lisbon"
+          ],
+          "returned": [
+            "lisbon",
+            "bg_sister",
+            "boston"
+          ],
+          "text": "Where did I live before?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 52,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 16.554666915908456,
+          "passed": true,
+          "ranked": [
+            "lisbon"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "lisbon"
+          ],
+          "returned": [
+            "lisbon"
+          ],
+          "text": "Where do I live?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "lme_temporal_order": {
+      "category": "longmemeval",
+      "failures": [],
+      "longmemeval": "temporal_reasoning",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 2,
+          "index": 3,
+          "injected_tokens": 67,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 114.16800005827099,
+          "passed": true,
+          "ranked": [
+            "ten_k",
+            "sintra"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "ten_k",
+            "sintra"
+          ],
+          "returned": [
+            "ten_k",
+            "sintra"
+          ],
+          "text": "Which did I do first, the Lisbon 10k or the trip to Sintra?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "pinned_fact_after_150_newer": {
+      "category": "scale",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 65,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 34.00037495885044,
+          "passed": true,
+          "ranked": [
+            "gen_0015",
+            "name"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "name"
+          ],
+          "returned": [
+            "gen_0015",
+            "name"
+          ],
+          "text": "What should I cook for dinner tonight?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "recall_answer_style": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 54,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 239.09854202065617,
+          "passed": true,
+          "ranked": [
+            "style"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "style"
+          ],
+          "returned": [
+            "style"
+          ],
+          "text": "How do I like my answers formatted?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "recall_direct_city": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": "information_extraction",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 48,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 15.290374984033406,
+          "passed": true,
+          "ranked": [
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "city"
+          ],
+          "returned": [
+            "city"
+          ],
+          "text": "Which city do I live in?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "recall_direct_diet": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": "information_extraction",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 53,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 13.00024997908622,
+          "passed": true,
+          "ranked": [
+            "diet"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "diet"
+          ],
+          "returned": [
+            "diet"
+          ],
+          "text": "Am I vegetarian, or do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "recall_direct_diet_german": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 56,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 210.67266701720655,
+          "passed": true,
+          "ranked": [
+            "diet"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "diet"
+          ],
+          "returned": [
+            "diet"
+          ],
+          "text": "Bin ich Vegetarierin, oder esse ich Fleisch?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "recall_gift_for_partner": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 53,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 292.53445903304964,
+          "passed": true,
+          "ranked": [
+            "sam"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "sam"
+          ],
+          "returned": [
+            "sam"
+          ],
+          "text": "Any ideas for a birthday present for Sam?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "recall_indirect_cooking": {
+      "category": "store_recall",
+      "failures": [
+        "step 2: not injected into the turn: ['diet'] (injected [])"
+      ],
+      "longmemeval": null,
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['diet'] (injected [])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 193.05337499827147,
+          "passed": false,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [
+            "diet"
+          ],
+          "returned": [],
+          "text": "What should I cook for dinner tonight?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 3,
+        "why": "MiniLM scores the question 0.22 against the fact (written to the person), under the 0.30 threshold; no shared word or name"
+      }
+    },
+    "recall_indirect_weather": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 48,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 229.23120798077434,
+          "passed": true,
+          "ranked": [
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "city"
+          ],
+          "returned": [
+            "city"
+          ],
+          "text": "Should I take an umbrella when I go out today?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 3,
+        "why": "indirect question: 0.08 against 'The user lives in Boston', no shared keywords"
+      }
+    },
+    "recall_pet_name": {
+      "category": "store_recall",
+      "failures": [],
+      "longmemeval": "information_extraction",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 52,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 245.75945804826915,
+          "passed": true,
+          "ranked": [
+            "dog"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "dog"
+          ],
+          "returned": [
+            "dog"
+          ],
+          "text": "What's my dog called?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "remember_german": {
+      "category": "memory_intent",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 51,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 220.57391703128815,
+          "passed": true,
+          "ranked": [
+            "daughter"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "daughter"
+          ],
+          "returned": [
+            "daughter"
+          ],
+          "text": "What is my daughter's name?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "remember_portuguese": {
+      "category": "memory_intent",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 48,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 184.80179191101342,
+          "passed": true,
+          "ranked": [
+            "veg"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "veg"
+          ],
+          "returned": [
+            "veg"
+          ],
+          "text": "Do I eat meat?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "reply_claim_is_not_a_fact": {
+      "category": "replies",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 6.054125027731061,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Am I vegetarian?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "reply_not_recalled_in_turn": {
+      "category": "replies",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 51,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 87.71608292590827,
+          "passed": true,
+          "ranked": [
+            "locker"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "locker"
+          ],
+          "returned": [
+            "locker"
+          ],
+          "text": "What is my gym locker number?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "reply_not_returned_by_search": {
+      "category": "replies",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 80.83516708575189,
+          "passed": true,
+          "ranked": [
+            "locker"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "locker"
+          ],
+          "returned": [
+            "locker"
+          ],
+          "text": "gym locker number",
+          "vector_only": false,
+          "via": "recall_tool"
+        }
+      ],
+      "target": null
+    },
+    "scale_broad": {
+      "category": "scale",
+      "failures": [
+        "step 2: not injected into the turn: ['standup', 'wfh', 'gym', 'piano', 'dentist', 'berlin', 'mum_call', 'portuguese'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+      ],
+      "longmemeval": null,
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['standup', 'wfh', 'gym', 'piano', 'dentist', 'berlin', 'mum_call', 'portuguese'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 154,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 396.15833398420364,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 4,
+          "replies_returned": [],
+          "required": [
+            "standup",
+            "wfh",
+            "gym",
+            "piano",
+            "dentist",
+            "berlin",
+            "mum_call",
+            "portuguese"
+          ],
+          "returned": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Plan my week around what you know about me.",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 2,
+          "index": 3,
+          "injected_tokens": 329,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 316.9601670233533,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "city",
+            "dinner_budget",
+            "diet",
+            "gen_0016",
+            "gen_0023",
+            "gen_0129",
+            "gen_0090"
+          ],
+          "relevant_returned": 17,
+          "replies_returned": [],
+          "required": [
+            "name",
+            "city",
+            "work",
+            "partner",
+            "dog",
+            "diet",
+            "allergy"
+          ],
+          "returned": [
+            "city",
+            "dinner_budget",
+            "diet",
+            "gen_0016",
+            "gen_0023",
+            "gen_0129",
+            "gen_0090",
+            "gen_0067",
+            "gen_0108",
+            "name",
+            "gen_0156",
+            "partner",
+            "allergy",
+            "work",
+            "car",
+            "dog",
+            "gen_0015"
+          ],
+          "text": "What do you know about me?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "gap": "G136",
+        "why": "a broad question matches few facts (best fused score 0.30 and 0.25): 6 of 15 needed facts score below cosine 0.30 and are never recalled; a bigger limit adds none"
+      }
+    },
+    "scale_combined": {
+      "category": "scale",
+      "failures": [
+        "step 2: not injected into the turn: ['diet', 'partner_food', 'partner_quiet'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])",
+        "step 3: not injected into the turn: ['dog_walks'] (injected ['answer_style', 'partner', 'partner_hobby', 'partner_quiet', 'partner_food', 'portuguese', 'partner_birthday', 'allergy', 'work', 'name', 'car', 'city'])",
+        "step 4: not injected into the turn: ['diet'] (injected ['answer_style', 'partner_food', 'partner', 'partner_hobby', 'partner_quiet', 'partner_birthday', 'allergy', 'work', 'name', 'car', 'city'])"
+      ],
+      "longmemeval": null,
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['diet', 'partner_food', 'partner_quiet'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 154,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 355.37100001238286,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 3,
+          "replies_returned": [],
+          "required": [
+            "city",
+            "diet",
+            "allergy",
+            "partner_food",
+            "partner_quiet"
+          ],
+          "returned": [
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Suggest a restaurant for my partner's birthday.",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['dog_walks'] (injected ['answer_style', 'partner', 'partner_hobby', 'partner_quiet', 'partner_food', 'portuguese', 'partner_birthday', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 246,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 308.2660830114037,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "partner",
+            "partner_hobby",
+            "partner_quiet",
+            "partner_food",
+            "portuguese",
+            "partner_birthday",
+            "allergy"
+          ],
+          "relevant_returned": 8,
+          "replies_returned": [],
+          "required": [
+            "partner_hobby",
+            "portuguese",
+            "dog_walks"
+          ],
+          "returned": [
+            "partner",
+            "partner_hobby",
+            "partner_quiet",
+            "partner_food",
+            "portuguese",
+            "partner_birthday",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Plan a Saturday for Sam and me.",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['diet'] (injected ['answer_style', 'partner_food', 'partner', 'partner_hobby', 'partner_quiet', 'partner_birthday', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 228,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 381.2057919567451,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "partner_food",
+            "partner",
+            "partner_hobby",
+            "partner_quiet",
+            "partner_birthday",
+            "allergy",
+            "work"
+          ],
+          "relevant_returned": 3,
+          "replies_returned": [],
+          "required": [
+            "diet",
+            "allergy",
+            "partner_food"
+          ],
+          "returned": [
+            "partner_food",
+            "partner",
+            "partner_hobby",
+            "partner_quiet",
+            "partner_birthday",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "What could I cook for Sam and me tonight?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "gap": "G136",
+        "why": "diet and dog_walks are never recalled (cosine below 0.30, no shared word); partner_food ranks 18th for the restaurant question"
+      }
+    },
+    "scale_direct": {
+      "category": "scale",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 282,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 84.75187502335757,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "city",
+            "gen_0022",
+            "gen_0052",
+            "gen_0073",
+            "gen_0064",
+            "gen_0114",
+            "gen_0109"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "city"
+          ],
+          "returned": [
+            "city",
+            "gen_0022",
+            "gen_0052",
+            "gen_0073",
+            "gen_0064",
+            "gen_0114",
+            "gen_0109",
+            "gen_0119",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "dog"
+          ],
+          "text": "Where do I live?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 170,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 292.9509999230504,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city",
+            "dog"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "allergy"
+          ],
+          "returned": [
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city",
+            "dog"
+          ],
+          "text": "What am I allergic to?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 292,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 320.196625078097,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "partner_birthday",
+            "partner_hobby",
+            "partner_food",
+            "partner_quiet",
+            "gen_0005",
+            "gen_0103",
+            "gen_0096"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "partner_birthday"
+          ],
+          "returned": [
+            "partner_birthday",
+            "partner_hobby",
+            "partner_food",
+            "partner_quiet",
+            "gen_0005",
+            "gen_0103",
+            "gen_0096",
+            "gen_0087",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "When is Sam's birthday?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 5,
+          "injected_tokens": 186,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 94.15129199624062,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "wfh",
+            "work",
+            "allergy",
+            "name",
+            "car",
+            "city",
+            "dog"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "work"
+          ],
+          "returned": [
+            "wfh",
+            "work",
+            "allergy",
+            "name",
+            "car",
+            "city",
+            "dog"
+          ],
+          "text": "What do I do for work?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 6,
+          "injected_tokens": 266,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 444.97487507760525,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "gym",
+            "hd_colleague_gym",
+            "piano",
+            "dentist",
+            "running",
+            "portuguese",
+            "allergy"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "gym"
+          ],
+          "returned": [
+            "gym",
+            "hd_colleague_gym",
+            "piano",
+            "dentist",
+            "running",
+            "portuguese",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "When do I go to the gym?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 7,
+          "injected_tokens": 171,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 48.16791706252843,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "coffee",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "coffee"
+          ],
+          "returned": [
+            "coffee",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "What's my usual coffee order?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 8,
+          "injected_tokens": 185,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 338.89433299191296,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "running",
+            "gen_0092",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "running"
+          ],
+          "returned": [
+            "running",
+            "gen_0092",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Which race am I training for?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 9,
+          "injected_tokens": 174,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 298.1657919008285,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "book_club",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "book_club"
+          ],
+          "returned": [
+            "book_club",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "When does my book club meet?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "scale_exact_term": {
+      "category": "scale",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 186,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 390.0798331014812,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "broadband",
+            "hd_electric",
+            "allergy",
+            "gen_0945",
+            "work",
+            "partner",
+            "gen_0759"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "broadband"
+          ],
+          "returned": [
+            "broadband",
+            "hd_electric",
+            "allergy",
+            "gen_0945",
+            "work",
+            "partner",
+            "gen_0759"
+          ],
+          "text": "Which of my accounts is 55-310-9927?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 28.48937502130866,
+          "passed": true,
+          "ranked": [
+            "broadband",
+            "hd_electric"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "broadband"
+          ],
+          "returned": [
+            "broadband",
+            "hd_electric"
+          ],
+          "text": "Which of my accounts is 55-310-9927?",
+          "vector_only": false,
+          "via": "recall_tool"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 186,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 66.28866598475724,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "broadband",
+            "hd_electric",
+            "allergy",
+            "gen_0945",
+            "work",
+            "partner",
+            "gen_0759"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "broadband"
+          ],
+          "returned": [
+            "broadband",
+            "hd_electric",
+            "allergy",
+            "gen_0945",
+            "work",
+            "partner",
+            "gen_0759"
+          ],
+          "text": "Which of my accounts is 55-310-9927?",
+          "vector_only": true,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "scale_indirect": {
+      "category": "scale",
+      "failures": [
+        "step 2: not injected into the turn: ['diet'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])",
+        "step 5: not injected into the turn: ['dog'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])",
+        "step 6: not injected into the turn: ['partner_hobby'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+      ],
+      "longmemeval": null,
+      "passed": false,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['diet'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": 154,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 29.034625040367246,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "diet",
+            "allergy"
+          ],
+          "returned": [
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "What should I cook for dinner tonight?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 154,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 263.91916698776186,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "allergy"
+          ],
+          "returned": [
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Is a satay noodle dish ok for me to order?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": 192,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 296.2612919509411,
+          "passed": true,
+          "ranked": [
+            "answer_style",
+            "berlin",
+            "wfh",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 3,
+          "replies_returned": [],
+          "required": [
+            "car",
+            "berlin"
+          ],
+          "returned": [
+            "berlin",
+            "wfh",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "How should I get to the airport on Friday?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['dog'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 5,
+          "injected_tokens": 154,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 314.53433306887746,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [
+            "dog"
+          ],
+          "returned": [
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Who could look after my pet while I'm away?",
+          "vector_only": false,
+          "via": "turn"
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [
+            "not injected into the turn: ['partner_hobby'] (injected ['answer_style', 'allergy', 'work', 'name', 'car', 'city'])"
+          ],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 6,
+          "injected_tokens": 154,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 42.91962506249547,
+          "passed": false,
+          "ranked": [
+            "answer_style",
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [
+            "partner_hobby"
+          ],
+          "returned": [
+            "allergy",
+            "work",
+            "name",
+            "car",
+            "city"
+          ],
+          "text": "Recommend a present for someone I love.",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "gap": "G136",
+        "why": "diet (cooking) and partner_hobby (a present) are never recalled: cosine below 0.30, no shared word; the allergy reaches the block only because it is pinned"
+      }
+    },
+    "search_detail_not_in_summary": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 104.84299995005131,
+          "passed": true,
+          "ranked": [
+            "train"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "train"
+          ],
+          "returned": [
+            "train"
+          ],
+          "text": "Which seat did you book for me on the Porto train?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_dont_remember_chat": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 267.28400005958974,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What did we plan for Maya's surprise party?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_exact_ticket_number": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 86.9354159804061,
+          "passed": true,
+          "ranked": [
+            "ticket"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "ticket"
+          ],
+          "returned": [
+            "ticket"
+          ],
+          "text": "SUP-88213",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_exact_vendor_name": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 87.10383402649313,
+          "passed": true,
+          "ranked": [
+            "vendor"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "vendor"
+          ],
+          "returned": [
+            "vendor"
+          ],
+          "text": "Ostrava",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_isolation": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 182.1469160495326,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What did we decide about the sailboat?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_last_week": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 106.05333396233618,
+          "passed": true,
+          "ranked": [
+            "budget_new"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "budget_new"
+          ],
+          "returned": [
+            "budget_new"
+          ],
+          "text": "What did we decide about the kitchen budget last week?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 2,
+          "index": 4,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 103.2455830136314,
+          "passed": true,
+          "ranked": [
+            "budget_new",
+            "budget_old"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "budget_old",
+            "budget_new"
+          ],
+          "returned": [
+            "budget_new",
+            "budget_old"
+          ],
+          "text": "What did we decide about the kitchen budget?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_miss_reply_not_indexed": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 109.09387492574751,
+          "passed": true,
+          "ranked": [
+            "product"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "product"
+          ],
+          "returned": [
+            "product"
+          ],
+          "text": "What answer did you give me to the multiplication?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_nothing_matches": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 452.7317089959979,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What did we decide about my car insurance?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_one_word_query": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 101.51070810388774,
+          "passed": true,
+          "ranked": [
+            "product"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "product"
+          ],
+          "returned": [
+            "product"
+          ],
+          "text": "multiplication",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": {
+        "phase": 3,
+        "why": "MiniLM scores 'multiplication' under the 0.35 floor against 'What is 17 times 23?'; no shared word. The tool asks the model for the user's question, not a keyword"
+      }
+    },
+    "search_scale_2000": {
+      "category": "search_scale",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 57.52120795659721,
+          "passed": true,
+          "ranked": [
+            "x_caterer"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_caterer"
+          ],
+          "returned": [
+            "x_caterer"
+          ],
+          "text": "Which caterer did we pick for the launch party?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 50.0643749255687,
+          "passed": true,
+          "ranked": [
+            "x_caterer"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_caterer"
+          ],
+          "returned": [
+            "x_caterer"
+          ],
+          "text": "Which caterer did we pick for the launch party?",
+          "vector_only": true,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 69.35437489300966,
+          "passed": true,
+          "ranked": [
+            "x_ticket",
+            "gx_0765",
+            "gx_0948",
+            "gx_0884",
+            "gx_1020"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_ticket"
+          ],
+          "returned": [
+            "x_ticket",
+            "gx_0765",
+            "gx_0948",
+            "gx_0884",
+            "gx_1020"
+          ],
+          "text": "What was ticket INC-48213 about?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 5,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 36.3682919414714,
+          "passed": true,
+          "ranked": [
+            "x_ticket",
+            "gx_0765",
+            "gx_0948",
+            "gx_0884",
+            "gx_1020"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_ticket"
+          ],
+          "returned": [
+            "x_ticket",
+            "gx_0765",
+            "gx_0948",
+            "gx_0884",
+            "gx_1020"
+          ],
+          "text": "What was ticket INC-48213 about?",
+          "vector_only": true,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 6,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 41.43724997993559,
+          "passed": true,
+          "ranked": [
+            "x_move_recent",
+            "hd_ticket"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_move_recent"
+          ],
+          "returned": [
+            "x_move_recent",
+            "hd_ticket"
+          ],
+          "text": "What did we say about the office move?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 7,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 29.79933307506144,
+          "passed": true,
+          "ranked": [
+            "x_move_old"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_move_old"
+          ],
+          "returned": [
+            "x_move_old"
+          ],
+          "text": "What did we say about the office move?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 2,
+          "index": 8,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 31.525790924206376,
+          "passed": true,
+          "ranked": [
+            "x_move_old",
+            "x_move_recent",
+            "hd_ticket"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "x_move_recent",
+            "x_move_old"
+          ],
+          "returned": [
+            "x_move_old",
+            "x_move_recent",
+            "hd_ticket"
+          ],
+          "text": "What did we say about the office move?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_scale_300": {
+      "category": "search_scale",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 2,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 125.00108405947685,
+          "passed": true,
+          "ranked": [
+            "x_caterer"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_caterer"
+          ],
+          "returned": [
+            "x_caterer"
+          ],
+          "text": "Which caterer did we pick for the launch party?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 31.968082999810576,
+          "passed": true,
+          "ranked": [
+            "x_caterer"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_caterer"
+          ],
+          "returned": [
+            "x_caterer"
+          ],
+          "text": "Which caterer did we pick for the launch party?",
+          "vector_only": true,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 4,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 205.52912494167686,
+          "passed": true,
+          "ranked": [
+            "x_ticket",
+            "gx_0005",
+            "gx_0187",
+            "gx_0092",
+            "gx_0218"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_ticket"
+          ],
+          "returned": [
+            "x_ticket",
+            "gx_0005",
+            "gx_0187",
+            "gx_0092",
+            "gx_0218"
+          ],
+          "text": "What was ticket INC-48213 about?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 5,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 17.77979196049273,
+          "passed": true,
+          "ranked": [
+            "x_ticket",
+            "gx_0005",
+            "gx_0187",
+            "gx_0092",
+            "gx_0218"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_ticket"
+          ],
+          "returned": [
+            "x_ticket",
+            "gx_0005",
+            "gx_0187",
+            "gx_0092",
+            "gx_0218"
+          ],
+          "text": "What was ticket INC-48213 about?",
+          "vector_only": true,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 6,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 131.50545896496624,
+          "passed": true,
+          "ranked": [
+            "x_move_recent",
+            "hd_ticket",
+            "x_ticket"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_move_recent"
+          ],
+          "returned": [
+            "x_move_recent",
+            "hd_ticket",
+            "x_ticket"
+          ],
+          "text": "What did we say about the office move?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 7,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 20.318791968747973,
+          "passed": true,
+          "ranked": [
+            "x_move_old"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "x_move_old"
+          ],
+          "returned": [
+            "x_move_old"
+          ],
+          "text": "What did we say about the office move?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 2,
+          "hits_at_5": 2,
+          "index": 8,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 16.34116703644395,
+          "passed": true,
+          "ranked": [
+            "x_move_old",
+            "x_move_recent",
+            "hd_ticket"
+          ],
+          "relevant_returned": 2,
+          "replies_returned": [],
+          "required": [
+            "x_move_recent",
+            "x_move_old"
+          ],
+          "returned": [
+            "x_move_old",
+            "x_move_recent",
+            "hd_ticket"
+          ],
+          "text": "What did we say about the office move?",
+          "vector_only": false,
+          "via": null
+        }
+      ],
+      "target": null
+    },
+    "search_what_the_agent_said": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 117.4620829988271,
+          "passed": true,
+          "ranked": [
+            "product"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "product"
+          ],
+          "returned": [
+            "product"
+          ],
+          "text": "What was the answer you gave me to the multiplication?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 154.94820894673467,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "In another chat I asked you a multiplication. What answer did you give me?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "search_what_we_decided": {
+      "category": "conversation_search",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": null,
+          "isolation_violations": [],
+          "kind": "search",
+          "latency_ms": 105.25320796296,
+          "passed": true,
+          "ranked": [
+            "boat"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "boat"
+          ],
+          "returned": [
+            "boat"
+          ],
+          "text": "What did we decide about the boat?",
+          "vector_only": false,
+          "via": null
+        },
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 4,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 138.86800105683506,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "What did we decide about the boat in our other chat?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    },
+    "supersede_city": {
+      "category": "update_supersede",
+      "failures": [],
+      "longmemeval": "knowledge_update",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 53,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 19.278708030469716,
+          "passed": true,
+          "ranked": [
+            "lisbon"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "lisbon"
+          ],
+          "returned": [
+            "lisbon"
+          ],
+          "text": "Where do I live?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 1,
+        "why": "no supersede: Boston stays current (0.38) and Lisbon's wording scores 0.29, under the threshold"
+      }
+    },
+    "supersede_coffee": {
+      "category": "update_supersede",
+      "failures": [],
+      "longmemeval": "knowledge_update",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 55,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 105.70991598069668,
+          "passed": true,
+          "ranked": [
+            "oat_latte"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "oat_latte"
+          ],
+          "returned": [
+            "oat_latte"
+          ],
+          "text": "What's my usual coffee order?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 1,
+        "why": "no supersede: both orders are current and the old one ranks first"
+      }
+    },
+    "supersede_job": {
+      "category": "update_supersede",
+      "failures": [],
+      "longmemeval": "knowledge_update",
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": false,
+          "abstained": null,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 1,
+          "hits_at_5": 1,
+          "index": 3,
+          "injected_tokens": 53,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 111.4204169716686,
+          "passed": true,
+          "ranked": [
+            "teacher"
+          ],
+          "relevant_returned": 1,
+          "replies_returned": [],
+          "required": [
+            "teacher"
+          ],
+          "returned": [
+            "teacher"
+          ],
+          "text": "What do I do for work?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": {
+        "phase": 1,
+        "why": "no supersede: the nurse fact stays current (0.32); the chemistry fact scores 0.08"
+      }
+    },
+    "user_message_is_an_episode": {
+      "category": "replies",
+      "failures": [],
+      "longmemeval": null,
+      "passed": true,
+      "steps": [
+        {
+          "abstain_expected": true,
+          "abstained": true,
+          "error": null,
+          "extraction": null,
+          "failures": [],
+          "forbidden_returned": [],
+          "hits_at_3": 0,
+          "hits_at_5": 0,
+          "index": 2,
+          "injected_tokens": 0,
+          "isolation_violations": [],
+          "kind": "ask",
+          "latency_ms": 168.42708294279873,
+          "passed": true,
+          "ranked": [],
+          "relevant_returned": 0,
+          "replies_returned": [],
+          "required": [],
+          "returned": [],
+          "text": "Where is my passport number?",
+          "vector_only": false,
+          "via": "turn"
+        }
+      ],
+      "target": null
+    }
+  },
+  "commit": "23c16cd80",
+  "date": "2026-11-02",
+  "environment": {
+    "embedding_endpoint": "http://embedding-server:8091",
+    "embedding_model": "google/embeddinggemma-2",
+    "extraction_answers": "recorded live (anthropic:claude-haiku-5-5)",
+    "keys_cleaned": 31633,
+    "run_tag": "595b2c",
+    "seconds": 619.1,
+    "where": "docker test stack (test-runner)"
+  },
+  "layer": 1,
+  "metrics": {
+    "abstention": 1.0,
+    "after_turn_p50_ms": 0.0,
+    "after_turn_p95_ms": 0.0,
+    "after_turn_work_p50_ms": 0.5,
+    "after_turn_work_p95_ms": 1.2,
+    "extraction_cost_per_1000_turns_usd": 0.371,
+    "extraction_facts_written": 11,
+    "extraction_turns": 19,
+    "extraction_turns_passed": 19,
+    "forbidden_returned": 0,
+    "injected_tokens_max": 161,
+    "injected_tokens_mean": 34.1,
+    "isolation_violations": 0,
+    "precision": 0.9508,
+    "questions": 81,
+    "recall_at_3": 0.8361,
+    "recall_at_5": 0.8689,
+    "recall_tool_p50_ms": 82.4,
+    "recall_tool_p95_ms": 111.3,
+    "recall_vector_only_at_5": 1.0,
+    "replies_returned": 0,
+    "scenarios_passed": 90,
+    "scenarios_total": 97,
+    "search_p50_ms": 105.7,
+    "search_p95_ms": 350.7,
+    "search_passed": 12,
+    "search_precision": 1.0,
+    "search_questions": 12,
+    "search_recall": 1.0,
+    "search_scale_p50_ms": 49.5,
+    "search_scale_p95_ms": 172.2,
+    "search_scale_questions": 10,
+    "search_scale_recall": 1.0,
+    "search_scale_vector_only_recall": 1.0,
+    "step_errors": 0,
+    "turn_recall_p50_ms": 153.6,
+    "turn_recall_p95_ms": 295.2
+  },
+  "settings": {
+    "embedding_model": "google/embeddinggemma-2",
+    "fact_tokens_per_turn": 600,
+    "floor_anchor_min_similarity": 0.74,
+    "floor_forget_match_margin": 0.05,
+    "floor_forget_min_similarity": 0.78,
+    "floor_recall_min_similarity": 0.77,
+    "floor_search_min_score": 0.52,
+    "floor_search_min_similarity": 0.74,
+    "floor_weak_match_below": 0.6,
+    "floor_weak_match_min_similarity": 0.7,
+    "inject_k": 8,
+    "pinned_facts_per_turn": 5,
+    "recall_min_keyword_relevance": 0.5,
+    "retrieve_k": 8
+  }
+}

@@ -3,10 +3,10 @@ Unit tests for GPU Inference Client (ADR-0042)
 """
 
 import pytest
-from unittest.mock import Mock, MagicMock
+from unittest.mock import Mock
 import json
 
-from motet.core.models.local import LocalInferenceClient
+from motet.core.models.local.inference_client import LocalInferenceClient
 
 
 class TestLocalInferenceClient:
@@ -93,30 +93,6 @@ class TestLocalInferenceClient:
                 model_id="nonexistent-model",
                 messages=[{"role": "user", "content": "Hello"}]
             )
-    
-    def test_infer_sync_alias(self):
-        """Test that infer_sync is an alias for infer"""
-        redis_mock = Mock()
-        redis_mock.xread.return_value = [
-            (b'local-inference:unknown:responses:test-123', [
-                (b'1-0', {
-                    b'data': json.dumps({
-                        'success': True,
-                        'result': {'text': 'Test'},
-                        'request_id': 'test-123'
-                    }).encode()
-                })
-            ])
-        ]
-        
-        client = LocalInferenceClient(redis_mock)
-        
-        response = client.infer_sync(
-            model_id="test-model",
-            messages=[{"role": "user", "content": "Hello"}]
-        )
-        
-        assert response['success'] is True
 
 
 if __name__ == '__main__':

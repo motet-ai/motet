@@ -4,17 +4,16 @@
 # so we must install into the volume and symlink on every start (idempotent).
 set -euo pipefail
 
-# core.worker_exec allowlisted root (0700); idempotent if image already created it.
-install -d -m 700 /var/motet/worker-exec
-
 PLAYWRIGHT_BROWSERS="${PLAYWRIGHT_BROWSERS_PATH:-/tmp/playwright-browsers}"
 
 # Step 1: Install Chromium via Python Playwright (idempotent — skips if already present).
-python -m playwright install chromium
+# --no-shell matches configure_runtime.sh: only the full chrome binary is launched.
+python -m playwright install --no-shell chromium
 
 # Step 2: Create compatibility symlinks so the Node.js Playwright bundled inside
 # @playwright/mcp can find the same binary.
-# Python Playwright installs e.g. chromium-1208 and chromium_headless_shell-1208.
+# Python Playwright installs e.g. chromium-1208 (plus chromium_headless_shell-1208 when
+# a volume still holds one from an older install).
 # The Node.js Playwright (older bundled version) may look for chromium-1200 and
 # chromium_headless_shell-1200. We symlink those expected paths to the actual ones.
 # Playwright uses dashes in browsers.json names but underscores on disk (chromium_headless_shell).
@@ -62,9 +61,10 @@ if [ -n "$EXPECTED_REV" ] && [ -n "$ACTUAL_CHROMIUM" ]; then
 fi
 
 # Step 3: Symlink so CHROME_BIN/CHROME_PATH point at Playwright's Chromium.
-PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" -path '*chromium*/chrome-linux/chrome' -type f 2>/dev/null | head -1)
+# chrome-linux* covers chrome-linux (amd64) and chrome-linux-arm64 (arm64).
+PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" -path '*chromium*/chrome-linux*/chrome' -type f 2>/dev/null | head -1)
 if [ -z "$PLAYWRIGHT_CHROME" ]; then
-  PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" -path '*chromium*/chrome-linux/headless_shell' -type f 2>/dev/null | head -1)
+  PLAYWRIGHT_CHROME=$(find "$PLAYWRIGHT_BROWSERS" \( -path '*chromium*/chrome-linux*/headless_shell' -o -path '*chromium*/chrome-headless-shell-linux*/chrome-headless-shell' \) -type f 2>/dev/null | head -1)
 fi
 if [ -n "$PLAYWRIGHT_CHROME" ]; then
   mkdir -p /usr/local/bin

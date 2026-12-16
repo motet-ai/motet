@@ -1,11 +1,11 @@
 """
 Motet - Manual Test Collection Guard
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-04
+Last Modified: 2026-10-11
 
 Description:
     Prevents pytest from auto-collecting anything in tests/manual/. The files
@@ -19,7 +19,7 @@ Description:
     `collect_ignore_glob` excludes every module in this directory from
     collection while leaving them runnable directly, e.g.:
 
-        python tests/manual/test_local_inference.py
+        python tests/manual/test_local_chat_genui.py --autostart
         python tests/manual/_adr0117_structured.py gemma-4-e4b
 
 Dependencies:

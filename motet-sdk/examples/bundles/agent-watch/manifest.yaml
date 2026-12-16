@@ -1,0 +1,27 @@
+format_version: "1"
+type: tools
+namespace: "agent-watch"
+name: "agent-watch"
+version: "1.0.0"
+description: "Watches the tenant's tool failures and outside alerts, opens an incident when a tool keeps failing, and writes a diagnosis for each."
+load_order:
+  - commands
+  - tools
+# The diagnosis handler runs as this service principal, not as whoever's tool failed.
+run_as: ["agent-watch/bot"]
+# What the code may reach through MotetContext (nothing it does not name).
+permissions:
+  models: infer          # the diagnosis
+  artifacts: own         # the incident notes it writes
+  events:
+    publish: true
+    observe:
+      - "core.tool_execution_failed"
+      - "agent-watch.tool_degraded"
+      - "webhook.alerts.*"
+    observe_scope: tenant  # every user's tool failures, not only this bundle's own commands
+    publishes:
+      - kind: tool_degraded
+        schema: schemas/tool_degraded.json
+      - kind: incident_resolved
+        schema: schemas/incident_resolved.json

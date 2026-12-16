@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-07
+ * Last Modified: 2026-12-08
  *
  * Description:
  *     Top-level React application for the Chat Explorer UI. This file is the main
@@ -18,18 +18,66 @@
  *     - Event Bus (useEventBus): Optional SSE subscription for debugging
  *     - Chat Logic (useMotetChat): Message streaming, Reasoning Chain
  *
+ *     - Projects (useProjectSelection): the organization's active projects
+ *       and the one this user works in
+ *
  *     The UI is built with Ant Design's Layout system:
- *     - Header: Agent/surface pickers, auth status, settings dropdown
- *     - Left Sider: Conversation list
- *     - Content: Chat thread + input area
- *     - Right Sider: Observability panel (Reasoning Chain, events, errors)
+ *     - Header: organization and project switcher (ScopeSwitcher; the
+ *       project only when the organization has more than one active one),
+ *       agent picker, auth status, settings dropdown
+ *     - Left Sider: Conversation list, its search (titles as you type, messages
+ *       on Enter), its "Chats from" surface choice (Motet Settings' Show
+ *       other channels, or while on another surface) and, collapsed, an icon
+ *       strip like the right rail's
+ *     - Content: no frame, on the container surface (the rails stay on
+ *       the darker page background); the open chat's header row
+ *       (the chat's title, "New Chat" before it has one, the Thinking
+ *       badge, the Remember this chat bulb) over a line that continues the right rail's header line, the
+ *       thread and the composer (the one bordered box), across the column's
+ *       full width
+ *     - Right rail (RightSidebar): an icon strip and one view at a time.
+ *       Activity is the turn's steps per agent, events and errors;
+ *       Workspace is the open chat's workspaces and previews, with Reset,
+ *       Open and Close (WorkspacePanel); Files is
+ *       the person's files and the project's shared files (FilesPanel);
+ *       Memory is what the agents remember about the person in the current
+ *       project (MemoryPanel); Automations (signed in with SSO) is the
+ *       person's own schedules and saved workflows as two tabs, with Pause,
+ *       Resume and Delete, and a workflow's "Schedule it", which puts a
+ *       request in the message box (AutomationsPanel); Lockbox (signed in with SSO) is the
+ *       accounts and tokens agents use for the person, each with who it
+ *       acts as and what uses it (LockboxPanel). The account menu's Lockbox
+ *       opens the rail on that view, and a conversation menu's Workspace… opens that chat on
+ *       the Workspace view. The last view is remembered
+ *       (chat_explorer_right_rail_view).
+ *     - A turn waiting for approval (the organization's tool policy) shows a
+ *       card above the composer until an approver decides (ApprovalNotice);
+ *       the tab's one records feed (RecordsFeedProvider) tells it when the
+ *       person's requests or the resumed turn change
+ *     - When one of the chat's workspaces stopped being kept running (its
+ *       job finished, its end time came, someone stopped it), one line
+ *       above the composer says so on the person's return
+ *       (KeepAwakeEndedNotice)
+ *     - Send to support (header Support button, a conversation open):
+ *       share turns of it with the organization's admins (SupportDialog)
+ *     - A preview's address sends a browser with no preview cookie to
+ *       ``?open_preview=<id>``, which opens it once the person is signed in
+ *       (usePreviewLaunch)
+ *     - Below 768 px wide (useNarrowViewport) both siders start collapsed
+ *       and, closed, take no width (no icon strips): a menu button at the
+ *       left of the conversation header row opens the conversation list and
+ *       a Side panel button at its right opens the rail on its last view
+ *       (with the Activity dot while a turn runs). An open one lies over the
+ *       thread, one at a time, and a tap on the backdrop closes it. Text
+ *       fields use 16px there so iOS Safari does not zoom in on a tap
  *
  * Dependencies:
  *     - React: UI framework
- *     - Ant Design: Layout, Card, Flex, Space, Typography, Badge, Spin
+ *     - Ant Design: Layout, Space, Typography, Badge, Spin
  *     - Ant Design X: Bubble, Attachments, Sender, ThoughtChain (Reasoning Chain)
- *     - Custom hooks: useAuth, useAttachments, useEventBus, useConversation, useMotetChat
- *     - Custom components: ChatHeader, LeftSidebar, RightSidebar, ChatInputArea, ChatThread
+ *     - App hooks: useAuth, useConversation, useMotetChat; shared: useAttachments, useEventBus (@motet/ui-common)
+ *     - Custom components: ChatHeader, LeftSidebar, RightSidebar, ChatInputArea, ChatThread, MemoryPanel, FilesPanel, LockboxPanel, WorkspacePanel, AutomationsPanel, SupportDialog
+ *     - @motet/client: "don't remember this chat" (setConversationExtraction)
  *
  * Usage:
  *     Imported and rendered by `src/main.tsx` as the root component.
@@ -39,78 +87,155 @@
  *     - Theme (dark/light mode) is managed at the App level and persisted to localStorage;
  *       defaults to dark when no preference is saved.
  *     - The App component wraps AppContent in ConfigProvider to provide theme tokens.
- *     - Conversation scope is (agent_id, surface_id); surface defaults to demo_chat
- *       and options come from /api/v1/surfaces filtered by agent allow-list.
+ *     - Conversation scope is (agent_id, surface_id, and the chosen project);
+ *       surface defaults to demo_chat and options come from /api/v1/surfaces
+ *       filtered by agent allow-list.
+ *     - Project: with more than one active project in the organization the
+ *       header's scope switcher offers them. Every request hook gets ``requestAuth``, which
+ *       sends X-Project-Id for the chosen project, so conversations, memory,
+ *       uploads, agents and the event stream follow it; switching projects
+ *       switches the conversation list. The choice is remembered per user
+ *       (`chat_explorer_project`). With one project nothing is sent or shown.
+ *       A service-account sign-in works only in its own project (no picker).
  *     - Model override is a single ``provider : model`` select below the composer,
  *       with a key icon when the provider has an API key. Models without a key
- *       stay in the list but cannot be selected. Enable thinking and reasoning
- *       effort sit to the right of the select. Provider, model, thinking, and
+ *       stay in the list but cannot be selected. An option shows the display
+ *       name; the API id shows only when two models share it. The Thinking
+ *       select (Off or an effort) sits to the right. Provider, model, thinking, and
  *       effort persist per conversation in localStorage; switching chats
  *       restores that chat. New chats copy the last saved model and thinking.
  *       Unavailable saved models show Auto without wiping the stored choice.
  *     - Motet Settings persist cost-line visibility (`chat_explorer_cost_display`).
- *     - Retrieval is a composer popover (This chat / My files / Workspace) with a
+ *     - Retrieval is a composer popover (This chat / My files / This project) with a
  *       closed-state chip; Advanced holds optional file IDs and tags.
  *     - Auto-rename from first user message only for demo_chat surface; other
  *       surfaces keep unset titles as "New Chat" until the user renames.
  *     - Agent/surface catalogs refetch when credentials appear or disappear,
  *       not when the JWT string rotates.
+ *     - A failed history load shows an error notice with Retry above the
+ *       thread; a failed list load or delete shows one in the left sidebar.
+ *       Neither is shown as an empty thread or list.
+ *     - Whether a chat is remembered is a toggle at the right of the chat's
+ *       header row (the Memory panel's bulb while it is; a slashed bulb in
+ *       the warning color, with "Not remembered" where there is room, while
+ *       it is not) and an item in each conversation's menu. It works before the
+ *       first message too: the server registers the new chat under the
+ *       selected agent and surface. The list marks chats that are off.
+ *     - Logout clears this app's tokens and every cached
+ *       conversation list and active conversation (chat_explorer_conversation_*).
  */
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   ConfigProvider,
   Layout,
   theme,
-  Card,
-  Flex,
   Space,
+  Tooltip,
   Typography,
   Badge,
+  Button,
   Spin,
-  Alert
+  Modal,
+  message,
 } from "antd";
-import { useAuth } from "./hooks/useAuth";
-import { useAttachments } from "./hooks/useAttachments";
-import { useEventBus } from "./hooks/useEventBus";
-import { useConversation } from "./hooks/useConversation";
+import {
+  AppstoreOutlined,
+  BulbOutlined,
+  CodeOutlined,
+  FileTextOutlined,
+  LockOutlined,
+  MenuOutlined,
+  ThunderboltOutlined,
+} from "@ant-design/icons";
+import { useAuth, buildHeaders as buildRequestHeaders } from "./hooks/useAuth";
+import { CONVERSATION_STORAGE_PREFIX, useConversation } from "./hooks/useConversation";
 import { useMotetChat } from "./hooks/useMotetChat";
 import {
   autoTitleFromUserText,
   firstUserMessageText,
-  isLegacyTruncatedAutoTitle,
   pendingTitlesToFlush,
   shouldQueueAutoTitle,
   shouldQueueAutoTitleFromSend,
 } from "./hooks/conversationHistoryApply";
 import {
-  defaultRagControlsValue,
-  resolveAgentDisplayName,
-  sumKnownCostUsd,
   effectiveOverridesForRequest,
-  treatsThinkingAsAlwaysOn,
   useRequestContext,
+  useProjectSelection,
   SignedOutPage,
+  NotInOrganizationPage,
+  usePathOrganization,
   markSignedOut,
   clearSignedOutFlag,
   wasSignedOut,
   appLogoutRedirectUri,
   finishRemoteLogout,
-  type RagControlsValue,
-  type ReasoningEffort,
+  readSsoTokens,
+  SSO_TOKEN_PREFIX,
+  clearConversationCaches,
+  useAttachments,
+  useEventBus,
+  RecordsFeedProvider,
+  authIdentityKey,
+  AuthModal,
+  type AuthState,
 } from "@motet/ui-common";
+import {
+  resolveAgentDisplayName, sumKnownCostUsd, latestHistorySent, treatsThinkingAsAlwaysOn, chatTurnErrorFromUnknown,
+  type ReasoningEffort, type DeleteConversationOptions, listAgents, type AgentListing, setConversationExtraction,
+} from "@motet/client";
 import { ChatHeader } from "./components/ChatHeader";
 import { LeftSidebar } from "./components/LeftSidebar";
-import { RightSidebar } from "./components/RightSidebar";
+import { RightSidebar, type RailExtraView, type RailViewKey } from "./components/RightSidebar";
+import { BulbOffOutlined } from "./components/icons";
 import { ChatInputArea } from "./components/ChatInputArea";
 import { ChatThread } from "./components/ChatThread";
-import { AuthModal } from "./components/AuthModal";
+import { TurnErrorNotice } from "./components/TurnErrorNotice";
 import { RenameModal } from "./components/RenameModal";
-import type { AuthState, CostDisplayPrefs } from "./types";
-import { readCostDisplayPrefs } from "./utils/costDisplay";
-import { storageKey } from "./utils/storageMigration";
+import { FilesPanel } from "./components/FilesPanel";
+import { SupportDialog } from "./components/SupportDialog";
+import { ApprovalNotice } from "./components/ApprovalNotice";
+import { KeepAwakeEndedNotice } from "./components/KeepAwakeEndedNotice";
+import { MemoryPanel } from "./components/MemoryPanel";
+import { LockboxPanel } from "./components/LockboxPanel";
+import { WorkspacePanel } from "./components/WorkspacePanel";
+import { AutomationsPanel } from "./components/AutomationsPanel";
+import { useConversationAddress } from "./hooks/useConversationAddress";
+import { usePreviewLaunch } from "./hooks/usePreviewLaunch";
+import { readCostDisplayPrefs, type CostDisplayPrefs } from "./utils/costDisplay";
+import {
+  DEFAULT_SURFACE_ID,
+  fallbackSurface,
+  readShowSurfaces,
+  surfaceFilterShown,
+  surfaceOptions,
+  writeShowSurfaces,
+  type SurfaceInfo,
+} from "./utils/surfaces";
+import { isNarrowViewport, useNarrowViewport } from "./hooks/useNarrowViewport";
+import { STORAGE_PREFIX, storageKey } from "./utils/storageKeys";
 import "./App.css";
 
 const { Content } = Layout;
+
+const RAIL_VIEWS: readonly RailViewKey[] = ["activity", "workspace", "files", "memory", "automations", "lockbox"];
+
+/** The rail view this browser showed last; Activity when none is stored. */
+function readRailView(): RailViewKey {
+  try {
+    const stored = localStorage.getItem(storageKey("right_rail_view"));
+    return RAIL_VIEWS.includes(stored as RailViewKey) ? (stored as RailViewKey) : "activity";
+  } catch {
+    return "activity";
+  }
+}
+
+function writeRailView(view: RailViewKey): void {
+  try {
+    localStorage.setItem(storageKey("right_rail_view"), view);
+  } catch {
+    // Storage blocked: the rail still works, it just won't remember the view.
+  }
+}
 const { useToken } = theme;
 const { Text } = Typography;
 
@@ -122,27 +247,9 @@ type ModelInfo = {
   max_output_tokens: number;
   supported_adapters: string[];
   default_adapter: string;
-  fallback_adapters: string[];
   supported_builtin_tools: string[];
   requires_api_key?: boolean;
   has_api_key?: boolean;
-};
-
-type AgentInfo = {
-  qualified_id: string;
-  display_name?: string;
-  allowed_surface_ids?: string[] | null;
-  selectable?: boolean;
-};
-
-type AgentListResponse = {
-  agents: AgentInfo[];
-  total: number;
-};
-
-type SurfaceInfo = {
-  id: string;
-  display_name?: string;
 };
 
 type SurfacesListResponse = {
@@ -182,14 +289,18 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     setAuth, 
     showAuthModal, 
     setShowAuthModal, 
-    userDisplayName, 
+    userDisplayName,
+    userOrganizationName,
+    userTenantId,
+    userProjectId,
     handleSsoLogin,
     authorizedMessages,
     openOAuthPopup,
     buildHeaders,
     logout,
+    sessionExpired,
   } = useAuth();
-  const [signedOut, setSignedOut] = useState(() => wasSignedOut());
+  const [signedOut, setSignedOut] = useState(() => wasSignedOut(STORAGE_PREFIX));
 
   // Harden auth persistence on refresh for demo usage (API-key workflows).
   useEffect(() => {
@@ -236,10 +347,30 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   const [selectedSurfaceId, setSelectedSurfaceId] = useState<string>(() => {
     try {
       const stored = String(localStorage.getItem(storageKey("surface_id")) || "").trim();
-      return stored || "demo_chat";
+      return stored || DEFAULT_SURFACE_ID;
     } catch {
-      return "demo_chat";
+      return DEFAULT_SURFACE_ID;
     }
+  });
+
+  // Project the requests work in: a picker only when the organization has
+  // more than one active project. A service account keeps its own project.
+  const usesServiceAccount =
+    !(auth.jwt && auth.jwt.trim().length > 20) && Boolean(auth.serviceAccountToken && auth.serviceAccountToken.trim());
+  const {
+    projects: availableProjects,
+    showPicker: showProjectPicker,
+    selectedProjectId,
+    requestProjectId,
+    requestAuth,
+    selectProject,
+    refreshProjects,
+  } = useProjectSelection({
+    auth,
+    tenantId: userTenantId,
+    homeProjectId: userProjectId,
+    storageKey: storageKey("project"),
+    enabled: !usesServiceAccount,
   });
 
   const {
@@ -263,9 +394,13 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     setRenameValue,
     updatedTitlesRef,
     refreshConversationList,
-  } = useConversation(auth, {
+    conversationListError,
+    dismissConversationListError,
+    waitingForLinked,
+  } = useConversation(requestAuth, {
     agent_id: listAgentId || "default",
-    surface_id: selectedSurfaceId || "demo_chat",
+    surface_id: selectedSurfaceId || DEFAULT_SURFACE_ID,
+    project_id: requestProjectId,
   });
 
   // Ref to the Attachments component for programmatic file selection.
@@ -281,18 +416,37 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     seedNewConversation,
   } = useRequestContext({
     storageKey: storageKey("overrides_by_conversation"),
-    legacyStorageKey: storageKey("overrides"),
     conversationId,
   });
 
   const [inputValue, setInputValue] = useState<string>("");
   const [watchEvents, setWatchEvents] = useState(false);
   const [showErrors, setShowErrors] = useState<boolean>(false);
+  const [showSurfaces, setShowSurfacesState] = useState<boolean>(readShowSurfaces);
+  const setShowSurfaces = useCallback((show: boolean) => {
+    setShowSurfacesState(show);
+    writeShowSurfaces(show);
+  }, []);
   const [costDisplay, setCostDisplay] = useState<CostDisplayPrefs>(readCostDisplayPrefs);
-  const [showRagControls, setShowRagControls] = useState<boolean>(false);
-  const [siderCollapsed, setSiderCollapsed] = useState<boolean>(false);       // Left sidebar collapse state
-  const [rightSiderCollapsed, setRightSiderCollapsed] = useState<boolean>(false); // Right sidebar collapse state
-  const [ragControls, setRagControls] = useState<RagControlsValue>(defaultRagControlsValue);
+  // Side panels: open beside the thread on a wide window; on a narrow one they start
+  // collapsed and open over the thread, one at a time.
+  const narrow = useNarrowViewport();
+  const [siderCollapsed, setSiderCollapsedState] = useState<boolean>(isNarrowViewport);
+  const [rightSiderCollapsed, setRightSiderCollapsedState] = useState<boolean>(isNarrowViewport);
+  const setSiderCollapsed = useCallback((collapsed: boolean) => {
+    setSiderCollapsedState(collapsed);
+    if (!collapsed && narrow) setRightSiderCollapsedState(true);
+  }, [narrow]);
+  const setRightSiderCollapsed = useCallback((collapsed: boolean) => {
+    setRightSiderCollapsedState(collapsed);
+    if (!collapsed && narrow) setSiderCollapsedState(true);
+  }, [narrow]);
+  useEffect(() => {
+    if (narrow) {
+      setSiderCollapsedState(true);
+      setRightSiderCollapsedState(true);
+    }
+  }, [narrow]);
   const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
   // Auto in the picker/request when the saved model is gone or uncredentialed.
   // Stored overrides stay intact so the choice returns when the catalog can use it.
@@ -304,7 +458,6 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   // Attachments hook: manages file uploads, blob URL caching, and server cleanup.
   // Requires `auth` for authenticated API calls to /api/v1/artifacts.
   // Passes conversationId to associate uploads with the current conversation.
-  // IMPORTANT: Pass requestOverrides so upload-triggered derivations (e.g., OCR) align with the usable model.
   const {
     attachmentList,
     setAttachmentList,
@@ -320,8 +473,8 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     deleteArtifactBestEffort,
     removeBlobUrl,
     fileCardList
-  } = useAttachments(auth, conversationId, requestOverrides);
-  const [availableAgents, setAvailableAgents] = useState<AgentInfo[]>([]);
+  } = useAttachments(requestAuth, conversationId);
+  const [availableAgents, setAvailableAgents] = useState<AgentListing[]>([]);
   const [availableSurfaces, setAvailableSurfaces] = useState<SurfaceInfo[]>([]);
   const selectedAgentQualifiedId = selectedAgentId || "core.default";
   const selectedAgentDisplayName = useMemo(
@@ -360,7 +513,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
 
   useEffect(() => {
     try {
-      localStorage.setItem(storageKey("surface_id"), selectedSurfaceId || "demo_chat");
+      localStorage.setItem(storageKey("surface_id"), selectedSurfaceId || DEFAULT_SURFACE_ID);
     } catch {
       // ignore
     }
@@ -379,7 +532,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
 
   useEffect(() => {
     if (!authenticated) return;
-    clearSignedOutFlag();
+    clearSignedOutFlag(STORAGE_PREFIX);
     setSignedOut(false);
   }, [authenticated]);
 
@@ -389,7 +542,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     (async () => {
       try {
         const res = await fetch("/api/v1/models", {
-          headers: authenticated ? buildHeaders() : undefined,
+          headers: authenticated ? buildRequestHeaders(requestAuth) : undefined,
         });
         if (!res.ok) return;
         const data = (await res.json()) as ModelInfo[];
@@ -401,34 +554,24 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     return () => {
       cancelled = true;
     };
-  }, [authenticated]);
+  }, [authenticated, requestProjectId]);
 
-  // Fetch role-filtered agents for the selector.
+  // Fetch role-filtered agents for the selector (they follow the project).
   useEffect(() => {
     let cancelled = false;
     if (!authenticated) {
       setAvailableAgents([]);
       return;
     }
-    (async () => {
-      try {
-        const headers = buildHeaders();
-        const res = await fetch("/api/v1/agents", { headers });
-        if (!res.ok) {
-          if (!cancelled) setAvailableAgents([]);
-          return;
-        }
-        const data = (await res.json()) as AgentListResponse;
-        const agents = Array.isArray(data?.agents) ? data.agents : [];
+    listAgents({ headers: buildRequestHeaders(requestAuth) })
+      .catch((): AgentListing[] => [])
+      .then((agents) => {
         if (!cancelled) setAvailableAgents(agents);
-      } catch {
-        if (!cancelled) setAvailableAgents([]);
-      }
-    })();
+      });
     return () => {
       cancelled = true;
     };
-  }, [authenticated]);
+  }, [authenticated, requestProjectId]);
 
   // Fetch surfaces catalog for the surface picker.
   useEffect(() => {
@@ -439,7 +582,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     }
     (async () => {
       try {
-        const headers = buildHeaders();
+        const headers = buildRequestHeaders(requestAuth);
         const res = await fetch("/api/v1/surfaces", { headers });
         if (!res.ok) {
           if (!cancelled) setAvailableSurfaces([]);
@@ -455,7 +598,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     return () => {
       cancelled = true;
     };
-  }, [authenticated]);
+  }, [authenticated, requestProjectId]);
 
   // Clear stale selection when current selection is no longer visible/allowed.
   useEffect(() => {
@@ -468,32 +611,38 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     }
   }, [availableAgents, selectedAgentId, listAgentId]);
 
-  // When agent changes, keep surface if allowed; otherwise prefer demo_chat or first allowed.
+  // The selected agent's surface allow-list: the list's "Chats from" choices, and
+  // where the list goes when the agent may not use the current surface.
+  const allowedSurfaceIds = useMemo(
+    () => availableAgents.find((a) => a.qualified_id === selectedAgentQualifiedId)?.allowed_surface_ids,
+    [availableAgents, selectedAgentQualifiedId],
+  );
   useEffect(() => {
-    if (availableSurfaces.length === 0) return;
-    const agentId = selectedAgentId || "core.default";
-    const agent = availableAgents.find((a) => a.qualified_id === agentId);
-    const allowed = agent?.allowed_surface_ids;
-    const current = (selectedSurfaceId || "demo_chat").trim() || "demo_chat";
-    const catalogIds = new Set(availableSurfaces.map((s) => s.id));
-    const allowedSet =
-      allowed == null || allowed.length === 0
-        ? catalogIds
-        : new Set(allowed.filter((id) => catalogIds.has(id)));
-    if (allowedSet.has(current)) return;
-    if (allowedSet.has("demo_chat")) {
-      setSelectedSurfaceId("demo_chat");
-      return;
-    }
-    const first = Array.from(allowedSet)[0];
-    if (first) setSelectedSurfaceId(first);
-  }, [availableAgents, availableSurfaces, selectedAgentId, selectedSurfaceId]);
+    const next = fallbackSurface(availableSurfaces, allowedSurfaceIds, selectedSurfaceId);
+    if (next) setSelectedSurfaceId(next);
+  }, [availableSurfaces, allowedSurfaceIds, selectedSurfaceId]);
+  const surfaceChoices = useMemo(
+    () => surfaceOptions(availableSurfaces, allowedSurfaceIds, selectedSurfaceId),
+    [availableSurfaces, allowedSurfaceIds, selectedSurfaceId],
+  );
+  const selectSurface = useCallback((surfaceId: string) => {
+    setSelectedSurfaceId((surfaceId || "").trim() || DEFAULT_SURFACE_ID);
+  }, []);
 
   // ─────────────────────────────────────────────────────────────────────────────
   // EVENT BUS: Optional SSE subscription for observing system events (debugging).
   // Only connects when `watchEvents` is true and user is authenticated.
   // ─────────────────────────────────────────────────────────────────────────────
-  const { eventBus, errors: eventErrors } = useEventBus(auth, watchEvents);
+  const { eventBus, errors: eventErrors } = useEventBus(requestAuth, watchEvents);
+
+  // The person's chats by id, for a screen that names one (the Lockbox's "Used by").
+  const chatTitles = useMemo(
+    () => Object.fromEntries(
+      (conversations as Array<{ key?: string; label?: unknown }>)
+        .filter((c) => c.key && typeof c.label === "string" && c.label)
+        .map((c) => [String(c.key), String(c.label)])),
+    [conversations]
+  );
 
   // ─────────────────────────────────────────────────────────────────────────────
   // CHAT LOGIC: Core hook integrating Ant Design X's useXChat with Motet backend.
@@ -536,16 +685,16 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   }, [handleNewConversation, listAgentId, seedNewConversation]);
 
   const handleDeleteConversationWithOverrides = useCallback(
-    async (key: string) => {
-      await handleDeleteConversation(key);
+    async (key: string, options?: DeleteConversationOptions) => {
+      await handleDeleteConversation(key, options);
       forgetConversations([key]);
     },
     [forgetConversations, handleDeleteConversation],
   );
 
-  const handleDeleteAllConversationsWithOverrides = useCallback(async () => {
+  const handleDeleteAllConversationsWithOverrides = useCallback(async (options?: DeleteConversationOptions) => {
     const ids = conversations.map((c) => String(c.key || "").trim()).filter(Boolean);
-    const newId = await handleDeleteAllConversations();
+    const newId = await handleDeleteAllConversations(options);
     forgetConversations(ids);
     if (newId) seedNewConversation(newId);
   }, [conversations, forgetConversations, handleDeleteAllConversations, seedNewConversation]);
@@ -568,15 +717,22 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     bubbleListItems,
     onRequest,
     isRequesting,
+    stopRequest,
     requestContext,
     reasoningPanels,
     thinkingState,
-    historyWarning,
+    historyError,
+    reloadHistory,
+    hasOlderHistory,
+    loadingOlderHistory,
+    olderHistoryError,
+    loadOlderHistory,
     conversationCostUsd,
+    stoppedTurnCostUsd,
     storeReadyKey,
     inFlightConversationIds,
   } = useMotetChat(
-    auth,
+    requestAuth,
     conversationId,
     activeConversationKey,
     imageBlobUrls,
@@ -585,21 +741,178 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     ensureVideoSource,
     darkMode,
     requestOverrides,
-    ragControls,
     // Always send a concrete agent id (empty selector → core.default) so chat
     // requests and agent_turn Inputs never omit / null agent_id.
     selectedAgentQualifiedId,
-    selectedSurfaceId || "demo_chat",
+    selectedSurfaceId || DEFAULT_SURFACE_ID,
     availableAgents,
     authorizedMessages,
     openOAuthPopup,
     openConversationWithTurnAgent,
     applyConversationTurnAgent
   );
-  const turnCostUsd = sumKnownCostUsd(reasoningPanels.map((panel) => panel.costUsd));
+  // A stopped turn has no end event; its cost comes from the conversation rollup.
+  const turnCostUsd =
+    stoppedTurnCostUsd ?? sumKnownCostUsd(reasoningPanels.map((panel) => panel.costUsd));
+  // How much of the conversation the last reply's model was sent (its end frame, or the reloaded row).
+  const turnHistorySent = useMemo(
+    () => latestHistorySent(throttledMessages as Parameters<typeof latestHistorySent>[0]),
+    [throttledMessages],
+  );
   const hasAssistantReply = (throttledMessages as Array<{ role?: string; message?: { role?: string } }>).some(
     (row) => (row?.message?.role || row?.role) === "assistant"
   );
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // MEMORY: the Memory drawer and "don't remember this chat"
+  // ─────────────────────────────────────────────────────────────────────────────
+  const [supportOpen, setSupportOpen] = useState(false);
+  const memoryHeaders = useMemo(() => buildRequestHeaders(requestAuth), [requestAuth]);
+  const previewLaunch = usePreviewLaunch(authenticated, memoryHeaders);
+  const pathOrganization = usePathOrganization(auth.jwt);
+  useConversationAddress({
+    enabled: authenticated && pathOrganization?.status === "named",
+    waitingForLinked,
+    activeConversationKey,
+    conversations: conversations as Array<{ key?: string }>,
+    onNavigate: handleConversationChange,
+  });
+  const recordsHeaders = useCallback(() => buildRequestHeaders(requestAuth), [requestAuth]);
+  const memoryProjectLabel = showProjectPicker
+    ? (availableProjects ?? []).find((p) => p.id === selectedProjectId)?.name ?? null
+    : null;
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // RIGHT RAIL: Activity, Workspace, Files, Memory, Automations and Lockbox, one view at a time
+  // ─────────────────────────────────────────────────────────────────────────────
+  const [railView, setRailViewState] = useState<RailViewKey>(readRailView);
+  const openRailView = useCallback(
+    (view: RailViewKey) => {
+      setRailViewState(view);
+      writeRailView(view);
+      setRightSiderCollapsed(false);
+    },
+    [setRightSiderCollapsed],
+  );
+  // A strip click on the view already showing closes the rail.
+  const selectRailView = useCallback(
+    (view: RailViewKey) => {
+      if (!rightSiderCollapsed && view === railView) setRightSiderCollapsed(true);
+      else openRailView(view);
+    },
+    [rightSiderCollapsed, railView, openRailView, setRightSiderCollapsed],
+  );
+  const railShows = (view: RailViewKey) => !rightSiderCollapsed && railView === view;
+  // On a phone the strip is hidden while the rail is closed; its Activity dot moves to the header button.
+  const railActivityDot = isRequesting && !railShows("activity");
+  const signedInPerson = !!auth.jwt && auth.jwt.trim().length > 20;
+  // The chat menu's Workspace… opens that chat, then the rail on its workspace.
+  const showWorkspaceFor = useCallback(
+    (key: string) => {
+      if (key !== conversationId) handleSelectConversation(key);
+      openRailView("workspace");
+    },
+    [conversationId, handleSelectConversation, openRailView],
+  );
+  const railExtraViews: RailExtraView[] = [
+    {
+      key: "workspace",
+      label: "Workspace",
+      icon: <CodeOutlined />,
+      node: <WorkspacePanel open={railShows("workspace")} conversationId={conversationId || null} headers={memoryHeaders} />,
+    },
+    {
+      key: "files",
+      label: "Files",
+      icon: <FileTextOutlined />,
+      node: (
+        <FilesPanel
+          open={railShows("files")}
+          headers={memoryHeaders}
+          scopeKey={requestProjectId ?? ""}
+          projectLabel={memoryProjectLabel}
+        />
+      ),
+    },
+    {
+      key: "memory",
+      label: "Memory",
+      icon: <BulbOutlined />,
+      node: (
+        <MemoryPanel
+          open={railShows("memory")}
+          headers={memoryHeaders}
+          scopeKey={requestProjectId ?? ""}
+          projectLabel={memoryProjectLabel}
+        />
+      ),
+    },
+    ...(signedInPerson
+      ? [
+          {
+            key: "automations" as const,
+            label: "Automations",
+            icon: <ThunderboltOutlined />,
+            node: (
+              <AutomationsPanel open={railShows("automations")} conversationId={conversationId || null} headers={memoryHeaders}
+                onDraft={setInputValue} />
+            ),
+          },
+          {
+            key: "lockbox" as const,
+            label: "Lockbox",
+            icon: <LockOutlined />,
+            node: <LockboxPanel open={railShows("lockbox")} headers={memoryHeaders} chatTitles={chatTitles} />,
+          },
+        ]
+      : []),
+  ];
+  const notRememberedIds = useMemo(
+    () =>
+      new Set(
+        (conversations as Array<{ key: string; memory_extraction?: boolean }>)
+          .filter((c) => c.memory_extraction === false)
+          .map((c) => c.key),
+      ),
+    [conversations],
+  );
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  // A new chat switched before its first message is not in the list yet: keep the choice until it is.
+  const [rememberChoices, setRememberChoices] = useState<Record<string, boolean>>({});
+
+  const handleSetRemembered = useCallback(
+    async (key: string, remember: boolean) => {
+      try {
+        // A new chat can be switched before its first message: the server registers it under this agent and surface.
+        await setConversationExtraction({ headers: memoryHeaders }, key, remember, {
+          agentId: selectedAgentQualifiedId,
+          surfaceId: selectedSurfaceId || DEFAULT_SURFACE_ID,
+        });
+        const conv = (conversationsRef.current as any[]).find((c) => c.key === key);
+        if (conv) setConversation(key, { ...conv, memory_extraction: remember });
+        setRememberChoices((prev) => ({ ...prev, [key]: remember }));
+        message.success(
+          remember
+            ? "Memory is on for this chat again."
+            : "I won't learn anything about you from this chat unless you ask me to remember something.",
+        );
+      } catch (error) {
+        const info = chatTurnErrorFromUnknown(error);
+        message.error(`That could not be changed. ${info.message}`);
+      }
+    },
+    [memoryHeaders, setConversation, selectedAgentQualifiedId, selectedSurfaceId],
+  );
+  const activeRemembered = rememberChoices[activeConversationKey] ?? !notRememberedIds.has(activeConversationKey);
+  // The header row names the chat by its list title (the list labels an untitled chat
+  // "New Chat"). A chat not in the list yet is "New Chat" until it has messages; one
+  // opened from a message search outside the list reads "Conversation".
+  const activeTitle = useMemo(
+    () => (conversations as Array<{ key?: string; label?: string }>).find((c) => c.key === activeConversationKey)?.label ?? null,
+    [conversations, activeConversationKey],
+  );
+  const headerTitle = activeTitle || (throttledMessages.length > 0 ? "Conversation" : "New Chat");
 
   // ─────────────────────────────────────────────────────────────────────────────
   // SIDE EFFECTS
@@ -631,8 +944,8 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   };
 
   useEffect(() => {
-    const surface = (selectedSurfaceId || "demo_chat").trim() || "demo_chat";
-    if (surface !== "demo_chat") return;
+    const surface = selectedSurfaceId.trim() || DEFAULT_SURFACE_ID;
+    if (surface !== DEFAULT_SURFACE_ID) return;
 
     const content = firstUserMessageText(storeMessages);
     const currentConv = conversations.find((c: any) => c.key === activeConversationKey);
@@ -643,11 +956,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
       alreadyUpdated: updatedTitlesRef.current.has(activeConversationKey),
       hasUserMessage: Boolean(content),
     });
-    const canExpandLegacyTitle =
-      Boolean(content) &&
-      !updatedTitlesRef.current.has(activeConversationKey) &&
-      isLegacyTruncatedAutoTitle(currentConv?.label, content);
-    if (!canSetNewTitle && !canExpandLegacyTitle) {
+    if (!canSetNewTitle) {
       return;
     }
     applyAutoTitle(activeConversationKey, content);
@@ -705,10 +1014,10 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     // Here we check for empty content.
     if (!trimmed && attachmentList.length === 0) return;
 
-    const surface = (selectedSurfaceId || "demo_chat").trim() || "demo_chat";
+    const surface = selectedSurfaceId.trim() || DEFAULT_SURFACE_ID;
     const currentConv = conversations.find((c: any) => c.key === activeConversationKey);
     if (
-      surface === "demo_chat" &&
+      surface === DEFAULT_SURFACE_ID &&
       shouldQueueAutoTitleFromSend({
         label: currentConv?.label,
         alreadyUpdated: updatedTitlesRef.current.has(activeConversationKey),
@@ -741,13 +1050,23 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   };
 
   const handleLogout = () => {
-    const idToken = localStorage.getItem("motet_id_token");
+    const idToken = readSsoTokens(SSO_TOKEN_PREFIX).id;
     const headers = buildHeaders();
     const redirectUri = appLogoutRedirectUri();
-    markSignedOut();
+    markSignedOut(STORAGE_PREFIX);
     setSignedOut(true);
     logout();
+    clearConversationCaches(CONVERSATION_STORAGE_PREFIX);
     void finishRemoteLogout({ headers, idToken, redirectUri });
+  };
+
+  // A service-account token or API key has no sign-in session of its own:
+  // clear it here, and never end the browser's identity-provider session.
+  const handleClearNonJwtAuth = () => {
+    markSignedOut(STORAGE_PREFIX);
+    setSignedOut(true);
+    logout();
+    clearConversationCaches(CONVERSATION_STORAGE_PREFIX);
   };
 
   const authModal = (
@@ -756,6 +1075,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
       onCancel={() => setShowAuthModal(false)}
       auth={auth}
       setAuth={setAuth}
+      tokenStoragePrefix={SSO_TOKEN_PREFIX}
     />
   );
 
@@ -766,7 +1086,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     return (
       <>
         <SignedOutPage
-          variant={signedOut ? "signed_out" : "welcome"}
+          variant={sessionExpired ? "expired" : signedOut ? "signed_out" : "welcome"}
           productLabel="Chat Explorer"
           logoSrc={`${import.meta.env.BASE_URL}images/Motet Identity Row - ${darkMode ? "KO" : "Black"}.svg`}
           isDarkMode={darkMode}
@@ -780,44 +1100,75 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
+  // RENDER: The address names an organization this sign-in is not in, or none yet
+  // ─────────────────────────────────────────────────────────────────────────────
+  if (pathOrganization?.status === "not_member") {
+    return (
+      <Layout className="app-shell" style={{ background: token.colorBgLayout, justifyContent: "center" }}>
+        <NotInOrganizationPage named={pathOrganization.named} memberships={pathOrganization.memberships} />
+      </Layout>
+    );
+  }
+  // A bare /chat is being replaced by the organization's address: render nothing meanwhile.
+  if (pathOrganization?.status === "missing") return null;
+
+  // ─────────────────────────────────────────────────────────────────────────────
   // RENDER: Main application layout
   // ─────────────────────────────────────────────────────────────────────────────
   return (
-    <>
-      <Layout className="app-shell" style={{ background: token.colorBgLayout }}>
+    <RecordsFeedProvider headers={recordsHeaders} identity={authIdentityKey(auth)}>
+      <Layout className={narrow ? "app-shell app-narrow" : "app-shell"} style={{ background: token.colorBgLayout }}>
         <ChatHeader
           token={token}
           auth={auth}
           userDisplayName={userDisplayName}
-          onSsoLogin={handleSsoLogin}
+          userOrganizationName={userOrganizationName}
+          userTenantId={userTenantId}
           onLogout={handleLogout}
           onOpenAuthModal={() => setShowAuthModal(true)}
-          onClearNonJwtAuth={handleLogout}
+          onClearNonJwtAuth={handleClearNonJwtAuth}
           darkMode={darkMode}
           setDarkMode={setDarkMode}
           watchEvents={watchEvents}
           setWatchEvents={setWatchEvents}
           showErrors={showErrors}
           setShowErrors={setShowErrors}
+          showSurfaces={showSurfaces}
+          setShowSurfaces={setShowSurfaces}
           costDisplay={costDisplay}
           onCostDisplayChange={setCostDisplay}
+          projects={showProjectPicker ? availableProjects ?? [] : []}
+          selectedProjectId={selectedProjectId}
+          onSelectProjectId={selectProject}
+          onOpenScopeSwitcher={refreshProjects}
           availableAgents={availableAgents}
           selectedAgentId={selectedAgentId}
           onSelectAgentId={handleSelectHeaderAgent}
-          availableSurfaces={availableSurfaces}
-          selectedSurfaceId={selectedSurfaceId || "demo_chat"}
-          onSelectSurfaceId={(surfaceId) => {
-            setSelectedSurfaceId((surfaceId || "").trim() || "demo_chat");
-          }}
+          onOpenLockbox={() => openRailView("lockbox")}
+          onOpenSupport={auth.jwt && auth.jwt.trim().length > 20 && conversationId ? () => setSupportOpen(true) : undefined}
+          narrow={narrow}
         />
 
         <Layout style={{ background: token.colorBgLayout }}>
+          {narrow && (!siderCollapsed || !rightSiderCollapsed) ? (
+            <div
+              className="rail-mask"
+              aria-hidden
+              onClick={() => {
+                setSiderCollapsedState(true);
+                setRightSiderCollapsedState(true);
+              }}
+            />
+          ) : null}
           <LeftSidebar
             token={token}
             collapsed={siderCollapsed}
             setCollapsed={setSiderCollapsed}
             conversations={conversations}
             inFlightConversationIds={inFlightConversationIds}
+            notRememberedIds={notRememberedIds}
+            onSetRemembered={handleSetRemembered}
+            onShowWorkspace={showWorkspaceFor}
             activeKey={activeConversationKey}
             onNewConversation={handleNewConversationWithAgent}
             onSelectConversation={handleSelectConversation}
@@ -825,50 +1176,123 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
             onDeleteConversation={handleDeleteConversationWithOverrides}
             onDeleteAllConversations={handleDeleteAllConversationsWithOverrides}
             onRefreshConversationList={refreshConversationList}
+            listError={conversationListError}
+            onDismissListError={dismissConversationListError}
+            searchHeaders={signedInPerson ? memoryHeaders : undefined}
+            surfaceChoices={surfaceFilterShown(showSurfaces, selectedSurfaceId) ? surfaceChoices : undefined}
+            selectedSurfaceId={selectedSurfaceId || DEFAULT_SURFACE_ID}
+            onSelectSurfaceId={selectSurface}
           />
 
-          <Content className="content" style={{ background: token.colorBgLayout }}>
-            <Card 
-              style={{ background: token.colorBgContainer }}
-              styles={{ body: { paddingBottom: 12 } }}
-              title={
-                <Flex justify="space-between" align="center">
-                  <Space>
-                    <Text>Conversation</Text>
-                    {thinkingState && (
-                      <Badge 
-                        status="processing" 
-                        text={
-                          <Space size="small">
-                            <Spin size="small" />
-                            <Text type="secondary" style={{ fontSize: 12 }}>
-                              {thinkingState.charAt(0) + thinkingState.slice(1).toLowerCase()}
-                            </Text>
-                          </Space>
-                        }
-                      />
+          {/* The reading area is the container surface; the rails stay on the page background. */}
+          <Content className="content" style={{ background: token.colorBgContainer }}>
+            <div className="conversation-pane">
+              <div className="conversation-header">
+                {narrow ? (
+                  <Button
+                    type="text"
+                    className="conversation-header-rail-button"
+                    aria-label="Conversations"
+                    aria-expanded={!siderCollapsed}
+                    icon={<MenuOutlined />}
+                    onClick={() => setSiderCollapsed(!siderCollapsed)}
+                  />
+                ) : null}
+                <div className="conversation-header-title">
+                  <Text strong className="conversation-header-name" ellipsis={{ tooltip: headerTitle }}>
+                    {headerTitle}
+                  </Text>
+                  {thinkingState && (
+                    <Badge
+                      status="processing"
+                      text={
+                        <Space size="small">
+                          <Spin size="small" />
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            {thinkingState.charAt(0) + thinkingState.slice(1).toLowerCase()}
+                          </Text>
+                        </Space>
+                      }
+                    />
+                  )}
+                </div>
+                {/* On a phone a tap would leave the tooltip open; the toast says what changed. */}
+                <Tooltip
+                  title={
+                    narrow
+                      ? undefined
+                      : activeRemembered
+                      ? "Remembering this chat. Turn off to keep what you say here out of your memory"
+                      : "Not remembered: nothing from this chat is added to your memory. Turn on to remember it"
+                  }
+                >
+                  <Button
+                    type="text"
+                    className={activeRemembered ? "conversation-memory-toggle" : "conversation-memory-toggle conversation-memory-off"}
+                    aria-label="Remember this chat"
+                    aria-pressed={activeRemembered}
+                    icon={activeRemembered ? <BulbOutlined /> : <BulbOffOutlined />}
+                    onClick={() => void handleSetRemembered(activeConversationKey, !activeRemembered)}
+                  >
+                    {activeRemembered ? null : (
+                      <span className="conversation-memory-label" aria-hidden>
+                        Not remembered
+                      </span>
                     )}
-                  </Space>
-                </Flex>
-              }
-            >
+                  </Button>
+                </Tooltip>
+                {narrow ? (
+                  <Button
+                    type="text"
+                    className="conversation-header-rail-button"
+                    aria-label={railActivityDot ? "Side panel, a turn is running" : "Side panel"}
+                    aria-expanded={!rightSiderCollapsed}
+                    icon={
+                      <Badge dot={railActivityDot} offset={[2, 0]}>
+                        <AppstoreOutlined />
+                      </Badge>
+                    }
+                    onClick={() => setRightSiderCollapsed(!rightSiderCollapsed)}
+                  />
+                ) : null}
+              </div>
               <div className="chat-container">
-                {historyWarning ? (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    message="Conversation cannot be opened"
-                    description={historyWarning}
+                {historyError ? (
+                  <TurnErrorNotice
+                    error={historyError}
+                    title="This conversation could not be loaded"
+                    onRetry={reloadHistory}
+                    retryLabel="Retry loading this conversation"
+                    alwaysOfferRetry
                     style={{ marginBottom: 12 }}
                   />
                 ) : null}
-                <ChatThread token={token} items={bubbleListItems} />
+                <ChatThread
+                  items={bubbleListItems}
+                  hasOlder={hasOlderHistory}
+                  loadingOlder={loadingOlderHistory}
+                  olderError={olderHistoryError}
+                  onLoadOlder={loadOlderHistory}
+                />
+                <ApprovalNotice
+                  headers={memoryHeaders}
+                  conversationId={conversationId}
+                  turnKey={bubbleListItems.length}
+                  onResumed={reloadHistory}
+                />
+                <KeepAwakeEndedNotice
+                  headers={memoryHeaders}
+                  conversationId={conversationId}
+                  turnKey={bubbleListItems.length}
+                />
                 <ChatInputArea
                   token={token}
+                  compact={narrow}
                   inputValue={inputValue}
                   setInputValue={setInputValue}
                   isRequesting={isRequesting}
                   onSend={handleSend}
+                  onStop={stopRequest}
                   showAttachments={showAttachments}
                   setShowAttachments={setShowAttachments}
                   fileCardList={fileCardList}
@@ -877,10 +1301,6 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
                   handleUpload={handleUpload}
                   attachmentsRef={attachmentsRef}
                   disabled={!authenticated}
-                  showRagControls={showRagControls}
-                  setShowRagControls={setShowRagControls}
-                  ragControls={ragControls}
-                  setRagControls={setRagControls}
                   availableModels={availableModels}
                   selectedModelProvider={String(requestOverrides?.model_provider || "")}
                   selectedModelName={String(requestOverrides?.model_name || "")}
@@ -908,6 +1328,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
                   }}
                   turnCostUsd={costDisplay.turn ? turnCostUsd : null}
                   conversationCostUsd={costDisplay.conversation ? conversationCostUsd : null}
+                  historySent={costDisplay.history ? turnHistorySent : null}
                   onAttachmentsChange={(info) => {
                     const nextUids = new Set(info.fileList.map((f: any) => f.uid));
                     setDraftUploads((prev) => prev.filter((d) => nextUids.has(d.uid)));
@@ -922,13 +1343,16 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
                   }}
                 />
               </div>
-            </Card>
+            </div>
           </Content>
 
           <RightSidebar
             token={token}
+            narrow={narrow}
             collapsed={rightSiderCollapsed}
-            setCollapsed={setRightSiderCollapsed}
+            view={railView}
+            onSelectView={selectRailView}
+            extraViews={railExtraViews}
             reasoningPanels={reasoningPanels}
             selectedAgentId={selectedAgentQualifiedId}
             selectedAgentName={selectedAgentDisplayName}
@@ -944,6 +1368,25 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
       </Layout>
 
       {authModal}
+      <SupportDialog
+        open={supportOpen}
+        onClose={() => setSupportOpen(false)}
+        headers={memoryHeaders}
+        conversationId={conversationId}
+      />
+      <Modal
+        title={previewLaunch.state === "waking" ? "Waking the preview" : "Opening the preview"}
+        open={previewLaunch.state !== "idle"}
+        footer={null}
+        closable={previewLaunch.state === "failed"}
+        onCancel={() => window.location.assign(window.location.pathname)}
+      >
+        {previewLaunch.state === "waking" || previewLaunch.state === "opening" ? (
+          <Spin />
+        ) : (
+          previewLaunch.error && <TurnErrorNotice error={previewLaunch.error} title="The preview did not open" />
+        )}
+      </Modal>
       <RenameModal
         open={showRenameModal}
         onCancel={() => setShowRenameModal(false)}
@@ -951,7 +1394,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
             value={renameValue}
         onChange={setRenameValue}
       />
-    </>
+    </RecordsFeedProvider>
   );
 }
 

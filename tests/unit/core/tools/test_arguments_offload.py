@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-17
+Last Modified: 2026-10-26
 
 Description:
     Unit tests for ADR-0061 oversized tool-argument offload and transcript hydration.
@@ -66,13 +66,13 @@ def test_hydrate_replaces_preview_with_full_arguments() -> None:
     items = [
         ToolCallRequest(
             call_id="call_1",
-            tool_name="core.file_edit",
+            tool_name="core.device_file_edit",
             arguments_json=preview,
             arguments_artifact_id="art-args-1",
         ),
         ToolCallResult(
             call_id="call_1",
-            tool_name="core.file_edit",
+            tool_name="core.device_file_edit",
             output={"ok": True},
         ),
     ]
@@ -89,14 +89,14 @@ def test_hydrate_omits_call_when_artifact_missing() -> None:
     items = [
         ToolCallRequest(
             call_id="call_missing",
-            tool_name="core.file_edit",
+            tool_name="core.device_file_edit",
             arguments_json=preview,
             arguments_artifact_id="missing",
         ),
-        ToolCallResult(call_id="call_missing", tool_name="core.file_edit", output={}),
+        ToolCallResult(call_id="call_missing", tool_name="core.device_file_edit", output={}),
         ToolCallRequest(
             call_id="call_ok",
-            tool_name="core.file_read",
+            tool_name="core.device_file_read",
             arguments_json='{"path":"a.py"}',
         ),
     ]
@@ -106,16 +106,16 @@ def test_hydrate_omits_call_when_artifact_missing() -> None:
     assert out[0].call_id == "call_ok"
 
 
-def test_hydrate_omits_legacy_mid_string_truncation() -> None:
+def test_hydrate_omits_arguments_that_are_not_valid_json() -> None:
     broken = '{"content":"' + ("a" * 100) + "...[truncated]"
     assert arguments_unsafe_for_provider_replay(broken) is True
     items = [
         ToolCallRequest(
-            call_id="legacy",
-            tool_name="core.file_edit",
+            call_id="broken",
+            tool_name="core.device_file_edit",
             arguments_json=broken,
         ),
-        ToolCallResult(call_id="legacy", tool_name="core.file_edit", output={}),
+        ToolCallResult(call_id="broken", tool_name="core.device_file_edit", output={}),
     ]
     out = hydrate_transcript_tool_arguments(items, fetch_arguments=lambda _aid: None)
     assert out == []
@@ -143,7 +143,7 @@ def test_store_tool_arguments_artifact_uses_tool_arguments_kind() -> None:
     artifact_id = _store_tool_arguments_artifact(
         motet=motet,  # type: ignore[arg-type]
         full_arguments_json=full,
-        tool_name="core.file_edit",
+        tool_name="core.device_file_edit",
         tool_call_id="call_9",
         arguments_hash=digest,
     )
@@ -160,7 +160,7 @@ def test_build_transcript_items_preserves_arguments_artifact_id() -> None:
     from motet.core.tools.tool_transcripts import ToolInvocation, ToolInvocationStatus
 
     inv = ToolInvocation(
-        tool_name="core.file_edit",
+        tool_name="core.device_file_edit",
         tool_call_id="call_z",
         arguments_json='{"_motet_arguments_offloaded":true}',
         arguments_truncated=True,
@@ -185,11 +185,11 @@ def test_openai_responses_replay_uses_hydrated_arguments() -> None:
         [
             ToolCallRequest(
                 call_id="call_big",
-                tool_name="core.file_edit",
+                tool_name="core.device_file_edit",
                 arguments_json=preview,
                 arguments_artifact_id="art-big",
             ),
-            ToolCallResult(call_id="call_big", tool_name="core.file_edit", output={"ok": True}),
+            ToolCallResult(call_id="call_big", tool_name="core.device_file_edit", output={"ok": True}),
         ],
         fetch_arguments=lambda _aid: full,
     )

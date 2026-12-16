@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-17
+Last Modified: 2026-10-10
 
 Description:
     Hits live Valkey through the real GLIDE client (not a fake adapter).
@@ -77,8 +77,8 @@ def _round_trip(client: Any, prefix: str) -> None:
     assert client.set(lock_key, "other", nx=True, ex=30) is None
     assert client.get(lock_key) == "owner"
 
-    assert client.hset(hash_key, mapping={"tenant_id": "acme", "motet_id": "default"}) == 2
-    assert client.hgetall(hash_key) == {"tenant_id": "acme", "motet_id": "default"}
+    assert client.hset(hash_key, mapping={"tenant_id": "acme", "project_id": "default"}) == 2
+    assert client.hgetall(hash_key) == {"tenant_id": "acme", "project_id": "default"}
 
     assert client.zadd(zset_key, {"a": 1.0, "b": 2.0}) == 2
     assert client.zrevrange(zset_key, 0, -1) == ["b", "a"]
@@ -106,9 +106,6 @@ def test_live_unified_manager_uses_glide(monkeypatch: pytest.MonkeyPatch) -> Non
     """UnifiedRedisManager must hand back a live GLIDE adapter when opted in."""
     _require_glide()
     monkeypatch.setenv("MOTET_VALKEY_CLIENT", "glide")
-    from motet.core.distributed import glide_backend as gb
-
-    gb._GLIDE_UNAVAILABLE_LOGGED = False
     assert resolve_valkey_client_backend() == "glide"
 
     prefix = f"glide-mgr:{uuid.uuid4().hex}"
@@ -116,6 +113,11 @@ def test_live_unified_manager_uses_glide(monkeypatch: pytest.MonkeyPatch) -> Non
     manager.initialize()
     assert manager._valkey_backend == "glide"
     client = manager.get_sync_client("glide_live")
+    from motet.core.distributed.plane_router import RoutingClient
+
+    # With two planes the manager routes each call; the platform's own client is the GLIDE adapter.
+    if isinstance(client, RoutingClient):
+        client = client.router.platform
     assert isinstance(client, SyncGlideRedisAdapter)
     keys = [f"{prefix}:str", f"{prefix}:hash", f"{prefix}:zset", f"{prefix}:lock"]
     try:

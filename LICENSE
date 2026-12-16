@@ -1,13 +1,52 @@
+Copyright 2024-2026 Cantina Consulting, Inc.
+
+Cantina Consulting, Inc. is the licensor of everything in this repository
+except the third-party components named below. Files and package metadata that
+say "Motet Contributors" are part of the same work, and Cantina Consulting, Inc.
+licenses them.
+
 This repository contains multiple packages, each with its own license:
 
-1. motet-sdk (package under motet-sdk/)
+1. motet-sdk (everything under motet-sdk/)
    Licensed under the Apache License, Version 2.0.
    See motet-sdk/LICENSE for the full text.
 
-2. motet (runtime package under motet/)
+2. The client packages @motet/client and @motet/react, and the sample app
+   that uses them
+   (motet/interfaces/frontend/packages/motet-client/,
+   motet/interfaces/frontend/packages/motet-react/ and
+   motet/interfaces/frontend/examples/app-on-motet/)
+   Licensed under the Apache License, Version 2.0.
+   See the LICENSE file in each folder for the full text.
+
+3. The documentation published at https://docs.motet.dev
+   (docs/developer_onboarding/, docs/images/ and docs/architecture/current/)
+   Licensed under the Creative Commons Attribution 4.0 International license
+   (CC BY 4.0): https://creativecommons.org/licenses/by/4.0/
+   Anyone may read, quote, index and adapt it with attribution to
+   Motet (Cantina Consulting, Inc.).
+
+4. Everything else in this repository
    Licensed under the Functional Source License, Version 1.1 (FSL-1.1-ALv2),
    or a commercial license. Converts to Apache 2.0 two years after each
-   version is made available. See motet/LICENSE for the full FSL terms.
+   version is made available. See LICENSE-FSL for the full FSL terms.
 
-Third-party and bundled component licenses are documented in NOTICES.
-Regenerate with: python scripts/generate_notices.py
+   This includes, among others:
+   - motet/ (the runtime and its own web apps, except the client packages
+     and the sample app above; see also motet/LICENSE)
+   - motet-device/ (the device runtime, motet-device; see motet-device/LICENSE)
+   - docker/, scripts/ and config/
+   - tests/
+
+5. hosting/ (the motet-host command, the deployer and the Firecracker host
+   agent, motet-firecracker)
+   Proprietary. Not licensed under the FSL, the Apache License or any other
+   public license, and not part of Motet's public releases: use only under a
+   written commercial agreement with Cantina Consulting, Inc. See
+   hosting/LICENSE.
+
+Third-party components keep their own licenses: the git submodules under
+external/ and the packages listed in NOTICES.
+Regenerate NOTICES with: python scripts/generate_notices.py
+
+For commercial licensing, see COMMERCIAL_LICENSE.md.

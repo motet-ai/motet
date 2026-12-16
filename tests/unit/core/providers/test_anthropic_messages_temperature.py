@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-29
 
 Description:
     Unit tests for the Anthropic adapter's temperature parameter gating.
@@ -14,12 +14,14 @@ Description:
     reject any request containing `temperature` with a 400
     ("`temperature` is deprecated for this model.") — even when thinking is
     disabled. The adapter must omit `temperature` from requests to those models
-    while continuing to send it for older models.
+    while continuing to send it for older models. The `anthropic` 1.x SDK has no
+    typed `temperature` argument, so it is sent in `extra_body`.
 
     Validates:
     - `_anthropic_model_supports_temperature` classification per model family
-    - `complete()` omits/includes `temperature` in `client.messages.create(**params)`
-    - `stream()` omits/includes `temperature` in `client.messages.stream(**params)`
+    - `complete()` omits/includes `extra_body.temperature` in `client.messages.create(**params)`
+    - `stream()` omits/includes `extra_body.temperature` in `client.messages.stream(**params)`
+    - thinking on never sends `temperature`
 
 Dependencies:
     - pytest
@@ -38,7 +40,7 @@ from __future__ import annotations
 
 import sys
 import types
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import pytest
 
@@ -52,9 +54,6 @@ class _FakeStream:
     def __exit__(self, *_exc: Any) -> None:
         return None
 
-    @property
-    def text_stream(self) -> List[str]:
-        return ["Hello"]
 
     def get_final_message(self) -> Dict[str, Any]:
         return {
@@ -166,6 +165,10 @@ def _run_stream(model_name: str, model_settings: Dict[str, Any]) -> Dict[str, An
         ("claude-sonnet-5", False),  # 5-series adaptive
         ("claude-fable-5", False),
         ("claude-mythos-1", False),
+        ("claude-fable-5-1", False),
+        ("claude-opus-5-5", False),
+        ("claude-sonnet-5-5", False),
+        ("claude-haiku-5-5", False),
     ],
 )
 def test_anthropic_model_supports_temperature(model_name: str, expected: bool) -> None:
@@ -184,17 +187,28 @@ def test_complete_omits_temperature_for_deprecated_model() -> None:
     """
     params = _run_complete("claude-opus-4-7", {"temperature": 0.2})
     assert "temperature" not in params
+    assert "extra_body" not in params
     assert params["model"] == "claude-opus-4-7"
 
 
 def test_complete_sends_temperature_for_supported_model() -> None:
     params = _run_complete("claude-3-5-sonnet-latest", {"temperature": 0.7})
-    assert params["temperature"] == 0.7
+    assert "temperature" not in params
+    assert params["extra_body"] == {"temperature": 0.7}
 
 
 def test_complete_sends_default_temperature_when_unset_for_supported_model() -> None:
     params = _run_complete("claude-3-5-sonnet-latest", {})
-    assert params["temperature"] == 0.2
+    assert params["extra_body"] == {"temperature": 0.2}
+
+
+@pytest.mark.parametrize("model_name", ["claude-haiku-4-5-20251001", "claude-opus-4-5-20251101"])
+def test_complete_omits_temperature_when_thinking_enabled(model_name: str) -> None:
+    """Thinking requires the API's default temperature; the adapter sends none."""
+    params = _run_complete(model_name, {"temperature": 0.7, "enable_thinking": True})
+    assert params["thinking"]["type"] == "enabled"
+    assert "temperature" not in params
+    assert "extra_body" not in params
 
 
 def test_stream_omits_temperature_for_deprecated_model() -> None:
@@ -206,10 +220,11 @@ def test_stream_omits_temperature_for_deprecated_model() -> None:
     """
     params = _run_stream("claude-opus-4-7", {"temperature": 0.2})
     assert "temperature" not in params
+    assert "extra_body" not in params
     assert params["model"] == "claude-opus-4-7"
 
 
 def test_stream_sends_temperature_for_supported_model() -> None:
     params = _run_stream("claude-3-5-sonnet-latest", {"temperature": 0.0})
     # temperature=0.0 is a valid setting and must not be treated as unset
-    assert params["temperature"] == 0.0
+    assert params["extra_body"] == {"temperature": 0.0}

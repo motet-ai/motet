@@ -5,24 +5,32 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-11-02
  *
  * Description:
  *     Processes streaming chat message metadata into Reasoning sidebar panels.
  *     When SSE frames include agent_id, reasoning/steps are
  *     accumulated per qualified agent id; otherwise a single __default__ bucket is used.
- *     Tool and workflow status lines update in place (executing → completed).
+ *     Tool and workflow status lines update in place (executing → completed),
+ *     a tool row reading its plain-word label when the start frame carries
+ *     one (the tool name otherwise), and so do activity rows (``activity`` frames: a model call running,
+ *     preparing a tool call, done or failed), under their loop round.
  *
  * Dependencies:
  *     - react: useState, useRef, useEffect
  *     - @ant-design/x: ThoughtChainItemType
  *
  * Notes:
+ *     - thinkingState (the header status) shows only while the reply is
+ *       streaming; a finished, failed, or stopped reply clears it.
  *     - Per-conversation accumulators: switching chats saves and restores
  *       the live Step N grouping instead of replaying a flat tool list
  *     - Panels come from this conversation's message streams only — leftover
  *       accumulators from another chat are not listed
  *     - After a switch, rebuild steps from toolSummaries or live toolExecutions
+ *     - A tool that printed output (``tool_output`` frames live, the stored
+ *       ``output`` after a reload) shows it in a small scrolling window under
+ *       its step line (``ToolOutputBox``), while it runs and after it finishes
  *     - Thinking stays in the chat bubble (parent) or spawn card (child);
  *       the parent rail never renders Think. An agent is listed when
  *       thinking starts, when it has tool or workflow steps, or when a
@@ -30,23 +38,37 @@
  *     - Final meta frame must merge into accumulators before building panels
  *     - Tool/workflow status upserts by identity so completed replaces executing
  *     - Sidebar steps are newest-first (live and restored)
+ *     - A tool call a workflow step runs has no line of its own; the step's
+ *       line stands for it
+ *     - A model call's line shows its model when you hover the word "model"
+ *       (``StepLine.hint``), live and after a reload
+ *     - Between sending and the reply's first frame the rail lists no
+ *       steps; it is never rebuilt from the previous turn's message then
  */
 import { useState, useRef, useEffect } from "react";
+import { Tooltip } from "antd";
 import { type ThoughtChainItemType } from "@ant-design/x";
 import {
   type ReasoningStepEvent,
   type WorkflowStepEvent,
   type AgentReasoningPanel,
   type AgentStreamSlice,
+  type StepLine,
   DEFAULT_STREAM_AGENT_KEY,
   resolveAgentDisplayName,
+  failureDetail,
+  formatActivityLine,
   formatExecutionStatusLine,
+  formatLabelledExecutionLine,
   stepsFromAgentStreamSlice,
   isConductorSidebarThought,
   knownCostUsd,
+  modelHint,
   positiveLoopStep,
-} from "@motet/ui-common";
-import { includeReasoningPanel, sliceHasThinking, sliceIsThinkingActive } from "./reasoningPanelInclude";
+  workflowStepKey,
+} from "@motet/client";
+import { ToolOutputBox } from "../components/ToolOutputBox";
+import { awaitingReply, includeReasoningPanel, sliceHasThinking, sliceIsThinkingActive } from "./reasoningPanelInclude";
 
 /**
  * Superset shape of the SDK's opaque message-info objects.
@@ -65,10 +87,11 @@ type MsgInfo = {
   };
 };
 
-type LineSlot = { stepNum: number; line: string };
+type LineSlot = { stepNum: number; line: StepLine };
 
 type PerAgentAccum = {
-  stepLines: Map<number, string[]>;
+  stepLines: Map<number, StepLine[]>;
+  /** Each step's line texts, so a repeated thought or status is listed once. */
   stepLineSets: Map<number, Set<string>>;
   currentStep: number | null;
   processedReasoningSteps: Set<string>;
@@ -86,44 +109,53 @@ function createEmptyAccum(): PerAgentAccum {
   };
 }
 
-function appendStepLine(accum: PerAgentAccum, stepNum: number, line: string): void {
-  const trimmed = (line || "").trim();
-  if (!trimmed) return;
+/** Add a line to a step unless the step already lists its text; the line added, or null. */
+function appendStepLine(accum: PerAgentAccum, stepNum: number, line: StepLine): StepLine | null {
+  const text = (line.text || "").trim();
+  if (!text) return null;
   const seen = accum.stepLineSets.get(stepNum);
-  if (seen?.has(trimmed)) return;
-  if (!seen) accum.stepLineSets.set(stepNum, new Set([trimmed]));
-  else seen.add(trimmed);
-  accum.stepLines.set(stepNum, [...(accum.stepLines.get(stepNum) || []), trimmed]);
+  if (seen?.has(text)) return null;
+  if (!seen) accum.stepLineSets.set(stepNum, new Set([text]));
+  else seen.add(text);
+  const entry: StepLine = { ...line, text };
+  accum.stepLines.set(stepNum, [...(accum.stepLines.get(stepNum) || []), entry]);
+  return entry;
 }
 
-function upsertStepLine(
-  accum: PerAgentAccum,
-  stepNum: number,
-  slotKey: string,
-  line: string
-): void {
-  const trimmed = (line || "").trim();
-  if (!trimmed) return;
+function sameStepLine(a: StepLine, b: StepLine): boolean {
+  return (
+    a.text === b.text &&
+    a.output === b.output &&
+    Boolean(a.outputClipped) === Boolean(b.outputClipped) &&
+    a.hint?.title === b.hint?.title
+  );
+}
+
+/** Put a tool's or workflow step's line in place of its earlier one (executing → completed, more output). */
+function upsertStepLine(accum: PerAgentAccum, stepNum: number, slotKey: string, line: StepLine): void {
+  const text = (line.text || "").trim();
+  if (!text) return;
+  const next: StepLine = { ...line, text };
   const existing = accum.lineBySlot.get(slotKey);
-  if (existing?.line === trimmed) return;
+  if (existing && sameStepLine(existing.line, next)) return;
   if (existing) {
     const lines = accum.stepLines.get(existing.stepNum) || [];
     const idx = lines.lastIndexOf(existing.line);
     if (idx >= 0) {
-      const next = [...lines];
-      next[idx] = trimmed;
-      accum.stepLines.set(existing.stepNum, next);
+      const copy = [...lines];
+      copy[idx] = next;
+      accum.stepLines.set(existing.stepNum, copy);
       const seen = accum.stepLineSets.get(existing.stepNum);
       if (seen) {
-        seen.delete(existing.line);
-        seen.add(trimmed);
+        seen.delete(existing.line.text);
+        seen.add(text);
       }
-      accum.lineBySlot.set(slotKey, { stepNum: existing.stepNum, line: trimmed });
+      accum.lineBySlot.set(slotKey, { stepNum: existing.stepNum, line: next });
       return;
     }
   }
-  appendStepLine(accum, stepNum, trimmed);
-  accum.lineBySlot.set(slotKey, { stepNum, line: trimmed });
+  const added = appendStepLine(accum, stepNum, next);
+  if (added) accum.lineBySlot.set(slotKey, { stepNum, line: added });
 }
 
 function applyStatusLine(
@@ -131,10 +163,23 @@ function applyStatusLine(
   slotKey: string,
   name: string,
   status: string,
-  opts: { durationMs?: number; error?: string; stepNum?: number } = {}
+  opts: {
+    durationMs?: number;
+    error?: string;
+    stepNum?: number;
+    output?: string;
+    outputClipped?: boolean;
+    label?: string;
+  } = {}
 ): void {
-  const line = formatExecutionStatusLine(name, status, opts);
-  if (line) upsertStepLine(accum, opts.stepNum ?? accum.currentStep ?? 1, slotKey, line);
+  // A tool's plain-word label reads like an activity row; without one the line names the tool.
+  const text = opts.label
+    ? formatLabelledExecutionLine(opts.label, status, opts)
+    : formatExecutionStatusLine(name, status, opts);
+  if (!text) return;
+  // A call that streamed output carries it to its own window under the line, running or finished.
+  const line: StepLine = opts.output ? { text, output: opts.output, outputClipped: opts.outputClipped } : { text };
+  upsertStepLine(accum, opts.stepNum ?? accum.currentStep ?? 1, slotKey, line);
 }
 
 /** Extract per-agent stream map from message meta. */
@@ -146,9 +191,25 @@ function streamsFromMeta(meta: Record<string, unknown> | undefined): Record<stri
   return { [DEFAULT_STREAM_AGENT_KEY]: {} };
 }
 
+/** A step line's text; its hint word (``model``) shows more on hover. */
+function StepLineText({ line }: { line: StepLine }): React.ReactElement {
+  const at = line.hint ? line.text.indexOf(line.hint.term) : -1;
+  if (!line.hint || at < 0) return <div style={{ whiteSpace: "pre-wrap" }}>{line.text}</div>;
+  const { term, title } = line.hint;
+  return (
+    <div style={{ whiteSpace: "pre-wrap" }}>
+      {line.text.slice(0, at)}
+      <Tooltip title={title}>
+        <span className="step-line-hint">{term}</span>
+      </Tooltip>
+      {line.text.slice(at + term.length)}
+    </div>
+  );
+}
+
 function thoughtChainItemsFromSteps(
   aid: string,
-  steps: Array<{ step: number; lines: string[] }>,
+  steps: Array<{ step: number; lines: StepLine[] }>,
   activeStep: number | null = null,
   thinkingActive = false
 ): ThoughtChainItemType[] {
@@ -158,7 +219,10 @@ function thoughtChainItemsFromSteps(
       key: `${aid}:step:${step}`,
       title: `Step ${step}:`,
       description: lines.map((line, idx) => (
-        <div key={`${aid}:${step}:${idx}`}>{line}</div>
+        <div key={`${aid}:${step}:${idx}`}>
+          <StepLineText line={line} />
+          {line.output ? <ToolOutputBox output={line.output} clipped={line.outputClipped} /> : null}
+        </div>
       )),
       // A live think must not flip the step to loading — ThoughtChain
       // replaces the description with a spinner when status is loading.
@@ -167,9 +231,9 @@ function thoughtChainItemsFromSteps(
 }
 
 /**
- * Merge one agent's latest slice into that agent's step-line accumulators (deduped).
- * Must run on every meta update including the final frame when status → success, or the
- * last reasoning_step / workflow lines never land in the sidebar.
+ * Merge one agent's slice into that agent's step-line accumulators (deduped). The slice
+ * keeps every reasoning step and each workflow step's latest frame, so replaying them on
+ * every meta update (the final one included) lands each line once, in place.
  */
 function applySliceToAccum(
   aid: string,
@@ -178,35 +242,50 @@ function applySliceToAccum(
 ): void {
   const accum = getOrCreateAccum(aid);
 
-  if (slice.reasoning_step) {
-    const rs = slice.reasoning_step as ReasoningStepEvent;
+  for (const rs of (slice.reasoningSteps || []) as ReasoningStepEvent[]) {
     const rsSig = JSON.stringify(rs);
     const rsKey = typeof rs?.step === "number" ? `reasoning:${rs.step}:${rsSig}` : `reasoning:auto:${rsSig}`;
-    if (!accum.processedReasoningSteps.has(rsKey)) {
-      accum.processedReasoningSteps.add(rsKey);
-      const stepNum = positiveLoopStep(rs?.step);
-      const resolvedStep = stepNum ?? (accum.currentStep ?? 0) + 1;
-      accum.currentStep = resolvedStep;
-      if (rs?.thought && !isConductorSidebarThought(rs.thought)) {
-        appendStepLine(accum, resolvedStep, rs.thought);
-      }
+    if (accum.processedReasoningSteps.has(rsKey)) continue;
+    accum.processedReasoningSteps.add(rsKey);
+    const stepNum = positiveLoopStep(rs?.step);
+    const resolvedStep = stepNum ?? (accum.currentStep ?? 0) + 1;
+    accum.currentStep = resolvedStep;
+    if (rs?.thought && !isConductorSidebarThought(rs.thought)) {
+      appendStepLine(accum, resolvedStep, { text: rs.thought });
     }
   }
 
-  if (slice.workflow_step) {
-    const ws = slice.workflow_step as WorkflowStepEvent;
-    const stepId = ws?.step_id || ws?.step_name || ws?.trace_id || "workflow";
+  for (const ws of (slice.workflowSteps || []) as WorkflowStepEvent[]) {
+    // A step's name is plain words, so it reads like a labelled row ("Open Bing (0.2s)").
     applyStatusLine(
       accum,
-      `workflow:${stepId}`,
-      ws?.step_name || ws?.command_type || "workflow_step",
+      `workflow:${workflowStepKey(ws)}`,
+      ws?.command_type || "workflow_step",
       (ws?.status || "").toLowerCase(),
-      { durationMs: ws?.duration_ms, error: ws?.error }
+      { label: ws?.step_name || undefined, durationMs: ws?.duration_ms, error: failureDetail(ws?.error, ws?.code) }
     );
+  }
+
+  if (Array.isArray(slice.activities)) {
+    // Steps with no tool card (a model call), each one line replaced as it runs and ends.
+    for (const row of slice.activities) {
+      const text = formatActivityLine(row.label, row.status, {
+        detail: row.detail,
+        durationMs: row.durationMs,
+        error: failureDetail(row.error, row.errorCode),
+      });
+      if (!text) continue;
+      upsertStepLine(accum, positiveLoopStep(row.step) ?? accum.currentStep ?? 1, `activity:${row.activityId}`, {
+        text,
+        ...modelHint(row.model),
+      });
+    }
   }
 
   if (slice.toolExecutions && Array.isArray(slice.toolExecutions)) {
     for (const toolExec of slice.toolExecutions) {
+      // A workflow step's own call: the step's line already says what ran.
+      if (toolExec?.workflowStepId) continue;
       const toolName = toolExec?.toolName || "unknown tool";
       applyStatusLine(
         accum,
@@ -215,15 +294,14 @@ function applySliceToAccum(
         toolExec?.status || "",
         {
           durationMs: toolExec?.durationMs,
-          error: toolExec?.error,
+          error: failureDetail(toolExec?.error, toolExec?.errorCode),
           stepNum: positiveLoopStep(toolExec?.step),
+          output: toolExec?.output,
+          outputClipped: toolExec?.outputClipped,
+          label: toolExec?.label,
         }
       );
     }
-  }
-
-  if (slice.step !== undefined) {
-    appendStepLine(accum, accum.currentStep ?? 1, `Step event: ${JSON.stringify(slice.step)}`);
   }
 }
 
@@ -253,14 +331,14 @@ function isStreamingStatus(status: unknown): boolean {
   return status === "updating" || status === "loading";
 }
 
-function stepsFromAccum(accum: PerAgentAccum): Array<{ step: number; lines: string[] }> {
+function stepsFromAccum(accum: PerAgentAccum): Array<{ step: number; lines: StepLine[] }> {
   return Array.from(accum.stepLines.entries()).map(([step, lines]) => ({ step, lines }));
 }
 
 function panelForAgent(
   aid: string,
   slice: AgentStreamSlice,
-  steps: Array<{ step: number; lines: string[] }>,
+  steps: Array<{ step: number; lines: StepLine[] }>,
   agents: Array<{ qualified_id: string; display_name?: string }>,
   liveActive: number | null = null,
   turnLive = false
@@ -370,6 +448,12 @@ export function useChatProcessing(
     const lastAssistantMeta = lastAssistant ? unwrapMsg(lastAssistant).msg.meta : undefined;
 
     if (!streamingAssistantInfo && !activeAssistantMsgIdRef.current) {
+      // Sent, but the reply has not arrived yet: the last assistant message
+      // is the previous turn's, so show no steps rather than redraw it.
+      if (awaitingReply(throttledMessages.map((m) => unwrapMsg(m).msg.role))) {
+        setReasoningPanels([]);
+        return;
+      }
       const hasLiveAccum = Array.from(byAgentAccumRef.current.values()).some(
         (accum) => accum.stepLines.size > 0
       );
@@ -420,10 +504,10 @@ export function useChatProcessing(
     const activeStatus = activeInfo ? (activeInfo.status || activeMsg?.status) : null;
     const meta = activeMsg?.meta;
 
-    if (meta?.thinkingState) {
-      setThinkingState(meta.thinkingState as string);
-    } else if (!isStreamingStatus(activeStatus)) {
+    if (!isStreamingStatus(activeStatus)) {
       setThinkingState(null);
+    } else if (meta?.thinkingState) {
+      setThinkingState(meta.thinkingState as string);
     }
 
     const streams = streamsFromMeta(meta);

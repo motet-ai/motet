@@ -5,13 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-12-08
 
 Description:
     Sticky Redis cancel control plane. Writes
     ``{tenant}:task:control:{scope_id}`` as source of truth (task id, root
-    command id, or workflow_run_id; unprefixed when tenant is not usable —
-    issue #228 slice B). Commands carry a small ``cancel_scopes`` list and
+    command id, or workflow_run_id; a tenant is required). Commands carry a small ``cancel_scopes`` list and
     honor with one variadic ``EXISTS``. Parked ``WorkerCommunicator`` waiters
     use per-waiter ``LPUSH``/``BLPOP`` wakes (cancel + command result) with
     Redis hash tags so both keys share a cluster slot — no pub/sub and no
@@ -48,14 +47,34 @@ Usage:
     # waited.outcome is "cancelled" | "completed" | "timeout"
 
 Notes:
+    - A schedule's fire puts ``schedule:<mark>`` among its command's cancel
+      scopes (``carry_schedule_fire``; the mark is the schedule's id and
+      the digest of what it runs, ``fire_mark``). Children inherit the
+      list, so ``fired_by_schedule`` answers for any command whether a
+      schedule started the work it belongs to (``fire_of`` for a
+      command's context), and ``fire_parts`` which schedule and which
+      target.
     - Empty / missing ``task_id`` → cancel checks are no-ops (active / False).
     - Sticky until TTL; do not clear on each honor (children must keep seeing it).
     - Wake is for latency; sticky EXISTS / result-done is authoritative after wake.
+    - A waiter that sees both a cancel and its command's result-done reports
+      completed. A command that gives up (``defer_own_scope_cancel``) has its
+      scope cancelled by the task layer only after its error outcome is
+      stored and signalled (``cancel_deferred_own_scope``), so its caller
+      reads the error and its subtree is still cancelled.
     - Honor points (pre-send / dispatch) treat Redis errors as cancelled (fail closed).
+      ``first_cancelled_scope`` only names the cancelled scope after that
+      decision; a Redis error there is logged at warning and names none.
     - The wait loop uses tri-state probes: unknown backs off, it does not mean "not cancelled".
     - Cancel fans out via waiter registry (BLPOP is 1:1; shared list would drop waiters).
+    - The ``task_cancelled`` stream event sets the task stream's TTL with its XADD.
     - Gather leftover waits are parallel unary BLPOPs, not one cross-slot BLPOP.
     - Authz for HTTP cancel lives at the API boundary (owning principal).
+    - A root's live row is registered when it starts (``status`` ``running``;
+      ``starting`` from the API that dispatched it without waiting) and, when
+      the root ends, leaves the live listing but keeps the row with the
+      final status for the task stream's hour (``unregister_live_task``), so
+      the owner can still read the task's stream and result.
     - Task keys are tenant-prefixed via ``tenant_keys`` helpers. Bind tenant
       for the command lifetime (``bind_task_key_tenant``) or pass ``tenant_id``.
     - Probe / registry / wake / live-index ops use the portal-aware client
@@ -66,22 +85,26 @@ Notes:
 
 from __future__ import annotations
 
-import os
 import time
 from contextvars import ContextVar, Token
-from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional, Sequence, Tuple
 
 import structlog
 
 from motet.core.checkpoints.redis_store import load_json_blob, store_json_blob
 from motet.core.distributed.tenant_keys import (
-    product_key,
+    normalize_tenant_id,
+    TASK_RESPONSE_STREAM_TTL_SECONDS,
     task_control_key,
     task_live_key,
     task_response_stream,
+    task_result_done_key,
+    task_wake_key,
     task_waiters_key,
     tasks_live_index_key,
 )
+from motet.core.utils.env import env_int
+from motet.core.utils.redis_decode import redis_text
 
 logger = structlog.get_logger(__name__)
 
@@ -90,23 +113,19 @@ _task_key_tenant: ContextVar[Optional[str]] = ContextVar(
     "motet_task_key_tenant", default=None
 )
 
-TASK_CONTROL_TTL_SECONDS = int(
-    os.getenv("MOTET_TASK_CONTROL_TTL_SECONDS", str(6 * 3600))
-)
-TASK_LIVE_TTL_SECONDS = int(
-    os.getenv("MOTET_TASK_LIVE_TTL_SECONDS", str(6 * 3600))
-)
-WAITER_TTL_SECONDS = int(os.getenv("MOTET_TASK_WAITER_TTL_SECONDS", "7200"))
-RESULT_DONE_TTL_SECONDS = int(os.getenv("MOTET_TASK_RESULT_DONE_TTL_SECONDS", "300"))
+TASK_CONTROL_TTL_SECONDS = env_int("MOTET_TASK_CONTROL_TTL_SECONDS", 6 * 3600)
+TASK_LIVE_TTL_SECONDS = env_int("MOTET_TASK_LIVE_TTL_SECONDS", 6 * 3600)
+WAITER_TTL_SECONDS = env_int("MOTET_TASK_WAITER_TTL_SECONDS", 7200)
+RESULT_DONE_TTL_SECONDS = env_int("MOTET_TASK_RESULT_DONE_TTL_SECONDS", 300)
 # BLPOP chunk: wake is still instant; this only bounds how often we re-check
 # stickies / result-done if a wake is missed.
-WAIT_BLPOP_CHUNK_SECONDS = int(os.getenv("MOTET_TASK_WAIT_BLPOP_SECONDS", "15"))
+WAIT_BLPOP_CHUNK_SECONDS = env_int("MOTET_TASK_WAIT_BLPOP_SECONDS", 15)
 WAIT_BLPOP_ERROR_BACKOFF_INITIAL_SECONDS = 0.05
 WAIT_BLPOP_ERROR_BACKOFF_MAX_SECONDS = 5.0
 
 TASK_CANCELLED_CODE = "task_cancelled"
 
-CommandWaitOutcome = Literal["cancelled", "completed", "timeout"]
+CommandWaitOutcome = Literal["cancelled", "completed", "timeout", "reclaimed"]
 TaskCancelProbe = Literal["cancelled", "active", "unknown"]
 ResultDoneProbe = Literal["done", "pending", "unknown"]
 
@@ -138,6 +157,68 @@ def append_cancel_scope(scopes: Optional[Sequence[str]], scope_id: Optional[str]
     if sid and sid not in out:
         out.append(sid)
     return out
+
+
+#: The scope a schedule's fire carries beside its ids: ``schedule:<mark>``, a mark being the schedule's id
+#: and, after a colon, the digest of what the schedule runs (``fire_mark``).
+SCHEDULE_FIRE_SCOPE_PREFIX = "schedule:"
+
+
+def fire_mark(schedule_id: Optional[str], target: Optional[str] = None) -> str:
+    """One fire's mark: ``<schedule_id>``, or ``<schedule_id>:<target>`` with the digest of the schedule's
+    target; "" for no schedule."""
+    sid, digest = (schedule_id or "").strip(), (target or "").strip()
+    if not sid:
+        return ""
+    return f"{sid}:{digest}" if digest else sid
+
+
+def fire_parts(mark: Optional[str]) -> Tuple[str, str]:
+    """A fire's mark as ``(schedule_id, target)``; the target is "" for a mark that names none."""
+    sid, _, digest = (mark or "").strip().partition(":")
+    return sid, digest
+
+
+def schedule_fire_scope(mark: Optional[str]) -> str:
+    """The cancel scope of a fire with this mark; "" for no mark."""
+    text = (mark or "").strip()
+    return f"{SCHEDULE_FIRE_SCOPE_PREFIX}{text}" if text else ""
+
+
+def fired_by_schedule(scopes: Optional[Sequence[str]]) -> Optional[str]:
+    """The mark of the schedule's fire these scopes belong to, or None for work no schedule fired.
+
+    A fire's command carries ``schedule:<mark>`` among its cancel scopes
+    (``carry_schedule_fire``) and every command it dispatches inherits the
+    list, so this answers for any command under a fire. ``fire_parts``
+    reads the schedule's id and its target's digest from the mark.
+    """
+    if not isinstance(scopes, (list, tuple)):
+        return None
+    for raw in scopes:
+        sid = raw.strip() if isinstance(raw, str) else ""
+        if sid.startswith(SCHEDULE_FIRE_SCOPE_PREFIX) and len(sid) > len(SCHEDULE_FIRE_SCOPE_PREFIX):
+            return sid[len(SCHEDULE_FIRE_SCOPE_PREFIX):]
+    return None
+
+
+def fire_of(motet: Any) -> Optional[str]:
+    """The mark of the schedule's fire a command's context belongs to (``fired_by_schedule`` over its cancel
+    scopes); None for work no schedule fired, and for no context."""
+    return fired_by_schedule(getattr(motet, "cancel_scopes", None))
+
+
+def carry_schedule_fire(context: Any, mark: Optional[str]) -> None:
+    """Put a fire's scope on a command's context, so its children inherit it; nothing for no mark.
+
+    Called where a fire's command is built and where a turn a fire
+    suspended is resumed as a new root. The command's own scope and its
+    other scopes are left as they are.
+    """
+    scope = schedule_fire_scope(mark)
+    if context is None or not scope:
+        return
+    context.cancel_scopes = append_cancel_scope(getattr(context, "cancel_scopes", None), scope)
 
 
 def apply_command_cancel_scopes(command: Any) -> None:
@@ -211,6 +292,35 @@ def cancel_own_scope_for_command(
     return True
 
 
+_OWN_SCOPE_CANCEL_AFTER_OUTCOME = "_own_scope_cancel_after_outcome"
+
+
+def defer_own_scope_cancel(
+    command: Any,
+    *,
+    reason: Optional[str] = None,
+    source: Optional[str] = None,
+) -> None:
+    """Record that ``command`` gave up; its scope is cancelled after its outcome.
+
+    The task layer calls ``cancel_deferred_own_scope`` once ``cmd:outcome`` is
+    stored and the waiter is signalled, so the waiter woken by this cancel
+    finds the command's error instead of reporting a cancellation.
+    """
+    setattr(command, _OWN_SCOPE_CANCEL_AFTER_OUTCOME, {"reason": reason, "source": source})
+
+
+def cancel_deferred_own_scope(command: Any) -> bool:
+    """Run the own-scope cancel ``defer_own_scope_cancel`` recorded, once."""
+    pending = getattr(command, _OWN_SCOPE_CANCEL_AFTER_OUTCOME, None)
+    if not isinstance(pending, dict):
+        return False
+    setattr(command, _OWN_SCOPE_CANCEL_AFTER_OUTCOME, None)
+    return cancel_own_scope_for_command(
+        command, reason=pending.get("reason"), source=pending.get("source")
+    )
+
+
 def _normalize_task_id(task_id: Optional[str]) -> str:
     return (task_id or "").strip()
 
@@ -221,7 +331,7 @@ def _normalize_waiter_id(waiter_id: Optional[str]) -> str:
 
 def bind_task_key_tenant(tenant_id: Optional[str]) -> Token:
     """Bind tenant for task-control / stream key helpers (command lifetime)."""
-    tid = (tenant_id or "").strip() or None
+    tid = normalize_tenant_id(tenant_id) or None
     return _task_key_tenant.set(tid)
 
 
@@ -230,14 +340,9 @@ def reset_task_key_tenant(token: Token) -> None:
     _task_key_tenant.reset(token)
 
 
-def current_task_key_tenant() -> Optional[str]:
-    """Tenant bound for this command, or None."""
-    return _task_key_tenant.get()
-
-
 def _resolve_tenant(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit is not None and str(explicit).strip():
-        return str(explicit).strip()
+    if explicit is not None and normalize_tenant_id(explicit):
+        return normalize_tenant_id(explicit)
     return _task_key_tenant.get()
 
 
@@ -249,46 +354,23 @@ def waiter_registry_key(task_id: str, tenant_id: Optional[str] = None) -> str:
     return task_waiters_key(_resolve_tenant(tenant_id), task_id)
 
 
-def cancel_wake_key(waiter_id: str) -> str:
-    """Per-waiter cancel wake list (hash-tagged with result key for cluster)."""
-    return f"{{{waiter_id}}}:wake:cancel"
+def cancel_wake_key(waiter_id: str, tenant_id: Optional[str] = None) -> str:
+    """Per-waiter cancel wake list, under the command's tenant (hash-tagged with the result keys)."""
+    return task_wake_key(_resolve_tenant(tenant_id), waiter_id, "cancel")
 
 
-def result_wake_key(waiter_id: str) -> str:
-    """Per-waiter result wake list (same hash tag as cancel wake)."""
-    return f"{{{waiter_id}}}:wake:result"
+def result_wake_key(waiter_id: str, tenant_id: Optional[str] = None) -> str:
+    """Per-waiter result wake list (same hash tag as the cancel wake)."""
+    return task_wake_key(_resolve_tenant(tenant_id), waiter_id, "result")
 
 
-def result_done_key(waiter_id: str) -> str:
+def result_done_key(waiter_id: str, tenant_id: Optional[str] = None) -> str:
     """Sticky result-done marker (survives BLPOP-before-wait race)."""
-    return f"{{{waiter_id}}}:result:done"
+    return task_result_done_key(_resolve_tenant(tenant_id), waiter_id)
 
 
 def live_meta_key(task_id: str, tenant_id: Optional[str] = None) -> str:
     return task_live_key(_resolve_tenant(tenant_id), task_id)
-
-
-def _live_locate_key(task_id: str) -> str:
-    return product_key(f"task:live:{task_id}")
-
-
-def _locator_tenant_for_live_task(task_id: str) -> Optional[str]:
-    try:
-        from motet.core.distributed.redis_manager import get_portal_redis_client
-
-        raw = get_portal_redis_client(_SERVICE).get(_live_locate_key(task_id))
-    except Exception:
-        return None
-    if isinstance(raw, (bytes, bytearray)):
-        text = raw.decode("utf-8")
-    elif isinstance(raw, str):
-        text = raw
-    else:
-        return None
-    text = text.strip()
-    if not text or text in ("None", "null"):
-        return None
-    return text
 
 
 def live_index_key(*, tenant_id: Optional[str], principal_id: Optional[str]) -> str:
@@ -322,10 +404,12 @@ def probe_scopes_cancelled(
     ids = normalize_cancel_scopes(scopes)
     if not ids:
         return "active"
+    # Outside the try: a missing tenant is the caller's bug, not an unknown
+    # Redis state that fails closed as "cancelled".
+    keys = [control_key(sid, tenant_id=tenant_id) for sid in ids]
     try:
         from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        keys = [control_key(sid, tenant_id=tenant_id) for sid in ids]
         if get_portal_redis_client(_SERVICE).exists(*keys):
             return "cancelled"
         return "active"
@@ -373,29 +457,34 @@ def first_cancelled_scope(
     scopes: Optional[Sequence[str]],
     tenant_id: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the first scope whose control key exists, or None."""
+    """Name the first scope whose control key exists, or None.
+
+    Callers decide *whether* work is cancelled with ``is_cancelled`` /
+    ``probe_scopes_cancelled`` (which fail closed on a Valkey error) and use
+    this only to name the scope (a ``wfrun-`` scope picks the workflow
+    cancel code). A Valkey error here is logged at warning and answers None
+    ("cancelled, scope unknown"); it never undoes the cancel decision.
+    """
     ids = normalize_cancel_scopes(scopes)
     if not ids:
         return None
+    keys = {sid: control_key(sid, tenant_id=tenant_id) for sid in ids}
     try:
         from motet.core.distributed.redis_manager import get_portal_redis_client
 
         client = get_portal_redis_client(_SERVICE)
         for sid in ids:
-            if client.exists(control_key(sid, tenant_id=tenant_id)):
+            if client.exists(keys[sid]):
                 return sid
     except Exception as e:
-        logger.debug(
+        logger.warning(
             "task_control_first_cancelled_scope_failed",
+            scopes=ids,
+            tenant_id=tenant_id,
             error=str(e),
+            error_type=type(e).__name__,
         )
     return None
-
-
-def _decode_member(raw: Any) -> str:
-    if isinstance(raw, (bytes, bytearray)):
-        return raw.decode("utf-8")
-    return str(raw)
 
 
 def register_command_waiter(
@@ -418,8 +507,8 @@ def register_command_waiter(
             reg = waiter_registry_key(sid, tenant_id=tenant_id)
             pipe.sadd(reg, wid)
             pipe.expire(reg, WAITER_TTL_SECONDS)
-        pipe.expire(cancel_wake_key(wid), WAITER_TTL_SECONDS)
-        pipe.expire(result_wake_key(wid), WAITER_TTL_SECONDS)
+        pipe.expire(cancel_wake_key(wid, tenant_id), WAITER_TTL_SECONDS)
+        pipe.expire(result_wake_key(wid, tenant_id), WAITER_TTL_SECONDS)
         pipe.execute()
     except Exception as e:
         logger.warning(
@@ -451,7 +540,7 @@ def unregister_command_waiter(
         for sid in ids:
             pipe.srem(waiter_registry_key(sid, tenant_id=tenant_id), wid)
         pipe.delete(
-            cancel_wake_key(wid), result_wake_key(wid), result_done_key(wid)
+            cancel_wake_key(wid, tenant_id), result_wake_key(wid, tenant_id), result_done_key(wid, tenant_id)
         )
         pipe.execute()
     except Exception as e:
@@ -463,7 +552,7 @@ def unregister_command_waiter(
         )
 
 
-def probe_command_result_done(waiter_id: Optional[str]) -> ResultDoneProbe:
+def probe_command_result_done(waiter_id: Optional[str], tenant_id: Optional[str] = None) -> ResultDoneProbe:
     """Tri-state result-done check. Redis errors → ``unknown``, not pending."""
     wid = _normalize_waiter_id(waiter_id)
     if not wid:
@@ -471,7 +560,7 @@ def probe_command_result_done(waiter_id: Optional[str]) -> ResultDoneProbe:
     try:
         from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        if get_portal_redis_client(_SERVICE).exists(result_done_key(wid)):
+        if get_portal_redis_client(_SERVICE).exists(result_done_key(wid, tenant_id)):
             return "done"
         return "pending"
     except Exception as e:
@@ -483,22 +572,20 @@ def probe_command_result_done(waiter_id: Optional[str]) -> ResultDoneProbe:
         return "unknown"
 
 
-def is_command_result_done(waiter_id: Optional[str]) -> bool:
-    """True only when the result-done key is positively present."""
-    return probe_command_result_done(waiter_id) == "done"
+def signal_command_result(waiter_id: Optional[str], tenant_id: Optional[str] = None) -> None:
+    """Mark result done + LPUSH result wake (call after Motet ``cmd:outcome`` is stored).
 
-
-def signal_command_result(waiter_id: Optional[str]) -> None:
-    """Mark result done + LPUSH result wake (call after Motet ``cmd:outcome`` is stored)."""
+    The keys are the command's tenant's: ``tenant_id``, or the tenant bound for the task.
+    """
     wid = _normalize_waiter_id(waiter_id)
     if not wid:
         return
     try:
         from motet.core.distributed.redis_manager import get_portal_redis_client
 
-        wake = result_wake_key(wid)
+        wake = result_wake_key(wid, tenant_id)
         pipe = get_portal_redis_client(_SERVICE).pipeline()
-        pipe.set(result_done_key(wid), "1", ex=RESULT_DONE_TTL_SECONDS)
+        pipe.set(result_done_key(wid, tenant_id), "1", ex=RESULT_DONE_TTL_SECONDS)
         pipe.lpush(wake, "result")
         pipe.expire(wake, min(300, WAITER_TTL_SECONDS))
         pipe.execute()
@@ -532,11 +619,11 @@ def _wake_registered_cancel_waiters(
 
     woken = 0
     for raw in members:
-        wid = _decode_member(raw)
+        wid = redis_text(raw)
         if not wid:
             continue
         try:
-            key = cancel_wake_key(wid)
+            key = cancel_wake_key(wid, tenant_id)
             pipe = client.pipeline()
             pipe.lpush(key, "cancel")
             pipe.expire(key, min(300, WAITER_TTL_SECONDS))
@@ -561,7 +648,11 @@ def _emit_task_cancelled_stream(
     source: Optional[str],
     tenant_id: Optional[str] = None,
 ) -> None:
-    """Best-effort ``task_cancelled`` event on the unified task stream."""
+    """Best-effort ``task_cancelled`` event on the unified task stream.
+
+    The XADD and its EXPIRE go together: a cancel after the stream expired
+    recreates it, and that stream must expire too.
+    """
     try:
         from motet.core.distributed.redis_manager import get_portal_redis_client
 
@@ -574,7 +665,10 @@ def _emit_task_cancelled_stream(
             "source": source or "",
             "ts": str(time.time()),
         }
-        get_portal_redis_client(_SERVICE).xadd(stream_key, fields, maxlen=10000)
+        pipe = get_portal_redis_client(_SERVICE).pipeline()
+        pipe.xadd(stream_key, fields, maxlen=10000)
+        pipe.expire(stream_key, TASK_RESPONSE_STREAM_TTL_SECONDS)
+        pipe.execute()
     except Exception as e:
         logger.debug(
             "task_control_stream_event_failed",
@@ -605,15 +699,15 @@ def request_scope_cancel(
         raise ValueError("scope_id is required for request_scope_cancel")
 
     tenant = _resolve_tenant(tenant_id)
+    if not tenant:
+        raise ValueError(f"cancel of {sid!r} needs a tenant")
     meta = get_live_task(sid, tenant_id=tenant)
-    if not tenant and meta:
-        tenant = str(meta.get("tenant_id") or "").strip() or None
     is_live_task = bool(meta)
     existing = peek_task_control(sid, tenant_id=tenant)
     if existing and str(existing.get("action") or "") == "cancel":
         woken = _wake_registered_cancel_waiters(sid, tenant_id=tenant)
         _bridge_task_cancel_to_workflows(
-            sid, reason=reason, principal_id=principal_id, source=source
+            sid, tenant_id=tenant, reason=reason, principal_id=principal_id, source=source
         )
         logger.info(
             "scope_cancel_rewake",
@@ -648,7 +742,7 @@ def request_scope_cancel(
             tenant_id=tenant,
         )
     _bridge_task_cancel_to_workflows(
-        sid, reason=reason, principal_id=principal_id, source=source
+        sid, tenant_id=tenant, reason=reason, principal_id=principal_id, source=source
     )
     logger.info(
         "scope_cancel_requested",
@@ -686,6 +780,7 @@ def request_task_cancel(
 def _bridge_task_cancel_to_workflows(
     task_id: str,
     *,
+    tenant_id: str,
     reason: Optional[str],
     principal_id: Optional[str],
     source: Optional[str],
@@ -697,7 +792,7 @@ def _bridge_task_cancel_to_workflows(
             request_workflow_run_control,
         )
 
-        runs = list_workflow_runs_for_task(task_id)
+        runs = list_workflow_runs_for_task(task_id, tenant_id)
     except Exception as e:
         logger.warning(
             "task_cancel_workflow_bridge_list_failed",
@@ -715,7 +810,7 @@ def _bridge_task_cancel_to_workflows(
         try:
             request_workflow_run_control(
                 tenant_id=ref.get("tenant_id") or None,
-                motet_id=ref.get("motet_id") or "default",
+                project_id=ref.get("project_id") or "default",
                 workflow_run_id=run_id,
                 action="cancel",
                 principal_id=principal_id,
@@ -766,9 +861,9 @@ def _blpop_timeout_seconds(
     return max(1, int(cap))
 
 
-def _wait_is_cancelled(scopes: Sequence[str]) -> Optional[bool]:
+def _wait_is_cancelled(scopes: Sequence[str], tenant_id: Optional[str] = None) -> Optional[bool]:
     """True = cancelled, False = not cancelled, None = probe failed (unknown)."""
-    probe = probe_scopes_cancelled(scopes)
+    probe = probe_scopes_cancelled(scopes, tenant_id=tenant_id)
     if probe == "cancelled":
         return True
     if probe == "unknown":
@@ -782,15 +877,24 @@ def wait_for_command_outcome(
     *,
     timeout_seconds: float,
     cancel_scopes: Optional[Sequence[str]] = None,
-    workflow_run_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    watch: Optional[Callable[[], Optional[str]]] = None,
+    watch_every_seconds: float = 3.0,
+    still_running: Optional[Callable[[], bool]] = None,
 ) -> CommandWaitResult:
     """Block on BLPOP cancel/result wakes until outcome or timeout.
 
+    ``still_running`` is asked when ``timeout_seconds`` runs out: while it
+    answers true the wait goes on for another ``timeout_seconds`` (a turn
+    that suspends between steps outlasts its own limit, and its caller's
+    wait follows it). One that raises is logged and read as false.
+
+    ``watch`` runs every ``watch_every_seconds`` between wakes; when it
+    returns ``"reclaimed"`` (the caller pulled its undelivered command back
+    from a worker that left routing) the wait ends with that outcome.
+
     Registers the waiter under every ``cancel_scopes`` id (and ``task_id``)
-    so any of those scopes can wake it. ``workflow_run_id`` is still accepted
-    and folded into scopes for older call sites.
+    so any of those scopes can wake it.
 
     Redis errors are tri-state: unknown backs off instead of reading as
     "not cancelled" / "not done". The parent then loads the envelope from
@@ -799,30 +903,37 @@ def wait_for_command_outcome(
 
     When cancelled, ``cancelled_scope`` is the first sticky scope so callers
     do not re-probe Redis to choose ``task_cancelled`` vs ``workflow_cancelled``.
+    A cancel seen after the command's result-done is set reports completed.
     """
-    del motet_id  # honor path is scope EXISTS; kept for call-site compat
     tid = _normalize_task_id(task_id)
     wid = _normalize_waiter_id(waiter_id)
     if not wid:
         return CommandWaitResult("timeout")
-    tenant_token = bind_task_key_tenant(tenant_id) if (tenant_id or "").strip() else None
+    tenant_token = bind_task_key_tenant(tenant_id) if normalize_tenant_id(tenant_id) else None
+    tenant = _resolve_tenant(tenant_id)
 
     scopes = append_cancel_scope(cancel_scopes, tid)
-    scopes = append_cancel_scope(scopes, workflow_run_id)
     chunk = max(1, WAIT_BLPOP_CHUNK_SECONDS)
+    if watch is not None:
+        chunk = max(1, min(chunk, int(watch_every_seconds) or 1))
+    next_watch = time.time() + max(0.0, watch_every_seconds)
     backoff = WAIT_BLPOP_ERROR_BACKOFF_INITIAL_SECONDS
 
-    cancel_key = cancel_wake_key(wid)
-    result_key = result_wake_key(wid)
+    cancel_key = cancel_wake_key(wid, tenant)
+    result_key = result_wake_key(wid, tenant)
     deadline = time.time() + max(0.0, float(timeout_seconds))
 
-    register_command_waiter(tid or None, wid, scopes=scopes)
+    register_command_waiter(tid or None, wid, scopes=scopes, tenant_id=tenant)
 
     def _cancel_state() -> Optional[bool]:
-        return _wait_is_cancelled(scopes)
+        return _wait_is_cancelled(scopes, tenant_id=tenant)
 
     def _cancelled() -> CommandWaitResult:
-        return CommandWaitResult("cancelled", first_cancelled_scope(scopes))
+        # A stored outcome wins over a cancel: a command that gives up stores
+        # its error and signals before it cancels its own scope.
+        if probe_command_result_done(wid, tenant) == "done":
+            return _completed()
+        return CommandWaitResult("cancelled", first_cancelled_scope(scopes, tenant_id=tenant))
 
     def _completed() -> CommandWaitResult:
         return CommandWaitResult("completed")
@@ -830,25 +941,48 @@ def wait_for_command_outcome(
     def _timeout() -> CommandWaitResult:
         return CommandWaitResult("timeout")
 
+    def _goes_on() -> bool:
+        if still_running is None:
+            return False
+        try:
+            return bool(still_running())
+        except Exception as e:
+            logger.warning("task_control_wait_still_running_failed", task_id=tid, waiter_id=wid, error=str(e),
+                           error_type=type(e).__name__)
+            return False
+
     try:
         cancel_state = _cancel_state()
         if cancel_state is True:
             return _cancelled()
-        result_probe = probe_command_result_done(wid)
+        result_probe = probe_command_result_done(wid, tenant)
         if result_probe == "done":
             return _completed()
 
-        while time.time() < deadline:
+        while True:
             cancel_state = _cancel_state()
             if cancel_state is True:
                 return _cancelled()
-            result_probe = probe_command_result_done(wid)
+            result_probe = probe_command_result_done(wid, tenant)
             if result_probe == "done":
                 return _completed()
 
             remaining = deadline - time.time()
             if remaining <= 0:
-                break
+                if not _goes_on():
+                    break
+                deadline = time.time() + max(1.0, float(timeout_seconds))
+                # The waiter's keys expire on their own clock: a wait that goes on registers again.
+                register_command_waiter(tid or None, wid, scopes=scopes, tenant_id=tenant)
+                continue
+
+            if watch is not None and time.time() >= next_watch:
+                next_watch = time.time() + max(0.0, watch_every_seconds)
+                try:
+                    if watch() == "reclaimed":
+                        return CommandWaitResult("reclaimed")
+                except Exception as e:  # a watch is advisory: the wait goes on
+                    logger.warning("task_control_wait_watch_failed", waiter_id=wid, error=str(e))
 
             if cancel_state is None or result_probe == "unknown":
                 logger.warning(
@@ -890,29 +1024,29 @@ def wait_for_command_outcome(
                 continue
 
             key_raw, _value = item
-            key = _decode_member(key_raw)
-            if key == cancel_key or key.endswith(":wake:cancel"):
+            key = redis_text(key_raw)
+            if key == cancel_key:
                 woken_cancel = _cancel_state()
                 if woken_cancel is True:
                     return _cancelled()
                 # Spurious cancel wake without sticky — keep waiting.
                 continue
-            if key == result_key or key.endswith(":wake:result"):
+            if key == result_key:
                 return _completed()
             woken_cancel = _cancel_state()
             if woken_cancel is True:
                 return _cancelled()
-            if probe_command_result_done(wid) == "done":
+            if probe_command_result_done(wid, tenant) == "done":
                 return _completed()
 
         cancel_state = _cancel_state()
         if cancel_state is True:
             return _cancelled()
-        if probe_command_result_done(wid) == "done":
+        if probe_command_result_done(wid, tenant) == "done":
             return _completed()
         return _timeout()
     finally:
-        unregister_command_waiter(tid or None, wid, scopes=scopes)
+        unregister_command_waiter(tid or None, wid, scopes=scopes, tenant_id=tenant)
         if tenant_token is not None:
             reset_task_key_tenant(tenant_token)
 
@@ -968,9 +1102,9 @@ def wait_for_command_outcomes(
     *,
     timeout_seconds: float,
     cancel_scopes: Optional[Sequence[str]] = None,
-    workflow_run_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    watches: Optional[Dict[str, Callable[[], Optional[str]]]] = None,
+    watch_every_seconds: float = 3.0,
 ) -> Dict[str, CommandWaitResult]:
     """Wait for many child result wakes (gather/map fan-in, issue #242).
 
@@ -995,15 +1129,22 @@ def wait_for_command_outcomes(
     if not ordered:
         return results
 
+    tenant = _resolve_tenant(tenant_id)
     scopes = append_cancel_scope(cancel_scopes, _normalize_task_id(task_id))
-    scopes = append_cancel_scope(scopes, workflow_run_id)
-    if _wait_is_cancelled(scopes) is True:
-        cancelled = CommandWaitResult("cancelled", first_cancelled_scope(scopes))
-        return {wid: cancelled for wid in ordered}
+    if _wait_is_cancelled(scopes, tenant_id=tenant) is True:
+        cancelled = CommandWaitResult("cancelled", first_cancelled_scope(scopes, tenant_id=tenant))
+        return {
+            wid: (
+                CommandWaitResult("completed")
+                if probe_command_result_done(wid, tenant) == "done"
+                else cancelled
+            )
+            for wid in ordered
+        }
 
     still_waiting: List[str] = []
     for wid in ordered:
-        if probe_command_result_done(wid) == "done":
+        if probe_command_result_done(wid, tenant) == "done":
             results[wid] = CommandWaitResult("completed")
         else:
             still_waiting.append(wid)
@@ -1017,9 +1158,9 @@ def wait_for_command_outcomes(
             wid,
             timeout_seconds=remaining,
             cancel_scopes=cancel_scopes,
-            workflow_run_id=workflow_run_id,
-            tenant_id=tenant_id,
-            motet_id=motet_id,
+            tenant_id=tenant,
+            watch=(watches or {}).get(wid),
+            watch_every_seconds=watch_every_seconds,
         )
 
     if len(still_waiting) == 1:
@@ -1069,12 +1210,18 @@ def register_live_task(
     *,
     tenant_id: Optional[str] = None,
     principal_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     command_type: Optional[str] = None,
     root_command_id: Optional[str] = None,
+    status: str = "running",
 ) -> None:
-    """Register or refresh a live task index entry (best-effort)."""
+    """Register or refresh a live task index entry (best-effort).
+
+    ``status`` is ``running`` from the worker that took the root;
+    ``starting`` from the API that dispatched it without waiting, so the
+    row names its owner before any worker has it.
+    """
     tid = _normalize_task_id(task_id)
     if not tid:
         return
@@ -1083,11 +1230,11 @@ def register_live_task(
             "task_id": tid,
             "tenant_id": tenant_id or "",
             "principal_id": principal_id or "",
-            "motet_id": motet_id or "",
+            "project_id": project_id or "",
             "conversation_id": conversation_id or "",
             "command_type": command_type or "",
             "root_command_id": root_command_id or "",
-            "status": "running",
+            "status": status,
             "started_at": time.time(),
             "updated_at": time.time(),
         }
@@ -1104,8 +1251,6 @@ def register_live_task(
         pipe = get_portal_redis_client(_SERVICE).pipeline()
         pipe.sadd(idx, tid)
         pipe.expire(idx, TASK_LIVE_TTL_SECONDS)
-        if tenant_id:
-            pipe.set(_live_locate_key(tid), tenant_id, ex=TASK_LIVE_TTL_SECONDS)
         pipe.execute()
     except Exception as e:
         logger.warning(
@@ -1149,8 +1294,17 @@ def unregister_live_task(
     *,
     tenant_id: Optional[str] = None,
     principal_id: Optional[str] = None,
+    status: str = "ended",
 ) -> None:
-    """Remove a task from the live index (best-effort)."""
+    """The task ended: take it out of the live listing and keep its row, with ``status``, as long as its stream (best-effort).
+
+    The row (owner, project, root command) is what lets the owner read the
+    task's stream and result after the worker has finished, so it lives
+    the stream's hour (``TASK_RESPONSE_STREAM_TTL_SECONDS``) rather than
+    going at once; ``list_live_tasks`` reads the index set, which it leaves.
+    """
+    from motet.core.distributed.tenant_keys import TASK_RESPONSE_STREAM_TTL_SECONDS
+
     tid = _normalize_task_id(task_id)
     if not tid:
         return
@@ -1161,12 +1315,14 @@ def unregister_live_task(
         tenant = tenant_id or (meta or {}).get("tenant_id")
         principal = principal_id or (meta or {}).get("principal_id")
 
-        pipe = get_portal_redis_client(_SERVICE).pipeline()
-        pipe.delete(live_meta_key(tid, tenant_id=tenant))
-        pipe.delete(_live_locate_key(tid))
-        if tenant is not None or principal is not None:
-            pipe.srem(live_index_key(tenant_id=tenant, principal_id=principal), tid)
-        pipe.execute()
+        if meta:
+            store_json_blob(
+                _SERVICE, live_meta_key(tid, tenant_id=tenant),
+                {**meta, "status": status, "ended_at": time.time(), "updated_at": time.time()},
+                TASK_RESPONSE_STREAM_TTL_SECONDS, error_label="task_live",
+            )
+        if tenant:
+            get_portal_redis_client(_SERVICE).srem(live_index_key(tenant_id=tenant, principal_id=principal), tid)
     except Exception as e:
         logger.warning(
             "task_live_unregister_failed",
@@ -1183,7 +1339,9 @@ def get_live_task(
     tid = _normalize_task_id(task_id)
     if not tid:
         return None
-    tenant = _resolve_tenant(tenant_id) or _locator_tenant_for_live_task(tid)
+    tenant = _resolve_tenant(tenant_id)
+    if not tenant:
+        return None  # a live record is under its tenant; without one there is none to read
     return load_json_blob(
         _SERVICE, live_meta_key(tid, tenant_id=tenant), error_label="task_live"
     )
@@ -1224,7 +1382,7 @@ def list_live_tasks(
     conv_filter = (conversation_id or "").strip()
     stale: List[str] = []
     for raw in members:
-        tid = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        tid = redis_text(raw)
         meta = get_live_task(tid, tenant_id=tenant_id)
         if not meta:
             stale.append(tid)
@@ -1267,6 +1425,6 @@ def live_task_owned_by(
         return False
     if owner:
         return owner == caller
-    meta_tenant = str(meta.get("tenant_id") or "").strip()
-    caller_tenant = (tenant_id or "").strip()
+    meta_tenant = normalize_tenant_id(meta.get("tenant_id"))
+    caller_tenant = normalize_tenant_id(tenant_id)
     return bool(meta_tenant and caller_tenant and meta_tenant == caller_tenant)

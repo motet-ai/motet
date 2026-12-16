@@ -8,20 +8,22 @@ in a realistic environment with Redis and proper error handling.
 import pytest
 import asyncio
 import os
-import json
 from datetime import datetime, timedelta
-from typing import Dict, Any
 
 from motet.core.security.vault_service import (
     DistributedVaultService,
     CredentialType,
     CredentialScope,
-    CredentialSecurityLevel,
     CredentialAccessRequest
 )
 from motet.core.security.vault_client import VaultClient
-from motet.core.security.vault_mcp_integration import VaultMCPIntegration
 from motet.core.commands.base import CommandContext
+
+
+@pytest.fixture
+def hears_vault_changes(monkeypatch):
+    """This test process as one that hears every vault change event, so its vault client keeps reads."""
+    monkeypatch.setattr("motet.core.security.vault_cache_observer.hears_vault_changes", lambda tenant_id: True)
 
 
 @pytest.mark.integration
@@ -42,7 +44,6 @@ class TestVaultIntegration:
                 credential_data={"smoke": True},
                 credential_type=CredentialType.CUSTOM,
                 scope=CredentialScope.PRINCIPAL,
-                security_level=CredentialSecurityLevel.CONFIDENTIAL,
                 principal_id="_smoke",
             )
             service.delete_credential("_vault_smoke_test", "_smoke")
@@ -73,7 +74,7 @@ class TestVaultIntegration:
             task_id="test_task",
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             conversation_id="test_conversation"
         )
     
@@ -85,10 +86,9 @@ class TestVaultIntegration:
             credential_data=test_credential_data,
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             description="Integration test credential"
         )
         assert success is True
@@ -97,7 +97,7 @@ class TestVaultIntegration:
         request = CredentialAccessRequest(
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             credential_key="test_integration_credential"
         )
         
@@ -110,7 +110,7 @@ class TestVaultIntegration:
         credentials = vault_service.list_credentials(
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet"
+            project_id="test_motet"
         )
         assert len(credentials) >= 1
         assert any(c.credential_id == "test_integration_credential" for c in credentials)
@@ -127,7 +127,8 @@ class TestVaultIntegration:
         assert "not found" in response.error_message.lower()
     
     @pytest.mark.asyncio
-    async def test_vault_client_integration(self, vault_service, test_credential_data, test_context):
+    async def test_vault_client_integration(self, vault_service, test_credential_data, test_context,
+                                            hears_vault_changes):
         """Test vault client integration."""
         # First store a credential using the vault service
         success = vault_service.store_credential(
@@ -135,10 +136,9 @@ class TestVaultIntegration:
             credential_data=test_credential_data,
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet"
+            project_id="test_motet"
         )
         assert success is True
         
@@ -169,48 +169,6 @@ class TestVaultIntegration:
         vault_service.delete_credential("test_client_credential", "test_principal")
     
     @pytest.mark.asyncio
-    async def test_mcp_integration(self, vault_service, test_context):
-        """Test MCP integration."""
-        # Store MCP credential
-        mcp_credential_data = {
-            "access_token": "test-mcp-access-token-67890",
-            "refresh_token": "test-mcp-refresh-token-67890",
-            "token_type": "Bearer"
-        }
-        
-        success = vault_service.store_credential(
-            credential_id="google_workspace_oauth_tokens",
-            credential_data=mcp_credential_data,
-            credential_type=CredentialType.OAUTH_TOKEN,
-            scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
-            principal_id="test_principal",
-            tenant_id="test_tenant",
-            motet_id="test_motet"
-        )
-        assert success is True
-        
-        # Create MCP integration
-        mcp_integration = VaultMCPIntegration()
-        
-        # Get environment variables for Google Workspace
-        env_vars = mcp_integration.get_mcp_environment_variables(
-            "google_workspace", test_context
-        )
-        if "GOOGLE_ACCESS_TOKEN" not in env_vars:
-            pytest.skip(
-                "MCP vault chain did not surface GOOGLE_ACCESS_TOKEN (credential resolution / mapping)"
-            )
-
-        assert "GOOGLE_ACCESS_TOKEN" in env_vars
-        assert "GOOGLE_REFRESH_TOKEN" in env_vars
-        assert env_vars["GOOGLE_ACCESS_TOKEN"] == "test-mcp-access-token-67890"
-        assert env_vars["GOOGLE_REFRESH_TOKEN"] == "test-mcp-refresh-token-67890"
-        
-        # Cleanup
-        vault_service.delete_credential("google_workspace_oauth_tokens", "test_principal")
-    
-    @pytest.mark.asyncio
     async def test_encryption_integration(self, vault_service):
         """Test encryption integration with real data."""
         # Test with various data types
@@ -232,7 +190,6 @@ class TestVaultIntegration:
                 credential_data=test_data,
                 credential_type=CredentialType.CUSTOM,
                 scope=CredentialScope.PRINCIPAL,
-                security_level=CredentialSecurityLevel.CONFIDENTIAL,
                 principal_id="test_principal"
             )
             assert success is True
@@ -259,7 +216,6 @@ class TestVaultIntegration:
             credential_data={"api_key": "placeholder-principal-key"},
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
             principal_id="principal_1"
         )
         assert success is True
@@ -270,7 +226,6 @@ class TestVaultIntegration:
             credential_data={"api_key": "tenant-key-456"},
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.TENANT,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
             principal_id="principal_1",
             tenant_id="tenant_1"
         )
@@ -318,7 +273,6 @@ class TestVaultIntegration:
             credential_data={"api_key": "expiring-key-789"},
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
             principal_id="test_principal",
             expires_at=expires_at
         )
@@ -335,10 +289,12 @@ class TestVaultIntegration:
         # Wait for expiration
         await asyncio.sleep(2)
         
-        # Try to retrieve after expiration (should fail)
+        # Try to retrieve after expiration (should fail): the record serves
+        # live rows only, and a Valkey copy left past its expiry answers "expired".
         response = vault_service.retrieve_credential(request)
         assert response.success is False
-        assert "expired" in response.error_message.lower()
+        message = response.error_message.lower()
+        assert "expired" in message or "not found" in message
         
         # Cleanup
         vault_service.delete_credential("test_expiring_credential", "test_principal")
@@ -363,7 +319,6 @@ class TestVaultPerformance:
                 credential_data={"smoke": True},
                 credential_type=CredentialType.CUSTOM,
                 scope=CredentialScope.PRINCIPAL,
-                security_level=CredentialSecurityLevel.CONFIDENTIAL,
                 principal_id="_smoke",
             )
             service.delete_credential("_vault_perf_smoke", "_smoke")
@@ -389,7 +344,6 @@ class TestVaultPerformance:
                 credential_data={"api_key": f"key-{i}"},
                 credential_type=CredentialType.API_KEY,
                 scope=CredentialScope.PRINCIPAL,
-                security_level=CredentialSecurityLevel.CONFIDENTIAL,
                 principal_id="test_principal"
             )
         
@@ -415,7 +369,7 @@ class TestVaultPerformance:
             assert result.credential_data["api_key"] == f"key-{i}"
     
     @pytest.mark.asyncio
-    async def test_caching_performance(self, vault_service):
+    async def test_caching_performance(self, vault_service, hears_vault_changes):
         """Test caching performance."""
         # Store a credential
         success = vault_service.store_credential(
@@ -423,8 +377,8 @@ class TestVaultPerformance:
             credential_data={"api_key": "cached-key-123"},
             credential_type=CredentialType.API_KEY,
             scope=CredentialScope.PRINCIPAL,
-            security_level=CredentialSecurityLevel.CONFIDENTIAL,
-            principal_id="test_principal"
+            principal_id="test_principal",
+            tenant_id="test_tenant",  # the client reads as test_tenant: only that tenant's rows
         )
         assert success is True
         
@@ -434,7 +388,7 @@ class TestVaultPerformance:
             task_id="test_task",
             principal_id="test_principal",
             tenant_id="test_tenant",
-            motet_id="test_motet",
+            project_id="test_motet",
             conversation_id="test_conversation"
         )
         

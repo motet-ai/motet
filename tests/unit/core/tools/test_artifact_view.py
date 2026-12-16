@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-12
+Last Modified: 2026-10-29
 
 Description:
     Unit tests for the ADR-0120 core.artifact_view built-in tool: default
     poster + keyframe staging, timestamp/index selection, max_frames capping,
-    and not_found / not_ready statuses.
+    not_found / not_ready statuses, and another person's image shared with
+    the project staged like the person's own (a private one stays not found).
 
 Dependencies:
     - types.SimpleNamespace for lightweight artifact store stubs
@@ -90,7 +91,7 @@ class _ArtifactStoreStub:
 
 def _patch_context(monkeypatch: Any, store: _ArtifactStoreStub) -> None:
     motet = SimpleNamespace(artifact_store=store)
-    monkeypatch.setattr(artifact_view_module, "_get_motet_context_optional", lambda: motet)
+    monkeypatch.setattr(artifact_view_module, "get_motet_context_optional", lambda: motet)
 
 
 def test_artifact_view_stages_poster_and_keyframes_by_default(monkeypatch: Any) -> None:
@@ -100,12 +101,10 @@ def test_artifact_view_stages_poster_and_keyframes_by_default(monkeypatch: Any) 
     result = artifact_view_module.run({"artifact_id": "video-1"})
 
     assert result["status"] == "ok"
-    assert result["sidecar_required"] is True
-    roles = [item["role"] for item in result["staged_media"]]
-    assert roles[0] == "poster"
-    assert roles.count("keyframe") == 3
-    timestamps = [item["timestamp_ms"] for item in result["staged_media"] if item["role"] == "keyframe"]
-    assert timestamps == [1000, 3000, 5000]
+    assert [item["artifact_id"] for item in result["staged_media"]] == ["poster-1", "kf-0", "kf-1", "kf-2"]
+    assert all(item == {"type": "media", "media_type": "image", "mime_type": "image/jpeg",
+                        "artifact_id": item["artifact_id"]} for item in result["staged_media"])
+    assert result["timestamps_ms"] == ["0", "1000", "3000", "5000"]
 
 
 def test_artifact_view_max_frames_caps_keyframes(monkeypatch: Any) -> None:
@@ -114,9 +113,9 @@ def test_artifact_view_max_frames_caps_keyframes(monkeypatch: Any) -> None:
 
     result = artifact_view_module.run({"artifact_id": "video-1", "max_frames": 2})
 
-    keyframes = [item for item in result["staged_media"] if item["role"] == "keyframe"]
-    assert len(keyframes) == 2
-    assert [item["timestamp_ms"] for item in keyframes] == [0, 1000]
+    # The poster, then max_frames keyframes.
+    assert [item["artifact_id"] for item in result["staged_media"]] == ["poster-1", "kf-0", "kf-1"]
+    assert result["timestamps_ms"][1:] == ["0", "1000"]
 
 
 def test_artifact_view_timestamp_selects_nearest_frame_without_poster(monkeypatch: Any) -> None:
@@ -126,10 +125,8 @@ def test_artifact_view_timestamp_selects_nearest_frame_without_poster(monkeypatc
     result = artifact_view_module.run({"artifact_id": "video-1", "timestamp_ms": 2800})
 
     assert result["status"] == "ok"
-    assert len(result["staged_media"]) == 1
-    frame = result["staged_media"][0]
-    assert frame["role"] == "keyframe"
-    assert frame["timestamp_ms"] == 3000
+    assert [item["artifact_id"] for item in result["staged_media"]] == ["kf-1"]
+    assert result["timestamps_ms"] == ["3000"]
 
 
 def test_artifact_view_keyframe_index_clamps_to_range(monkeypatch: Any) -> None:
@@ -140,7 +137,7 @@ def test_artifact_view_keyframe_index_clamps_to_range(monkeypatch: Any) -> None:
 
     assert result["status"] == "ok"
     assert len(result["staged_media"]) == 1
-    assert result["staged_media"][0]["timestamp_ms"] == 3000
+    assert result["timestamps_ms"] == ["3000"]
 
 
 def test_artifact_view_not_found_for_unknown_artifact(monkeypatch: Any) -> None:
@@ -159,3 +156,42 @@ def test_artifact_view_not_ready_when_no_frames_derived(monkeypatch: Any) -> Non
     result = artifact_view_module.run({"artifact_id": "video-1"})
 
     assert result["status"] == "not_ready"
+
+
+def test_artifact_view_stages_an_image_artifact_as_it_is(monkeypatch: Any) -> None:
+    store = _ArtifactStoreStub()
+    store._meta["slide-grid"] = _ArtifactMeta(artifact_id="slide-grid", kind="tool_artifact", content_type="image/png")
+    _patch_context(monkeypatch, store)
+
+    result = artifact_view_module.run({"artifact_id": "slide-grid"})
+
+    assert result["status"] == "ok"
+    assert result["staged_media"] == [
+        {"type": "media", "media_type": "image", "mime_type": "image/png", "artifact_id": "slide-grid"}]
+    assert "timestamps_ms" not in result
+
+
+def test_artifact_view_answers_unsupported_for_a_document(monkeypatch: Any) -> None:
+    store = _ArtifactStoreStub()
+    store._meta["deck"] = _ArtifactMeta(artifact_id="deck", kind="tool_artifact", content_type="application/pdf")
+    _patch_context(monkeypatch, store)
+
+    result = artifact_view_module.run({"artifact_id": "deck"})
+
+    assert result["status"] == "unsupported" and "core.artifact_read" in result["message"]
+    assert "staged_media" not in result
+
+
+def test_another_persons_image_shared_with_the_project_is_staged(monkeypatch: Any) -> None:
+    shared_image = _ArtifactMeta(artifact_id="chart-1", kind=ArtifactKind.GENERATED_IMAGE.value,
+                                 content_type="image/png")
+    project = SimpleNamespace(get_metadata=lambda aid: shared_image if aid == "chart-1" else None)
+    motet = SimpleNamespace(artifact_store=SimpleNamespace(get_metadata=lambda _aid: None))
+    monkeypatch.setattr(artifact_view_module, "get_motet_context_optional", lambda: motet)
+    monkeypatch.setattr(artifact_view_module, "project_file_store",
+                        lambda _motet, aid: project if aid == "chart-1" else None)
+
+    result = artifact_view_module.run({"artifact_id": "chart-1"})
+
+    assert result["status"] == "ok" and result["staged_media"][0]["artifact_id"] == "chart-1"
+    assert artifact_view_module.run({"artifact_id": "private-1"})["status"] == "not_found"

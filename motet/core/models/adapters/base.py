@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-11
 
 Description:
     Provider-agnostic adapter interface for model inference.
@@ -33,12 +33,14 @@ Dependencies:
     - motet.core.types: Canonical request/response/stream types
 
 Usage:
-    from motet.core.models.adapters.base import LLMProviderAdapter, LLMAdapterBase, CapabilityDescriptor
+    from motet.core.models.adapters.base import (
+        CapabilityDescriptor, LLMAdapterBase, LLMProviderAdapter, request_model_name,
+    )
     from motet.core.types import LLMRequest
 
     # Using the Protocol (duck typing)
     def run(adapter: LLMProviderAdapter, request: LLMRequest):
-        caps = adapter.capabilities(model=request.model_settings.get("model_name", ""))
+        caps = adapter.capabilities(model=request_model_name(request))
         return adapter.complete(request)
 
     # Using the ABC (explicit inheritance)
@@ -50,6 +52,8 @@ Usage:
 Notes:
     - Adapters MUST be translation-only. Do not implement orchestration logic here.
     - CapabilityDescriptor is intentionally boolean-first; store provider specifics in metadata.
+    - Adapters read the model from ``model_settings["model_name"]`` only, through
+      ``request_model_name`` / ``require_model_name``; ``model_inference`` always sets it.
     - Error handling (R6): Adapters MAY implement bounded retries (3 attempts recommended).
       On terminal failure, adapters MUST emit ErrorEvent (streaming) or raise (non-streaming).
 """
@@ -250,9 +254,25 @@ class LLMAdapterBase(ABC):
         )
 
 
+def request_model_name(request: LLMRequest | ImageGenerationRequest) -> str:
+    """Return ``model_settings["model_name"]`` stripped, or ``""`` when unset."""
+    name = (request.model_settings or {}).get("model_name")
+    return str(name).strip() if name else ""
+
+
+def require_model_name(request: LLMRequest | ImageGenerationRequest, *, adapter: str) -> str:
+    """Return the request's model name or raise ``ValueError`` naming the adapter."""
+    name = request_model_name(request)
+    if not name:
+        raise ValueError(f"LLMRequest.model_settings.model_name is required for {adapter} adapter")
+    return name
+
+
 __all__ = [
     "CapabilityDescriptor",
     "LLMProviderAdapter",
     "LLMAdapterBase",
+    "request_model_name",
+    "require_model_name",
 ]
 

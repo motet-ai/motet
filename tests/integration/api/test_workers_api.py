@@ -1,11 +1,28 @@
 """
-Integration tests for Workers API endpoints.
+Motet - Workers API integration tests
 
-Tests all worker management endpoints including:
-- Worker readiness status
-- Worker health checks
-- Worker termination
-- Termination history
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-10
+
+Description:
+    The worker management routes on the HTTP app: readiness status, worker
+    health (counts for a caller with no credentials, the per-worker detail
+    for a signed-in one), termination and the termination history.
+
+Dependencies:
+    - motet.interfaces.http: create_app
+    - httpx: the in-process ASGI client
+    - The Docker test stack's Valkey, Postgres and Keycloak
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner python -m pytest tests/integration/api/test_workers_api.py -q
+
+Notes:
+    - No worker runs in the default test stack, so listings are empty and the
+      tests check shapes and status codes.
 """
 
 from __future__ import annotations
@@ -19,6 +36,7 @@ from contextlib import contextmanager
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -44,11 +62,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_workers_api")
     sa_manager = ServiceAccountManager(redis_client)
     
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-workers-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -98,7 +116,7 @@ def test_worker_readiness_status():
 
 @pytest.mark.integration
 def test_worker_health(test_headers):
-    """Test worker health endpoint (no auth required)."""
+    """Without credentials the worker health endpoint answers counts only; signed in, the per-worker detail."""
     with with_env({
         "MOTET_API_KEY": "test-key",
         "MOTET_REDIS_URL": os.getenv("MOTET_REDIS_URL", "redis://localhost:6379/0")
@@ -120,7 +138,12 @@ def test_worker_health(test_headers):
                 assert "total_workers" in data
                 assert "healthy_workers" in data
                 assert "unhealthy_workers" in data
-                assert "worker_health" in data
+                assert "worker_health" not in data and "unhealthy_worker_ids" not in data
+
+                signed_in = await client.get("/api/v1/workers/health", headers=test_headers)
+                assert signed_in.status_code == 200, signed_in.text
+                detail = signed_in.json()
+                assert "worker_health" in detail and "unhealthy_worker_ids" in detail
         
         asyncio.run(_run())
 

@@ -5,12 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-05
 
 Description:
     Regression tests for concurrency command routing behavior. Validates that
-    GatherCommand, DispatchCommand, and MapCommand respect WorkerRouter output
-    and fail fast for strict-routing commands (local capability / explicit target).
+    GatherCommand, MapCommand and dispatch's child routing respect WorkerRouter output
+    and never fall back to a shared queue for strict-routing commands (a
+    device tool's core.device component, an explicit target); the failure is
+    that child's alone and
+    its siblings still run.
 
 Dependencies:
     - pytest: Assertion framework and exception assertions
@@ -23,6 +26,9 @@ Usage:
 
 Notes:
     - These tests mock WorkerRouter and do not require running workers.
+    - Every test uses the in_memory_command_data fixture (tests/unit/core/conftest.py):
+      building a gather serializes its children, which stores their command data,
+      and that must not reach the process Redis or tenant vault.
     - Strict-routing guard prevents unsafe fallback to generic queue routing.
 """
 
@@ -33,43 +39,40 @@ from unittest.mock import MagicMock
 from motet.core.commands.concurrency import (
     DEFAULT_JOIN_TIMEOUT_SECONDS,
     GatherCommand,
-    DispatchCommand,
     MapCommand,
     join_timeout_seconds,
     join_wait_timeout_seconds,
 )
-from motet.core.commands.capabilities import WorkerCapability
 from motet.core.commands.builtin.tool import tool_execution
 from motet.core.commands.command_data_classes import ToolExecutionData
 
+pytestmark = pytest.mark.usefixtures("in_memory_command_data")
 
-def _make_edge_tool_command(task_id: str = "task-1") -> object:
-    """Create a command and enforce local capability for strict-routing tests."""
+
+def _make_device_tool_command(task_id: str = "task-1") -> object:
+    """A device tool's command (the core.device component), which strict routing never sends to the shared queue."""
     child = tool_execution(
-        data=ToolExecutionData(tool_name="core.clipboard_write", parameters={"text": "x"}),
+        data=ToolExecutionData(tool_name="core.device_clipboard_write", parameters={"text": "x"}),
         task_id=task_id,
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
-    # Ensure strict-routing behavior is covered even if capability inference changes.
-    child.distributed_context.required_capabilities = set(
-        getattr(child.distributed_context, "required_capabilities", set())
-    )
-    child.distributed_context.required_capabilities.add(WorkerCapability.EDGE_EXECUTION)
     return child
 
 
 def test_gather_routes_child_to_selected_worker_queue() -> None:
     """GatherCommand should honor WorkerRouter.route_command selected worker."""
-    child = _make_edge_tool_command()
+    child = _make_device_tool_command()
     gather = GatherCommand.create(
         commands=[child],
         task_id="task-1",
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
 
     mock_router = MagicMock()
     mock_router.route_command.return_value = SimpleNamespace(
-        selected_worker={"worker_id": "edge_123"},
+        selected_worker={"worker_id": "broker_123"},
         strategy_used="least_loaded",
         error=None,
     )
@@ -77,16 +80,17 @@ def test_gather_routes_child_to_selected_worker_queue() -> None:
     routed = gather._create_routed_tasks([child], mock_router)
 
     assert len(routed) == 1
-    assert routed[0]["queue_name"] == "worker.edge_123"
+    assert routed[0]["queue_name"] == "test-tenant-123:worker.broker_123"
     assert routed[0]["command_data"]
 
 
-def test_gather_strict_routing_fails_when_no_worker_selected() -> None:
-    """GatherCommand must fail fast for strict-routing commands."""
-    child = _make_edge_tool_command(task_id="task-2")
+def test_gather_strict_routing_fails_the_child_when_no_worker_selected() -> None:
+    """A strict-routing child with no eligible worker fails on its own; it never falls back to a shared queue."""
+    child = _make_device_tool_command(task_id="task-2")
     gather = GatherCommand.create(
         commands=[child],
         task_id="task-2",
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
     mock_router = MagicMock()
@@ -96,47 +100,75 @@ def test_gather_strict_routing_fails_when_no_worker_selected() -> None:
         error="No workers passed filtering",
     )
 
-    with pytest.raises(RuntimeError, match="Strict routing required"):
-        gather._create_routed_tasks([child], mock_router)
+    (task,) = gather._create_routed_tasks([child], mock_router)
+    assert "Strict routing required" in task["routing_error"] and "queue_name" not in task
 
 
-def test_dispatch_strict_routing_fails_when_no_worker_selected() -> None:
-    """DispatchCommand must fail fast for strict-routing commands."""
-    child = _make_edge_tool_command(task_id="task-3")
-    dispatch = DispatchCommand.create(
-        commands=[child],
-        task_id="task-3",
-        conversation_id="conv-1",
-    )
+def test_one_unroutable_child_does_not_fail_its_siblings(monkeypatch) -> None:
+    """A bundle reload pinned to an unreachable worker: the other workers' reloads still run."""
+    from motet.core.commands import concurrency
+
+    stranded, reachable = _make_device_tool_command("task-5"), _make_device_tool_command("task-5")
+    gather = GatherCommand.create(commands=[stranded, reachable], task_id="task-5",
+                                  tenant_id="test-tenant-123", conversation_id="conv-1")
+    picks = iter([None, {"worker_id": "broker_ok"}])
+    router = MagicMock()
+    router.route_command.side_effect = lambda cmd: SimpleNamespace(
+        selected_worker=next(picks), strategy_used="specific_worker", error="Target worker gone")
+    dispatched = []
+    monkeypatch.setattr(concurrency, "_dispatch_signatures",
+                        lambda tasks: dispatched.extend(t["queue_name"] for t in tasks) or [f"w{i}" for i in range(len(tasks))])
+    monkeypatch.setattr(concurrency, "collect_child_wait_results", lambda **kw: [
+        {"command_id": str(c.command_id), "command_type": "tool_execution", "status": "success",
+         "result": {"status": "success", "data": {"ok": True}, "metadata": {}}}
+        for c in kw["child_commands"]])
+    monkeypatch.setattr(gather, "_deserialize_child_commands", lambda ctx: [stranded, reachable])
+    out = gather._do_execute({"worker_id": "platform_a", "worker_router": router})
+    assert dispatched == ["test-tenant-123:worker.broker_ok"]
+    assert out["status"] != "error" and out["data"]["successful"] == 1 and out["data"]["failed"] == 1
+    (failed,) = out["error"]["details"]["failed_commands"]
+    assert failed["metadata"]["command_id"] == str(stranded.command_id)
+    assert failed["error"]["type"] == "RoutingError"
+
+
+def test_dispatch_strict_routing_fails_the_child_when_no_worker_selected() -> None:
+    """A strict-routing dispatch child with no eligible worker is not enqueued; it never falls back."""
+    from motet.core.commands.concurrency import _route_children
+
+    child = _make_device_tool_command(task_id="task-3")
     mock_router = MagicMock()
-    mock_router.select_worker_for_command.return_value = None
+    mock_router.route_command.return_value = SimpleNamespace(
+        selected_worker=None, strategy_used="least_loaded", error="No workers passed filtering")
 
-    with pytest.raises(RuntimeError, match="Strict routing required"):
-        dispatch._create_routed_tasks([child], mock_router)
+    (task,) = _route_children([child], mock_router, log_prefix="dispatch")
+    assert "Strict routing required" in task["routing_error"] and "queue_name" not in task
 
 
-def test_map_strict_routing_fails_when_no_worker_selected() -> None:
-    """MapCommand must fail fast for strict-routing commands."""
-    child = _make_edge_tool_command(task_id="task-4")
+def test_map_strict_routing_fails_the_instance_when_no_worker_selected() -> None:
+    """A strict-routing map instance with no eligible worker fails on its own; it never falls back."""
+    child = _make_device_tool_command(task_id="task-4")
     map_cmd = MapCommand.create(
         command_type="tool_execution",
-        inputs=[{"tool_name": "core.clipboard_write", "parameters": {"text": "x"}}],
+        inputs=[{"tool_name": "core.device_clipboard_write", "parameters": {"text": "x"}}],
         task_id="task-4",
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
     mock_router = MagicMock()
-    mock_router.select_worker_for_command.return_value = None
+    mock_router.route_command.return_value = SimpleNamespace(
+        selected_worker=None, strategy_used="least_loaded", error="No workers passed filtering")
 
-    with pytest.raises(RuntimeError, match="Strict routing required"):
-        map_cmd._create_routed_tasks([child], mock_router)
+    (task,) = map_cmd._create_routed_tasks([child], mock_router)
+    assert "Strict routing required" in task["routing_error"] and "queue_name" not in task
 
 
 def test_map_aggregate_uses_nested_adr_status_for_failure() -> None:
     """MapCommand counts nested ADR error as failed even if event status is success."""
     map_cmd = MapCommand.create(
-        command_type="core.reload_bundle",
+        command_type="core.sync_user_workflow",
         inputs=[{"bundle_id": "expert-panel"}],
         task_id="task-map-aggregate-1",
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
 
@@ -167,9 +199,10 @@ def test_map_aggregate_uses_nested_adr_status_for_failure() -> None:
 def test_map_aggregate_reports_partial_success_from_nested_status() -> None:
     """MapCommand reports partial_success when nested ADR statuses are mixed."""
     map_cmd = MapCommand.create(
-        command_type="core.reload_bundle",
+        command_type="core.sync_user_workflow",
         inputs=[{"bundle_id": "a"}, {"bundle_id": "b"}],
         task_id="task-map-aggregate-2",
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
 
@@ -214,11 +247,28 @@ def test_join_wait_timeout_leaves_persist_slack() -> None:
 
 
 def test_gather_create_sets_timeout_from_children() -> None:
-    child = _make_edge_tool_command()
+    child = _make_device_tool_command()
     child.distributed_context.timeout_seconds = 300
     gather = GatherCommand.create(
         commands=[child],
         task_id="task-timeout",
+        tenant_id="test-tenant-123",
         conversation_id="conv-1",
     )
     assert gather.distributed_context.timeout_seconds == 330
+
+
+def test_a_product_tenant_command_never_falls_back_to_the_shared_queue(monkeypatch) -> None:
+    """Only the platform worker reads the shared queue: every product tenant's command is strictly routed."""
+    from types import SimpleNamespace
+
+    from motet.core.commands import concurrency
+
+    monkeypatch.setattr("motet.core.tenancy.tenant_domains.tenant_domain_is_enforced",
+                        lambda t: pytest.fail("strict routing does not read the domain"))
+    cmd = lambda tenant: SimpleNamespace(get_command_type=lambda: "core.agent_turn", data=None,
+                                         distributed_context=SimpleNamespace(target_worker_id=None, tenant_id=tenant))
+    assert concurrency._get_strict_routing_reason(cmd("acme")) == "tenant_id=acme"
+    assert concurrency._get_strict_routing_reason(cmd("no-domain-yet")) == "tenant_id=no-domain-yet"
+    assert concurrency._get_strict_routing_reason(cmd("platform")) is None
+    assert concurrency._get_strict_routing_reason(cmd(None)) is None

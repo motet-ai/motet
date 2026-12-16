@@ -1,0 +1,128 @@
+{# Shared head for the sign-in and authorization pages: the look of Chat
+   Explorer and Manage (same colours, card and type), in the theme the
+   person last chose there. A page sets `theme_path` to the app path it
+   returns to when it has no opener to read it from. #}
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+    (function () {
+        // The apps keep their theme per app; dark when unset.
+        var path = {{ (theme_path | default(''))  | tojson }};
+        try {
+            if (window.opener && !window.opener.closed) {
+                path = window.opener.location.pathname || path;
+            }
+        } catch (e) { /* opener on another origin: keep the page's own hint */ }
+        var keys = path.indexOf('/manage') !== -1
+            ? ['admin_dashboard_dark_mode', 'chat_explorer_dark_mode']
+            : ['chat_explorer_dark_mode', 'admin_dashboard_dark_mode'];
+        var dark = true;
+        try {
+            for (var i = 0; i < keys.length; i++) {
+                var saved = localStorage.getItem(keys[i]);
+                if (saved !== null) { dark = JSON.parse(saved) !== false; break; }
+            }
+        } catch (e) { /* no storage or an unreadable value: stay dark */ }
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    })();
+</script>
+<style>
+    :root {
+        --bg: #000000;
+        --card: #141414;
+        --border: #303030;
+        --text: rgba(255, 255, 255, 0.85);
+        --text-secondary: rgba(255, 255, 255, 0.45);
+        --primary: #1668dc;
+        --primary-hover: #3c89e8;
+        --success: #49aa19;
+        --error: #dc4446;
+        --error-bg: #2c1618;
+        --error-border: #5b2526;
+        --fill: rgba(255, 255, 255, 0.04);
+        color-scheme: dark;
+    }
+    :root[data-theme="light"] {
+        --bg: #f5f5f5;
+        --card: #ffffff;
+        --border: #f0f0f0;
+        --text: rgba(0, 0, 0, 0.88);
+        --text-secondary: rgba(0, 0, 0, 0.45);
+        --primary: #1677ff;
+        --primary-hover: #4096ff;
+        --success: #52c41a;
+        --error: #ff4d4f;
+        --error-bg: #fff2f0;
+        --error-border: #ffccc7;
+        --fill: rgba(0, 0, 0, 0.02);
+        color-scheme: light;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+        font-size: 14px;
+        line-height: 1.5714;
+    }
+    .card {
+        width: 100%;
+        max-width: 420px;
+        padding: 32px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+    }
+    .card.wide { max-width: 640px; }
+    .logo { display: block; height: 28px; width: auto; margin-bottom: 20px; color: var(--text); }
+    h1 {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 0;
+        font-size: 24px;
+        font-weight: 600;
+        line-height: 1.3333;
+        color: var(--text);
+    }
+    .status-icon { flex: none; width: 24px; height: 24px; }
+    .status-icon.success { color: var(--success); }
+    .status-icon.error { color: var(--error); }
+    p { margin: 8px 0 0; }
+    .secondary { color: var(--text-secondary); }
+    strong { font-weight: 600; color: var(--text); }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { color: var(--primary-hover); }
+    .actions { margin-top: 24px; }
+    .actions > * + * { margin-left: 16px; }
+    .btn {
+        height: 32px;
+        padding: 0 15px;
+        font: inherit;
+        color: #ffffff;
+        background: var(--primary);
+        border: none;
+        border-radius: 6px;
+        cursor: pointer;
+    }
+    .btn:hover { background: var(--primary-hover); }
+    .error-box, .code-box {
+        margin: 16px 0 0;
+        padding: 8px 12px;
+        border-radius: 8px;
+        overflow-wrap: anywhere;
+    }
+    .error-box { background: var(--error-bg); border: 1px solid var(--error-border); }
+    .code-box { background: var(--fill); border: 1px solid var(--border); }
+    pre, code, .mono {
+        font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+        font-size: 13px;
+    }
+    pre.error-box { max-height: 200px; overflow: auto; white-space: pre-wrap; }
+</style>

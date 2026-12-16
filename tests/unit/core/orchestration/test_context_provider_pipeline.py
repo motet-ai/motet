@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-12-05
 
 Description:
     Unit tests for the context preparation provider pipeline. These
     tests validate provider ordering, memory item serialization behavior,
-    the no-double-fetch invariant, and skipping memory recall when the
-    turn has no user query.
+    the no-double-fetch invariant, long-term recall without a conversation
+    filter, and skipping memory recall when the turn has no user query.
 
 Dependencies:
     - dataclasses for lightweight test doubles
@@ -49,8 +49,11 @@ class _MemoryItemWithDump:
 
 
 class _MemoryStub:
-    def recall(self, **kwargs: Any) -> list[Any]:
-        return [_MemoryItemWithDump()]
+    def recall_for_turn(self, query: str, **kwargs: Any) -> dict[str, Any]:
+        return {"instructions": [], "recalled": [_MemoryItemWithDump()], "pinned": [], "block": "facts", "tokens": 2}
+
+    def inject_fact_block(self, messages: list[Any], block: str) -> list[Any]:
+        return messages
 
 
 @dataclass
@@ -73,9 +76,10 @@ def test_default_context_provider_order_exposes_rag_hook() -> None:
     assert provider_names == [
         "conversation_history",
         "memory_recall",
-        "artifact_context",
-        "rag_context",
+        "files",
+        "attachment_content",
         "token_budget",
+        "earlier_turns_summary",
     ]
 
 
@@ -93,22 +97,29 @@ def test_memory_provider_prefers_model_dump_for_context_info() -> None:
 
 
 class _CountingMemoryStub:
-    """Memory stub that counts calls to hybrid_retrieve and apply_vector_recall."""
+    """Memory stub that counts calls to recall_for_turn and inject_fact_block."""
 
     def __init__(self) -> None:
-        self.hybrid_retrieve_call_count = 0
-        self.apply_vector_recall_call_count = 0
-        self.apply_vector_recall_got_memory_items = False
+        self.recall_for_turn_call_count = 0
+        self.recall_for_turn_kwargs: dict[str, Any] = {}
+        self.inject_call_count = 0
+        self.inject_got_block = False
         self.recall_call_count = 0
+        self.hybrid_retrieve_call_count = 0
+
+    def recall_for_turn(self, query: str, **kwargs: Any) -> dict[str, Any]:
+        self.recall_for_turn_call_count += 1
+        self.recall_for_turn_kwargs = kwargs
+        return {"instructions": [], "recalled": [_MemoryItemWithDump()], "pinned": [], "block": "facts", "tokens": 2}
 
     def hybrid_retrieve(self, **kwargs: Any) -> list[Any]:
         self.hybrid_retrieve_call_count += 1
-        return [_MemoryItemWithDump()]
+        return []
 
-    def apply_vector_recall(self, **kwargs: Any) -> list[Any]:
-        self.apply_vector_recall_call_count += 1
-        self.apply_vector_recall_got_memory_items = bool(kwargs.get("memory_items"))
-        return kwargs.get("messages", [])
+    def inject_fact_block(self, messages: list[Any], block: str) -> list[Any]:
+        self.inject_call_count += 1
+        self.inject_got_block = bool(block)
+        return messages
 
     def recall(self, **kwargs: Any) -> list[Any]:
         self.recall_call_count += 1
@@ -116,12 +127,7 @@ class _CountingMemoryStub:
 
 
 def test_memory_provider_does_not_double_fetch() -> None:
-    """A single prepare_context memory stage performs at most one hybrid_retrieve (#132).
-
-    The provider should call hybrid_retrieve once and pass the results to
-    apply_vector_recall via the memory_items= kwarg instead of having
-    apply_vector_recall call hybrid_retrieve again internally.
-    """
+    """A single prepare_context memory stage recalls once and injects that block once (#132)."""
     state = ContextPipelineState(messages=[Message(role="user", content="query")])
     counting_memory = _CountingMemoryStub()
 
@@ -130,24 +136,19 @@ def test_memory_provider_does_not_double_fetch() -> None:
         memory: Any = counting_memory
         conversation_id: str = "conv-1"
 
-    MemoryRecallProvider().apply(
+    out = MemoryRecallProvider().apply(
         state,
         data=_PrepareData(),
         motet=_MotetWithCountingMemory(),
         logger=_LoggerStub(),
     )
 
-    assert counting_memory.hybrid_retrieve_call_count == 1, (
-        f"Expected exactly 1 hybrid_retrieve call, got {counting_memory.hybrid_retrieve_call_count}. "
-        "The provider and apply_vector_recall should not both call hybrid_retrieve."
-    )
-    assert counting_memory.apply_vector_recall_call_count == 1, (
-        f"Expected exactly 1 apply_vector_recall call, got {counting_memory.apply_vector_recall_call_count}"
-    )
-    assert counting_memory.apply_vector_recall_got_memory_items, (
-        "apply_vector_recall should receive pre-retrieved memory_items= kwarg "
-        "so it skips its internal hybrid_retrieve call (#132)."
-    )
+    assert counting_memory.recall_for_turn_call_count == 1
+    assert counting_memory.hybrid_retrieve_call_count == 0
+    assert counting_memory.inject_call_count == 1 and counting_memory.inject_got_block
+    assert out.context_info["memory_injected_tokens"] == 2 and out.context_info["memory_pinned"] == 0
+    # Long-term recall reaches the principal's facts from any conversation.
+    assert "conversation_id" not in counting_memory.recall_for_turn_kwargs
 
 
 def test_memory_provider_skips_recall_without_user_text() -> None:
@@ -167,9 +168,9 @@ def test_memory_provider_skips_recall_without_user_text() -> None:
         logger=_LoggerStub(),
     )
 
-    assert counting_memory.hybrid_retrieve_call_count == 0
+    assert counting_memory.recall_for_turn_call_count == 0
     assert counting_memory.recall_call_count == 0
-    assert counting_memory.apply_vector_recall_call_count == 0
+    assert counting_memory.inject_call_count == 0
     assert out.context_info["memory_recall_skipped"] == "empty_query"
     assert out.context_info["memory_items"] == []
 
@@ -208,13 +209,10 @@ def test_token_budget_provider_prunes_oldest_images_to_renderer_limit() -> None:
                 ),
             ],
         )
-        for idx in range(5)
+        for idx in range(9)
     ]
     state = ContextPipelineState(messages=messages)
-    motet = SimpleNamespace(
-        conversation_id="conv-1",
-        stack=SimpleNamespace(config=SimpleNamespace(max_images=4)),
-    )
+    motet = SimpleNamespace(conversation_id="conv-1")
 
     out = TokenBudgetProvider().apply(
         state,
@@ -229,7 +227,7 @@ def test_token_budget_provider_prunes_oldest_images_to_renderer_limit() -> None:
         for part in (getattr(msg, "content_parts", None) or [])
         if getattr(part, "type", None) == "media"
     ]
-    assert retained_image_ids == ["image-1", "image-2", "image-3", "image-4"]
+    assert retained_image_ids == [f"image-{idx}" for idx in range(1, 9)]
     assert out.context_info["image_budget_applied"] is True
     assert out.context_info["image_parts_pruned"] == 1
-    assert out.context_info["image_count"] == 4
+    assert out.context_info["image_count"] == 8

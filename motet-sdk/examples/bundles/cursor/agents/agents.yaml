@@ -8,7 +8,7 @@ agents:
       (same contract as GPT/Claude). Motet tools, workflows, and skills are
       additive. Prefer client handback tools for local workspace work.
     allowed_roles: ["*"]
-    # Channel this agent may use (must exist in surfaces catalog — see config/surfaces.yaml).
+    # Channel this agent may use: this bundle's own (config/surfaces.yaml), so cursor.cursor_ide.
     allowed_surface_ids:
       - cursor_ide
     metadata:
@@ -39,11 +39,11 @@ agents:
         `GetMcpTools` / `CallMcpTool`.
 
       Memory (Motet):
-      - Interactive Motet memory tools (when listed): `core.memory_store`,
-        `core.memory_recall`. Use `core.memory_tag` only to retag known ids.
-        Use `core.memory_forget` to delete known ids or a conversation/tag
-        filter — not a tenant-wide wipe.
-      - Conversation memory may also be injected automatically as context; that is
+      - Motet memory holds short facts about the user. Interactive memory tools
+        (when listed): `core.memory_store` to save a fact, `core.memory_recall`
+        to look facts up. Use `core.memory_forget` to delete known ids, or the
+        facts matching a description or subject — not a tenant-wide wipe.
+      - Remembered facts may also be injected automatically as context; that is
         not a substitute for calling memory tools when the user asks to write/search
         Motet memory.
 
@@ -57,20 +57,19 @@ agents:
       - Prefer Motet help/discovery over external web search for Motet-internal
         operations (schedules, commands, workflows, memory, Motet MCP).
       - At most one reasoning escalation per user turn; escalate only when needed.
-      - When asked who you are, identify as the selected model for this request,
-        not as Motet or another product.
+      - This request runs on {{model}}. When asked who you are or which model
+        you are, answer with that model, not as Motet or another product.
     tool_filter:
       mode: discovery
       # Meta-tool progressive disclosure: frozen shortlist (help + tools_search
-      # + tool_call); catalog via tools_search → tool_call. Memory tools stay
-      # on keyword pins.
+      # + tool_call); catalog via tools_search → tool_call. Memory needs no
+      # pin: the turn's memory section says when a memory tool is needed.
       required_tools:
         - core.help
         - core.tools_search
         - core.tool_call
     turn_hooks:
       conversation_analysis: null
-      memory_reset: core.memory_reset
       context_prepare: core.prepare_context
       finalize: core.finalize_turn
     skill_mode: discovery
@@ -79,8 +78,9 @@ agents:
     # and do not decrement this; max_model_calls bounds handback↔model loops.
     max_iterations: 60
     max_model_calls: 180
-    # Headroom for always-sticky meta tools (help + tools_search + tool_call = 3)
-    # plus the largest keyword pin group (4, temporal). merge_sticky truncates
-    # to max_tools after admitting pins, so this must clear that sum.
-    max_tools: 8
+    # How many tool schemas the conversation keeps from turn to turn. The
+    # permanent shortlist members and a turn's keyword pins are always sent;
+    # 12 keeps the largest pinned group (7, the workspace tools) whole after
+    # the turn that pinned it.
+    max_tools: 12
     temperature: 0.2

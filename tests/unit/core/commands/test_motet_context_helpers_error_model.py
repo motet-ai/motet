@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from motet.core.commands.context.helpers import MotetAgentsHelper, MotetToolsHelper
-from motet.core.commands.motet_context import MotetContext
+from motet.core.commands.context import MotetContext
 from motet.core.commands.response_models import CommandExecutionError
 
 
@@ -39,17 +39,18 @@ class TestMemoryHelperRaisesOnTransportFailure:
     def test_store_raises(self):
         motet = _delegating_memory_motet()
         with pytest.raises(CommandExecutionError, match="transport failed"):
-            motet.memory.store(content="x")
+            motet.memory.store("x")
 
     def test_recall_raises(self):
         motet = _delegating_memory_motet()
         with pytest.raises(CommandExecutionError, match="transport failed"):
             motet.memory.recall(query="x")
 
-    def test_tag_raises(self):
+    def test_store_row_raises(self):
         motet = _delegating_memory_motet()
+        motet._continuation_state = lambda: object()  # store_row is a command only inside a resumable body
         with pytest.raises(CommandExecutionError, match="transport failed"):
-            motet.memory.tag(tags=["a"], memory_ids=["m1"])
+            motet.memory.store_row("x", "conversation_transcript")
 
     def test_forget_raises(self):
         motet = _delegating_memory_motet()

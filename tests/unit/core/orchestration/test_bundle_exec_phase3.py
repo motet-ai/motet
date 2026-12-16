@@ -1,30 +1,47 @@
-"""Phase 3 bundle exec catalog: config/exec.yaml, Redis merge for worker_exec."""
+"""
+Motet - Bundle Exec Catalog Tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-10
+
+Description:
+    A bundle's ``config/exec.yaml``: the catalog's ``exec`` block and the
+    lint of the file and its paths.
+
+Dependencies:
+    - motet.core.bundles.bundle_lint, motet.core.bundles.bundle_catalog: lint and catalog extraction
+    - tests.fixtures.bundle_installs, tests.fixtures.memory_redis: the bundle registries
+
+Usage:
+    pytest tests/unit/core/orchestration/test_bundle_exec_phase3.py -q
+"""
 
 from __future__ import annotations
 
-import json
-
-from motet.core.execution.bundle_exec import merge_exec_catalog_into_request
-from motet.core.execution.models import ExecutionRequest
-from motet.core.bundles.deploy import (
-    _extract_bundle_catalog,
+from tests.fixtures.bundle_installs import install_bundle
+from tests.fixtures.memory_redis import MemoryRedis
+from motet.core.bundles.bundle_lint import (
     _lint_exec_bundle_paths,
     _lint_exec_config_file,
     _safe_exec_requirements_relative,
 )
+from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
 
 def test_extract_bundle_catalog_includes_exec_block() -> None:
     files = {
         "config/exec.yaml": (
-            b"oci_image_ref: python:3.11-slim\n"
+            b"oci_image_ref: python:3.14-slim\n"
             b"base_image_stack: python-minimal\n"
             b'exec_artifact_digest: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"\n'
         ),
     }
     cat = _extract_bundle_catalog("acme.demo", files)
     assert cat.get("exec") == {
-        "oci_image_ref": "python:3.11-slim",
+        "oci_image_ref": "python:3.14-slim",
         "base_image_stack": "python-minimal",
         "exec_artifact_digest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
     }
@@ -101,42 +118,10 @@ def test_lint_exec_bundle_paths_missing_file() -> None:
     assert any(e.severity == "error" for e in errs)
 
 
-class _FakeRedis:
-    def __init__(self, catalog: dict | None) -> None:
-        self._catalog = catalog
-
-    def get(self, key: str):  # noqa: ANN401
-        if self._catalog is None:
-            return None
-        return json.dumps(self._catalog)
-
-
-def test_merge_exec_catalog_fills_oci_image_ref() -> None:
-    redis = _FakeRedis(
-        {
-            "bundle_id": "acme.demo",
-            "exec": {"oci_image_ref": "my/img:tag"},
-        }
-    )
-    req = ExecutionRequest(argv=["/bin/true"], cwd="/work", bundle_id="acme.demo")
-    out = merge_exec_catalog_into_request(req, redis_client=redis)
-    assert out.oci_image_ref == "my/img:tag"
-
-
-def test_merge_exec_respects_explicit_request_image() -> None:
-    redis = _FakeRedis({"exec": {"oci_image_ref": "from/catalog:1"}})
-    req = ExecutionRequest(
-        argv=["/bin/true"],
-        cwd="/work",
-        bundle_id="b",
-        oci_image_ref="explicit:digest",
-    )
-    out = merge_exec_catalog_into_request(req, redis_client=redis)
-    assert out.oci_image_ref == "explicit:digest"
-
-
-def test_merge_no_bundle_id_noop() -> None:
-    redis = _FakeRedis({"exec": {"oci_image_ref": "x"}})
-    req = ExecutionRequest(argv=["true"], cwd="/work")
-    out = merge_exec_catalog_into_request(req, redis_client=redis)
-    assert out.oci_image_ref is None
+def _FakeRedis(catalog: dict | None, bundle_id: str = "b", tenants: tuple = ()) -> MemoryRedis:
+    """A registry where ``bundle_id`` is installed with ``catalog``; empty when there is none."""
+    redis = MemoryRedis()
+    if catalog is not None:
+        content = {k: v for k, v in catalog.items() if k != "bundle_id"}
+        install_bundle(redis, str(catalog.get("bundle_id") or bundle_id), "v1", catalog=content, tenants=tenants)
+    return redis

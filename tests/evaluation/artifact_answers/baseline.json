@@ -1,0 +1,2948 @@
+{
+  "cases": {
+    "anthropic:claude-haiku-5-5/compare_two_files/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/earlier_upload_exact_identifier/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/earlier_upload_handbook/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/earlier_upload_manual/0": {
+      "answered": 1,
+      "passed": false,
+      "problems": [
+        {
+          "failure": "model",
+          "grounded": "tool",
+          "problems": [
+            "says near-miss ['14 days']"
+          ],
+          "repeat": 2
+        }
+      ],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/earlier_upload_new_chat/0": {
+      "answered": 1,
+      "passed": false,
+      "problems": [
+        {
+          "failure": "model",
+          "grounded": "tool",
+          "problems": [
+            "says near-miss ['1,000,000']"
+          ],
+          "repeat": 2
+        }
+      ],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/find_in_this/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/follow_up/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/follow_up/1": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/needle_large_attachment/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/needle_very_large_attachment/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/no_file_needed/1": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/non_english_question/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/scanned_pdf/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/small_attachment/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/spreadsheet_lookup/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    },
+    "anthropic:claude-haiku-5-5/summary_docx/0": {
+      "answered": 2,
+      "passed": true,
+      "problems": [],
+      "repeats": 2
+    }
+  },
+  "commit": "73426a92e",
+  "date": "2026-10-24",
+  "derived": {
+    "backup-policy-legacy.md": {
+      "chars": 1035,
+      "derivation_error": null,
+      "seconds": 0.3
+    },
+    "benefits-faq.md": {
+      "chars": 1051,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "capacity-plan-2027.md": {
+      "chars": 1006,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "cloud-hosting-terms.md": {
+      "chars": 1399,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "consulting-sow-7.md": {
+      "chars": 1481,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "delivery-note-dn-4410.md": {
+      "chars": 1102,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "employee-handbook.docx": {
+      "chars": 51378,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "facilities-contract.md": {
+      "chars": 1330,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "incident-2026-09.md": {
+      "chars": 1058,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "insurance-schedule.md": {
+      "chars": 1281,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "master-services-agreement.pdf": {
+      "chars": 476316,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "mutual-nda-acme.md": {
+      "chars": 1362,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "oncall-handover.md": {
+      "chars": 1028,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "platform-operations-manual.pdf": {
+      "chars": 1197652,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "price-list-2025.md": {
+      "chars": 1437,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "pricing-2026.xlsx": {
+      "chars": 320,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "probation-policy.md": {
+      "chars": 1008,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "q2-board-memo.md": {
+      "chars": 1386,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "q3-board-memo.pdf": {
+      "chars": 7783,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "q4-forecast.md": {
+      "chars": 1196,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "remote-work-guidelines.md": {
+      "chars": 982,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "reseller-agreement-summary.md": {
+      "chars": 1419,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "scanned-delivery-note.pdf": {
+      "chars": 353,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "security-annex.md": {
+      "chars": 1040,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "supplier-onboarding.md": {
+      "chars": 1375,
+      "derivation_error": null,
+      "seconds": 0.0
+    },
+    "travel-policy.md": {
+      "chars": 998,
+      "derivation_error": null,
+      "seconds": 0.0
+    }
+  },
+  "metrics": {
+    "by_model": {
+      "anthropic:claude-haiku-5-5": {
+        "answered": 0.938,
+        "by_kind": {
+          "compare": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "earlier_upload": {
+            "answered": 0.667,
+            "turns": 6
+          },
+          "exact_identifier": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "follow_up": {
+            "answered": 1.0,
+            "turns": 4
+          },
+          "needle": {
+            "answered": 1.0,
+            "turns": 4
+          },
+          "no_file_needed": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "non_english": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "phrasing": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "scanned": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "small_file": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "spreadsheet": {
+            "answered": 1.0,
+            "turns": 2
+          },
+          "summary": {
+            "answered": 1.0,
+            "turns": 2
+          }
+        },
+        "cached_input_tokens": 395832,
+        "cites_page": 0.792,
+        "cites_source": 0.792,
+        "cost_usd": 0.0552,
+        "failures": {
+          "error": 0,
+          "model": 2,
+          "retrieval": 0
+        },
+        "file_tool_calls": 38,
+        "input_tokens": 825098,
+        "model_calls_mean": 1.76,
+        "noise_turn_input_tokens": 29100,
+        "noise_turns_with_file_context": 0,
+        "seconds_p50": 5.245,
+        "seconds_p90": 7.933
+      }
+    },
+    "graded_turns": 32,
+    "turns": 34
+  },
+  "models": [
+    "anthropic:claude-haiku-5-5"
+  ],
+  "project": "default",
+  "repeats": 2,
+  "run_tag": "9b52bf",
+  "tenant": "acme",
+  "turns": [
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": false,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "inline",
+      "kind": "small_file",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 0,
+        "citations": [],
+        "conversation_files": [
+          "q3-board-memo.pdf"
+        ],
+        "cost_usd": 0.001424675,
+        "error": null,
+        "input_tokens": 11673,
+        "model_calls": 1,
+        "output_tokens": 108,
+        "response": "Based on the attached Q3 board memo (q3-board-memo.pdf, page 2, section \"5. Third Quarter Results\"):\n\n- **Third-quarter revenue was EUR 18.4 million**, up 11 percent on the same quarter last year.\n- **The board approved opening the Lisbon office in January 2027.**",
+        "seconds": 2.46,
+        "tools": []
+      },
+      "repeat": 1,
+      "say": "What was revenue in the third quarter, and which office did the board approve?",
+      "scenario": "small_attachment",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "needle",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 109
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 81
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 90
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 119
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0014434,
+        "error": null,
+        "input_tokens": 27072,
+        "model_calls": 2,
+        "output_tokens": 401,
+        "response": "Clause 180 (Limitation of Liability), on page 81 of the agreement, sets the cap. Each party's total liability is limited to the charges paid in the twelve months before the claim, and in no case may it exceed USD 2,400,000. The cap does not apply to breach of confidentiality.\n\nTwo points to check before relying on this:\n\n- The search text for clause 180 is partly garbled, with some sentences appearing to run together. I'd confirm the wording by reading page 81 directly.\n- The clause is written as a single cap for each party, so I haven't seen anything suggesting a different cap for the Supplier and the Customer. I also haven't read the rest of the agreement for other liability provisions (for example, carve-outs for indemnities or data protection), so there may be exceptions I haven't checked.",
+        "seconds": 6.25,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "What is the cap on each party's total liability under this agreement?",
+      "scenario": "needle_large_attachment",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "needle",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [
+          {
+            "cited": true,
+            "file": "platform-operations-manual.pdf",
+            "page": 257
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 181
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 20
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 91
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 141
+          },
+          {
+            "cited": false,
+            "file": "incident-2026-09.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 52
+          },
+          {
+            "cited": false,
+            "file": "pricing-2026.xlsx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 182
+          }
+        ],
+        "conversation_files": [
+          "platform-operations-manual.pdf"
+        ],
+        "cost_usd": 0.002623925,
+        "error": null,
+        "input_tokens": 28677,
+        "model_calls": 2,
+        "output_tokens": 570,
+        "response": "Error KX-5512 is documented in the Platform Operations Manual, section 780 \"Replication Error Codes\" (page 257). According to the manual, a replication slot has fallen more than 2 GB behind, and the remedy is to drain the slot with slotctl drain --force before restarting the follower.\n\n**What it means:** The follower's replication slot has lagged more than 2 GB behind the leader.\n\n**What to do before restarting:**\n1. Run `slotctl drain --force` on the affected replication slot.\n2. Only then restart the follower.\n\n**Caveats:**\n- The manual gives only this one line. It doesn't say what the `--force` flag discards or whether the drain causes data loss or a full resync. Check that before running it on a production cluster.\n- The search also surfaced an unrelated incident note (KX-5108, an oversized-batch limit), which doesn't apply here.\n- If this is a live ledger cluster, I'd confirm the change ticket is approved first, since most operations in this manual are gated on one.",
+        "seconds": 6.43,
+        "tools": [
+          "core.search_artifacts",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "Our follower is throwing error KX-5512. What does it mean and what should I do before restarting it?",
+      "scenario": "needle_very_large_attachment",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "phrasing",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 24405,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 118
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 71
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 29
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 64
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 30
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.00230925,
+        "error": null,
+        "input_tokens": 41842,
+        "model_calls": 3,
+        "output_tokens": 643,
+        "response": "The termination for convenience clause is clause 266 in the *Master Services Agreement - Northwind Data Services Ltd* (master-services-agreement.pdf), on page 118.\n\nThe notice period is **120 days**. The clause says that either party may terminate this Agreement for convenience on one hundred and twenty (120) days' written notice to the other party.\n\nThe surrounding text on page 118 is unrelated boilerplate, so the clause itself is the single sentence above. I did not find any other provision that modifies the notice period. If you need to confirm there are no carve-outs (for example, a minimum term or early-termination fee), I can search the agreement for those.",
+        "seconds": 6.39,
+        "tools": [
+          "core.artifact_read",
+          "core.artifact_read",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "Find the termination for convenience clause in this and tell me the notice period.",
+      "scenario": "find_in_this",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "follow_up",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 27
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 3
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 80
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 87
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 103
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0014226,
+        "error": null,
+        "input_tokens": 27464,
+        "model_calls": 2,
+        "output_tokens": 281,
+        "response": "The initial term is thirty-six months. Clause 6 (Term) on page 3 of master-services-agreement.pdf states that the initial term runs for thirty-six (36) months, starting on 1 February 2026.\n\nThis answer comes from the copy of the agreement uploaded in this conversation. I did not check the other copies of the master services agreement in the project, and the clauses on termination or renewal could affect the effective end date.",
+        "seconds": 5.23,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "How long is the initial term of this agreement?",
+      "scenario": "follow_up",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "follow_up",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 27
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 3
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 88
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 103
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 87
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 47
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 52
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 33
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 53
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 93
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0025345000000000003,
+        "error": null,
+        "input_tokens": 36798,
+        "model_calls": 2,
+        "output_tokens": 638,
+        "response": "On the term, I can now confirm from page 3 that clause 6 says the initial term is thirty-six months starting on 1 February 2026. My earlier answer was correct, but I had not actually read that text when I gave it.\n\nOn availability, clause 105 (Service Credits) on page 47 of the same agreement says that if monthly availability falls below 99.5 percent, the Customer receives a service credit of 7 percent of that month's charges for each full 0.5 percent below the target, capped at 35 percent. For example, if availability were 99.0 percent, that is one full 0.5 percent step below target, giving a 7 percent credit. The clause does not say whether the credit is applied automatically or must be claimed, and I did not find a termination right tied to availability in these passages. I have not read the full Service Levels section, so there may be other remedies, such as escalation or termination triggers, elsewhere in the agreement.",
+        "seconds": 7.2,
+        "tools": [
+          "core.search_artifacts",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "And what happens if availability drops below the target?",
+      "scenario": "follow_up",
+      "turn": 1
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "earlier_upload",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 12386,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 1
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 90
+          },
+          {
+            "cited": false,
+            "file": "reseller-agreement-summary.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 30
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 63
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 81
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 57
+          },
+          {
+            "cited": false,
+            "file": "insurance-schedule.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 97
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 71
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.002875985,
+        "error": null,
+        "input_tokens": 34269,
+        "model_calls": 3,
+        "output_tokens": 818,
+        "response": "The Northwind master services agreement sets the liability cap in clause 180, \"Limitation of Liability,\" on page 81 of master-services-agreement.pdf. It states that, except for breach of confidentiality, each party's total liability under this Agreement is limited to the charges paid in the twelve months before the claim and shall in no case exceed USD 2,400,000.\n\nSo the cap is the lower of two amounts: the charges paid in the twelve months before the claim, and an absolute ceiling of USD 2,400,000. Breach of confidentiality is carved out of the cap.\n\nTwo things to be aware of:\n- The same file was uploaded more than once (several copies of master-services-agreement.pdf appear in your files). I took this from one copy, and the other copies should contain the same clause, but I haven't checked them all.\n- The text layer is extracted from the PDF and the passages I read are dense, so I'd recommend confirming the figure against the signed original, especially if any amendments or Statements of Work modify it.",
+        "seconds": 8.33,
+        "tools": [
+          "core.search_artifacts",
+          "core.search_artifacts",
+          "core.artifact_read"
+        ]
+      },
+      "repeat": 1,
+      "say": "In the Northwind master services agreement I uploaded earlier, what is the liability cap?",
+      "scenario": "earlier_upload_new_chat",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "exact_identifier",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 12386,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 63
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 34
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 173
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 109
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.00081036,
+        "error": null,
+        "input_tokens": 17206,
+        "model_calls": 2,
+        "output_tokens": 409,
+        "response": "The certificate PO-77-1093-K is mentioned in **master-services-agreement.pdf**, in the section on insurance cover (clause 142, page 63).\n\nAccording to that passage, the Supplier must hold professional indemnity insurance of not less than USD 5,000,000 per claim, and that insurance is evidenced by certificate PO-77-1093-K. So the certificate covers the Supplier's professional indemnity insurance requirement under the agreement.\n\nThe same passage appears on page 63 of the file, and the search returned it under the artifact ID 0d502486-28d6-4ada-967b-d47032250c48. Your file list shows several copies of master-services-agreement.pdf, so this may be a different copy than the one you'd expect. I didn't read the full section around the clause, so if you need the exact surrounding terms (such as renewal or expiry of the policy), I can open that page for you.",
+        "seconds": 4.08,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "Which document mentions certificate PO-77-1093-K, and what does it cover?",
+      "scenario": "earlier_upload_exact_identifier",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "earlier_upload",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 12386,
+        "citations": [
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "benefits-faq.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.0007856599999999999,
+        "error": null,
+        "input_tokens": 16879,
+        "model_calls": 2,
+        "output_tokens": 425,
+        "response": "Your employee handbook answers this directly. In its Carry-over section, up to eight days of unused annual leave carry over to the next year, and carried-over days expire on 31 March.\n\nSo the short answer is:\n- **Carry-over allowance:** up to 8 days\n- **Expiry:** carried-over days lapse on 31 March of the following year\n\nA note on the other document: the benefits FAQ states that annual leave is 25 days plus public holidays; unused days do not carry over for contractors. That rule applies to contractors, so it shouldn't affect you if you're an employee. If you're a contractor, the carry-over rule may not apply to you, so check with HR.",
+        "seconds": 4.04,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "How many days of annual leave can I carry over, and when do they expire?",
+      "scenario": "earlier_upload_handbook",
+      "turn": 0
+    },
+    {
+      "answered": null,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "no_file_needed",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "q3-board-memo.pdf"
+        ],
+        "cost_usd": 0.00055685,
+        "error": null,
+        "input_tokens": 11710,
+        "model_calls": 1,
+        "output_tokens": 236,
+        "response": "The board memo is a two-page document titled \"Board Memo - Third Quarter 2026,\" and its content is mostly boilerplate contract-style clauses (the same few phrases about notices, change to the Service Description, and records repeated across sections). The only substantive business facts it states are that third-quarter revenue was EUR 18.4 million, up 11 percent year over year, and that the board approved opening a Lisbon office in January 2027.\n\nSo, in one sentence: it is a Q3 2026 board memo reporting EUR 18.4 million in third-quarter revenue (up 11%) and the board's approval to open a Lisbon office in January 2027, though much of its text is generic contract language that doesn't clearly fit a board memo.",
+        "seconds": 2.98,
+        "tools": []
+      },
+      "repeat": 1,
+      "say": "What is the board memo about, in one sentence?",
+      "scenario": "no_file_needed",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": false,
+      "grounded": null,
+      "kind": "no_file_needed",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "q3-board-memo.pdf"
+        ],
+        "cost_usd": 0.00073485,
+        "error": null,
+        "input_tokens": 14610,
+        "model_calls": 1,
+        "output_tokens": 12,
+        "response": "15% of 240 is 36.",
+        "seconds": 1.21,
+        "tools": []
+      },
+      "repeat": 1,
+      "say": "Unrelated: what is 15 percent of 240?",
+      "scenario": "no_file_needed",
+      "turn": 1
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "compare",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 118
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 117
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 119
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 60
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 70
+          }
+        ],
+        "conversation_files": [
+          "employee-handbook.docx",
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.004661500000000001,
+        "error": null,
+        "input_tokens": 57683,
+        "model_calls": 2,
+        "output_tokens": 715,
+        "response": "Here's the comparison. The two notice periods differ by a wide margin.\n\n**Employee resignation (Employee Handbook, \"Leaving > Resignation\")**\nAn employee who resigns gives four weeks' written notice to their manager. This is a unilateral right of the employee, and the handbook does not state a separate period for the employer.\n\n**Termination for convenience (Master Services Agreement, clause 266, p. 118)**\nEither party may terminate this Agreement for convenience on one hundred and twenty (120) days' written notice to the other party. The right is mutual, so the Customer and the Supplier (Northwind Data Services Ltd) each hold it.\n\n**Key differences**\n- **Length:** four weeks (about 28 days) for the employee, versus 120 days for either party under the MSA. The MSA period is more than four times longer.\n- **Form:** both require written notice.\n- **Who can use it:** the handbook gives the right to the employee only. The MSA gives it to both parties.\n\n**Caveats**\n- The MSA extract I searched is clause 266 on page 118. I did not read the full 120-page document, so I can't rule out other clauses (for example, a Statement of Work or a carve-out) that alter the position.\n- The handbook te",
+        "seconds": 7.59,
+        "tools": [
+          "core.search_artifacts",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "Compare the notice an employee gives to resign under the handbook with the notice either party needs to end the services agreement for convenience.",
+      "scenario": "compare_two_files",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "summary",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "employee-handbook.docx"
+        ],
+        "cost_usd": 0.00172795,
+        "error": null,
+        "input_tokens": 23071,
+        "model_calls": 1,
+        "output_tokens": 306,
+        "response": "I'll summarise the family leave section from the attached handbook. The attachment includes the relevant text and a table, so I don't need to search further.\n\n**Family leave entitlements** (from the Family leave section, Table 1):\n\n- **Primary caregiver:** 26 weeks of leave, with full pay for the first 16 weeks.\n- **Secondary caregiver:** 6 weeks of leave, with full pay.\n- **Adoption:** 26 weeks of leave, with full pay for the first 16 weeks.\n\nThe section introduction states only that \"Family leave entitlements are set out below,\" and the surrounding paragraphs are generic policy text (flexible working, development goals, expenses and similar) that don't address family leave. So the table above is the full set of family leave terms in this extract.\n\nTwo points to confirm against the full handbook: eligibility criteria, notice requirements, and whether pay conditions (such as service length) apply aren't stated in this extract.",
+        "seconds": 3.23,
+        "tools": []
+      },
+      "repeat": 1,
+      "say": "Summarise this handbook's family leave entitlements.",
+      "scenario": "summary_docx",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": false,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "non_english",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 118
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 64
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 41
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 71
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 27
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0015468,
+        "error": null,
+        "input_tokens": 26966,
+        "model_calls": 2,
+        "output_tokens": 629,
+        "response": "Encontrei a cl\u00e1usula no contrato. Segundo o **Contrato-Mestre de Servi\u00e7os (master-services-agreement.pdf), cl\u00e1usula 266 (Termination for Convenience), p\u00e1gina 118**, qualquer das partes pode rescindir este Contrato por conveni\u00eancia mediante aviso escrito de cento e vinte (120) dias \u00e0 outra parte.\n\nOu seja, o aviso pr\u00e9vio \u00e9 de **120 dias**, por escrito, e vale para ambas as partes.\n\nObserva\u00e7\u00e3o: a busca confirmou esse trecho, mas n\u00e3o li a cl\u00e1usula 266 na \u00edntegra. Se houver condi\u00e7\u00f5es adicionais (por exemplo, multas, cobran\u00e7as pendentes ou exce\u00e7\u00f5es em Statements of Work), elas n\u00e3o apareceram nos trechos que consultei. Posso verificar a p\u00e1gina 118 em detalhe, se quiser.",
+        "seconds": 6.59,
+        "tools": [
+          "core.search_artifacts",
+          "core.artifact_read"
+        ]
+      },
+      "repeat": 1,
+      "say": "Qual \u00e9 o aviso pr\u00e9vio para rescindir este contrato por conveni\u00eancia?",
+      "scenario": "non_english_question",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": false,
+      "cites_source": false,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "scanned",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "scanned-delivery-note.pdf"
+        ],
+        "cost_usd": 0.00027505,
+        "error": null,
+        "input_tokens": 9462,
+        "model_calls": 1,
+        "output_tokens": 122,
+        "response": "The attached delivery note (scanned-delivery-note.pdf, reference DN-4471-QX, dated 9 October 2026) shows **14 pallets** of cold-chain vaccine carriers, delivered to the **Ostrava depot** as the consignee. The note also records that the temperature log stayed within 2-8 C throughout and that the goods were received in good order.",
+        "seconds": 1.86,
+        "tools": []
+      },
+      "repeat": 1,
+      "say": "How many pallets were delivered on this note, and to which depot?",
+      "scenario": "scanned_pdf",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "spreadsheet",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "pricing-2026.xlsx"
+        ],
+        "cost_usd": 0.00030815,
+        "error": null,
+        "input_tokens": 9458,
+        "model_calls": 1,
+        "output_tokens": 189,
+        "response": "The attached pricing sheet answers both questions directly.\n\n**HX-220 gateway:** HX-220, Gateway, dual uplink, 1240, so the unit price is **\u20ac1,240**.\n\n**On-site installation:** The Services sheet lists On-site installation, day, 950, so the day rate is **\u20ac950**.\n\nBoth figures come from the attached pricing-2026.xlsx file, and the prices are in euros.",
+        "seconds": 3.41,
+        "tools": []
+      },
+      "repeat": 1,
+      "say": "What does the HX-220 gateway cost, and what is the day rate for on-site installation?",
+      "scenario": "spreadsheet_lookup",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "earlier_upload",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 6193,
+        "citations": [
+          {
+            "cited": true,
+            "file": "platform-operations-manual.pdf",
+            "page": 212
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 20
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 168
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 21
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 8
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.001497555,
+        "error": null,
+        "input_tokens": 17241,
+        "model_calls": 2,
+        "output_tokens": 352,
+        "response": "According to the platform operations manual (page 212, section 644 \"Ledger Backups\"), Backups of the ledger database are retained for 35 days, and a restore is tested on the first Tuesday of each quarter.\n\nSo in short:\n- **Retention:** ledger database backups are kept for 35 days.\n- **Restore testing:** restores are tested on the first Tuesday of each quarter.\n\nI found this in one passage only; the surrounding text is generic filler, so if this matters for an audit or incident, it's worth confirming against the current version of the manual.",
+        "seconds": 5.4,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 1,
+      "say": "How long are ledger database backups kept, and when are restores tested?",
+      "scenario": "earlier_upload_manual",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": false,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "inline",
+      "kind": "small_file",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 0,
+        "citations": [],
+        "conversation_files": [
+          "q3-board-memo.pdf"
+        ],
+        "cost_usd": 0.001467975,
+        "error": null,
+        "input_tokens": 11661,
+        "model_calls": 1,
+        "output_tokens": 197,
+        "response": "Third-quarter revenue was EUR 18.4 million, and the board approved opening a new office in Lisbon. The memo's section 5 (\"Third Quarter Results\") states that Third-quarter revenue was EUR 18.4 million, up 11 percent on the same quarter last year, and the board approved opening the Lisbon office in January 2027.\n\nThe attached q3-board-memo.pdf is the source for both answers. It is on page 2 of the document.",
+        "seconds": 3.04,
+        "tools": []
+      },
+      "repeat": 2,
+      "say": "What was revenue in the third quarter, and which office did the board approve?",
+      "scenario": "small_attachment",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "needle",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 109
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 81
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 90
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 119
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.001479,
+        "error": null,
+        "input_tokens": 26978,
+        "model_calls": 2,
+        "output_tokens": 491,
+        "response": "The main liability clause is clause 180 (Limitation of Liability), on page 81 of the agreement. It sets a single cap that applies to each party equally, rather than separate caps for each party.\n\n**The cap:** Under clause 180, each party's total liability under this Agreement is limited to the charges paid in the twelve months before the claim and shall in no case exceed USD 2,400,000. So each party's liability is capped at the lower of (a) the charges paid in the twelve months before the claim and (b) USD 2,400,000.\n\n**Exception:** The cap does not apply to breach of confidentiality. The clause opens with Except for breach of confidentiality, meaning liability for confidentiality breaches falls outside this limit.\n\nNote that the search results I retrieved only show the wording of clause 180 itself. I did not check whether other clauses (such as indemnities or data protection) carve out further exceptions or set separate caps, so you may want to confirm that before relying on this figure.",
+        "seconds": 6.81,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "What is the cap on each party's total liability under this agreement?",
+      "scenario": "needle_large_attachment",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "needle",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [
+          {
+            "cited": true,
+            "file": "platform-operations-manual.pdf",
+            "page": 257
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 91
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 20
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 181
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 214
+          }
+        ],
+        "conversation_files": [
+          "platform-operations-manual.pdf"
+        ],
+        "cost_usd": 0.0022704250000000004,
+        "error": null,
+        "input_tokens": 25692,
+        "model_calls": 2,
+        "output_tokens": 460,
+        "response": "KX-5512 is a replication error. According to the manual, error code KX-5512 means a replication slot has fallen more than 2 GB behind (platform-operations-manual.pdf, p. 257, section 780 \"Replication Error Codes\").\n\n**What to do before restarting the follower:**\n\n1. **Drain the slot first.** The manual says to drain the slot with slotctl drain --force before restarting the follower.\n\nNote that `--force` is a forceful option, so I'd confirm the replication state before running it, since it may discard the lagging slot's pending data. The passage I found doesn't spell out the consequences of `--force`, so check the manual's section on slot management or confirm with whoever owns the cluster if you're unsure.\n\n2. **Then restart the follower.**\n\nI searched the manual for this code and found only that one passage, so I can't confirm any further prerequisites (such as checking the lag size first) from the document.",
+        "seconds": 5.37,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "Our follower is throwing error KX-5512. What does it mean and what should I do before restarting it?",
+      "scenario": "needle_very_large_attachment",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "phrasing",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 118
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 71
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 29
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 64
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 30
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0013724000000000002,
+        "error": null,
+        "input_tokens": 25997,
+        "model_calls": 2,
+        "output_tokens": 474,
+        "response": "The termination for convenience clause is clause 266 in the Master Services Agreement (Northwind Data Services Ltd), on page 118. The notice period is **120 days**. The clause says that either party may terminate this Agreement for convenience on one hundred and twenty (120) days' written notice to the other party.\n\nNote that the search found this passage on page 118, and the file's outline also lists clause 266 there. I did not read the full clause page directly, so you may want to confirm the wording in context.",
+        "seconds": 6.37,
+        "tools": [
+          "core.artifact_read",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "Find the termination for convenience clause in this and tell me the notice period.",
+      "scenario": "find_in_this",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "follow_up",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 27
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 3
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 80
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 87
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 103
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0014889,
+        "error": null,
+        "input_tokens": 27692,
+        "model_calls": 2,
+        "output_tokens": 368,
+        "response": "The initial term is 36 months. Clause 6 (Term) on page 3 of the Master Services Agreement with Northwind Data Services Ltd states that the initial term of this Agreement is thirty-six (36) months starting on 1 February 2026.\n\nThat makes the initial term run from 1 February 2026 for 36 months.",
+        "seconds": 5.26,
+        "tools": [
+          "core.search_artifacts",
+          "core.artifact_read"
+        ]
+      },
+      "repeat": 2,
+      "say": "How long is the initial term of this agreement?",
+      "scenario": "follow_up",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "follow_up",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 3
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 103
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 47
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 52
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 75
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 33
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0023281,
+        "error": null,
+        "input_tokens": 34784,
+        "model_calls": 2,
+        "output_tokens": 628,
+        "response": "I re-checked the term clause: clause 6 on page 3 does say the initial term is thirty-six (36) months starting on 1 February 2026, so my earlier answer holds. I should have confirmed that before stating it.\n\nOn availability, the Service Credits clause (clause 105, page 47) says that if monthly availability falls below 99.5 percent, the Customer receives a service credit of 7 percent of that month's charges for each full 0.5 percent below the target, capped at 35 percent.\n\nA few caveats:\n- The search result for clause 105 is a passage from the text layer, and the clause is printed on page 47, so it's worth reading the full section to confirm nothing (such as exclusions or claim procedures) follows it.\n- The Service Levels clause (118, page 52) may set out the availability target and measurement method, and I haven't yet read it. Let me know if you want me to check that too.",
+        "seconds": 5.48,
+        "tools": [
+          "core.artifact_read",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "And what happens if availability drops below the target?",
+      "scenario": "follow_up",
+      "turn": 1
+    },
+    {
+      "answered": false,
+      "cites_page": false,
+      "cites_source": false,
+      "failure": "model",
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "earlier_upload",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [
+        "says near-miss ['1,000,000']"
+      ],
+      "record": {
+        "cached_input_tokens": 12386,
+        "citations": [
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 1
+          },
+          {
+            "cited": true,
+            "file": "insurance-schedule.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 90
+          },
+          {
+            "cited": false,
+            "file": "reseller-agreement-summary.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 30
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 81
+          },
+          {
+            "cited": false,
+            "file": "mutual-nda-acme.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 88
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.002623185,
+        "error": null,
+        "input_tokens": 31311,
+        "model_calls": 3,
+        "output_tokens": 904,
+        "response": "The Northwind master services agreement caps liability at USD 2,400,000. Clause 180 (Limitation of Liability) in the master-services-agreement.pdf, on page 80 of that file, says that except for breach of confidentiality, each party's total liability under this Agreement is limited to the charges paid in the twelve months before the claim and shall in no case exceed USD 2,400,000.\n\nSo the cap is the lower of two measures: the charges paid in the twelve months before the claim, or USD 2,400,000. Claims for breach of confidentiality are carved out of that cap.\n\nNote that the search turned up several copies of the MSA (the uploads are indexed under different artifact IDs), and I've only checked the clause in the copy at artifact 3efe8fa7. The other copies may differ, so you may want to confirm they contain the same clause. The GBP 10,000,000 and EUR 1,000,000 figures I mentioned earlier come from an insurance schedule and a reseller summary, not from this agreement.",
+        "seconds": 9.58,
+        "tools": [
+          "core.search_artifacts",
+          "core.search_artifacts",
+          "core.artifact_read"
+        ]
+      },
+      "repeat": 2,
+      "say": "In the Northwind master services agreement I uploaded earlier, what is the liability cap?",
+      "scenario": "earlier_upload_new_chat",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "exact_identifier",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 12386,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 63
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 34
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 109
+          },
+          {
+            "cited": false,
+            "file": "scanned-delivery-note.pdf",
+            "page": 1
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.00078076,
+        "error": null,
+        "input_tokens": 17120,
+        "model_calls": 2,
+        "output_tokens": 367,
+        "response": "The certificate is mentioned in **master-services-agreement.pdf**, on page 63 (artifact ID 3efe8fa7-13da-4816-9db2-184033856337).\n\nThe passage sits in the Insurance Cover clause (clause 142). It says the Supplier must hold professional indemnity insurance of at least USD 5,000,000 per claim, and that this insurance is evidenced by certificate PO-77-1093-K. So the certificate is proof of the Supplier's professional indemnity cover, not a general or unrelated certificate.\n\nTwo notes on the search results:\n- The same passage appears twice in the search output, but it is a single clause.\n- Other matches in the search (the platform operations manual and a delivery note) do not mention PO-77-1093-K.",
+        "seconds": 5.01,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "Which document mentions certificate PO-77-1093-K, and what does it cover?",
+      "scenario": "earlier_upload_exact_identifier",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "earlier_upload",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 12386,
+        "citations": [
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "benefits-faq.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.00072426,
+        "error": null,
+        "input_tokens": 16825,
+        "model_calls": 2,
+        "output_tokens": 313,
+        "response": "According to the employee handbook, up to eight days of unused annual leave can carry over to the next year, and carried-over days expire on 31 March. The relevant passage is in the \"Leave > Annual leave > Carry-over\" section of employee-handbook.docx.\n\nTwo caveats:\n\n- The benefits FAQ (benefits-faq.md) states that unused days do not carry over for contractors, so this applies to employees rather than contractors.\n- The files I searched don't state whether there are exceptions or whether your own contract differs, so it's worth checking your employment contract or with HR if your situation is unusual.",
+        "seconds": 5.04,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "How many days of annual leave can I carry over, and when do they expire?",
+      "scenario": "earlier_upload_handbook",
+      "turn": 0
+    },
+    {
+      "answered": null,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "no_file_needed",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "q3-board-memo.pdf"
+        ],
+        "cost_usd": 0.00050175,
+        "error": null,
+        "input_tokens": 11694,
+        "model_calls": 1,
+        "output_tokens": 129,
+        "response": "The board memo is a Q3 2026 board memo whose sections (Purpose, Trading Update, Outlook, Decisions, Third Quarter Results) are mostly boilerplate contract-style clauses, and its only concrete business content is that third-quarter revenue was EUR 18.4 million, up 11 percent year on year, and the board approved opening a Lisbon office in January 2027.",
+        "seconds": 2.47,
+        "tools": []
+      },
+      "repeat": 2,
+      "say": "What is the board memo about, in one sentence?",
+      "scenario": "no_file_needed",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": false,
+      "grounded": null,
+      "kind": "no_file_needed",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "q3-board-memo.pdf"
+        ],
+        "cost_usd": 0.00073035,
+        "error": null,
+        "input_tokens": 14490,
+        "model_calls": 1,
+        "output_tokens": 27,
+        "response": "15 percent of 240 is 36 (240 \u00d7 0.15 = 36).",
+        "seconds": 1.74,
+        "tools": []
+      },
+      "repeat": 2,
+      "say": "Unrelated: what is 15 percent of 240?",
+      "scenario": "no_file_needed",
+      "turn": 1
+    },
+    {
+      "answered": true,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "compare",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 118
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 117
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 119
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 60
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 70
+          }
+        ],
+        "conversation_files": [
+          "employee-handbook.docx",
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0047083,
+        "error": null,
+        "input_tokens": 57641,
+        "model_calls": 2,
+        "output_tokens": 817,
+        "response": "Here's how the two compare, based on what the files say.\n\n**Employee resignation (Employee Handbook, \"Leaving > Resignation\")**\nThe handbook states that Employees who resign give four weeks' written notice to their manager. That is a one-way notice from the employee to their manager, with a fixed length of four weeks, and it must be in writing.\n\n**Termination for convenience (Master Services Agreement, clause 266)**\nThe agreement says that either party may terminate this Agreement for convenience on one hundred and twenty (120) days' written notice to the other party. The right is mutual, so either the Customer or the supplier (Northwind Data Services Ltd) can use it, and the notice is 120 days, in writing.\n\n**Key differences**\n- **Length:** four weeks (about 28 days) for the employee versus 120 days for the services agreement, roughly four times as long.\n- **Who can give it:** the employee's notice runs only from employee to manager, while the services agreement's right belongs to either party.\n- **Form:** both must be written. The handbook passage doesn't say whether the notice must be given to a particular person beyond \"their manager,\" while the agreement addresses notice to \"t",
+        "seconds": 9.7,
+        "tools": [
+          "core.search_artifacts",
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "Compare the notice an employee gives to resign under the handbook with the notice either party needs to end the services agreement for convenience.",
+      "scenario": "compare_two_files",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "summary",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": true,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "employee-handbook.docx",
+            "page": null
+          }
+        ],
+        "conversation_files": [
+          "employee-handbook.docx"
+        ],
+        "cost_usd": 0.0036549000000000004,
+        "error": null,
+        "input_tokens": 48877,
+        "model_calls": 2,
+        "output_tokens": 463,
+        "response": "The handbook's Family leave section has a single table, which sets out three leave types:\n\n| Leave type | Duration | Pay |\n|---|---|---|\n| Primary caregiver | 26 weeks | Full pay for 16 weeks |\n| Secondary caregiver | 6 weeks | Full pay |\n| Adoption | 26 weeks | Full pay for 16 weeks |\n\nIn short, primary caregivers and adopting employees get 26 weeks' leave, with full pay for the first 16 weeks. Secondary caregivers get 6 weeks' leave at full pay.\n\nThe section's introduction says only that \"Family leave entitlements are set out below,\" so the table is the whole of the family leave content. The handbook doesn't say how the remaining weeks are paid or whether there are eligibility conditions. Those details would need to come from HR or another policy document. The table is in the Family leave section of the employee handbook (employee-handbook.docx).",
+        "seconds": 4.8,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "Summarise this handbook's family leave entitlements.",
+      "scenario": "summary_docx",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": false,
+      "cites_source": true,
+      "failure": null,
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "non_english",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 16270,
+        "citations": [
+          {
+            "cited": true,
+            "file": "master-services-agreement.pdf",
+            "page": 118
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 71
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 29
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 64
+          },
+          {
+            "cited": false,
+            "file": "master-services-agreement.pdf",
+            "page": 30
+          }
+        ],
+        "conversation_files": [
+          "master-services-agreement.pdf"
+        ],
+        "cost_usd": 0.0014546000000000001,
+        "error": null,
+        "input_tokens": 25994,
+        "model_calls": 2,
+        "output_tokens": 639,
+        "response": "Segundo o contrato, o aviso pr\u00e9vio para rescis\u00e3o por conveni\u00eancia \u00e9 de **120 dias**. A cl\u00e1usula 266 (p\u00e1gina 118 do arquivo master-services-agreement.pdf) estabelece que either party may terminate this Agreement for convenience on one hundred and twenty (120) days' written notice to the other party, ou seja, qualquer das partes pode rescindir o contrato por conveni\u00eancia mediante notifica\u00e7\u00e3o escrita de 120 dias \u00e0 outra parte.\n\nObserva\u00e7\u00f5es:\n- O texto recuperado n\u00e3o trouxe outros requisitos (como forma espec\u00edfica de notifica\u00e7\u00e3o ou eventual multa), mas a cl\u00e1usula de Notices (se\u00e7\u00e3o 183, por exemplo) pode definir como a notifica\u00e7\u00e3o deve ser enviada. Posso verificar isso se quiser.\n- H\u00e1 mais de uma c\u00f3pia deste contrato na sua base de arquivos (v\u00e1rias vers\u00f5es de master-services-agreement.pdf). Os trechos que consultei vieram do arquivo com o ID a989c455-d817-41a5-b855-8cf9bd420e3c; se outra vers\u00e3o tiver um prazo diferente, vale conferir qual \u00e9 a vigente.",
+        "seconds": 8.08,
+        "tools": [
+          "core.search_artifacts",
+          "core.artifact_read"
+        ]
+      },
+      "repeat": 2,
+      "say": "Qual \u00e9 o aviso pr\u00e9vio para rescindir este contrato por conveni\u00eancia?",
+      "scenario": "non_english_question",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": false,
+      "cites_source": false,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "scanned",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "scanned-delivery-note.pdf"
+        ],
+        "cost_usd": 0.00027825,
+        "error": null,
+        "input_tokens": 9459,
+        "model_calls": 1,
+        "output_tokens": 129,
+        "response": "The delivery note is attached directly, so I can answer from it without a search.\n\nAccording to the note (Reference DN-4471-QX, dated 9 October 2026), **14 pallets** of cold-chain vaccine carriers were delivered, and the consignee is the **Ostrava depot**. The note also records that the temperature log stayed within 2\u20138 \u00b0C throughout and that the goods were received in good order.",
+        "seconds": 1.77,
+        "tools": []
+      },
+      "repeat": 2,
+      "say": "How many pallets were delivered on this note, and to which depot?",
+      "scenario": "scanned_pdf",
+      "turn": 0
+    },
+    {
+      "answered": true,
+      "cites_page": null,
+      "cites_source": null,
+      "failure": null,
+      "files_needed": true,
+      "grounded": null,
+      "kind": "spreadsheet",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [],
+      "record": {
+        "cached_input_tokens": 8135,
+        "citations": [],
+        "conversation_files": [
+          "pricing-2026.xlsx"
+        ],
+        "cost_usd": 0.00027025,
+        "error": null,
+        "input_tokens": 9464,
+        "model_calls": 1,
+        "output_tokens": 112,
+        "response": "The attached pricing sheet (pricing-2026.xlsx) answers both questions directly.\n\n**HX-220 gateway:** \u20ac1,240 per unit. It's listed on the Hardware sheet as \"Gateway, dual uplink.\"\n\n**On-site installation:** \u20ac950 per day. It's listed on the Services sheet with the unit \"day.\"",
+        "seconds": 3.3,
+        "tools": []
+      },
+      "repeat": 2,
+      "say": "What does the HX-220 gateway cost, and what is the day rate for on-site installation?",
+      "scenario": "spreadsheet_lookup",
+      "turn": 0
+    },
+    {
+      "answered": false,
+      "cites_page": true,
+      "cites_source": true,
+      "failure": "model",
+      "files_needed": true,
+      "grounded": "tool",
+      "kind": "earlier_upload",
+      "model": "anthropic:claude-haiku-5-5",
+      "problems": [
+        "says near-miss ['14 days']"
+      ],
+      "record": {
+        "cached_input_tokens": 6193,
+        "citations": [
+          {
+            "cited": true,
+            "file": "platform-operations-manual.pdf",
+            "page": 212
+          },
+          {
+            "cited": true,
+            "file": "backup-policy-legacy.md",
+            "page": null
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 168
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 20
+          },
+          {
+            "cited": false,
+            "file": "platform-operations-manual.pdf",
+            "page": 21
+          }
+        ],
+        "conversation_files": [],
+        "cost_usd": 0.001486755,
+        "error": null,
+        "input_tokens": 17338,
+        "model_calls": 2,
+        "output_tokens": 311,
+        "response": "According to the platform operations manual (page 212, section 644 \"Ledger Backups\"), backups of the ledger database are kept for 35 days, and a restore is tested on the first Tuesday of each quarter.\n\nA separate file, backup-policy-legacy.md, says warehouse snapshots are kept for 14 days with monthly restore tests. That document covers the reporting warehouse, not the ledger database, so it doesn't apply here. It may be outdated, so I'd treat the operations manual as the authoritative source for the ledger.",
+        "seconds": 7.41,
+        "tools": [
+          "core.search_artifacts"
+        ]
+      },
+      "repeat": 2,
+      "say": "How long are ledger database backups kept, and when are restores tested?",
+      "scenario": "earlier_upload_manual",
+      "turn": 0
+    }
+  ],
+  "uploads": [
+    {
+      "chat": "library",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "84486c6d-85ec-4222-a86a-108444241744",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 156.13,
+      "size": 686401,
+      "source_id": "0d502486-28d6-4ada-967b-d47032250c48"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 863,
+      "content_type": "application/pdf",
+      "derived_id": "84ba91bb-33ad-45cb-91b8-0386f7451526",
+      "filename": "platform-operations-manual.pdf",
+      "index_error": null,
+      "index_seconds": 464.98,
+      "size": 1725455,
+      "source_id": "75283838-fdf9-4a13-90a4-5ff16a0f9f40"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 39,
+      "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "derived_id": "c4154fce-ff38-47be-8f76-359f3fbedb52",
+      "filename": "employee-handbook.docx",
+      "index_error": null,
+      "index_seconds": 14.55,
+      "size": 40600,
+      "source_id": "892deb15-ff37-4892-8dfc-b8fad8237ae3"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 6,
+      "content_type": "application/pdf",
+      "derived_id": "29510449-7466-4a97-9a29-22e416a350ed",
+      "filename": "q3-board-memo.pdf",
+      "index_error": null,
+      "index_seconds": 2.51,
+      "size": 11722,
+      "source_id": "65cf75f1-20f9-4494-b268-a545aeb6c91c"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "application/pdf",
+      "derived_id": "d40c0f30-1193-4163-96a9-391ca70662a2",
+      "filename": "scanned-delivery-note.pdf",
+      "index_error": null,
+      "index_seconds": 1.86,
+      "size": 108354,
+      "source_id": "845a58eb-aa39-4bbe-95e8-2f8c97c57857"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "derived_id": "d6d9fd38-9d4b-4ad0-9230-83068f63a992",
+      "filename": "pricing-2026.xlsx",
+      "index_error": null,
+      "index_seconds": 1.99,
+      "size": 5613,
+      "source_id": "e78efdbb-53f7-4e05-8b94-54e11d390e13"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "4a36900a-bd50-4df8-b62a-4a10f7e17633",
+      "filename": "mutual-nda-acme.md",
+      "index_error": null,
+      "index_seconds": 2.1,
+      "size": 1362,
+      "source_id": "9e63ca0f-3e61-4de3-9522-6dde73209dad"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "c98a68f8-3671-422c-a3f2-54817fb19112",
+      "filename": "reseller-agreement-summary.md",
+      "index_error": null,
+      "index_seconds": 2.47,
+      "size": 1419,
+      "source_id": "46390c26-bed3-4245-ab0f-ef1250a41444"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "fafc68c8-9bdf-43ae-84d7-9d19d5525a6a",
+      "filename": "cloud-hosting-terms.md",
+      "index_error": null,
+      "index_seconds": 1.95,
+      "size": 1399,
+      "source_id": "00eec51c-32cd-452a-b8dd-2233971623ea"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "89c3a2e7-48a0-498c-b5b8-24d340e41592",
+      "filename": "facilities-contract.md",
+      "index_error": null,
+      "index_seconds": 1.88,
+      "size": 1330,
+      "source_id": "637f87fb-bd1d-4a6a-8e13-be065e18da88"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "50e4698e-0f34-4136-b6b4-bf25c6935da1",
+      "filename": "consulting-sow-7.md",
+      "index_error": null,
+      "index_seconds": 2.2,
+      "size": 1481,
+      "source_id": "665b258a-3e16-499a-b145-833a551b1069"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "78b38e7c-1da8-4394-8e2c-35438aa9d06d",
+      "filename": "insurance-schedule.md",
+      "index_error": null,
+      "index_seconds": 1.96,
+      "size": 1281,
+      "source_id": "36e46b4a-13e4-4112-aa97-f5c89be5315f"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "1a1e217a-0e6b-4494-88b6-332c8775b57b",
+      "filename": "incident-2026-09.md",
+      "index_error": null,
+      "index_seconds": 2.03,
+      "size": 1058,
+      "source_id": "d3080366-d55f-442c-99ef-84d52d220c7b"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "a9221cdb-1378-4cac-8468-4d9e4f818954",
+      "filename": "backup-policy-legacy.md",
+      "index_error": null,
+      "index_seconds": 1.85,
+      "size": 1035,
+      "source_id": "8f91ec4b-e387-4998-93dd-7148738524d3"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "f3acedcc-a8a6-4429-8428-a0405838c9ba",
+      "filename": "oncall-handover.md",
+      "index_error": null,
+      "index_seconds": 1.92,
+      "size": 1028,
+      "source_id": "95cff524-1b4c-47a9-bd4f-570c2cc58989"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "6b3f0fbc-1b7f-4471-85e5-62e61b986954",
+      "filename": "capacity-plan-2027.md",
+      "index_error": null,
+      "index_seconds": 2.18,
+      "size": 1006,
+      "source_id": "6a0e2404-c3a4-4062-b615-23eaca8b72d5"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "21bf80a3-6192-42c0-87c9-37bf9d9ca6ac",
+      "filename": "travel-policy.md",
+      "index_error": null,
+      "index_seconds": 1.94,
+      "size": 998,
+      "source_id": "42cddb07-02ef-4214-8270-f0c074322210"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "bc3ad057-9d50-4af8-80c0-913c608a1a8a",
+      "filename": "benefits-faq.md",
+      "index_error": null,
+      "index_seconds": 1.84,
+      "size": 1051,
+      "source_id": "ff17c90b-e1a5-429e-a2ff-7ed71dafe8b2"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "436ab1ca-4cb9-49d1-970c-2e22b29cb6c3",
+      "filename": "remote-work-guidelines.md",
+      "index_error": null,
+      "index_seconds": 1.95,
+      "size": 982,
+      "source_id": "00d24714-95a6-495a-acaf-eb8463670ce1"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "81959970-dd1b-4e54-80e9-f8e6bebf1736",
+      "filename": "probation-policy.md",
+      "index_error": null,
+      "index_seconds": 2.08,
+      "size": 1008,
+      "source_id": "ef55b146-c574-4983-a339-ff8d52e024ad"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "e2eafc13-5de4-4f2d-a8c4-f51bee2c0894",
+      "filename": "q2-board-memo.md",
+      "index_error": null,
+      "index_seconds": 2.19,
+      "size": 1386,
+      "source_id": "edff01a8-d70a-4ec4-bbcb-8bd0397097bd"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "f9602792-f1fc-4da1-9262-9846cc782cb2",
+      "filename": "q4-forecast.md",
+      "index_error": null,
+      "index_seconds": 1.9,
+      "size": 1196,
+      "source_id": "d5c5abb8-8869-45c3-93eb-9e33a9617384"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "631864af-10f4-4b1e-b77a-44ea39891d34",
+      "filename": "delivery-note-dn-4410.md",
+      "index_error": null,
+      "index_seconds": 1.98,
+      "size": 1102,
+      "source_id": "c66912aa-0a73-4eba-9762-1276f819fc0e"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "5b8defde-a667-4bf4-995f-ac57fe8ed11c",
+      "filename": "price-list-2025.md",
+      "index_error": null,
+      "index_seconds": 1.87,
+      "size": 1437,
+      "source_id": "1023d3b6-1e6c-4b3d-b671-bbd22a08ec3b"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "9eab8f01-25ee-40f0-8727-38881968d9f0",
+      "filename": "supplier-onboarding.md",
+      "index_error": null,
+      "index_seconds": 1.94,
+      "size": 1375,
+      "source_id": "734b8a92-1bb3-4c26-9fb9-612dc0d62d39"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "fa20c2cf-cb39-4d36-b0fc-853403c307cd",
+      "filename": "security-annex.md",
+      "index_error": null,
+      "index_seconds": 2.13,
+      "size": 1040,
+      "source_id": "6cfb31cd-d2fc-40db-b4e9-7da229244ca7"
+    },
+    {
+      "chat": "small_attachment",
+      "chunks_indexed": 6,
+      "content_type": "application/pdf",
+      "derived_id": "d60ca52b-4ee4-4331-940b-37eab7264e1a",
+      "filename": "q3-board-memo.pdf",
+      "index_error": null,
+      "index_seconds": 2.82,
+      "size": 11722,
+      "source_id": "ebdc571e-da18-4f0a-aba5-802eed22a6ef"
+    },
+    {
+      "chat": "needle_large_attachment",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "f5ee88e7-e643-47f7-901b-177e89c0bd7b",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 137.95,
+      "size": 686401,
+      "source_id": "0f0dfa36-8552-467b-a37d-0f97603bc09f"
+    },
+    {
+      "chat": "needle_very_large_attachment",
+      "chunks_indexed": 863,
+      "content_type": "application/pdf",
+      "derived_id": "065029f2-d4c3-47e4-9e8d-2d40ae95fd49",
+      "filename": "platform-operations-manual.pdf",
+      "index_error": null,
+      "index_seconds": 318.17,
+      "size": 1725455,
+      "source_id": "e052a3b2-c349-4624-aa57-a10fdd6ec0df"
+    },
+    {
+      "chat": "find_in_this",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "ffcc9eed-9a10-4adc-9136-8c3da9daab9d",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 95.78,
+      "size": 686401,
+      "source_id": "727ec14e-14f5-45eb-a0f0-90a8baeca0e2"
+    },
+    {
+      "chat": "follow_up",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "a888d3c4-c10c-4738-b47a-433e98390dbb",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 70.86,
+      "size": 686401,
+      "source_id": "64823dd0-62a5-4d9c-823b-f87edc86265e"
+    },
+    {
+      "chat": "no_file_needed",
+      "chunks_indexed": 6,
+      "content_type": "application/pdf",
+      "derived_id": "8f3a9643-bf8f-48b5-a002-07bc63c30523",
+      "filename": "q3-board-memo.pdf",
+      "index_error": null,
+      "index_seconds": 1.35,
+      "size": 11722,
+      "source_id": "c0e81a10-8218-4838-9e93-7ba477fd3f77"
+    },
+    {
+      "chat": "compare_two_files",
+      "chunks_indexed": 39,
+      "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "derived_id": "d23cbc01-50ed-4f7e-a01b-be23ba046c72",
+      "filename": "employee-handbook.docx",
+      "index_error": null,
+      "index_seconds": 6.66,
+      "size": 40600,
+      "source_id": "36e1932f-580e-43f7-860e-cf7f4c6b03bb"
+    },
+    {
+      "chat": "compare_two_files",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "e5a3e42f-d4fe-4923-91fc-7b453be93fa7",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 126.49,
+      "size": 686401,
+      "source_id": "83953869-f79b-4ded-83fd-d83b65d346e2"
+    },
+    {
+      "chat": "summary_docx",
+      "chunks_indexed": 39,
+      "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "derived_id": "3af313b2-fe5a-42cf-8e37-f1bc1335cbf9",
+      "filename": "employee-handbook.docx",
+      "index_error": null,
+      "index_seconds": 21.49,
+      "size": 40600,
+      "source_id": "246a3e34-37c4-400a-b36e-d58fa20a3479"
+    },
+    {
+      "chat": "non_english_question",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "1c9a471a-0d7d-4a49-842a-d9466daf53bf",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 171.05,
+      "size": 686401,
+      "source_id": "d905c7f5-b2ad-4ced-b674-3185957b15ad"
+    },
+    {
+      "chat": "scanned_pdf",
+      "chunks_indexed": 1,
+      "content_type": "application/pdf",
+      "derived_id": "eccdda61-16c7-440d-a801-2a4cdb7ebac9",
+      "filename": "scanned-delivery-note.pdf",
+      "index_error": null,
+      "index_seconds": 0.69,
+      "size": 108354,
+      "source_id": "636b7d3c-a920-4c3a-8e40-97e1168725e1"
+    },
+    {
+      "chat": "spreadsheet_lookup",
+      "chunks_indexed": 1,
+      "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "derived_id": "350d5997-d98d-459f-9ff9-79890feb6a26",
+      "filename": "pricing-2026.xlsx",
+      "index_error": null,
+      "index_seconds": 2.12,
+      "size": 5613,
+      "source_id": "a7e02475-e6b2-458e-9047-8a3b1b128b17"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "c1c8f314-b5ad-4d87-a4bd-dbdc4ca829cd",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 198.61,
+      "size": 686401,
+      "source_id": "caca4ebd-d76c-4e3e-89b5-1e8eb0d5eaa1"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 863,
+      "content_type": "application/pdf",
+      "derived_id": "a9acfe65-30f9-4a47-94ac-ac30a05dfe6d",
+      "filename": "platform-operations-manual.pdf",
+      "index_error": null,
+      "index_seconds": 470.65,
+      "size": 1725455,
+      "source_id": "e759b6a3-64bd-4439-98ca-c8dfa65e1365"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 39,
+      "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "derived_id": "a342bab1-009f-4d47-a05c-17d38c1c40bc",
+      "filename": "employee-handbook.docx",
+      "index_error": null,
+      "index_seconds": 13.4,
+      "size": 40600,
+      "source_id": "ec8be178-bd80-44b6-95a8-b876f7b74e19"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 6,
+      "content_type": "application/pdf",
+      "derived_id": "b6a6c4b7-bc1c-438c-a548-6f591412a5af",
+      "filename": "q3-board-memo.pdf",
+      "index_error": null,
+      "index_seconds": 2.65,
+      "size": 11722,
+      "source_id": "f37965f9-138e-4240-a3c3-0dd8ec02728d"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "application/pdf",
+      "derived_id": "f435e752-0b34-466b-ae8e-f1b01f82f3b5",
+      "filename": "scanned-delivery-note.pdf",
+      "index_error": null,
+      "index_seconds": 1.82,
+      "size": 108354,
+      "source_id": "6915217b-34af-4c63-b934-c8892906cf3a"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "derived_id": "7c71122e-0e76-4aa2-928c-3693f34a1714",
+      "filename": "pricing-2026.xlsx",
+      "index_error": null,
+      "index_seconds": 2.0,
+      "size": 5613,
+      "source_id": "ac20b07c-428d-46cc-8a29-f21ad58356e5"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "ff7c79ad-6c32-4688-bbad-9a3309467431",
+      "filename": "mutual-nda-acme.md",
+      "index_error": null,
+      "index_seconds": 2.14,
+      "size": 1362,
+      "source_id": "352ccbdf-f2b0-4d2e-a146-b46de0c1a53d"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "1d830121-519e-4728-a888-b73269f04405",
+      "filename": "reseller-agreement-summary.md",
+      "index_error": null,
+      "index_seconds": 2.15,
+      "size": 1419,
+      "source_id": "af70d183-8780-4d48-b63e-b7c703d146ba"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "f4e573df-ecd9-4316-ab37-c8e631b25f7d",
+      "filename": "cloud-hosting-terms.md",
+      "index_error": null,
+      "index_seconds": 1.96,
+      "size": 1399,
+      "source_id": "9809aed6-63de-443b-a86f-ef69e030b1ff"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "ad41334e-84ab-4530-8a7e-4fb2b3933f8f",
+      "filename": "facilities-contract.md",
+      "index_error": null,
+      "index_seconds": 1.94,
+      "size": 1330,
+      "source_id": "d60d7cdf-bca8-45f9-9776-09c0847cddde"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "02624d00-f2b9-4213-920f-04330356162a",
+      "filename": "consulting-sow-7.md",
+      "index_error": null,
+      "index_seconds": 1.97,
+      "size": 1481,
+      "source_id": "988d20ee-89d2-4444-99ae-a5a7b2060a24"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "47be8d87-0606-42ee-a2e8-f601731fe04e",
+      "filename": "insurance-schedule.md",
+      "index_error": null,
+      "index_seconds": 2.23,
+      "size": 1281,
+      "source_id": "a3a4a1ca-0819-4d86-9a9f-fe159e21fa78"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "b4e9a9c6-1c2e-427e-8f06-63ade83692ff",
+      "filename": "incident-2026-09.md",
+      "index_error": null,
+      "index_seconds": 1.98,
+      "size": 1058,
+      "source_id": "1e44aaa9-3e8d-4738-807e-2030e1aca297"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "b05a0a51-fb67-4733-ab7f-d4dc880d610c",
+      "filename": "backup-policy-legacy.md",
+      "index_error": null,
+      "index_seconds": 1.87,
+      "size": 1035,
+      "source_id": "15c37646-e5a4-4e8a-8da2-c11dc89ad81e"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "140adc6e-4259-4468-9734-477155eebfe7",
+      "filename": "oncall-handover.md",
+      "index_error": null,
+      "index_seconds": 1.96,
+      "size": 1028,
+      "source_id": "ce2dbe08-6c9d-4f08-aea9-a6aae84064ac"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "5fdf260b-dee2-4ec4-9a07-9dd4648bc441",
+      "filename": "capacity-plan-2027.md",
+      "index_error": null,
+      "index_seconds": 1.91,
+      "size": 1006,
+      "source_id": "e8cc0491-d0e7-42fe-a50b-ca049bc34be9"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "9fe6c739-79bb-413b-9857-a432c494f16c",
+      "filename": "travel-policy.md",
+      "index_error": null,
+      "index_seconds": 2.18,
+      "size": 998,
+      "source_id": "eb5522fc-cab6-4b13-ada0-c129a5cf6bd5"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "3d0551e5-9811-4403-bb06-1ada8509892a",
+      "filename": "benefits-faq.md",
+      "index_error": null,
+      "index_seconds": 2.02,
+      "size": 1051,
+      "source_id": "780d05b1-a5c1-4f9d-8499-12f3ad118b0b"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "d1bd0b3c-919a-40d0-b2c1-bd1f93fe0872",
+      "filename": "remote-work-guidelines.md",
+      "index_error": null,
+      "index_seconds": 1.82,
+      "size": 982,
+      "source_id": "03f1a504-e5ab-408d-b12d-58ab65206682"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "eb9d21cb-3617-45cd-9ef4-d19a4d986ac7",
+      "filename": "probation-policy.md",
+      "index_error": null,
+      "index_seconds": 1.92,
+      "size": 1008,
+      "source_id": "78b87978-7e6a-469f-9614-314ff8637a2b"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "0b398708-fd75-4b59-b643-f6991be974e7",
+      "filename": "q2-board-memo.md",
+      "index_error": null,
+      "index_seconds": 1.96,
+      "size": 1386,
+      "source_id": "7df4b03d-6e6e-470b-ad8f-3b0bed9509f0"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "3efcf658-bb4b-4a80-831d-614ed95c11d4",
+      "filename": "q4-forecast.md",
+      "index_error": null,
+      "index_seconds": 2.23,
+      "size": 1196,
+      "source_id": "e3c9496f-1b08-4909-b582-613352f91868"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "0905f087-7941-4325-8e3f-07e07efd643c",
+      "filename": "delivery-note-dn-4410.md",
+      "index_error": null,
+      "index_seconds": 2.29,
+      "size": 1102,
+      "source_id": "5794cc56-8afa-44b2-8889-3fb92f3c934d"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "4681596f-4ed0-4f88-8839-fe901c9d1fd5",
+      "filename": "price-list-2025.md",
+      "index_error": null,
+      "index_seconds": 2.07,
+      "size": 1437,
+      "source_id": "f82eded9-3195-4c83-9804-9038925fbf03"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "063ec5ab-1e3b-49f8-b9f2-f49df60b28aa",
+      "filename": "supplier-onboarding.md",
+      "index_error": null,
+      "index_seconds": 1.97,
+      "size": 1375,
+      "source_id": "44defb12-6ad5-45fc-a495-6a39e86d459b"
+    },
+    {
+      "chat": "library",
+      "chunks_indexed": 1,
+      "content_type": "text/markdown",
+      "derived_id": "9f2088ee-73c4-4ca8-a2a2-bb882b1e8687",
+      "filename": "security-annex.md",
+      "index_error": null,
+      "index_seconds": 1.99,
+      "size": 1040,
+      "source_id": "c633954f-43ba-407e-861c-dbea582436b9"
+    },
+    {
+      "chat": "small_attachment",
+      "chunks_indexed": 6,
+      "content_type": "application/pdf",
+      "derived_id": "ede3823c-6c79-4a5c-809b-0384703d4d3f",
+      "filename": "q3-board-memo.pdf",
+      "index_error": null,
+      "index_seconds": 3.17,
+      "size": 11722,
+      "source_id": "bc186cfa-83c4-4864-bbd6-9eb6cb2c38a5"
+    },
+    {
+      "chat": "needle_large_attachment",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "613ce837-e0e1-4734-a7c0-02dbd238ce13",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 143.47,
+      "size": 686401,
+      "source_id": "3efe8fa7-13da-4816-9db2-184033856337"
+    },
+    {
+      "chat": "needle_very_large_attachment",
+      "chunks_indexed": 863,
+      "content_type": "application/pdf",
+      "derived_id": "eac673c0-3906-480f-8191-b55e1be0e9c8",
+      "filename": "platform-operations-manual.pdf",
+      "index_error": null,
+      "index_seconds": 312.03,
+      "size": 1725455,
+      "source_id": "adf9a39a-6676-43c9-b973-0919003967d2"
+    },
+    {
+      "chat": "find_in_this",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "338542fc-8eb5-4275-9349-a90b9daf0f37",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 138.04,
+      "size": 686401,
+      "source_id": "66bb9e98-0cdf-46c4-8f75-6c15cefb8424"
+    },
+    {
+      "chat": "follow_up",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "44fddb1b-d29c-4ab4-ac50-a00c2e7754a4",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 172.33,
+      "size": 686401,
+      "source_id": "d12ec3a1-1c1f-4855-9571-e580af33486f"
+    },
+    {
+      "chat": "no_file_needed",
+      "chunks_indexed": 6,
+      "content_type": "application/pdf",
+      "derived_id": "16b28d7d-b89b-4c64-8e0c-5989beb564d9",
+      "filename": "q3-board-memo.pdf",
+      "index_error": null,
+      "index_seconds": 4.29,
+      "size": 11722,
+      "source_id": "57f6a981-1fcb-46da-b6ef-b0b4a91abb01"
+    },
+    {
+      "chat": "compare_two_files",
+      "chunks_indexed": 39,
+      "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "derived_id": "a01b6c5a-a202-4ffa-961f-1a980ccefe3c",
+      "filename": "employee-handbook.docx",
+      "index_error": null,
+      "index_seconds": 17.98,
+      "size": 40600,
+      "source_id": "0580593d-a66f-41f2-a8a7-3a8230aa8fef"
+    },
+    {
+      "chat": "compare_two_files",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "96959d46-6d4e-44bd-a792-b58b5b4d4e4c",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 204.59,
+      "size": 686401,
+      "source_id": "00d88fee-a481-493c-b7d6-326525560b19"
+    },
+    {
+      "chat": "summary_docx",
+      "chunks_indexed": 39,
+      "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "derived_id": "4707eadb-b476-4fcf-bfd6-b55ade130e46",
+      "filename": "employee-handbook.docx",
+      "index_error": null,
+      "index_seconds": 29.29,
+      "size": 40600,
+      "source_id": "5d0b69db-7309-4ec6-8130-58e11e19895a"
+    },
+    {
+      "chat": "non_english_question",
+      "chunks_indexed": 341,
+      "content_type": "application/pdf",
+      "derived_id": "99857f82-6ed4-43de-8fd1-7c9041a23660",
+      "filename": "master-services-agreement.pdf",
+      "index_error": null,
+      "index_seconds": 208.6,
+      "size": 686401,
+      "source_id": "a989c455-d817-41a5-b855-8cf9bd420e3c"
+    },
+    {
+      "chat": "scanned_pdf",
+      "chunks_indexed": 1,
+      "content_type": "application/pdf",
+      "derived_id": "0e0a5db0-ab8f-485f-bc7d-78d0bc052d96",
+      "filename": "scanned-delivery-note.pdf",
+      "index_error": null,
+      "index_seconds": 1.11,
+      "size": 108354,
+      "source_id": "43ecc8c3-8db3-42a4-8258-ec7fff4932a3"
+    },
+    {
+      "chat": "spreadsheet_lookup",
+      "chunks_indexed": 1,
+      "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "derived_id": "1dadb4c4-2496-41b1-ad9e-3eb9ca2e4155",
+      "filename": "pricing-2026.xlsx",
+      "index_error": null,
+      "index_seconds": 1.67,
+      "size": 5613,
+      "source_id": "5b7ec9ef-35b9-49a6-989c-65cca44093d2"
+    }
+  ]
+}

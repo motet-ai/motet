@@ -21,7 +21,7 @@ See the upstream [README](https://github.com/anthropics/skills/blob/main/README.
 
 ## Motet-authored
 
-- `skills/basic-script-skill/` — Motet first-party demo (runner + script); not from Anthropic.
+- `skills/basic-script-skill/` — Motet first-party demo (`SKILL.md` + script); not from Anthropic.
 
 ## Optional fetch (not redistributed by Motet)
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-30
 
 Description:
     Unified registry for all command types in the Motet distributed framework.
@@ -72,7 +72,7 @@ logger = structlog.get_logger(__name__)
 class CommandImplementationType(Enum):
     """Type of command implementation."""
     CLASS_BASED = "class"          # Traditional DistributedCommand subclass
-    DECORATOR_BASED = "decorator"  # @distributed_command function (includes bundle-sourced commands)
+    DECORATOR_BASED = "decorator"  # @motet.command function (includes bundle-sourced commands)
 
 
 # Placeholder written onto every decorator-generated DistributedCommand subclass.
@@ -161,7 +161,7 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
 
     Supports:
     - Class-based DistributedCommand subclasses
-    - Decorator-based functions (@distributed_command)
+    - Decorator-based functions (@motet.command)
     - Bundle-sourced commands (DECORATOR_BASED with hot_loadable=True, bundle_id set)
 
     Note: Bundle-sourced commands use DECORATOR_BASED with hot_loadable=True and
@@ -218,12 +218,11 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
         if scope is not None:
             return scope
         resolved_scope = scope_from_qualified_name(command_type)
-        # Preserve historical behavior: explicit bundle_id overrides namespace ownership.
-        if bundle_id is not None:
-            bundle_namespace = normalize_namespace(bundle_id)
+        # The namespace is the name's; an explicit bundle_id is the bundle that serves it.
+        if bundle_id is not None and namespace_to_bundle_id(normalize_namespace(bundle_id)) is not None:
             return RegistryScope(
-                namespace=bundle_namespace,
-                bundle_id=namespace_to_bundle_id(bundle_namespace),
+                namespace=resolved_scope.namespace,
+                bundle_id=bundle_id,
                 grants=resolved_scope.grants,
             )
         return resolved_scope
@@ -480,21 +479,6 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
         """
         return self.list_items()
 
-    def get_versions(self, command_type: str) -> List[str]:
-        """
-        Get all registered versions for a command type.
-
-        Args:
-            command_type: Command type identifier
-
-        Returns:
-            List of version strings, sorted in descending order
-        """
-        with self._lock:
-            if command_type not in self._versions:
-                return []
-            return sorted(self._versions[command_type].keys(), reverse=True)
-
     def clear(self) -> None:
         """
         Clear all registered commands.
@@ -515,6 +499,18 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
         """Get scope metadata for a command type."""
         entry = self.get_entry(command_type)
         return entry.scope if entry is not None else None
+
+    def unregister_bundle(self, bundle_id: str) -> List[str]:
+        """Remove every command the bundle ``bundle_id`` registered and return the removed keys."""
+        with self._lock:
+            removed_keys = [key for key, entry in self._entries.items()
+                            if getattr(entry.item, "bundle_id", None) == bundle_id]
+            for key in removed_keys:
+                self._unregister_all_unlocked(key)
+        if removed_keys:
+            logger.info("registry_bundle_unregistered", registry_name=self._registry_name, bundle_id=bundle_id,
+                        removed_count=len(removed_keys))
+        return sorted(removed_keys)
 
     def unregister_namespace(self, namespace: str) -> List[str]:
         """Remove all commands under namespace prefix and return removed keys."""

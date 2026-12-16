@@ -1,0 +1,37 @@
+{
+  "name": "create-motet-bundle",
+  "version": "0.5.0",
+  "description": "Scaffold a Motet bundle in TypeScript: npm create motet-bundle my-bundle",
+  "license": "Apache-2.0",
+  "author": "Motet Contributors",
+  "homepage": "https://motet.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/motet-ai/motet.git",
+    "directory": "motet-sdk/npm/create-motet-bundle"
+  },
+  "bugs": {
+    "url": "https://github.com/motet-ai/motet/issues"
+  },
+  "keywords": [
+    "motet",
+    "bundle",
+    "scaffold",
+    "create"
+  ],
+  "type": "module",
+  "bin": {
+    "create-motet-bundle": "index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}

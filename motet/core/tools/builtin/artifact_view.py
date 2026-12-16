@@ -5,23 +5,31 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-06
 
 Description:
-    Agent-facing tool that stages video keyframe images for vision models. Returns plain-text metadata plus staged_media artifact
-    IDs; the agentic loop appends a synthetic user sidecar message carrying
-    MediaParts before the next model call.
+    Agent-facing tool that shows an image artifact, or a video artifact's
+    poster and keyframes, to a vision model. Returns plain-text metadata
+    plus staged_media artifact IDs; the agentic loop appends a synthetic
+    user sidecar message carrying MediaParts before the next model call.
+    Any other content type is answered ``unsupported`` with where to read
+    it instead.
 
 Dependencies:
     - pydantic for tool parameter schema validation
     - ToolRegistry for built-in tool registration
     - motet.artifact_store for tenant-scoped keyframe lookup
+    - artifact_read.project_file_store: another person's file shared with the project
 
 Usage:
     Tool call: core.artifact_view({"artifact_id": "video-1", "max_frames": 3})
+    Tool call: core.artifact_view({"artifact_id": "slide-grid"})   # an image artifact, staged as it is
 
 Notes:
     - Does not embed images in tool-result messages; sidecar delivery is loop-side.
+    - Shows the person's own files and files shared with the project (an
+      upload or an image from someone's chat); the model's image loading
+      reads a shared image at project scope too.
 """
 
 from __future__ import annotations
@@ -32,40 +40,34 @@ from pydantic import BaseModel, Field
 
 from ...artifacts import ArtifactKind
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
+from motet.core.tools.builtin.artifact_read import project_file_store
+from motet.core.tools.observation_media import media_part_dict
 
 _DEFAULT_MAX_FRAMES = 4
 _MAX_FRAMES_CAP = 8
 
 
 class ArtifactViewParams(BaseModel):
-    """Parameters for staging video keyframe images."""
+    """Parameters for staging an image artifact or a video's keyframe images."""
 
-    artifact_id: str = Field(..., description="Source video artifact ID")
+    artifact_id: str = Field(..., description="Artifact ID of an image, or of a video whose frames to stage")
     timestamp_ms: Optional[int] = Field(
         default=None,
         ge=0,
-        description="Optional timestamp in milliseconds; selects the nearest keyframe",
+        description="Video only: a timestamp in milliseconds; selects the nearest keyframe",
     )
     keyframe_index: Optional[int] = Field(
         default=None,
         ge=0,
-        description="Optional zero-based keyframe index within the derived keyframe set",
+        description="Video only: a zero-based keyframe index within the derived keyframe set",
     )
     max_frames: int = Field(
         default=_DEFAULT_MAX_FRAMES,
         ge=1,
         le=_MAX_FRAMES_CAP,
-        description="Maximum keyframe images to stage (small cap)",
+        description="Video only: the most keyframe images to stage (small cap)",
     )
-
-
-def _get_motet_context_optional() -> Any:
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
 
 
 def _timestamp_from_metadata(meta: Any) -> int:
@@ -104,10 +106,10 @@ def _select_keyframes(
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Stage video keyframe artifact IDs for sidecar multimodal delivery."""
+    """Stage an image artifact, or a video's poster and keyframe artifact IDs, for sidecar multimodal delivery."""
 
     parsed = ArtifactViewParams(**(params or {}))
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     if motet is None:
         return {
             "status": "error",
@@ -123,10 +125,36 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
 
     source_meta = artifact_store.get_metadata(parsed.artifact_id)
     if source_meta is None:
+        # Another person's file shared with the project: read at project scope (the model's image loading
+        # reads it the same way).
+        shared_store = project_file_store(motet, parsed.artifact_id)
+        if shared_store is not None:
+            artifact_store = shared_store
+            source_meta = artifact_store.get_metadata(parsed.artifact_id)
+    if source_meta is None:
         return {
             "status": "not_found",
             "artifact_id": parsed.artifact_id,
             "message": f"Artifact '{parsed.artifact_id}' was not found in the current tenant scope.",
+        }
+
+    content_type = str(getattr(source_meta, "content_type", None) or "")
+    if content_type.startswith("image/"):
+        return {
+            "status": "ok",
+            "artifact_id": parsed.artifact_id,
+            "frame_count": 1,
+            "staged_media": [media_part_dict(parsed.artifact_id, content_type)],
+            "message": f"Staged image artifact {parsed.artifact_id}.",
+        }
+    if content_type and not content_type.startswith("video/"):
+        return {
+            "status": "unsupported",
+            "artifact_id": parsed.artifact_id,
+            "message": (
+                f"Artifact '{parsed.artifact_id}' is {content_type}; core.artifact_view shows images and video "
+                "frames. Read text with core.artifact_read."
+            ),
         }
 
     poster_meta = artifact_store.find_derived(
@@ -145,50 +173,33 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         max_frames=parsed.max_frames,
     )
 
-    staged: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
+    frames: List[Any] = []  # (meta, timestamp in ms): the poster first when no frame was asked for
     if poster_meta is not None and parsed.timestamp_ms is None and parsed.keyframe_index is None:
-        staged.append(
-            {
-                "artifact_id": poster_meta.id,
-                "mime_type": getattr(poster_meta, "content_type", None) or "image/jpeg",
-                "timestamp_ms": 0,
-                "role": "poster",
-            }
-        )
-        seen_ids.add(poster_meta.id)
-
+        frames.append((poster_meta, 0))
+    seen_ids = {str(meta.id) for meta, _ in frames}
     for meta in selected:
         frame_id = str(getattr(meta, "id", "") or "")
-        if not frame_id or frame_id in seen_ids:
-            continue
-        seen_ids.add(frame_id)
-        staged.append(
-            {
-                "artifact_id": frame_id,
-                "mime_type": getattr(meta, "content_type", None) or "image/jpeg",
-                "timestamp_ms": _timestamp_from_metadata(meta),
-                "role": "keyframe",
-            }
-        )
+        if frame_id and frame_id not in seen_ids:
+            seen_ids.add(frame_id)
+            frames.append((meta, _timestamp_from_metadata(meta)))
 
-    if not staged:
+    if not frames:
         return {
             "status": "not_ready",
             "artifact_id": parsed.artifact_id,
             "message": "No poster or keyframe images are available yet for this video artifact.",
         }
 
-    timestamps = [str(item.get("timestamp_ms")) for item in staged]
+    timestamps = [str(t_ms) for _, t_ms in frames]
     return {
         "status": "ok",
         "artifact_id": parsed.artifact_id,
-        "frame_count": len(staged),
+        "frame_count": len(frames),
         "timestamps_ms": timestamps,
-        "staged_media": staged,
-        "sidecar_required": True,
+        "staged_media": [media_part_dict(str(meta.id), getattr(meta, "content_type", None) or "image/jpeg")
+                         for meta, _ in frames],
         "message": (
-            f"Staged {len(staged)} frame(s) from artifact {parsed.artifact_id} "
+            f"Staged {len(frames)} frame(s) from artifact {parsed.artifact_id} "
             f"at {', '.join(timestamps)}ms."
         ),
     }
@@ -204,14 +215,17 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.artifact_view",
         description=(
-            "Stage video keyframe images from a source video artifact for visual inspection. "
-            "Use when prepared context lacks pixels (silent video, on-screen text, visual details). "
-            "Pass source_artifact_id from attachment metadata; optional timestamp_ms or keyframe_index."
+            "Look at an image artifact, or at a video artifact's poster and keyframes. Use it to see an image a "
+            "tool made or kept (a rendered page, a chart, a screenshot) or a video's pixels (silent video, "
+            "on-screen text, visual details). For a video pass source_artifact_id from attachment metadata, and "
+            "optionally timestamp_ms or keyframe_index. Do not use it for an image the user attached, which is "
+            "already in context, or for text documents: read those with core.artifact_read. Returns the staged "
+            "images, which arrive on your next step, status not_ready when a video has no frames yet, or status "
+            "unsupported for any other content type."
         ),
         func=run,
         tool_schema=ArtifactViewParams,
         category="artifacts",
-        contextualize_observation=True,
         observation_formatter=_format_observation,
         default_timeout_seconds=20.0,
         suggested_max_calls=2,
@@ -227,7 +241,7 @@ def register(registry: ToolRegistry) -> None:
             "silent video",
             "artifact_id",
         ],
-        required_capabilities=["tool_execution"],
+        presentation={"activity": "Looking at an image"},
     )
 
 

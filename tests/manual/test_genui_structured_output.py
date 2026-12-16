@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-03
+Last Modified: 2026-09-28
 
 Description:
 End-to-end proof that LLMRequest.output_contract now flows through the
@@ -89,7 +89,7 @@ def main() -> int:
     model = sys.argv[1] if len(sys.argv) > 1 else "phi-4-mini"
     adapter = LocalAdapter(provider="local", adapter_name="local")
 
-    print(f"== Generative-UI structured output proof (ADR-0114) ==")
+    print("== Generative-UI structured output proof (ADR-0114) ==")
     print(f"model: {model}\n")
 
     print("--- UNCONSTRAINED (output_contract=None) ---")

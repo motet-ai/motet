@@ -1,53 +1,28 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Authentication Success</title>
-    <style>
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        }
-        .container {
-            background: white;
-            padding: 3rem;
-            border-radius: 1rem;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
-            text-align: center;
-            max-width: 500px;
-        }
-        .success-icon {
-            font-size: 4rem;
-            margin-bottom: 1rem;
-        }
-        h1 {
-            color: #2d3748;
-            margin-top: 0;
-        }
-        p {
-            color: #4a5568;
-            margin: 1.5rem 0;
-        }
-    </style>
+    <title>Signed in to Motet</title>
+    {% set theme_path = redirect_uri %}
+    {% include "_page_head.html" %}
 </head>
 <body>
-    <div class="container">
-        <div class="success-icon">✅</div>
-        <h1>Authentication Successful</h1>
-        <p>You have been successfully authenticated. Redirecting...</p>
-    </div>
+    <main class="card">
+        {% include "_logo.html" %}
+        <h1>{% with status = "success" %}{% include "_status_icon.html" %}{% endwith %}Authentication Successful</h1>
+        <p class="secondary">You are signed in. Redirecting...</p>
+    </main>
     <script>
-        // Store tokens in localStorage (for same-origin redirects)
-        localStorage.setItem('motet_jwt_token', '{{ jwt_token or "" }}');
-        if ('{{ access_token or "" }}') {
-            localStorage.setItem('motet_access_token', '{{ access_token or "" }}');
-        }
-        if ('{{ id_token or "" }}') {
-            localStorage.setItem('motet_id_token', '{{ id_token or "" }}');
+        // Store tokens in the signing-in app's localStorage slots. A sign-in
+        // with no app prefix (the CLI manual page) stores none.
+        var storagePrefix = '{{ storage_prefix or "" }}';
+        if (storagePrefix) {
+            localStorage.setItem(storagePrefix + '_jwt_token', '{{ jwt_token or "" }}');
+            if ('{{ access_token or "" }}') {
+                localStorage.setItem(storagePrefix + '_access_token', '{{ access_token or "" }}');
+            }
+            if ('{{ id_token or "" }}') {
+                localStorage.setItem(storagePrefix + '_id_token', '{{ id_token or "" }}');
+            }
         }
         
         // If opened in popup, send token to parent window and close
@@ -56,9 +31,9 @@
                 // Send token to parent window (same origin, so this works)
                 window.opener.postMessage({
                     type: 'oauth_success',
-                    token: '{{ jwt_token or "" }}',
                     access_token: '{{ access_token or "" }}',
-                    id_token: '{{ id_token or "" }}'
+                    id_token: '{{ id_token or "" }}',
+                    storage_prefix: storagePrefix
                 }, window.location.origin);
                 
                 // Close popup after brief delay
@@ -72,16 +47,10 @@
             }
         } else {
             // Not in popup - redirect normally
-            // When redirecting to CLI success page, pass token in fragment (not sent to server)
             var redirectUri = '{{ redirect_uri }}';
-            var jwtToken = '{{ jwt_token or "" }}';
-            if (redirectUri.indexOf('cli-success') !== -1 && jwtToken) {
-                window.location.href = redirectUri + '#token=' + encodeURIComponent(jwtToken);
-            } else {
-                setTimeout(function() {
-                    window.location.href = redirectUri;
-                }, 1000);
-            }
+            setTimeout(function() {
+                window.location.href = redirectUri;
+            }, 1000);
         }
     </script>
 </body>

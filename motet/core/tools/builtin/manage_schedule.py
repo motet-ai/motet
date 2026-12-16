@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-12-08
 
 Description:
     Manage schedule tool for the Motet distributed framework.
@@ -32,7 +32,7 @@ Usage:
         "action": "suspend"
     })
     
-    # Resume a paused scheduled command
+    # Resume a paused scheduled command, or start a failed one again
     result = run({
         "schedule_id": "schedule_123",
         "action": "resume"
@@ -55,6 +55,8 @@ Notes:
     - Automatically verifies schedule ownership via principal_id
     - Only allows management of schedules created by the current user
     - Includes comprehensive error handling and validation
+    - The result after suspend/resume/cancel carries the schedule's status,
+      execution_count, max_executions and recurring_until
     - Integrates with ScheduledCommandManager
 """
 
@@ -72,7 +74,7 @@ class ManageScheduleParams(BaseModel):
     schedule_id: str = Field(..., description="Schedule ID of the command to manage")
     action: Literal["suspend", "resume", "cancel", "delete"] = Field(
         ...,
-        description="Action to perform. ONLY these 4 operations are supported: 'suspend' (pause execution), 'resume' (resume paused schedule), 'cancel' (cancel schedule), 'delete' (permanently delete schedule). "
+        description="Action to perform. ONLY these 4 operations are supported: 'suspend' (pause execution), 'resume' (resume a paused schedule, or start one that ended failed again), 'cancel' (cancel schedule), 'delete' (permanently delete schedule). "
         "NOT supported: 'update', 'modify', 'edit' - Schedule attributes cannot be changed after creation. To change attributes, delete the schedule and create a new one."
     )
 
@@ -81,8 +83,8 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """
     Manage a scheduled command (suspend, resume, cancel, or delete).
     
-    Verifies schedule ownership via principal_id before allowing management operations.
-    Only allows management of schedules created by the current user.
+    Sends ``core.schedule_change`` to the platform worker, which allows
+    only schedules of the caller's tenant and project, created by the caller.
     """
     from ..protocol import ok, err
     
@@ -99,139 +101,21 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     
     from ...workers.invoker_context import resolve_current_identity
     identity = resolve_current_identity()
-    tenant_id = identity.tenant_id
-    motet_id = identity.motet_id
-    principal_id = identity.principal_id
-    
+
     try:
-        # Import here to avoid circular dependencies at module level
-        from ...orchestration.scheduling.manager import ScheduledCommandManager
-        from ...orchestration.scheduling.models import ScheduleStatus
-        
-        # Initialize schedule manager
-        manager = ScheduledCommandManager()
-        
-        # Retrieve schedule to verify ownership
-        schedule = manager.get_schedule(parsed.schedule_id)
-        if not schedule:
-            return err(f"Schedule not found: {parsed.schedule_id}")
-        
-        # Security checks: verify tenant, motet, and principal ownership
-        if schedule.tenant_id and schedule.tenant_id != tenant_id:
-            return err(f"Permission denied: Schedule {parsed.schedule_id} belongs to a different tenant.")
-        
-        if schedule.motet_id and schedule.motet_id != motet_id:
-            return err(f"Permission denied: Schedule {parsed.schedule_id} belongs to a different motet/environment.")
-        
-        # Verify ownership - only allow management of schedules created by current principal
-        if principal_id and schedule.created_by and schedule.created_by != principal_id:
-            return err(f"Permission denied: Schedule {parsed.schedule_id} was created by a different user. You can only manage schedules you created.")
-        
-        # Perform action based on type
-        success = False
-        action_message = ""
-        
-        if parsed.action == "suspend":
-            # Check if it's already paused or in wrong state before attempting
-            if schedule.status == ScheduleStatus.PAUSED:
-                return err(f"Schedule is already paused")
-            elif schedule.status != ScheduleStatus.ACTIVE:
-                return err(f"Cannot suspend schedule - current status is {schedule.status.value} (must be active)")
-            
-            success = manager.suspend_schedule(parsed.schedule_id)
-            action_message = "suspended (paused)"
-        
-        elif parsed.action == "resume":
-            # Check if it's already active or in wrong state before attempting
-            if schedule.status == ScheduleStatus.ACTIVE:
-                return err(f"Schedule is already active")
-            elif schedule.status != ScheduleStatus.PAUSED:
-                return err(f"Cannot resume schedule - current status is {schedule.status.value} (must be paused)")
-            
-            success = manager.resume_schedule(parsed.schedule_id)
-            action_message = "resumed"
-        
-        elif parsed.action == "cancel":
-            success = manager.cancel_schedule(parsed.schedule_id)
-            action_message = "cancelled"
-        
-        elif parsed.action == "delete":
-            success = manager.delete_schedule(parsed.schedule_id)
-            action_message = "deleted"
-        else:
-            # Handle unsupported actions (update, modify, edit, etc.)
-            return err(f"Unsupported action: {parsed.action}. Available actions: suspend, resume, cancel, delete. "
-                      f"Schedule attributes cannot be modified after creation. To change schedule attributes, "
-                      f"delete the existing schedule and create a new one with schedule_command.")
-        
-        if not success:
-            return err(f"Failed to {parsed.action} schedule: {parsed.schedule_id}")
-        
-        # Get updated schedule info (if not deleted)
-        updated_schedule = None
-        if parsed.action != "delete":
-            updated_schedule = manager.get_schedule(parsed.schedule_id)
-        
-        result: Dict[str, Any] = {
-            "schedule_id": parsed.schedule_id,
-            "action": parsed.action,
-            "status": "success",
-            "message": f"Schedule {parsed.schedule_id} {action_message} successfully"
-        }
-        
-        if updated_schedule:
-            result["current_status"] = updated_schedule.status.value if hasattr(updated_schedule.status, 'value') else str(updated_schedule.status)
-            result["name"] = updated_schedule.name
-        
-        return ok(result)
-        
+        from ...commands.builtin.schedule import schedule_change
+        from ...commands.command_data_classes import ScheduleChangeData
+        from ...workers.platform_request import ask_platform
+
+        # The platform worker holds the schedules: it checks the tenant,
+        # motet and principal and makes the change.
+        answer = ask_platform(
+            schedule_change, ScheduleChangeData(schedule_id=parsed.schedule_id, action=parsed.action),
+            tenant_id=identity.tenant_id, project_id=identity.project_id, principal_id=identity.principal_id,
+        )
+        return ok(answer)
     except Exception as exc:
         return err(f"failed to {parsed.action} schedule: {str(exc)}")
-
-
-def _parse(ln: str, trig: str) -> Dict[str, Any]:
-    """Parse natural language input into structured parameters."""
-    text = ln[len(trig):].strip()
-    params: Dict[str, Any] = {}
-    
-    # Simple parsing: extract key=value pairs
-    if "=" in text:
-        parts = text.split()
-        for part in parts:
-            if "=" in part:
-                k, v = part.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k == "schedule_id" or k == "id":
-                    params["schedule_id"] = v
-                elif k == "action":
-                    v_lower = v.lower()
-                    # Handle update/modify/edit attempts - these are not supported
-                    if v_lower in ["update", "modify", "edit", "change"]:
-                        # These actions are not supported - schedules are immutable
-                        # We'll let the validation error handle this, but could also return a helpful error here
-                        pass
-                    elif v_lower in ["suspend", "resume", "cancel", "delete", "pause", "stop", "remove"]:
-                        # Map common aliases
-                        if v_lower in ["pause", "stop"]:
-                            params["action"] = "suspend"
-                        elif v_lower == "remove":
-                            params["action"] = "delete"
-                        else:
-                            params["action"] = v_lower
-    elif text:
-        # If just text provided, try to infer action from keywords
-        text_lower = text.lower()
-        if any(word in text_lower for word in ["pause", "suspend", "stop"]):
-            params["action"] = "suspend"
-        elif any(word in text_lower for word in ["resume", "start", "continue"]):
-            params["action"] = "resume"
-        elif any(word in text_lower for word in ["cancel", "abort"]):
-            params["action"] = "cancel"
-        elif any(word in text_lower for word in ["delete", "remove"]):
-            params["action"] = "delete"
-    
-    return params
 
 
 def _fmt(res: Dict[str, Any]) -> str:
@@ -247,31 +131,27 @@ def _fmt(res: Dict[str, Any]) -> str:
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.manage_schedule",
-        description="Manage a Motet scheduled command: suspend (pause), resume (unpause), cancel (stop future executions), or delete (permanently remove). "
-        "IMPORTANT: This tool manages Motet scheduled commands (time-based command execution), NOT Google Workspace tasks or other task management systems. "
-        "For Google Workspace task management, use MCP tools like 'mcp__google_workspace__update_task' or 'mcp__google_workspace__delete_task'. "
-        "Use this to control scheduled commands you created. You can only manage schedules you created (filtered by principal_id). "
-        "Available operations (ONLY these 4): "
-        "'suspend' - Pause execution (status → paused), 'resume' - Resume paused schedule (status → active), "
-        "'cancel' - Stop future executions (status → cancelled), 'delete' - Permanently remove schedule. "
-        "NOT available: 'update', 'modify', 'edit' - Schedule attributes CANNOT be changed after creation. "
-        "Schedule attributes (cron_expression, interval_seconds, name, scheduled_at, command_data, etc.) are IMMUTABLE. "
-        "To change schedule attributes: 1) Delete old schedule (manage_schedule with action='delete'), 2) Create new schedule (schedule_command) with desired attributes. "
-        "Example: manage_schedule with schedule_id='abc123', action='suspend' to pause a schedule. "
-        "Example: manage_schedule with schedule_id='abc123', action='resume' to resume a paused schedule. "
-        "Example: manage_schedule with schedule_id='abc123', action='cancel' to cancel a schedule. "
-        "Example: manage_schedule with schedule_id='abc123', action='delete' to permanently delete a schedule. "
-        "Example of what NOT to do: You cannot 'update' or 'modify' a schedule's cron_expression. Instead, delete the old schedule and create a new one.",
+        description=(
+            "Suspend (pause), resume, cancel (stop future runs) or delete (remove permanently) "
+            "one Motet scheduled command you created. Use when the user wants a schedule paused, "
+            "restarted or stopped, or one that ended failed started again (resume); get its schedule_id from core.scheduled_commands_list first. "
+            "Only these 4 actions exist: a schedule's attributes (cron_expression, interval_seconds, "
+            "max_executions, recurring_until, name, scheduled_at, command_data) cannot be updated. "
+            "To change one, delete it here and create a new one with core.schedule_command. "
+            "Do not use it for Google Workspace tasks or other task systems; use their MCP tools "
+            "(e.g. mcp.google_workspace.update_task) instead. Returns the schedule_id, the action "
+            "and the schedule's new status."
+        ),
         func=run,
         tool_schema=ManageScheduleParams,
-        triggers=["manage_schedule:", "manage_task:", "schedule_manage:", "pause:", "resume:", "cancel:", "delete:", "suspend:", "stop_schedule:"],  # Keep manage_task: for backward compatibility
+        triggers=["manage_schedule:", "schedule_manage:", "pause:", "resume:", "cancel:", "delete:", "suspend:", "stop_schedule:"],
         priority=5,
-        parse_params=_parse,
         observation_formatter=_fmt,
         category="system",
         default_timeout_seconds=5.0,
         suggested_max_calls=10,
         cost_class="low",
+        presentation={"activity": "Updating a schedule"},
     )
 
 

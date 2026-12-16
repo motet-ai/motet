@@ -4,7 +4,7 @@
 #   1. LLM-powered query planning (motet.models.infer)
 #   2. Parallel web search fan-out (motet.apply)
 #   3. Parallel page fetch + LLM extraction (motet.apply + motet.models.infer)
-#   4. LLM synthesis + memory persistence (motet.models.infer + motet.memory)
+#   4. LLM synthesis + report storage (motet.models.infer + motet.state)
 
 workflow_id: research
 name: Deep Research
@@ -12,15 +12,15 @@ output_field: report
 description: >
   Conduct deep research on a topic by generating targeted search queries with
   an LLM, fetching and analyzing sources in parallel, then synthesizing a
-  comprehensive report stored in memory.  Use for requests like "research X",
+  comprehensive report kept for later recall.  Use for requests like "research X",
   "deep dive on Y", or "investigate Z".
 
   RESULT: When this workflow completes, the synthesize step produces a
   report field containing a fully formatted markdown research report.
   Present report directly to the user.  Do NOT call web_search afterward —
-  the report is self-contained and complete.  When store_in_memory is true,
-  also surface memory_store_status / memory_id from synthesize so the user
-  knows whether the report was persisted for deep-research.recall_research.
+  the report is self-contained and complete.  When store_report is true,
+  also surface store_status / state_key from synthesize so the user knows
+  whether the report was kept for deep-research.recall_research.
 
 input_parameters:
   topic:
@@ -55,9 +55,9 @@ input_parameters:
     type: string
     description: LLM model name for planning, extraction, and synthesis.
     default: "gpt-4o-mini"
-  store_in_memory:
+  store_report:
     type: boolean
-    description: Whether to persist the final report in memory for later recall.
+    description: Whether to keep the final report in the bundle's state for later recall.
     default: true
 
 steps:
@@ -99,12 +99,12 @@ steps:
 
   synthesize:
     command_type: deep-research.synthesize
-    description: "Synthesize all findings into a research report and store in memory."
+    description: "Synthesize all findings into a research report and keep it for later recall."
     parameters:
       topic: "{{topic}}"
       analyzed: "{{analyze_sources.analyzed}}"
       provider: "{{provider}}"
       model_name: "{{model_name}}"
-      store_in_memory: "{{store_in_memory}}"
+      store_report: "{{store_report}}"
     dependencies:
       - analyze_sources

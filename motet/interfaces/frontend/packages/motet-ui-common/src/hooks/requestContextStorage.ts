@@ -2,18 +2,17 @@
  * Motet UI Common - Request Context Storage
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-07
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     localStorage helpers for composer overrides (model provider/name and
  *     thinking / reasoning-effort). Chat Explorer stores a map keyed by
  *     conversation id so switching chats restores that chat's picker state.
  *     A reserved last-used entry is updated on each save and copied onto new
- *     chats. Existing conversations with no entry stay Auto. A single-object
- *     key can seed the conversation that is open on first load after upgrade.
+ *     chats. Existing conversations with no entry stay Auto.
  *
  * Dependencies:
  *     - Overrides type from ../types/overrides
@@ -23,7 +22,6 @@
  *       "chat_explorer_overrides_by_conversation",
  *       conversationId,
  *       defaultRequestOverrides(),
- *       "chat_explorer_overrides",
  *     );
  *
  * Notes:
@@ -32,7 +30,7 @@
  *       effectiveOverridesForRequest for display and send only.
  */
 
-import type { Overrides } from "../types/overrides";
+import type { Overrides } from "@motet/client";
 
 /** Map key for the last saved composer overrides (not a conversation id). */
 export const LAST_USED_OVERRIDES_KEY = "__last_used__";
@@ -98,10 +96,6 @@ export function readOverridesMap(storageKey: string): OverridesByConversation {
   } catch {
     return {};
   }
-}
-
-export function conversationOverrideCount(map: OverridesByConversation): number {
-  return Object.keys(map).filter((key) => key !== LAST_USED_OVERRIDES_KEY).length;
 }
 
 export function readLastUsedOverrides(
@@ -207,28 +201,17 @@ export function persistOverrides(
 
 /**
  * Load overrides for a conversation. Missing entries are Auto defaults.
- * When the map is empty, copy a legacy single-object key onto this id once.
  */
 export function loadOverridesForConversation(
   mapKey: string,
   conversationId: string,
   defaults: Overrides,
-  legacyKey?: string,
 ): Overrides {
   const id = String(conversationId || "").trim();
   if (!id) return defaults;
   const map = readOverridesMap(mapKey);
   const existing = map[id];
   if (existing) return { ...defaults, ...existing };
-
-  if (legacyKey && conversationOverrideCount(map) === 0) {
-    const legacy = readSingleOverrides(legacyKey, defaults);
-    if (legacy) {
-      writeOverridesMapEntry(mapKey, id, legacy);
-      writeLastUsedOverrides(mapKey, legacy);
-      return legacy;
-    }
-  }
   return defaults;
 }
 

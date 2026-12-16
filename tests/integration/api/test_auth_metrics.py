@@ -13,6 +13,7 @@ import httpx
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @pytest.mark.integration
@@ -103,11 +104,11 @@ def test_auth_metrics_with_service_account():
         redis_client = get_sync_redis_client("test_auth_metrics")
         sa_manager = ServiceAccountManager(redis_client)
         
-        token = sa_manager.create_service_account(
+        token = create_catalogued_service_account(sa_manager,
             name="test-metrics",
             tenant_id="test-tenant",
-            motet_id="production",
-            roles=["admin"],
+            project_id="production",
+            roles=["tenant-admin"],
             created_by="test@example.com",
             expires_days=1
         )

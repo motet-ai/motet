@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-30
+Last Modified: 2026-12-08
 
 Description:
     Terminal-result and usage-accumulation helpers for the agentic loop (issue
@@ -24,6 +24,8 @@ Description:
 Dependencies:
     - typing only: this module is deliberately a leaf. Do not add imports from
       sibling react modules, or the cycle it exists to break comes back.
+    - motet.core.tools.citations: the sources a tool's summary row carries
+    - loop_observations.dispatched_tool_name: the name a ``core.tool_call`` row is recorded under
 
 Usage:
     from motet.core.reasoning.react.loop_results import (
@@ -41,6 +43,11 @@ Usage:
     )
 
 Notes:
+    - ``accumulate_tool_spend`` adds each tool call's envelope ``spend_usd``
+      (model calls a tool made) to ``cost_usd``. What ``core.spawn_agents``
+      calls report is also kept under ``spawn_cost_usd``, which
+      ``rail_cost_usd`` leaves out of the dollar rail and no frame or
+      result shows.
     - ``build_loop_result`` is the single writer of the loop's terminal contract
       (final_response / tool_results / iterations_used / stop_reason / usage,
       plus optional media, ``finalized``, display-only ``thinking_text``,
@@ -48,11 +55,23 @@ Notes:
       Callers that hand-roll that dict will drift from the loop's other exit paths.
     - ``thinking_text`` is the joined provider reasoning for this loop only. It is
       for conversation GET / Chat Explorer reload. It is not assistant content.
+      ``thinking_ms`` beside it is how long those model calls thought (each
+      call's request-to-end-of-thinking time, summed).
+    - ``model_calls`` is this loop's model calls as their activity rows read
+      (step, label naming the model, status, duration_ms, model), so a
+      reload shows the same steps the live rail did.
     - ``tool_summaries`` is the short name/status/preview list accumulated
-      across this loop's tool rounds. ``core.tool_call`` rows use the
+      across this loop's tool rounds; a command's row also keeps the end of
+      what it printed (``output``), and a tool with a plain-word row label
+      keeps it (``label``). ``core.tool_call`` rows use the
       dispatched tool or workflow name. Optional duration_ms is the tool
       wall time. Spawn persist writes it on the nested transcript row. It is
-      not a tool-call / tool-result replay item.
+      not a tool-call / tool-result replay item. A row's status (and
+      ``code`` when it failed) is the tool result entry's, which the loop
+      took from the outcome ``core.tool_execution`` decided; nothing here
+      reads the result's shape. A failed row (status ``error`` / ``failed``)
+      has no preview; the conversation display rows (``transcript_storage``)
+      give it the fixed failure message.
     - ``spawn_children`` is the card-pointer list accumulated from
       ``core.spawn_agents`` envelopes this loop. It is written on the parent
       transcript row and omitted from next-turn model replay.
@@ -71,11 +90,13 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import json
+from typing import Any, Callable, Dict, List, Optional
 
-
-_TOOL_SUMMARY_PREVIEW_MAX = 160
-_DISPATCH_TOOL_NAME = "core.tool_call"
+from motet.core.conversations.transcript_storage import TOOL_SUMMARY_OUTPUT_MAX, TOOL_SUMMARY_PREVIEW_MAX
+from motet.core.tools.citations import tool_sources
+from motet.core.reasoning.react.loop_observations import dispatched_tool_name
+from motet.core.tools.result_formatting import FAILED_TOOL_STATUSES
 
 _USAGE_COUNTER_KEYS = (
     "prompt_tokens",
@@ -93,9 +114,52 @@ def empty_usage_accumulator() -> Dict[str, Any]:
     return {key: 0 for key in _USAGE_COUNTER_KEYS}
 
 
+# The part of ``cost_usd`` that ``core.spawn_agents`` children spent. It is shown
+# in the turn's cost and left off the turn's dollar rail: each child has a rail of its own.
+SPAWN_COST_KEY = "spawn_cost_usd"
+_SPAWN_TOOL_NAME = "core.spawn_agents"
+
+
 def _peel_usage_cost(accumulated_usage: Dict[str, Any]) -> tuple[Dict[str, Any], Any]:
     usage = dict(accumulated_usage or {})
+    usage.pop(SPAWN_COST_KEY, None)
     return usage, usage.pop("cost_usd", None)
+
+
+def rail_cost_usd(accumulated_usage: Dict[str, Any]) -> float:
+    """What the turn's dollar rail counts: the loop's model calls and its tools' model spend, less spawned children."""
+    cost = float(accumulated_usage.get("cost_usd") or 0.0)
+    spawned = float(accumulated_usage.get(SPAWN_COST_KEY) or 0.0)
+    return max(cost - spawned, 0.0)
+
+
+def accumulate_tool_spend(
+    accumulated_usage: Dict[str, Any],
+    tool_names: List[Any],
+    child_metadata: Any,
+) -> float:
+    """Add each tool call's model spend to the turn's ``cost_usd``. Returns what was added.
+
+    ``child_metadata`` is the tool join's per-child envelope metadata
+    (``motet.last_join_metadata``), in the order of ``tool_names``. It is
+    read from the children's envelopes, so a journal replay adds the same
+    amounts a live run did. A call whose envelope reports no spend adds
+    nothing and creates no ``cost_usd``: unknown, not free.
+    """
+    from motet.core.commands.response_models import metadata_spend
+
+    if not isinstance(child_metadata, (list, tuple)):
+        return 0.0
+    added = 0.0
+    for index, metadata in enumerate(child_metadata):
+        spend = metadata_spend(metadata)
+        if spend is None:
+            continue
+        accumulated_usage["cost_usd"] = float(accumulated_usage.get("cost_usd") or 0.0) + spend
+        if index < len(tool_names) and tool_names[index] == _SPAWN_TOOL_NAME:
+            accumulated_usage[SPAWN_COST_KEY] = float(accumulated_usage.get(SPAWN_COST_KEY) or 0.0) + spend
+        added += spend
+    return added
 
 
 def _numeric_cost_usd(raw: Any, *, priced_only: bool) -> Optional[float]:
@@ -124,35 +188,6 @@ def usage_token_envelope(accumulated_usage: Dict[str, Any]) -> Dict[str, Any]:
     """Token/tool-time envelope with ``cost_usd`` removed."""
     usage, _raw = _peel_usage_cost(accumulated_usage)
     return usage
-
-
-def _dispatched_target_name(entry: Dict[str, Any], tool_call: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """Inner tool/workflow name when the outer call is ``core.tool_call``."""
-    outer = str(entry.get("tool_name") or "").strip()
-    if outer != _DISPATCH_TOOL_NAME:
-        return None
-    stamped = entry.get("dispatched_tool_name")
-    if isinstance(stamped, str) and stamped.strip() and stamped.strip() != outer:
-        return stamped.strip()
-    result = entry.get("result")
-    if isinstance(result, dict):
-        meta = result.get("meta")
-        if isinstance(meta, dict):
-            inner = meta.get("tool_name")
-            if isinstance(inner, str) and inner.strip() and inner.strip() != outer:
-                return inner.strip()
-        inner = result.get("tool_name")
-        if isinstance(inner, str) and inner.strip() and inner.strip() != outer:
-            return inner.strip()
-    if isinstance(tool_call, dict):
-        params = tool_call.get("parameters")
-        if not isinstance(params, dict):
-            params = tool_call.get("arguments")
-        if isinstance(params, dict):
-            inner = params.get("tool_name")
-            if isinstance(inner, str) and inner.strip():
-                return inner.strip()
-    return None
 
 
 def duration_ms_from_payload(payload: Any) -> Optional[int]:
@@ -191,18 +226,31 @@ def join_thinking_text(*parts: Any) -> Optional[str]:
 
 
 def _preview_text(value: Any) -> Optional[str]:
-    """One-line preview for a tool result. Never returns argument blobs."""
+    """One-line preview for a tool result. Never returns argument blobs or raw JSON.
+
+    A structured result (a dict, or a string holding a JSON object or list,
+    as ``core.tool_call`` returns its target's result) previews only its
+    own ``preview`` field.
+    """
+    if isinstance(value, str) and value.strip()[:1] in ("{", "["):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
     if isinstance(value, dict):
-        raw = value.get("preview")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
-        err = value.get("error")
-        if isinstance(err, str) and err.strip():
-            return err.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
-        return None
-    if isinstance(value, str) and value.strip():
-        return value.strip()[:_TOOL_SUMMARY_PREVIEW_MAX]
+        value = value.get("preview")
+    if isinstance(value, str):
+        return value.strip()[:TOOL_SUMMARY_PREVIEW_MAX] or None
     return None
+
+
+def _printed_output(value: Any) -> str:
+    """The end of what a command printed (a shell result's stdout, then its stderr), or "" for any other result."""
+    payload = value.get("result") if isinstance(value, dict) and isinstance(value.get("result"), dict) else value
+    if not isinstance(payload, dict):
+        return ""
+    parts = [payload[key] for key in ("stdout", "stderr") if isinstance(payload.get(key), str) and payload[key]]
+    return "".join(part if part.endswith("\n") else part + "\n" for part in parts)[-TOOL_SUMMARY_OUTPUT_MAX:]
 
 
 def summarize_tool_results(
@@ -210,11 +258,21 @@ def summarize_tool_results(
     *,
     step: Optional[int] = None,
     tool_calls: Any = None,
+    label_for: Optional[Callable[[str], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Short {tool_name, status, preview?, step?} rows from loop tool_results.
+    """Short {tool_name, label?, status, code?, preview?, output?, sources?, step?} rows from loop tool_results.
 
     ``core.tool_call`` is recorded under the dispatched tool or workflow name
-    so chat reload shows the capability that ran, not the dispatcher.
+    so chat reload shows the capability that ran, not the dispatcher. Each
+    row's status and code are the entry's recorded outcome. A failed row has
+    no preview, never its error text. A row carries the sources its result
+    showed the model (``sources``: file places, web results, a bundle tool's
+    or MCP tool's links), which the turn's citations are built from. A command's row keeps the end of what
+    it printed (``output``: stdout then stderr, at most
+    ``TOOL_SUMMARY_OUTPUT_MAX``), so a reload shows it under its step.
+    ``label_for`` gives a tool's plain-word row label (``label``), the words
+    the live ``tool_execution_started`` frame carried, so a reload shows them
+    too; a tool without one is shown by its name.
     """
     out: List[Dict[str, Any]] = []
     if not isinstance(tool_results, list):
@@ -227,18 +285,29 @@ def summarize_tool_results(
         if not name:
             continue
         call_id = str(entry.get("tool_call_id") or "").strip()
-        inner = _dispatched_target_name(entry, calls.get(call_id))
-        if inner:
-            name = inner
-        status = str(entry.get("status") or "success").strip() or "success"
+        name = dispatched_tool_name(name, tool_call=calls.get(call_id), result=entry.get("result"))
+        status = entry["status"]
         row: Dict[str, Any] = {"tool_name": name, "status": status}
+        label = label_for(name) if label_for is not None else None
+        if label:
+            row["label"] = label
         if isinstance(step, int) and step > 0:
             row["step"] = step
-        preview = _preview_text(entry.get("result"))
-        if not preview and status in {"error", "failed"}:
-            preview = _preview_text(entry.get("error") or entry.get("error_message"))
-        if preview:
-            row["preview"] = preview
+        if status in FAILED_TOOL_STATUSES:
+            # No preview here; the display rows give it the fixed failure message.
+            code = entry.get("code")
+            if isinstance(code, str) and code:
+                row["code"] = code
+        else:
+            preview = _preview_text(entry.get("result"))
+            if preview:
+                row["preview"] = preview
+            output = _printed_output(entry.get("result"))
+            if output:
+                row["output"] = output
+            sources = tool_sources(name, entry.get("result"))
+            if sources:
+                row["sources"] = sources
         duration_ms = duration_ms_from_payload(entry)
         if duration_ms is None:
             duration_ms = duration_ms_from_payload(entry.get("result"))
@@ -254,9 +323,12 @@ def extend_tool_summaries(
     *,
     step: Optional[int] = None,
     tool_calls: Any = None,
+    label_for: Optional[Callable[[str], Optional[str]]] = None,
 ) -> None:
     """Append this iteration's short tool rows onto the loop accumulator."""
-    summaries.extend(summarize_tool_results(tool_results, step=step, tool_calls=tool_calls))
+    summaries.extend(
+        summarize_tool_results(tool_results, step=step, tool_calls=tool_calls, label_for=label_for)
+    )
 
 
 def extend_spawn_children(
@@ -311,6 +383,17 @@ def extend_spawn_children(
         )
 
 
+def loop_display_fields(data: Any) -> Dict[str, Any]:
+    """A loop's accumulated thinking, thinking time, model calls, tool summaries and spawn cards, as build_loop_result keywords."""
+    return {
+        "thinking_text": join_thinking_text(*data.thinking_parts),
+        "thinking_ms": data.thinking_ms,
+        "model_calls": list(data.model_calls or []),
+        "tool_summaries": list(data.tool_summaries or []),
+        "spawn_children": list(data.spawn_children or []),
+    }
+
+
 def _with_usage(result: Dict[str, Any], accumulated_usage: Dict[str, Any]) -> Dict[str, Any]:
     # Same peel as usage_stream_fields. Terminal results keep a numeric 0.0
     # (local / unpriced-but-reported); chat frames omit that as unknown.
@@ -332,6 +415,8 @@ def build_loop_result(
     media: Optional[List[Dict[str, Any]]] = None,
     finalized: bool = False,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[int] = None,
+    model_calls: Optional[List[Dict[str, Any]]] = None,
     tool_summaries: Optional[List[Dict[str, Any]]] = None,
     spawn_children: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -358,6 +443,10 @@ def build_loop_result(
     display_thinking = join_thinking_text(thinking_text)
     if display_thinking:
         payload["thinking_text"] = display_thinking
+        if thinking_ms and thinking_ms > 0:
+            payload["thinking_ms"] = int(thinking_ms)
+    if model_calls:
+        payload["model_calls"] = list(model_calls)
     display_summaries = list(tool_summaries or [])
     if display_summaries:
         payload["tool_summaries"] = display_summaries

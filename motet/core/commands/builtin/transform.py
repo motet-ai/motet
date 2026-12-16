@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-31
 
 Description:
     Transform command for result transformation.
@@ -144,7 +144,7 @@ class TransformData(BaseCommandData):
                     output_key="spreadsheet_id"
                 )
             ],
-            metadata={"workflow_id": "research_to_sheets", "step_id": "extract_sheet_id"}
+            metadata={"workflow_id": "google_workspace.research_to_sheets", "step_id": "extract_sheet_id"}
         )
     """
     input: Any = Field(..., description="Input value to transform (can use template variables)")

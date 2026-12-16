@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-22
+Last Modified: 2026-12-07
 
 Description:
     Unit tests for the sticky per-conversation tool shortlist (ADR-0124 prompt
@@ -136,8 +136,7 @@ def test_merge_admits_keyword_pins() -> None:
     ) == result
 
 
-def test_max_tools_must_leave_headroom_for_the_largest_pin_group() -> None:
-    """Truncation to max_tools happens *after* pins are admitted."""
+def test_permanent_members_and_pins_are_never_cut_by_max_tools() -> None:
     temporal = [
         "core.current_time",
         "core.schedule_command",
@@ -147,17 +146,54 @@ def test_max_tools_must_leave_headroom_for_the_largest_pin_group() -> None:
     assert merge_sticky_tool_names(
         list(_ALWAYS), max_tools=8, pinned_names=temporal
     ) == [*_ALWAYS, *temporal]
+    # A cap below what the turn needs cuts nothing the turn needs.
     assert merge_sticky_tool_names(
         list(_ALWAYS), max_tools=1, pinned_names=temporal
-    ) == ["core.help"]
+    ) == [*_ALWAYS, *temporal]
+
+
+def test_the_largest_pin_group_arrives_whole() -> None:
+    from motet.core.reasoning.react.loop_discovery import _EXEC_PIN_TOOLS, LARGEST_PIN_GROUP
+
+    assert len(_EXEC_PIN_TOOLS) == LARGEST_PIN_GROUP
+    for cap in (8, 12):
+        assert merge_sticky_tool_names([], max_tools=cap, pinned_names=_EXEC_PIN_TOOLS) == [*_ALWAYS, *_EXEC_PIN_TOOLS]
+
+
+def test_past_max_tools_only_carried_over_names_leave() -> None:
+    from motet.core.reasoning.react.loop_discovery import _EXEC_PIN_TOOLS, _TEMPORAL_PIN_TOOLS
+
+    carried = [*_ALWAYS, *_EXEC_PIN_TOOLS]
+    # The next turn pins nothing: at 12 the code tools stay, at 8 the newest three leave.
+    assert merge_sticky_tool_names(carried, max_tools=12) == carried
+    assert merge_sticky_tool_names(carried, max_tools=8) == carried[:8]
+    # A turn that pins another group keeps it whole and drops carried-over names for it.
+    result = merge_sticky_tool_names(carried, max_tools=12, pinned_names=_TEMPORAL_PIN_TOOLS)
+    assert result[-len(_TEMPORAL_PIN_TOOLS):] == list(_TEMPORAL_PIN_TOOLS) and result[:len(_ALWAYS)] == _ALWAYS
+    assert len(result) == 12
+
+
+def test_the_built_in_agents_keep_a_pinned_group_whole() -> None:
+    """Their max_tools holds the permanent members plus the largest pin group."""
+    from motet.core.agents.registry import get_agent_registry
+    from motet.core.reasoning.react.agentic_loop_data import AgenticLoopData
+    from motet.core.reasoning.react.loop_discovery import LARGEST_PIN_GROUP
+    from motet.core.reasoning.react.tool_shortlist import ALWAYS_STICKY_TOOL_NAMES
+
+    needed = len(ALWAYS_STICKY_TOOL_NAMES) + LARGEST_PIN_GROUP
+    registry = get_agent_registry()
+    for agent_id in ("core.default", "core.subagent", "core.motet_admin"):
+        config = registry.get(agent_id)
+        assert config is not None and config.max_tools >= needed, agent_id
+    assert AgenticLoopData.model_fields["max_tools"].default >= needed
 
 
 # --- load/store persistence --------------------------------------------------
 
 
 def test_load_returns_empty_without_conversation_id() -> None:
-    assert load_tool_shortlist(tenant_id="t", motet_id="m", conversation_id=None) == []
-    assert load_tool_shortlist(tenant_id="t", motet_id="m", conversation_id="") == []
+    assert load_tool_shortlist(tenant_id="t", project_id="m", conversation_id=None) == []
+    assert load_tool_shortlist(tenant_id="t", project_id="m", conversation_id="") == []
 
 
 def test_load_round_trip_via_redis_manager() -> None:
@@ -165,11 +201,11 @@ def test_load_round_trip_via_redis_manager() -> None:
         "motet.core.distributed.redis_manager.retrieve_structured_data_sync",
         return_value={"tools": ["core.web_search", "workflow_web_research"]},
     ) as retrieve:
-        names = load_tool_shortlist(tenant_id="t1", motet_id="m1", conversation_id="c1")
+        names = load_tool_shortlist(tenant_id="t1", project_id="m1", conversation_id="c1")
     assert names == ["core.web_search", "workflow_web_research"]
     args = retrieve.call_args
     assert args.args[0] == "tool_shortlist"
-    assert args.args[1] == "tool_shortlist:t1:m1:c1"
+    assert args.args[1] == "t1:tool_shortlist:m1:c1"
     assert args.kwargs["format_type"] == "json_string"
 
 
@@ -178,7 +214,7 @@ def test_load_swallows_redis_errors() -> None:
         "motet.core.distributed.redis_manager.retrieve_structured_data_sync",
         side_effect=ConnectionError("redis down"),
     ):
-        assert load_tool_shortlist(tenant_id="t", motet_id="m", conversation_id="c") == []
+        assert load_tool_shortlist(tenant_id="t", project_id="m", conversation_id="c") == []
 
 
 def test_store_filters_meta_tools_and_sets_ttl() -> None:
@@ -193,11 +229,11 @@ def test_store_filters_meta_tools_and_sets_ttl() -> None:
     ) as get_client:
         store_tool_shortlist(
             tenant_id="t1",
-            motet_id="m1",
+            project_id="m1",
             conversation_id="c1",
             tool_names=["core.web_search", "", "core.help"],
         )
-    key = "tool_shortlist:t1:m1:c1"
+    key = "t1:tool_shortlist:m1:c1"
     store.assert_called_once_with(
         "tool_shortlist",
         key,
@@ -212,7 +248,7 @@ def test_store_skips_without_conversation_id() -> None:
         "motet.core.distributed.redis_manager.store_structured_data_sync",
         autospec=True,
     ) as store:
-        store_tool_shortlist(tenant_id="t", motet_id="m", conversation_id=None, tool_names=["a"])
+        store_tool_shortlist(tenant_id="t", project_id="m", conversation_id=None, tool_names=["a"])
     store.assert_not_called()
 
 
@@ -224,7 +260,7 @@ def test_store_skips_when_filtering_leaves_nothing() -> None:
     ) as store:
         store_tool_shortlist(
             tenant_id="t",
-            motet_id="m",
+            project_id="m",
             conversation_id="c",
             tool_names=["", ""],
         )
@@ -237,7 +273,7 @@ def test_store_swallows_redis_errors() -> None:
         autospec=True,
         side_effect=ConnectionError("redis down"),
     ):
-        store_tool_shortlist(tenant_id="t", motet_id="m", conversation_id="c", tool_names=["a"])
+        store_tool_shortlist(tenant_id="t", project_id="m", conversation_id="c", tool_names=["a"])
 
 
 # --- agentic loop schema-level merge ------------------------------------------
@@ -365,32 +401,15 @@ def test_merge_sticky_tool_schemas_never_admits_catalog_by_name() -> None:
 # --- keyword pin groups -------------------------------------------------------
 
 
-def test_memory_keywords_pin_memory_tools() -> None:
-    """Memory tools rely on keyword pins, not residency in the frozen bag."""
-    from motet.core.reasoning.react.loop_discovery import (
-        _MEMORY_PIN_TOOLS,
-        _keyword_pinned_tool_names,
-    )
+def test_memory_phrases_pin_no_tool() -> None:
+    """Memory has no phrase pins: extraction stores and forgets, and the memory prompt section names
+    core.conversation_search. Other pin groups are unchanged."""
+    from motet.core.reasoning.react.loop_discovery import _keyword_pinned_tool_names
 
-    for query in ("remember that I prefer tabs", "recall what we decided", "keep track of this"):
-        assert _keyword_pinned_tool_names(query) == list(_MEMORY_PIN_TOOLS)
-
-
-def test_forget_phrases_pin_forget_not_store() -> None:
-    """Forget is a separate pin, not part of the default store/recall list."""
-    from motet.core.reasoning.react.loop_discovery import (
-        _MEMORY_FORGET_PIN_TOOLS,
-        _MEMORY_PIN_TOOLS,
-        _keyword_pinned_tool_names,
-    )
-
-    assert _keyword_pinned_tool_names("forget that I like soccer") == list(
-        _MEMORY_FORGET_PIN_TOOLS
-    )
-    assert _keyword_pinned_tool_names("please forget this") == list(_MEMORY_FORGET_PIN_TOOLS)
-    assert _keyword_pinned_tool_names("don't forget that I prefer tabs") == list(
-        _MEMORY_PIN_TOOLS
-    )
+    for query in ("remember that I prefer tabs", "Please forget my address", "What did we decide about the boat?",
+                  "What do you know about me?", "you told me something about visas last week"):
+        assert _keyword_pinned_tool_names(query) == [], query
+    assert "core.current_time" in _keyword_pinned_tool_names("remind me tomorrow")
 
 
 def test_ordinary_coding_turns_pin_nothing() -> None:
@@ -401,3 +420,31 @@ def test_ordinary_coding_turns_pin_nothing() -> None:
 
     assert _keyword_pinned_tool_names("fix the type error in registry.py") == []
     assert _keyword_pinned_tool_names("why is this test failing") == []
+
+
+def test_the_starting_tools_setting_puts_store_and_recall_in_every_turn() -> None:
+    from types import SimpleNamespace
+
+    from motet.core.reasoning.react.loop_discovery import merge_sticky_tool_schemas
+
+    resolved = {n: _schema(n) for n in (*_ALWAYS, "core.memory_store", "core.memory_recall")}
+
+    def _names(enabled: bool) -> list:
+        motet = SimpleNamespace(stack=SimpleNamespace(config=SimpleNamespace(memory_tools_starting=enabled)))
+        with patch("motet.core.reasoning.react.loop_discovery._resolve_tool_schemas_by_name", return_value=resolved):
+            return [s.name for s in merge_sticky_tool_schemas(sticky_names=[], motet=motet, max_tools=10,
+                                                              query="fix the type error")]
+
+    assert "core.memory_store" not in _names(False)
+    assert {"core.memory_store", "core.memory_recall"} <= set(_names(True))
+
+
+def test_the_turn_metadata_decides_starting_tools_before_the_stack() -> None:
+    """The API stamps memory_tools_starting into the turn; a seat booted without it follows the turn."""
+    from types import SimpleNamespace
+
+    from motet.core.reasoning.react.loop_discovery import _memory_tools_starting
+
+    stack_off = SimpleNamespace(config=SimpleNamespace(memory_tools_starting=False))
+    assert _memory_tools_starting(SimpleNamespace(metadata={"memory_tools_starting": True}, stack=stack_off))
+    assert not _memory_tools_starting(SimpleNamespace(metadata={}, stack=stack_off))

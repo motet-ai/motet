@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-05
 
 Description:
     Coordinates the ordered context preparation providers used by the
     prepare_context distributed command. The pipeline keeps provider ordering
-    explicit so conversation history, memory recall, artifact context, and token
-    budgeting can evolve independently.
+    explicit so conversation history, memory recall, the Files section,
+    attachment content, token budgeting and the summary of the turns the
+    budget leaves out can evolve independently. No stage retrieves file
+    passages for the model: it searches and reads with tools.
 
 Dependencies:
     - time for end-to-end pipeline timing
@@ -22,9 +24,10 @@ Usage:
     state = run_context_pipeline(data=data, motet=motet, logger=logger)
 
 Notes:
-    - Providers execute in-process inside the distributed command for
-      Phase 1. Future RAG or expensive providers can delegate to distributed
-      commands internally without changing the command boundary.
+    - Providers run in-process inside the ``core.prepare_context`` command.
+      The earlier-turns summary stage calls the extraction model
+      (``core.model_inference``) when a long conversation's history start
+      has moved past what its stored summary covers.
 """
 
 from __future__ import annotations
@@ -32,10 +35,11 @@ from __future__ import annotations
 import time
 from typing import Any, Iterable, Optional
 
-from .artifact_context import ArtifactContextProvider
+from .attachment_content import AttachmentContentProvider
 from .conversation_history import ConversationHistoryProvider
+from .earlier_summary import EarlierTurnsSummaryProvider
+from .files_context import FilesContextProvider
 from .memory_context import MemoryRecallProvider
-from .rag_context import RagContextProvider
 from .token_budget import TokenBudgetProvider
 from .types import ContextPipelineState, ContextProvider
 
@@ -43,9 +47,10 @@ from .types import ContextPipelineState, ContextProvider
 DEFAULT_CONTEXT_PROVIDERS: tuple[ContextProvider, ...] = (
     ConversationHistoryProvider(),
     MemoryRecallProvider(),
-    ArtifactContextProvider(),
-    RagContextProvider(),
+    FilesContextProvider(),
+    AttachmentContentProvider(),
     TokenBudgetProvider(),
+    EarlierTurnsSummaryProvider(),
 )
 
 

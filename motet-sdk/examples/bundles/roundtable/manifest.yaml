@@ -1,4 +1,6 @@
 format_version: "1"
+type: app
+namespace: "roundtable"
 name: "roundtable"
 version: "0.1.0"
 description: >
@@ -8,6 +10,5 @@ description: >
   agentic loop produce discussion rounds, and a conversation-scoped transcript
   gives every participant a shared channel. Composed entirely from existing
   primitives: agents.turn, a bundle tool, and the agentic loop.
-load_order:
-  - config
-  - tools
+depends_on:
+  - roundtable-tools

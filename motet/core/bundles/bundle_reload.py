@@ -1,432 +1,939 @@
 """
-Motet - Bundle Reload/Unload Commands (AI Worker Side)
+Motet - Bundle Sync (AI Worker Side)
 
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-15
 
 Description:
-    AI-worker distributed commands for bundle lifecycle management.
-    These commands are dispatched by the deployer worker and execute on standard
-    AI workers (not on the deployer worker).
+    A worker converges on the bundle installs of the registries it reads.
+    The deployer writes an install and bumps the owner's generation; each
+    worker brings its loaded bundles to what is installed and writes one
+    report row, ``{owner}:bundle_registry:loaded:{worker}``, with the
+    generation it reached and what it holds. No command carries a bundle
+    to a worker.
 
-    Commands:
-    - core.reload_bundle: Pull artifact from shared store, extract to PLUGIN_ROOT,
-    load config/model-spec/MCP/commands/tools, update search index. All-or-nothing
-    per-worker atomicity: rolls back on any failure.
-    - core.unload_bundle: Unregister all bundle artifacts from registries and search
-    index; remove PLUGIN_ROOT/<bundle_id>/.
-    - core.hot_reload_bundle: Dev-only reload from a shared local bundle path.
+    ``sync_installs(reason)`` is the one entry point. It runs at a worker's
+    start, at a claim, at a seat's resume, when a registry notice arrives
+    (``bundle_registry_changed`` on the event bus; ``BundleRegistryObserver``),
+    and when the poll sees a generation move or a bundle this worker failed
+    to load (``start_bundle_sync``): a failed load (an unreachable API at a
+    wake, for one) is tried again every poll, and a resume does not stop
+    at an unchanged generation while one is failed. It:
 
-    Reload acks include ``command_schemas`` (Pydantic ``model_json_schema()`` per
-    registered command) so the deployer can merge them into the Redis bundle
-    catalog for manage/API list rows.
+    - loads each install this worker may load (``worker_may_load_bundle``)
+      that it does not hold at that version: the tree from disk when the
+      version marker matches, from the ``hot:<path>`` tree for a hot
+      install, else from the package in the entry's registry, checked
+      against its hash (on a leased seat the packages of one sync are
+      fetched at once first); all-or-nothing per bundle, the previous tree
+      put back on failure;
+    - on a standard worker, takes a ``tools``, ``mcp`` or ``skills`` bundle
+      from the catalog it read with the install, without the package
+      (``_bring_up_from_catalog``, reported with ``source: catalog``): a
+      ``tools`` bundle's commands and tools as proxies from its
+      descriptors; nothing of an ``mcp`` bundle (its tools register from the tenant's
+      installed servers and its server runs in its own seat); a ``skills`` bundle's skills from the
+      catalog's ``skills``, whose files are fetched the first time a skill's
+      files are read (``RegisteredSkill.files_ready``). A claim fetches only
+      ``app`` packages;
+    - loads ``tools`` bundles first, then ``mcp`` and ``skills``, then
+      ``app`` bundles (by id within a type), so the commands an app
+      bundle's agents name as turn hooks are registered when they load;
+    - drops what it holds and is no longer installed;
+    - on a bundle worker, refreshes the proxies for the tenant's other
+      bundles;
+    - reports each bundle as loaded (with its registered names: the ack a
+      deploy reads) or failed (with the error).
 
-    Startup catch-up is implemented in worker_initialization.py via
-    `load_bundles_on_startup()` which queries the bundle registry and pulls any
-    bundles not yet loaded or not at the current version. Hot-mode bundles
-    (no Redis artifact) rehydrate from PLUGIN_ROOT or the ``hot:<path>``
-    fingerprint so worker restarts do not drop hot-deployed commands (#125).
+    A worker never imports a bundle's code. A bundle loads in one of two
+    ways (``hosting.bundle_load_mode``). Its own bundle seat loads config
+    and starts the bundle process, which runs its commands and tools.
+    Every other worker registers the commands and tools as proxies from the
+    catalog's ``hosted_descriptors``, which publish stores from describe
+    before it sends the notice; a bundle without code has none. A version
+    with code whose catalog has no descriptors fails to load. On a
+    Firecracker bundle seat a version pinned to another image than the
+    packages disk the seat binds is refused before the tree is touched
+    (``BundleLoadRefused``, logged ``bundle_sync_packages_disk_mismatch``):
+    the seat keeps the version it holds and the platform re-mints it on the
+    new pin.
+
+    A deploy that wrote a bundle's discovery source sends a ``discovery``
+    notice; the worker adopts the catalog into its discovery store
+    (``bundle_discovery.schedule_adopt``).
 
 Dependencies:
-    - motet.core.commands.decorator / motet: @motet.command, get_motet_context
-    - motet.core.bundles.deploy: Artifact store helpers, registry helpers
+    - motet.core.bundles.bundle_registry / registry_views: installs, generations, reports
+    - motet.core.bundles.bundle_artifact: package unpacking
+    - motet.core.bundles.bundle_catalog: the catalog
+    - motet.core.skills.registry: skills registered from a skills bundle's catalog
     - motet.core.commands.command_type_registry: CommandTypeRegistry
     - motet.core.tools.registry: Tool registry
-    - motet.core.tools.function_discovery_vector_store: Search index refresh
-    - importlib: Dynamic module loading from bundle filesystem path
-    - pathlib: Bundle directory management
+    - motet.core.bundles.hosting / hosted_proxies: hosted load mode and proxies
+    - motet.core.bundles.tenant_proxies: a bundle worker's proxies for the
+      tenant's other bundles
+    - motet.core.bundles.bundle_discovery: adopting a catalog a deploy wrote
+    - motet.core.bundles.lifecycle_hooks: on_wake after a start, claim or
+      resume (the bundle processes' hooks)
+    - motet.core.workers.event_observer_manager / observers: the registry notice
+    - motet.core.workers.concurrency_primitives: the sync thread, lock and poll
 
 Usage:
-    # Dispatched by publish_bundle via motet.apply()
-    from motet.core.bundles.bundle_reload import (
-        reload_bundle, unload_bundle, ReloadBundleData, UnloadBundleData,
-        load_bundles_on_startup,
-    )
+    from motet.core.bundles.bundle_reload import sync_installs, start_bundle_sync
+
+    sync_installs("startup")   # at worker start; "claim" / "resume" likewise
+    start_bundle_sync()        # then listen for notices and poll the generation
 
 Notes:
-    - All-or-nothing per worker: any failure rolls back and raises CommandExecutionError.
     - Worker must have a writable PLUGIN_ROOT (default: /tmp/imf_bundles or MOTET_PLUGIN_ROOT).
     - Commands, tools, and workflows are registered under namespaced keys: bundle_id.name.
-    - Workflows are loaded from YAML files in the workflows/ directory using WorkflowRegistry.
-    - MCP config merge is V1 config-only (no bundled server scripts in V1).
-    - Targeting metadata is stored with each registry entry for request-time filtering.
-    - When loading bundle commands, _inject_motet_sdk_runtime_bridge ensures
-      bundles that use 'from motet_sdk import distributed_command, MotetContext' get
-      the runtime's real decorator and context (no need to install motet-sdk in worker image).
-    - _load_bundle purges every bundle.<id>.* sys.modules entry, package parents included,
-      before loading any section. Keeping a parent kept its submodule attributes, so
-      'from. import _helpers' served the previous revision and a redeployed command ran
-      against a stale helper (#169). commands/, tools/, and routing/ are all registered as
-      packages with an authoritative __path__ so shared underscore modules work uniformly.
+    - One sync runs at a time; a notice that arrives during one runs another when it ends.
+    - A bundle held as failed to load keeps its reason; ``load_failure_error`` turns it into the
+      ``BundleLoadFailedError`` a call of the bundle's command or tool gets on this worker.
+    - The poll (``MOTET_BUNDLE_SYNC_POLL_SECONDS``, default 60) reads one key per
+      registry; when nothing moved it keeps the report row standing. A seat's
+      snapshot quiesce pauses it (``register_snapshot_unsafe``) until the wake's sync.
+    - A bundle's config/mcp.yaml is not loaded: an MCP server is an ``mcp``
+      bundle of its own, and lint refuses ``services:`` there.
+    - A bundle's routing/ directory is not loaded; lint refuses one.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
-import sys
 import time
-import types
-from contextlib import contextmanager
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import structlog
-from pydantic import BaseModel, Field
 
-from motet import motet
-from motet.core.commands.base_command_data import BaseCommandData
-from motet.core.commands.decorator import (
-    bundle_command_namespace,
-    bundle_tool_namespace,
-    get_motet_context,
-)
+from motet.core.bundles.hosting import LOAD_DECLARATIVE, LOAD_SEAT, BundleLoadFailedError, bundle_load_mode
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe
+from motet.core.utils.env import env_float
+from motet.core.workers.concurrency_primitives import WorkerEvent, WorkerLock, WorkerThread, worker_sleep
+from motet.core.workers.observers import Event, EventFilter, Observer
+from motet.core.distributed.tenant_keys import normalize_tenant_id
+from motet_sdk.bundle_types import TYPE_MCP, TYPE_SKILLS, TYPE_TOOLS, declared_namespace, declared_type
 logger = structlog.get_logger(__name__)
 
 PLUGIN_ROOT = Path(os.getenv("MOTET_PLUGIN_ROOT", "/tmp/imf_bundles"))
+# Which bundle registered each workflow and model profile on this worker ({kind: {name: bundle}}): those
+# registries record no bundle of their own, and unload and prune go by bundle, never by name prefix.
+_owners: Dict[str, Dict[str, str]] = {"workflows": {}, "models": {}}
+
+
+def _owned(kind: str, bundle_id: str) -> List[str]:
+    return sorted(name for name, owner in _owners[kind].items() if owner == bundle_id)
 
 
 # ---------------------------------------------------------------------------
-# Data models
+# Tenant compute domain gate (ADR-0151)
 # ---------------------------------------------------------------------------
 
 
-class ReloadBundleData(BaseCommandData):
+def worker_may_load_bundle(
+    targeting_raw: Optional[Any],
+    *,
+    bundle_id: Optional[str] = None,
+    worker_id: Optional[str] = None,
+) -> Tuple[bool, str]:
     """
-    Input data for core.reload_bundle (AI-worker command).
+    Whether this worker process may load a bundle with the given targeting.
 
-    Dispatched by core.publish_bundle via motet.apply(). The execution context
-    (conversation_id, tenant_id, principal_id) propagates automatically.
+    Enforces the tenant compute domain contract (ADR-0151):
+
+    - Blank warm-checkout-pool workers load no bundles at all.
+    - A bundle targeted at ``tenant_ids`` loads only on workers assigned to
+      one of those tenants. Platform workers never load tenant bundles. A
+      fleet process that is not a worker (no assignment: the API) serves
+      every tenant and loads them.
+    - ``worker_ids`` targeting is honored the same way by a worker's sync
+      as by the deploy.
+    - A bundle worker (``MOTET_WORKER_BUNDLE_ID``) loads only its own bundle.
+      Standard workers load a hosted bundle without its command and tool code.
+
+    - A worker whose assignment cannot be read loads nothing, and a bundle
+      whose targeting cannot be parsed is not loaded (both fail closed).
+
+    Returns (allowed, reason). ``reason`` explains a refusal for logging.
     """
-
-    bundle_id: str = Field(..., description="Bundle slug (manifest name)")
-    bundle_version: str = Field(..., description="Git tree SHA of the artifact to load")
-    targeting: Optional[Dict[str, Any]] = Field(
-        None,
-        description="BundleTargeting dict — stored with registry entries for request-time filtering",
+    from motet.core.workers.worker_assignment import (
+        get_worker_assignment,
+        ASSIGNMENT_PLATFORM,
+        ASSIGNMENT_UNASSIGNED,
     )
-    target_worker_id: Optional[str] = Field(
-        None,
-        description="If set, route this reload to this worker only (used by publish_bundle to ensure one reload per worker).",
-    )
-
-
-class UnloadBundleData(BaseCommandData):
-    """
-    Input data for core.unload_bundle (AI-worker command).
-
-    Dispatched by core.undeploy_bundle via motet.apply(). Each invocation
-    includes target_worker_id so the router sends the unload to the intended
-    worker (mirrors the reload/hot-reload pattern).
-    """
-
-    bundle_id: str = Field(..., description="Bundle slug to unload")
-    target_worker_id: Optional[str] = Field(
-        None,
-        description="If set, route this unload to this worker only (used by undeploy_bundle to ensure one unload per worker).",
-    )
-
-
-class HotReloadBundleData(BaseCommandData):
-    """
-    Input data for core.hot_reload_bundle (AI-worker dev-only command).
-
-    The bundle_path must be readable inside the worker container (shared mount).
-    """
-
-    bundle_id: str = Field(..., description="Bundle slug (manifest name)")
-    bundle_version: str = Field(..., description="Local content hash/version for observability")
-    bundle_path: str = Field(..., description="Shared local path to bundle root")
-    targeting: Optional[Dict[str, Any]] = Field(
-        None,
-        description="BundleTargeting dict — stored with registry entries for request-time filtering",
-    )
-    target_worker_id: Optional[str] = Field(
-        None,
-        description="If set, route this reload to this worker only",
-    )
-
-
-# ---------------------------------------------------------------------------
-# AI-worker commands
-# ---------------------------------------------------------------------------
-
-
-@motet.command(
-    description="Pull a bundle artifact onto this worker, extract it, and register its commands, tools, and workflows.",
-    timeout_seconds=120)
-def reload_bundle(data: ReloadBundleData) -> Dict[str, Any]:
-    """
-    Pull a bundle artifact from the shared store, extract it to PLUGIN_ROOT/<bundle_id>/,
-    and load config → model spec → MCP config → commands/tools/strategies into worker
-    registries. Updates the command/tool search index after loading.
-
-    All-or-nothing per worker: if any step fails, the previous bundle snapshot is
-    restored and CommandExecutionError is raised. The deployer marks this worker
-    as 'failed' and may retry once automatically (motet.apply retry semantics).
-    """
-    motet = get_motet_context()
-    from motet.core.bundles.deploy import _fetch_artifact, _unpack_artifact
-    from motet.core.commands.response_models import CommandExecutionError
-
-    redis_client = motet.redis
-    bundle_dir = PLUGIN_ROOT / data.bundle_id
-    backup_dir = PLUGIN_ROOT / f".{data.bundle_id}.backup"
-
-    # --- Create backup of current bundle dir for rollback ---
-    if bundle_dir.exists():
-        if backup_dir.exists():
-            _remove_tree_if_present(backup_dir)
-        shutil.copytree(bundle_dir, backup_dir)
 
     try:
-        # --- Fetch artifact from shared store ---
-        artifact_bytes = _fetch_artifact(redis_client, data.bundle_id, data.bundle_version)
-        if not artifact_bytes:
-            raise CommandExecutionError(
-                error_type="ArtifactNotFound",
-                message=f"Artifact not found in store for bundle '{data.bundle_id}' version '{data.bundle_version}'",
-                details={"bundle_id": data.bundle_id, "bundle_version": data.bundle_version},
-                recoverable=False,
-                command_type="core.reload_bundle",
-                command_id=motet.command_id,
+        assignment = get_worker_assignment()
+    except Exception as exc:
+        logger.error("bundle_load_assignment_unreadable", bundle_id=bundle_id, worker_id=worker_id,
+                     error=str(exc), error_type=type(exc).__name__, exc_info=True)
+        return False, "worker assignment unreadable; no bundle loads"
+
+    if assignment == ASSIGNMENT_UNASSIGNED:
+        return False, "blank checkout-pool worker loads no bundles until claimed"
+
+    from motet.core.bundles.hosting import worker_bundle_id
+
+    own_bundle = worker_bundle_id()
+    if own_bundle and bundle_id != own_bundle:
+        return False, f"bundle worker for '{own_bundle}' loads only that bundle"
+
+    targeting = None
+    if targeting_raw:
+        try:
+            from motet.core.bundles.deploy_models import BundleTargeting
+
+            if isinstance(targeting_raw, BundleTargeting):
+                targeting = targeting_raw
+            else:
+                targeting = BundleTargeting(**dict(targeting_raw))
+        except Exception as exc:
+            logger.warning("bundle_targeting_unreadable", bundle_id=bundle_id, error=str(exc),
+                           error_type=type(exc).__name__, note="not loaded (never treated as untargeted)")
+            return False, "bundle targeting unreadable"
+
+    if targeting is None:
+        return True, "untargeted bundle"
+
+    tenant_ids = [normalize_tenant_id(t) for t in (targeting.tenant_ids or []) if normalize_tenant_id(t)]
+    if tenant_ids:
+        if assignment == ASSIGNMENT_PLATFORM:
+            return False, "platform workers never load tenant-targeted bundles"
+        if assignment is not None and assignment not in tenant_ids:
+            return False, (
+                f"worker assigned to tenant '{assignment}' but bundle targets {tenant_ids}"
             )
+        # assignment matches, or a fleet process that is not a worker.
 
-        # --- Extract artifact to bundle dir ---
-        if bundle_dir.exists():
-            _remove_tree_if_present(bundle_dir)
-        _unpack_artifact(artifact_bytes, bundle_dir)
+    if targeting.worker_ids and worker_id and worker_id not in targeting.worker_ids:
+        return False, f"worker '{worker_id}' not in targeted worker_ids"
 
-        logger.info(
-            "reload_bundle_extracted",
-            bundle_id=data.bundle_id,
-            bundle_version=data.bundle_version,
-            bundle_dir=str(bundle_dir),
-        )
-
-        # --- Load bundle contents (config → model spec → MCP → commands/tools) ---
-        loaded = _load_bundle(data.bundle_id, bundle_dir, data.targeting, data.bundle_version)
-
-        # --- Prune stale renamed/deleted symbols, then update search index ---
-        _prune_stale_bundle_registrations(data.bundle_id, loaded)
-        _refresh_search_index(bundle_id=data.bundle_id, loaded=loaded)
-
-        # Persist version marker so startup catch-up can re-register after restart
-        # without re-fetching the artifact when the tree is already current.
-        (bundle_dir / ".bundle_version").write_text(data.bundle_version)
-
-        # --- Clean up backup ---
-        if backup_dir.exists():
-            _remove_tree_if_present(backup_dir)
-
-        logger.info(
-            "reload_bundle_success",
-            bundle_id=data.bundle_id,
-            bundle_version=data.bundle_version,
-            registered_commands=loaded.get("commands", []),
-            registered_tools=loaded.get("tools", []),
-            registered_workflows=loaded.get("workflows", []),
-            registered_agents=loaded.get("agents", []),
-            registered_skills=loaded.get("skills", []),
-            command_schema_count=len(loaded.get("command_schemas") or {}),
-        )
-        return {
-            "bundle_id": data.bundle_id,
-            "bundle_version": data.bundle_version,
-            "load_status": "loaded",
-            "registered_commands": loaded.get("commands", []),
-            "registered_tools": loaded.get("tools", []),
-            "registered_workflows": loaded.get("workflows", []),
-            "registered_agents": loaded.get("agents", []),
-            "registered_skills": loaded.get("skills", []),
-            "command_schemas": loaded.get("command_schemas") or {},
-        }
-
-    except (CommandExecutionError, Exception) as exc:
-        # --- Rollback to previous snapshot ---
-        logger.error(
-            "reload_bundle_failed_rolling_back",
-            bundle_id=data.bundle_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        _rollback_bundle_dir(data.bundle_id, bundle_dir, backup_dir)
-        if not isinstance(exc, CommandExecutionError):
-            raise CommandExecutionError(
-                error_type=type(exc).__name__,
-                message=f"Bundle reload failed for '{data.bundle_id}': {exc}",
-                details={"bundle_id": data.bundle_id, "error": str(exc)},
-                recoverable=False,
-                command_type="core.reload_bundle",
-                command_id=motet.command_id,
-            ) from exc
-        raise
+    return True, "targeting satisfied"
 
 
-@motet.command(
-    description="Unregister a bundle's commands, tools, and workflows from this worker and remove its plugin files.",
-    timeout_seconds=60)
-def unload_bundle(data: UnloadBundleData) -> Dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Converging on the registry
+# ---------------------------------------------------------------------------
+
+REGISTRY_CHANGED_EVENT = "bundle_registry_changed"
+REDIS_CLIENT_ID = "bundle_sync"
+SYNC_POLL_ENV = "MOTET_BUNDLE_SYNC_POLL_SECONDS"
+DEFAULT_SYNC_POLL_SECONDS = 60.0
+# The reasons after which the loaded bundles are about to take work.
+WAKE_REASONS = frozenset({"startup", "claim", "resume"})
+LOAD_LOADED = "loaded"
+LOAD_FAILED = "failed"
+
+
+class BundleLoadRefused(RuntimeError):
+    """A load this worker must not do: another publisher's code in this process."""
+
+
+def _refuse_other_packages_disk(redis_client: Any, bundle_id: str, entry: Dict[str, Any]) -> None:
+    """On a Firecracker bundle seat, raise unless ``entry``'s version is pinned to the packages disk the seat binds.
+
+    The seat keeps the version it holds (old code on its own packages)
+    and reports this one failed, so a deploy never counts it as
+    converged; the platform re-mints the seat on the new pin. A seat that
+    knows no disk (a Docker pair, a Compose worker) is not checked here.
     """
-    Unregister all artifacts contributed by bundle_id from worker registries
-    (CommandTypeRegistry, tool registry, model spec, MCP config, search index)
-    and remove PLUGIN_ROOT/<bundle_id>/.
+    from motet.core.bundles import bundle_registry as registry
+    from motet.core.bundles.hosting import packages_disk_refusal, seat_packages_disk
+
+    held = seat_packages_disk()
+    if not held:
+        return
+    bundle_version = str(entry.get("bundle_version") or "")
+    owner = str(entry.get("owner") or "") or None
+    package = registry.get_package(redis_client, owner, bundle_id, bundle_version)
+    refusal = packages_disk_refusal(package.catalog if package is not None else None, held)
+    if not refusal:
+        return
+    logger.error("bundle_sync_packages_disk_mismatch", bundle_id=bundle_id, bundle_version=bundle_version,
+                 owner=owner, held=held, error=refusal)
+    raise BundleLoadRefused(f"bundle '{bundle_id}' version '{bundle_version}': {refusal}")
+
+
+_sync_lock = WorkerLock()
+_state_lock = WorkerLock()
+# Bundle id to the report entry of what this process holds of it.
+_held: Dict[str, Dict[str, Any]] = {}
+# Owner to the generation this process last converged on.
+_seen_generations: Dict[str, str] = {}
+_running = False
+_pending = False
+_started = False
+# Set while the process quiesces for a snapshot: the poll opens no client until the next sync.
+_paused = WorkerEvent()
+
+
+def _failed_loads() -> List[str]:
+    """Bundles this worker holds as failed to load: the next poll or resume tries them again."""
+    with _state_lock:
+        return sorted(b for b, held in _held.items() if held.get("load_status") == LOAD_FAILED)
+
+
+def load_failure_error(name: str, command_type: str = "") -> Optional[BundleLoadFailedError]:
+    """Why ``name`` (a bundle's command, or its tool when ``command_type`` is ``core.tool_execution``) cannot run here.
+
+    None unless this worker holds the bundle ``name`` belongs to as failed
+    to load; then the error names the version, this worker and the load's
+    reason, which the caller sees in place of "Unknown command type" or
+    "not found in registry".
     """
-    bundle_dir = PLUGIN_ROOT / data.bundle_id
+    from motet.core.bundles.hosting import bundle_of_call
+    from motet.core.workers.worker_utils import get_worker_id
 
-    # Unregister commands (all keys prefixed bundle_id.)
-    _unregister_bundle_commands(data.bundle_id)
-
-    # Unregister tools
-    _unregister_bundle_tools(data.bundle_id)
-
-    # Unregister workflows
-    _unregister_bundle_workflows(data.bundle_id)
-
-    # Unregister agent configs
-    _unregister_bundle_agents(data.bundle_id)
-
-    # Unregister bundle skills (ADR-0073)
-    _unregister_bundle_skills(data.bundle_id)
-
-    # Unregister model spec entries contributed by this bundle
-    _unregister_bundle_model_spec(data.bundle_id)
-
-    # Unregister MCP servers this bundle registered (before deleting yaml)
-    _unregister_bundle_mcp(data.bundle_id, bundle_dir)
-
-    # Remove bundle dir
-    if bundle_dir.exists():
-        _remove_tree_if_present(bundle_dir)
-
-    # Refresh search index
-    _refresh_search_index(
-        bundle_id=data.bundle_id,
-        loaded={"commands": [], "tools": [], "workflows": [], "skills": []},
-    )
-
-    logger.info("unload_bundle_success", bundle_id=data.bundle_id)
-    return {"bundle_id": data.bundle_id, "load_status": "unloaded"}
+    bundle_id = bundle_of_call(command_type or name, {"tool_name": name} if command_type else None)
+    if not bundle_id:
+        return None
+    with _state_lock:
+        held = dict(_held.get(bundle_id) or {})
+    if held.get("load_status") != LOAD_FAILED:
+        return None
+    return BundleLoadFailedError(name, bundle_id, str(held.get("bundle_version") or ""), get_worker_id() or "",
+                                 str(held.get("error") or ""))
 
 
-@motet.command(
-    description="Dev-only: reload a bundle on this worker from a shared local filesystem path.",
-    timeout_seconds=90)
-def hot_reload_bundle(data: HotReloadBundleData) -> Dict[str, Any]:
+def poll_seconds() -> float:
+    return env_float(SYNC_POLL_ENV, DEFAULT_SYNC_POLL_SECONDS)
+
+
+def _sync_owners(redis_client: Any) -> List[str]:
+    """The registries this process converges on: none while it sits in the blank pool."""
+    from motet.core.bundles.registry_views import read_owners
+    from motet.core.workers.worker_assignment import is_blank_pool_worker
+
+    if is_blank_pool_worker():
+        return []
+    return read_owners(redis_client)
+
+
+def _report_owner() -> str:
+    """The registry a worker's report is kept in: its tenant's, or the platform's."""
+    from motet.core.bundles.bundle_registry import normalize_owner
+    from motet.core.bundles.registry_views import process_owner
+
+    return normalize_owner(process_owner())
+
+
+def _reads_owner(owner: str) -> bool:
+    """Whether a notice about ``owner``'s registry concerns this process."""
+    from motet.core.bundles.bundle_registry import normalize_owner
+    from motet.core.bundles.registry_views import process_owner
+
+    own = process_owner()
+    return own is None or normalize_owner(own) == normalize_owner(owner)
+
+
+def _registry_entries(redis_client: Any) -> List[Dict[str, Any]]:
+    """The installs this process converges on, one entry per bundle.
+
+    A worker that serves one tenant reads that tenant's registry; a
+    bundle worker keeps only its own bundle's install; a blank seat reads
+    nothing until it is claimed; a worker that serves every tenant reads
+    every registry.
     """
-    Dev-only local bundle reload from a shared filesystem path.
+    from motet.core.bundles.hosting import worker_bundle_id
+    from motet.core.bundles.registry_views import entries, entry_of, process_owner
+    from motet.core.workers.worker_assignment import is_blank_pool_worker
 
-    Copies source bundle files from data.bundle_path to PLUGIN_ROOT/<bundle_id>,
-    then runs the standard bundle loading path to refresh registries/indexes.
-    """
-    from motet.core.commands.response_models import CommandExecutionError
+    if is_blank_pool_worker():
+        return []
+    own = worker_bundle_id()
+    if not own:
+        return entries(redis_client, with_catalog=True)
+    entry = entry_of(redis_client, process_owner(), own, with_catalog=True)
+    return [entry] if entry else []
 
-    source_dir = Path(data.bundle_path).resolve()
-    if not source_dir.exists() or not source_dir.is_dir():
-        motet = get_motet_context()
-        raise CommandExecutionError(
-            error_type="InvalidBundlePath",
-            message=f"Hot reload source path does not exist: {source_dir}",
-            details={"bundle_path": str(source_dir), "bundle_id": data.bundle_id},
-            recoverable=False,
-            command_type="core.hot_reload_bundle",
-            command_id=motet.command_id,
-        )
 
-    bundle_dir = PLUGIN_ROOT / data.bundle_id
-    backup_dir = PLUGIN_ROOT / f".{data.bundle_id}.backup"
+def _wanted(entries_found: List[Dict[str, Any]], worker_id: str) -> Dict[str, Dict[str, Any]]:
+    """The entries this worker may load, by bundle id; the rest are logged with the gate's reason."""
+    from motet.core.bundles.deploy_models import BundleTargeting
 
-    if bundle_dir.exists():
-        if backup_dir.exists():
-            _remove_tree_if_present(backup_dir)
-        shutil.copytree(bundle_dir, backup_dir)
+    wanted: Dict[str, Dict[str, Any]] = {}
+    for entry in entries_found:
+        bundle_id = str(entry.get("bundle_id") or "")
+        bundle_version = str(entry.get("bundle_version") or "")
+        if not bundle_id or not bundle_version:
+            continue
+        targeting_raw = entry.get("targeting")
+        targeting: Optional[BundleTargeting] = None
+        if targeting_raw:
+            try:
+                targeting = BundleTargeting(**(json.loads(targeting_raw) if isinstance(targeting_raw, str) else targeting_raw))
+            except Exception as exc:
+                logger.warning("bundle_sync_targeting_unreadable", bundle_id=bundle_id, error=str(exc),
+                               error_type=type(exc).__name__, note="not loaded (never treated as untargeted)")
+                continue
+        allowed, reason = worker_may_load_bundle(targeting, bundle_id=bundle_id, worker_id=worker_id)
+        if not allowed:
+            logger.info("bundle_sync_skipped_by_targeting", bundle_id=bundle_id, bundle_version=bundle_version,
+                        reason=reason)
+            continue
+        wanted[bundle_id] = {**entry, "targeting": targeting.model_dump() if targeting else None}
+    return wanted
 
+
+def _report_entry(entry: Dict[str, Any], status: str, loaded: Optional[Dict[str, Any]] = None, *,
+                  load_mode: str = "", source: str = "", seconds: float = 0.0, error: str = "") -> Dict[str, Any]:
+    """One bundle's line in this worker's report: the ack a deploy reads."""
+    import datetime
+
+    loaded = loaded or {}
+    return {
+        "bundle_version": str(entry.get("bundle_version") or ""),
+        "manifest_version": str(entry.get("manifest_version") or ""),
+        "mode": str(entry.get("mode") or ""),
+        "load_mode": load_mode,
+        "load_status": status,
+        "registered_commands": list(loaded.get("commands") or []),
+        "registered_tools": list(loaded.get("tools") or []),
+        "registered_workflows": list(loaded.get("workflows") or []),
+        "registered_agents": list(loaded.get("agents") or []),
+        "registered_skills": list(loaded.get("skills") or []),
+        # The registries this version came from.
+        "owners": [str(o) for o in (entry.get("tenant_ids") or [entry.get("owner")]) if o],
+        "loaded_at": datetime.datetime.utcnow().isoformat() + "Z",
+        "source": source,
+        "seconds": round(seconds, 3),
+        **({"error": error} if error else {}),
+    }
+
+
+def _tree_on_disk(bundle_id: str, bundle_version: str) -> bool:
+    """Whether ``bundle_id``'s tree under the plugin root is already at ``bundle_version`` (its marker says so)."""
+    marker = PLUGIN_ROOT / bundle_id / ".bundle_version"
+    return marker.exists() and marker.read_text().strip() == bundle_version
+
+
+def _prefetch(redis_client: Any, to_load: Dict[str, Dict[str, Any]]) -> Dict[Tuple[str, str], bytes]:
+    """The packages of the bundles in ``to_load`` that come from their registry, fetched at once on a seat."""
+    from motet.core.bundles.bundle_registry import MODE_HOT, prefetch_seat_packages
+
+    wanted = [
+        (str(entry["owner"]), bundle_id, str(entry["bundle_version"]))
+        for bundle_id, entry in sorted(to_load.items())
+        if entry.get("owner") and entry.get("mode") != MODE_HOT
+        and not _from_catalog(entry, bundle_load_mode(bundle_id))
+        and not _tree_on_disk(bundle_id, str(entry["bundle_version"]))
+    ]
+    if len(wanted) < 2:
+        return {}
     try:
-        t0 = time.perf_counter()
-        if bundle_dir.exists():
+        return prefetch_seat_packages(redis_client, wanted)
+    except Exception as exc:
+        # Each load fetches its own package and reports its own error.
+        logger.warning("bundle_sync_prefetch_failed", bundles=[name for _, name, _ in wanted], error=str(exc),
+                       error_type=type(exc).__name__)
+        return {}
+
+
+def _bring_up(
+    redis_client: Any, bundle_id: str, entry: Dict[str, Any],
+    prefetched: Optional[Dict[Tuple[str, str], bytes]] = None,
+) -> Dict[str, Any]:
+    """Load ``entry``'s version of ``bundle_id`` on this worker; the report entry of what was registered.
+
+    The bundle's tree comes from disk when the version marker matches (a
+    restart lost only the in-memory registrations), from the ``hot:<path>``
+    tree for a hot install, else from the package in the entry's registry,
+    checked against its hash: the one in ``prefetched`` when the sync
+    fetched it already, else fetched here. All-or-nothing: a failure puts
+    the previous tree back and raises. A ``full`` load of a package the
+    platform did not publish is refused before the tree is touched. A
+    standard worker takes a ``tools``, ``mcp`` or ``skills`` bundle from its
+    catalog instead, with no package (``_bring_up_from_catalog``).
+    """
+    from motet.core.bundles.bundle_registry import MODE_HOT
+    from motet.core.bundles.bundle_artifact import _unpack_artifact
+    from motet.core.bundles.registry_views import fetch_bytes
+
+    bundle_version = str(entry["bundle_version"])
+    owner = str(entry.get("owner") or "") or None
+    load_mode = bundle_load_mode(bundle_id)
+    if _from_catalog(entry, load_mode):
+        return _bring_up_from_catalog(bundle_id, entry, load_mode)
+    if load_mode == LOAD_SEAT:
+        _refuse_other_packages_disk(redis_client, bundle_id, entry)
+    bundle_dir = PLUGIN_ROOT / bundle_id
+    backup_dir = PLUGIN_ROOT / f".{bundle_id}.backup"
+    marker = bundle_dir / ".bundle_version"
+    started = time.monotonic()
+    on_disk = _tree_on_disk(bundle_id, bundle_version)
+    if bundle_dir.exists() and not on_disk:
+        _remove_tree_if_present(backup_dir)
+        shutil.copytree(bundle_dir, backup_dir)
+    try:
+        if on_disk:
+            source = "disk"
+        elif entry.get("mode") == MODE_HOT:
+            fingerprint = str(entry.get("source_fingerprint") or "")
+            hot_path = Path(fingerprint[len("hot:"):]).expanduser() if fingerprint.startswith("hot:") else None
+            if hot_path is not None and hot_path.is_dir():
+                _remove_tree_if_present(bundle_dir)
+                # An author's node_modules stays behind: a Node bundle's imports resolve to its image's packages.
+                shutil.copytree(hot_path, bundle_dir, ignore=shutil.ignore_patterns("node_modules", ".git"))
+                source = "hot_source"
+            elif bundle_dir.exists():
+                source = "plugin_root"
+            else:
+                raise RuntimeError(f"hot bundle '{bundle_id}' has no tree at {hot_path} and none under {PLUGIN_ROOT}")
+        else:
+            artifact_bytes = (prefetched or {}).pop((bundle_id, bundle_version), None) or fetch_bytes(
+                redis_client, bundle_id, bundle_version, owner=owner)
+            if not artifact_bytes:
+                raise RuntimeError(
+                    f"package not found for bundle '{bundle_id}' version '{bundle_version}' "
+                    f"in the registry of '{owner or 'this worker'}'"
+                )
             _remove_tree_if_present(bundle_dir)
-        t_copy_start = time.perf_counter()
-        shutil.copytree(source_dir, bundle_dir)
-        t_copy_end = time.perf_counter()
-
-        t_load_start = time.perf_counter()
-        loaded = _load_bundle(data.bundle_id, bundle_dir, data.targeting, data.bundle_version)
-        t_load_end = time.perf_counter()
-
-        _prune_stale_bundle_registrations(data.bundle_id, loaded)
-        t_index_start = time.perf_counter()
-        _refresh_search_index(bundle_id=data.bundle_id, loaded=loaded)
-        t_index_end = time.perf_counter()
-
-        # Hot deploys publish no Redis artifact; the version marker is how
-        # load_bundles_on_startup re-registers after a worker restart (#125).
-        (bundle_dir / ".bundle_version").write_text(data.bundle_version)
-
-        if backup_dir.exists():
-            _remove_tree_if_present(backup_dir)
-
-        t_total_end = time.perf_counter()
-        timings_ms = {
-            "copy_ms": (t_copy_end - t_copy_start) * 1000.0,
-            "load_ms": (t_load_end - t_load_start) * 1000.0,
-            "index_ms": (t_index_end - t_index_start) * 1000.0,
-            "total_ms": (t_total_end - t0) * 1000.0,
-        }
-
+            _unpack_artifact(artifact_bytes, bundle_dir)
+            source = "artifact"
+        loaded = _load_bundle(bundle_id, bundle_dir, entry.get("targeting"), bundle_version, mode=load_mode, owner=owner)
+        _prune_stale_bundle_registrations(bundle_id, loaded)
+        marker.write_text(bundle_version)
+        _remove_tree_if_present(backup_dir)
+        report = _report_entry(entry, LOAD_LOADED, loaded, load_mode=load_mode, source=source,
+                               seconds=time.monotonic() - started)
         logger.info(
-            "hot_reload_bundle_success",
-            bundle_id=data.bundle_id,
-            bundle_version=data.bundle_version,
-            bundle_path=str(source_dir),
-            registered_commands=loaded.get("commands", []),
-            registered_tools=loaded.get("tools", []),
-            registered_workflows=loaded.get("workflows", []),
-            registered_agents=loaded.get("agents", []),
-            registered_skills=loaded.get("skills", []),
-            command_schema_count=len(loaded.get("command_schemas") or {}),
-            timings_ms=timings_ms,
+            "bundle_sync_loaded", bundle_id=bundle_id, bundle_version=bundle_version, owner=owner, source=source,
+            load_mode=load_mode, registered_commands=loaded.get("commands", []), registered_tools=loaded.get("tools", []),
+            registered_workflows=loaded.get("workflows", []), registered_agents=loaded.get("agents", []),
+            registered_skills=loaded.get("skills", []), seconds=report["seconds"],
         )
-        return {
-            "bundle_id": data.bundle_id,
-            "bundle_version": data.bundle_version,
-            "bundle_path": str(source_dir),
-            "load_status": "loaded",
-            "registered_commands": loaded.get("commands", []),
-            "registered_tools": loaded.get("tools", []),
-            "registered_workflows": loaded.get("workflows", []),
-            "registered_agents": loaded.get("agents", []),
-            "registered_skills": loaded.get("skills", []),
-            "command_schemas": loaded.get("command_schemas") or {},
-            "timings_ms": timings_ms,
-        }
-    except (CommandExecutionError, Exception) as exc:
-        logger.error(
-            "hot_reload_bundle_failed_rolling_back",
-            bundle_id=data.bundle_id,
-            bundle_version=data.bundle_version,
-            bundle_path=str(source_dir),
-            error=str(exc),
-            exc_info=True,
-        )
-        _rollback_bundle_dir(data.bundle_id, bundle_dir, backup_dir)
-        if not isinstance(exc, CommandExecutionError):
-            motet = get_motet_context()
-            raise CommandExecutionError(
-                error_type=type(exc).__name__,
-                message=f"Hot reload failed for '{data.bundle_id}': {exc}",
-                details={"bundle_id": data.bundle_id, "bundle_path": str(source_dir), "error": str(exc)},
-                recoverable=False,
-                command_type="core.hot_reload_bundle",
-                command_id=motet.command_id,
-            ) from exc
+        return report
+    except Exception as exc:
+        logger.error("bundle_sync_load_failed_rolling_back", bundle_id=bundle_id, bundle_version=bundle_version,
+                     owner=owner, error=str(exc), error_type=type(exc).__name__, exc_info=True)
+        _rollback_bundle_dir(bundle_id, bundle_dir, backup_dir)
         raise
 
 
+# What a standard worker serves of each bundle type without its package:
+# a tools bundle's commands and tools are proxies from its catalog's
+# descriptors (the code runs on its bundle seat); an mcp bundle's server
+# runs in an MCP server seat and its tools register from the tenant's
+# installed servers, so nothing of it registers here; a skills bundle's skills register from its catalog
+# and its files are fetched the first time a skill's files are read (its
+# scripts run in workspaces). An app bundle's agents, workflows and config
+# load from its package.
+_CATALOG_TYPES = frozenset({TYPE_TOOLS, TYPE_MCP, TYPE_SKILLS})
+# A sync loads the bundles that register commands, tools and skills before
+# app bundles, whose agents may name another bundle's commands as turn hooks
+# (checked when the agent registers): a product's app bundle and its tools
+# bundle name each other in depends_on, so that cycle gives no order.
+_TYPE_LOAD_RANK = {TYPE_TOOLS: 0, TYPE_MCP: 1, TYPE_SKILLS: 2}
+
+
+def _load_order(item: Tuple[str, Dict[str, Any]]) -> Tuple[int, str]:
+    """A sync's load order: tools, mcp and skills bundles, then app bundles (and any other); by id within a type."""
+    bundle_id, entry = item
+    rank = _TYPE_LOAD_RANK.get(declared_type(entry.get("catalog") or {}), len(_TYPE_LOAD_RANK))
+    return rank, bundle_id
+
+
+def _from_catalog(entry: Dict[str, Any], load_mode: str) -> bool:
+    """Whether this worker takes ``entry`` from its catalog rather than its package."""
+    from motet.core.bundles.bundle_registry import MODE_HOT
+
+    return (load_mode == LOAD_DECLARATIVE and entry.get("mode") != MODE_HOT and bool(entry.get("owner"))
+            and declared_type(entry.get("catalog") or {}) in _CATALOG_TYPES)
+
+
+def _bring_up_from_catalog(bundle_id: str, entry: Dict[str, Any], load_mode: str) -> Dict[str, Any]:
+    """Register what a standard worker serves of a tools, mcp or skills bundle from the catalog in ``entry``.
+
+    Fetches no package. A tree another version left under PLUGIN_ROOT is
+    removed. Raises when a tools bundle's catalog has no descriptors.
+    """
+    bundle_version = str(entry["bundle_version"])
+    owner = str(entry["owner"])
+    catalog = entry.get("catalog") or {}
+    bundle_type = declared_type(catalog)
+    started = time.monotonic()
+    if not _tree_on_disk(bundle_id, bundle_version) and (PLUGIN_ROOT / bundle_id).exists():
+        _remove_tree_if_present(PLUGIN_ROOT / bundle_id)
+    targeting = _targeting(bundle_id, entry.get("targeting"))
+    loaded: Dict[str, Any] = {"commands": [], "tools": [], "workflows": [], "agents": [], "skills": [], "models": []}
+    try:
+        if bundle_type == TYPE_TOOLS:
+            commands, tools = _register_hosted_proxies(bundle_id, bundle_version, targeting, owner, catalog=catalog)
+            loaded["commands"], loaded["tools"] = commands, sorted(set(tools))
+        elif bundle_type == TYPE_SKILLS:
+            loaded["skills"] = _register_catalog_skills(bundle_id, bundle_version, owner, catalog, targeting)
+        _prune_stale_bundle_registrations(bundle_id, loaded)
+    except Exception as exc:
+        logger.error("bundle_sync_catalog_load_failed", bundle_id=bundle_id, bundle_version=bundle_version,
+                     owner=owner, bundle_type=bundle_type, error=str(exc), error_type=type(exc).__name__,
+                     exc_info=True)
+        raise
+    report = _report_entry(entry, LOAD_LOADED, loaded, load_mode=load_mode, source="catalog",
+                           seconds=time.monotonic() - started)
+    logger.info(
+        "bundle_sync_loaded", bundle_id=bundle_id, bundle_version=bundle_version, owner=owner, source="catalog",
+        bundle_type=bundle_type, load_mode=load_mode, registered_commands=loaded["commands"],
+        registered_tools=loaded["tools"], registered_skills=loaded["skills"], seconds=report["seconds"],
+    )
+    return report
+
+
+def _register_catalog_skills(
+    bundle_id: str, bundle_version: str, owner: str, catalog: Dict[str, Any], targeting: Any,
+) -> List[str]:
+    """Register a skills bundle's ``skills/<dir>/SKILL.md`` entries from its catalog; their files come on first read."""
+    from motet.core.skills.parser import catalog_description
+    from motet.core.skills.registry import RegisteredSkill, get_skill_registry
+
+    reg = get_skill_registry()
+    root = (PLUGIN_ROOT / bundle_id).resolve()
+    targeting_meta = targeting.model_dump() if targeting is not None else None
+
+    def fetch_files() -> None:
+        _fetch_tree(bundle_id, bundle_version, owner)
+
+    registered: List[str] = []
+    for skill in catalog.get("skills") or []:
+        parts = str(skill.get("path") or "").strip("/").split("/")
+        skill_id, name = str(skill.get("id") or ""), str(skill.get("name") or "")
+        # The loader's layout: one SKILL.md in each folder directly under skills/.
+        if len(parts) != 2 or parts[0] != "skills" or not skill_id or not name:
+            continue
+        reg.register(
+            RegisteredSkill(
+                skill_id=skill_id,
+                bundle_id=bundle_id,
+                name=name,
+                description=catalog_description(str(skill.get("description") or "")),
+                skill_md_path=root / "skills" / parts[1] / "SKILL.md",
+                source="bundle",
+                bundle_version=bundle_version,
+                targeting=targeting_meta,
+                fetch_files=fetch_files,
+            )
+        )
+        registered.append(skill_id)
+    return sorted(set(registered))
+
+
+def _fetch_tree(bundle_id: str, bundle_version: str, owner: str) -> None:
+    """Put ``bundle_version`` of ``bundle_id`` under PLUGIN_ROOT from its package, checked against its hash.
+
+    Runs on the thread of the command that reads the files, and takes no
+    lock: the fetch yields to the event loop. The package unpacks beside
+    the tree and is renamed into place; a caller that finds the version
+    there already keeps it. Raises when the package cannot be fetched.
+    """
+    if _tree_on_disk(bundle_id, bundle_version):
+        return
+    from motet.core.bundles.bundle_artifact import _unpack_artifact
+    from motet.core.bundles.registry_views import fetch_bytes
+    from motet.core.distributed.redis_manager import get_sync_redis_client
+
+    started = time.monotonic()
+    data = fetch_bytes(get_sync_redis_client(REDIS_CLIENT_ID), bundle_id, bundle_version, owner=owner)
+    if not data:
+        raise RuntimeError(
+            f"package not found for bundle '{bundle_id}' version '{bundle_version}' in the registry of '{owner}'"
+        )
+    staging = PLUGIN_ROOT / f".{bundle_id}.{uuid.uuid4().hex[:8]}.fetch"
+    target = PLUGIN_ROOT / bundle_id
+    try:
+        _unpack_artifact(data, staging)
+        (staging / ".bundle_version").write_text(bundle_version)
+        if not _tree_on_disk(bundle_id, bundle_version):
+            if target.exists():
+                _remove_tree_if_present(target)
+            try:
+                staging.rename(target)
+            except OSError:
+                if not _tree_on_disk(bundle_id, bundle_version):
+                    raise
+    finally:
+        if staging.exists():
+            _remove_tree_if_present(staging)
+    logger.info("bundle_files_fetched", bundle_id=bundle_id, bundle_version=bundle_version, owner=owner,
+                bytes=len(data), seconds=round(time.monotonic() - started, 3))
+
+
+def _unload(bundle_id: str) -> None:
+    """Drop everything ``bundle_id`` registered on this worker, and its tree (and its process on a seat)."""
+    from motet.core.bundles.process.manager import stop_bundle_process
+
+    stop_bundle_process(bundle_id)
+    _unregister_bundle_commands(bundle_id)
+    _unregister_bundle_tools(bundle_id)
+    _unregister_bundle_workflows(bundle_id)
+    _unregister_bundle_agents(bundle_id)
+    _unregister_bundle_skills(bundle_id)
+    _unregister_bundle_model_spec(bundle_id)
+    _remove_tree_if_present(PLUGIN_ROOT / bundle_id)
+    from motet.core.bundles.permissions import forget
+
+    forget(bundle_id)
+    logger.info("bundle_sync_unloaded", bundle_id=bundle_id)
+
+
+def _trees_on_disk() -> Set[str]:
+    """Bundles with a versioned tree under ``PLUGIN_ROOT`` (what a restart left behind)."""
+    try:
+        return {p.name for p in PLUGIN_ROOT.iterdir()
+                if p.is_dir() and not p.name.startswith(".") and (p / ".bundle_version").exists()}
+    except FileNotFoundError:
+        return set()
+
+
+def _write_report(redis_client: Any, worker_id: str, generations: Dict[str, str], reason: str) -> None:
+    from motet.core.bundles import bundle_registry as registry
+    from motet.core.bundles.tenant_proxies import proxied_bundles
+
+    owner = _report_owner()
+    registry.write_report(redis_client, owner, worker_id, {
+        "worker_id": worker_id,
+        "owner": owner,
+        "generation": generations.get(owner, ""),
+        "generations": dict(generations),
+        "reported_at": time.time(),
+        "reason": reason,
+        "bundles": {bundle_id: dict(held) for bundle_id, held in sorted(_held.items())},
+        "proxies": proxied_bundles(),
+    })
+
+
+def _run_wake_hooks() -> None:
+    """The loaded bundles are about to take work: their on_wake hooks run now."""
+    from motet.core.bundles.lifecycle_hooks import HOOK_WAKE, run_bundle_hooks
+
+    run_bundle_hooks(HOOK_WAKE)
+
+
+def sync_installs(reason: str, *, only_if_changed: bool = False) -> Dict[str, Any]:
+    """Bring this worker's loaded bundles to its registries' installs, then report what it holds.
+
+    Loads what is installed and not held at that version, drops what is
+    held and no longer installed, refreshes a bundle worker's proxies for
+    the tenant's other bundles, and writes this worker's report row with
+    the generation of each registry it converged on. A bundle that could
+    not load is reported as failed with its error. After a start, a claim
+    or a resume the loaded bundles' ``on_wake`` hooks run.
+
+    ``only_if_changed`` (a resume, the poll) reads one key per registry and
+    stops there when no generation moved since the last sync.
+
+    A blank seat that holds no bundle and has no bundle tree on disk does
+    nothing: it reads no registry, and its claim syncs for the tenant it then
+    serves (the resume of a blank golden is on the wake's path).
+    """
+    with _sync_lock:
+        _paused.clear()
+        started = time.monotonic()
+        outcome: Dict[str, Any] = {"reason": reason, "loaded": [], "unloaded": [], "unchanged": [],
+                                   "failed": {}, "generations": {}}
+        from motet.core.workers.worker_assignment import is_blank_pool_worker
+
+        if is_blank_pool_worker() and not _held and not _trees_on_disk():
+            outcome["skipped"] = "blank seat"
+            logger.info("bundle_sync_skipped", reason=reason, why="a blank seat holds no bundle")
+            return outcome
+        try:
+            from motet.core.bundles import bundle_registry as registry
+            from motet.core.distributed.redis_manager import get_sync_redis_client
+            from motet.core.workers.worker_utils import get_worker_id
+
+            redis_client = get_sync_redis_client(REDIS_CLIENT_ID)
+            worker_id = get_worker_id()
+            owners = _sync_owners(redis_client)
+            generations = {owner: registry.generation(redis_client, owner) for owner in owners}
+            if (only_if_changed and owners and not _failed_loads()
+                    and all(_seen_generations.get(o) == g for o, g in generations.items())):
+                outcome["unchanged"] = sorted(_held)
+                outcome["generations"] = dict(generations)
+                registry.touch_report(redis_client, _report_owner(), worker_id)
+                if reason in WAKE_REASONS:
+                    _run_wake_hooks()
+                logger.info("bundle_sync_unchanged", reason=reason, generations=generations)
+                return outcome
+            wanted = _wanted(_registry_entries(redis_client), worker_id)
+            # Installs moved: the next name lookup reads the catalogs again.
+            from motet.core.bundles.bundle_names import invalidate
+
+            invalidate()
+        except Exception as exc:
+            logger.warning("bundle_sync_registry_unreadable", reason=reason, error=str(exc),
+                           error_type=type(exc).__name__)
+            outcome["error"] = str(exc)
+            if reason in WAKE_REASONS:
+                _run_wake_hooks()
+            return outcome
+
+        for bundle_id in sorted((set(_held) | _trees_on_disk()) - set(wanted)):
+            try:
+                _unload(bundle_id)
+                outcome["unloaded"].append(bundle_id)
+            except Exception as exc:
+                logger.error("bundle_sync_unload_failed", bundle_id=bundle_id, error=str(exc), exc_info=True)
+                outcome["failed"][bundle_id] = str(exc)
+            _held.pop(bundle_id, None)
+
+        to_load: Dict[str, Dict[str, Any]] = {}
+        for bundle_id, entry in sorted(wanted.items()):
+            held = _held.get(bundle_id)
+            if held and held.get("bundle_version") == entry["bundle_version"] and held.get("load_status") == LOAD_LOADED:
+                outcome["unchanged"].append(bundle_id)
+            else:
+                to_load[bundle_id] = entry
+        prefetched = _prefetch(redis_client, to_load)
+        for bundle_id, entry in sorted(to_load.items(), key=_load_order):
+            try:
+                _held[bundle_id] = _bring_up(redis_client, bundle_id, entry, prefetched)
+                outcome["loaded"].append(bundle_id)
+            except Exception as exc:
+                logger.warning("bundle_sync_load_failed", bundle_id=bundle_id, reason=reason, error=str(exc),
+                               error_type=type(exc).__name__)
+                _held[bundle_id] = _report_entry(entry, LOAD_FAILED, error=str(exc))
+                outcome["failed"][bundle_id] = str(exc)
+
+        # A bundle worker also holds proxies for the tenant's other bundles;
+        # any notice may mean one of them changed.
+        _refresh_tenant_proxies()
+
+        _seen_generations.update(generations)
+        outcome["generations"] = dict(generations)
+        if owners:
+            try:
+                _write_report(redis_client, worker_id, generations, reason)
+            except Exception as exc:
+                logger.error("bundle_sync_report_failed", worker_id=worker_id, error=str(exc),
+                             error_type=type(exc).__name__, exc_info=True)
+                outcome["error"] = f"report: {exc}"
+
+        if reason in WAKE_REASONS:
+            _run_wake_hooks()
+
+        logger.info(
+            "bundle_sync_complete", reason=reason, loaded=outcome["loaded"], unloaded=outcome["unloaded"],
+            unchanged=outcome["unchanged"], failed=sorted(outcome["failed"]),
+            generations=generations, seconds=round(time.monotonic() - started, 3),
+        )
+        return outcome
+
+
+def _sync_until_settled(reason: str) -> None:
+    """Run a sync, and again while notices arrived during it."""
+    global _pending, _running
+    while True:
+        try:
+            sync_installs(reason)
+        except Exception as exc:
+            logger.error("bundle_sync_failed", reason=reason, error=str(exc), error_type=type(exc).__name__,
+                         exc_info=True)
+        reason = "notice"
+        with _state_lock:
+            if not _pending:
+                _running = False
+                return
+            _pending = False
+
+
+def schedule_sync(reason: str) -> bool:
+    """Run a sync on its own thread; a sync already running picks the request up when it ends."""
+    global _pending, _running
+    with _state_lock:
+        if _running:
+            _pending = True
+            return False
+        _running = True
+    WorkerThread(target=_sync_until_settled, args=(reason,), daemon=True).start()
+    return True
+
+
+class BundleRegistryObserver(Observer):
+    """Schedules a sync when a registry this process reads changes."""
+
+    def __init__(self) -> None:
+        super().__init__("bundle_registry")
+
+    def get_event_filter(self) -> EventFilter:
+        return EventFilter(event_types={REGISTRY_CHANGED_EVENT})
+
+    def on_event(self, event: Event) -> None:
+        owner = str((event.data or {}).get("owner") or "")
+        if owner and not _reads_owner(owner):
+            return
+        logger.info("bundle_registry_notice", owner=owner, bundle_id=(event.data or {}).get("bundle_id"),
+                    generation=(event.data or {}).get("generation"), change=(event.data or {}).get("reason"))
+        schedule_sync("notice")
+        if (event.data or {}).get("reason") == "discovery":
+            # A deploy wrote a bundle's source: this worker's discovery store adopts the catalog.
+            from motet.core.bundles.bundle_discovery import schedule_adopt, scope_of_owner
+
+            schedule_adopt(scope_of_owner(owner) if owner else None, "deploy")
+
+
+def _poll_forever(interval: float) -> None:
+    """Every ``interval`` seconds: sync when a registry's generation moved, else keep the report standing."""
+    from motet.core.bundles import bundle_registry as registry
+    from motet.core.distributed.redis_manager import get_sync_redis_client
+    from motet.core.workers.worker_utils import get_worker_id
+
+    while True:
+        worker_sleep(interval)
+        if _paused.is_set():
+            continue
+        try:
+            redis_client = get_sync_redis_client(REDIS_CLIENT_ID)
+            owners = _sync_owners(redis_client)
+            failed = _failed_loads()
+            if failed or any(registry.generation(redis_client, owner) != _seen_generations.get(owner) for owner in owners):
+                if failed:
+                    logger.info("bundle_sync_retrying_failed_loads", bundles=failed)
+                schedule_sync("poll")
+            elif owners:
+                registry.touch_report(redis_client, _report_owner(), get_worker_id())
+        except Exception as exc:
+            logger.warning("bundle_sync_poll_failed", error=str(exc), error_type=type(exc).__name__)
+
+
+def start_bundle_sync() -> bool:
+    """Listen for registry notices and poll the generation; once per process. True the first time."""
+    global _started
+    with _state_lock:
+        if _started:
+            return False
+        _started = True
+    from motet.core.workers.event_observer_manager import register_event_observer
+
+    register_event_observer(BundleRegistryObserver())
+    WorkerThread(target=_poll_forever, args=(poll_seconds(),), daemon=True).start()
+    logger.info("bundle_sync_started", poll_seconds=poll_seconds())
+    return True
+
+
+def _pause_for_snapshot() -> bool:
+    """Keep the poll off Valkey until the wake's sync; it holds no client of its own to drop."""
+    _paused.set()
+    return False
+
+
+register_snapshot_unsafe("bundle_sync_poll", _pause_for_snapshot)
+
+
+def reset_for_tests() -> None:
+    """Forget what this process holds and converged on."""
+    global _running, _pending, _started
+    _held.clear()
+    _seen_generations.clear()
+    _paused.clear()
+    for owned in _owners.values():
+        owned.clear()
+    _running = _pending = _started = False
 # ---------------------------------------------------------------------------
 # Bundle loading logic
 # ---------------------------------------------------------------------------
@@ -437,34 +944,22 @@ def _load_bundle_skills(
     bundle_dir: Path,
     targeting: Any,
     bundle_version: Optional[str],
-    *,
-    runner_tools_out: Optional[List[str]] = None,
+    namespace: str,
 ) -> List[str]:
-    """Register each ``skills/<name>/SKILL.md`` into the worker skill registry (ADR-0073).
-
-    When a sibling ``skills/<name>/runners.yaml`` exists (ADR-0101 Slice B),
-    each declared runner is also registered as a namespaced tool
-    ``{bundle_id}.{skill_name}.{runner}``. The names of those tools are
-    appended to ``runner_tools_out`` so the caller can include them in
-    the bundle's loaded["tools"] list (this keeps prune + semantic-index
-    sync correct on redeploy).
-    """
+    """Register each ``skills/<name>/SKILL.md`` into the worker skill registry as ``<namespace>.<name>``."""
     skills_root = bundle_dir / "skills"
     if not skills_root.is_dir():
         return []
 
-    from motet.core.skills.parser import parse_skill_markdown
+    from motet.core.skills.parser import catalog_description, parse_skill_markdown
     from motet.core.skills.registry import RegisteredSkill, get_skill_registry
-    from motet.core.skills.runtime import register_runners_for_skill
 
     reg = get_skill_registry()
     registered: List[str] = []
+    # The install's scope: the per-turn skill list checks it against each turn's tenant and project.
     targeting_meta: Optional[Dict[str, Any]] = None
     if targeting is not None:
-        try:
-            targeting_meta = targeting.model_dump() if hasattr(targeting, "model_dump") else dict(targeting)
-        except Exception:
-            targeting_meta = None
+        targeting_meta = targeting.model_dump() if hasattr(targeting, "model_dump") else dict(targeting)
 
     for skill_dir in sorted(skills_root.iterdir()):
         if not skill_dir.is_dir():
@@ -482,6 +977,8 @@ def _load_bundle_skills(
                 error=str(e),
             )
             continue
+        for issue in doc.issues:
+            logger.warning("load_bundle_skill_frontmatter_issue", bundle_id=bundle_id, path=str(md_path), issue=issue)
         if doc.name != skill_dir.name:
             logger.warning(
                 "load_bundle_skill_name_dir_mismatch",
@@ -489,13 +986,13 @@ def _load_bundle_skills(
                 directory=skill_dir.name,
                 frontmatter_name=doc.name,
             )
-        skill_id = f"{bundle_id}.{doc.name}"
+        skill_id = f"{namespace}.{doc.name}"
         reg.register(
             RegisteredSkill(
                 skill_id=skill_id,
                 bundle_id=bundle_id,
                 name=doc.name,
-                description=doc.description,
+                description=catalog_description(doc.description),
                 skill_md_path=md_path.resolve(),
                 source="bundle",
                 bundle_version=bundle_version,
@@ -505,62 +1002,74 @@ def _load_bundle_skills(
         registered.append(skill_id)
         logger.info("load_bundle_skill_registered", bundle_id=bundle_id, skill_id=skill_id)
 
-        # ADR-0101 Slice B: register declared runners as namespaced tools.
-        try:
-            runner_tool_names = register_runners_for_skill(
-                bundle_id=bundle_id,
-                skill_name=doc.name,
-                skill_dir=skill_dir.resolve(),
-                bundle_id_for_staging=bundle_id,
-            )
-        except Exception as exc:
-            # Bundle reload SHOULD fail loudly on a malformed runners.yaml so
-            # the operator sees the problem in the deploy stream — this
-            # matches how bundle tools are loaded (a bad tool file raises).
-            raise RuntimeError(
-                f"Failed to register runners for skill '{doc.name}' "
-                f"in bundle '{bundle_id}': {exc}"
-            ) from exc
-        if runner_tools_out is not None:
-            runner_tools_out.extend(runner_tool_names)
-        if runner_tool_names:
-            logger.info(
-                "load_bundle_skill_runners_registered",
-                bundle_id=bundle_id,
-                skill_id=skill_id,
-                count=len(runner_tool_names),
-                tools=runner_tool_names,
-            )
     return sorted(set(registered))
 
 
-def _command_schemas_from_registry(command_types: List[str]) -> Dict[str, Dict[str, Any]]:
-    """
-    Build ``command_type → JSON Schema`` from registered Pydantic data classes.
+# A hosted bundle's worker runs its code: config for the bundle's own
+# settings, then commands and tools. Skills and workflows stay on
+# standard workers, which skip the code sections and register the commands
+# and tools from the catalog descriptors instead.
+_SEAT_SECTIONS = frozenset({"config", "commands", "tools"})
+_CODE_SECTIONS = frozenset({"commands", "tools"})
 
-    Best-effort: import/schema failures omit that command rather than failing reload.
-    Used in reload acks so the deployer can persist schemas into the Redis catalog.
-    """
-    from motet.core.commands.command_type_registry import command_type_registry
 
-    out: Dict[str, Dict[str, Any]] = {}
-    for command_type in command_types:
-        try:
-            reg = command_type_registry.get(command_type)
-            data_class = getattr(reg, "data_class", None) if reg is not None else None
-            if data_class is None:
-                continue
-            schema = data_class.model_json_schema()
-            if isinstance(schema, dict):
-                out[str(command_type)] = schema
-        except Exception as e:
-            logger.debug(
-                "command_schema_extract_failed",
-                command_type=command_type,
-                error=str(e),
-                error_type=type(e).__name__,
-            )
-    return out
+def _has_code(bundle_dir: Path) -> bool:
+    """Whether the bundle's tree ships command or tool modules (``motet_sdk.bundle_build.code_files``)."""
+    from motet_sdk.bundle_build import code_files
+
+    names = {str(p.relative_to(bundle_dir)): b"" for section in ("commands", "tools")
+             for p in (bundle_dir / section).glob("*.py")} if bundle_dir.exists() else {}
+    return bool(code_files(names))
+
+
+def _register_hosted_proxies(
+    bundle_id: str,
+    bundle_version: Optional[str],
+    targeting: Any,
+    owner: Optional[str] = None,
+    *,
+    catalog: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Register a bundle's commands and tools from the descriptors publish stored in its catalog.
+
+    ``catalog`` is the package's own, read with the sync's entry; without
+    it the catalog of the version installed now is read. Raises when the
+    catalog has none for ``bundle_version``: a version published without
+    them (code is never imported here), or an install that moved on since
+    this sync read the registry, which the next sync loads.
+    """
+    from motet.core.bundles.bundle_catalog import _get_catalog
+    from motet.core.bundles.hosted_proxies import register_hosted_proxies
+    from motet.core.bundles.hosting import HOSTED_DESCRIPTORS_KEY
+    from motet.core.distributed.redis_manager import get_sync_redis_client
+
+    catalog_version = str(bundle_version or "")
+    if catalog is None:
+        catalog = _get_catalog(get_sync_redis_client(), bundle_id, owner=owner) or {}
+        catalog_version = str(catalog.get("bundle_version") or "")
+    descriptors = catalog.get(HOSTED_DESCRIPTORS_KEY)
+    if descriptors is None or (bundle_version and catalog_version != str(bundle_version)):
+        raise RuntimeError(
+            f"hosted bundle '{bundle_id}' {bundle_version or ''} has no descriptors in its catalog "
+            f"(catalog version '{catalog_version or 'none'}')"
+        )
+    targeting_meta = targeting.model_dump() if hasattr(targeting, "model_dump") else None
+    return register_hosted_proxies(bundle_id, list(descriptors), targeting_meta,
+                                   namespace=declared_namespace(catalog))
+
+
+def _targeting(bundle_id: str, targeting_raw: Optional[Dict[str, Any]]) -> Any:
+    """An entry's targeting as ``BundleTargeting``; None when it has none or it does not parse (logged)."""
+    from motet.core.bundles.deploy_models import BundleTargeting
+
+    if not targeting_raw:
+        return None
+    try:
+        return BundleTargeting(**targeting_raw)
+    except Exception as exc:
+        logger.warning("bundle_targeting_unreadable", bundle_id=bundle_id, error=str(exc),
+                       error_type=type(exc).__name__, note="loaded without targeting")
+        return None
 
 
 def _load_bundle(
@@ -568,35 +1077,37 @@ def _load_bundle(
     bundle_dir: Path,
     targeting_raw: Optional[Dict[str, Any]],
     bundle_version: Optional[str] = None,
+    mode: str = LOAD_DECLARATIVE,
+    owner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Load all bundle artifacts in the prescribed order:
     1. config/  — routing config, feature flags
     2. skills/ — SKILL.md packages (ADR-0073)
     3. config/models.yaml — merge into worker model spec (add-only)
-    4. config/mcp.yaml   — merge into MCP instance manager config (V1: config only)
+    4. config/mcp.yaml   — not loaded: an MCP server is an mcp bundle of its own
     5. config/agents.yaml — register namespaced agent configs into AgentConfigRegistry
-    6. config/surfaces.yaml — register_if_absent into surfaces catalog (no-op if exists)
-    7. commands/ — register all @motet.command functions
-    8. tools/    — register all custom tool definitions
-    9. workflows/ — register workflow YAML definitions
-    10. routing/  — load custom routing/strategy modules
+    6. config/surfaces.yaml — not here: the platform registers a version's surfaces at publish,
+       hot deploy and propagate (a seat may not write the shared surfaces catalog)
+    7. commands/, tools/ — never imported here (see ``mode``)
+    8. workflows/ — register workflow YAML definitions
 
-    Returns a dict with namespaced registered names for commands/tools/workflows/agents/skills,
-    plus ``command_schemas`` (JSON Schema maps for manage/API catalog rows).
+    ``mode`` is ``hosting.bundle_load_mode(bundle_id)`` on a live worker.
+    ``seat`` (the bundle's worker) loads config here and starts the
+    bundle's process for its commands and tools, registering what the
+    process describes as forwarding stubs (``motet.core.bundles.process``).
+    ``declarative`` (every other worker) loads everything but the command
+    and tool code and registers those as proxies from the catalog's
+    descriptors; a bundle without code has none.
+
+    Returns a dict with namespaced registered names for commands/tools/workflows/agents/skills.
     """
-    from motet.core.bundles.deploy import BundleTargeting
-
-    targeting: Optional[BundleTargeting] = None
-    if targeting_raw:
-        try:
-            targeting = BundleTargeting(**targeting_raw)
-        except Exception:
-            pass  # targeting parse best-effort; continue without
+    targeting = _targeting(bundle_id, targeting_raw)
 
     # Determine load order from manifest or use default
     manifest_path = bundle_dir / "manifest.yaml"
-    load_order = ["config", "skills", "commands", "tools", "workflows", "routing"]
+    load_order = ["config", "skills", "commands", "tools", "workflows"]
+    manifest: Dict[str, Any] = {}
     if manifest_path.exists():
         try:
             import yaml  # type: ignore[import]
@@ -605,56 +1116,61 @@ def _load_bundle(
                 load_order = manifest["load_order"]
         except Exception as e:
             logger.warning("load_bundle_manifest_parse_error", bundle_id=bundle_id, error=str(e))
-
-    _inject_motet_sdk_runtime_bridge()
-
-    # Drop every ``bundle.<id>.*`` module (packages included) before any section
-    # loads, so a reload cannot execute a fresh command against a helper cached
-    # from the previous deploy. Doing it here rather than per loader keeps
-    # commands, tools, and routing on the same footing (#169).
-    _purge_bundle_modules(bundle_id)
-    # Bundle files were just written to disk by the caller; without this the
-    # import machinery can serve a cached directory listing and miss new files.
-    importlib.invalidate_caches()
+    # Every name the bundle registers is under its namespace.
+    namespace = declared_namespace(manifest)
+    if not namespace:
+        raise RuntimeError(f"bundle '{bundle_id}' has no namespace in {manifest_path}")
 
     registered_commands: List[str] = []
     registered_tools: List[str] = []
     registered_workflows: List[str] = []
     registered_agents: List[str] = []
     registered_skills: List[str] = []
+    registered_models: List[str] = []
+    process_registered: Optional[Dict[str, Any]] = None
 
-    runner_tools: List[str] = []
-
+    section_seconds: Dict[str, float] = {}
     for section in load_order:
+        section_started = time.monotonic()
         section_dir = bundle_dir / section
+        if mode == LOAD_SEAT and section not in _SEAT_SECTIONS:
+            continue
+        if mode == LOAD_DECLARATIVE and section in _CODE_SECTIONS:
+            continue
         if section == "config":
-            registered_agents.extend(_load_bundle_config(bundle_id, bundle_dir, targeting))
+            agents_loaded, models_loaded = _load_bundle_config(bundle_id, bundle_dir, targeting, namespace)
+            registered_agents.extend(agents_loaded)
+            registered_models.extend(models_loaded)
+        elif mode == LOAD_SEAT and section in ("commands", "tools"):
+            # The bundle's code runs in its own process: nothing of it is
+            # imported here. The process describes what it registers.
+            if process_registered is None:
+                process_registered = _load_seat_process(bundle_id, bundle_dir, targeting)
+                registered_commands.extend(process_registered["commands"])
+                registered_tools.extend(process_registered["tools"])
         elif section == "skills":
             registered_skills.extend(
-                _load_bundle_skills(
-                    bundle_id,
-                    bundle_dir,
-                    targeting,
-                    bundle_version,
-                    runner_tools_out=runner_tools,
-                )
+                _load_bundle_skills(bundle_id, bundle_dir, targeting, bundle_version, namespace)
             )
-        elif section == "commands" and section_dir.exists():
-            registered_commands.extend(_load_bundle_commands(bundle_id, section_dir, targeting))
-        elif section == "tools" and section_dir.exists():
-            registered_tools.extend(_load_bundle_tools(bundle_id, section_dir, targeting))
         elif section == "workflows" and section_dir.exists():
-            registered_workflows.extend(_load_bundle_workflows(bundle_id, section_dir))
-        elif section == "routing" and section_dir.exists():
-            _load_bundle_routing(bundle_id, section_dir)
+            registered_workflows.extend(_load_bundle_workflows(bundle_id, section_dir, namespace))
         elif section_dir.exists():
             logger.debug("load_bundle_unknown_section", bundle_id=bundle_id, section=section)
+        section_seconds[section] = round(time.monotonic() - section_started, 3)
 
-    # Runner-driven tools (ADR-0101 Slice B) are surfaced into the
-    # bundle's tools list so prune + the semantic index see them on
-    # equal footing with tools/*.py registrations.
-    combined_tools = sorted(set(registered_tools) | set(runner_tools))
-    command_schemas = _command_schemas_from_registry(registered_commands)
+    logger.info(
+        "load_bundle_sections_timed",
+        bundle_id=bundle_id,
+        mode=mode,
+        section_seconds=section_seconds,
+    )
+
+    if mode == LOAD_DECLARATIVE and _has_code(bundle_dir):
+        proxy_commands, proxy_tools = _register_hosted_proxies(bundle_id, bundle_version, targeting, owner)
+        registered_commands.extend(proxy_commands)
+        registered_tools.extend(proxy_tools)
+
+    combined_tools = sorted(set(registered_tools))
 
     if registered_agents:
         from motet.core.orchestration.turn.hook_resolve import validate_bundle_agent_hooks
@@ -667,211 +1183,137 @@ def _load_bundle(
         "workflows": registered_workflows,
         "agents": sorted(set(registered_agents)),
         "skills": sorted(set(registered_skills)),
-        "command_schemas": command_schemas,
+        "models": sorted(set(registered_models)),
+        **({"bundle_process": process_registered["process"]} if process_registered is not None else {}),
     }
+
+
+def _load_seat_process(bundle_id: str, bundle_dir: Path, targeting: Any) -> Dict[str, Any]:
+    """Start (or reload) the bundle's process on this tree and register what it describes.
+
+    Raises when the process does not start, describe or speak a protocol
+    this runtime serves; the caller rolls the tree back.
+    """
+    from motet.core.bundles.process.manager import load_bundle_process, process_for
+    from motet.core.bundles.process.registration import register_from_describe
+
+    _unregister_bundle_commands(bundle_id)
+    _unregister_bundle_tools(bundle_id)
+    described = load_bundle_process(bundle_id, bundle_dir)
+    targeting_meta = targeting.model_dump() if hasattr(targeting, "model_dump") else None
+    registered = register_from_describe(bundle_id, described, targeting_meta)
+    logger.info("load_bundle_process_registered", bundle_id=bundle_id, commands=registered["commands"],
+                tools=registered["tools"], sdk=described.get("sdk"))
+    return {**registered, "process": process_for(bundle_id).report()}
+
+
+def _refresh_tenant_proxies() -> Dict[str, Any]:
+    """On a bundle worker, register proxies for the tenant's other bundles. Never raises.
+
+    The worker's own bundle serves without them; a lookup that misses a
+    name under another bundle refreshes again.
+    """
+    try:
+        from motet.core.bundles.tenant_proxies import refresh_tenant_proxies
+
+        return refresh_tenant_proxies()
+    except Exception as e:
+        logger.error(
+            "bundle_tenant_proxies_refresh_failed",
+            error=str(e),
+            error_type=type(e).__name__,
+            exc_info=True,
+        )
+        return {"error": str(e)}
 
 
 def _prune_stale_bundle_registrations(bundle_id: str, loaded: Dict[str, Any]) -> None:
     """
-    Remove stale namespaced registrations for this bundle after a successful load.
+    Remove what this bundle registered before and its new load did not (a rename or a delete).
 
-    This handles rename/delete cases (e.g., tool renamed from `bundle.old` to `bundle.new`)
-    where the new load path doesn't automatically unregister removed symbols.
+    Commands, tools, agents and skills are matched by the bundle each
+    registry entry records; workflows and model profiles by the bundle that
+    registered them here (``_owners``). Names are never matched by prefix:
+    the bundles of one namespace share it.
     """
-    prefix = f"{bundle_id}."
-    expected_commands = set(loaded.get("commands", []))
-    expected_tools = set(loaded.get("tools", []))
-    expected_workflows = set(loaded.get("workflows", []))
-    expected_agents = set(loaded.get("agents", []))
-    # Only prune skills when the load snapshot includes a skills list (partial dicts skip).
-    expected_skills_opt: Optional[Set[str]] = set(loaded["skills"]) if "skills" in loaded else None
 
-    # Commands
+    def stale(kind: str, held: Iterable[str]) -> List[str]:
+        expected = set(loaded.get(kind) or [])
+        return sorted(n for n in held if n not in expected)
+
     try:
         from motet.core.commands.command_type_registry import command_type_registry
-        all_commands = command_type_registry.get_command_types()
-        stale_commands = [ct for ct in all_commands if ct.startswith(prefix) and ct not in expected_commands]
-        for ct in stale_commands:
-            try:
-                command_type_registry.unregister(ct)
-                logger.info("prune_stale_bundle_command", bundle_id=bundle_id, command_type=ct)
-            except Exception as e:
-                logger.warning(
-                    "prune_stale_bundle_command_failed",
-                    bundle_id=bundle_id,
-                    command_type=ct,
-                    error=str(e),
-                )
-    except Exception as e:
-        logger.warning("prune_stale_bundle_commands_scan_failed", bundle_id=bundle_id, error=str(e))
 
-    # Tools
+        held_commands = command_type_registry.get_command_types(bundle_id=bundle_id)
+        for ct in stale("commands", held_commands):
+            command_type_registry.unregister(ct)
+            logger.info("prune_stale_bundle_command", bundle_id=bundle_id, command_type=ct)
+    except Exception as e:
+        logger.warning("prune_stale_bundle_commands_failed", bundle_id=bundle_id, error=str(e))
+
     try:
         from motet.core.tools import registry as tool_registry
-        if hasattr(tool_registry, "get_all_tool_names"):
-            all_tools = tool_registry.get_all_tool_names()
-        elif hasattr(tool_registry, "list_items"):
-            all_tools = list(tool_registry.list_items().keys())
-        else:
-            all_tools = []
-        stale_tools = [t for t in all_tools if t.startswith(prefix) and t not in expected_tools]
-        for tool_name in stale_tools:
-            try:
-                tool_registry.unregister(tool_name)
-                logger.info("prune_stale_bundle_tool", bundle_id=bundle_id, tool_name=tool_name)
-            except Exception as e:
-                logger.warning(
-                    "prune_stale_bundle_tool_failed",
-                    bundle_id=bundle_id,
-                    tool_name=tool_name,
-                    error=str(e),
-                )
-    except Exception as e:
-        logger.warning("prune_stale_bundle_tools_scan_failed", bundle_id=bundle_id, error=str(e))
 
-    # Workflows
+        held_tools = [e.key for e in tool_registry.list_entries() if e.scope.bundle_id == bundle_id]
+        for tool_name in stale("tools", held_tools):
+            tool_registry.unregister(tool_name)
+            logger.info("prune_stale_bundle_tool", bundle_id=bundle_id, tool_name=tool_name)
+    except Exception as e:
+        logger.warning("prune_stale_bundle_tools_failed", bundle_id=bundle_id, error=str(e))
+
     try:
         from motet.core.workflow import WorkflowRegistry
-        stale_workflows = [
-            wf.workflow_id
-            for wf in WorkflowRegistry.list_all()
-            if wf.workflow_id.startswith(prefix) and wf.workflow_id not in expected_workflows
-        ]
-        for wf_id in stale_workflows:
-            try:
-                WorkflowRegistry.unregister(wf_id)
-                logger.info("prune_stale_bundle_workflow", bundle_id=bundle_id, workflow_id=wf_id)
-            except Exception as e:
-                logger.warning(
-                    "prune_stale_bundle_workflow_failed",
-                    bundle_id=bundle_id,
-                    workflow_id=wf_id,
-                    error=str(e),
-                )
-    except Exception as e:
-        logger.warning("prune_stale_bundle_workflows_scan_failed", bundle_id=bundle_id, error=str(e))
 
-    # Agents
+        for wf_id in stale("workflows", _owned("workflows", bundle_id)):
+            WorkflowRegistry.unregister(wf_id)
+            _owners["workflows"].pop(wf_id, None)
+            logger.info("prune_stale_bundle_workflow", bundle_id=bundle_id, workflow_id=wf_id)
+    except Exception as e:
+        logger.warning("prune_stale_bundle_workflows_failed", bundle_id=bundle_id, error=str(e))
+
     try:
         from motet.core.agents import get_agent_registry
 
         registry = get_agent_registry()
-        stale_agents = [
-            qid
-            for cfg in registry.list()
-            for qid in [f"{bundle_id}.{cfg.agent_id}"]
-            if getattr(cfg, "bundle_id", None) == bundle_id and qid not in expected_agents
-        ]
-        for qid in stale_agents:
-            try:
-                registry.unregister(qid)
-                logger.info("prune_stale_bundle_agent", bundle_id=bundle_id, qualified_id=qid)
-            except Exception as e:
-                logger.warning(
-                    "prune_stale_bundle_agent_failed",
-                    bundle_id=bundle_id,
-                    qualified_id=qid,
-                    error=str(e),
-                )
+        held_agents = [qid for qid, cfg in registry.list_items().items() if cfg.bundle_id == bundle_id]
+        for qid in stale("agents", held_agents):
+            registry.unregister(qid)
+            logger.info("prune_stale_bundle_agent", bundle_id=bundle_id, qualified_id=qid)
     except Exception as e:
-        logger.warning("prune_stale_bundle_agents_scan_failed", bundle_id=bundle_id, error=str(e))
+        logger.warning("prune_stale_bundle_agents_failed", bundle_id=bundle_id, error=str(e))
 
-    # Skills (ADR-0073)
-    if expected_skills_opt is not None:
+    # Only prune skills when the load snapshot includes a skills list (partial dicts skip).
+    if "skills" in loaded:
         try:
             from motet.core.skills import get_skill_registry
 
             reg = get_skill_registry()
-            stale_skills = [
-                rec.skill_id
-                for rec in reg.list_all()
-                if rec.skill_id.startswith(prefix) and rec.skill_id not in expected_skills_opt
-            ]
-            for skill_id in stale_skills:
-                try:
-                    reg.unregister_skill(skill_id)
-                    logger.info("prune_stale_bundle_skill", bundle_id=bundle_id, skill_id=skill_id)
-                except Exception as e:
-                    logger.warning(
-                        "prune_stale_bundle_skill_failed",
-                        bundle_id=bundle_id,
-                        skill_id=skill_id,
-                        error=str(e),
-                    )
+            held_skills = [rec.skill_id for rec in reg.list_all() if rec.bundle_id == bundle_id]
+            for skill_id in stale("skills", held_skills):
+                reg.unregister_skill(skill_id)
+                logger.info("prune_stale_bundle_skill", bundle_id=bundle_id, skill_id=skill_id)
         except Exception as e:
-            logger.warning("prune_stale_bundle_skills_scan_failed", bundle_id=bundle_id, error=str(e))
+            logger.warning("prune_stale_bundle_skills_failed", bundle_id=bundle_id, error=str(e))
 
-
-def _load_bundle_surfaces(bundle_id: str, bundle_dir: Path) -> List[str]:
-    """
-    Register surfaces from config/surfaces.yaml into the Redis catalog.
-
-    Existing surfaces are left unchanged (no-op). Returns surface ids touched.
-    """
-    surfaces_path: Optional[Path] = None
-    for candidate in [
-        bundle_dir / "config" / "surfaces.yaml",
-        bundle_dir / "config" / "surfaces.yml",
-        bundle_dir / "surfaces" / "surfaces.yaml",
-        bundle_dir / "surfaces" / "surfaces.yml",
-    ]:
-        if candidate.exists():
-            surfaces_path = candidate
-            break
-    if surfaces_path is None:
-        return []
-
-    try:
-        from motet.core.bundles.deploy import (
-            _extract_bundle_surfaces,
-            _register_bundle_surfaces,
-        )
-
-        content = surfaces_path.read_bytes()
-        # Map path relative to bundle root for extractor candidate matching.
-        rel = str(surfaces_path.relative_to(bundle_dir)).replace("\\", "/")
-        surfaces = _extract_bundle_surfaces(
-            bundle_id,
-            {rel: content},
-            strict=True,
-        )
-        stats = _register_bundle_surfaces(bundle_id, surfaces)
-        logger.info(
-            "load_bundle_surfaces_registered",
-            bundle_id=bundle_id,
-            path=rel,
-            **stats,
-        )
-        return [str(s.get("id")) for s in surfaces if s.get("id")]
-    except Exception as e:
-        logger.error(
-            "load_bundle_surfaces_failed",
-            bundle_id=bundle_id,
-            error=str(e),
-            exc_info=True,
-        )
-        raise RuntimeError(
-            f"Failed to register surfaces for bundle '{bundle_id}': {e}"
-        ) from e
+    if "models" in loaded:
+        _unregister_model_profiles(bundle_id, stale("models", _owned("models", bundle_id)))
 
 
 def _load_bundle_config(
     bundle_id: str,
     bundle_dir: Path,
     targeting: Any,
-) -> List[str]:
-    """Load config/, models.yaml, mcp.yaml, agents.yaml, and surfaces.yaml entries."""
+    namespace: str,
+) -> Tuple[List[str], List[str]]:
+    """Load the bundle's model profiles and agents under its namespace: (agents, model profiles).
+
+    Its surfaces are the platform's to record.
+    """
     registered_agents: List[str] = []
-    # Model spec (add-only merge)
+    registered_models: List[str] = []
     for model_path in [bundle_dir / "config" / "models.yaml", bundle_dir / "models" / "models.yaml"]:
         if model_path.exists():
-            _merge_model_spec(bundle_id, model_path)
-            break
-
-    # MCP config — enqueue register on the sibling manager control stream
-    for mcp_path in [bundle_dir / "config" / "mcp.yaml", bundle_dir / "mcp" / "mcp.yaml"]:
-        if mcp_path.exists():
-            _merge_mcp_config(bundle_id, mcp_path)
+            registered_models = _merge_model_spec(bundle_id, model_path, namespace)
             break
 
     # Agent config registry merge (strict)
@@ -882,752 +1324,17 @@ def _load_bundle_config(
         bundle_dir / "agents" / "agents.yml",
     ]:
         if agents_path.exists():
-            registered_agents = _merge_agents_config(bundle_id, agents_path)
+            registered_agents = _merge_agents_config(bundle_id, agents_path, namespace)
             break
+    return registered_agents, registered_models
 
-    # Surfaces catalog (register_if_absent; shared Redis)
-    _load_bundle_surfaces(bundle_id, bundle_dir)
 
-    return registered_agents
-
-
-# ---------------------------------------------------------------------------
-# motet_sdk runtime bridge (ADR-0080 / ADR-0089) — non-mutating inject + restore
-# ---------------------------------------------------------------------------
-
-# sys.modules keys the bridge installs or replaces.
-_SDK_BRIDGE_MODULE_KEYS: Tuple[str, ...] = (
-    "motet_sdk",
-    "motet_sdk.capabilities",
-    "motet_sdk.context",
-    "motet_sdk.command",
-    "motet_sdk.models",
-    "motet_sdk.motet_namespace",
-    "motet_sdk.concurrency",
-)
-
-# Sentinel for "attribute was absent" in snapshots (distinct from None values).
-_SDK_ATTR_MISSING: Any = object()
-
-# Attributes historically mutated in-place on real SDK / runtime modules.
-# Non-mutating inject no longer writes these on live objects, but snapshot/restore
-# still tracks them so tests can fully reverse any legacy or partial inject.
-_SDK_BRIDGE_ATTR_SPECS: Tuple[Tuple[str, str], ...] = (
-    ("motet_sdk", "distributed_command"),
-    ("motet_sdk", "motet"),
-    ("motet_sdk", "MotetContext"),
-    ("motet_sdk", "get_motet_context"),
-    ("motet_sdk", "resolve_current_identity"),
-    ("motet_sdk", "WorkerCapability"),
-    ("motet_sdk", "BaseCommandData"),
-    ("motet_sdk", "CommandError"),
-    ("motet_sdk", "CommandMetadata"),
-    ("motet_sdk", "IdentityContext"),
-    ("motet_sdk", "CommandExecutionError"),
-    ("motet_sdk", "GatherExecutionError"),
-    ("motet_sdk", "ApplyExecutionError"),
-    ("motet_sdk.command", "distributed_command"),
-    ("motet_sdk.command", "get_motet_context"),
-    ("motet_sdk.command", "resolve_current_identity"),
-    ("motet_sdk.motet_namespace", "motet"),
-    ("motet_sdk.context", "MotetContext"),
-    ("motet_sdk.capabilities", "WorkerCapability"),
-    ("motet_sdk.models", "BaseCommandData"),
-    ("motet_sdk.models", "CommandError"),
-    ("motet_sdk.models", "CommandMetadata"),
-    ("motet_sdk.models", "IdentityContext"),
-    ("motet_sdk.models", "CommandExecutionError"),
-    ("motet_sdk.models", "GatherExecutionError"),
-    ("motet_sdk.models", "ApplyExecutionError"),
-    # Older inject setattr'd run_async_safe onto the real concurrency module.
-    ("motet.core.workers.concurrency_primitives", "run_async_safe"),
-)
-
-
-def _copy_module_public_attrs(source: Any, dest_name: str) -> Any:
-    """Build a fresh ModuleType, copying public attrs from *source* when present."""
-    dest: Any = types.ModuleType(dest_name)
-    if source is None:
-        return dest
-    for name in dir(source):
-        if name.startswith("_"):
-            continue
-        try:
-            setattr(dest, name, getattr(source, name))
-        except Exception:
-            continue
-    if hasattr(source, "__all__"):
-        try:
-            dest.__all__ = list(getattr(source, "__all__"))
-        except Exception:
-            pass
-    # Helpful for debugging / importlib; not required for bridge correctness.
-    src_file = getattr(source, "__file__", None)
-    if isinstance(src_file, str):
-        dest.__file__ = src_file
-    src_pkg = getattr(source, "__package__", None)
-    if isinstance(src_pkg, str):
-        dest.__package__ = src_pkg
-    return dest
-
-
-def _snapshot_motet_sdk_modules() -> Dict[str, Any]:
-    """
-    Snapshot ``sys.modules`` entries for ``motet_sdk*`` and critical attribute
-    object identities so a later restore fully reverses bridge injection.
-
-    Used by unit tests (and any scoped caller); production ``_load_bundle`` does
-    not auto-restore — workers keep the bridge for the process lifetime.
-    """
-    modules: Dict[str, Any] = {key: sys.modules.get(key) for key in _SDK_BRIDGE_MODULE_KEYS}
-    for key in list(sys.modules.keys()):
-        if key == "motet_sdk" or key.startswith("motet_sdk."):
-            modules.setdefault(key, sys.modules.get(key))
-    # Track concurrency_primitives when present (legacy in-place run_async_safe).
-    conc_key = "motet.core.workers.concurrency_primitives"
-    if conc_key in sys.modules:
-        modules.setdefault(conc_key, sys.modules.get(conc_key))
-
-    attrs: Dict[Tuple[str, str], Any] = {}
-    for mod_name, attr_name in _SDK_BRIDGE_ATTR_SPECS:
-        mod = sys.modules.get(mod_name)
-        if mod is None:
-            attrs[(mod_name, attr_name)] = _SDK_ATTR_MISSING
-            continue
-        attrs[(mod_name, attr_name)] = getattr(mod, attr_name, _SDK_ATTR_MISSING)
-    return {"modules": modules, "attrs": attrs}
-
-
-def _restore_motet_sdk_modules(snapshot: Dict[str, Any]) -> None:
-    """
-    Restore ``sys.modules`` and attribute bindings captured by
-    ``_snapshot_motet_sdk_modules``.
-
-    Safe to call when inject used fresh ModuleType children (sys.modules swap
-    alone is enough) and when older code mutated real SDK submodule attrs.
-    """
-    modules: Dict[str, Any] = dict(snapshot.get("modules") or {})
-    attrs: Dict[Tuple[str, str], Any] = dict(snapshot.get("attrs") or {})
-
-    # Drop bridge-only motet_sdk* keys that were not present pre-inject.
-    for key in list(sys.modules.keys()):
-        if key == "motet_sdk" or key.startswith("motet_sdk."):
-            if key not in modules:
-                sys.modules.pop(key, None)
-
-    for key, mod in modules.items():
-        if key == "motet.core.workers.concurrency_primitives":
-            # Do not remove the real runtime module if it was only tracked for attrs.
-            if mod is not None:
-                sys.modules[key] = mod
-            continue
-        if mod is None:
-            sys.modules.pop(key, None)
-        else:
-            sys.modules[key] = mod
-
-    for (mod_name, attr_name), value in attrs.items():
-        mod = sys.modules.get(mod_name)
-        if mod is None:
-            continue
-        if value is _SDK_ATTR_MISSING:
-            if hasattr(mod, attr_name):
-                try:
-                    delattr(mod, attr_name)
-                except Exception:
-                    pass
-            continue
-        try:
-            setattr(mod, attr_name, value)
-        except Exception:
-            pass
-
-
-def snapshot_motet_sdk_runtime_bridge() -> Dict[str, Any]:
-    """Public alias of ``_snapshot_motet_sdk_modules`` for tests and callers."""
-    return _snapshot_motet_sdk_modules()
-
-
-def restore_motet_sdk_runtime_bridge(snapshot: Dict[str, Any]) -> None:
-    """Public alias of ``_restore_motet_sdk_modules`` for tests and callers."""
-    _restore_motet_sdk_modules(snapshot)
-
-
-@contextmanager
-def motet_sdk_runtime_bridge() -> Generator[None, None, None]:
-    """
-    Context manager: snapshot SDK modules, inject the runtime bridge, yield,
-    then fully restore (including any legacy in-place attribute values).
-
-    Intended for unit tests and scoped tooling. Production ``_load_bundle``
-    calls ``_inject_motet_sdk_runtime_bridge()`` directly and leaves the bridge
-    installed for the worker process lifetime.
-    """
-    snap = _snapshot_motet_sdk_modules()
-    try:
-        _inject_motet_sdk_runtime_bridge()
-        yield
-    finally:
-        _restore_motet_sdk_modules(snap)
-
-
-def _inject_motet_sdk_runtime_bridge() -> None:
-    """
-    Inject runtime implementations into sys.modules['motet_sdk'] so that bundle
-    command modules that do 'from motet_sdk import distributed_command, MotetContext'
-    get the real decorator and context (ADR-0080).
-
-    When motet_sdk is installed, we build a **fresh** bridge package and fresh
-    submodule ModuleType objects (command, context, motet_namespace, models,
-    capabilities, concurrency), copy needed public attrs, then set runtime
-    symbols on those copies. The installed SDK submodule objects are never
-    mutated in place — restoring sys.modules is sufficient to return to the
-    SDK no-op decorator path (issue #116).
-
-    When motet_sdk is not installed, we build a minimal bridge so SDK-style
-    imports still work for decorators, context, and core SDK models.
-
-    Does **not** auto-restore; workers keep the bridge for the process lifetime.
-    Tests should use ``motet_sdk_runtime_bridge()`` or snapshot/restore helpers.
-    """
-    from motet.core.commands.decorator import (
-    MotetContext as RuntimeMotetContext,
-    distributed_command as runtime_distributed_command,
-    get_motet_context as runtime_get_motet_context,
-)
-    from motet.core.workers.invoker_context import (
-        IdentityContext as RuntimeIdentityContext,
-        resolve_current_identity as runtime_resolve_current_identity,
-    )
-    from motet.core.commands.motet_namespace import motet as runtime_motet
-    from motet.core.commands.capabilities import WorkerCapability as RuntimeWorkerCapability
-    from motet.core.commands.base_command_data import BaseCommandData as RuntimeBaseCommandData
-    from motet.core.commands.response_models import (
-        ApplyExecutionError as RuntimeApplyExecutionError,
-        CommandError as RuntimeCommandError,
-        CommandExecutionError as RuntimeCommandExecutionError,
-        CommandMetadata as RuntimeCommandMetadata,
-        GatherExecutionError as RuntimeGatherExecutionError,
-    )
-    import motet.core.workers.concurrency_primitives as runtime_concurrency
-    from motet.core.utils.async_helpers import (
-        run_async_safe as runtime_run_async_safe,
-        run_blocking_io as runtime_run_blocking_io,
-    )
-
-    def _install_bridge(
-        bridge: Any,
-        *,
-        capabilities_mod: Any,
-        context_mod: Any,
-        command_mod: Any,
-        models_mod: Any,
-        motet_ns_mod: Any,
-        concurrency_mod: Any,
-    ) -> None:
-        bridge.distributed_command = runtime_distributed_command
-        bridge.MotetContext = RuntimeMotetContext
-        bridge.get_motet_context = runtime_get_motet_context
-        bridge.resolve_current_identity = runtime_resolve_current_identity
-        bridge.motet = runtime_motet  # ADR-0089: @motet.command, @motet.tool
-        bridge.WorkerCapability = RuntimeWorkerCapability
-        bridge.BaseCommandData = RuntimeBaseCommandData
-        bridge.CommandError = RuntimeCommandError
-        bridge.CommandMetadata = RuntimeCommandMetadata
-        bridge.IdentityContext = RuntimeIdentityContext
-        bridge.CommandExecutionError = RuntimeCommandExecutionError
-        bridge.GatherExecutionError = RuntimeGatherExecutionError
-        bridge.ApplyExecutionError = RuntimeApplyExecutionError
-
-        capabilities_mod.WorkerCapability = RuntimeWorkerCapability
-        context_mod.MotetContext = RuntimeMotetContext
-        command_mod.distributed_command = runtime_distributed_command
-        command_mod.get_motet_context = runtime_get_motet_context
-        command_mod.resolve_current_identity = runtime_resolve_current_identity
-        models_mod.BaseCommandData = RuntimeBaseCommandData
-        models_mod.CommandError = RuntimeCommandError
-        models_mod.CommandMetadata = RuntimeCommandMetadata
-        models_mod.IdentityContext = RuntimeIdentityContext
-        models_mod.CommandExecutionError = RuntimeCommandExecutionError
-        models_mod.GatherExecutionError = RuntimeGatherExecutionError
-        models_mod.ApplyExecutionError = RuntimeApplyExecutionError
-        motet_ns_mod.motet = runtime_motet
-        concurrency_mod.run_async_safe = runtime_run_async_safe
-        concurrency_mod.run_blocking_io = runtime_run_blocking_io
-
-        bridge.capabilities = capabilities_mod
-        bridge.context = context_mod
-        bridge.command = command_mod
-        bridge.models = models_mod
-        bridge.motet_namespace = motet_ns_mod
-        bridge.concurrency = concurrency_mod
-
-        sys.modules["motet_sdk"] = bridge
-        sys.modules["motet_sdk.capabilities"] = capabilities_mod
-        sys.modules["motet_sdk.context"] = context_mod
-        sys.modules["motet_sdk.command"] = command_mod
-        sys.modules["motet_sdk.models"] = models_mod
-        sys.modules["motet_sdk.motet_namespace"] = motet_ns_mod
-        sys.modules["motet_sdk.concurrency"] = concurrency_mod
-
-    # Fresh concurrency wrapper: copy runtime primitives without setattr on the
-    # real motet.core.workers.concurrency_primitives module object.
-    concurrency_mod = _copy_module_public_attrs(
-        runtime_concurrency, "motet_sdk.concurrency"
-    )
-
-    try:
-        import motet_sdk as real_sdk
-
-        # Ensure common submodules are importable so we can clone them.
-        real_capabilities = None
-        real_context = None
-        real_command = None
-        real_models = None
-        real_motet_ns = None
-        try:
-            import motet_sdk.capabilities as real_capabilities  # type: ignore[no-redef]
-        except ImportError:
-            real_capabilities = getattr(real_sdk, "capabilities", None)
-        try:
-            import motet_sdk.context as real_context  # type: ignore[no-redef]
-        except ImportError:
-            real_context = getattr(real_sdk, "context", None)
-        try:
-            import motet_sdk.command as real_command  # type: ignore[no-redef]
-        except ImportError:
-            real_command = getattr(real_sdk, "command", None)
-        try:
-            import motet_sdk.models as real_models  # type: ignore[no-redef]
-        except ImportError:
-            real_models = getattr(real_sdk, "models", None)
-        try:
-            import motet_sdk.motet_namespace as real_motet_ns  # type: ignore[no-redef]
-        except ImportError:
-            real_motet_ns = getattr(real_sdk, "motet_namespace", None)
-
-        bridge: Any = _copy_module_public_attrs(real_sdk, "motet_sdk")
-        # Package __path__ helps submodule imports resolve if anything walks it.
-        real_path = getattr(real_sdk, "__path__", None)
-        if real_path is not None:
-            try:
-                bridge.__path__ = list(real_path)  # type: ignore[attr-defined]
-            except Exception:
-                pass
-
-        capabilities_mod = _copy_module_public_attrs(
-            real_capabilities, "motet_sdk.capabilities"
-        )
-        context_mod = _copy_module_public_attrs(real_context, "motet_sdk.context")
-        command_mod = _copy_module_public_attrs(real_command, "motet_sdk.command")
-        models_mod = _copy_module_public_attrs(real_models, "motet_sdk.models")
-        motet_ns_mod = _copy_module_public_attrs(
-            real_motet_ns, "motet_sdk.motet_namespace"
-        )
-
-        _install_bridge(
-            bridge,
-            capabilities_mod=capabilities_mod,
-            context_mod=context_mod,
-            command_mod=command_mod,
-            models_mod=models_mod,
-            motet_ns_mod=motet_ns_mod,
-            concurrency_mod=concurrency_mod,
-        )
-        return
-    except ImportError:
-        pass
-
-    bridge_no_sdk: Any = types.ModuleType("motet_sdk")
-    capabilities_mod = types.ModuleType("motet_sdk.capabilities")
-    context_mod = types.ModuleType("motet_sdk.context")
-    command_mod = types.ModuleType("motet_sdk.command")
-    models_mod = types.ModuleType("motet_sdk.models")
-    motet_ns_mod = types.ModuleType("motet_sdk.motet_namespace")
-    _install_bridge(
-        bridge_no_sdk,
-        capabilities_mod=capabilities_mod,
-        context_mod=context_mod,
-        command_mod=command_mod,
-        models_mod=models_mod,
-        motet_ns_mod=motet_ns_mod,
-        concurrency_mod=concurrency_mod,
-    )
-
-
-
-def _ensure_bundle_package_hierarchy(
-    bundle_id: str,
-    subpackage: str,
-    directory: Path,
-) -> None:
-    """Register ``bundle`` / ``bundle.<id>`` / ``bundle.<id>.<sub>`` packages.
-
-    Bundle module files are loaded individually by absolute path, but their
-    dotted module names imply a package hierarchy. Registering the parents in
-    ``sys.modules`` with a ``__path__`` pointing at the source directory lets
-    bundle modules use relative imports for shared underscore modules (e.g.
-    ``from . import _helpers``) instead of copy-pasting importlib shims.
-    The names are only ``sys.modules`` keys — hyphenated bundle ids are fine
-    because the import machinery resolves relative imports by string lookup.
-
-    The subpackage ``__path__`` is **assigned**, not appended to: it must name
-    exactly the directory being loaded right now. An append-only ``__path__``
-    grows across reloads, and once it holds two directories for one bundle id
-    (a changed ``MOTET_PLUGIN_ROOT``, a reused id, tests sharing a process)
-    relative imports resolve against the *oldest* entry while module files load
-    by absolute path from the newest — fresh command with a stale helper (#169).
-    """
-    names = [
-        ("bundle", None),
-        (f"bundle.{bundle_id}", None),
-        (f"bundle.{bundle_id}.{subpackage}", str(directory)),
-    ]
-    for name, path in names:
-        module = sys.modules.get(name)
-        if module is None:
-            module = types.ModuleType(name)
-            module.__path__ = []  # namespace-style package
-            sys.modules[name] = module
-        if not hasattr(module, "__path__"):
-            module.__path__ = []  # type: ignore[attr-defined]
-        if path:
-            # Authoritative, not additive — see docstring.
-            module.__path__ = [path]  # type: ignore[attr-defined]
-
-
-def _purge_bundle_modules(bundle_id: str, subpackage: Optional[str] = None) -> None:
-    """Drop stale ``bundle.<id>.*`` modules before a (re)load.
-
-    **The package parents must go too.** Purging only children (a prefix with a
-    trailing dot) leaves the ``bundle.<id>.<sub>`` package object in
-    ``sys.modules``, and importing a submodule binds it as an *attribute* on that
-    parent. ``from . import _helpers`` resolves through ``getattr(parent,
-    "_helpers")`` before it ever consults ``sys.modules`` or the filesystem, so
-    the stale attribute wins and a redeployed command runs against the previous
-    helper — the ``TypeError`` about a new keyword argument in #169. Dropping the
-    parent forces a real import on the next load.
-
-    The shared ``bundle`` root is left alone — other bundles hang off it.
-    """
-    if subpackage is None:
-        prefix = f"bundle.{bundle_id}."
-        exact = f"bundle.{bundle_id}"
-    else:
-        prefix = f"bundle.{bundle_id}.{subpackage}."
-        exact = f"bundle.{bundle_id}.{subpackage}"
-    for key in [k for k in sys.modules if k == exact or k.startswith(prefix)]:
-        del sys.modules[key]
-
-
-def _load_bundle_commands(
-    bundle_id: str,
-    commands_dir: Path,
-    targeting: Any,
-) -> List[str]:
-    """
-    Dynamically import all .py files in commands/ and register any
-    @motet.command functions under 'bundle_id.command_name'.
-
-    Bundles may use either 'from motet_sdk import ...' or
-    'from motet.core.commands.decorator import ...';
-    the motet_sdk bridge is injected so SDK-style imports get the runtime implementation.
-
-    Shared underscore modules (e.g. ``_helpers.py``) are not loaded as command
-    files, but the ``bundle.<id>.commands`` package is registered with a real
-    ``__path__`` so command modules can import them relatively
-    (``from . import _helpers``). ``_load_bundle`` purges stale modules from a
-    prior load before calling this, so a redeploy always executes fresh code.
-
-    Returns the list of namespaced command types that were successfully registered.
-    """
-    from motet.core.commands.command_type_registry import (
-        command_type_registry,
-        CommandImplementationType,
-    )
-    from motet.core.commands.command_data_registry import register_command_data
-
-    registered: List[str] = []
-    prefix = f"{bundle_id}."
-
-    _ensure_bundle_package_hierarchy(bundle_id, "commands", commands_dir)
-
-    for py_file in sorted(commands_dir.glob("*.py")):
-        if py_file.name.startswith("_"):
-            continue
-        module_name = f"bundle.{bundle_id}.commands.{py_file.stem}"
-        try:
-            commands_before = set(command_type_registry.get_command_types())
-            spec = importlib.util.spec_from_file_location(module_name, py_file)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            # Set bundle namespace while executing command modules so @motet.command
-            # generates final namespaced types at decoration time (e.g. calculator.calculate).
-            with bundle_command_namespace(bundle_id):
-                spec.loader.exec_module(module)  # type: ignore[union-attr]
-
-            # Register all decorated commands found in the module under namespaced types.
-            for attr_name in dir(module):
-                attr = getattr(module, attr_name, None)
-                if attr is None:
-                    continue
-                # Decorated commands expose __command_type__ and __command_class__
-                if not (callable(attr) and hasattr(attr, "__command_type__") and hasattr(attr, "__command_class__")):
-                    continue
-                raw_command_type = getattr(attr, "__command_type__", None)
-                command_class = getattr(attr, "__command_class__", None)
-                if not isinstance(raw_command_type, str) or command_class is None:
-                    continue
-                if isinstance(raw_command_type, str) and raw_command_type.startswith(f"{bundle_id}."):
-                    namespaced_type = raw_command_type
-                else:
-                    namespaced_type = f"{bundle_id}.{raw_command_type}"
-                try:
-                    # Pull data_class from the existing bare-name registry entry if available
-                    bare_reg = command_type_registry.get(raw_command_type)
-                    data_class = bare_reg.data_class if bare_reg else None
-
-                    metadata: Dict[str, Any] = {}
-                    if targeting is not None:
-                        try:
-                            metadata["targeting"] = (
-                                targeting.model_dump()
-                                if hasattr(targeting, "model_dump")
-                                else targeting
-                            )
-                        except Exception:
-                            pass  # metadata extraction is best-effort for registration
-                    command_type_registry.register_command(
-                        command_type=namespaced_type,
-                        implementation=command_class,
-                        implementation_type=CommandImplementationType.DECORATOR_BASED,
-                        data_class=data_class,
-                        # Preserve discovery prose from the bare-name registration when
-                        # namespacing; register_command will re-derive if empty (#194).
-                        description=(bare_reg.description if bare_reg else None),
-                        metadata=metadata or None,
-                        bundle_id=bundle_id,
-                        hot_loadable=True,
-                        overwrite=True,
-                    )
-                    if data_class is not None:
-                        register_command_data(namespaced_type, data_class, overwrite=True)
-                    # Remove legacy bare-name registration if present.
-                    if raw_command_type != namespaced_type:
-                        command_type_registry.unregister(raw_command_type)
-                        # Keep wrapper metadata aligned with final registry key.
-                        setattr(attr, "__command_type__", namespaced_type)
-                    registered.append(namespaced_type)
-                    logger.info(
-                        "load_bundle_command_registered",
-                        bundle_id=bundle_id,
-                        command_type=namespaced_type,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "load_bundle_command_register_failed",
-                        command_type=namespaced_type,
-                        error=str(e),
-                    )
-
-            # Hard guard: bundle command modules must not register non-namespaced command types.
-            commands_after = set(command_type_registry.get_command_types())
-            new_command_types = commands_after - commands_before
-            unexpected = sorted(ct for ct in new_command_types if not ct.startswith(prefix))
-            if unexpected:
-                for command_type in unexpected:
-                    command_type_registry.unregister(command_type)
-                raise RuntimeError(
-                    f"Command file '{py_file.name}' attempted to register non-namespaced command types: "
-                    f"{unexpected}. Commands must use '{prefix}*' names."
-                )
-        except Exception as e:
-            logger.error(
-                "load_bundle_command_import_failed",
-                bundle_id=bundle_id,
-                file=str(py_file),
-                error=str(e),
-                exc_info=True,
-            )
-            raise RuntimeError(f"Failed to import command file '{py_file.name}': {e}") from e
-
-    return registered
-
-
-def _load_bundle_tools(
-    bundle_id: str,
-    tools_dir: Path,
-    targeting: Any,
-) -> List[str]:
-    """
-    Import tool definition files from tools/ and register under 'bundle_id.tool_name'.
-    Tool files may define tools via the tool registry's register() API.
-
-    Like commands, ``tools/`` is registered as a real package so tool modules can
-    import shared underscore modules relatively (``from . import _helpers``).
-
-    Returns list of namespaced tool names that were registered.
-    """
-    try:
-        from motet.core.tools import registry as tool_registry
-    except ImportError:
-        logger.warning("load_bundle_tools_no_registry", bundle_id=bundle_id)
-        return []
-
-    _ensure_bundle_package_hierarchy(bundle_id, "tools", tools_dir)
-
-    prefix = f"{bundle_id}."
-    registered: set[str] = set()
-
-    def _expected_tool_names_from_file(py_path: Path) -> Set[str]:
-        """
-        Parse a tool module and return expected namespaced tool IDs it defines.
-
-        Supports:
-        - @motet.tool(name="...") / @motet.tool()
-        - @tool / @register_tool / @motet_tool
-        - registry.register("bundle_id.tool_name", ...)
-        """
-        expected: Set[str] = set()
-        try:
-            import ast
-
-            content = py_path.read_text(encoding="utf-8")
-            tree = ast.parse(content, filename=str(py_path))
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    matched = False
-                    explicit_name: Optional[str] = None
-                    for dec in node.decorator_list:
-                        if isinstance(dec, ast.Name) and dec.id in ("tool", "register_tool", "motet_tool"):
-                            matched = True
-                            break
-                        if isinstance(dec, ast.Attribute):
-                            if dec.attr == "tool" and getattr(dec.value, "id", None) == "motet":
-                                matched = True
-                                break
-                        if isinstance(dec, ast.Call):
-                            func = dec.func
-                            if isinstance(func, ast.Name) and func.id in ("tool", "register_tool", "motet_tool"):
-                                matched = True
-                            elif isinstance(func, ast.Attribute):
-                                if func.attr == "tool" and getattr(func.value, "id", None) == "motet":
-                                    matched = True
-                            if matched:
-                                for kw in dec.keywords or []:
-                                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
-                                        if isinstance(kw.value.value, str) and kw.value.value.strip():
-                                            explicit_name = kw.value.value.strip()
-                                break
-                    if matched:
-                        tool_name = explicit_name or node.name
-                        expected.add(f"{bundle_id}.{tool_name}")
-                elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                    call = node.value
-                    func = call.func
-                    is_register = (
-                        isinstance(func, ast.Attribute) and func.attr == "register"
-                    ) or (
-                        isinstance(func, ast.Name) and func.id == "register"
-                    )
-                    if is_register and call.args and isinstance(call.args[0], ast.Constant):
-                        value = call.args[0].value
-                        if isinstance(value, str) and value.startswith(prefix):
-                            expected.add(value)
-        except Exception:
-            return set()
-        return expected
-
-    for py_file in sorted(tools_dir.glob("*.py")):
-        if py_file.name.startswith("_"):
-            continue
-        module_name = f"bundle.{bundle_id}.tools.{py_file.stem}"
-        try:
-            if hasattr(tool_registry, "get_all_tool_names"):
-                tools_before: set[str] = set(tool_registry.get_all_tool_names())
-            elif hasattr(tool_registry, "list_items"):
-                tools_before = set(tool_registry.list_items().keys())
-            else:
-                tools_before = set()
-
-            spec = importlib.util.spec_from_file_location(module_name, py_file)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            with bundle_tool_namespace(bundle_id):
-                spec.loader.exec_module(module)  # type: ignore[union-attr]
-
-            if hasattr(tool_registry, "get_all_tool_names"):
-                tools_after: set[str] = set(tool_registry.get_all_tool_names())
-            elif hasattr(tool_registry, "list_items"):
-                tools_after = set(tool_registry.list_items().keys())
-            else:
-                tools_after = set()
-
-            new_tools = tools_after - tools_before
-            unexpected = sorted(tool_name for tool_name in new_tools if not tool_name.startswith(prefix))
-            if unexpected:
-                for tool_name in unexpected:
-                    tool_registry.unregister(tool_name)
-                raise RuntimeError(
-                    f"Tool file '{py_file.name}' attempted to register non-namespaced tools: "
-                    f"{unexpected}. Tools must use '{prefix}*' names."
-                )
-
-            expected_tools = _expected_tool_names_from_file(py_file)
-            if expected_tools:
-                # Include both new and pre-existing tools declared by this module.
-                # This keeps loaded["tools"] stable across redeploys so prune/index steps
-                # don't treat unchanged tools as missing.
-                registered.update(tool_name for tool_name in expected_tools if tool_name in tools_after)
-            else:
-                registered.update(tool_name for tool_name in new_tools if tool_name.startswith(prefix))
-            logger.info("load_bundle_tool_module_loaded", bundle_id=bundle_id, file=py_file.name)
-        except Exception as e:
-            logger.error(
-                "load_bundle_tool_import_failed",
-                bundle_id=bundle_id,
-                file=str(py_file),
-                error=str(e),
-                exc_info=True,
-            )
-            raise RuntimeError(f"Failed to import tool file '{py_file.name}': {e}") from e
-
-    return sorted(registered)
-
-
-def _load_bundle_routing(bundle_id: str, routing_dir: Path) -> None:
-    """Import routing/strategy modules (best-effort; errors are warnings).
-
-    Registered as a package so routing modules can import shared underscore
-    modules relatively, matching commands and tools.
-    """
-    _ensure_bundle_package_hierarchy(bundle_id, "routing", routing_dir)
-
-    for py_file in sorted(routing_dir.glob("*.py")):
-        if py_file.name.startswith("_"):
-            continue
-        module_name = f"bundle.{bundle_id}.routing.{py_file.stem}"
-        try:
-            spec = importlib.util.spec_from_file_location(module_name, py_file)
-            if spec and spec.loader:
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = module
-                spec.loader.exec_module(module)  # type: ignore[union-attr]
-            logger.info("load_bundle_routing_module_loaded", bundle_id=bundle_id, file=py_file.name)
-        except Exception as e:
-            logger.warning("load_bundle_routing_import_failed", bundle_id=bundle_id, file=py_file.name, error=str(e))
-
-
-def _load_bundle_workflows(bundle_id: str, workflows_dir: Path) -> List[str]:
+def _load_bundle_workflows(bundle_id: str, workflows_dir: Path, namespace: str) -> List[str]:
     """
     Load all .yaml files from workflows/ and register them with WorkflowRegistry.
 
-    Each workflow_id is namespaced as '{bundle_id}.{workflow_id}' to prevent
-    collisions between bundles and built-in workflows.
+    Each workflow_id is registered as '{namespace}.{workflow_id}', so it
+    cannot collide with another namespace's or a built-in workflow.
 
     Returns the list of namespaced workflow IDs that were successfully registered.
     """
@@ -1646,13 +1353,13 @@ def _load_bundle_workflows(bundle_id: str, workflows_dir: Path) -> List[str]:
         try:
             raw = yaml.safe_load(yaml_file.read_text()) or {}
 
-            # Namespace the workflow_id: bundle_id.original_id
             original_id = raw.get("workflow_id") or yaml_file.stem
-            namespaced_id = f"{bundle_id}.{original_id}"
+            namespaced_id = f"{namespace}.{original_id}"
             raw["workflow_id"] = namespaced_id
 
             workflow = Workflow.from_dict(raw)
             WorkflowRegistry.register(workflow)
+            _owners["workflows"][namespaced_id] = bundle_id
             registered.append(namespaced_id)
             logger.info(
                 "load_bundle_workflow_registered",
@@ -1671,130 +1378,38 @@ def _load_bundle_workflows(bundle_id: str, workflows_dir: Path) -> List[str]:
     return registered
 
 
-def _merge_model_spec(bundle_id: str, model_spec_path: Path) -> None:
-    """Merge bundle model spec into the worker's model spec (add-only for V1)."""
+def _merge_model_spec(bundle_id: str, model_spec_path: Path, namespace: str) -> List[str]:
+    """Register the bundle's model profiles as ``<namespace>.<profile>`` (add-only); the names registered."""
+    registered: List[str] = []
     try:
         import yaml  # type: ignore[import]
         spec_data = yaml.safe_load(model_spec_path.read_text()) or {}
-        # Try to use the model profile registry if available (optional integration)
         try:
             from motet.core.models.profile_registry import get_model_profile_registry
             registry = get_model_profile_registry()
             for profile_name, profile_data in spec_data.get("profiles", {}).items():
-                namespaced = f"{bundle_id}.{profile_name}"
+                namespaced = f"{namespace}.{profile_name}"
                 registry.register_profile(namespaced, profile_data)
+                _owners["models"][namespaced] = bundle_id
+                registered.append(namespaced)
                 logger.info("load_bundle_model_spec_merged", bundle_id=bundle_id, profile=namespaced)
         except Exception as e:
             logger.warning("load_bundle_model_spec_merge_failed", bundle_id=bundle_id, error=str(e))
     except Exception as e:
         logger.warning("load_bundle_model_spec_parse_failed", bundle_id=bundle_id, path=str(model_spec_path), error=str(e))
+    return registered
 
 
-def _merge_mcp_config(bundle_id: str, mcp_config_path: Path) -> None:
-    """Enqueue MCP register commands to the sibling manager (not in-process)."""
-    try:
-        import yaml  # type: ignore[import]
-        mcp_data = yaml.safe_load(mcp_config_path.read_text()) or {}
-        from motet.core.tools.mcp_motet.manager.control_commands import (
-            enqueue_mcp_control_command,
-            resolve_mcp_manager_id,
-        )
-
-        manager_id = resolve_mcp_manager_id()
-        if not manager_id:
-            logger.warning(
-                "load_bundle_mcp_config_no_manager_id",
-                bundle_id=bundle_id,
-                note="Set MOTET_MCP_MANAGER_ID so bundle MCP config can reach the sibling manager",
-            )
-            return
-
-        servers = mcp_data.get("servers")
-        if isinstance(servers, dict):
-            items = list(servers.items())
-        else:
-            items = []
-            for entry in mcp_data.get("services") or []:
-                if isinstance(entry, dict) and entry.get("service_id"):
-                    items.append((entry["service_id"], entry))
-
-        for server_id, server_conf in items:
-            if not isinstance(server_conf, dict):
-                continue
-            namespaced_id = f"{bundle_id}.{server_id}"
-            enqueue_mcp_control_command(
-                manager_id,
-                {
-                    "op": "register",
-                    "service_id": namespaced_id,
-                    "config": server_conf,
-                },
-            )
-            logger.info(
-                "load_bundle_mcp_config_enqueued",
-                bundle_id=bundle_id,
-                server_id=namespaced_id,
-                manager_id=manager_id,
-            )
-    except Exception as e:
-        logger.warning(
-            "load_bundle_mcp_config_merge_failed",
-            bundle_id=bundle_id,
-            error=str(e),
-            exc_info=True,
-        )
-
-
-def _unregister_bundle_mcp(bundle_id: str, bundle_dir: Path) -> None:
-    """Enqueue unregister for MCP services listed in the bundle mcp.yaml."""
-    try:
-        import yaml  # type: ignore[import]
-        from motet.core.tools.mcp_motet.manager.control_commands import (
-            enqueue_mcp_control_command,
-            resolve_mcp_manager_id,
-        )
-
-        manager_id = resolve_mcp_manager_id()
-        if not manager_id:
-            return
-        paths = [bundle_dir / "config" / "mcp.yaml", bundle_dir / "mcp" / "mcp.yaml"]
-        mcp_data: Dict[str, Any] = {}
-        for mcp_path in paths:
-            if mcp_path.exists():
-                mcp_data = yaml.safe_load(mcp_path.read_text()) or {}
-                break
-        servers = mcp_data.get("servers")
-        ids: List[str] = []
-        if isinstance(servers, dict):
-            ids = [f"{bundle_id}.{sid}" for sid in servers.keys()]
-        for entry in mcp_data.get("services") or []:
-            if isinstance(entry, dict) and entry.get("service_id"):
-                ids.append(f"{bundle_id}.{entry['service_id']}")
-        for service_id in ids:
-            enqueue_mcp_control_command(
-                manager_id,
-                {"op": "unregister", "service_id": service_id},
-            )
-            logger.info(
-                "unload_bundle_mcp_enqueued",
-                bundle_id=bundle_id,
-                service_id=service_id,
-                manager_id=manager_id,
-            )
-    except Exception as e:
-        logger.warning(
-            "unregister_bundle_mcp_failed",
-            bundle_id=bundle_id,
-            error=str(e),
-        )
-
-
-def _merge_agents_config(bundle_id: str, agents_config_path: Path) -> List[str]:
-    """Merge bundle agents into AgentConfigRegistry under the bundle namespace."""
+def _merge_agents_config(bundle_id: str, agents_config_path: Path, namespace: str) -> List[str]:
+    """Merge the bundle's agents into AgentConfigRegistry under its namespace."""
     try:
         import yaml  # type: ignore[import]
         from motet.core.agents import AgentConfig, get_agent_registry
+        from motet.core.bundles.bundle_manifest import SURFACE_FILES, bundle_surface_ids, qualify_agent_surfaces
 
+        bundle_dir = agents_config_path.parent.parent
+        own_surfaces = bundle_surface_ids(namespace, {
+            rel: (bundle_dir / rel).read_bytes() for rel in SURFACE_FILES if (bundle_dir / rel).is_file()})
         raw = yaml.safe_load(agents_config_path.read_text()) or {}
         entries = raw.get("agents") if isinstance(raw, dict) else raw
         if entries is None:
@@ -1807,11 +1422,12 @@ def _merge_agents_config(bundle_id: str, agents_config_path: Path) -> List[str]:
         for i, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 raise RuntimeError(f"{agents_config_path} entry #{i} must be an object")
-            payload = dict(entry)
+            payload = qualify_agent_surfaces(namespace, dict(entry), own_surfaces)
             payload["bundle_id"] = bundle_id
+            payload["namespace"] = namespace
             config = AgentConfig(**payload)
             registry.register_agent(config)
-            qid = f"{bundle_id}.{config.agent_id}"
+            qid = f"{namespace}.{config.agent_id}"
             registered.append(qid)
             logger.info("load_bundle_agent_registered", bundle_id=bundle_id, qualified_id=qid)
 
@@ -1837,65 +1453,35 @@ def _unregister_bundle_skills(bundle_id: str) -> None:
 
 
 def _unregister_bundle_commands(bundle_id: str) -> None:
-    """Remove all command_type entries under the bundle namespace (ADR-0079 / #61)."""
+    """Remove every command the bundle registered on this worker."""
     try:
         from motet.core.commands.command_type_registry import command_type_registry
 
-        removed = command_type_registry.unregister_namespace(bundle_id)
+        removed = command_type_registry.unregister_bundle(bundle_id)
         for ct in removed:
             logger.info("unload_bundle_command_unregistered", command_type=ct)
     except Exception as e:
         logger.warning("unregister_bundle_commands_failed", bundle_id=bundle_id, error=str(e))
 
-    # Also clean up sys.modules entries for this bundle (including the
-    # bundle.<id> package parent registered for relative imports).
-    module_prefix = f"bundle.{bundle_id}."
-    to_remove_mods = [k for k in sys.modules if k.startswith(module_prefix)]
-    for mod_key in to_remove_mods:
-        del sys.modules[mod_key]
-    sys.modules.pop(f"bundle.{bundle_id}", None)
-
 
 def _unregister_bundle_tools(bundle_id: str) -> None:
-    """Remove all tool entries prefixed with '{bundle_id}.' from the tool registry."""
+    """Remove every tool the bundle registered on this worker."""
     try:
         from motet.core.tools import registry as tool_registry
-        prefix = f"{bundle_id}."
-        if hasattr(tool_registry, "get_all_tool_names"):
-            all_tools = tool_registry.get_all_tool_names()
-        elif hasattr(tool_registry, "list_items"):
-            all_tools = list(tool_registry.list_items().keys())
-        else:
-            return
-        for tool_name in all_tools:
-            if tool_name.startswith(prefix):
-                try:
-                    tool_registry.unregister(tool_name)
-                    logger.info("unload_bundle_tool_unregistered", tool_name=tool_name)
-                except Exception as e:
-                    logger.warning("unload_bundle_tool_unregister_failed", tool_name=tool_name, error=str(e))
+
+        for tool_name in tool_registry.unregister_bundle(bundle_id):
+            logger.info("unload_bundle_tool_unregistered", tool_name=tool_name)
     except Exception as e:
         logger.warning("unregister_bundle_tools_failed", bundle_id=bundle_id, error=str(e))
 
-    # Clean up tool module entries (covered by the shared bundle.{bundle_id}. prefix
-    # in _unregister_bundle_commands, but guard here too for standalone calls)
-    module_prefix = f"bundle.{bundle_id}.tools."
-    to_remove = [k for k in sys.modules if k.startswith(module_prefix)]
-    for mod_key in to_remove:
-        del sys.modules[mod_key]
-
 
 def _unregister_bundle_workflows(bundle_id: str) -> None:
-    """Remove all WorkflowRegistry entries prefixed with '{bundle_id}.'."""
+    """Remove the workflows the bundle registered on this worker."""
     try:
         from motet.core.workflow import WorkflowRegistry
-        prefix = f"{bundle_id}."
-        to_remove = [
-            wf.workflow_id
-            for wf in WorkflowRegistry.list_all()
-            if wf.workflow_id.startswith(prefix)
-        ]
-        for wf_id in to_remove:
+
+        for wf_id in _owned("workflows", bundle_id):
+            _owners["workflows"].pop(wf_id, None)
             try:
                 WorkflowRegistry.unregister(wf_id)
                 logger.info("unload_bundle_workflow_unregistered", workflow_id=wf_id)
@@ -1905,21 +1491,25 @@ def _unregister_bundle_workflows(bundle_id: str) -> None:
         logger.warning("unregister_bundle_workflows_failed", bundle_id=bundle_id, error=str(e))
 
 
-def _unregister_bundle_model_spec(bundle_id: str) -> None:
-    """Remove model spec entries contributed by this bundle."""
+def _unregister_model_profiles(bundle_id: str, profiles: Iterable[str]) -> None:
     try:
         from motet.core.models.profile_registry import get_model_profile_registry
+
         registry = get_model_profile_registry()
-        prefix = f"{bundle_id}."
-        if hasattr(registry, "get_all_profile_names"):
-            for profile_name in registry.get_all_profile_names():
-                if profile_name.startswith(prefix):
-                    try:
-                        registry.unregister_profile(profile_name)
-                    except Exception:
-                        pass  # best-effort unregister during bundle teardown
+        for profile_name in profiles:
+            _owners["models"].pop(profile_name, None)
+            try:
+                registry.unregister_profile(profile_name)
+            except Exception as exc:
+                logger.warning("unregister_bundle_model_profile_failed", bundle_id=bundle_id,
+                               profile=profile_name, error=str(exc))
     except Exception as e:
         logger.warning("unregister_bundle_model_spec_failed", bundle_id=bundle_id, error=str(e))
+
+
+def _unregister_bundle_model_spec(bundle_id: str) -> None:
+    """Remove the model profiles the bundle registered on this worker."""
+    _unregister_model_profiles(bundle_id, _owned("models", bundle_id))
 
 
 def _unregister_bundle_agents(bundle_id: str) -> None:
@@ -1935,139 +1525,23 @@ def _unregister_bundle_agents(bundle_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Search index refresh (ADR-0071: command/tool/workflow search index on deploy/reload)
-# ---------------------------------------------------------------------------
-
-
-def _refresh_search_index(
-    bundle_id: Optional[str] = None,
-    loaded: Optional[Dict[str, List[str]]] = None,
-) -> None:
-    """
-    Rebuild the function discovery vector index so bundle-contributed tools,
-    workflows, and commands are included in semantic search (ADR-0071).
-
-    Obtains the vector store and registries from motet (when running as
-    core.reload_bundle / core.unload_bundle) or from the worker context cache
-    (when running from load_bundles_on_startup). Performs a full re-index
-    (force_reindex=True) so the index reflects current registry state.
-    """
-    try:
-        store = None
-        tool_registry = None
-        # Prefer motet context when running as a distributed command
-        try:
-            motet = get_motet_context()
-            store = getattr(motet, "function_discovery_store", None)
-            tool_registry = getattr(motet, "tools", None)
-        except Exception:
-            motet = None
-        # Fall back to worker context cache (e.g. load_bundles_on_startup)
-        if (store is None or tool_registry is None):
-            try:
-                from motet.core.workers.tasks import _worker_context_cache
-                ctx = _worker_context_cache.get(os.getpid(), {})
-                store = store or ctx.get("function_discovery_store")
-                tool_registry = tool_registry or ctx.get("tool_registry")
-            except Exception:
-                pass  # worker context fallback best-effort; skip index refresh if unavailable
-        if not store or not tool_registry:
-            logger.warning(
-                "refresh_search_index_skipped",
-                reason="store or tool_registry not available",
-                has_store=store is not None,
-                has_tool_registry=tool_registry is not None,
-            )
-            return
-        from motet.core.workflow import WorkflowRegistry
-        if (
-            bundle_id
-            and loaded is not None
-            and hasattr(store, "sync_bundle_entries")
-        ):
-            try:
-                stats = store.sync_bundle_entries(
-                    bundle_id=bundle_id,
-                    tool_names=list(loaded.get("tools", [])),
-                    workflow_ids=list(loaded.get("workflows", [])),
-                    command_types=list(loaded.get("commands", [])),
-                    tool_registry=tool_registry,
-                    workflow_registry=WorkflowRegistry,
-                )
-                logger.debug(
-                    "refresh_search_index_incremental_complete",
-                    bundle_id=bundle_id,
-                    removed=stats.get("removed", 0),
-                    added=stats.get("added", 0),
-                )
-                return
-            except Exception as e:
-                logger.warning(
-                    "refresh_search_index_incremental_failed_fallback_full",
-                    bundle_id=bundle_id,
-                    error=str(e),
-                    exc_info=True,
-                )
-
-        if hasattr(store, "ensure_shared_index"):
-            # Full reindex is destructive — it drops the shared index and
-            # repopulates it from this worker's registry. Serialize it on the
-            # writer lock so it cannot land on top of another worker's rebuild
-            # or its in-flight incremental updates (#156).
-            from motet.core.config import Config
-            from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
-
-            cfg = Config()
-            lock_key = getattr(
-                cfg, "function_discovery_writer_lock_key", "motet:function_discovery:index_writer"
-            )
-            lock_ttl = int(getattr(cfg, "function_discovery_writer_lock_ttl_seconds", 120) or 120)
-            outcome = store.ensure_shared_index(
-                tool_registry,
-                WorkflowRegistry,
-                lock_factory=lambda: acquire_distributed_lock_sync(
-                    "function_discovery_bundle_reload", lock_key, ttl_seconds=lock_ttl
-                ),
-                include_commands=True,
-                force_reindex=True,
-                wait_timeout_seconds=float(
-                    getattr(cfg, "function_discovery_index_wait_seconds", 180) or 180
-                ),
-            )
-            logger.debug("refresh_search_index_complete", outcome=outcome)
-        elif hasattr(store, "index_tools_and_workflows"):
-            store.index_tools_and_workflows(
-                tool_registry,
-                WorkflowRegistry,
-                force_reindex=True,
-                include_commands=True,
-            )
-            logger.debug("refresh_search_index_complete")
-        elif hasattr(store, "reindex"):
-            store.reindex()
-            logger.debug("refresh_search_index_reindex_complete")
-    except Exception as e:
-        logger.warning("refresh_search_index_failed", error=str(e), exc_info=True)
-
-
-# ---------------------------------------------------------------------------
 # Rollback helper
 # ---------------------------------------------------------------------------
 
 
 def _rollback_bundle_dir(bundle_id: str, bundle_dir: Path, backup_dir: Path) -> None:
-    """Restore previous bundle dir from backup on reload failure."""
+    """Restore the previous bundle dir from the backup when a load fails."""
     try:
         if bundle_dir.exists():
             _remove_tree_if_present(bundle_dir)
         if backup_dir.exists():
             shutil.copytree(backup_dir, bundle_dir)
             _remove_tree_if_present(backup_dir)
-            logger.info("reload_bundle_rollback_complete", bundle_id=bundle_id)
+            logger.info("bundle_sync_rollback_complete", bundle_id=bundle_id)
         else:
-            logger.info("reload_bundle_rollback_no_backup", bundle_id=bundle_id)
+            logger.info("bundle_sync_rollback_no_backup", bundle_id=bundle_id)
     except Exception as e:
-        logger.error("reload_bundle_rollback_failed", bundle_id=bundle_id, error=str(e))
+        logger.error("bundle_sync_rollback_failed", bundle_id=bundle_id, error=str(e))
 
 
 def _remove_tree_if_present(path: Path) -> None:
@@ -2076,158 +1550,3 @@ def _remove_tree_if_present(path: Path) -> None:
         shutil.rmtree(path)
     except FileNotFoundError:
         logger.info("bundle_tree_already_removed", path=str(path))
-
-
-# ---------------------------------------------------------------------------
-# Startup catch-up
-# ---------------------------------------------------------------------------
-
-
-def load_bundles_on_startup() -> int:
-    """
-    Query the bundle registry on worker startup and load any bundles that are
-    targeted at this worker but not yet loaded at the current bundle_version.
-
-    Obtains its own Redis client so the caller (worker_initialization.py) does not
-    need to pass one.  Returns the number of bundles successfully loaded.
-
-    Called from worker_initialization.py on worker start.
-    """
-    try:
-        from motet.core.distributed.redis_manager import get_sync_redis_client
-        from motet.core.bundles.deploy import (
-            _list_all_bundles,
-            _fetch_artifact,
-            _unpack_artifact,
-            BundleTargeting,
-        )
-        from motet.core.workers.worker_utils import get_worker_id
-        redis_client = get_sync_redis_client()
-        worker_id = get_worker_id()
-    except Exception as e:
-        logger.warning("load_bundles_on_startup_init_failed", error=str(e))
-        return 0
-
-    try:
-        all_bundles = _list_all_bundles(redis_client)
-    except Exception as e:
-        logger.warning("load_bundles_on_startup_list_failed", error=str(e))
-        return 0
-
-    loaded_count = 0
-    for entry in all_bundles:
-        bundle_id = entry.get("bundle_id", "")
-        bundle_version = entry.get("bundle_version", "")
-        if not bundle_id or not bundle_version:
-            continue
-
-        bundle_dir = PLUGIN_ROOT / bundle_id
-        # Check if already at current version
-        version_marker = bundle_dir / ".bundle_version"
-        if version_marker.exists():
-            loaded_version = version_marker.read_text().strip()
-            if loaded_version == bundle_version:
-                # Already unpacked at the right version; re-register commands in case the
-                # worker restarted and lost its in-memory registry entries.
-                try:
-                    loaded = _load_bundle(bundle_id, bundle_dir, None, bundle_version)
-                    _prune_stale_bundle_registrations(bundle_id, loaded)
-                    _refresh_search_index(bundle_id=bundle_id, loaded=loaded)
-                    logger.info("load_bundles_on_startup_reregistered", bundle_id=bundle_id, bundle_version=bundle_version)
-                    loaded_count += 1
-                except Exception as e:
-                    logger.warning("load_bundles_on_startup_reregister_failed", bundle_id=bundle_id, error=str(e))
-                continue
-
-        # Targeting check (skip if this worker is not a target)
-        targeting_raw = entry.get("targeting")
-        targeting: Optional[BundleTargeting] = None
-        if targeting_raw:
-            try:
-                targeting_dict = json.loads(targeting_raw) if isinstance(targeting_raw, str) else targeting_raw
-                targeting = BundleTargeting(**targeting_dict)
-                if targeting.worker_ids and worker_id not in targeting.worker_ids:
-                    continue
-            except Exception:
-                pass  # targeting parse best-effort; skip entry
-
-        targeting_dump = targeting.model_dump() if targeting else None
-        mode = entry.get("mode") or ""
-        fingerprint = entry.get("source_fingerprint") or ""
-        if isinstance(fingerprint, bytes):
-            fingerprint = fingerprint.decode()
-        is_hot = mode == "hot" or (
-            isinstance(fingerprint, str) and fingerprint.startswith("hot:")
-        )
-
-        # Hot deploys never write a Redis artifact. Prefer copying from the
-        # ``hot:<path>`` fingerprint when that tree is still mounted; otherwise
-        # re-register from whatever remains under PLUGIN_ROOT (#125).
-        if is_hot:
-            try:
-                source_path: Optional[Path] = None
-                if isinstance(fingerprint, str) and fingerprint.startswith("hot:"):
-                    candidate = Path(fingerprint[len("hot:") :]).expanduser()
-                    if candidate.exists() and candidate.is_dir():
-                        source_path = candidate
-                loaded_from = "plugin_root"
-                if source_path is not None:
-                    if bundle_dir.exists():
-                        _remove_tree_if_present(bundle_dir)
-                    shutil.copytree(source_path, bundle_dir)
-                    loaded_from = "hot_source"
-                if not bundle_dir.exists():
-                    logger.warning(
-                        "load_bundles_on_startup_hot_source_missing",
-                        bundle_id=bundle_id,
-                        bundle_version=bundle_version,
-                        source_fingerprint=fingerprint,
-                    )
-                    continue
-                loaded = _load_bundle(bundle_id, bundle_dir, targeting_dump, bundle_version)
-                _prune_stale_bundle_registrations(bundle_id, loaded)
-                version_marker.write_text(bundle_version)
-                _refresh_search_index(bundle_id=bundle_id, loaded=loaded)
-                logger.info(
-                    "load_bundles_on_startup_hot_loaded",
-                    bundle_id=bundle_id,
-                    bundle_version=bundle_version,
-                    loaded_from=loaded_from,
-                )
-                loaded_count += 1
-            except Exception as e:
-                logger.error(
-                    "load_bundles_on_startup_hot_load_failed",
-                    bundle_id=bundle_id,
-                    bundle_version=bundle_version,
-                    error=str(e),
-                    exc_info=True,
-                )
-            continue
-
-        # Artifact-backed load
-        try:
-            artifact_bytes = _fetch_artifact(redis_client, bundle_id, bundle_version)
-            if not artifact_bytes:
-                logger.warning("load_bundles_on_startup_artifact_missing", bundle_id=bundle_id, bundle_version=bundle_version)
-                continue
-            if bundle_dir.exists():
-                _remove_tree_if_present(bundle_dir)
-            _unpack_artifact(artifact_bytes, bundle_dir)
-            loaded = _load_bundle(bundle_id, bundle_dir, targeting_dump, bundle_version)
-            _prune_stale_bundle_registrations(bundle_id, loaded)
-            # Write version marker
-            version_marker.write_text(bundle_version)
-            _refresh_search_index(bundle_id=bundle_id, loaded=loaded)
-            logger.info("load_bundles_on_startup_loaded", bundle_id=bundle_id, bundle_version=bundle_version)
-            loaded_count += 1
-        except Exception as e:
-            logger.error(
-                "load_bundles_on_startup_load_failed",
-                bundle_id=bundle_id,
-                bundle_version=bundle_version,
-                error=str(e),
-                exc_info=True,
-            )
-
-    return loaded_count

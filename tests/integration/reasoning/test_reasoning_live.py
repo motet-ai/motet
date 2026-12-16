@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-22
+Last Modified: 2026-10-11
 
 Description:
     In-process MotetStack.chat checks that need a real LLM (arithmetic,
@@ -30,7 +30,9 @@ import os
 
 import pytest
 
-from motet.core import Config, Message, MotetStack
+from motet.core.config import Config
+from motet.core.stack import MotetStack
+from motet.core.types import Message
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_external]
 

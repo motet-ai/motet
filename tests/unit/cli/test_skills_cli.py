@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-08
 
 Description:
-Unit tests for `motet-cli skills` operator commands.
+Unit tests for `motet skills` operator commands.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any, Dict
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.skills import skills_group
+from motet_sdk.cli.skills import skills_group
 
 
 class _Resp:

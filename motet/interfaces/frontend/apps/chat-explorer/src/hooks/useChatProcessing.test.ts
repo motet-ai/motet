@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-11-02
  *
  * Description:
  *     Unit tests for when an agent appears on the right-rail reasoning
@@ -13,7 +13,15 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { includeReasoningPanel, sliceHasThinking, sliceIsThinkingActive } from "./reasoningPanelInclude";
+import { awaitingReply, includeReasoningPanel, sliceHasThinking, sliceIsThinkingActive } from "./reasoningPanelInclude";
+
+test("awaitingReply: a sent message with no reply yet is a turn starting", () => {
+  assert.equal(awaitingReply(["user", "assistant", "user"]), true);
+  assert.equal(awaitingReply(["user"]), true);
+  assert.equal(awaitingReply(["user", "assistant"]), false);
+  assert.equal(awaitingReply(["user", "assistant", "user", "assistant"]), false);
+  assert.equal(awaitingReply([]), false);
+});
 
 test("sliceHasThinking: first thinking frame with no text yet", () => {
   assert.equal(sliceHasThinking({ thinkingComplete: false }), true);
@@ -41,6 +49,17 @@ test("includeReasoningPanel: still list when only cost or steps exist", () => {
     includeReasoningPanel(
       "core.default",
       { toolSummaries: [{ tool_name: "web_search", status: "completed" }] },
+      [],
+    ),
+    true,
+  );
+});
+
+test("includeReasoningPanel: list an agent whose only step so far is a model call", () => {
+  assert.equal(
+    includeReasoningPanel(
+      "core.default",
+      { activities: [{ activityId: "m1", label: "Calling the model", status: "running", step: 1 }] },
       [],
     ),
     true,

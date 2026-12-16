@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-12-09
 
 Description:
     Distributed model inference command system for the Motet distributed framework.
@@ -17,10 +17,26 @@ Description:
     forwarded on inference and stream results so ``core.web_search`` can keep
     the native LLM path.
 
+    Provider-run tools: a request made for a tenant carries the provider's
+    own tools only where its organization allows them
+    (``motet.core.oversight.provider_tools``, denied by default) and its
+    tool policy allows them by name; the calls the provider ran are then
+    handed to the organization's oversight after the response (recorded,
+    checked flag only). Denied, the agent searches with ``core.web_search``,
+    which runs through ``core.tool_execution`` and asks for the provider's
+    search itself by naming the unified schema in its own request. A
+    tenantless request keeps the provider's search when the policy enables it.
+
     Request context:
     - Multimodal rendering requires request-scoped identity/isolation context to safely fetch artifacts.
-    - This is carried via `request_context` (tenant/principal/motet, budgets), kept separate from
+    - This is carried via `request_context` (tenant/principal/project, budgets), kept separate from
     `model_settings` (temperature/max_tokens/etc.).
+
+    Image generation:
+    - ``image_generation`` draws from a prompt, or edits the images named in
+    ``input_image_artifact_ids`` (the adapter reads them as the requesting person);
+    each stored image's metadata names its sources and the result lists them as
+    ``edited_from``.
 
     Output limits:
     - When request/profile omit max_tokens, effective settings fill from
@@ -34,6 +50,7 @@ Dependencies:
       httpx.AsyncClient on a command portal
     - Distributed command system
     - Model inference and streaming
+    - motet.core.audit.events: ``note_model`` puts the resolved model on the call's audit row
 
 Usage:
     from motet.core.commands.builtin.model import model_inference, model_stream
@@ -46,18 +63,18 @@ Usage:
         data=ModelInferenceData(
             messages=[Message(role="user", content="Hello")],
             model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.7},
-            request_context=RequestContext(tenant_id="default", principal_id="user-123"),
+            request_context=RequestContext(tenant_id="acme", principal_id="user-123"),
         ),
     )
     
-    # Model inference with native function calling (ADR-0045)
+    # Model inference with native function calling
     result = motet.do(
         model_inference,
         data=ModelInferenceData(
             messages=[Message(role="user", content="What's the weather?")],
             model_settings={"provider": "openai", "model_name": "gpt-4o"},
             tools=[{"type": "function", "function": {...}}],
-            request_context=RequestContext(tenant_id="default", principal_id="user-123"),
+            request_context=RequestContext(tenant_id="acme", principal_id="user-123"),
         ),
     )
     
@@ -68,44 +85,90 @@ Usage:
             messages=[Message(role="user", content="Hello")],
             stream_key="task:task-123:response",
             model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.2},
-            request_context=RequestContext(tenant_id="default", principal_id="user-123"),
+            request_context=RequestContext(tenant_id="acme", principal_id="user-123"),
         ),
     )
 
 Notes:
+    - ``core.model_stream`` and ``core.model_inference`` are labelled
+      ``MODEL_CALL_ACTIVITY`` ("Calling the model"): a client's activity view
+      shows a row while each call runs. While the model writes a tool call,
+      the first named argument fragment of each call updates that row with
+      the tool's canonical name (``Preparing core.code_shell``).
     - Supports multiple model providers (OpenAI, Anthropic, etc.)
     - Includes model inference, streaming, and embedding operations
     - Provides high-concurrency worker optimization for model operations
     - Supports model settings management and provider configuration
     - Includes comprehensive error handling and retry logic
-    - Integrates with distributed worker routing and capability management
+    - Integrates with distributed worker routing by component
     - Supports both synchronous and streaming model operations
     - Native function calling support for tool discovery
+    - Outbound, tool names become wire form (``core__tools_search``) both as
+      names and where tool or parameter descriptions or an authored system
+      prompt (``AUTHORED_PROMPT_KEY``) mention a known tool; quoted names stay
+      as written (argument values), and other message text is data
     - Citations from any adapter are included on inference and stream results
+    - Every provider key comes from ``motet.core.models.provider_keys``
+      (principal → tenant → platform); a 401 or 403 on a tenant's own key
+      fails the call with ``ProviderKeyRejected`` and is never retried on
+      the platform's key
+    - A provider's refusal fails the command with ``ProviderError``
+      (``motet.core.models.adapters.provider_errors``): plain fields only
+      (code such as ``provider_billing`` / ``provider_rate_limited``,
+      status, the provider's message, request id, ``retryable``), logged as
+      ``model_provider_error``. The SDK exception, which holds its HTTP
+      request and response, never reaches the error envelope
+    - ``model_stream`` checks its task's cancel scopes at most every 0.5 s
+      while tokens arrive; on a cancel it closes the provider stream and
+      returns ``finish_reason="cancelled"`` with what was streamed so far
+      and, since the provider's usage event never arrives, an estimated
+      usage (about four characters per token, ``usage_estimated=True``) so
+      the spend record does not read zero for tokens the provider billed
+    - ``model_inference``, ``model_stream`` and ``image_generation`` note the
+      provider and model they resolved (``motet.core.audit.events.note_model``)
+      as soon as it is known and again once the adapter is chosen, so the
+      call's audit row names them even when the provider refuses it
+    - ``model_stream`` returns ``thinking_ms``: the time from the request to
+      the end of thinking (the first thinking-complete event, or the first
+      text or tool call after thinking), display only and None when the call
+      did not think. The thinking frame that ends thinking carries the same
+      ``thinking_ms``
+    - Once a model call resolves its model, its activity row carries it
+      (``model``, ``note_activity_model``), and ``model_stream`` returns that
+      row as ``model_call`` (step, label, status, duration, model) so the
+      turn can store the steps a client saw
 """
 
 
-import os
 import time
 import json
 import base64
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Type, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import structlog
 
 from motet import motet
-from motet.core.commands.distributed import DistributedCommand, DistributedCommandContext
 
-from motet.core.commands.capabilities import WorkerCapability
+from motet.core.audit.events import note_model
 from motet.core.commands.decorator import get_motet_context
-from motet.core.commands.command_data_classes import ModelInferenceData, ModelStreamData, EmbeddingData, ImageGenerationData
+from motet.core.commands.command_data_classes import (
+    EmbeddingData,
+    ImageGenerationData,
+    ModelInferenceData,
+    ModelListData,
+    ModelStreamData,
+    ProviderKeyCheckData,
+)
 from motet.core.types import Message, RequestContext, tool_schema_name
-from motet.core.workers.observers import EventPriority
-from motet.core.models.adapters.provider_builtin_tools import tool_canonical_to_wire
+from motet.core.models.adapters.provider_builtin_tools import (
+    tool_canonical_to_wire,
+    tool_names_in_text_to_wire,
+)
 from motet.core.tools.portal_http import portal_request
 
 if TYPE_CHECKING:
+    from motet.core.models.provider_keys import ResolvedProviderKey
     from motet.core.types import CanonicalToolSchema, StopReason
 
 
@@ -122,10 +185,88 @@ class StreamEventResult:
     # ADR-0064 R10: Opaque provider reasoning blocks from the final ThinkingEvent
     # (e.g. OpenAI encrypted reasoning items) for stateless multi-turn replay.
     reasoning_blocks: Optional[List[Dict[str, Any]]] = None
+    # Tools the provider ran itself, reported as tool-use events (raw item as arguments).
+    provider_tool_uses: Optional[List[Dict[str, Any]]] = None
+    # Tool calls whose first named argument fragment updated the model call's activity row.
+    activity_tool_calls: set = field(default_factory=set)
+    # Monotonic times for thinking_ms: when the request went out, the last
+    # thinking event, and when thinking ended (its complete event, or the
+    # first text or tool call after it).
+    call_started_at: Optional[float] = None
+    thinking_last_at: Optional[float] = None
+    thinking_ended_at: Optional[float] = None
+
+    @property
+    def thinking_ms(self) -> Optional[int]:
+        """How long this call thought, from the request to the end of thinking, or None.
+
+        A model thinks before its first thinking text arrives (a summarized
+        trace comes in one burst at the end), so the time runs from the
+        request, not from the first thinking event.
+        """
+        end = self.thinking_ended_at or self.thinking_last_at
+        if end is None:
+            return None
+        start = self.call_started_at if self.call_started_at is not None else end
+        return max(0, round((end - start) * 1000))
 
 
 
 logger = structlog.get_logger(__name__)
+
+#: The model commands' row in a client's activity view (``activity`` frames).
+MODEL_CALL_ACTIVITY = "Calling the model"
+
+
+def _model_call_row(motet: Any, model_name: Any, started: float) -> Dict[str, Any]:
+    """A finished model call's activity row (step, label, status, time, model) for the turn's stored steps."""
+    from motet.core.commands.activity import loop_round
+
+    row: Dict[str, Any] = {
+        "label": MODEL_CALL_ACTIVITY,
+        "status": "done",
+        "duration_ms": round((time.monotonic() - started) * 1000),
+    }
+    step = loop_round(motet)
+    if step is not None:
+        row["step"] = step
+    if model_name:
+        row["model"] = str(model_name)
+    return row
+
+
+def _note_model_call(motet: Any, model_name: Any, stream_key: Optional[str]) -> None:
+    """Put the model this call resolved on its activity row."""
+    from motet.core.commands.activity import note_activity_model
+
+    note_activity_model(motet, MODEL_CALL_ACTIVITY, model_name, stream_key=stream_key)
+
+
+def _raise_if_provider_error(
+    exc: BaseException,
+    *,
+    provider: Any,
+    model_name: Any,
+    provider_key: Optional["ResolvedProviderKey"],
+    operation: str,
+) -> None:
+    """Raise a failed provider call as plain data: ``ProviderKeyRejected`` or ``ProviderError``.
+
+    A provider SDK's exception holds its HTTP request and response; it
+    never reaches the command's error envelope. Returns only when ``exc``
+    is not a provider's error (the caller re-raises it).
+    """
+    from motet.core.models.adapters.provider_errors import provider_error_from
+    from motet.core.models.provider_keys import raise_if_key_rejected
+
+    raise_if_key_rejected(exc, provider_key)
+    mapped = provider_error_from(exc, str(provider or ""))
+    if mapped is None:
+        return
+    logger.warning("model_provider_error", operation=operation, model=str(model_name or ""), **mapped.details())
+    if mapped is exc:
+        return
+    raise mapped from exc
 
 
 # ================================================================================================
@@ -222,7 +363,7 @@ def _citations_payload(llm_resp: Any) -> Optional[List[Dict[str, Any]]]:
 
 
 def _stop_reason_to_finish_reason(stop_reason: "StopReason") -> str:
-    """Map canonical StopReason to legacy OpenAI-ish finish_reason strings for compatibility."""
+    """Map canonical StopReason to the OpenAI-style ``finish_reason`` string in model results."""
 
     from motet.core.types import StopReason as CanonicalStopReason
 
@@ -280,7 +421,7 @@ def _build_request_context_for_multimodal(
             return request_context
     except Exception as e:
         # Vision check is optional; fail-safe without multimodal
-        logger.debug("vision_capability_check_failed", error=str(e))
+        logger.warning("vision_capability_check_failed", error=str(e), error_type=type(e).__name__)
         return request_context
 
     # Build update dict with identity, tracing, isolation, and multimodal budgets
@@ -291,8 +432,8 @@ def _build_request_context_for_multimodal(
         updates["tenant_id"] = getattr(motet, "tenant_id", None)
     if not (request_context and request_context.principal_id):
         updates["principal_id"] = getattr(motet, "principal_id", None)
-    if not (request_context and request_context.motet_id):
-        updates["motet_id"] = getattr(motet, "motet_id", None)
+    if not (request_context and request_context.project_id):
+        updates["project_id"] = getattr(motet, "project_id", None)
     if not (request_context and request_context.conversation_id):
         updates["conversation_id"] = getattr(motet, "conversation_id", None)
 
@@ -315,7 +456,7 @@ def _build_request_context_for_multimodal(
                 updates["worker_security_level"] = getattr(dctx, "worker_security_level", "standard")
     except Exception as e:
         # Best-effort distributed-context enrichment; skip if motet/dctx raises
-        logger.debug("distributed_context_enrichment_failed", error=str(e))
+        logger.warning("distributed_context_enrichment_failed", error=str(e), error_type=type(e).__name__)
 
     # Multimodal enable + budgets
     updates["enable_multimodal"] = True
@@ -359,8 +500,8 @@ def _ensure_request_context_identity(
         updates["tenant_id"] = getattr(motet, "tenant_id", None)
     if not (request_context and request_context.principal_id):
         updates["principal_id"] = getattr(motet, "principal_id", None)
-    if not (request_context and request_context.motet_id):
-        updates["motet_id"] = getattr(motet, "motet_id", None)
+    if not (request_context and request_context.project_id):
+        updates["project_id"] = getattr(motet, "project_id", None)
     if not (request_context and request_context.conversation_id):
         updates["conversation_id"] = getattr(motet, "conversation_id", None)
 
@@ -381,7 +522,7 @@ def _ensure_request_context_identity(
                 updates["worker_security_level"] = getattr(dctx, "worker_security_level", "standard")
     except Exception as e:
         # Best-effort distributed-context enrichment; skip if motet/dctx raises
-        logger.debug("distributed_context_identity_enrichment_failed", error=str(e))
+        logger.warning("distributed_context_identity_enrichment_failed", error=str(e), error_type=type(e).__name__)
 
     # Nothing to do
     if not any(v is not None for v in updates.values()):
@@ -431,7 +572,7 @@ def _apply_model_profile_name(
             is_scheduled = bool(getattr(dctx, "schedule_type", None) or getattr(dctx, "schedule_name", None))
     except Exception as e:
         # Best-effort; treat as not scheduled if dctx access fails
-        logger.debug("schedule_detection_failed", error=str(e))
+        logger.warning("schedule_detection_failed", error=str(e), error_type=type(e).__name__)
         is_scheduled = False
 
     if is_scheduled:
@@ -444,112 +585,61 @@ def _apply_model_profile_name(
     return request_context
 
 
-def _get_provider_credentials(
-    *,
-    motet: Any,
-    provider: Optional[str],
-) -> Optional[Dict[str, str]]:
-    """
-    Resolve provider credentials (vault -> config fallback).
+def _resolve_provider_key(*, motet: Any, provider: Optional[str]) -> Optional["ResolvedProviderKey"]:
+    """The key this command's call to ``provider`` uses (principal → tenant → platform); None for local providers.
 
-    Notes:
-        - Avoid logging secrets.
-        - Best-effort: returns None if not found.
+    Raises ``ProviderKeyRefused`` when there is none the call may use. The
+    value is never logged.
     """
-    if not provider or provider == "local":
+    from motet.core.models.provider_keys import provider_requires_api_key, resolve_provider_key
+
+    if not provider or not provider_requires_api_key(provider):
         return None
+    from motet.core.commands.context.core import runtime_vault_client
+    from motet.core.commands.utils import require_context_identity
 
-    # Vault first
-    vault_client = getattr(motet, "vault", None)
-    if vault_client:
-        try:
-            dctx = getattr(getattr(motet, "_command", None), "distributed_context", None)
-            api_key = vault_client.get_api_key(provider, dctx)
-            if api_key:
-                logger.debug("model_provider_api_key_from_vault", provider=provider)
-                return {f"{provider}_api_key": api_key}
-            logger.debug("model_provider_api_key_missing_in_vault", provider=provider)
-        except Exception as e:
-            logger.warning(
-                "model_provider_api_key_vault_lookup_failed",
-                provider=provider,
-                error=str(e),
-                error_type=type(e).__name__,
-                exc_info=True,
-            )
+    # The command's own tenant and principal, as motet.vault binds them.
+    require_context_identity(motet, operation="model provider credentials")
+    key = resolve_provider_key(
+        tenant_id=getattr(motet, "tenant_id", None),
+        principal_id=getattr(motet, "principal_id", None),
+        project_id=getattr(motet, "project_id", None),
+        provider=provider,
+        vault_client=runtime_vault_client(motet),
+    )
+    if key.key_source.value != "platform":
+        # Its SDK clients go when the tenant's key row changes.
+        from motet.core.models.adapters.async_sdk import note_key_owner
 
-    # Config fallback
-    try:
-        from motet.core.config import Config
-
-        cfg = Config()
-        api_key_attr = f"{provider}_api_key"
-        api_key = getattr(cfg, api_key_attr, None)
-        if api_key:
-            logger.debug("model_provider_api_key_from_config", provider=provider)
-            return {f"{provider}_api_key": api_key}
-    except Exception as e:
-        logger.warning(
-            "model_provider_api_key_config_lookup_failed",
-            provider=provider,
-            error=str(e),
-            error_type=type(e).__name__,
-            exc_info=True,
-        )
-
-    return None
+        note_key_owner(key.api_key, f"{getattr(motet, 'tenant_id', '')}:{provider}")
+    return key
 
 
 def _normalize_adapter_credentials(
     provider: str,
-    credentials: Optional[Dict[str, str]],
+    key: Optional["ResolvedProviderKey"],
     spec: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Normalize credentials for adapter consumption.
-    
-    Adapters expect both 'api_key' and '{provider}_api_key' keys for compatibility.
-    This helper ensures credentials are in the expected format.
-    When spec.base_url is set (e.g. for OpenAI-compatible providers), it is merged in
-    so the same model can be served by different hosts via different specs.
-    
+    Credentials for adapter consumption.
+
+    The key is carried under both 'api_key' and '{provider}_api_key'; adapters read either.
+    The endpoint is the tenant key's ``base_url`` when it sets one, else the
+    ModelSpec's (the same model served by different hosts via different
+    specs), else the provider's environment default.
+
     Args:
         provider: The provider name (openai, anthropic, moonshot, etc.)
-        credentials: Raw credentials dict from _get_provider_credentials
-        spec: Optional ModelSpec; if present and spec.base_url is set, it is used (env override for moonshot only)
-        
+        key: The resolved provider key, or None for a provider that needs none
+        spec: Optional ModelSpec
+
     Returns:
-        Normalized credentials dict with both generic and provider-specific keys
+        Credentials dict with both generic and provider-specific key names
     """
-    if not credentials:
-        out = {}
-    else:
-        provider_key = f"{provider}_api_key"
-        api_key = credentials.get(provider_key) or credentials.get("api_key")
-        if not api_key:
-            out = dict(credentials)
-        else:
-            out = {
-                "api_key": api_key,
-                provider_key: api_key,
-                **credentials,
-            }
-    # base_url: prefer ModelSpec (same model, different host via different spec/alias)
-    base_url = None
-    if spec is not None and getattr(spec, "base_url", None):
+    out: Dict[str, Any] = key.adapter_credentials() if key is not None else {}
+    base_url = out.get("base_url")
+    if base_url is None and spec is not None and getattr(spec, "base_url", None):
         base_url = spec.base_url
-    if base_url is None and provider == "moonshot":
-        import os
-        base_url = os.getenv("MOONSHOT_API_BASE", "https://api.moonshot.ai/v1")
-    if base_url is None and provider == "xai":
-        import os
-        base_url = os.getenv("XAI_API_BASE", "https://api.x.ai/v1")
-    if base_url is None and provider == "deepseek":
-        import os
-        base_url = os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com")
-    if base_url is None and provider == "meta":
-        import os
-        base_url = os.getenv("META_API_BASE", "https://api.meta.ai/v1")
     if base_url:
         out["base_url"] = base_url
     return out
@@ -820,6 +910,36 @@ def _resolve_builtin_tools_policy(
     return [], builtin_tool_names, tools_configured
 
 
+def _oversight_scope(motet: Any, request_context: Any) -> Dict[str, Optional[str]]:
+    """The tenant, project and agent the organization's provider-tool setting is read for."""
+    from motet.core.oversight.tool_policy import policy_agent_id
+
+    return {
+        "tenant_id": getattr(request_context, "tenant_id", None) or getattr(motet, "tenant_id", None),
+        "project_id": getattr(request_context, "project_id", None) or getattr(motet, "project_id", None),
+        "agent_id": policy_agent_id(motet) if motet is not None else None,
+    }
+
+
+def _observe_provider_tools(motet: Any, provider: str, attached: bool, tool_calls: Optional[List[Dict[str, Any]]],
+                            tool_uses: Optional[List[Dict[str, Any]]],
+                            citations: Optional[List[Dict[str, Any]]]) -> None:
+    """Hand the calls the provider ran (on tools Motet attached) to the organization's oversight; never raises.
+
+    A call's policy name is ``<provider>.<tool>`` (``anthropic.web_search``), the name rules use.
+    """
+    if not attached or not getattr(motet, "tenant_id", None):
+        return
+    from motet.core.oversight.provider_tools import observe_provider_tools, provider_calls_from
+
+    calls = provider_calls_from(tool_calls or [], tool_uses or [])
+    for call in calls:
+        if "." not in call["tool_name"]:
+            call["tool_name"] = f"{provider}.{call['tool_name']}"
+    if calls:
+        observe_provider_tools(motet, calls, citations)
+
+
 def _apply_builtin_tools(
     *,
     provider: str,
@@ -832,6 +952,9 @@ def _apply_builtin_tools(
     spec: Any,
     request_enable_tools: Optional[bool] = None,
     request_tools_explicitly_empty: bool = False,
+    tenant_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
 ) -> tuple[List[Any], bool, List[str], bool]:
     # `tools=[]` (as opposed to tools=None) is a caller's explicit "no tools"
     # declaration — e.g. the adaptive no-tools fast path. Merging provider
@@ -853,7 +976,18 @@ def _apply_builtin_tools(
     tools_enabled = False
     tools: List[str] = []
     merged_tools = list(canonical_tools or [])
-    
+    if tenant_id and builtin_tool_names:
+        # The organization decides whether a request may carry the provider's own tools (denied by default:
+        # its agents then use Motet's tools, which run through every gate); allowed ones still pass the tool
+        # policy by name.
+        from motet.core.oversight.provider_tools import allowed_provider_tools
+
+        allowed = allowed_provider_tools(tenant_id, project_id, agent_id, builtin_tool_names)
+        if len(allowed) < len(builtin_tool_names):
+            logger.debug("provider_builtin_tools_withheld", provider=provider, model=model_name, tenant_id=tenant_id,
+                         withheld=sorted(set(builtin_tool_names) - set(allowed)))
+        builtin_tool_names = allowed
+
     # Unified web_search (ADR-0064): one canonical "web_search" when any provider has built-in web search
     has_web_search_builtin = any(str(name).endswith(".web_search") for name in builtin_tool_names)
     if has_web_search_builtin:
@@ -880,8 +1014,21 @@ def _apply_builtin_tools(
     return merged_tools, tools_enabled, tools, tools_configured
 
 
+def _apply_wire_names_to_request(
+    tools: Optional[List["CanonicalToolSchema"]],
+    messages: Optional[List["Message"]],
+) -> Tuple[Optional[List["CanonicalToolSchema"]], Optional[List["Message"]]]:
+    """Tools and messages as the provider receives them: every tool name in wire form."""
+    is_tool = _known_tool_name_predicate(tools or [])
+    return (
+        _apply_wire_names(tools, is_tool),
+        _apply_wire_names_to_messages(messages, is_tool),
+    )
+
+
 def _apply_wire_names(
     tools: Optional[List["CanonicalToolSchema"]],
+    is_tool: Optional[Callable[[str], bool]] = None,
 ) -> Optional[List["CanonicalToolSchema"]]:
     """
     Apply wire-format name transformation to all namespaced tool names before they are sent to any
@@ -889,30 +1036,105 @@ def _apply_wire_names(
 
     Any canonical dotted name (mcp.server.tool, core.tool_name, bundle_id.tool_name) is converted
     to the double-underscore wire format so all provider adapters receive provider-safe names and
-    need no naming logic of their own.
+    need no naming logic of their own. Tool names written in the tool and parameter
+    descriptions are converted the same way, so the model reads the name its tool list shows;
+    authors write canonical names everywhere.
     """
     if not tools:
         return tools
+    if is_tool is None:
+        is_tool = _known_tool_name_predicate(tools)
     return [
-        t.model_copy(update={"name": tool_canonical_to_wire(t.name)}) if "." in t.name else t
+        t.model_copy(
+            update={
+                "name": tool_canonical_to_wire(t.name) if "." in t.name else t.name,
+                "description": tool_names_in_text_to_wire(t.description, is_tool),
+                "json_schema": _schema_descriptions_to_wire(t.json_schema, is_tool),
+            }
+        )
         for t in tools
     ]
 
 
+def _authored_prompt_to_wire(msg: "Message", is_tool: Callable[[str], bool]) -> "Message":
+    """Copy of an authored system prompt with known tool names in wire form."""
+    from motet.core.types import TextPart
+
+    update: Dict[str, Any] = {"content": tool_names_in_text_to_wire(msg.content, is_tool)}
+    if msg.content_parts:
+        update["content_parts"] = [
+            part.model_copy(update={"text": tool_names_in_text_to_wire(part.text, is_tool)})
+            if isinstance(part, TextPart)
+            else part
+            for part in msg.content_parts
+        ]
+    return msg.model_copy(update=update)
+
+
+def _known_tool_name_predicate(
+    tools: List["CanonicalToolSchema"],
+) -> Callable[[str], bool]:
+    """Whether a dotted name in description text is a tool: in this request, MCP, a workflow, or registered.
+
+    MCP names count without a registry entry: their proxies may exist only on
+    the worker that runs ``tool_execution``. A bundle workflow's tool name
+    (``workflow_<bundle>.<id>``) is not in the tool registry either.
+    """
+    from motet.core.tools.registry import registry
+
+    in_request = {t.name for t in tools}
+
+    def is_tool(name: str) -> bool:
+        return (
+            name in in_request
+            or (name.startswith("mcp.") and name.count(".") == 2)
+            or name.startswith("workflow_")
+            or registry.supports(name)
+        )
+
+    return is_tool
+
+
+def _schema_descriptions_to_wire(schema: Any, is_tool: Callable[[str], bool]) -> Any:
+    """Copy of a JSON schema with tool names in every ``description`` string in wire form."""
+    if isinstance(schema, dict):
+        return {
+            key: (
+                tool_names_in_text_to_wire(value, is_tool)
+                if key == "description" and isinstance(value, str)
+                else _schema_descriptions_to_wire(value, is_tool)
+            )
+            for key, value in schema.items()
+        }
+    if isinstance(schema, list):
+        return [_schema_descriptions_to_wire(value, is_tool) for value in schema]
+    return schema
+
+
 def _apply_wire_names_to_messages(
     messages: Optional[List["Message"]],
+    is_tool: Optional[Callable[[str], bool]] = None,
 ) -> Optional[List["Message"]]:
     """Apply wire-format names on assistant tool calls and tool-result names (ADR-0137).
 
     Gemini matches ``function_response.name`` to the declared function name, so
     ``role="tool"`` ``Message.name`` must be wired the same way as the call.
+    An authored system prompt (``AUTHORED_PROMPT_KEY`` in its metadata) gets
+    its known tool names converted like a tool description; every other
+    message's text is data and reaches the model as written.
     """
     from motet.core.models.adapters.tool_call_codec import tool_calls_from_message
+    from motet.core.types import AUTHORED_PROMPT_KEY
 
     if not messages:
         return messages
+    if is_tool is None:
+        is_tool = _known_tool_name_predicate([])
     result: List["Message"] = []
     for msg in messages:
+        if msg.role == "system" and (msg.metadata or {}).get(AUTHORED_PROMPT_KEY):
+            result.append(_authored_prompt_to_wire(msg, is_tool))
+            continue
         calls = tool_calls_from_message(msg)
         if msg.role == "assistant" and calls:
             wired = [
@@ -966,6 +1188,12 @@ def _handle_stream_event(
 
     # Reset reasoning_delta for this event (only ThinkingEvent sets it)
     state.reasoning_delta = ""
+    if (
+        state.thinking_last_at is not None
+        and state.thinking_ended_at is None
+        and isinstance(ev, (TextDeltaEvent, ToolCallDeltaEvent))
+    ):
+        state.thinking_ended_at = time.monotonic()
 
     if isinstance(ev, TextDeltaEvent):
         token = ev.text
@@ -991,6 +1219,14 @@ def _handle_stream_event(
             arguments_delta=ev.arguments_delta,
             stream_key=stream_key,
         )
+        if ev.tool_name and ev.call_id not in state.activity_tool_calls:
+            # The row a client shows says which tool the model is writing; later fragments add nothing.
+            # Adapters put the canonical name on a delta (``inbound_tool_call_request``).
+            from motet.core.commands.activity import write_activity
+
+            state.activity_tool_calls.add(ev.call_id)
+            write_activity(motet, label=MODEL_CALL_ACTIVITY, status="running", stream_key=stream_key,
+                           detail=f"Preparing {ev.tool_name}")
         return state
 
     if isinstance(ev, ToolCallCompleteEvent):
@@ -998,8 +1234,8 @@ def _handle_stream_event(
             state.tool_calls_canonical = []
         try:
             args_obj = json.loads(ev.arguments_json) if isinstance(ev.arguments_json, str) else None
-        except Exception as e:
-            # Malformed tool-call args; keep raw string, args_obj=None for compatibility
+        except (TypeError, ValueError) as e:
+            # Malformed tool-call args; keep the raw string, args_obj=None
             logger.debug("tool_call_arguments_json_parse_failed", error=str(e))
             args_obj = None
         tc_dict: Dict[str, Any] = {
@@ -1018,6 +1254,11 @@ def _handle_stream_event(
         return state
     
     if isinstance(ev, ToolUseEvent):
+        if ev.kind == "provider":
+            if state.provider_tool_uses is None:
+                state.provider_tool_uses = []
+            state.provider_tool_uses.append({"call_id": ev.tool_call_id, "tool_name": ev.tool_name,
+                                             "arguments": dict(ev.metadata or {})})
         motet.stream_event(
             "tool_use",
             kind=ev.kind,
@@ -1030,11 +1271,20 @@ def _handle_stream_event(
         return state
     
     if isinstance(ev, ThinkingEvent):
+        now = time.monotonic()
+        ends_thinking = bool(ev.is_complete) and state.thinking_last_at is not None and state.thinking_ended_at is None
+        if ends_thinking:
+            state.thinking_ended_at = now
+        elif state.thinking_ended_at is None:
+            state.thinking_last_at = now
+        # The frame that ends this call's thinking says how long it took.
+        timing = {"thinking_ms": state.thinking_ms} if ends_thinking else {}
         motet.stream_event(
             "thinking",
             text=ev.text,
             is_complete=ev.is_complete,
             stream_key=stream_key,
+            **timing,
         )
         # ADR-0064 R10: Return reasoning text for persistence (model_stream accumulates)
         state.reasoning_delta = ev.text if isinstance(ev.text, str) else ""
@@ -1052,10 +1302,16 @@ def _handle_stream_event(
             usage_data["total_tokens"] = ev.usage.total_tokens
             usage_data["cache_read_tokens"] = ev.usage.cache_read_tokens
             usage_data["cache_creation_tokens"] = ev.usage.cache_creation_tokens
+            usage_data["cache_creation_1h_tokens"] = ev.usage.cache_creation_1h_tokens
             usage_data["reasoning_tokens"] = ev.usage.reasoning_tokens
         return state
     
     if isinstance(ev, ErrorEvent):
+        from motet.core.models.adapters.provider_errors import ProviderError
+
+        coded = ProviderError.from_error_event(ev, provider=error_label.lower())
+        if coded is not None:
+            raise coded
         raise RuntimeError(f"{error_label} stream error ({ev.error_type}): {ev.message}")
     
     if isinstance(ev, StopEvent):
@@ -1084,6 +1340,7 @@ def _root_conversation_id_from_motet(motet: Any) -> Optional[str]:
 def _track_inference_cost(
     result: Dict[str, Any],
     motet,
+    key: Optional["ResolvedProviderKey"] = None,
 ) -> Dict[str, Any]:
     """
     Track cost for model inference result (ADR-0018).
@@ -1093,34 +1350,47 @@ def _track_inference_cost(
     Args:
         result: Inference result dict with usage data
         motet: MotetContext for tenant/task info
+        key: The provider key the call used: whose it was, and the tenant's
+            own price for the model when its key sets one
         
     Returns:
-        Result dict with cost_usd added
+        Result dict with cost_usd (None when unpriced) and key_source added
     """
+    key_source = key.key_source.value if key is not None else "platform"
+    result["key_source"] = key_source
     try:
         from motet.core.cost import track_model_result
         
         cost_usd = track_model_result(
             result,
-            tenant_id=motet.tenant_id or "default",
+            tenant_id=motet.tenant_id,
             task_id=motet.task_id,
             conversation_id=motet.conversation_id,
             command_id=motet.command_id,
             principal_id=getattr(motet, "principal_id", None) or None,
             root_conversation_id=_root_conversation_id_from_motet(motet),
+            key_source=key_source,
+            tenant_price=key.price_for(result.get("model_name")) if key is not None else None,
         )
         result["cost_usd"] = cost_usd
+        # The call's price joins this command's running spend, which its envelope carries to its caller.
+        add_spend = getattr(motet, "add_spend", None)
+        if callable(add_spend):
+            add_spend(cost_usd)
     except Exception as e:
-        # Cost tracking is non-critical - log and continue
-        logger.debug("model_inference_cost_tracking_failed", error=str(e))
+        # The inference succeeded; its cost was not recorded. The result still answers, the gap is logged loudly.
+        logger.warning("model_inference_cost_tracking_failed", task_id=motet.task_id, command_id=motet.command_id,
+                       tenant_id=motet.tenant_id, model_name=result.get("model_name"), error=str(e),
+                       error_type=type(e).__name__, exc_info=True)
     
     return result
 
 
 def _check_budget_before_inference(motet, provider: str, model_name: str) -> None:
     """
-    Check budget before model inference (ADR-0018).
-    
+    Check budget before model inference: the organization's limits and the
+    calling principal's own.
+
     Raises BudgetExceededError if budget limit is exceeded.
     Non-blocking for budget warnings (logs but continues).
     
@@ -1130,9 +1400,11 @@ def _check_budget_before_inference(motet, provider: str, model_name: str) -> Non
         model_name: Model name for cost estimation
     """
     try:
-        from motet.core.cost import check_budget_before_inference, BudgetExceededError
+        from motet.core.cost import check_budget_before_inference
         
-        tenant_id = motet.tenant_id or "default"
+        tenant_id = motet.tenant_id
+        if not tenant_id:
+            return
         
         # Check budget - raises BudgetExceededError if blocked
         check_budget_before_inference(
@@ -1140,6 +1412,7 @@ def _check_budget_before_inference(motet, provider: str, model_name: str) -> Non
             provider=provider,
             model=model_name,
             estimated_tokens=1000,  # Conservative estimate
+            principal_id=getattr(motet, "principal_id", None),
         )
     except ImportError:
         # Cost module not available
@@ -1155,7 +1428,6 @@ def _check_budget_before_inference(motet, provider: str, model_name: str) -> Non
 @motet.command(
     description="Generate text embeddings for one or more strings via the distributed embedding service.",
     timeout_seconds=30,
-    required_capabilities=[WorkerCapability.EMBEDDINGS]
 )
 def embedding_generation(data: EmbeddingData) -> Dict[str, Any]:
     """
@@ -1182,7 +1454,6 @@ def embedding_generation(data: EmbeddingData) -> Dict[str, Any]:
     if not embedding_service:
         raise ValueError("Embedding service not available in worker context")
     
-    # Generate embeddings synchronously (ADR-0033: gevent/eventlet compatible)
     embeddings = embedding_service.embed_batch(data.texts, model=data.model)
     
     return {
@@ -1193,9 +1464,26 @@ def embedding_generation(data: EmbeddingData) -> Dict[str, Any]:
 
 
 @motet.command(
+    description="List the configured models as descriptors (provider, name, capabilities, limits).",
+    timeout_seconds=30,
+)
+def model_list(data: ModelListData) -> Dict[str, Any]:
+    """The models the worker that runs this has configured, as descriptors.
+
+    A bundle worker holds its own bundle's models only; it asks a standard
+    worker, which holds every bundle's, through this command.
+    """
+    from motet.core.commands.context.descriptors import descriptors, model_descriptor
+    from motet.core.models.registry import model_registry
+
+    rows = descriptors(model_registry.list(provider=data.provider), model_descriptor)
+    return {"models": rows, "count": len(rows)}
+
+
+@motet.command(
     description="Run non-streaming LLM inference via the model registry (chat completion, structured output, embeddings-adjacent text generation).",
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.MODEL_INFERENCE]
+    activity=MODEL_CALL_ACTIVITY,
 )
 def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
     """
@@ -1230,7 +1518,7 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
         )
     """
     motet = get_motet_context()
-    start_time = time.time()
+    time.time()
     
     # Check if local inference is requested via provider="local" in model_settings (ADR-0042)
     model_settings = data.model_settings or {}
@@ -1238,12 +1526,13 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
     provider = model_settings.get("provider")
     model_name = model_settings.get("model_name")
 
-    # ADR-0064: Canonical-only execution. Always resolve provider/model_name via Config
-    # (removes legacy agent_default fallback path).
-    from motet.core.config import Config
-    cfg = Config()
+    # ADR-0064: Canonical-only execution. Always resolve provider/model_name via Config.
+    from motet.core.config import get_config
+    cfg = get_config()
     
     provider, model_name = _resolve_provider_and_model(cfg, provider, model_name)
+    note_model(provider, model_name)  # this call's audit row names the model it resolved
+    _note_model_call(motet, model_name, getattr(data, "stream_key", None))
 
     if not provider or not model_name:
         raise ValueError("model_inference requires model_settings.provider and model_settings.model_name")
@@ -1267,8 +1556,6 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
 
     logger.info("model_inference_model_selected", provider=provider, model=model_name)
 
-    credentials = _get_provider_credentials(motet=motet, provider=provider)
-
     # ADR-0064: Adapter routing (request -> model profile -> ModelSpec -> env)
     selection, effective_model_settings, route_override, spec = _select_adapter_and_effective_model_settings(
         provider=str(provider or ""),
@@ -1285,10 +1572,11 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
 
         adapter_name = selection.adapter_name
         adapter_provider = selection.provider or provider
+        note_model(adapter_provider, model_name)
 
-        # Normalize credentials for adapter consumption (spec.base_url merged in when set)
+        provider_key = _resolve_provider_key(motet=motet, provider=adapter_provider)
         normalized_credentials = _normalize_adapter_credentials(
-            adapter_provider, credentials, spec=spec
+            adapter_provider, provider_key, spec=spec
         )
 
         adapter = adapter_registry.build(
@@ -1313,10 +1601,12 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
             spec=spec,
             request_enable_tools=effective_model_settings.get("enable_tools"),
             request_tools_explicitly_empty=(data.tools is not None and len(data.tools) == 0),
+            **_oversight_scope(motet, request_context),
         )
-        canonical_tools = _apply_wire_names(canonical_tools)
-        wire_messages = _apply_wire_names_to_messages(data.messages)
-        # Use spec.name as provider model ID so alias registry keys (e.g. gpt-4o-mini-chat)
+        canonical_tools, wire_messages = _apply_wire_names_to_request(
+            canonical_tools, data.messages
+        )
+        # Use spec.name as provider model ID so alias registry keys (e.g. claude-sonnet-4.5)
         # still send the correct model ID to the API.
         provider_model_id = spec.name if spec else model_name
         llm_req = LLMRequest(
@@ -1332,7 +1622,12 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
         )
 
         inference_start = time.time()
-        llm_resp = adapter.complete(llm_req)
+        try:
+            llm_resp = adapter.complete(llm_req)
+        except Exception as exc:
+            _raise_if_provider_error(exc, provider=adapter_provider, model_name=model_name,
+                                     provider_key=provider_key, operation="model_inference")
+            raise
         inference_time = time.time() - inference_start
 
         tool_calls_canonical: List[Dict[str, Any]] = []
@@ -1342,6 +1637,9 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
                 tool_calls_canonical.append(tc)
 
         citations_out = _citations_payload(llm_resp)
+        raw_meta = llm_resp.raw_provider_metadata or {}
+        _observe_provider_tools(motet, str(adapter_provider), tools_enabled,
+                                tool_calls_canonical + list(raw_meta.get("server_tool_calls") or []), None, citations_out)
 
         finish_reason = _stop_reason_to_finish_reason(llm_resp.stop_reason)
         if tool_calls_canonical:
@@ -1352,7 +1650,6 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
             "inference_backend": "adapter",
             "adapter": f"{adapter_provider}:{adapter_name}",
             "adapter_selection_source": selection.source,
-            "api_mode": getattr(cfg, "openai_api_mode", None) if adapter_provider == "openai" else None,
             "provider": adapter_provider,
             "model_name": model_name,
             "tools_enabled": tools_enabled,
@@ -1378,12 +1675,13 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
             # ADR-0064 R9: Extended usage envelope
             "cache_read_tokens": (llm_resp.usage.cache_read_tokens if llm_resp.usage else None),
             "cache_creation_tokens": (llm_resp.usage.cache_creation_tokens if llm_resp.usage else None),
+            "cache_creation_1h_tokens": (llm_resp.usage.cache_creation_1h_tokens if llm_resp.usage else None),
             "reasoning_tokens": (llm_resp.usage.reasoning_tokens if llm_resp.usage else None),
             "raw": (llm_resp.raw_provider_metadata.get("raw") if llm_resp.raw_provider_metadata else None),
-        }, motet)
+        }, motet, provider_key)
 
     raise ValueError(
-        "No adapter available for provider/model; provider objects are no longer supported."
+        "No adapter available for provider/model."
     )
 
 
@@ -1411,13 +1709,18 @@ def _fetch_image_bytes(image: Any) -> tuple[bytes, str]:
 
 
 @motet.command(
-    description="Generate image(s) from a text prompt and store them as artifacts for later use in the conversation.",
+    description=(
+        "Generate image(s) from a text prompt, or redraw source images following the prompt, and store "
+        "them as artifacts for later use in the conversation."
+    ),
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.MODEL_INFERENCE]
 )
 def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
     """
-    Generate image(s) from a text prompt and store them as artifacts (ADR-0113).
+    Generate image(s) from a text prompt, or edit source images, and store them as artifacts (ADR-0113).
+
+    With ``input_image_artifact_ids`` the adapter edits those images (OpenAI ``images.edit``),
+    reading them as the requesting person; without, it generates from the prompt alone.
 
     This is the dedicated text-to-image path (Pattern B). It routes provider/model via the
     same ADR-0064 precedence as model_inference, capability-gates on image generation, calls
@@ -1435,24 +1738,25 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
             image_generation,
             data=ImageGenerationData(
                 prompt="a watercolor fox in a misty forest",
-                model_settings={"provider": "openai", "model_name": "gpt-image-1"},
+                model_settings={"provider": "openai", "model_name": "gpt-image-2.6-sunburst"},
                 size="1024x1024",
             ),
         )
     """
     motet = get_motet_context()
-    start_time = time.time()
+    time.time()
 
     model_settings = data.model_settings or {}
     request_context = data.request_context
     provider = model_settings.get("provider")
     model_name = model_settings.get("model_name")
 
-    from motet.core.config import Config
-    cfg = Config()
+    from motet.core.config import get_config
+    cfg = get_config()
 
     # ADR-0113: default to the configured image model (not the text chat model).
     provider, model_name = _resolve_image_provider_and_model(cfg, provider, model_name)
+    note_model(provider, model_name)  # this call's audit row names the model it resolved
     if not provider or not model_name:
         raise ValueError("image_generation requires model_settings.provider and model_settings.model_name")
 
@@ -1464,8 +1768,6 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
 
     request_context = _ensure_request_context_identity(motet=motet, request_context=request_context)
     request_context = _apply_model_profile_name(motet=motet, request_context=request_context, cfg=cfg)
-
-    credentials = _get_provider_credentials(motet=motet, provider=provider)
 
     selection, effective_model_settings, route_override, spec = _select_adapter_and_effective_model_settings(
         provider=str(provider or ""),
@@ -1485,7 +1787,9 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
     from motet.core.commands.command_data_classes import CreateArtifactData
 
     adapter_provider = selection.provider or provider
-    normalized_credentials = _normalize_adapter_credentials(adapter_provider, credentials, spec=spec)
+    note_model(adapter_provider, model_name)
+    provider_key = _resolve_provider_key(motet=motet, provider=adapter_provider)
+    normalized_credentials = _normalize_adapter_credentials(adapter_provider, provider_key, spec=spec)
     adapter = adapter_registry.build(adapter_provider, selection.adapter_name, credentials=normalized_credentials)
 
     # ADR-0113: capability gate. Fail fast rather than routing to a text-only model.
@@ -1510,7 +1814,8 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
         prompt=data.prompt,
         n=int(data.n or 1),
         size=data.size,
-        quality=data.quality,
+        quality=data.quality or get_config().image_default_quality or None,
+        complexity=data.complexity,
         background=data.background,
         input_images=input_images,
         model_settings={**(effective_model_settings or {}), "model_name": provider_model_id, "provider": adapter_provider},
@@ -1519,11 +1824,17 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
 
     logger.info(
         "image_generation_started",
-        **motet.log_fields(provider=adapter_provider, model=model_name, n=int(data.n or 1))
+        **motet.log_fields(provider=adapter_provider, model=model_name, n=int(data.n or 1),
+                           source_images=len(input_images or []))
     )
 
     gen_start = time.time()
-    img_resp = adapter.generate_images(img_req)
+    try:
+        img_resp = adapter.generate_images(img_req)
+    except Exception as exc:
+        _raise_if_provider_error(exc, provider=adapter_provider, model_name=model_name,
+                                 provider_key=provider_key, operation="image_generation")
+        raise
     inference_time = time.time() - gen_start
 
     artifact_ids: List[str] = []
@@ -1546,6 +1857,7 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
                     "model_name": model_name,
                     "prompt": data.prompt,
                     "revised_prompt": getattr(image, "revised_prompt", None),
+                    "source_artifact_ids": list(data.input_image_artifact_ids or []) or None,
                 },
             ),
         )
@@ -1580,19 +1892,104 @@ def image_generation(data: ImageGenerationData) -> Dict[str, Any]:
         "inference_backend": "adapter",
         "inference_time_seconds": inference_time,
         "image_count": len(artifact_ids),
+        "edited_from": list(data.input_image_artifact_ids or []),
         "artifact_ids": artifact_ids,
         "media": media,
         "prompt_tokens": (img_resp.usage.prompt_tokens if img_resp.usage else None),
         "completion_tokens": (img_resp.usage.output_tokens if img_resp.usage else None),
         "total_tokens": (img_resp.usage.total_tokens if img_resp.usage else None),
     }
-    return _track_inference_cost(result, motet)
+    return _track_inference_cost(result, motet, provider_key)
+
+
+_STREAM_CANCEL_PROBE_SECONDS = 0.5
+_CHARS_PER_TOKEN_ESTIMATE = 4
+# A media part (an image, audio, video or file) sent to the model, when the
+# stream was cut before the provider priced it: providers bill an image from
+# about 85 tokens (a small one at low detail) to about 1,600 (a full-size one),
+# so a flat figure near the top keeps a cancelled multimodal turn from
+# reading as text-only.
+_MEDIA_PART_TOKENS_ESTIMATE = 1000
+
+
+def _estimate_cancelled_usage(messages: Any, streamed_text: str, tools: Any = None) -> Dict[str, int]:
+    """
+    Estimate usage for a stream cut off before the provider reported usage.
+
+    Providers send usage at the end of a stream, so a cancelled stream has
+    none, yet the provider bills the prompt and every token generated before
+    the connection closed. Roughly four characters per token for the prompt
+    (message text, or the text parts of a multimodal message, plus the tool
+    schemas sent with it) and for the text streamed so far, and
+    ``_MEDIA_PART_TOKENS_ESTIMATE`` for each media part.
+    """
+    prompt_chars = 0
+    media_parts = 0
+    for message in messages or []:
+        parts = getattr(message, "content_parts", None)
+        if parts is None and isinstance(message, dict):
+            parts = message.get("content_parts")
+        if parts:
+            for part in parts:
+                kind = getattr(part, "type", None) or (part.get("type") if isinstance(part, dict) else None)
+                if kind == "media":
+                    media_parts += 1
+                else:
+                    text = getattr(part, "text", None) or (part.get("text") if isinstance(part, dict) else None)
+                    prompt_chars += len(str(text or ""))
+            continue
+        content = getattr(message, "content", None)
+        if content is None and isinstance(message, dict):
+            content = message.get("content")
+        prompt_chars += len(content) if isinstance(content, str) else len(str(content or ""))
+    for tool in tools or []:
+        dump = getattr(tool, "model_dump_json", None)
+        prompt_chars += len(dump()) if callable(dump) else len(str(tool))
+    prompt_tokens = max(1, prompt_chars // _CHARS_PER_TOKEN_ESTIMATE + media_parts * _MEDIA_PART_TOKENS_ESTIMATE)
+    output_tokens = len(streamed_text or "") // _CHARS_PER_TOKEN_ESTIMATE
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": output_tokens,
+        "total_tokens": prompt_tokens + output_tokens,
+    }
+
+
+def _stream_cancel_probe(motet: Any, interval: float = _STREAM_CANCEL_PROBE_SECONDS) -> Callable[[], bool]:
+    """
+    Return a cheap check for whether this command's task has been cancelled.
+
+    The check reads the command's inherited cancel scopes plus its task id at
+    most once per ``interval`` seconds, so a fast token stream costs one Redis
+    ``EXISTS`` per half second. Only a confirmed cancel stops the stream; an
+    unknown Redis state lets the stream continue.
+    """
+    from motet.core.distributed.task_control import append_cancel_scope, probe_scopes_cancelled
+
+    raw = getattr(motet, "cancel_scopes", None)
+    scopes = append_cancel_scope(
+        list(raw) if isinstance(raw, (list, tuple)) else None,
+        str(getattr(motet, "task_id", None) or "").strip() or None,
+    )
+    tenant_id = getattr(motet, "tenant_id", None)
+    last_check = time.monotonic()
+
+    def cancelled() -> bool:
+        nonlocal last_check
+        if not scopes:
+            return False
+        now = time.monotonic()
+        if now - last_check < interval:
+            return False
+        last_check = now
+        return probe_scopes_cancelled(scopes, tenant_id=tenant_id) == "cancelled"
+
+    return cancelled
 
 
 @motet.command(
     description="Run streaming LLM inference with real-time token events on the task stream for interactive replies.",
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.MODEL_INFERENCE]
+    activity=MODEL_CALL_ACTIVITY,
 )
 def model_stream(data: ModelStreamData) -> Dict[str, Any]:
     """
@@ -1624,26 +2021,27 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
         )
     """
     motet = get_motet_context()
-    start_time = time.time()
-    
+    body_started = time.monotonic()
+
     model_settings = data.model_settings or {}
     request_context = data.request_context
     provider = model_settings.get("provider")
     model_name = model_settings.get("model_name")
 
-    # ADR-0064: Canonical-only execution. Always resolve provider/model_name via Config
-    # (removes legacy agent_default fallback path).
-    from motet.core.config import Config
-    cfg = Config()
+    # ADR-0064: Canonical-only execution. Always resolve provider/model_name via Config.
+    from motet.core.config import get_config
+    cfg = get_config()
 
     provider, model_name = _resolve_provider_and_model(cfg, provider, model_name)
+    note_model(provider, model_name)  # this call's audit row names the model it resolved
+    _note_model_call(motet, model_name, data.stream_key)
 
     # ADR-0018: Check budget before inference (raises BudgetExceededError if blocked)
     if provider and model_name:
         _check_budget_before_inference(motet, provider, model_name)
 
-    credentials = _get_provider_credentials(motet=motet, provider=provider)
-    
+    provider_key: Optional["ResolvedProviderKey"] = None
+
     # Get Redis connection for streaming
     from motet.core.distributed.redis_manager import get_sync_redis_client
     redis_client = get_sync_redis_client()
@@ -1656,13 +2054,11 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
         _requested_stream_key = data.get("stream_key")
     response_stream_key = (_requested_stream_key and str(_requested_stream_key).strip()) or stream_key
 
-    tokens_streamed = 0
     # Stream state (uses dataclass for cleaner event handling)
     stream_state = StreamEventResult()
     inference_backend = "model_registry"
     adapter_used: Optional[str] = None
     adapter_selection_source: Optional[str] = None
-    api_mode: Optional[str] = None
     tools_enabled: bool = False
     tools: List[str] = []
     tools_configured: bool = False
@@ -1680,10 +2076,13 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
         "total_tokens": None,
         "cache_read_tokens": None,
         "cache_creation_tokens": None,
+        "cache_creation_1h_tokens": None,
         "reasoning_tokens": None,
     }
     # ADR-0064 R10: Accumulate reasoning from ThinkingEvent (used in adapter stream path)
     reasoning_content_parts: List[str] = []
+    # True when a cancelled stream's usage had to be estimated (no usage event).
+    usage_estimated = False
     
     try:
         # NOTE: Do NOT clear the stream key - unified task-level streaming (ADR-0050)
@@ -1725,11 +2124,12 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
                 used_adapter = True
                 inference_backend = "adapter"
                 adapter_provider = selection.provider or provider
+                note_model(adapter_provider, model_name)
                 adapter_used = f"{adapter_provider}:{selection.adapter_name}"
                 
-                # Normalize credentials for adapter consumption (spec.base_url merged in when set)
+                provider_key = _resolve_provider_key(motet=motet, provider=adapter_provider)
                 normalized_credentials = _normalize_adapter_credentials(
-                    adapter_provider, credentials, spec=spec
+                    adapter_provider, provider_key, spec=spec
                 )
                 
                 adapter = adapter_registry.build(
@@ -1754,10 +2154,12 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
                     spec=spec,
                     request_enable_tools=effective_model_settings.get("enable_tools"),
                     request_tools_explicitly_empty=(data.tools is not None and len(data.tools) == 0),
+                    **_oversight_scope(motet, request_context),
                 )
-                canonical_tools = _apply_wire_names(canonical_tools)
-                wire_messages = _apply_wire_names_to_messages(data.messages)
-                # Use spec.name as provider model ID so alias registry keys (e.g. gpt-4o-mini-chat)
+                canonical_tools, wire_messages = _apply_wire_names_to_request(
+                    canonical_tools, data.messages
+                )
+                # Use spec.name as provider model ID so alias registry keys (e.g. claude-sonnet-4.5)
                 # still send the correct model ID to the API.
                 provider_model_id = spec.name if spec else model_name
                 llm_req = LLMRequest(
@@ -1774,24 +2176,55 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
 
                 allow_citations = True
 
-                for ev in adapter.stream(llm_req):
-                    stream_state = _handle_stream_event(
-                        ev=ev,
-                        motet=motet,
-                        usage_data=usage_data,
-                        state=stream_state,
-                        allow_citations=allow_citations,
-                        error_label=str(adapter_provider).title(),
-                        stream_key=response_stream_key,
+                stream_cancelled = _stream_cancel_probe(motet)
+                stream_state.call_started_at = time.monotonic()
+                adapter_events = adapter.stream(llm_req)
+                try:
+                    for ev in adapter_events:
+                        if stream_cancelled():
+                            # The task was cancelled (stop button, client
+                            # disconnect): close the provider stream so the
+                            # model stops generating and billing.
+                            stream_state.finish_reason = "cancelled"
+                            logger.info(
+                                "model_stream_cancelled",
+                                task_id=getattr(motet, "task_id", None),
+                                tokens_streamed=stream_state.tokens_streamed,
+                            )
+                            break
+                        stream_state = _handle_stream_event(
+                            ev=ev,
+                            motet=motet,
+                            usage_data=usage_data,
+                            state=stream_state,
+                            allow_citations=allow_citations,
+                            error_label=str(adapter_provider).title(),
+                            stream_key=response_stream_key,
+                        )
+                        if stream_state.reasoning_delta:
+                            reasoning_content_parts.append(stream_state.reasoning_delta)
+                        if stream_state.should_break:
+                            break
+                except Exception as exc:
+                    _raise_if_provider_error(exc, provider=adapter_provider, model_name=model_name,
+                                             provider_key=provider_key, operation="model_stream")
+                    raise
+                finally:
+                    close = getattr(adapter_events, "close", None)
+                    if callable(close):
+                        close()
+
+                if stream_state.finish_reason == "cancelled" and usage_data.get("prompt_tokens") is None:
+                    usage_data.update(
+                        _estimate_cancelled_usage(
+                            wire_messages, stream_state.final_content or "", tools=canonical_tools
+                        )
                     )
-                    if stream_state.reasoning_delta:
-                        reasoning_content_parts.append(stream_state.reasoning_delta)
-                    if stream_state.should_break:
-                        break
+                    usage_estimated = True
 
             if not used_adapter:
                 raise ValueError(
-                    "No adapter available for provider/model; provider objects are no longer supported."
+                    "No adapter available for provider/model."
                 )
         else:
             raise ValueError("model_stream requires model_settings.provider and model_settings.model_name")
@@ -1804,18 +2237,24 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
         # NOTE: Do NOT set expiration - only the root turn command manages stream TTL (ADR-0050)
         
     except Exception as e:
-        # Send error event
+        # The model call failed: say so on the stream without ending it. A reader
+        # treats ``error`` as the end of a turn; this one is followed by the loop's
+        # own error and the turn's ``end`` (or a task's ``task_end``).
         try:
-            motet.stream_event("error", error=str(e))
+            motet.stream_event("model_error", error=str(e))
         except Exception:
             # Best-effort error event; don't mask original exception
-            logger.debug("model_stream_error_event_emit_failed", exc_info=True)
+            logger.warning("model_stream_error_event_emit_failed", exc_info=True)
         raise
     finally:
         redis_client.close()
     
     # ADR-0064 R10: Full reasoning_content for persistence (from stream ThinkingEvent accumulation)
     reasoning_content_str = "".join(reasoning_content_parts) if reasoning_content_parts else None
+    if reasoning_content_str:
+        logger.debug("model_stream_thinking_time", thinking_ms=stream_state.thinking_ms)
+    _observe_provider_tools(motet, str(provider or ""), tools_enabled, stream_state.tool_calls_canonical,
+                            stream_state.provider_tool_uses, stream_state.citations)
 
     # effective_model_settings is set inside the provider/model_name block; use it for observability
     effective_settings = effective_model_settings if (provider and model_name) else {}
@@ -1830,11 +2269,15 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
         # ADR-0064 R10: Reasoning for multi-turn replay (agentic loop persists on assistant message)
         "reasoning_content": reasoning_content_str,
         "reasoning_blocks": stream_state.reasoning_blocks,  # Opaque provider blocks from final ThinkingEvent (e.g. OpenAI encrypted reasoning)
+        # Display only: how long this call thought (request to end of thinking).
+        "thinking_ms": stream_state.thinking_ms if reasoning_content_str else None,
+        # Display only: this call's activity row as the client saw it, for the turn to store.
+        "model_call": _model_call_row(motet, model_name, body_started),
+        "usage_estimated": usage_estimated,
         # ADR-0064: execution provenance (additive)
         "inference_backend": inference_backend,
         "adapter": adapter_used,
         "adapter_selection_source": adapter_selection_source,
-        "api_mode": api_mode,
         "provider": provider,
         "model_name": model_name,
         # ADR-0064: effective thinking settings used for this request (for debugging/observability)
@@ -1854,28 +2297,39 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
         "total_tokens": usage_data["total_tokens"],
         "cache_read_tokens": usage_data["cache_read_tokens"],
         "cache_creation_tokens": usage_data["cache_creation_tokens"],
+        "cache_creation_1h_tokens": usage_data["cache_creation_1h_tokens"],
         "reasoning_tokens": usage_data["reasoning_tokens"],
     }
     
     # ADR-0018: Track cost to Redis (non-blocking, non-critical)
-    try:
-        from motet.core.cost import track_model_result
-        
-        cost_usd = track_model_result(
-            result,
-            tenant_id=motet.tenant_id or "default",
-            task_id=motet.task_id,
-            conversation_id=motet.conversation_id,
-            command_id=motet.command_id,
-            principal_id=getattr(motet, "principal_id", None) or None,
-            root_conversation_id=_root_conversation_id_from_motet(motet),
-        )
-        result["cost_usd"] = cost_usd
-    except Exception as e:
-        # Cost tracking is non-critical - log and continue
-        logger.debug("model_stream_cost_tracking_failed", error=str(e))
-    
-    return result
+    return _track_inference_cost(result, motet, provider_key)
+
+
+@motet.command(
+    description=(
+        "Check the organization's staged provider key (one with its own endpoint) with one call to its endpoint, "
+        "from the organization's own seat. Returns ok and a message; never the key."
+    ),
+    timeout_seconds=30,
+)
+def provider_key_check(data: ProviderKeyCheckData) -> Dict[str, Any]:
+    """The validation call for a key the providers API staged as ``provider:{provider}:pending``."""
+    from motet.core.commands.context.core import runtime_vault_client
+    from motet.core.models.provider_key_check import KeyCheck, check_provider_key
+    from motet.core.models.provider_key_store import known_provider, staged_credential_id
+    from motet.core.models.provider_keys import ProviderKeyDocument
+
+    motet = get_motet_context()
+    provider = known_provider(data.provider)
+    client = runtime_vault_client(motet)
+    if client is None:
+        from motet.core.security.vault_client import get_vault_client
+
+        client = get_vault_client()
+    raw, failure = client.read_as_runtime(staged_credential_id(provider), tenant_id=motet.tenant_id)
+    if failure or not raw:
+        return KeyCheck(False, f"The staged key could not be read ({failure or 'not found'})").as_dict()
+    return check_provider_key(provider, ProviderKeyDocument.model_validate(raw)).as_dict()
 
 
 # ================================================================================================
@@ -1888,6 +2342,7 @@ __all__ = [
     "model_stream",
     "embedding_generation",
     "image_generation",
+    "provider_key_check",
     # Data classes
     "ModelInferenceData",
     "ModelStreamData",

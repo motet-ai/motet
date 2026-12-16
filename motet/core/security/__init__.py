@@ -1,50 +1,28 @@
 """
-Motet - Security Module
+Motet - Security Package
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-09-27
 
 Description:
-    Security system for the Motet distributed framework.
-    Provides authentication, authorization, rate limiting, and egress controls.
+    Security for the Motet distributed framework: HTTP authentication
+    (``auth``), the vault and its leases, encryption, rate limiting
+    (``ratelimit``), egress controls (``egress``), system principals and
+    user grants. Import each from its submodule.
 
 Dependencies:
-    - JWT authentication and validation
-    - API key management and validation
-    - Rate limiting and throttling
-    - Egress filtering and controls
+    - Submodules only; this package module imports nothing
 
 Usage:
-    from motet.core.security import require_api_key, RateLimiter
-    
-    # Require API key
-    @require_api_key
-    async def protected_endpoint():
-        pass
-    
-    # Rate limiting
-    limiter = RateLimiter(requests_per_minute=60)
+    from motet.core.security.auth import extract_principal, require_api_key
+    from motet.core.security.ratelimit import RateLimiter
+    from motet.core.security.egress import is_host_allowed
 
 Notes:
-    - Supports JWT and API key authentication
-    - Includes rate limiting and throttling
-    - Provides egress filtering
-    - Integrates with distributed architecture
+    - The package module stays empty so a worker that imports one submodule
+      (``system_principals``, ``vault_client``) does not load the HTTP stack:
+      ``auth`` needs FastAPI, which the slim worker image does not carry.
 """
-
-from .auth import require_api_key, require_jwt_if_configured, extract_principal
-from .ratelimit import RateLimiter
-from .egress import is_host_allowed
-
-__all__ = [
-    "require_api_key",
-    "require_jwt_if_configured",
-    "extract_principal",
-    "RateLimiter",
-    "is_host_allowed",
-]
-
-

@@ -4,8 +4,10 @@ Integration tests for OAuth API endpoints.
 Tests all OAuth authentication endpoints including:
 - OAuth flow initiation
 - OAuth callback handling
-- OAuth status checking
 - OAuth token refresh
+
+A stored sign-in is listed, shown and removed through the lockbox
+(tests/integration/api/test_lockbox_api.py).
 
 Note: Most OAuth tests require OAuth providers to be configured.
 Tests will skip gracefully if providers are not available.
@@ -131,62 +133,6 @@ def test_oauth_callback_missing_params():
                 # Should return 422 (validation error) or 400 (bad request)
                 assert response.status_code in [400, 422], \
                     f"Expected 400 or 422 for missing params, got {response.status_code}: {response.text}"
-        
-        asyncio.run(_run())
-
-
-@pytest.mark.integration
-def test_oauth_status(test_headers):
-    """Test getting OAuth status."""
-    with with_env(get_test_env_vars()):
-        app = create_app()
-        
-        async def _run():
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=10) as client:
-                # Get OAuth status
-                response = await client.get(
-                    "/api/v1/oauth/mcp/google_workspace/status",
-                    headers=test_headers
-                )
-                
-                # OAuth provider not configured - skip
-                if response.status_code == 404:
-                    pytest.skip("OAuth provider not configured (expected in test environment)")
-                
-                # Should return 200 (success) or 400 (error)
-                assert response.status_code in [200, 400], \
-                    f"Expected 200 or 400, got {response.status_code}: {response.text}"
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    assert "provider" in data
-                    assert "configured" in data
-                    assert "authenticated" in data
-        
-        asyncio.run(_run())
-
-
-@pytest.mark.integration
-def test_oauth_status_requires_auth():
-    """Test that OAuth status requires authentication."""
-    with with_env(get_test_env_vars()):
-        app = create_app()
-        
-        async def _run():
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=10) as client:
-                response = await client.get(
-                    "/api/v1/oauth/mcp/google_workspace/status",
-                    headers={"X-API-Key": "test-key"}
-                )
-                
-                # OAuth provider not configured - skip
-                if response.status_code == 404:
-                    pytest.skip("OAuth provider not configured (expected in test environment)")
-                
-                assert response.status_code == 401, \
-                    f"Expected 401 without auth, got {response.status_code}: {response.text}"
         
         asyncio.run(_run())
 

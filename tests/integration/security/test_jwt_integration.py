@@ -1,6 +1,5 @@
 import httpx
 import asyncio
-import json
 from motet.interfaces.http import create_app
 
 

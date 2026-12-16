@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-04
 
 Description:
     Shared helpers for Motet's provider prompt-caching policy.
@@ -14,6 +14,11 @@ Description:
     for a resolved ``ModelSpec`` (capability-gated; never fails the request).
     - Extract a stable ``prompt_cache_key`` from ``request_context.conversation_id``.
     - Inject that key into OpenAI-compatible request params when appropriate.
+    - Move the turn's per-turn system text (``cache_volatile``: memory facts,
+      pending-action and hook notes) into the turn's user message
+      (``move_turn_notes_into_user_message``), so an adapter that sends
+      system text ahead of the messages keeps it out of the cached prefix and
+      a cache point in the history stays valid between turns.
 
 Dependencies:
     - motet.core.types.LLMRequest: request settings + request_context
@@ -35,22 +40,17 @@ Notes:
     - ``enable_prompt_caching=False`` is not a universal "zero cache hits" switch
       on automatic providers; adapters only skip Motet's optimize-hits wiring.
     - xAI may still set ``prompt_cache_key`` independently (always-on affinity).
+    - The Anthropic adapter moves the turn's notes when prompt caching is on.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from ...types import LLMRequest
+from ...types import LLMRequest, Message, TextPart
 from ..registry import get_model_spec
 from ..specs import CAP_PROMPT_CACHING, ModelSpec
-
-
-def resolve_model_name(request: LLMRequest) -> str:
-    """Return the model name from ``model_settings`` (empty string if unset)."""
-    settings = request.model_settings or {}
-    name = settings.get("model_name") or settings.get("model") or ""
-    return str(name).strip() if name is not None else ""
+from .base import request_model_name
 
 
 def prompt_caching_enabled(
@@ -67,7 +67,7 @@ def prompt_caching_enabled(
     settings = request.model_settings or {}
     if not bool(settings.get("enable_prompt_caching", False)):
         return False
-    resolved = spec if spec is not None else get_model_spec(provider, resolve_model_name(request))
+    resolved = spec if spec is not None else get_model_spec(provider, request_model_name(request))
     if resolved is None:
         return False
     return CAP_PROMPT_CACHING in (resolved.capabilities or set())
@@ -111,9 +111,43 @@ def apply_prompt_cache_key(
     return params
 
 
+def _system_text(message: Message) -> str:
+    chunks = [message.content] if message.content and message.content.strip() else []
+    for part in getattr(message, "content_parts", None) or []:
+        text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+        kind = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
+        if kind == "text" and isinstance(text, str) and text.strip() and text != message.content:
+            chunks.append(text)
+    return "\n\n".join(chunks)
+
+
+def move_turn_notes_into_user_message(messages: List[Message]) -> List[Message]:
+    """``messages`` with each ``cache_volatile`` system message moved into the turn's user message.
+
+    The turn's user message is the last ``role="user"`` message; the notes go
+    ahead of its text, in their order. Without a user message, or without
+    notes, ``messages`` is returned as it is.
+    """
+    notes = [m for m in messages
+             if m.role in ("system", "developer") and (getattr(m, "metadata", None) or {}).get("cache_volatile")]
+    turn_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), None)
+    if not notes or turn_index is None:
+        return messages
+    text = "\n\n".join(t for t in (_system_text(m) for m in notes) if t)
+    turn = messages[turn_index]
+    if not text:
+        moved = turn
+    elif getattr(turn, "content_parts", None):
+        moved = turn.model_copy(update={"content_parts": [TextPart(text=text), *(turn.content_parts or [])]})
+    else:
+        moved = turn.model_copy(update={"content": f"{text}\n\n{turn.content}" if turn.content else text})
+    note_ids = {id(m) for m in notes}
+    return [moved if i == turn_index else m for i, m in enumerate(messages) if id(m) not in note_ids]
+
+
 __all__ = [
-    "resolve_model_name",
     "prompt_caching_enabled",
     "conversation_prompt_cache_key",
     "apply_prompt_cache_key",
+    "move_turn_notes_into_user_message",
 ]

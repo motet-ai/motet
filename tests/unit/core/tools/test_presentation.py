@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-16
 
 Description:
     Unit tests for presentation.drop_arguments helpers and the describe /
@@ -115,7 +115,6 @@ def test_describe_and_export_hide_drop_arguments() -> None:
             "observation_media": "image",
             "drop_arguments": ["filename"],
         },
-        required_capabilities=["TOOL_EXECUTION"],
     )
     described = next(
         item
@@ -133,7 +132,6 @@ def test_describe_and_export_hide_drop_arguments() -> None:
         func=_shot,
         tool_schema=_ShotParams,
         presentation={"drop_arguments": ["filename"]},
-        required_capabilities=["TOOL_EXECUTION"],
     )
     exporter = ToolSchemaExporter(registry)
     exported = {tool.name: tool for tool in exporter.export_canonical()}

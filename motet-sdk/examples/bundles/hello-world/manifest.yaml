@@ -1,4 +1,8 @@
 format_version: "1"
+type: tools
+namespace: "hello-world"
 name: "hello-world"
 version: "0.6.0"
 description: "Test bundle with a simple hello_world command for smoke-testing bundle deployment."
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

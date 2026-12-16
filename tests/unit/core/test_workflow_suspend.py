@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-12
 
 Description:
     Unit coverage for workflow step-wait suspension: the env flag plus
@@ -19,18 +19,16 @@ Usage:
 from __future__ import annotations
 
 from typing import Any, Dict
+import os
 from unittest.mock import Mock, patch
 
-import pytest
 
 from motet.core.commands.continuation import ContinuationJournal
 from motet.core.workflow import Workflow, WorkflowStep
 from motet.core.workflow.checkpoint import allocate_workflow_run_id_once
 from motet.core.workflow.executor import WorkflowExecutor
-from motet.core.workflow.suspend_policy import (
-    suspend_workflow_waits,
-    workflow_suspend_waits_enabled,
-)
+from motet.core.workflow.executor_steps import WORKFLOW_STEP_META_KEY
+from motet.core.commands.suspend_policy import suspend_workflow_waits
 
 
 class _MemRedis:
@@ -54,11 +52,9 @@ def test_workflow_suspend_policy_requires_flag_and_journal(monkeypatch) -> None:
 
     ctx = _Ctx()
     monkeypatch.delenv("MOTET_WORKFLOW_SUSPEND_WAITS", raising=False)
-    assert workflow_suspend_waits_enabled() is False
     assert suspend_workflow_waits(ctx) is False
 
     monkeypatch.setenv("MOTET_WORKFLOW_SUSPEND_WAITS", "1")
-    assert workflow_suspend_waits_enabled() is True
     assert suspend_workflow_waits(ctx) is False  # no journal — not resumable
 
     ctx._continuation_journal = ContinuationJournal("cmd-wf", [])
@@ -150,11 +146,12 @@ def _two_step_workflow(*, parallel: bool) -> Workflow:
 
 def _motet_with_journal() -> Mock:
     motet = Mock()
+    motet.tenant_id = None
     motet.task_id = "task_123"
     motet.conversation_id = "conv_456"
     motet.command_id = "cmd-wf-susp"
-    motet.event_bus = Mock()
-    motet.event_bus.publish = Mock()
+    motet.events = Mock()
+    motet.events.publish = Mock()
     motet.metadata = {}
     motet.replaying = False
     motet.redis = _MemRedis()
@@ -187,7 +184,7 @@ def test_executor_passes_suspend_on_step_do(mock_registry, monkeypatch) -> None:
 def test_executor_resolves_unprefixed_core_command(monkeypatch) -> None:
     """Live steps often omit the core. prefix; prepare must still resolve."""
     monkeypatch.setenv("MOTET_WORKFLOW_SUSPEND_WAITS", "1")
-    from motet.core.commands.builtin.test_decorator_command import test_decorator_command  # noqa: F401
+    from tests.fixtures.commands.decorator_echo import test_decorator_command  # noqa: F401
     from motet.core.workflow.utils import get_command_by_name
 
     motet = _motet_with_journal()
@@ -214,12 +211,15 @@ def test_executor_resolves_unprefixed_core_command(monkeypatch) -> None:
 def test_executor_joins_parallel_level_when_suspending(mock_registry, monkeypatch) -> None:
     monkeypatch.setenv("MOTET_WORKFLOW_SUSPEND_WAITS", "1")
     mock_reg = Mock()
-    mock_reg.implementation = Mock(return_value=Mock())
+    # Calling the command function itself builds a command with no task or tenant.
+    mock_reg.implementation = Mock(side_effect=AssertionError("a join child is built by the context, not called"))
     mock_reg.data_class = Mock(return_value=Mock())
     mock_registry.get.return_value = mock_reg
 
     motet = _motet_with_journal()
     motet.do = Mock(side_effect=AssertionError("parallel level must join, not do"))
+    children = [Mock(name="child1"), Mock(name="child2")]
+    motet._build_child_command = Mock(side_effect=children)
     motet.join = Mock(return_value=[{"ok": 1}, {"ok": 2}])
 
     executor = WorkflowExecutor()
@@ -228,7 +228,55 @@ def test_executor_joins_parallel_level_when_suspending(mock_registry, monkeypatc
     assert "step_results" in result
     assert motet.join.call_count == 1
     assert motet.join.call_args.kwargs.get("suspend") is True
+    assert motet.join.call_args.args[0] == children
     assert motet.do.call_count == 0
+    built = motet._build_child_command.call_args_list
+    assert [c.args[0] for c in built] == [mock_reg.implementation, mock_reg.implementation]
+    assert sorted(c.kwargs["metadata"][WORKFLOW_STEP_META_KEY]["step_id"] for c in built) == ["step1", "step2"]
+
+
+@patch("motet.core.commands.command_type_registry.command_type_registry")
+def test_a_journaled_run_joins_a_parallel_level_while_parking(mock_registry, monkeypatch) -> None:
+    """Waits that park still join a level when the run keeps a journal: its steps on their own threads would
+    take journal indexes in call order and record them in completion order ("journal is append-only")."""
+    monkeypatch.delenv("MOTET_WORKFLOW_SUSPEND_WAITS", raising=False)
+    mock_reg = Mock()
+    mock_reg.data_class = Mock(return_value=Mock())
+    mock_registry.get.return_value = mock_reg
+
+    motet = _motet_with_journal()
+    motet.do = Mock(side_effect=AssertionError("a journaled parallel level joins"))
+    motet._build_child_command = Mock(side_effect=[Mock(name="child1"), Mock(name="child2")])
+    motet.join = Mock(return_value=[{"ok": 1}, {"ok": 2}])
+
+    with patch("motet.core.workers.sync_portal.portal_run_many",
+               side_effect=AssertionError("steps of a journaled run never run on their own threads")):
+        result = WorkflowExecutor().execute_workflow(_two_step_workflow(parallel=True), motet)
+
+    assert result["step_results"] == {"step1": {"ok": 1}, "step2": {"ok": 2}}
+    assert motet.join.call_count == 1
+    assert motet.join.call_args.kwargs.get("suspend") is False
+
+
+def test_a_level_lists_its_steps_in_definition_order_in_every_process() -> None:
+    """A resumed join zips its recorded results with the level's steps, so each process must see one order."""
+    import subprocess
+    import sys
+
+    script = (
+        "from motet.core.workflow import Workflow, WorkflowStep\n"
+        "ids = ['zeta', 'alpha', 'mid', 'beta', 'omega', 'gamma', 'kappa', 'delta']\n"
+        "steps = {i: WorkflowStep(step_id=i, name=i, command_type='core.transform', command_data={}) for i in ids}\n"
+        "steps['last'] = WorkflowStep(step_id='last', name='last', command_type='core.transform', command_data={},"
+        " dependencies=['zeta', 'beta'])\n"
+        "print(Workflow(workflow_id='w', name='w', steps=steps).execution_order)\n"
+    )
+    seen = {
+        subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                       env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout.strip().splitlines()[-1]
+        for seed in range(6)
+    }
+    assert seen == {str([["zeta", "alpha", "mid", "beta", "omega", "gamma", "kappa", "delta"], ["last"]])}
 
 
 def test_resume_check_workflow_shaped_body() -> None:

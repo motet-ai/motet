@@ -1,5 +1,21 @@
 """
-Unit tests for tools API invoker error → HTTP status mapping.
+Motet - Tools API error mapping tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-26
+
+Description:
+    How the tools API maps an invoker's error to an HTTP status and message
+    (``_http_exception_for_tool_error``, ``_invoker_error_message``).
+
+Dependencies:
+    - motet.interfaces.api.v1.tools: the mapping under test
+
+Usage:
+    pytest tests/unit/interfaces/api/test_tools_api_errors.py -q
 """
 
 from fastapi import HTTPException
@@ -43,7 +59,7 @@ def test_invoker_error_message_none_on_success() -> None:
 
 def test_http_exception_maps_unknown_tool_to_404() -> None:
     exc = _http_exception_for_tool_error(
-        "Tool 'nonexistent_tool' not found in registry. Available: ['core.file_read']"
+        "Tool 'nonexistent_tool' not found in registry. Available: ['core.device_file_read']"
     )
     assert isinstance(exc, HTTPException)
     assert exc.status_code == 404

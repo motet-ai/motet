@@ -5,19 +5,41 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-12-07
  *
  * Description:
- *     Ant Design X chat provider that wraps the framework-agnostic
- *     Motet SSE protocol reducer and LiveTurnRegistry from @motet/ui-common.
+ *     Ant Design X chat provider over the framework-free client
+ *     (@motet/client): its chat turn runner, event reducer and live-turn
+ *     registry.
  *
- *     Each conversation_id keeps its own fetch and reduced message. A send
+ *     Each conversation_id keeps its own stream and reduced message. A send
  *     in one chat does not abort or overwrite another chat's stream.
  *     Chunks reduce into that owner slot. The hook overlays the owner (or
  *     a projected spawn child) onto the visible thread.
  *
+ *     The stream itself is the client's ``ChatTurns``: the chat POST, and, when the
+ *     connection drops before ``end``, a reattach to the turn through
+ *     ``GET /api/v1/tasks/{task_id}/events`` after the last frame id, so the
+ *     reply keeps rendering while the turn runs on. A drop that cannot be
+ *     reattached within about a minute ends the reply with a
+ *     ``stream_lost`` notice (not retryable: the turn is still running).
+ *
+ *     Failures all arrive as one SSE ``error`` frame: a non-2xx response
+ *     before the stream (unknown agent, tenant waking, …), a connection
+ *     that fails before the turn's task id (retryable) and a lost stream
+ *     are synthetic ``error`` events with a user-safe message, code and
+ *     retry hint, so the reducer stores them on ``meta.error`` like a
+ *     streamed failure.
+ *
+ *     Stop cancels the task on the server, feeds a local ``stopped`` event
+ *     into that conversation's message (status success, ``meta.stopped``,
+ *     no thinking status), then closes the stream quietly. Events read after
+ *     the stop are dropped. The task id comes from the stream's first frame
+ *     (``task_created``), so Stop works from the first moment of a turn.
+ *
  * Dependencies:
- *     - @motet/ui-common: Protocol types, SSE consumer, live-turn map
+ *     - @motet/client: protocol types, ChatTurns (the stream, its reattach
+ *       and Stop), the live-turn registry
  *     - @ant-design/x-sdk: AbstractChatProvider, TransformMessage
  */
 import {
@@ -28,18 +50,17 @@ import {
 
 import {
   type ChatMessage,
-  type ChatInput,
+  type ChatInput as TurnRequest,
   type ChatOutput,
+  ChatTurns,
   LiveTurnRegistry,
   chatOutputConversationId,
-  consumeChatSse,
-  tagChatOutputConversation,
-} from "@motet/ui-common";
+  DEFAULT_STREAM_AGENT_KEY,
+} from "@motet/client";
 
-import { DEFAULT_STREAM_AGENT_KEY } from "./types";
-
-// Re-export protocol types so existing importers don't break
-export type { ChatMessage, ChatInput, ChatOutput };
+/** What the provider is handed for a turn: the chat request, and the headers its requests carry. */
+export type ChatInput = TurnRequest & { headers?: Record<string, string> };
+export type { ChatMessage, ChatOutput };
 
 type StreamCallbacks = {
   onUpdate?: (data: ChatOutput, responseHeaders: Headers) => unknown;
@@ -47,11 +68,9 @@ type StreamCallbacks = {
   onError?: (error: unknown, errorInfo?: unknown, responseHeaders?: Headers) => unknown;
 };
 
+/** The request's own headers (credentials, X-Role, ...); content and accept types are the stream's. */
 function buildHeaders(params: Partial<ChatInput> | undefined): Record<string, string> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "text/event-stream",
-  };
+  const headers: Record<string, string> = {};
   const extra = params?.headers as Record<string, string> | undefined;
   if (extra) {
     Object.entries(extra).forEach(([k, v]) => {
@@ -62,8 +81,9 @@ function buildHeaders(params: Partial<ChatInput> | undefined): Record<string, st
 }
 
 /**
- * One AbortController and callback set per conversation so XRequest's
- * single-controller run() cannot abort a still-running sibling chat.
+ * The request Ant Design X drives. XRequest keeps one controller per run(),
+ * which would abort a still-running sibling chat, so every run goes to the
+ * client's ``ChatTurns``: one stream per conversation.
  */
 class MultiplexChatRequest {
   readonly manual = true;
@@ -71,73 +91,40 @@ class MultiplexChatRequest {
     callbacks: {},
     params: {},
   };
-  private controllers = new Map<string, AbortController>();
-  private callbacksByCid = new Map<string, StreamCallbacks>();
 
-  constructor(
-    private readonly baseUrl: string,
-    private readonly liveTurns: LiveTurnRegistry
-  ) {}
+  constructor(private readonly turns: ChatTurns) {}
 
+  /**
+   * Start a conversation's turn. ``sdkOwned`` (the default) hands each event
+   * to the X SDK's store, which reduces it through ``transformMessage``;
+   * otherwise the turn reduces into the live-turn registry alone.
+   */
   run(params: ChatInput, opts?: { sdkOwned?: boolean }): boolean {
     const cid = String(params?.conversation_id || "").trim();
     if (!cid) return false;
     const callbacks = this.options.callbacks || {};
-    this.callbacksByCid.set(cid, callbacks);
-    this.controllers.get(cid)?.abort();
-    const controller = new AbortController();
-    this.controllers.set(cid, controller);
-    this.liveTurns.start(cid);
     const sdkOwned = opts?.sdkOwned !== false;
-
-    void fetch(this.baseUrl, {
-      method: "POST",
-      headers: buildHeaders(params),
-      body: JSON.stringify(params),
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-        const headers = res.headers;
-        await consumeChatSse(
-          res,
-          (evt) => {
-            const tagged = tagChatOutputConversation(evt, cid);
-            if (sdkOwned) {
-              callbacks.onUpdate?.(tagged, headers);
-            } else {
-              this.liveTurns.applyChunk(cid, tagged);
-            }
-          },
-          controller.signal
-        );
-        this.liveTurns.markInactive(cid);
-        if (sdkOwned) {
-          callbacks.onSuccess?.([], headers);
-        }
+    const { headers: _headers, ...request } = params;
+    this.turns
+      .run(request, {
+        access: { headers: buildHeaders(params) },
+        ...(sdkOwned ? { deliver: (evt: ChatOutput) => { callbacks.onUpdate?.(evt, new Headers()); } } : {}),
       })
       .catch((error: unknown) => {
-        this.liveTurns.markInactive(cid);
-        const err = error instanceof Error ? error : new Error(String(error));
-        if (sdkOwned) {
-          callbacks.onError?.(err);
-        }
+        console.error("chat_stream_failed", error);
       })
       .finally(() => {
-        if (this.controllers.get(cid) === controller) {
-          this.controllers.delete(cid);
-        }
+        if (sdkOwned) callbacks.onSuccess?.([], new Headers());
       });
     return true;
   }
 
+  stop(conversationId: string): boolean {
+    return this.turns.stop(conversationId);
+  }
+
   abort(conversationId?: string): void {
-    const cid = String(conversationId || "").trim();
-    if (cid) {
-      this.controllers.get(cid)?.abort();
-      return;
-    }
-    this.controllers.forEach((controller) => controller.abort());
+    this.turns.abort(conversationId);
   }
 }
 
@@ -162,9 +149,14 @@ export class MotetChatProvider extends AbstractChatProvider<
   private _debugStartMs: number | null = null;
   private _debugLastLogMs: number = 0;
 
-  constructor(baseUrl = "/api/v1/chat") {
+  constructor() {
     const liveTurns = new LiveTurnRegistry();
-    const multiplex = new MultiplexChatRequest(baseUrl, liveTurns);
+    const multiplex = new MultiplexChatRequest(new ChatTurns({
+      // Every turn brings its own headers (the signed-in person's, as the app has them then).
+      access: { headers: {} },
+      liveTurns,
+      onReattach: (conversationId, info) => console.info("chat_stream_reattach", { conversation_id: conversationId, ...info }),
+    }));
     super({
       request: multiplex as unknown as ConstructorParameters<
         typeof AbstractChatProvider<ChatMessage, ChatInput, ChatOutput>
@@ -190,20 +182,11 @@ export class MotetChatProvider extends AbstractChatProvider<
     const baseParams = (options.params || {}) as Partial<ChatInput>;
 
     return {
-      stream: true,
       overrides: requestParams.overrides ?? baseParams.overrides,
       conversation_id:
         requestParams.conversation_id ?? baseParams.conversation_id,
       agent_id: requestParams.agent_id ?? baseParams.agent_id,
       surface_id: requestParams.surface_id ?? baseParams.surface_id,
-      artifact_rag_scope: requestParams.artifact_rag_scope ?? baseParams.artifact_rag_scope,
-      artifact_ids: requestParams.artifact_ids ?? baseParams.artifact_ids,
-      artifact_tags: requestParams.artifact_tags ?? baseParams.artifact_tags,
-      artifact_collection_id:
-        requestParams.artifact_collection_id ?? baseParams.artifact_collection_id,
-      allow_broader_artifact_rag_scope:
-        requestParams.allow_broader_artifact_rag_scope ??
-        baseParams.allow_broader_artifact_rag_scope,
       continue_after_budget:
         requestParams.continue_after_budget ?? baseParams.continue_after_budget,
       messages: requestParams.messages || baseParams.messages || [],
@@ -238,6 +221,14 @@ export class MotetChatProvider extends AbstractChatProvider<
 
   abortConversation(conversationId: string): void {
     this._multiplex.abort(conversationId);
+  }
+
+  /**
+   * Stop button: cancel the conversation's task on the server, mark the reply
+   * stopped, and close its stream. False when no turn was streaming.
+   */
+  stopConversation(conversationId: string): boolean {
+    return this._multiplex.stop(conversationId);
   }
 
   /**
@@ -333,11 +324,8 @@ export class MotetChatProvider extends AbstractChatProvider<
           `[chat-x stream] thinking agent_id=${aid} len=${len} complete=${isComplete}`,
         );
       } else if (
-        event === "step" ||
         event === "workflow_step" ||
-        event === "reasoning" ||
         event === "reasoning_step" ||
-        event === "reasoning_meta" ||
         event === "conversation_analyzed"
       ) {
         // eslint-disable-next-line no-console

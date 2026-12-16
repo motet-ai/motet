@@ -5,31 +5,50 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-03
 
 Description:
-    DRY Redis plumbing for turn and workflow checkpoint stores. Both stores persist nested JSON blobs with TTL and
-    optional id→resource index entries; resume commands share principal
+    DRY Redis plumbing for turn and workflow checkpoint stores. A checkpoint
+    is a sealed blob: a hash whose ``_envelope`` holds the nested JSON under
+    the tenant's key (the encrypted payload store; AAD bound to the logical
+    key and the row's ``tenant_id``, ``project_id`` and ``principal_id``
+    labels, stored in clear beside it), with a TTL on the key and, when the
+    caller names a change-log family, a change-log entry of the sealed
+    mapping so the platform's record rebuilds it. Id-to-resource index
+    entries are clear JSON (they hold ids). Resume commands share principal
     re-authorization and conversation rebind. Domain models
     (TurnCheckpoint / WorkflowCheckpoint) stay separate — this module only
     owns storage shape and resume auth helpers.
 
 Dependencies:
     - motet.core.distributed.redis_manager: store/retrieve + portal-aware Redis calls
+    - motet.core.security.encrypted_payload_store: the envelope a checkpoint is sealed in
+    - motet.core.records.change_log: the change a sealed checkpoint appends
     - structlog: Structured logging
 
 Usage:
     from motet.core.checkpoints.redis_store import (
-        scoped_key, store_json_blob, load_json_blob,
-        write_id_index, lookup_id_index, clear_id_index,
-        flatten_nested_blob, to_nested_blob,
+        scoped_key, queue_sealed_blob, load_sealed_blob,
+        queue_id_index, lookup_id_index, clear_id_index,
+        from_nested_blob, to_nested_blob,
         assert_checkpoint_principal, bind_resume_conversation,
         validate_handback_observations,
     )
 
 Notes:
     - Must not import reasoning or orchestration (package cycle rule).
-    - store_json_blob raises on failure; load_json_blob soft-fails to None.
+    - queue_sealed_blob and queue_id_index queue on the caller's pipeline,
+      so a store's checkpoint, its handles and its change-log entries are
+      one transaction; the caller wraps execute. load_sealed_blob answers None
+      only for a missing key; a row that is there and does not open (wrong
+      key or AAD, a string where a hash should be, a malformed envelope)
+      raises ``RecordUnreadable``. A checkpoint needs a tenant: the envelope
+      is sealed under the tenant's key, so a store without one is refused.
+    - store_json_blob / load_json_blob are for clear JSON: index entries and
+      task control signals (``motet.core.distributed.task_control``).
+    - from_nested_blob accepts only the nested shape at the store's
+      schema_version; anything else raises ValueError, which the turn and
+      workflow loaders report as RecordUnreadable.
     - TTL and index-delete ops use the portal-aware client facade
       (``get_portal_redis_client``); blob reads/writes go through the
       portal-aware structured-data helpers.
@@ -37,9 +56,14 @@ Notes:
 
 from __future__ import annotations
 
+import json
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import structlog
+
+from motet.core.security.encrypted_payload_store import IsolationContext, SyncEncryptedPayloadStore
+from motet.core.security.record_errors import unreadable_record
 
 logger = structlog.get_logger(__name__)
 
@@ -47,56 +71,64 @@ logger = structlog.get_logger(__name__)
 def scoped_key(
     prefix: str,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     resource_id: str,
 ) -> str:
-    """Build a tenant/motet-scoped Redis key: ``{tenant}:{prefix}:{tenant}:{motet}:{id}``."""
-    from motet.core.distributed.tenant_keys import tenant_key
+    """Build a tenant/project-scoped Redis key: ``{tenant}:{prefix}:{tenant}:{project}:{id}``; no tenant is the platform's."""
+    from motet.core.distributed.tenant_keys import PLATFORM_TENANT_ID, normalize_tenant_id, tenant_key
 
-    tid = (tenant_id or "global").strip() or "global"
-    logical = f"{prefix}:{tid}:{motet_id or 'default'}:{resource_id}"
-    if tid == "global":
-        return logical
-    return tenant_key(tid, logical)
+    tid = normalize_tenant_id(tenant_id) or PLATFORM_TENANT_ID
+    return tenant_key(tid, f"{prefix}:{tid}:{project_id or 'default'}:{resource_id}")
 
 
-def flatten_nested_blob(
-    data: Dict[str, Any],
+def from_nested_blob(
+    data: Any,
     *,
     sections: Sequence[Tuple[Sequence[str], str]],
     id_field: str,
     schema_version: int,
     extras: Optional[Sequence[str]] = None,
+    required_extras: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Accept nested sectioned blobs or legacy flat blobs as flat constructor kwargs.
+    """Turn a stored nested blob into flat model kwargs; raise ``ValueError`` on any other shape.
 
-    ``sections`` is a sequence of ``(field_names, section_name)``. When none of
-    the section names appear in ``data``, the blob is treated as legacy flat.
+    ``sections`` is a sequence of ``(field_names, section_name)``. The blob must
+    carry ``schema_version == schema_version``, a non-empty ``id_field``, every
+    section as a mapping, and a non-empty value for each of ``required_extras``.
+    Section fields are read from their section only. ``None`` values are
+    dropped so the model's defaults apply.
     """
     if not isinstance(data, dict):
-        return data
-    section_names = {name for _, name in sections}
-    if not any(name in data for name in section_names):
-        return data
+        raise ValueError(f"stored checkpoint is a {type(data).__name__}, not a mapping")
+    stored_version = data.get("schema_version")
+    if stored_version != schema_version:
+        raise ValueError(
+            f"stored checkpoint has schema_version {stored_version!r}; "
+            f"expected {schema_version}"
+        )
+    if not str(data.get(id_field) or "").strip():
+        raise ValueError(f"stored checkpoint has no {id_field}")
+    for _, section_name in sections:
+        if not isinstance(data.get(section_name), dict):
+            raise ValueError(f"stored checkpoint has no '{section_name}' section")
+    for extra in required_extras:
+        if data.get(extra) in (None, ""):
+            raise ValueError(f"stored checkpoint has no {extra}")
 
     flat: Dict[str, Any] = {
-        id_field: data.get(id_field),
+        id_field: data[id_field],
         "created_at": data.get("created_at"),
-        "schema_version": data.get("schema_version", schema_version),
+        "schema_version": stored_version,
     }
     for extra in extras or ():
         if extra in data:
             flat[extra] = data[extra]
     for fields, section_name in sections:
-        section = data.get(section_name)
-        section = section if isinstance(section, dict) else {}
+        section = data[section_name]
         for key in fields:
             if key in section:
                 flat[key] = section[key]
-            elif key in data:
-                flat[key] = data[key]
-    keep_none = {id_field, "created_at"}
-    return {k: v for k, v in flat.items() if v is not None or k in keep_none}
+    return {k: v for k, v in flat.items() if v is not None}
 
 
 def to_nested_blob(
@@ -148,22 +180,129 @@ def store_json_blob(
         raise RuntimeError(f"failed to persist {error_label}: {e}") from e
 
 
+def payload_store(service: str) -> SyncEncryptedPayloadStore:
+    """The envelope logic a checkpoint store seals and opens with (its I/O is the caller's pipeline)."""
+    from motet.core.security.encrypted_payload_store import get_sync_encrypted_payload_store
+
+    return get_sync_encrypted_payload_store(service)
+
+
+def queue_sealed_blob(
+    pipe: Any,
+    service: str,
+    key: str,
+    payload: Dict[str, Any],
+    ttl_seconds: Optional[int],
+    *,
+    context: str,
+    tenant_id: Optional[str],
+    project_id: Optional[str],
+    principal_id: Optional[str],
+    change_family: Optional[str] = None,
+    change_indexes: Sequence[Tuple[str, str, float]] = (),
+    store: Optional[SyncEncryptedPayloadStore] = None,
+) -> Dict[str, str]:
+    """Queue on ``pipe`` the sealed hash for ``payload`` at ``key``: whatever was there goes, the mapping is
+    written, the key expires in ``ttl_seconds`` (None: no expiry), and with ``change_family`` the change log gets
+    the sealed mapping with ``change_indexes`` as its index entries. Returns the mapping. ``store`` is the
+    envelope logic to use instead of the service's (a migration's, with its own encryption service).
+    """
+    from motet.core.distributed.tenant_keys import stable_aad_logical_key
+    from motet.core.records import change_log
+
+    tenant = str(tenant_id or "").strip()
+    if not tenant:
+        raise ValueError(f"{context}: a sealed checkpoint needs a tenant (key={key})")
+    mapping = (store or payload_store(service)).seal_json(
+        key=key, payload=payload,
+        isolation=IsolationContext(tenant_id=tenant, project_id=project_id or None, principal_id=principal_id or None),
+        context=context,
+    )
+    pipe.delete(key)
+    pipe.hset(key, mapping=mapping)
+    if ttl_seconds:
+        pipe.expire(key, int(ttl_seconds))
+    if change_family:
+        change_log.put_hash(
+            pipe, tenant, stable_aad_logical_key(key, tenant), mapping, family=change_family,
+            indexes=change_indexes, expires_at=(time.time() + int(ttl_seconds)) if ttl_seconds else None,
+        )
+    return mapping
+
+
+def queue_id_index(
+    pipe: Any,
+    index_key: str,
+    *,
+    target_field: str,
+    target_id: str,
+    ttl_seconds: int,
+    tenant_id: Optional[str] = None,
+    change_family: Optional[str] = None,
+) -> None:
+    """Queue on ``pipe`` a handle-to-resource index entry (clear JSON, it holds an id) with the blob's TTL; with
+    ``change_family`` and a tenant, its change-log entry too, so the record rebuilds the handle with the blob."""
+    from motet.core.distributed.tenant_keys import stable_aad_logical_key
+    from motet.core.records import change_log
+
+    value = json.dumps({target_field: target_id})
+    tenant = str(tenant_id or "").strip()
+    pipe.set(index_key, value, ex=ttl_seconds)
+    if change_family and tenant:
+        change_log.put_string(pipe, tenant, stable_aad_logical_key(index_key, tenant), value,
+                              family=change_family, expires_at=time.time() + ttl_seconds)
+
+
+def load_sealed_blob(
+    service: str,
+    key: str,
+    *,
+    context: str,
+    tenant_id: Optional[str],
+    project_id: Optional[str],
+    principal_id: Optional[str] = None,
+    error_label: str,
+) -> Optional[Dict[str, Any]]:
+    """Open the sealed blob at ``key`` under the caller's isolation; None only when the key is absent.
+
+    A row that is there and does not open raises ``RecordUnreadable``
+    (logged as ``stored_record_unreadable``); a key holding something other
+    than a hash is such a row. A Valkey outage propagates as itself.
+    """
+    from motet.core.distributed.redis_manager import get_portal_redis_client
+
+    from motet.core.utils.redis_decode import redis_text
+
+    tenant = str(tenant_id or "").strip()
+    if not tenant:
+        raise ValueError(f"{context}: a sealed checkpoint needs a tenant (key={key})")
+    client = get_portal_redis_client(service)
+    kind = redis_text(client.type(key))
+    if kind == "none":
+        return None
+    if kind != "hash":
+        # Something other than a hash under the key: the record is there and is not a checkpoint.
+        raise unreadable_record(error_label, key, tenant, ValueError(f"a {kind} where the sealed hash should be"))
+    raw = client.hgetall(key)
+    if not raw:
+        return None
+    opened = payload_store(service).decrypt_json(
+        key=key, data=raw,
+        isolation=IsolationContext(tenant_id=tenant, project_id=project_id or None, principal_id=principal_id or None),
+        context=context,
+    )
+    if not isinstance(opened, dict):
+        raise unreadable_record(error_label, key, tenant, ValueError("sealed checkpoint is not an object"))
+    return opened
+
+
 def load_json_blob(service: str, key: str, *, error_label: str) -> Optional[Dict[str, Any]]:
     """Load a JSON blob; returns None on miss or soft failure."""
     try:
         from motet.core.distributed.redis_manager import retrieve_structured_data_sync
 
-        from motet.core.distributed.tenant_keys import already_tenant_prefixed_key
-
-        candidates = [key]
-        if already_tenant_prefixed_key(key) and ":" in key:
-            candidates.append(key.split(":", 1)[1])
-        data = None
-        for candidate in candidates:
-            data = retrieve_structured_data_sync(service, candidate, format_type="json_string")
-            if isinstance(data, dict):
-                return data
-        return None
+        data = retrieve_structured_data_sync(service, key, format_type="json_string")
+        return data if isinstance(data, dict) else None
     except Exception as e:
         logger.warning(
             f"{error_label}_load_failed",
@@ -181,20 +320,29 @@ def write_id_index(
     target_field: str,
     target_id: str,
     ttl_seconds: int,
+    tenant_id: Optional[str] = None,
+    change_family: Optional[str] = None,
 ) -> None:
-    """Write a handle→resource index entry with the same TTL as the primary blob."""
-    from motet.core.distributed.redis_manager import (
-        get_portal_redis_client,
-        store_structured_data_sync,
-    )
+    """Write a handle→resource index entry with the same TTL as the primary blob.
 
-    store_structured_data_sync(
-        service,
-        index_key,
-        {target_field: target_id},
-        format_type="json_string",
-    )
-    get_portal_redis_client(service).expire(index_key, ttl_seconds)
+    With ``change_family`` (and a tenant), the entry is change-logged as a
+    string so the record rebuilds the handle with the blob it resolves to.
+    """
+    import json
+    import time
+
+    from motet.core.distributed.redis_manager import get_portal_redis_client
+    from motet.core.distributed.tenant_keys import stable_aad_logical_key
+    from motet.core.records import change_log
+
+    value = json.dumps({target_field: target_id})
+    tenant = str(tenant_id or "").strip()
+    pipe = get_portal_redis_client(service).pipeline()
+    pipe.set(index_key, value, ex=ttl_seconds)
+    if change_family and tenant:
+        change_log.put_string(pipe, tenant, stable_aad_logical_key(index_key, tenant), value,
+                              family=change_family, expires_at=time.time() + ttl_seconds)
+    pipe.execute()
 
 
 def lookup_id_index(

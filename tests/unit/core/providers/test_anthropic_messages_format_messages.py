@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-10-12
 
 Description:
     Unit tests for rendering canonical `Message` history into Anthropic Messages API inputs
@@ -15,7 +15,8 @@ Description:
     - system/developer extraction into the `system` string
     - standardized tool_calls on assistant messages -> `tool_use` content blocks
     - canonical role="tool" messages -> `tool_result` blocks in role="user"
-    - Opus/Sonnet 5+ send thinking.type=disabled when enable_thinking is false
+    - Opus 5, Sonnet 5 and Haiku 5+ send thinking.type=disabled when enable_thinking is
+      false; Sonnet 5.5+ sends between_tools; Fable/Mythos/Opus 5.5+ never send an off shape
 
 Dependencies:
     - pytest
@@ -107,7 +108,7 @@ def test_anthropic_format_messages_ignores_leftover_openai_tool_calls() -> None:
 def test_anthropic_thinking_params_use_fixed_budget_for_legacy_models() -> None:
     from motet.core.models.adapters.providers.anthropic_messages import _apply_anthropic_thinking_params
 
-    params = {"temperature": 0.2}
+    params: dict = {}
 
     enabled = _apply_anthropic_thinking_params(
         params=params,
@@ -122,13 +123,12 @@ def test_anthropic_thinking_params_use_fixed_budget_for_legacy_models() -> None:
     assert enabled is True
     assert params["thinking"] == {"type": "enabled", "budget_tokens": 4096}
     assert "output_config" not in params
-    assert "temperature" not in params
 
 
 def test_anthropic_thinking_params_use_adaptive_for_new_models() -> None:
     from motet.core.models.adapters.providers.anthropic_messages import _apply_anthropic_thinking_params
 
-    params = {"temperature": 0.2}
+    params: dict = {}
 
     enabled = _apply_anthropic_thinking_params(
         params=params,
@@ -139,13 +139,12 @@ def test_anthropic_thinking_params_use_adaptive_for_new_models() -> None:
     assert enabled is True
     assert params["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert params["output_config"] == {"effort": "low"}
-    assert "temperature" not in params
 
 
 def test_anthropic_thinking_params_allows_explicit_adaptive_override() -> None:
     from motet.core.models.adapters.providers.anthropic_messages import _apply_anthropic_thinking_params
 
-    params = {"temperature": 0.2}
+    params: dict = {}
 
     enabled = _apply_anthropic_thinking_params(
         params=params,
@@ -160,13 +159,12 @@ def test_anthropic_thinking_params_allows_explicit_adaptive_override() -> None:
     assert enabled is True
     assert params["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert params["output_config"] == {"effort": "max"}
-    assert "temperature" not in params
 
 
 def test_anthropic_thinking_params_allows_omitted_display_override() -> None:
     from motet.core.models.adapters.providers.anthropic_messages import _apply_anthropic_thinking_params
 
-    params = {"temperature": 0.2}
+    params: dict = {}
 
     enabled = _apply_anthropic_thinking_params(
         params=params,
@@ -181,14 +179,13 @@ def test_anthropic_thinking_params_allows_omitted_display_override() -> None:
     assert enabled is True
     assert params["thinking"] == {"type": "adaptive", "display": "omitted"}
     assert params["output_config"] == {"effort": "high"}
-    assert "temperature" not in params
 
 
 def test_anthropic_thinking_params_disables_explicitly_for_opus_5() -> None:
     """Opus 5 defaults thinking on; Motet enable_thinking=False must send disabled."""
     from motet.core.models.adapters.providers.anthropic_messages import _apply_anthropic_thinking_params
 
-    params: dict = {"temperature": 0.2}
+    params: dict = {}
 
     enabled = _apply_anthropic_thinking_params(
         params=params,
@@ -199,7 +196,6 @@ def test_anthropic_thinking_params_disables_explicitly_for_opus_5() -> None:
     assert enabled is False
     assert params["thinking"] == {"type": "disabled"}
     assert params["output_config"] == {"effort": "medium"}
-    assert "temperature" not in params
 
 
 def test_anthropic_thinking_params_clamps_effort_when_disabling_opus_5() -> None:
@@ -272,7 +268,7 @@ def test_anthropic_thinking_params_omits_thinking_when_off_for_opus_4_8() -> Non
     """Pre-Opus-5 models: omit thinking field when disabled (API default is off)."""
     from motet.core.models.adapters.providers.anthropic_messages import _apply_anthropic_thinking_params
 
-    params: dict = {"temperature": 0.2}
+    params: dict = {}
 
     enabled = _apply_anthropic_thinking_params(
         params=params,
@@ -283,7 +279,6 @@ def test_anthropic_thinking_params_omits_thinking_when_off_for_opus_4_8() -> Non
     assert enabled is False
     assert "thinking" not in params
     assert "output_config" not in params
-    assert params.get("temperature") == 0.2
 
 
 def test_anthropic_thinking_params_enables_adaptive_for_opus_5() -> None:
@@ -344,6 +339,10 @@ def test_anthropic_legacy_models_default_to_medium_effort() -> None:
         ("claude-3-5-sonnet-latest", "", 0, 0),
         ("claude-fable-5", "fable", 5, 0),
         ("claude-mythos-5", "mythos", 5, 0),
+        ("claude-fable-5-1", "fable", 5, 1),
+        ("claude-opus-5-5", "opus", 5, 5),
+        ("claude-sonnet-5-5", "sonnet", 5, 5),
+        ("claude-haiku-5-5", "haiku", 5, 5),
         ("gpt-5.6-sol", "", 0, 0),
     ],
 )
@@ -368,6 +367,10 @@ def test_parse_claude_model_handles_separators_and_date_snapshots(
         # Always-on families are adaptive but reject an explicit disable.
         ("claude-fable-5", True, False),
         ("claude-mythos-5", True, False),
+        ("claude-fable-5-1", True, False),
+        ("claude-opus-5-5", True, False),  # thinking cannot be turned off
+        ("claude-sonnet-5-5", True, True),  # off shape is between_tools
+        ("claude-haiku-5-5", True, True),
     ],
 )
 def test_anthropic_model_policy_predicates(

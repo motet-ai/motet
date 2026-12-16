@@ -1,4 +1,3 @@
-import asyncio
 
 from motet.core.tools import registry
 

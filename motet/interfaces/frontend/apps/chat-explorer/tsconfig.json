@@ -18,6 +18,8 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["vite/client"],
     "paths": {
+      "@motet/client": ["../../packages/motet-client/src"],
+      "@motet/react": ["../../packages/motet-react/src"],
       "@motet/ui-common": ["../../packages/motet-ui-common/src"],
       "@motet/ui-common/*": ["../../packages/motet-ui-common/src/*"]
     }

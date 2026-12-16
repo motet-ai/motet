@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-12-06
 
 Description:
     Response-level freshness for tool observations, shaped like HTTP
@@ -396,7 +396,7 @@ def _unwrap_tool_execution_payload(payload: Any) -> Any:
 
 
 def _snapshot_fetch_succeeded(inner: Any) -> bool:
-    """True when a snapshot tool fetched something, even if the body was offloaded."""
+    """True when a snapshot tool fetched a page with text (a result carried as a view keeps its text's head)."""
     if not isinstance(inner, dict):
         return False
     if inner.get("status") == "error" or inner.get("error"):
@@ -404,8 +404,6 @@ def _snapshot_fetch_succeeded(inner: Any) -> bool:
     status = inner.get("status")
     if isinstance(status, int) and not (200 <= status < 400):
         return False
-    if inner.get("_context_processed") or inner.get("artifact_id"):
-        return True
     return len(_body_text(inner).strip()) >= MIN_SNAPSHOT_CHARS
 
 
@@ -427,8 +425,8 @@ def remember_observation(
         and tool_name in SNAPSHOT_TOOL_NAMES
         and _snapshot_fetch_succeeded(inner)
     ):
-        # Context management often strips ``text`` / ``main_content`` after a
-        # real fetch. That is not an empty page — keep the same-turn veto.
+        # A fetch that returned a page, from a tool call that attached no
+        # directive of its own: keep the same-turn veto.
         cc = SAME_TURN
     if not cc.is_cacheable():
         cache.pop(signature, None)

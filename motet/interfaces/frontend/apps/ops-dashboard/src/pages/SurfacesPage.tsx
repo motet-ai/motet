@@ -5,10 +5,14 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Description:
- *     Platform catalog of conversation surfaces (ADR-0083). Shows which agents
- *     may use each surface (explicit allow-list vs default-all).
+ *     The selected organization's catalog of conversation surfaces: the
+ *     built-ins, its own (its admin creates, edits and deletes them) and
+ *     those its installed bundles declare (``<bundle>.<id>``, read-only:
+ *     they follow the install). Shows which agents may use each surface
+ *     (explicit allow-list vs default-all). When the agent list cannot be
+ *     loaded, a warning says so instead of showing surfaces with no agents.
  *
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-10-14
  */
 import { useMemo, useState } from "react";
 import {
@@ -21,18 +25,21 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
 import { message } from "../antdApp";
 import { AppstoreOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
+import { scopedUrl } from "../api/scope";
+import { chatTurnErrorFromUnknown, motetApiErrorFromResponse } from "@motet/client";
 import type { Scope } from "../hooks/useScope";
 import {
-  SURFACES_CATALOG_QUERY_KEY,
   createSurface,
   deleteSurface,
   fetchSurfaces,
+  surfacesQueryKey,
   updateSurface,
   type SurfaceInfo,
 } from "../api/surfaces";
@@ -50,9 +57,11 @@ interface AgentListItem {
 }
 
 
-async function fetchAgents(): Promise<AgentListItem[]> {
-  const response = await fetch("/api/v1/agents", { headers: getAuthHeaders() });
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+async function fetchAgents(scope: Scope): Promise<AgentListItem[]> {
+  const response = await fetch(scopedUrl("/api/v1/agents", { tenantId: scope.tenantId, projectId: null }), {
+    headers: getAuthHeaders(),
+  });
+  if (!response.ok) throw await motetApiErrorFromResponse(response);
   const data = await response.json();
   return Array.isArray(data?.agents) ? data.agents : [];
 }
@@ -81,8 +90,11 @@ function agentsForSurface(surfaceId: string, agents: AgentListItem[]): {
     .sort((a, b) => a.qualified_id.localeCompare(b.qualified_id));
 }
 
+function readOnly(surface: SurfaceInfo): boolean {
+  return surface.builtin || Boolean(surface.bundle_id);
+}
+
 export function SurfacesPage({ scope }: SurfacesPageProps) {
-  void scope;
   const queryClient = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
   const [editSurface, setEditSurface] = useState<SurfaceInfo | null>(null);
@@ -90,20 +102,21 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
   const [editForm] = Form.useForm();
 
   const { data, isLoading, error, refetch, isFetching } = useQuery({
-    queryKey: SURFACES_CATALOG_QUERY_KEY,
-    queryFn: fetchSurfaces,
+    queryKey: surfacesQueryKey(scope),
+    queryFn: () => fetchSurfaces(scope),
   });
 
-  const { data: agents = [] } = useQuery({
-    queryKey: ["agents"],
-    queryFn: fetchAgents,
+  const { data: agents = [], error: agentsError, refetch: refetchAgents } = useQuery({
+    queryKey: ["agents", "surfaces", scope.tenantId],
+    queryFn: () => fetchAgents(scope),
   });
 
   const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: SURFACES_CATALOG_QUERY_KEY });
+    queryClient.invalidateQueries({ queryKey: surfacesQueryKey(scope) });
 
   const createMutation = useMutation({
-    mutationFn: createSurface,
+    mutationFn: (values: { id: string; display_name?: string; description?: string }) =>
+      createSurface(scope, values),
     onSuccess: () => {
       message.success("Surface created");
       setCreateOpen(false);
@@ -115,7 +128,7 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
 
   const updateMutation = useMutation({
     mutationFn: (values: { id: string; display_name?: string; description?: string }) =>
-      updateSurface(values.id, {
+      updateSurface(scope, values.id, {
         display_name: values.display_name,
         description: values.description,
       }),
@@ -129,7 +142,7 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: deleteSurface,
+    mutationFn: (surfaceId: string) => deleteSurface(scope, surfaceId),
     onSuccess: () => {
       message.success("Surface deleted");
       void invalidate();
@@ -177,11 +190,20 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
     },
     {
       title: "Type",
-      dataIndex: "builtin",
-      key: "builtin",
-      width: 110,
-      render: (builtin: boolean) =>
-        builtin ? <Tag color="blue">builtin</Tag> : <Tag>custom</Tag>,
+      dataIndex: "source",
+      key: "source",
+      width: 150,
+      render: (_: string, record: SurfaceInfo) => {
+        if (record.builtin) return <Tag color="blue">built-in</Tag>;
+        if (record.bundle_id) {
+          return (
+            <Tooltip title="Declared by this bundle; it follows the bundle's install">
+              <Tag color="purple">bundle · {record.bundle_id}</Tag>
+            </Tooltip>
+          );
+        }
+        return <Tag>organization</Tag>;
+      },
     },
     {
       title: "Agents with access",
@@ -218,7 +240,7 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
         <Space>
           <Button
             size="small"
-            disabled={!canManage}
+            disabled={!canManage || readOnly(record)}
             onClick={() => {
               setEditSurface(record);
               editForm.setFieldsValue({
@@ -231,13 +253,13 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
           </Button>
           <Popconfirm
             title="Delete this surface?"
-            disabled={!canManage || record.builtin}
+            disabled={!canManage || readOnly(record)}
             onConfirm={() => deleteMutation.mutate(record.id)}
           >
             <Button
               size="small"
               danger
-              disabled={!canManage || record.builtin}
+              disabled={!canManage || readOnly(record)}
               loading={deleteMutation.isPending}
             >
               Delete
@@ -260,7 +282,8 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
             Surfaces
           </Title>
           <Text type="secondary">
-            Conversation channel catalog. Agents with empty allow-lists inherit all surfaces.
+            {data?.tenant_id ? `${data.tenant_id}'s` : "The organization's"} conversation channels: the
+            built-ins, its own and its bundles'. Agents with empty allow-lists inherit all surfaces.
           </Text>
         </div>
         <Space>
@@ -287,12 +310,27 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
         />
       )}
 
+      {agentsError && (
+        <Alert
+          type="warning"
+          showIcon
+          title="Agents could not be loaded, so the agent column may be incomplete"
+          description={chatTurnErrorFromUnknown(agentsError).message}
+          action={
+            <Button size="small" onClick={() => void refetchAgents()} aria-label="Retry loading agents">
+              Retry
+            </Button>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
       {!canManage && (
         <Alert
           type="info"
           showIcon
           title="Read-only"
-          description="Admin or ops_dashboard principal required to create or edit surfaces."
+          description="Creating or editing the organization's surfaces needs its admin role (tenant-admin)."
           style={{ marginBottom: 16 }}
         />
       )}
@@ -324,8 +362,8 @@ export function SurfacesPage({ scope }: SurfacesPageProps) {
             rules={[
               { required: true, message: "Required" },
               {
-                pattern: /^[a-z][a-z0-9_]{1,62}$/,
-                message: "Lowercase slug: start with letter, letters/digits/underscore",
+                pattern: /^[a-z][a-z0-9_-]{1,62}$/,
+                message: "Lowercase slug: start with a letter; letters, digits, underscores, hyphens",
               },
             ]}
           >

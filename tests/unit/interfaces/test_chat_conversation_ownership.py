@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-27
+Last Modified: 2026-10-16
 
 Description:
     Verifies that POST /api/v1/chat rejects a conversation_id owned by a
     different principal with HTTP 403, on both the streaming and non-streaming
     request shapes. The check runs before stack construction and dispatch,
     because a StreamingResponse cannot change status once headers are sent.
+    A principal of tenant ``platform`` (which holds no people) gets no turn.
 
 Dependencies:
     - pytest: test framework
@@ -43,7 +44,7 @@ from motet.interfaces.api.v1 import chat as chat_api
 class _StubPrincipal:
     id = "service-account:attacker"
     tenant_id = "acme"
-    motet_id = "default"
+    project_id = "default"
     roles: list[str] = []
 
 
@@ -73,7 +74,6 @@ async def test_chat_rejects_foreign_conversation_id(
         await chat_api.chat(
             request=None,  # type: ignore[arg-type]
             req=req,
-            x_api_key=None,
             role=None,
             principal=_StubPrincipal(),  # type: ignore[arg-type]
         )
@@ -109,9 +109,26 @@ async def test_chat_guard_runs_before_stack_construction(
         await chat_api.chat(
             request=None,  # type: ignore[arg-type]
             req=req,
-            x_api_key=None,
             role=None,
             principal=_StubPrincipal(),  # type: ignore[arg-type]
         )
 
     assert seen == ["native-conv-1785172357"]
+
+
+async def test_chat_refuses_the_platform_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``platform`` holds no conversations: staff chat in ``operator``."""
+    from motet.core.commands.public_errors import PublicErrorCode, PublicErrorException
+
+    seen: list[str] = []
+    monkeypatch.setattr(chat_api, "require_not_owned_by_other_sync", lambda **kwargs: seen.append("guard"))
+
+    class _PlatformPrincipal(_StubPrincipal):
+        id = "api_key"
+        tenant_id = "platform"
+
+    req = chat_api.ChatRequest(messages=[chat_api.Message(role="user", content="hi")])
+    with pytest.raises(PublicErrorException) as refused:
+        await chat_api._prepare_turn(req, _PlatformPrincipal(), None, None)  # type: ignore[arg-type]
+    assert refused.value.error.code is PublicErrorCode.ACCESS_DENIED and "operator" in refused.value.error.message
+    assert seen == []

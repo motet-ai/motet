@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-04
+Last Modified: 2026-10-12
 
 Description:
     Regression guard for a cold API process 404ing on core command types that
@@ -15,7 +15,7 @@ Description:
     them in first. Startup now registers them explicitly.
 
     Bundle commands are deliberately not covered: they register only in workers
-    (load_bundles_on_startup / core.reload_bundle), and the command endpoints
+    (the bundle sync), and the command endpoints
     resolve them through the Redis bundle catalog instead.
 
 Dependencies:
@@ -72,7 +72,7 @@ async def test_api_lifespan_registers_core_commands(monkeypatch) -> None:
 
     Everything else in the lifespan is stubbed: this asserts the registration
     step runs and is ordered before the app serves traffic, without standing up
-    Redis, event observers, or the OAuth refresher.
+    Redis or event observers.
     """
     from motet.interfaces import http as http_mod
 
@@ -81,29 +81,11 @@ async def test_api_lifespan_registers_core_commands(monkeypatch) -> None:
     async def _noop_observers() -> None:
         calls.append("observers")
 
-    async def _noop_refresher() -> None:
-        calls.append("refresher")
-
     monkeypatch.setattr(
         "motet.core.workers.start_event_observers", _noop_observers, raising=False
     )
     monkeypatch.setattr(
         "motet.core.workers.stop_event_observers", _noop_observers, raising=False
-    )
-    monkeypatch.setattr(
-        "motet.core.security.vault_cache_observer.register_vault_cache_observer",
-        lambda: calls.append("vault"),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "motet.core.security.oauth_token_refresher.start_token_refresher",
-        _noop_refresher,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "motet.core.security.oauth_token_refresher.stop_token_refresher",
-        _noop_refresher,
-        raising=False,
     )
 
     registered: list[bool] = []

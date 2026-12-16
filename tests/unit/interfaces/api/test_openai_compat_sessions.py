@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-30
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the two stateless-client continuity mechanisms in the
@@ -47,7 +47,7 @@ PRINCIPAL = Principal(
     id="service-account:facade",
     roles=["member"],
     tenant_id="test-tenant",
-    motet_id="test-motet",
+    project_id="test-project",
     claims={"type": "service_account", "name": "facade"},
 )
 
@@ -55,7 +55,7 @@ OTHER_PRINCIPAL = Principal(
     id="service-account:other",
     roles=["member"],
     tenant_id="test-tenant",
-    motet_id="test-motet",
+    project_id="test-project",
     claims={"type": "service_account", "name": "other"},
 )
 

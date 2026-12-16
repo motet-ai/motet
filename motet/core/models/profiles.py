@@ -101,7 +101,7 @@ class ModelProfile(BaseModel):
     """Tenant-scoped model profile used for routing and policy overrides."""
 
     name: str = Field(..., description="Profile name", examples=["default"])
-    tenant_id: str = Field(..., description="Tenant identifier", examples=["default"])
+    tenant_id: str = Field(..., description="Tenant identifier", examples=["acme"])
 
     # Provider-wide defaults (e.g., for all OpenAI models in a tenant)
     provider_defaults: Dict[str, ModelRouteOverride] = Field(

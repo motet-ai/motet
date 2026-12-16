@@ -58,7 +58,7 @@ env/
 ENV/
 env.bak/
 venv.bak/
-.python-version
+# .python-version is tracked: it pins uv sync (and the merge gate) to the runtime's Python
 
 # Packaging / build
 build/
@@ -107,6 +107,8 @@ tmp/
 .env
 .env.*
 *.env
+# Committed per-stack deployer settings (no secrets; see hosting/aws/ec2/README.md)
+!hosting/aws/ec2/stacks/*.env
 secrets.*
 *.key
 *.pem
@@ -119,31 +121,13 @@ site/
 # Test temp files
 tests/tmp*
 
-# Celery Beat schedule database
-celerybeat-schedule*
-
 # MCP credential directories
 .google_workspace_credentials/
 .mcp_credentials/
 
 # Local model files (GGUF, etc.)
-models/
+/models/
 model_cache/
-
-# ADR-0064 implementation: `motet/core/models/` is source code and must be tracked.
-# Note: `models/` above ignores any directory named "models" at any depth, so we explicitly unignore.
-!motet/core/models/
-!motet/core/models/**
-!tests/unit/core/models/
-!tests/unit/core/models/**
-
-# Re-ignore caches inside the unignored models subtree
-motet/core/models/**/__pycache__/
-motet/core/models/**/*.py[cod]
-tests/unit/core/models/**/__pycache__/
-tests/unit/core/models/**/*.py[cod]
-motet/core/models/**/.pytest_cache/
-motet/core/models/**/.mypy_cache/
 
 # Node artifacts
 node_modules/
@@ -161,3 +145,5 @@ tests/bundles/**/*.py[cod]
 
 # Temporary files
 .tmp*
+# motet-resp's extension, built in place for local runs (setup.py build_ext --inplace)
+motet-resp/src/motet_resp/*.so

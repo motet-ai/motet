@@ -5,33 +5,34 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-31
+ * Last Modified: 2026-12-07
  *
  * Description:
- *     Message composition area with file attachment, RAG context, and model controls.
+ *     Message composition area with file attachment and model controls.
  *
  *     Components:
  *     1. Model select: single searchable list of ``provider : model`` options
- *        (plus Auto). A key icon marks providers with an API key; models
- *        without a key stay listed but cannot be selected. Enable thinking
- *        and reasoning effort sit to the right. Priced this-turn and
- *        conversation totals align to the right of the same row.
+ *        (plus Auto). An option shows the model's display name; its API id is
+ *        the hover title, matches a search, and shows in parentheses only when
+ *        another model of the provider has the same display name. A key icon
+ *        marks providers with an API key; models
+ *        without a key stay listed but cannot be selected. The Thinking
+ *        select sits to the right. Priced totals for the reply ("Reply") and
+ *        the conversation ("Chat") align to the right of the same row.
  *
- *     2. Sender: Text input with send button
+ *     2. Sender: Text input with send button, the one bordered box in the chat
+ *        (antd's border color, and the elevated background one step up from
+ *        the chat's container surface)
  *        - Supports Enter to send, Shift+Enter for new line
- *        - Shows loading state during request
- *        - Prefix buttons to toggle attachments and RAG context settings
+ *        - Shows loading state during request; the action button is named
+ *          "Send message", or "Stop response" while a turn runs
+ *        - Prefix button to toggle attachments
  *
  *     3. Attachments Panel (collapsible):
  *        - File count display
  *        - Drop zone for drag-and-drop
  *        - File cards showing upload status
  *        - Close button to collapse panel
- *
- *     4. Retrieval popover (search icon):
- *        - This chat / My files / Workspace chips
- *        - Advanced file IDs and tags
- *        - Closed-state chip showing the current scope; clear resets to This chat
  *
  *     Guards:
  *     - Prevents sending while uploads are in progress
@@ -40,9 +41,10 @@
  *
  * Dependencies:
  *     - @ant-design/x: Sender, Attachments components
- *     - Ant Design: Button, Flex, message, Popover, Select, Switch, Tag, Tooltip, Typography, Badge, Space
- *     - @motet/ui-common: RagControls, rag helpers, ReasoningEffort, treatsThinkingAsAlwaysOn
- *     - @ant-design/icons: PaperClipOutlined, CloseOutlined, CloudUploadOutlined, FileSearchOutlined, KeyOutlined
+ *     - Ant Design: Button, Flex, message, Select, Tooltip, Typography, Badge, Space
+ *     - @motet/client: ReasoningEffort, treatsThinkingAsAlwaysOn
+ *     - @ant-design/icons: PaperClipOutlined, CloseOutlined, CloudUploadOutlined, KeyOutlined
+ *     - ./icons: BrainOutlined, the Thinking select's icon
  *
  * Usage:
  *     <ChatInputArea
@@ -59,26 +61,31 @@
  *       below the sender. Clearing it (or choosing Auto) leaves routing to the backend.
  *     - ``has_api_key`` from ``GET /api/v1/models`` drives the key icon; models
  *       that ``requires_api_key`` and lack a key are listed but disabled.
- *     - Enable thinking sits to the right of the model select. When it is on,
- *       the reasoning-effort select appears to the right of the switch.
- *       Priced turn and conversation estimates sit to the right of that select.
+ *     - Thinking is one select to the right of the model select: Off, or a
+ *       reasoning effort (Low to Max). Off turns thinking off and keeps the
+ *       saved effort; a level turns it on at that effort. A model whose
+ *       thinking is always on (Kimi K3) shows Max (required), disabled.
+ *       Priced estimates, "Reply" (this turn) and "Chat" (the conversation),
+ *       sit to the right of that select (formatCostUsd: four decimals under a
+ *       cent, two from a cent up). Before them, the history the last reply's
+ *       model was sent ("History 24k tokens · 98% cached"; "of 80k" joins
+ *       it near the history size, and "earliest N turns not sent" when
+ *       turns were left out), with the detail on hover
+ *       (describeHistorySent).
  */
 import React, { useMemo } from "react";
-import { Button, Flex, message, Popover, Select, Switch, Tag, Tooltip, Typography, Badge, Space } from "antd";
+import { Button, Flex, message, Select, Tooltip, Typography, Badge, Space } from "antd";
 import { Attachments, Sender } from "@ant-design/x";
-import { PaperClipOutlined, CloseOutlined, CloudUploadOutlined, FileSearchOutlined, KeyOutlined } from "@ant-design/icons";
+import { PaperClipOutlined, CloseOutlined, CloudUploadOutlined, KeyOutlined } from "@ant-design/icons";
+import { BrainOutlined } from "./icons";
+import { randomId, type DraftUploadItem } from "@motet/ui-common";
 import {
-  RagControls,
-  defaultRagControlsValue,
-  ragControlsIsCustom,
-  summarizeRagControls,
   treatsThinkingAsAlwaysOn,
-  type RagControlsValue,
   type ReasoningEffort,
+  describeHistorySent,
   formatCostUsd,
-} from "@motet/ui-common";
-import { randomId } from "../utils";
-import { type DraftUploadItem } from "../types";
+  type HistorySent,
+} from "@motet/client";
 
 const { Text } = Typography;
 
@@ -95,6 +102,8 @@ type ModelInfo = {
 type ModelSelectOption = {
   value: string;
   label: string;
+  /** Model API id, matched by search alongside the label. */
+  modelId?: string;
   disabled?: boolean;
   title?: string;
 };
@@ -140,10 +149,29 @@ function decodeModelValue(value: string): { provider: string; name: string } {
   return { provider: value.slice(0, sep), name: value.slice(sep + 1) };
 }
 
-function modelOptionLabel(provider: string, name: string, displayName?: string): string {
+/** ``provider : display name``; the API id joins it only when ``withId`` (two models share the name). */
+function modelOptionLabel(provider: string, name: string, displayName?: string, withId = false): string {
   const pretty = String(displayName || "").trim();
-  const modelLabel = pretty && pretty !== name ? `${pretty} (${name})` : pretty || name;
+  const modelLabel = pretty && pretty !== name ? (withId ? `${pretty} (${name})` : pretty) : pretty || name;
   return `${provider} : ${modelLabel}`;
+}
+
+/** ``provider\u0000display name`` pairs that more than one model uses. */
+function sharedDisplayNames(models: ModelInfo[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const m of models) {
+    const pretty = String(m.display_name || "").trim();
+    if (!pretty) continue;
+    const key = `${String(m.provider || "").trim()}\u0000${pretty}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return new Set([...counts].filter(([, n]) => n > 1).map(([k]) => k));
+}
+
+function modelOptionMatches(input: string, option?: ModelSelectOption): boolean {
+  const q = input.trim().toLowerCase();
+  if (!q || !option) return true;
+  return option.label.toLowerCase().includes(q) || Boolean(option.modelId?.toLowerCase().includes(q));
 }
 
 /**
@@ -152,6 +180,8 @@ function modelOptionLabel(provider: string, name: string, displayName?: string):
 interface ChatInputAreaProps {
   /** Ant Design theme token for consistent styling */
   token: any;
+  /** A narrow window: a short placeholder, so the text box keeps its width */
+  compact?: boolean;
   /** Current input text value */
   inputValue: string;
   /** Callback to update input value */
@@ -160,6 +190,8 @@ interface ChatInputAreaProps {
   isRequesting: boolean;
   /** Callback to send the message */
   onSend: () => void;
+  /** Stop the turn in progress (the Sender's stop button while isRequesting). */
+  onStop?: () => void;
   /** Whether the input is disabled (e.g., when user is not authenticated) */
   disabled?: boolean;
   
@@ -183,14 +215,6 @@ interface ChatInputAreaProps {
   attachmentsRef: React.MutableRefObject<any>;
   /** Callback when attachments list changes (for cleanup) */
   onAttachmentsChange: (info: any) => void;
-  /** Whether the RAG context panel is visible */
-  showRagControls: boolean;
-  /** Callback to toggle RAG context controls */
-  setShowRagControls: React.Dispatch<React.SetStateAction<boolean>>;
-  /** Current RAG context controls */
-  ragControls: RagControlsValue;
-  /** Callback to update RAG context controls */
-  setRagControls: (next: RagControlsValue) => void;
 
   /** Available models from `/api/v1/models` */
   availableModels: ModelInfo[];
@@ -212,13 +236,17 @@ interface ChatInputAreaProps {
   turnCostUsd?: number | null;
   /** Priced conversation rollup; omitted when unknown. */
   conversationCostUsd?: number | null;
+  /** How much of the conversation the last reply's model was sent; omitted when unknown. */
+  historySent?: HistorySent | null;
 }
 
 export function ChatInputArea({
+  compact = false,
   token,
   inputValue,
   setInputValue,
   isRequesting,
+  onStop,
   onSend,
   disabled = false,
   showAttachments,
@@ -229,10 +257,6 @@ export function ChatInputArea({
   handleUpload,
   attachmentsRef,
   onAttachmentsChange,
-  showRagControls,
-  setShowRagControls,
-  ragControls,
-  setRagControls,
   availableModels,
   selectedModelProvider,
   selectedModelName,
@@ -243,38 +267,24 @@ export function ChatInputArea({
   onReasoningEffortChange,
   turnCostUsd = null,
   conversationCostUsd = null,
+  historySent = null,
 }: ChatInputAreaProps) {
-  const ragControlsActive = ragControlsIsCustom(ragControls);
-  const retrievalSummary = summarizeRagControls(ragControls);
-  const artifactOptions = useMemo(
-    () =>
-      (fileCardList || [])
-        .filter((item) => {
-          const uid = String(item?.uid || "");
-          if (!uid || uid.startsWith("temp-")) return false;
-          if (item?.status === "uploading" || item?.status === "error") return false;
-          return true;
-        })
-        .map((item) => ({
-          value: String(item.uid),
-          label: String(item.name || item.uid),
-        })),
-    [fileCardList],
-  );
-
   const modelOptions = useMemo(() => {
+    const shared = sharedDisplayNames(availableModels || []);
     const items = (availableModels || [])
       .map((m) => {
         const provider = String(m.provider || "").trim();
         const name = String(m.name || "").trim();
         if (!provider || !name) return null;
-        const text = modelOptionLabel(provider, name, m.display_name);
+        const withId = shared.has(`${provider}\u0000${String(m.display_name || "").trim()}`);
+        const text = modelOptionLabel(provider, name, m.display_name, withId);
         const { disabled } = modelCredentialFlags(m);
         const option: ModelSelectOption = {
           value: encodeModelValue(provider, name),
           label: text,
+          modelId: name,
           disabled,
-          title: disabled ? "No API key configured for this provider" : text,
+          title: disabled ? `${name}: no API key configured for this provider` : name,
         };
         return option;
       })
@@ -289,6 +299,8 @@ export function ChatInputArea({
         items.unshift({
           value: selectedValue,
           label: text,
+          modelId: selectedName,
+          title: selectedName,
         });
       }
     }
@@ -309,12 +321,15 @@ export function ChatInputArea({
   const thinkingEnabled = thinkingAlwaysOn || enableThinking;
   const effortValue: ReasoningEffort = thinkingAlwaysOn ? "max" : reasoningEffort;
   const costTotals = [
-    { key: "turn", label: "Turn", amount: formatCostUsd(turnCostUsd) },
-    { key: "conversation", label: "Conversation", amount: formatCostUsd(conversationCostUsd) },
+    { key: "turn", label: "Reply", amount: formatCostUsd(turnCostUsd) },
+    { key: "conversation", label: "Chat", amount: formatCostUsd(conversationCostUsd) },
   ].filter((row) => row.amount);
-  const effortOptions = thinkingAlwaysOn
+  const historyText = historySent ? describeHistorySent(historySent) : null;
+  // One Thinking select: Off, or the effort to think at.
+  const thinkingOptions: Array<{ value: ReasoningEffort | "off"; label: string }> = thinkingAlwaysOn
     ? [{ value: "max" as const, label: "Max (required)" }]
     : [
+        { value: "off" as const, label: "Off" },
         { value: "low" as const, label: "Low" },
         { value: "medium" as const, label: "Medium" },
         { value: "high" as const, label: "High" },
@@ -406,6 +421,7 @@ export function ChatInputArea({
             <Button
               type="text"
               size="small"
+              aria-label="Close attachments"
               icon={<CloseOutlined />}
               onClick={() => setShowAttachments(false)}
             />
@@ -426,67 +442,26 @@ export function ChatInputArea({
       )}
       <Sender
         value={inputValue}
+        // The one framed box in the chat: antd's border color, and the elevated background
+        // one step up from the chat's container surface (Ant Design X's own border token
+        // is too faint).
+        style={{ borderColor: token.colorBorder, background: token.colorBgElevated }}
         loading={isRequesting}
+        onCancel={onStop}
         disabled={disabled}
         prefix={
           <Space size={4}>
             <Badge count={fileCardList.length} size="small" offset={[0, 4]}>
               <Button
                 type="text"
+                aria-label={fileCardList.length > 0 ? `Attach files (${fileCardList.length} attached)` : "Attach files"}
+                aria-expanded={showAttachments}
+                title="Attach files"
                 icon={<PaperClipOutlined style={{ fontSize: 18, color: showAttachments ? token.colorPrimary : undefined }} />}
                 onClick={() => setShowAttachments((prev) => !prev)}
                 disabled={disabled}
               />
             </Badge>
-            <Flex align="center" gap={4} className="retrieval-trigger">
-              <Popover
-                trigger="click"
-                open={showRagControls}
-                onOpenChange={(open) => {
-                  if (!disabled) setShowRagControls(open);
-                }}
-                placement="topLeft"
-                arrow={false}
-                getPopupContainer={() => document.body}
-                content={
-                  <div className="retrieval-popover-content">
-                    <RagControls
-                      value={ragControls}
-                      onChange={setRagControls}
-                      disabled={disabled}
-                      artifactOptions={artifactOptions}
-                    />
-                  </div>
-                }
-              >
-                <Button
-                  type="text"
-                  title="Search which files?"
-                  aria-label="Search which files"
-                  icon={
-                    <FileSearchOutlined
-                      style={{ fontSize: 18, color: showRagControls || ragControlsActive ? token.colorPrimary : undefined }}
-                    />
-                  }
-                  disabled={disabled}
-                />
-              </Popover>
-              <Tag
-                className={ragControlsActive ? "retrieval-chip retrieval-chip-active" : "retrieval-chip"}
-                variant="filled"
-                closable={ragControlsActive}
-                onClose={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setRagControls(defaultRagControlsValue);
-                }}
-                onClick={() => {
-                  if (!disabled) setShowRagControls(true);
-                }}
-              >
-                {retrievalSummary}
-              </Tag>
-            </Flex>
           </Space>
         }
         onSubmit={(value) => {
@@ -505,18 +480,34 @@ export function ChatInputArea({
           
           onSend();
         }}
+        suffix={(_, { components: { SendButton, LoadingButton } }) =>
+          isRequesting ? (
+            <LoadingButton aria-label="Stop response" title="Stop response" />
+          ) : (
+            <SendButton aria-label="Send message" title="Send message" />
+          )
+        }
         onChange={(value) => setInputValue(value as string)}
-        placeholder={disabled ? "Please log in to send messages..." : "Type your message... (Enter to send, Shift+Enter for new line)"}
+        placeholder={
+          disabled
+            ? "Please log in to send messages..."
+            : compact
+              ? "Message"
+              : "Type your message... (Enter to send, Shift+Enter for new line)"
+        }
       />
       <Flex className="input-model-row" align="center" justify="space-between" gap={12} wrap="wrap">
         <Flex align="center" gap={12} wrap="wrap">
           <Select
               className="input-model-select muted-until-hover-select"
             size="small"
+            aria-label="Model"
+            popupMatchSelectWidth={false}
+            classNames={{ popup: { root: "input-model-popup" } }}
             showSearch
             allowClear
             placeholder="Model (auto)"
-            optionFilterProp="label"
+            filterOption={(input, option) => modelOptionMatches(input, option as ModelSelectOption | undefined)}
             optionRender={(option) => modelSelectLabel(String(option.value ?? ""), String(option.label ?? ""), availableModels)}
             labelRender={(props) => modelSelectLabel(String(props.value ?? ""), String(props.label ?? ""), availableModels)}
             options={modelOptions}
@@ -532,35 +523,54 @@ export function ChatInputArea({
               onSelectModel(next.provider, next.name);
             }}
           />
-          <Flex className="input-thinking-control" align="center" gap={8}>
-            <Tooltip
-              title={thinkingAlwaysOn ? "Thinking is always on for Kimi K3." : undefined}
-            >
-              <Text className="input-thinking-label" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
-                Enable thinking{thinkingAlwaysOn ? " (always on)" : ""}
-              </Text>
-            </Tooltip>
-            <Switch
-              size="small"
-              checked={thinkingEnabled}
-              disabled={thinkingAlwaysOn}
-              onChange={onEnableThinking}
-            />
-          </Flex>
-          {thinkingEnabled && (
+          <Tooltip title={thinkingAlwaysOn ? "Thinking is always on for Kimi K3." : undefined}>
             <Select
-                  className="input-reasoning-select muted-until-hover-select"
+              className="input-thinking-select muted-until-hover-select"
               size="small"
-              aria-label="Reasoning effort"
-              value={effortValue}
+              aria-label="Thinking"
+              popupMatchSelectWidth={false}
+              value={thinkingEnabled ? effortValue : "off"}
               disabled={thinkingAlwaysOn}
-              options={effortOptions}
-              onChange={(v) => onReasoningEffortChange((v as ReasoningEffort) || "medium")}
+              options={thinkingOptions}
+              labelRender={(props) => (
+                <span className="input-thinking-value">
+                  <BrainOutlined aria-hidden />
+                  <span>{props.label}</span>
+                </span>
+              )}
+              onChange={(v) => {
+                if (v === "off") {
+                  onEnableThinking(false);
+                  return;
+                }
+                onReasoningEffortChange((v as ReasoningEffort) || "medium");
+                if (!enableThinking) onEnableThinking(true);
+              }}
             />
-          )}
+          </Tooltip>
         </Flex>
-        {costTotals.length > 0 && (
+        {(costTotals.length > 0 || historyText) && (
           <Flex className="input-cost-totals" align="center" gap={12} wrap="wrap">
+            {historyText && (
+              <Tooltip
+                styles={{ root: { maxWidth: 460 } }}
+                title={
+                  <div className="input-history-detail" style={{ display: "grid", gap: 4 }}>
+                    {historyText.details.map((line) => (
+                      <div key={line}>{line}</div>
+                    ))}
+                  </div>
+                }
+              >
+                <Text
+                  type="secondary"
+                  className="input-history-sent"
+                  style={{ fontSize: 12, whiteSpace: "nowrap", cursor: "help" }}
+                >
+                  {historyText.summary}
+                </Text>
+              </Tooltip>
+            )}
             {costTotals.map((row) => (
               <Text key={row.key} type="secondary" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
                 {row.label} {row.amount}

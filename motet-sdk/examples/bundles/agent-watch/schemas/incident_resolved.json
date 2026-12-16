@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-watch.incident_resolved",
+  "description": "Someone resolved an agent-watch incident.",
+  "type": "object",
+  "required": ["incident_id", "tool_name", "resolved_by"],
+  "properties": {
+    "incident_id": {"type": "string", "description": "The incident's id"},
+    "tool_name": {"type": "string", "description": "The tool the incident was about"},
+    "resolved_by": {"type": "string", "description": "The principal that resolved it"},
+    "note": {"type": "string", "description": "What they said about the fix"}
+  }
+}

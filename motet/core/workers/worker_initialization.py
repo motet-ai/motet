@@ -5,12 +5,12 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-16
 
 Description:
     Worker context initialization with pool-aware strategy.
     Unified initialization module for asyncio, threads, and fork workers.
-    After a successful rebuild, rewrites Redis readiness capabilities so
+    After a successful rebuild, rewrites the readiness row's serves list so
     recovery from empty/fallback registration is visible to routing (#151).
 
 Dependencies:
@@ -27,10 +27,14 @@ Usage:
 
 Notes:
     - Supports asyncio, threads, and fork
-    - Gevent and eventlet raise at init
+    - Gevent and eventlet raise at pool detection (worker_utils)
     - Provides unified worker context initialization
-    - Clears stale fallback context cache before official init
-    - Rewrites Redis capabilities after successful context creation (#151)
+    - Reuses a usable cached context (parent coordination already built it);
+      only clears and rebuilds a fallback/empty cache
+    - Blank checkout-pool workers skip bundle catch-up, user-workflow
+      hydrate, and discovery reconcile (claim runs those)
+    - Rewrites the row's serves list after a successful rebuild; a reused
+      usable cache keeps the parent registration
     - Integrates with distributed architecture
 """
 
@@ -51,7 +55,7 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "asyncio"]) 
     
     Components initialized:
     1. EventObserverManager consumer (pool-aware spawning)
-    2. Worker context (tools, distributed invoker, capabilities)
+    2. Worker context (tools, distributed invoker, serves / implements)
     3. MCP tool registry
     4. Connection pools
     
@@ -86,95 +90,143 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "asyncio"]) 
         worker_id=worker_id
     )
     
-    if pool_type in ("eventlet", "gevent"):
-        raise RuntimeError(
-            f"{pool_type} worker pool is not supported. Taskiq workers use "
-            "asyncio and threading primitives."
-        )
-
     try:
         # Step 1: Start EventObserverManager consumer with pool-appropriate method
         _start_event_observer_consumer(pool_type, pid)
         
-        # Step 2: Create worker context (tools, invoker, capabilities, etc.)
-        # Clear any stale cached context first — background threads (e.g. MCP manager startup)
-        # may have called _create_worker_context() early and cached a fallback with 0 tools.
-        # The official initialize_worker_context() call must start fresh.
-        from .tasks import _create_worker_context, _clear_worker_context_cache
-        _clear_worker_context_cache(pid)
-        worker_context = _create_worker_context()
-        
-        # Step 3: Load bundles installed to the plugin root at startup (ADR-0071)
-        try:
-            from motet.core.bundles.bundle_reload import load_bundles_on_startup
-            loaded_count = load_bundles_on_startup()
-            logger.info("Bundle startup catch-up complete", count=loaded_count, worker_id=worker_id)
-        except Exception as e:
-            # Non-fatal: worker can still function without pre-installed bundles
-            logger.warning(
-                "Failed to load bundles on startup",
-                error=str(e),
-                worker_id=worker_id,
-                exc_info=True,
-            )
+        # Step 2: Worker context. Parent coordination may already have a
+        # usable cache. Only wipe and rebuild fallback/empty caches.
+        from .tasks import (
+            _clear_worker_context_cache,
+            _create_worker_context,
+            get_usable_cached_worker_context,
+        )
+        from .worker_assignment import is_blank_pool_worker
 
-        # Step 3b: Hydrate durable user.* workflows from Redis + ensure sync command is registered
-        try:
-            from motet.core.commands.builtin import sync_user_workflow as _sync_user_workflow  # noqa: F401
-            from motet.core.workflow.user_catalog import load_user_workflows_into_registry
-
-            user_wf_count = load_user_workflows_into_registry()
+        existing = get_usable_cached_worker_context(pid)
+        reused_context = existing is not None
+        if reused_context:
+            worker_context = existing
             logger.info(
-                "User workflow startup hydrate complete",
-                count=user_wf_count,
+                "Reusing usable worker context cache",
                 worker_id=worker_id,
+                pid=pid,
+                tool_count=worker_context.get("tool_count", 0),
+                serves=list(worker_context.get("serves") or []),
             )
-        except Exception as e:
+        else:
+            _clear_worker_context_cache(pid)
+            worker_context = _create_worker_context()
+
+        blank_pool = False
+        try:
+            blank_pool = is_blank_pool_worker()
+        except Exception as assign_err:
             logger.warning(
-                "Failed to load user workflows on startup",
-                error=str(e),
+                "blank_pool_check_failed",
                 worker_id=worker_id,
-                exc_info=True,
+                error=str(assign_err),
             )
-        
-        # Issue #151: parent coordination may have registered empty/fallback
-        # capabilities after a transient FD/Redis timeout. Rewrite Redis from
-        # this successful rebuild so CapabilityFilter sees real capabilities
-        # (including tool_execution) without requiring a worker restart.
+
+        if blank_pool:
+            logger.info(
+                "bundle_and_catalog_skipped_blank_pool_worker",
+                worker_id=worker_id,
+                reason="claim runs bundle catch-up and tenant catalog hydrate",
+            )
+        else:
+            try:
+                from motet.core.bundles.bundle_reload import start_bundle_sync, sync_installs
+
+                synced = sync_installs("startup")
+                start_bundle_sync()
+                logger.info("Bundle startup sync complete", worker_id=worker_id,
+                            loaded=synced.get("loaded"), failed=sorted(synced.get("failed") or {}))
+            except Exception as e:
+                logger.warning(
+                    "Failed to sync bundles on startup",
+                    error=str(e),
+                    worker_id=worker_id,
+                    exc_info=True,
+                )
+
+            try:
+                from motet.core.commands.builtin import sync_user_workflow as _sync_user_workflow  # noqa: F401
+                from motet.core.workflow.user_catalog import load_user_workflows_into_registry
+
+                user_wf_count = load_user_workflows_into_registry()
+                logger.info(
+                    "User workflow startup hydrate complete",
+                    count=user_wf_count,
+                    worker_id=worker_id,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to load user workflows on startup",
+                    error=str(e),
+                    worker_id=worker_id,
+                    exc_info=True,
+                )
+
+            try:
+                from .tasks import reconcile_function_discovery
+
+                reconcile_function_discovery(worker_id)
+            except Exception as e:
+                logger.warning(
+                    "Function discovery reconcile failed on startup",
+                    error=str(e),
+                    worker_id=worker_id,
+                    exc_info=True,
+                )
+
         readiness_publish: Dict[str, Any] = {
             "registered": False,
             "marked_ready": False,
         }
-        try:
-            from .parent_coordinator import publish_worker_readiness_from_context
-
-            readiness_publish = publish_worker_readiness_from_context(
-                worker_id, worker_context
-            )
+        if reused_context:
+            readiness_publish = {
+                "registered": True,
+                "marked_ready": True,
+                "serves": list(worker_context.get("serves") or []),
+                "tool_count": int(worker_context.get("tool_count") or 0),
+            }
             logger.info(
-                "Worker readiness rewritten after context init",
+                "Worker readiness kept from parent context",
                 worker_id=worker_id,
-                marked_ready=readiness_publish.get("marked_ready"),
-                capabilities_count=len(readiness_publish.get("capabilities") or []),
-                tool_count=readiness_publish.get("tool_count", 0),
+                marked_ready=True,
+                serves=readiness_publish["serves"],
+                tool_count=readiness_publish["tool_count"],
             )
-        except Exception as readiness_err:
-            # Context init succeeded; Redis rewrite is best-effort so the
-            # worker can still serve once heartbeats/re-register recover.
-            logger.warning(
-                "Failed to rewrite Redis readiness after context init",
-                worker_id=worker_id,
-                error=str(readiness_err),
-                error_type=type(readiness_err).__name__,
-                exc_info=True,
-            )
+        else:
+            try:
+                from .parent_coordinator import publish_worker_readiness_from_context
+
+                readiness_publish = publish_worker_readiness_from_context(
+                    worker_id, worker_context
+                )
+                logger.info(
+                    "Worker readiness rewritten after context init",
+                    worker_id=worker_id,
+                    marked_ready=readiness_publish.get("marked_ready"),
+                    serves=readiness_publish.get("serves") or [],
+                    tool_count=readiness_publish.get("tool_count", 0),
+                )
+            except Exception as readiness_err:
+                logger.warning(
+                    "Failed to rewrite Redis readiness after context init",
+                    worker_id=worker_id,
+                    error=str(readiness_err),
+                    error_type=type(readiness_err).__name__,
+                    exc_info=True,
+                )
 
         logger.info(
             "Worker context initialized successfully",
             pool_type=pool_type,
             worker_id=worker_id,
             tool_count=worker_context.get('tool_count', 0),
-            capabilities=len(worker_context.get('capabilities', [])),
+            serves=worker_context.get('serves', []),
             readiness_marked_ready=readiness_publish.get("marked_ready"),
             pid=pid
         )

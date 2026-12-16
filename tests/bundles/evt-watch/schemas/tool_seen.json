@@ -1,0 +1,1 @@
+{"type": "object", "required": ["tool", "command_id"], "properties": {"tool": {"type": "string"}, "command_id": {"type": "string"}}}

@@ -14,6 +14,8 @@
 
 **`ScopedRegistry`**, **`RegistryScope`**, **`ScopeGrant`**, **`ScopeFilter`**, **`RegistryEntry`**, and related protocols shared by specialized registries.
 
+`register` / `unregister` log one debug line per key; `register_many` / `unregister_many` take the lock once and log one line per batch, for bulk callers.
+
 #### `naming.py`
 
 Helpers such as **`CORE_NAMESPACE`** and **`normalize_namespace`** plus qualified-ID parsing utilities used when deriving scope from registrar keys.

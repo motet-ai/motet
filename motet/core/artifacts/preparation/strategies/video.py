@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
     Consumes video derivation outputs (keyframes and transcript artifacts)
@@ -82,7 +82,7 @@ class VideoPreparationStrategy:
             limit=60,
             tenant_id=context.tenant_id,
             principal_id=context.principal_id,
-            motet_id=context.motet_id,
+            project_id=context.project_id,
         )
         transcripts = store.list(
             kind=ArtifactKind.DERIVED_VIDEO_TRANSCRIPT,
@@ -90,7 +90,7 @@ class VideoPreparationStrategy:
             limit=1,
             tenant_id=context.tenant_id,
             principal_id=context.principal_id,
-            motet_id=context.motet_id,
+            project_id=context.project_id,
         )
 
         chunks: list[PreparedArtifactChunk] = []
@@ -124,7 +124,7 @@ class VideoPreparationStrategy:
                     ),
                     tenant_id=context.tenant_id,
                     principal_id=context.principal_id,
-                    motet_id=context.motet_id,
+                    project_id=context.project_id,
                     role=context.role,
                     conversation_id=context.conversation_id,
                     content_type=kf.content_type,
@@ -152,7 +152,7 @@ class VideoPreparationStrategy:
                 transcript_meta.id,
                 tenant_id=context.tenant_id,
                 principal_id=context.principal_id,
-                motet_id=context.motet_id,
+                project_id=context.project_id,
             )
             segments: list[dict[str, Any]] = list(transcript_meta.metadata.get("segments") or [])
             if not segments and isinstance(payload, (str, bytes)):
@@ -184,7 +184,7 @@ class VideoPreparationStrategy:
                         ),
                         tenant_id=context.tenant_id,
                         principal_id=context.principal_id,
-                        motet_id=context.motet_id,
+                        project_id=context.project_id,
                         role=context.role,
                         conversation_id=context.conversation_id,
                         content_type="text/plain",

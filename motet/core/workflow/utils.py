@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-09-28
 
 Description:
     Utility functions for workflow command discovery, validation, and parameter
@@ -41,9 +41,9 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, TYPE_CHECKING
+from typing import Any, Callable, Dict, TYPE_CHECKING
 
-from ..registry import parse_qualified_name, qualify_with_default_namespace
+from ..registry import qualify_with_default_namespace
 
 if TYPE_CHECKING:
     from . import Workflow
@@ -80,7 +80,7 @@ def get_command_by_name(name: str) -> Callable:
     Get command function by name using unified CommandTypeRegistry.
 
     This is a convenience wrapper around CommandTypeRegistry for workflow execution.
-    All commands are automatically registered via @distributed_command decorator.
+    All commands are automatically registered via the @motet.command decorator.
     """
     from motet.core.commands.command_type_registry import command_type_registry
 
@@ -91,20 +91,6 @@ def get_command_by_name(name: str) -> Callable:
         raise ValueError(f"Unknown command '{name}'. Available commands: {available}")
 
     return registration.implementation
-
-
-def list_registered_commands() -> List[str]:
-    """List all registered command names."""
-    from motet.core.commands.command_type_registry import command_type_registry
-
-    # Backward-compat: return legacy unprefixed names when in core namespace.
-    names: List[str] = []
-    for command_type in command_type_registry.get_command_types():
-        namespace, local_name = parse_qualified_name(command_type)
-        if namespace == "core" and local_name:
-            names.append(local_name)
-        names.append(command_type)
-    return sorted(set(names))
 
 
 def validate_workflow(workflow: Workflow) -> None:
@@ -206,9 +192,9 @@ def substitute_parameters(data: Dict[str, Any], context: Dict[str, Any]) -> Dict
       a larger string. Consumers therefore see ``None`` / ``""`` instead of
       the literal ``{{...}}`` template — no downstream "unsubstituted
       template" sniffing is needed.
-    - Legacy single-brace ``{path}`` placeholders keep the historical
-      leave-literal behavior on a miss, so prose that legitimately contains
-      ``{word}`` is never silently deleted.
+    - Single-brace ``{path}`` placeholders resolve when the path exists and
+      stay literal on a miss, so prose that legitimately contains ``{word}``
+      is never silently deleted.
     """
     import json
     import re

@@ -5,33 +5,56 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-02
 
 Description:
-    Redis Command Data Manager for the Motet distributed framework.
-    Parent wait loads ``cmd:outcome`` via ``retrieve_command_wait_outcome``,
-    which resolves ``_redis_result_key`` pointers into ``cmd:result`` so
-    unary ``motet.do`` and gather/map join see the body (issues
-    #229 / #242).
+    Stores and reads a command's sealed data (``cmd:data``), its outcome
+    (``cmd:outcome``: the envelope its waiter reads, holding the result)
+    and its metadata (``cmd:meta``) in the tenant's keyspace. Parent wait,
+    unary ``motet.do`` and gather/map join load ``cmd:outcome`` via
+    ``retrieve_command_wait_outcome`` / ``find_command_wait_outcome``.
 
 Dependencies:
-    - typing: Type hints and annotations
-    - Base interfaces and implementations
+    - msgpack: the stored blob
+    - motet.core.security.envelope_helper: envelope encrypt/decrypt under the tenant key
+    - motet.core.security.record_errors: ``RecordUnreadable`` for a blob that does not open
 
 Usage:
-    from motet.core.distributed.redis_command_data_manager import RedisCommandDataManager
+    from motet.core.distributed.redis_command_data_manager import get_redis_command_data_manager
 
-    envelope = manager.retrieve_command_wait_outcome(command_id, tenant_id=tid)
+    manager = get_redis_command_data_manager()
+    envelope = manager.retrieve_command_wait_outcome(command_id, tenant_id=tid, project_id=pid)  # finished child
+    maybe = manager.find_command_wait_outcome(command_id, tenant_id=tid, project_id=pid)  # None when not stored
 
 Notes:
-    - Provides core functionality
-    - Integrates with distributed architecture
+    - Three answers, never confused: absent (``find_*`` returns None;
+      ``retrieve_*`` raises ``CommandResultMissing``, command data
+      ``CommandDataMissing``), unreadable (a blob that is not MsgPack, an
+      envelope that is malformed or fails its AES-GCM tag, a DEK no KEK of
+      the tenant opens: ``RecordUnreadable``, logged
+      ``stored_record_unreadable``), and an outage (Valkey, or a KEK that
+      could not be fetched), which propagates as itself.
+    - A read binds the AAD to the command id in the key it read
+      (``cmd:{data|outcome}:{id}``), never to the id in the blob's
+      plaintext metadata: another command's blob under this key is
+      unreadable, not that command's answer.
+    - A read binds the tenant and project the caller passes (the command's
+      identity from its context, envelope or ``cmd:meta`` row), never the
+      ``project_id`` in the blob's plaintext metadata or the tenant in its
+      envelope. ``tenant_id`` and ``project_id`` are required keyword
+      arguments on every read; a blank one with encryption on raises
+      ``ValueError`` before anything is read. A blob sealed for another
+      project is ``RecordUnreadable``.
     - cmd:meta updates resolve ``{tenant}:cmd:meta:{id}`` when tenant_id is
-      omitted. A logical-only HGETALL leaves status at executing.
-    - ``cmd:outcome.result`` may be ``{_redis_result_key:...}`` for large
-      children; hydrate happens on retrieve, not at each waiter.
-    - Outcome GET uses the async binary client on a command portal so
-      parallel hydrates overlap on the Taskiq loop.
+      omitted. A logical-only HGETALL leaves status at executing. An update
+      over a ``cmd:meta`` envelope that does not open raises
+      ``RecordUnreadable`` instead of writing a fresh one.
+    - The outcome holds the command's result itself, whatever its size; it
+      is kept two times the command's timeout and at least five minutes.
+    - A command's own records are read and written through ``_io``, the
+      binary client that awaits the Taskiq loop on a command portal, so
+      one command's bookkeeping does not stall the others and parallel
+      reads overlap.
 """
 
 
@@ -39,33 +62,31 @@ import json
 import msgpack
 import structlog
 import time
-import os
-import hashlib
-from datetime import datetime, timedelta
-from typing import Any, Dict, Optional, Union, cast
+from datetime import datetime
+from typing import Any, Dict, Optional, Tuple, cast
 
 from redis import Redis
 
 from motet.core.commands.distributed_types import AGENTIC_LOOP_ITERATION_META_KEY
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 from .redis_manager import (
     get_sync_binary_redis_client,
-    get_redis_manager,
 )
-from .tenant_keys import decode_redis_id, tenant_key
+from .tenant_keys import command_id_from_cmd_key, command_key, tenant_or_platform_key
 from ..security.encryption_service import get_encryption_service, EncryptionError
 from ..security.aad_helpers import compute_command_data_aad, compute_command_result_aad
 from ..security.envelope_helper import (
     envelope_encrypt_bytes,
     envelope_decrypt_bytes,
+    envelope_decrypt_json,
 )
 from ..security.aad_helpers import compute_cmd_meta_aad
 from ..security.encryption_contexts import EncryptionContext
-from ..security.json_helpers import json_dumps_compact, json_loads
-from ..security.redis_decode_helpers import normalize_redis_str_mapping
+from ..security.record_errors import RecordUnreadable, decrypt_failures, unreadable_record
+from ..security.json_helpers import json_dumps_compact
+from ..utils.redis_decode import normalize_redis_str_mapping
 
-# Debug mode configuration
-DEBUG_COMMAND_DATA_TTL = int(os.getenv("MOTET_DEBUG_COMMAND_DATA_TTL", "3600"))  # 1 hour
 
 # Keep minimal routing/ops fields plaintext; encrypt the rest into `_envelope`.
 _CMD_META_PLAINTEXT_KEYS = frozenset({
@@ -80,7 +101,7 @@ _CMD_META_PLAINTEXT_KEYS = frozenset({
     "status",
     "duration_ms",
     "tenant_id",
-    "motet_id",
+    "project_id",
     "principal_id",
     AGENTIC_LOOP_ITERATION_META_KEY,
 })
@@ -90,6 +111,38 @@ _CMD_META_PLAINTEXT_UPDATE_KEYS = _CMD_META_PLAINTEXT_KEYS | {
 }
 
 logger = structlog.get_logger(__name__)
+
+
+class CommandResultMissing(ValueError):
+    """Nothing is stored at the key: it was never written, or it expired."""
+
+
+class CommandDataMissing(ValueError):
+    """No command data is stored at the key: it was never written, or it expired."""
+
+
+def _command_id_of(key: str, kinds: Tuple[str, ...]) -> str:
+    """The command id in ``[{tenant}:]cmd:{kind}:{id}``: what the blob's AAD must name.
+
+    Read from the key, never from the blob's own metadata, so a blob moved
+    under another command's key does not open.
+    """
+    for kind in kinds:
+        command_id = command_id_from_cmd_key(key, kind)
+        if command_id:
+            return command_id
+    raise ValueError(f"not a command {'/'.join(kinds)} key: {key}")
+
+
+def _unpack_storage(data_bytes: bytes, store: str, key: str, tenant_id: Optional[str]) -> Dict[str, Any]:
+    """The stored MsgPack mapping; ``RecordUnreadable`` when the bytes are not one."""
+    try:
+        storage_data = msgpack.unpackb(data_bytes, raw=False)
+    except (msgpack.exceptions.UnpackException, ValueError, TypeError) as exc:
+        raise unreadable_record(store, key, tenant_id, exc) from exc
+    if not isinstance(storage_data, dict):
+        raise unreadable_record(store, key, tenant_id, ValueError("stored value is not a mapping"))
+    return storage_data
 
 
 class RedisCommandDataManager:
@@ -110,7 +163,6 @@ class RedisCommandDataManager:
         else:
             self.redis = redis_client
         self.default_ttl = ttl_seconds
-        self._debug_mode = False  # Will be set based on environment
         self._enable_encryption = enable_encryption
         self._encryption_service = None
         if self._enable_encryption:
@@ -125,75 +177,66 @@ class RedisCommandDataManager:
                     exc_info=True,
                 )
                 raise RuntimeError("Encryption is enabled but encryption service is unavailable") from e
-        self._redis_manager = None
 
-    def _get_redis_manager(self):
-        if self._redis_manager is None:
-            try:
-                self._redis_manager = get_redis_manager()
-            except Exception as e:
-                logger.warning("Failed to initialize UnifiedRedisManager", error=str(e))
-                self._redis_manager = None
-        return self._redis_manager
+    @property
+    def _io(self) -> Any:
+        """This manager's client for a command's own records, portal-aware.
+
+        Inside a command (a worker's loop) each operation awaits the loop, so
+        one command's bookkeeping does not stall every other command for the
+        length of a Valkey round trip. Off a portal it is ``self.redis``.
+        """
+        from motet.core.distributed.redis_manager import get_portal_redis_client
+
+        return get_portal_redis_client("command_data_manager", binary=True, sync_client=self.redis)
 
     def _command_key(self, kind: str, command_id: str, tenant_id: Optional[str] = None) -> str:
-        logical = f"cmd:{kind}:{command_id}"
-        tid = (tenant_id or "").strip()
-        return tenant_key(tid, logical) if tid else logical
+        return command_key(tenant_id, kind, command_id)
 
     def _resolve_cmd_meta_key(
         self, command_id: str, tenant_id: Optional[str] = None
     ) -> tuple[str, Dict[Any, Any]]:
         """
-        Find the cmd:meta hash for *command_id*.
+        Find the ``{tenant}:cmd:meta:{id}`` hash for *command_id*.
 
-        Writers store ``{tenant}:cmd:meta:{id}``. Updates that omit tenant_id
-        must still find that key; otherwise status stays ``executing``.
+        With a tenant, only that key is read: a miss means the meta is gone,
+        and searching further could update another tenant's row. Without one,
+        a fleet process (the platform worker, the API) reads each tenant's
+        ``{tenant}:cmd:meta:{id}`` in turn so the status does not stay
+        ``executing``; a tenant or blank worker (a seat) never looks past its
+        own tenant.
         """
-        logical = f"cmd:meta:{command_id}"
-        tid = (tenant_id or "").strip()
-        candidates = [tenant_key(tid, logical)] if tid else [logical]
-        seen: set[str] = set()
-        for key in candidates:
-            if key in seen:
-                continue
-            seen.add(key)
-            existing = self.redis.hgetall(key)
-            if existing:
-                return key, cast(Dict[Any, Any], existing)
-        for raw_key in self.redis.scan_iter(match=f"*:cmd:meta:{command_id}", count=10):
-            key = decode_redis_id(raw_key)
-            if key in seen:
-                continue
-            seen.add(key)
-            existing = self.redis.hgetall(key)
-            if existing:
-                return key, cast(Dict[Any, Any], existing)
-        return logical, {}
-
-    def _get_bytes_with_fallback(self, key: str, tenant_id: Optional[str] = None) -> tuple[Optional[bytes], str]:
-        """GET key, then the tenant-prefixed/legacy alternate when tenant_id is known."""
-        tid = (tenant_id or "").strip()
-        candidates = (key,)
+        tid = normalize_tenant_id(tenant_id)
         if tid:
-            logical = key
-            prefix = f"{tid}:"
-            if logical.startswith(prefix):
-                logical = logical[len(prefix) :]
-            candidates = (tenant_key(tid, logical),)
+            key = command_key(tid, "meta", command_id)
+            return key, cast(Dict[Any, Any], self._io.hgetall(key) or {})
+        from motet.core.workers.worker_assignment import serves_whole_fleet
 
-        from motet.core.distributed.redis_manager import portal_redis_call
+        if not serves_whole_fleet():
+            logger.warning("cmd_meta_update_without_tenant", command_id=command_id,
+                           note="seats do not scan for another tenant's command")
+            return "", {}
+        from motet.core.distributed.plane_router import pipelined_by_valkey
+        from motet.core.distributed.tenant_valkey_sleep import sweeping
+        from motet.core.tenancy.tenant_projection import for_each_tenant
 
-        for candidate in candidates:
-            data = portal_redis_call(
-                lambda c, k=candidate: c.get(k),
-                client_id="command_data_manager",
-                binary=True,
-                sync_client=self.redis,
-            )
-            if data:
-                return cast(bytes, data), candidate
-        return None, key
+        # A fleet process with no tenant reads each tenant's key (one pipeline per Valkey), never a scan; a sweep,
+        # so a tenant whose Valkey sleeps (it runs no command) is passed over.
+        with sweeping():
+            keys = [command_key(owner, "meta", command_id) for owner in for_each_tenant(self.redis, platform=True)]
+            found = pipelined_by_valkey(self.redis, keys, lambda pipe, key: pipe.hgetall(key))
+        for key, existing in zip(keys, found):
+            if existing and not isinstance(existing, Exception):
+                return key, cast(Dict[Any, Any], existing)
+        return "", {}
+
+    def _get_bytes(self, key: str, tenant_id: Optional[str] = None) -> tuple[Optional[bytes], str]:
+        """GET *key*, moved under ``{tenant_id}:`` (a logical ``cmd:`` key, the platform tenant's without one); (data, key read)."""
+        if normalize_tenant_id(tenant_id) or key.startswith("cmd:"):
+            key = tenant_or_platform_key(tenant_id, key)
+
+        data = self._io.get(key)
+        return (cast(bytes, data) if data else None), key
     
     def _serialize_for_msgpack(self, obj):
         """
@@ -263,38 +306,13 @@ class RedisCommandDataManager:
             return max(command_timeout_seconds * 2, 300)
         return self.default_ttl
     
-    def _get_debug_ttl(self, base_ttl: int, command_type: str) -> int:
-        """
-        Get debug-aware TTL for command data.
-        
-        Args:
-            base_ttl: Base TTL in seconds
-            command_type: Type of command for debug categorization
-            
-        Returns:
-            Extended TTL if in debug mode, otherwise base TTL
-        """
-        if not self._debug_mode:
-            return base_ttl
-        
-        # Debug mode: extend TTL significantly for investigation
-        debug_extensions = {
-            "core.agent_turn": 3600,          # 1 hour for turn commands
-            "core.model_inference": 1800,    # 30 minutes for model commands
-            "core.tool_execution": 900,      # 15 minutes for tool commands
-            "core.workflow_execution": 7200, # 2 hours for workflow commands
-        }
-        
-        extension = debug_extensions.get(command_type, 1800)  # Default 30 minutes
-        return base_ttl + extension
-
     def _encrypt_storage_payload(
         self,
         payload: Dict[str, Any],
         tenant_id: Optional[str],
         command_id: str,
         context: str,
-        motet_id: Optional[str] = None
+        project_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Encrypt a payload using envelope encryption, returning the storage blob and metrics.
@@ -304,7 +322,7 @@ class RedisCommandDataManager:
             tenant_id: Tenant identifier (required for encryption).
             command_id: Command identifier (for logging).
             context: Textual context for logging (e.g., "command_data", "command_result").
-            motet_id: Motet identifier (required for encryption, used in AAD).
+            project_id: Project identifier (required for encryption, used in AAD).
 
         Returns:
             Dict with keys:
@@ -328,21 +346,21 @@ class RedisCommandDataManager:
                 "encryption_mode": encryption_mode,
             }
 
-        tenant_id_s = (tenant_id or "").strip()
+        tenant_id_s = normalize_tenant_id(tenant_id)
         if not tenant_id_s:
             raise ValueError(f"tenant_id is required for {context} encryption")
         if not self._encryption_service:
             raise RuntimeError(f"Encryption is enabled but encryption service is unavailable for {context}")
 
-        # ADR-0056 hardening: Bind ciphertext to (tenant_id, motet_id, command_id, payload context)
-        # to prevent cut-and-paste substitution across commands within the same tenant and across motets.
-        motet_id_s = (motet_id or "").strip()
-        if not motet_id_s:
-            raise ValueError(f"motet_id is required for {context} encryption")
+        # ADR-0056 hardening: Bind ciphertext to (tenant_id, project_id, command_id, payload context)
+        # to prevent cut-and-paste substitution across commands within the same tenant and across projects.
+        project_id_s = (project_id or "").strip()
+        if not project_id_s:
+            raise ValueError(f"project_id is required for {context} encryption")
         if context == EncryptionContext.COMMAND_DATA.value:
-            aad = compute_command_data_aad(command_id=command_id, tenant_id=tenant_id_s, motet_id=motet_id_s)
+            aad = compute_command_data_aad(command_id=command_id, tenant_id=tenant_id_s, project_id=project_id_s)
         elif context == EncryptionContext.COMMAND_RESULT.value:
-            aad = compute_command_result_aad(command_id=command_id, tenant_id=tenant_id_s, motet_id=motet_id_s)
+            aad = compute_command_result_aad(command_id=command_id, tenant_id=tenant_id_s, project_id=project_id_s)
         else:
             aad = None
 
@@ -396,25 +414,54 @@ class RedisCommandDataManager:
             )
             raise RuntimeError(f"Failed to encrypt {context}: {e}") from e
 
+    def _aad_scope(
+        self, tenant_id: Optional[str], project_id: Optional[str], context: str
+    ) -> Tuple[str, str]:
+        """The (tenant, project) a read binds into the AAD: the caller's, never the blob's.
+
+        The blob's ``metadata`` and envelope sit in plaintext beside the
+        ciphertext, so a binding taken from them would protect nothing. With
+        encryption on, a read without both raises ``ValueError`` before
+        anything is read: a caller that does not know the command's identity
+        has a bug, and the record is never guessed open.
+        """
+        tenant_s = normalize_tenant_id(tenant_id)
+        project_s = (project_id or "").strip()
+        if self._enable_encryption:
+            if not tenant_s:
+                raise ValueError(f"tenant_id is required to read {context}: pass the command's tenant")
+            if not project_s:
+                raise ValueError(f"project_id is required to read {context}: pass the command's project")
+        return tenant_s, project_s
+
     def _decrypt_storage_payload(
         self,
         storage_data: Dict[str, Any],
-        tenant_id: Optional[str],
+        tenant_id: str,
         command_id: str,
         context: str,
         payload_field: str,
-        motet_id: Optional[str] = None
+        project_id: str,
+        key: str = "",
     ) -> Dict[str, Any]:
         """
         Decrypt a storage payload produced by _encrypt_storage_payload.
 
+        The AAD binds ``tenant_id``, ``project_id`` and ``command_id`` as the
+        caller passed them (``_aad_scope``); nothing is read from the blob's
+        plaintext metadata or envelope. A payload that is there but does not
+        open (wrong key or AAD, a DEK no KEK opens, a malformed envelope)
+        raises ``RecordUnreadable``. An outage (a KEK that could not be
+        fetched) propagates as itself.
+
         Args:
             storage_data: Raw dict retrieved from Redis.
-            tenant_id: Optional tenant_id supplied externally.
-            command_id: Command identifier for logging.
+            tenant_id: The command's tenant, bound into the AAD.
+            command_id: The command id in the key read, bound into the AAD.
             context: Logging context ("command_data" / "command_result").
             payload_field: Field containing the payload ("data" or "result").
-            motet_id: Optional motet_id for AAD computation. Falls back to metadata if not provided.
+            project_id: The command's project, bound into the AAD.
+            key: The Redis key the payload was read from (for the unreadable log line).
 
         Returns:
             Dict with keys:
@@ -432,6 +479,7 @@ class RedisCommandDataManager:
         if not is_encrypted:
             return {
                 "payload": storage_data.get(payload_field, {}),
+                "grant": storage_data.get("grant"),
                 "metadata": metadata,
                 "decryption_time_ms": decryption_time,
                 "encrypted": False,
@@ -439,32 +487,18 @@ class RedisCommandDataManager:
             }
 
         if not self._enable_encryption:
-            raise ValueError("Encrypted payload found but encryption service not available")
+            raise RuntimeError("Encrypted payload found but encryption service not available")
         enc = self._encryption_service
         if enc is None:
-            raise ValueError("Encrypted payload found but encryption service not available")
+            raise RuntimeError("Encrypted payload found but encryption service not available")
 
+        resolved_tenant_id_s, project_id_s = self._aad_scope(tenant_id, project_id, context)
         decrypt_start = time.time()
         try:
-            # Try caller-provided tenant_id first, then fall back to envelope's tenant_id
-            resolved_tenant_id_s = (tenant_id or "").strip()
-            if not resolved_tenant_id_s:
-                # Try to read tenant_id from the envelope (stored during encryption)
-                encryption_blob = storage_data.get("encryption", {})
-                resolved_tenant_id_s = (encryption_blob.get("tenant_id") or "").strip()
-            if not resolved_tenant_id_s:
-                # Fail closed: we require tenant_id to compute AAD and decrypt envelope payloads.
-                raise ValueError(f"tenant_id is required for {context} decryption (not provided by caller and not in envelope)")
-
-            # Get motet_id: prefer explicit parameter, then metadata - require it for decryption
-            motet_id_s = (motet_id or "").strip() or (metadata.get("motet_id") or "").strip()
-            if not motet_id_s:
-                raise ValueError(f"motet_id is required for {context} decryption (not provided by caller and not in metadata)")
-
             if context == EncryptionContext.COMMAND_DATA.value:
-                aad = compute_command_data_aad(command_id=command_id, tenant_id=resolved_tenant_id_s, motet_id=motet_id_s)
+                aad = compute_command_data_aad(command_id=command_id, tenant_id=resolved_tenant_id_s, project_id=project_id_s)
             elif context == EncryptionContext.COMMAND_RESULT.value:
-                aad = compute_command_result_aad(command_id=command_id, tenant_id=resolved_tenant_id_s, motet_id=motet_id_s)
+                aad = compute_command_result_aad(command_id=command_id, tenant_id=resolved_tenant_id_s, project_id=project_id_s)
             else:
                 aad = None
 
@@ -490,27 +524,28 @@ class RedisCommandDataManager:
 
             return {
                 "payload": payload,
+                "grant": decrypted_storage_data.get("grant"),
                 "metadata": metadata,
                 "decryption_time_ms": decryption_time,
                 "encrypted": True,
                 "tenant_id": resolved_tenant_id,
                 "dek_unwrap_time_ms": decrypt_result.dek_unwrap_time_ms,
             }
-        except (EncryptionError, ValueError) as e:
-            decryption_time = (time.time() - decrypt_start) * 1000
+        except decrypt_failures() as e:
+            # The record is there: one that does not open is never "absent".
+            raise unreadable_record(context, key or command_id, resolved_tenant_id, e) from e
+        except EncryptionError as e:
+            # A KEK that could not be fetched: an outage, not a fact about the record.
             logger.error(
-                "Failed to decrypt payload",
+                "command_payload_decrypt_unavailable",
                 context=context,
                 command_id=command_id,
                 tenant_id=resolved_tenant_id,
-                motet_id_param=motet_id,
-                motet_id_from_metadata=metadata.get("motet_id") if metadata else None,
                 error=str(e),
                 error_type=type(e).__name__,
-                decryption_time_ms=round(decryption_time, 2),
-                exc_info=True
+                decryption_time_ms=round((time.time() - decrypt_start) * 1000, 2),
             )
-            raise ValueError(f"Failed to decrypt {context}: {e}") from e
+            raise
     
     def store_command_data(
         self, 
@@ -519,7 +554,8 @@ class RedisCommandDataManager:
         command_timeout_seconds: Optional[int] = None,
         command_type: str = "unknown",
         tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None
+        project_id: Optional[str] = None,
+        user_grant: Optional[str] = None,
     ) -> str:
         """
         Store command data and return Redis key.
@@ -530,7 +566,9 @@ class RedisCommandDataManager:
             command_timeout_seconds: Command timeout for TTL calculation
             command_type: Type of command for debug categorization
             tenant_id: Optional tenant ID for encryption (required if encryption enabled)
-            motet_id: Optional motet ID for encryption (required if encryption enabled)
+            project_id: Optional project ID for encryption (required if encryption enabled)
+            user_grant: The command's user grant (compact JWT); stored beside the
+                data inside the encrypted blob, and dropped when encryption is off
             
         Returns:
             Redis key where data was stored
@@ -538,15 +576,14 @@ class RedisCommandDataManager:
         if self._enable_encryption:
             if not tenant_id:
                 raise ValueError("tenant_id is required for command data encryption")
-            if not motet_id:
-                raise ValueError("motet_id is required for command data encryption")
+            if not project_id:
+                raise ValueError("project_id is required for command data encryption")
         
         start_time = time.time()
         try:
             # Calculate TTL based on command timeout
             ttl_start = time.time()
-            base_ttl = self.calculate_redis_ttl(command_timeout_seconds)
-            debug_ttl = self._get_debug_ttl(base_ttl, command_type)
+            ttl_seconds = self.calculate_redis_ttl(command_timeout_seconds)
             ttl_time = (time.time() - ttl_start) * 1000  # Convert to ms
             
             # Store with metadata
@@ -554,18 +591,22 @@ class RedisCommandDataManager:
             
             # Prepare storage data
             prep_start = time.time()
-            storage_data = {
+            storage_data: Dict[str, Any] = {
                 "data": data,
                 "metadata": {
                     "command_type": command_type,
                     "stored_at": datetime.utcnow().isoformat(),
-                    "ttl_seconds": debug_ttl,
-                    "debug_mode": self._debug_mode,
-                    "original_ttl": base_ttl,
+                    "ttl_seconds": ttl_seconds,
                     "command_id": command_id,
-                    "motet_id": motet_id  # Store motet_id in metadata for retrieval
+                    "project_id": project_id  # informational: a read binds the caller's project, never this
                 }
             }
+            if user_grant:
+                if self._enable_encryption and tenant_id:
+                    storage_data["grant"] = user_grant
+                else:
+                    # A grant is a bearer credential: never at rest in plaintext.
+                    logger.warning("command_user_grant_dropped_unencrypted", command_id=command_id)
             
             # Serialize datetime objects and Pydantic models before MsgPack serialization
             # This prevents "can not serialize 'datetime.datetime' object" errors
@@ -580,7 +621,7 @@ class RedisCommandDataManager:
                 tenant_id,
                 command_id,
                 context=EncryptionContext.COMMAND_DATA.value,
-                motet_id=motet_id,
+                project_id=project_id,
             )
             storage_data = encryption_meta["storage"]
             encryption_time = encryption_meta["encryption_time_ms"]
@@ -594,8 +635,8 @@ class RedisCommandDataManager:
             
             # Store in Redis
             redis_start = time.time()
-            ttl_int = int(debug_ttl)
-            self.redis.setex(key, ttl_int, serialized_data)
+            ttl_int = int(ttl_seconds)
+            self._io.setex(key, ttl_int, serialized_data)
             redis_time = (time.time() - redis_start) * 1000  # Convert to ms
             
             total_time = (time.time() - start_time) * 1000  # Convert to ms
@@ -606,7 +647,7 @@ class RedisCommandDataManager:
                 command_type=command_type,
                 tenant_id=tenant_id,
                 encrypted=self._enable_encryption and tenant_id is not None,
-                ttl_seconds=debug_ttl,
+                ttl_seconds=ttl_seconds,
                 data_size_bytes=len(serialized_data),
                 timing_ms={
                     "total": round(total_time, 2),
@@ -632,98 +673,98 @@ class RedisCommandDataManager:
             raise RuntimeError(f"Failed to store command data: {e}") from e
     
     
-    def retrieve_command_data(self, key: str, tenant_id: Optional[str] = None, motet_id: Optional[str] = None) -> Dict[str, Any]:
+    def retrieve_command_data(
+        self, key: str, *, tenant_id: Optional[str], project_id: Optional[str]
+    ) -> Dict[str, Any]:
+        """Retrieve command data from Redis (never the user grant stored with it)."""
+        return self.retrieve_command_data_and_grant(key, tenant_id=tenant_id, project_id=project_id)[0]
+
+    def retrieve_command_data_and_grant(
+        self, key: str, *, tenant_id: Optional[str], project_id: Optional[str]
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
         """
-        Retrieve command data from Redis.
+        Retrieve command data and the user grant stored with it (None when there is none).
         
         Args:
             key: Redis key to retrieve data from
-            tenant_id: Optional tenant ID for decryption (required if data is encrypted)
-            motet_id: Optional motet ID for decryption (used in AAD, falls back to metadata)
+            tenant_id: The command's tenant (bound into the AAD; required with encryption on)
+            project_id: The command's project (bound into the AAD; required with encryption on)
             
         Returns:
             Command data dictionary
             
         Raises:
-            ValueError: If data not found or expired
-            EncryptionError: If decryption fails
+            ValueError: Encryption is on and tenant_id or project_id is blank (nothing is read)
+            CommandDataMissing: Nothing is stored at the key (never written, or expired)
+            RecordUnreadable: Data is stored but does not decode or decrypt
+            EncryptionError: The tenant's key could not be fetched (an outage)
         """
+        tenant_id, project_id = self._aad_scope(tenant_id, project_id, EncryptionContext.COMMAND_DATA.value)
         start_time = time.time()
-        try:
-            # Retrieve from Redis
-            redis_start = time.time()
-            data, key = self._get_bytes_with_fallback(key, tenant_id)
-            redis_time = (time.time() - redis_start) * 1000  # Convert to ms
-            
-            if not data:
-                raise ValueError(f"Command data not found or expired: {key}")
-            data_bytes = cast(bytes, data)
+        # Retrieve from Redis
+        redis_start = time.time()
+        data, key = self._get_bytes(key, tenant_id)
+        redis_time = (time.time() - redis_start) * 1000  # Convert to ms
 
-            # Deserialize MsgPack data
-            deserialize_start = time.time()
-            storage_data = msgpack.unpackb(data_bytes, raw=False)
-            deserialize_time = (time.time() - deserialize_start) * 1000  # Convert to ms
-            
-            # Check if data is encrypted
-            is_encrypted = storage_data.get("encrypted", False)
-            metadata = storage_data.get("metadata", {}) or {}
-            
-            extract_start = time.time()
-            # Pass motet_id through - _decrypt_storage_payload handles resolution from metadata if needed
-            decrypt_result = self._decrypt_storage_payload(
-                storage_data,
-                tenant_id,
-                metadata.get("command_id", key),
-                context=EncryptionContext.COMMAND_DATA.value,
-                payload_field="data",
-                motet_id=motet_id
-            )
-            command_data = decrypt_result["payload"] or {}
-            metadata = decrypt_result["metadata"] or metadata
-            decryption_time = decrypt_result["decryption_time_ms"]
-            is_encrypted = decrypt_result["encrypted"]
-            tenant_id = decrypt_result["tenant_id"]
-            extract_time = 0 if is_encrypted else (time.time() - extract_start) * 1000
-            
-            total_time = (time.time() - start_time) * 1000  # Convert to ms
-            
-            # Debug: Check what data we're retrieving
-            # Note: Avoid noisy prints; log structured metadata only.
-            if "messages" in command_data and isinstance(command_data.get("messages"), list):
-                logger.debug(
-                    "retrieve_command_data_messages_summary",
-                    key=key,
-                    command_id=metadata.get("command_id", key),
-                    message_count=len(command_data.get("messages", [])),
-                )
-            
-            logger.info(
-                "Retrieved command data from Redis",
+        if not data:
+            logger.error("Command data not found or expired", key=key)
+            raise CommandDataMissing(f"Command data not found or expired: {key}")
+        data_bytes = cast(bytes, data)
+
+        # Deserialize MsgPack data
+        deserialize_start = time.time()
+        storage_data = _unpack_storage(data_bytes, EncryptionContext.COMMAND_DATA.value, key, tenant_id)
+        deserialize_time = (time.time() - deserialize_start) * 1000  # Convert to ms
+
+        metadata = storage_data.get("metadata", {}) or {}
+
+        extract_start = time.time()
+        decrypt_result = self._decrypt_storage_payload(
+            storage_data,
+            tenant_id,
+            _command_id_of(key, ("data",)),
+            context=EncryptionContext.COMMAND_DATA.value,
+            payload_field="data",
+            project_id=project_id,
+            key=key,
+        )
+        command_data = decrypt_result["payload"] or {}
+        grant = decrypt_result.get("grant") if decrypt_result.get("encrypted") else None
+        metadata = decrypt_result["metadata"] or metadata
+        decryption_time = decrypt_result["decryption_time_ms"]
+        is_encrypted = decrypt_result["encrypted"]
+        tenant_id = decrypt_result["tenant_id"]
+        extract_time = 0 if is_encrypted else (time.time() - extract_start) * 1000
+
+        total_time = (time.time() - start_time) * 1000  # Convert to ms
+
+        # Note: Avoid noisy prints; log structured metadata only.
+        if "messages" in command_data and isinstance(command_data.get("messages"), list):
+            logger.debug(
+                "retrieve_command_data_messages_summary",
                 key=key,
-                tenant_id=tenant_id,
-                encrypted=is_encrypted,
-                command_type=metadata.get("command_type"),
-                stored_at=metadata.get("stored_at"),
-                data_size_bytes=len(data_bytes),
-                timing_ms={
-                    "total": round(total_time, 2),
-                    "redis_operation": round(redis_time, 2),
-                    "deserialization": round(deserialize_time, 2),
-                    "decryption": round(decryption_time, 2),
-                    "data_extraction": round(extract_time, 2)
-                }
+                command_id=metadata.get("command_id", key),
+                message_count=len(command_data.get("messages", [])),
             )
-            
-            return command_data
-            
-        except Exception as e:
-            logger.error(
-                "Failed to retrieve command data from Redis",
-                key=key,
-                error=str(e),
-                exc_info=True
-            )
-            raise ValueError(f"Command data not found or expired: {key}") from e
+
+        logger.info(
+            "Retrieved command data from Redis",
+            key=key,
+            tenant_id=tenant_id,
+            encrypted=is_encrypted,
+            command_type=metadata.get("command_type"),
+            stored_at=metadata.get("stored_at"),
+            data_size_bytes=len(data_bytes),
+            timing_ms={
+                "total": round(total_time, 2),
+                "redis_operation": round(redis_time, 2),
+                "deserialization": round(deserialize_time, 2),
+                "decryption": round(decryption_time, 2),
+                "data_extraction": round(extract_time, 2)
+            }
+        )
+
+        return command_data, grant
     
     def store_command_result(
         self, 
@@ -732,7 +773,7 @@ class RedisCommandDataManager:
         command_timeout_seconds: Optional[int] = None,
         command_type: str = "unknown",
         tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         kind: str = "result",
     ) -> str:
         """
@@ -744,7 +785,7 @@ class RedisCommandDataManager:
             command_timeout_seconds: Command timeout for TTL calculation (optional)
             command_type: Type of command for debug categorization
             tenant_id: Optional tenant ID used for encryption (required if encryption enabled)
-            motet_id: Optional motet ID used for encryption (required if encryption enabled)
+            project_id: Optional project ID used for encryption (required if encryption enabled)
             kind: ``result`` (domain / large-payload / debug) or ``outcome``
                 (parent wait envelope, issue #229). Do not overwrite ``result``
                 with the wait envelope — large results already live there.
@@ -753,13 +794,13 @@ class RedisCommandDataManager:
             Redis key where result was stored
             
         Raises:
-            ValueError: If tenant_id or motet_id is required but not provided
+            ValueError: If tenant_id or project_id is required but not provided
         """
         if self._enable_encryption:
             if not tenant_id:
                 raise ValueError("tenant_id is required for command result encryption")
-            if not motet_id:
-                raise ValueError("motet_id is required for command result encryption")
+            if not project_id:
+                raise ValueError("project_id is required for command result encryption")
         
         start_time = time.time()
         try:
@@ -769,8 +810,7 @@ class RedisCommandDataManager:
                 # Use the original TTL calculation for large results
                 ttl = self.calculate_redis_ttl(command_timeout_seconds)
             else:
-                # Use debug-aware TTL for debugging purposes
-                ttl = DEBUG_COMMAND_DATA_TTL if self._debug_mode else self.default_ttl
+                ttl = self.default_ttl
             ttl_time = (time.time() - ttl_start) * 1000  # Convert to ms
             
             # Store result with metadata
@@ -785,8 +825,7 @@ class RedisCommandDataManager:
                     "stored_at": datetime.utcnow().isoformat(),
                     "ttl_seconds": ttl,
                     "result_type": type(result).__name__,
-                    "debug_mode": self._debug_mode,
-                    "motet_id": motet_id  # Store motet_id in metadata for retrieval
+                    "project_id": project_id  # informational: a read binds the caller's project, never this
                 }
             }
             
@@ -803,7 +842,7 @@ class RedisCommandDataManager:
                 tenant_id,
                 command_id,
                 context=EncryptionContext.COMMAND_RESULT.value,
-                motet_id=motet_id,
+                project_id=project_id,
             )
             storage_data = encryption_meta["storage"]
             encryption_time = encryption_meta["encryption_time_ms"]
@@ -817,7 +856,7 @@ class RedisCommandDataManager:
             
             # Store in Redis
             redis_start = time.time()
-            self.redis.setex(key, ttl, serialized_data)
+            self._io.setex(key, ttl, serialized_data)
             redis_time = (time.time() - redis_start) * 1000  # Convert to ms
             
             total_time = (time.time() - start_time) * 1000  # Convert to ms
@@ -859,13 +898,14 @@ class RedisCommandDataManager:
         envelope: Dict[str, Any],
         *,
         tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         command_timeout_seconds: Optional[int] = None,
     ) -> str:
         """Persist the parent-wait envelope at ``cmd:outcome:{command_id}`` (#229).
 
-        ``envelope.result`` may be a ``{_redis_result_key}`` pointer. Retrieve
-        hydrates it; do not duplicate the large body here.
+        The envelope holds the command's result itself, whatever its size.
+        It is kept two times the command's timeout and at least five minutes
+        (``calculate_redis_ttl``), the default TTL when no timeout is given.
         """
         return self.store_command_result(
             command_id=command_id,
@@ -873,7 +913,7 @@ class RedisCommandDataManager:
             command_timeout_seconds=command_timeout_seconds,
             command_type=str(envelope.get("command_type") or "unknown"),
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             kind="outcome",
         )
 
@@ -883,288 +923,150 @@ class RedisCommandDataManager:
         *,
         tenant_id: Optional[str] = None,
     ) -> bool:
-        """True when ``cmd:outcome:{command_id}`` has a stored body."""
+        """True when ``cmd:outcome:{command_id}`` has a stored body.
+
+        An outage raises: a caller that read it as "nothing stored" would
+        write a synthesized failure over a real outcome.
+        """
         key = self._command_key("outcome", command_id, tenant_id)
-        try:
-            data, _resolved = self._get_bytes_with_fallback(key, tenant_id)
-            return bool(data)
-        except Exception:
-            return False
+        if normalize_tenant_id(tenant_id) or key.startswith("cmd:"):
+            key = tenant_or_platform_key(tenant_id, key)
+        return bool(self._io.exists(key))  # EXISTS: whether it is stored, without reading the result in it
+
+    def find_command_wait_outcome(
+        self,
+        command_id: str,
+        *,
+        tenant_id: Optional[str],
+        project_id: Optional[str],
+    ) -> Any:
+        """The parent-wait envelope (the result inside it), or ``None`` when the child has stored none.
+
+        For a caller that may be asking before the child finished (the join's
+        look before and after its wait): absence is an answer, not an error.
+        Raises ``RecordUnreadable`` when an outcome is stored but does not
+        open; an outage propagates as itself.
+        """
+        key = self._command_key("outcome", command_id, tenant_id)
+        return self.find_command_result(key, tenant_id=tenant_id, project_id=project_id)
 
     def retrieve_command_wait_outcome(
         self,
         command_id: str,
         *,
-        tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        tenant_id: Optional[str],
+        project_id: Optional[str],
     ) -> Any:
-        """Load the parent-wait envelope and resolve any ``cmd:result`` pointer.
+        """Load the parent-wait envelope, the command's result inside it.
 
-        After the result wake, unary ``motet.do`` and gather/map join both
-        call this. Large children store the ADR-0029 body at ``cmd:result``
-        and leave ``{_redis_result_key: ...}`` in ``cmd:outcome.result``.
-        Hydrate here so waiters never treat the pointer as the envelope.
+        For a caller that knows the child finished (after the result wake):
+        raises ``CommandResultMissing`` when nothing is stored.
         """
         key = self._command_key("outcome", command_id, tenant_id)
-        envelope = self.retrieve_command_result(
-            key, tenant_id=tenant_id, motet_id=motet_id
-        )
-        return self.hydrate_wait_outcome_envelope(
-            envelope,
-            tenant_id=tenant_id,
-            motet_id=motet_id,
-        )
+        return self.retrieve_command_result(key, tenant_id=tenant_id, project_id=project_id)
 
-    def hydrate_wait_outcome_envelope(
-        self,
-        envelope: Any,
-        *,
-        tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
-    ) -> Any:
-        """Replace ``result._redis_result_key`` with the stored command body."""
-        if not isinstance(envelope, dict):
-            return envelope
-        result = envelope.get("result")
-        if not isinstance(result, dict):
-            return envelope
-        redis_key = result.get("_redis_result_key")
-        if not isinstance(redis_key, str) or not redis_key.strip():
-            return envelope
-        redis_key = redis_key.strip()
-        try:
-            full_result = self.retrieve_command_result(
-                redis_key, tenant_id=tenant_id, motet_id=motet_id
-            )
-        except Exception as retrieve_error:
-            logger.error(
-                "wait_outcome_result_rehydrate_failed",
-                command_id=envelope.get("command_id"),
-                outcome_result_key=redis_key,
-                tenant_id=tenant_id,
-                error=str(retrieve_error),
-                error_type=type(retrieve_error).__name__,
-                exc_info=True,
-            )
-            raise ValueError(
-                f"Wait outcome pointed at missing command result: {redis_key}"
-            ) from retrieve_error
-        return {
-            **envelope,
-            "result": full_result,
-            "result_retrieved_from_redis": True,
-        }
-    
-    def retrieve_command_result(self, key: str, tenant_id: Optional[str] = None, motet_id: Optional[str] = None) -> Any:
+    def _read_command_result(
+        self, key: str, tenant_id: Optional[str], project_id: Optional[str]
+    ) -> Tuple[bool, Any, str]:
+        """Read and decode the result at ``key``: ``(found, result, resolved_key)``.
+
+        ``found`` is False when the key holds nothing. Data that is stored but
+        does not decode or decrypt raises ``RecordUnreadable``; an outage (the
+        read or the tenant's key) propagates as itself. A blank tenant or
+        project with encryption on raises ``ValueError`` before the read.
         """
-        Retrieve command result from Redis.
-        
-        Args:
-            key: Redis key to retrieve result from
-            tenant_id: Optional tenant ID for decryption (required if data is encrypted)
-            motet_id: Optional motet ID for decryption (required if data is encrypted, will be read from metadata if not provided)
-            
-        Returns:
-            Command result
-            
-        Raises:
-            ValueError: If result not found or expired
-        """
+        tenant_id, project_id = self._aad_scope(tenant_id, project_id, EncryptionContext.COMMAND_RESULT.value)
         start_time = time.time()
-        try:
-            # Retrieve from Redis
-            redis_start = time.time()
-            data, key = self._get_bytes_with_fallback(key, tenant_id)
-            redis_time = (time.time() - redis_start) * 1000  # Convert to ms
-            
-            if not data:
-                raise ValueError(f"Command result not found or expired: {key}")
-            data_bytes = cast(bytes, data)
+        redis_start = time.time()
+        data, key = self._get_bytes(key, tenant_id)
+        redis_time = (time.time() - redis_start) * 1000  # Convert to ms
+        if not data:
+            return False, None, key
+        data_bytes = cast(bytes, data)
+        # Deserialize MsgPack data
+        deserialize_start = time.time()
+        storage_data = _unpack_storage(data_bytes, EncryptionContext.COMMAND_RESULT.value, key, tenant_id)
+        deserialize_time = (time.time() - deserialize_start) * 1000  # Convert to ms
 
-            # Deserialize MsgPack data
-            deserialize_start = time.time()
-            storage_data = msgpack.unpackb(data_bytes, raw=False)
-            deserialize_time = (time.time() - deserialize_start) * 1000  # Convert to ms
-            
-            metadata = storage_data.get("metadata", {}) or {}
-            
-            extract_start = time.time()
-            # Pass motet_id through - _decrypt_storage_payload handles resolution from metadata if needed
-            decrypt_result = self._decrypt_storage_payload(
-                storage_data,
-                tenant_id,
-                metadata.get("command_id", key),
-                context=EncryptionContext.COMMAND_RESULT.value,
-                payload_field="result",
-                motet_id=motet_id
-            )
-            result = decrypt_result["payload"]
-            metadata = decrypt_result["metadata"] or metadata
-            decrypt_time = decrypt_result["decryption_time_ms"]
-            is_encrypted = decrypt_result["encrypted"]
-            tenant_id = decrypt_result["tenant_id"]
-            extract_time = 0 if is_encrypted else (time.time() - extract_start) * 1000
-            
-            total_time = (time.time() - start_time) * 1000  # Convert to ms
-            
-            logger.info(
-                "Retrieved command result from Redis",
-                key=key,
-                command_id=metadata.get("command_id"),
-                result_type=metadata.get("result_type"),
-                data_size_bytes=len(data_bytes),
-                timing_ms={
-                    "total": round(total_time, 2),
-                    "redis_operation": round(redis_time, 2),
-                    "deserialization": round(deserialize_time, 2),
-                    "data_extraction": round(extract_time, 2),
-                    "decryption": round(decrypt_time, 2)
-                },
-                encrypted=is_encrypted,
-                tenant_id=tenant_id
-            )
-            
-            return result
-            
-        except Exception as e:
-            logger.error(
-                "Failed to retrieve command result from Redis",
-                key=key,
-                error=str(e),
-                exc_info=True
-            )
-            raise ValueError(f"Command result not found or expired: {key}") from e
-    
-    def cleanup_expired_data(self, pattern: str = "cmd:*") -> int:
-        """
-        Clean up expired command data and results.
-        
+        metadata = storage_data.get("metadata", {}) or {}
+
+        extract_start = time.time()
+        decrypt_result = self._decrypt_storage_payload(
+            storage_data,
+            tenant_id,
+            _command_id_of(key, ("outcome", "result")),
+            context=EncryptionContext.COMMAND_RESULT.value,
+            payload_field="result",
+            project_id=project_id,
+            key=key,
+        )
+        result = decrypt_result["payload"]
+        metadata = decrypt_result["metadata"] or metadata
+        decrypt_time = decrypt_result["decryption_time_ms"]
+        is_encrypted = decrypt_result["encrypted"]
+        extract_time = 0 if is_encrypted else (time.time() - extract_start) * 1000
+
+        logger.info(
+            "Retrieved command result from Redis",
+            key=key,
+            command_id=metadata.get("command_id"),
+            result_type=metadata.get("result_type"),
+            data_size_bytes=len(data_bytes),
+            timing_ms={
+                "total": round((time.time() - start_time) * 1000, 2),
+                "redis_operation": round(redis_time, 2),
+                "deserialization": round(deserialize_time, 2),
+                "data_extraction": round(extract_time, 2),
+                "decryption": round(decrypt_time, 2)
+            },
+            encrypted=is_encrypted,
+            tenant_id=decrypt_result["tenant_id"]
+        )
+        return True, result, key
+
+    def find_command_result(
+        self, key: str, *, tenant_id: Optional[str], project_id: Optional[str]
+    ) -> Any:
+        """The result stored at ``key``, or ``None`` when nothing is stored there.
+
         Args:
-            pattern: Redis key pattern to clean up
-            
-        Returns:
-            Number of keys cleaned up
+            key: Redis key to read
+            tenant_id: The command's tenant (bound into the AAD; required with encryption on)
+            project_id: The command's project (bound into the AAD; required with encryption on)
+
+        Raises:
+            RecordUnreadable: The key holds data that does not decode or decrypt
         """
-        try:
-            keys_to_delete = []
-            
-            # Scan for keys matching pattern
-            for key in self.redis.scan_iter(match=pattern):
-                # Check if key exists (not expired)
-                if self.redis.exists(key):
-                    # Get TTL to check if it's close to expiration
-                    ttl = cast(int, self.redis.ttl(key))
-                    if ttl < 60:  # Less than 1 minute left
-                        keys_to_delete.append(key)
-            
-            # Delete expired keys
-            if keys_to_delete:
-                deleted_count = cast(int, self.redis.delete(*keys_to_delete))
-                logger.info(
-                    "Cleaned up expired command data",
-                    deleted_count=deleted_count,
-                    pattern=pattern
-                )
-                return deleted_count
-            
-            return 0
-            
-        except Exception as e:
-            logger.error(
-                "Failed to cleanup expired command data",
-                pattern=pattern,
-                error=str(e),
-                exc_info=True
-            )
-            return 0
-    
-    def get_storage_stats(self) -> Dict[str, Any]:
-        """
-        Get storage statistics for command data.
-        
-        Returns:
-            Dictionary with storage statistics
-        """
-        try:
-            stats = {
-                "total_command_data_keys": 0,
-                "total_command_result_keys": 0,
-                "total_storage_bytes": 0,
-                "oldest_data_age_seconds": 0,
-                "newest_data_age_seconds": 0
-            }
-            
-            oldest_timestamp = None
-            newest_timestamp = None
-            
-            # Scan for command data keys
-            for key in self.redis.scan_iter(match="cmd:data:*"):
-                if self.redis.exists(key):
-                    stats["total_command_data_keys"] += 1
-                    
-                    # Get data size
-                    data = self.redis.get(key)
-                    if data:
-                        blob = cast(bytes, data)
-                        stats["total_storage_bytes"] += len(blob)
-                        
-                        # Parse metadata for timestamps
-                        try:
-                            storage_data = msgpack.unpackb(blob, raw=False)
-                            metadata = storage_data.get("metadata", {})
-                            stored_at = metadata.get("stored_at")
-                            if stored_at:
-                                stored_time = datetime.fromisoformat(stored_at)
-                                if oldest_timestamp is None or stored_time < oldest_timestamp:
-                                    oldest_timestamp = stored_time
-                                if newest_timestamp is None or stored_time > newest_timestamp:
-                                    newest_timestamp = stored_time
-                        except Exception:
-                            pass  # Skip if metadata parsing fails
-            
-            # Scan for command result keys
-            for key in self.redis.scan_iter(match="cmd:result:*"):
-                if self.redis.exists(key):
-                    stats["total_command_result_keys"] += 1
-                    
-                    # Get data size
-                    data = self.redis.get(key)
-                    if data:
-                        stats["total_storage_bytes"] += len(cast(bytes, data))
-            
-            # Calculate age statistics
-            if oldest_timestamp and newest_timestamp:
-                now = datetime.utcnow()
-                stats["oldest_data_age_seconds"] = int((now - oldest_timestamp).total_seconds())
-                stats["newest_data_age_seconds"] = int((now - newest_timestamp).total_seconds())
-            
-            return stats
-            
-        except Exception as e:
-            logger.error(
-                "Failed to get storage statistics",
-                error=str(e),
-                exc_info=True
-            )
-            return {}
-    
-    def set_debug_mode(self, enabled: bool) -> None:
-        """
-        Enable or disable debug mode for extended TTL.
-        
+        _found, result, _key = self._read_command_result(key, tenant_id, project_id)
+        return result
+
+    def retrieve_command_result(
+        self, key: str, *, tenant_id: Optional[str], project_id: Optional[str]
+    ) -> Any:
+        """The result stored at ``key``; the caller knows it was written.
+
         Args:
-            enabled: Whether to enable debug mode
+            key: Redis key to read
+            tenant_id: The command's tenant (bound into the AAD; required with encryption on)
+            project_id: The command's project (bound into the AAD; required with encryption on)
+
+        Raises:
+            CommandResultMissing: Nothing is stored at the key (never written, or expired)
+            RecordUnreadable: The key holds data that does not decode or decrypt
         """
-        self._debug_mode = enabled
-        logger.info("Debug mode changed", enabled=enabled)
-    
+        found, result, resolved_key = self._read_command_result(key, tenant_id, project_id)
+        if not found:
+            logger.error("Command result not found or expired", key=resolved_key)
+            raise CommandResultMissing(f"Command result not found or expired: {resolved_key}")
+        return result
+
     def store_command_metadata(
         self, 
         command_id: str,
         command_type: str,
         task_id: str,
         tenant_id: str,
-        motet_id: str,
+        project_id: str,
         principal_id: str = "",
         conversation_id: str = "",
         parent_command_id: Optional[str] = None,
@@ -1205,22 +1107,21 @@ class RedisCommandDataManager:
                 "status": status,
                 "duration_ms": duration_ms,
                 "tenant_id": tenant_id,
-                "motet_id": motet_id,
+                "project_id": project_id,
                 "principal_id": principal_id,
                 **additional_metadata
             }
             
             key = self._command_key("meta", command_id, tenant_id)
             
-            # Use extended TTL for debug mode
-            ttl = DEBUG_COMMAND_DATA_TTL if self._debug_mode else self.default_ttl
+            ttl = self.default_ttl
             
-            tenant_id_s = (tenant_id or "").strip()
-            motet_id_s = (motet_id or "").strip()
+            tenant_id_s = normalize_tenant_id(tenant_id)
+            project_id_s = (project_id or "").strip()
             if not tenant_id_s:
                 raise ValueError("tenant_id is required for cmd:meta encryption")
-            if not motet_id_s:
-                raise ValueError("motet_id is required for cmd:meta encryption")
+            if not project_id_s:
+                raise ValueError("project_id is required for cmd:meta encryption")
             if not self._enable_encryption or not self._encryption_service:
                 raise RuntimeError("Encryption is required for cmd:meta storage but encryption service is not available")
 
@@ -1237,14 +1138,17 @@ class RedisCommandDataManager:
                 tenant_id=tenant_id_s,
                 encryption_service=self._encryption_service,
                 context=EncryptionContext.CMD_META.value,
-                aad=compute_cmd_meta_aad(command_id=command_id, tenant_id=tenant_id_s, motet_id=motet_id_s),
+                aad=compute_cmd_meta_aad(command_id=command_id, tenant_id=tenant_id_s, project_id=project_id_s),
             ).envelope
 
             mapping: Dict[str, Any] = {k: str(v) for k, v in plaintext.items() if v is not None}
             mapping["_envelope"] = json_dumps_compact(envelope)
 
-            self.redis.hset(key, mapping=mapping)
-            self.redis.expire(key, ttl)
+            # One round trip for the row and its lifetime.
+            pipe = self._io.pipeline(transaction=False)
+            pipe.hset(key, mapping=mapping)
+            pipe.expire(key, ttl)
+            pipe.execute()
             
             logger.info(
                 "Stored command metadata",
@@ -1278,13 +1182,8 @@ class RedisCommandDataManager:
             **updates: Fields to update
         """
         try:
-            tenant_hint = str(updates.get("tenant_id") or "").strip()
+            tenant_hint = normalize_tenant_id(updates.get("tenant_id"))
             key, existing = self._resolve_cmd_meta_key(command_id, tenant_hint)
-            if existing:
-                normalized_probe = normalize_redis_str_mapping(cast(Dict[Any, Any], existing))
-                tenant_hint = tenant_hint or str(normalized_probe.get("tenant_id") or "").strip()
-                if tenant_hint:
-                    key = self._command_key("meta", command_id, tenant_hint)
             if not existing:
                 logger.warning("Command metadata not found for update", command_id=command_id)
                 return
@@ -1297,19 +1196,21 @@ class RedisCommandDataManager:
             if not self._enable_encryption or not self._encryption_service:
                 raise RuntimeError("Encryption is required for cmd:meta updates but encryption service is not available")
 
-            # Decrypt current sensitive payload
-            envelope = json_loads(str(envelope_json))
-            sensitive_current = json_loads(
-                envelope_decrypt_bytes(
-                    envelope=envelope,
-                    encryption_service=self._encryption_service,
-                    context=EncryptionContext.CMD_META.value,
-                    aad=compute_cmd_meta_aad(
-                        command_id=command_id,
-                        tenant_id=(normalized.get("tenant_id") or "").strip(),
-                        motet_id=(normalized.get("motet_id") or "").strip(),
-                    ),
-                ).plaintext.decode("utf-8", errors="ignore")
+            # Decrypt current sensitive payload: one that does not open raises
+            # RecordUnreadable and is never replaced by a fresh one (that would
+            # hide it); a KEK outage propagates.
+            sensitive_current = envelope_decrypt_json(
+                str(envelope_json),
+                self._encryption_service,
+                context=EncryptionContext.CMD_META.value,
+                aad=compute_cmd_meta_aad(
+                    command_id=command_id,
+                    tenant_id=normalize_tenant_id(normalized.get("tenant_id")),
+                    project_id=(normalized.get("project_id") or "").strip(),
+                ),
+                store=EncryptionContext.CMD_META.value,
+                key=key,
+                tenant_id=normalized.get("tenant_id"),
             )
             if not isinstance(sensitive_current, dict):
                 sensitive_current = {}
@@ -1326,7 +1227,7 @@ class RedisCommandDataManager:
                     sensitive_updates[k] = v
 
             sensitive_current.update(sensitive_updates)
-            tenant_id = (plaintext_updates.get("tenant_id") or normalized.get("tenant_id") or "").strip()
+            tenant_id = normalize_tenant_id(plaintext_updates.get("tenant_id") or normalized.get("tenant_id"))
             if not tenant_id:
                 raise ValueError("tenant_id is required for cmd:meta encryption (update)")
 
@@ -1338,20 +1239,22 @@ class RedisCommandDataManager:
                 aad=compute_cmd_meta_aad(
                     command_id=command_id,
                     tenant_id=tenant_id,
-                    motet_id=(plaintext_updates.get("motet_id") or normalized.get("motet_id") or "").strip(),
+                    project_id=(plaintext_updates.get("project_id") or normalized.get("project_id") or "").strip(),
                 ),
             ).envelope
 
             mapping: Dict[str, Any] = {k: str(v) for k, v in plaintext_updates.items()}
             mapping["_envelope"] = json_dumps_compact(new_envelope)
 
-            ttl = cast(int, self.redis.ttl(key))  # Preserve existing TTL
-            self.redis.hset(key, mapping=mapping)
-            if ttl and int(ttl) > 0:
-                self.redis.expire(key, int(ttl))
-            else:
-                ttl = DEBUG_COMMAND_DATA_TTL if self._debug_mode else self.default_ttl
-                self.redis.expire(key, ttl)
+            # HSET keeps the row's lifetime, so one round trip writes the fields and reads what is left of it;
+            # only a row that had none gets the default.
+            pipe = self._io.pipeline(transaction=False)
+            pipe.ttl(key)
+            pipe.hset(key, mapping=mapping)
+            ttl = cast(int, pipe.execute()[0])
+            if not ttl or int(ttl) <= 0:
+                ttl = self.default_ttl
+                self._io.expire(key, ttl)
             
             logger.info(
                 "Updated command metadata",
@@ -1359,6 +1262,8 @@ class RedisCommandDataManager:
                 updates=list(updates.keys())
             )
             
+        except RecordUnreadable:
+            raise
         except Exception as e:
             logger.error(
                 "Failed to update command metadata",
@@ -1380,3 +1285,17 @@ def get_redis_command_data_manager() -> RedisCommandDataManager:
     if _redis_command_data_manager is None:
         _redis_command_data_manager = RedisCommandDataManager()
     return _redis_command_data_manager
+
+
+# --- snapshot hygiene (ADR-0154 obligation 4) ---
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe  # noqa: E402
+
+
+def _drop_for_snapshot() -> bool:
+    """It caches the Redis manager it was built with; a restored seat stalled its first dispatch on that."""
+    global _redis_command_data_manager
+    manager, _redis_command_data_manager = _redis_command_data_manager, None
+    return manager is not None
+
+
+register_snapshot_unsafe("command_data_manager", _drop_for_snapshot)

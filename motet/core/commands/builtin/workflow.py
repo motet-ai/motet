@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-07
+Last Modified: 2026-11-30
 
 Description:
     Distributed workflow execution command system for the Motet distributed framework.
@@ -28,11 +28,10 @@ Dependencies:
     - MotetContext for resource access
 
 Usage:
-    # NEW: Decorated function pattern (recommended - ADR-0030)
+    # Decorated function pattern
     from motet.core.commands.builtin.workflow import (
         workflow_execution, WorkflowExecutionData,
         resume_workflow, ResumeWorkflowData,
-        full_workflow_execution, FullWorkflowData
     )
     
     # Simple workflow with tool steps (smart defaults):
@@ -43,10 +42,6 @@ Usage:
     )
     result = motet.do(workflow_execution, data=workflow_data)
     
-    # Full workflow with orchestrator integration (smart defaults):
-    full_data = FullWorkflowData(workflow=workflow_obj)
-    result = motet.do(full_workflow_execution, data=full_data)
-    
     # Outside decorated command (explicit params):
     command = workflow_execution(
         task_id=task_id,
@@ -54,16 +49,13 @@ Usage:
         data=workflow_data
     )
     result = global_invoker.execute_command(command)
-    
-    # DEPRECATED: Legacy class-based pattern (being phased out - ADR-0031)
-    # Use decorated functions instead - see migration guide in class docstrings
 
 Notes:
     - Supports complex workflow execution with dependency management
     - Includes parallel execution optimization and step coordination
     - Uses WorkflowExecutor for workflow execution
     - Includes comprehensive workflow monitoring and progress tracking
-    - Integrates with distributed worker routing and capability management
+    - Integrates with distributed worker routing
     - Smart context-aware defaults for command composition
     - Automatic context propagation through motet.do pattern
     - Refactored to use concise command composition helpers (motet.do)
@@ -72,10 +64,8 @@ Notes:
 
 import structlog
 from typing import Any, Dict, List, Optional
-from uuid import uuid4
 
 from motet import motet
-from motet.core.commands.capabilities import WorkerCapability
 from motet.core.commands.decorator import get_motet_context
 from motet.core.commands.command_data_classes import (
     ResumeWorkflowData,
@@ -84,9 +74,7 @@ from motet.core.commands.command_data_classes import (
     WorkflowRunControlData,
     WorkflowRunsListData,  # re-exported for API / callers
 )
-from motet.core.workflow import Workflow, WorkflowStatus
-from motet.core.registry import namespace_from_qualified_name
-from motet.core.workers.observers import EventPriority
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 
 # Config classes have been replaced by CommandData classes in command_data_classes.py
@@ -98,7 +86,6 @@ logger = structlog.get_logger(__name__)
 # DECORATED COMMANDS (New Pattern - ADR-0030)
 # ============================================================================
 
-# Workflow capability inference removed (ADR-0049)
 # workflow_execution only needs TASK_SCHEDULING - steps route individually
 
 
@@ -109,8 +96,7 @@ logger = structlog.get_logger(__name__)
     # per send_task from this value (see WorkerCommunicator).
     timeout_seconds=7200,
     resumable=True,
-    # No required_capabilities - can run on ANY worker (ADR-0049)
-    # Steps route individually via motet.do() based on their capabilities
+    # A core command; each step routes on its own component via motet.do()
 )
 def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
     """
@@ -125,13 +111,10 @@ def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
     Automatically handles:
     - Context propagation (task_id, conversation_id, etc. from parent motet)
     - Dependency graph building and execution ordering
-    - Dynamic worker capability routing (infers from workflow steps)
     - Error handling and retries
     
-    Dynamic Capabilities:
-    - Inspects each step's command metadata
-    - Aggregates required capabilities
-    - Routes to workers with all necessary capabilities
+    Routing:
+    - The workflow is core work; each step routes on its own command's component
     
     Args:
         data: WorkflowExecutionData with workflow definition
@@ -143,7 +126,7 @@ def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
     motet = get_motet_context()
 
     import time
-    start_time = time.time()
+    time.time()
     stream_key = getattr(motet, "stream_key", None)
     
     try:
@@ -155,14 +138,12 @@ def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
         original_workflow = WorkflowRegistry.get(data.workflow_id)
         from motet.core.workflow.user_catalog import (
             assert_user_workflow_invokable,
+            caller_of,
             is_user_workflow_id,
         )
 
         if is_user_workflow_id(str(data.workflow_id or "")):
-            original_workflow = assert_user_workflow_invokable(
-                data.workflow_id,
-                getattr(motet, "tenant_id", None),
-            )
+            original_workflow = assert_user_workflow_invokable(data.workflow_id, caller_of(motet))
 
         # Determine step count for logging (use provided steps or lookup from registry)
         step_count = len(data.workflow_steps) if data.workflow_steps else (
@@ -262,7 +243,9 @@ def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
     Resume a paused workflow from its WorkflowCheckpoint (issue #149).
 
     Claims the run under a distributed lock (paused → running, epoch++) so a
-    replayed payload cannot re-execute Motet side effects. Tagged payload union
+    replayed payload cannot re-execute Motet side effects. A later slice of
+    the same command (re-entered after a step's wait) uses that claim: the
+    run is running under this task. Tagged payload union
     mirrors resume_turn: kind selects validation. Principal must match; forged
     interaction ids are rejected. Malformed payloads release the run back to
     paused (epoch stays bumped so the bad payload cannot retry).
@@ -282,14 +265,14 @@ def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
     from motet.core.workflow.executor import WorkflowExecutor
 
     tenant_id = getattr(motet, "tenant_id", None)
-    motet_id = getattr(motet, "motet_id", None) or "default"
+    project_id = getattr(motet, "project_id", None) or "default"
 
     workflow_run_id = (data.workflow_run_id or "").strip()
     if not workflow_run_id and data.interaction_id:
         workflow_run_id = (
             find_workflow_run_id_by_interaction(
                 tenant_id=tenant_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 interaction_id=str(data.interaction_id).strip(),
             )
             or ""
@@ -303,7 +286,7 @@ def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
     # Peek for principal check before claim (claim loads again under lock).
     peek = load_workflow_checkpoint(
         tenant_id=tenant_id,
-        motet_id=motet_id,
+        project_id=project_id,
         workflow_run_id=workflow_run_id,
     )
     if peek is None:
@@ -321,17 +304,30 @@ def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
         peek.conversation_id,
         log_context={"workflow_run_id": workflow_run_id},
     )
+    # A resume is a new root command. A run a schedule fired stays that schedule's: the commands this resume
+    # dispatches inherit the fire's scope, and the run's checkpoint keeps it when it is written again.
+    from motet.core.distributed.task_control import carry_schedule_fire
+
+    carry_schedule_fire(getattr(getattr(motet, "_command", None), "distributed_context", None), peek.fired_by)
 
     expected_epoch = data.resume_epoch
-    try:
+    checkpoint: Optional[Any]
+    if getattr(motet, "replaying", False) is True:
+        # A later slice of this command (a step's wait suspended it): the first slice claimed the
+        # run for this task, so the run is ours and running; claiming again would refuse it.
+        checkpoint = peek
+        if str(getattr(checkpoint, "task_id", "") or "") != str(getattr(motet, "task_id", "") or ""):
+            raise WorkflowResumeConflict(
+                f"workflow run '{workflow_run_id}' was claimed by another task while this resume waited"
+            )
+    else:
         checkpoint = claim_workflow_run_for_resume(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             workflow_run_id=workflow_run_id,
             expected_epoch=expected_epoch,
+            task_id=getattr(motet, "task_id", None),  # the run's task is now this one
         )
-    except WorkflowResumeConflict:
-        raise
     if checkpoint is None:
         # In-process hand-built checkpoint path is unused for the command; treat
         # as missing if claim returned None after a successful peek race.
@@ -384,7 +380,7 @@ def workflow_runs_list(data: WorkflowRunsListData) -> Dict[str, Any]:
         )
     runs = list_paused_workflow_runs(
         tenant_id=getattr(motet, "tenant_id", None),
-        motet_id=getattr(motet, "motet_id", None) or "default",
+        project_id=getattr(motet, "project_id", None) or "default",
         limit=int(data.limit or 50),
         offset=int(data.offset or 0),
     )
@@ -409,10 +405,10 @@ def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
         raise ValueError("workflow_run_control: workflow_run_id is required")
 
     tenant_id = getattr(motet, "tenant_id", None)
-    motet_id = getattr(motet, "motet_id", None) or "default"
+    project_id = getattr(motet, "project_id", None) or "default"
     peek = load_workflow_checkpoint(
         tenant_id=tenant_id,
-        motet_id=motet_id,
+        project_id=project_id,
         workflow_run_id=workflow_run_id,
     )
     if peek is None:
@@ -427,7 +423,7 @@ def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
     )
     return request_workflow_run_control(
         tenant_id=tenant_id,
-        motet_id=motet_id,
+        project_id=project_id,
         workflow_run_id=workflow_run_id,
         action=data.action,
         principal_id=getattr(motet, "principal_id", None),
@@ -447,47 +443,23 @@ def workflow_list(data: WorkflowListData) -> Dict[str, Any]:
     (bundle:*:catalog), then applies optional filters and pagination.
     """
     motet = get_motet_context()
-    motet_id = (getattr(motet, "motet_id", "") or "").strip()
-    tenant_id = (getattr(motet, "tenant_id", "") or "").strip()
+    project_id = (getattr(motet, "project_id", "") or "").strip()
+    tenant_id = normalize_tenant_id(getattr(motet, "tenant_id", ""))
+
+    from motet.core.bundles.registry_views import targeting_allows
 
     def _targeting_allows_context(targeting: Optional[Dict[str, Any]]) -> bool:
-        if not targeting:
-            return True
-        motet_ids = targeting.get("motet_ids") or []
-        tenant_ids = targeting.get("tenant_ids") or []
-        if not motet_ids and not tenant_ids:
-            return True
-        motet_ok = not motet_ids or motet_id in motet_ids
-        tenant_ok = not tenant_ids or tenant_id in tenant_ids
-        return motet_ok and tenant_ok
+        return targeting_allows(targeting, tenant_id=tenant_id, project_id=project_id)
 
     try:
         entries: List[Dict[str, Any]] = []
         known_ids = set()
 
-        from motet.core.workflow.user_catalog import (
-            is_user_workflow_id,
-            list_visible_workflows,
-        )
+        from motet.core.commands.context.descriptors import workflow_descriptor
+        from motet.core.workflow.user_catalog import caller_of, list_visible_workflows
 
-        for wf in list_visible_workflows(tenant_id):
-            item: Dict[str, Any] = {
-                "workflow_id": wf.workflow_id,
-                "name": wf.name or wf.workflow_id,
-                "description": wf.description or "",
-                "step_count": len(wf.steps) if wf.steps else 0,
-                "source": (
-                    "user_catalog"
-                    if is_user_workflow_id(wf.workflow_id)
-                    else "registry"
-                ),
-                "bundle_id": namespace_from_qualified_name(wf.workflow_id),
-                "input_parameters": wf.input_parameters,
-                "required_inputs": wf.required_inputs,
-                "use_for": wf.use_for,
-                "output_field": wf.output_field,
-                "presentation": wf.presentation,
-            }
+        for wf in list_visible_workflows(caller_of(motet)):
+            item: Dict[str, Any] = workflow_descriptor(wf)
             if data.include_steps:
                 item["steps"] = {
                     sid: {
@@ -506,7 +478,7 @@ def workflow_list(data: WorkflowListData) -> Dict[str, Any]:
 
         try:
             from motet.core.distributed.redis_manager import get_sync_redis_client
-            from motet.core.bundles.deploy import _list_all_catalogs
+            from motet.core.bundles.bundle_catalog import _list_all_catalogs
 
             redis_client = get_sync_redis_client()
             catalogs = _list_all_catalogs(redis_client)

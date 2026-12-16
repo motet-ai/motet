@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-07
 
 Description:
     Sticky per-conversation tool shortlist for the agentic loop. Provider prompt caches match an
@@ -29,11 +29,11 @@ Usage:
         load_tool_shortlist, store_tool_shortlist, merge_sticky_tool_names,
     )
 
-    sticky = load_tool_shortlist(tenant_id=t, motet_id=m, conversation_id=c)
+    sticky = load_tool_shortlist(tenant_id=t, project_id=m, conversation_id=c)
     final = merge_sticky_tool_names(
         sticky, max_tools=8, pinned_names=["core.memory_store"],
     )
-    store_tool_shortlist(tenant_id=t, motet_id=m, conversation_id=c, tool_names=final)
+    store_tool_shortlist(tenant_id=t, project_id=m, conversation_id=c, tool_names=final)
 
 Notes:
     - Persistence failures degrade gracefully (empty sticky); they never fail the turn.
@@ -41,9 +41,11 @@ Notes:
       It is empty. The filter stays because a list that cleans to empty must
       not be stored, or it would wipe an existing working set.
     - Entries expire after SHORTLIST_TTL_SECONDS of conversation inactivity.
-    - max_tools truncates *after* pins are admitted, so it must exceed
-      always-sticky (4) plus the largest keyword pin group (4) or intent pins
-      are sliced off the tail.
+    - Permanent members and this turn's keyword pins are always in the
+      list, whatever ``max_tools`` is. ``max_tools`` bounds what is carried
+      over from earlier turns on top of them: an agent whose ``max_tools``
+      is below the permanent members plus the largest pin group loses part
+      of a pinned group on the next turn that does not pin it.
 """
 
 from __future__ import annotations
@@ -76,8 +78,10 @@ ALWAYS_STICKY_TOOL_NAMES = (
 )
 
 
-def _shortlist_key(tenant_id: Optional[str], motet_id: Optional[str], conversation_id: str) -> str:
-    return f"tool_shortlist:{tenant_id or 'global'}:{motet_id or 'default'}:{conversation_id}"
+def _shortlist_key(tenant_id: Optional[str], project_id: Optional[str], conversation_id: str) -> str:
+    from motet.core.distributed.tenant_keys import tenant_or_platform_key
+
+    return tenant_or_platform_key(tenant_id, f"tool_shortlist:{project_id or 'default'}:{conversation_id}")
 
 
 def merge_sticky_tool_names(
@@ -94,11 +98,14 @@ def merge_sticky_tool_names(
     is therefore frozen except for deliberate admissions:
 
       1. Sticky names keep their stored order (conversation working set).
-      2. ``always_include`` and query ``pinned_names`` are always admitted.
+      2. ``always_include`` and query ``pinned_names`` are always admitted and
+         never cut: they are what the turn needs to act at all.
       3. No discovery-drift admissions (catalog is via tools_search → tool_call).
-      4. On overflow, evict non-immune sticky entries tail-first.
+      4. Past ``max_tools``, evict sticky entries that are neither permanent
+         nor pinned this turn, tail-first.
 
-    Truncation to ``max_tools`` happens *after* pins are admitted.
+    The list is longer than ``max_tools`` only when the permanent members and
+    this turn's pins alone are.
     """
     seen: set = set()
     sticky: List[str] = []
@@ -124,13 +131,13 @@ def merge_sticky_tool_names(
         evict_set = set(evict)
         final = [n for n in final if n not in evict_set]
 
-    return final[:max_tools]
+    return final
 
 
 def load_tool_shortlist(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     conversation_id: Optional[str],
 ) -> List[str]:
     """
@@ -144,7 +151,7 @@ def load_tool_shortlist(
 
         data = retrieve_structured_data_sync(
             _SERVICE,
-            _shortlist_key(tenant_id, motet_id, conversation_id),
+            _shortlist_key(tenant_id, project_id, conversation_id),
             format_type="json_string",
         )
         names = (data or {}).get("tools")
@@ -164,7 +171,7 @@ def load_tool_shortlist(
 def store_tool_shortlist(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     conversation_id: Optional[str],
     tool_names: List[str],
 ) -> None:
@@ -189,7 +196,7 @@ def store_tool_shortlist(
             store_structured_data_sync,
         )
 
-        key = _shortlist_key(tenant_id, motet_id, conversation_id)
+        key = _shortlist_key(tenant_id, project_id, conversation_id)
         store_structured_data_sync(
             _SERVICE, key, {"tools": cleaned}, format_type="json_string"
         )

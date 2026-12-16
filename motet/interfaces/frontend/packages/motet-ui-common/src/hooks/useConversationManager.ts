@@ -2,10 +2,10 @@
  * Motet UI Common - Conversation Manager Hook
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-07
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Framework-agnostic conversation list management. Encapsulates CRUD
@@ -20,18 +20,34 @@
  *     Features:
  *     - Create, switch, rename, delete conversations
  *     - Load conversation list from API when authenticated
- *     - Scope-based caching (agent_id, surface_id)
+ *     - Scope-based caching (agent_id, surface_id, and project_id when the
+ *       app works in a chosen project). Switching project is a scope
+ *       change: that project's cached list shows, then the server's list
+ *       (the request's X-Project-Id) replaces it
  *     - localStorage persistence for active conversation and list snapshot
+ *       (id, title, time and parent, so sub-agent chats nest before the API answers)
  *     - Stale response rejection via monotonic version counter
  *     - Track auto-updated titles
  *     - Clear list/active conversation on logout; replace (not merge) on
  *       principal change so principals do not see each other's sidebar
+ *     - The cache belongs to one principal: sign-out clears every scope's
+ *       cache, nothing is cached while signed out, and a different
+ *       principal clears it before the first paint
  *     - JWT refresh for the same principal does not reset or refetch the list
+ *     - A failed list load or delete sets ``conversationListError`` (the
+ *       API's user-safe message and retry hint) and keeps the current list.
+ *       The next successful load clears a load failure; the next delete or
+ *       ``dismissConversationListError`` clears a delete failure. A delete
+ *       of an id the server never had (404 conversation_not_found) is not
+ *       a failure
+ *     - List entries carry ``memory_extraction: false`` for a conversation
+ *       the person chose not to have remembered
  *
  * Dependencies:
  *     - React: useState, useCallback, useRef, useEffect
- *     - @motet/ui-common: randomId, buildHeaders, listConversations,
- *       conversationAuth (identity + sync plan)
+ *     - @motet/client: listConversations and the other conversation calls
+ *     - This package: randomId, buildHeaders, conversationAuth (identity +
+ *       sync plan), conversationCacheStorage (cache owner + cleanup)
  *
  * Usage:
  *     import { useConversationManager } from "@motet/ui-common";
@@ -39,23 +55,30 @@
  */
 import { useState, useCallback, useRef, useEffect } from "react";
 import type { AuthState } from "../types";
-import { randomId, qualifyWithCoreNamespace } from "../utils";
-import { buildHeaders } from "./useAuth";
+import { randomId } from "../utils";
 import {
+  qualifyWithCoreNamespace,
+  CONVERSATION_NOT_FOUND_CODE,
   listConversations,
   updateConversationTitle,
   deleteConversation,
-} from "../api/conversations";
+  type DeleteConversationOptions,
+  chatTurnErrorFromUnknown,
+  type ChatTurnError,
+} from "@motet/client";
+import { buildHeaders } from "./useAuth";
 import {
   authIdentityKey,
   isAuthenticated,
   planConversationListSync,
 } from "./conversationAuth";
+import { claimConversationCaches } from "./conversationCacheStorage";
 
 export {
   authIdentityKey,
   isAuthenticated,
   jwtSubject,
+  jwtTenant,
   planConversationListSync,
 } from "./conversationAuth";
 export type { ConversationListSyncPlan } from "./conversationAuth";
@@ -75,6 +98,8 @@ export type ConversationEntry = {
   turn_agent_id?: string;
   /** Immediate parent, or null for a root chat. */
   parent_conversation_id?: string | null;
+  /** False after "don't remember this chat"; absent means remembered. */
+  memory_extraction?: boolean;
 };
 
 /**
@@ -92,16 +117,29 @@ export interface ConversationStore {
   setConversations: (list: ConversationEntry[]) => void;
 }
 
-/** Scope for conversation list (agent + surface). */
+/** Scope for conversation list (agent + surface, and the chosen project). */
 export type ConversationListScope = {
   agent_id?: string | null;
   surface_id?: string | null;
+  /**
+   * Project the list belongs to when the app sends X-Project-Id. Absent
+   * means the request's default project; cache keys then carry no project.
+   */
+  project_id?: string | null;
 };
 
 /** Options for useConversationManager. */
 export type UseConversationManagerOptions = {
   /** localStorage key prefix (defaults to "motet_conversation"). */
   storageKeyPrefix?: string;
+  /**
+   * A conversation the page's address names. It becomes the active one as
+   * soon as a loaded list holds it, and stops being wanted once the person
+   * opens another conversation.
+   */
+  linkedConversationId?: string;
+  /** A list loaded from the server does not hold the linked conversation. */
+  onLinkedConversationMissing?: (conversationId: string) => void;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -118,21 +156,30 @@ export function normalizeAgentId(raw?: string | null): string {
   return qualifyWithCoreNamespace(id);
 }
 
+/** ``:project`` when the scope names a project, else "" (keys without a project stay as they are). */
+function projectSuffix(scope?: ConversationListScope | null): string {
+  const project = (scope?.project_id || "").trim();
+  return project ? `:${project}` : "";
+}
+
 export function scopeStorageKey(prefix: string, scope?: ConversationListScope | null): string {
   const agent = normalizeAgentId(scope?.agent_id);
   const surface = (scope?.surface_id || "*").trim() || "*";
-  return `${prefix}_current:${agent}:${surface}`;
+  return `${prefix}_current:${agent}:${surface}${projectSuffix(scope)}`;
 }
 
 export function scopeListCacheKey(prefix: string, scope?: ConversationListScope | null): string {
   const agent = normalizeAgentId(scope?.agent_id);
   const surface = (scope?.surface_id || "*").trim() || "*";
-  return `${prefix}_list:${agent}:${surface}`;
+  return `${prefix}_list:${agent}:${surface}${projectSuffix(scope)}`;
 }
 
 export function scopeKey(scope?: ConversationListScope | null): string {
-  return `${normalizeAgentId(scope?.agent_id)}:${(scope?.surface_id || "*").trim() || "*"}`;
+  return `${normalizeAgentId(scope?.agent_id)}:${(scope?.surface_id || "*").trim() || "*"}${projectSuffix(scope)}`;
 }
+
+/** A conversation in the cached list: what the list shows before the API answers. */
+type CachedConversation = { id: string; title: string; updated_at: number; parent_conversation_id?: string };
 
 /**
  * Load cached conversation list from localStorage for a given scope.
@@ -143,9 +190,14 @@ export function cachedConversationsFor(
 ): ConversationEntry[] {
   try {
     const raw = localStorage.getItem(scopeListCacheKey(prefix, targetScope));
-    const arr = raw ? (JSON.parse(raw) as Array<{ id: string; title: string; updated_at: number }>) : [];
+    const arr = raw ? (JSON.parse(raw) as CachedConversation[]) : [];
     if (Array.isArray(arr) && arr.length > 0) {
-      return arr.map((c) => ({ key: c.id, label: c.title || "New Chat", timestamp: c.updated_at || Date.now() }));
+      return arr.map((c) => ({
+        key: c.id,
+        label: c.title || "New Chat",
+        timestamp: c.updated_at || Date.now(),
+        ...(c.parent_conversation_id ? { parent_conversation_id: c.parent_conversation_id } : {}),
+      }));
     }
   } catch { /* ignore */ }
   return [];
@@ -154,12 +206,20 @@ export function cachedConversationsFor(
 /**
  * Compute initial boot conversations and active key from localStorage cache.
  * Call once during hook initialization (inside useState initializer).
+ *
+ * Pass the principal's ``authIdentityKey`` as ``identity`` so another
+ * principal's cache is cleared before it is shown; an empty identity
+ * (signed out) starts from a fresh conversation.
  */
 export function computeInitialConversations(
   prefix: string,
   scope?: ConversationListScope | null,
+  identity?: string,
 ): { conversations: ConversationEntry[]; activeKey: string } {
   const fallbackKey = randomId();
+  if (identity !== undefined) {
+    claimConversationCaches(prefix, identity);
+  }
 
   let convs: ConversationEntry[];
   try {
@@ -209,11 +269,25 @@ export function useConversationManager(
   } = store;
 
   const [conversationId, setConversationId] = useState<string>(activeConversationKey);
+  const identity = authIdentityKey(auth);
+  // The conversation the address names, until a list holds it or the person picks another.
+  const linkedRef = useRef<string>(String(options?.linkedConversationId || "").trim());
+  const onLinkedMissingRef = useRef(options?.onLinkedConversationMissing);
+  onLinkedMissingRef.current = options?.onLinkedConversationMissing;
 
   // Rename modal state
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [renameConvKey, setRenameConvKey] = useState<string>("");
   const [renameValue, setRenameValue] = useState<string>("");
+
+  // Last list load failure (cleared by the next successful load) and last
+  // delete failure (cleared by the next delete or by dismiss).
+  const [listLoadError, setListLoadError] = useState<ChatTurnError | null>(null);
+  const [deleteError, setDeleteError] = useState<ChatTurnError | null>(null);
+  const dismissConversationListError = useCallback(() => {
+    setListLoadError(null);
+    setDeleteError(null);
+  }, []);
 
   // ─────────────────────────────────────────────────────────────────────────────
   // REFS
@@ -254,6 +328,13 @@ export function useConversationManager(
     targetScope: ConversationListScope | null | undefined,
     validKeys: Set<string>,
   ) {
+    const linked = linkedRef.current;
+    if (linked && validKeys.has(linked)) {
+      linkedRef.current = "";
+      setActiveConversationKey(linked);
+      setConversationId(linked);
+      return;
+    }
     const stored = localStorage.getItem(scopeStorageKey(prefix, targetScope))?.trim();
     if (stored && validKeys.has(stored)) {
       setActiveConversationKey(stored);
@@ -278,13 +359,23 @@ export function useConversationManager(
     if (!currentAuth || !isAuthenticated(currentAuth)) return;
 
     const headers = buildHeaders(currentAuth);
-    const serverList = await listConversations(headers, {
-      agent_id: scope?.agent_id ?? undefined,
-      surface_id: scope?.surface_id ?? undefined,
-    });
+    let serverList: Awaited<ReturnType<typeof listConversations>>;
+    try {
+      serverList = await listConversations({ headers }, {
+        agent_id: scope?.agent_id ?? undefined,
+        surface_id: scope?.surface_id ?? undefined,
+      });
+    } catch (error) {
+      if (version !== undefined && version !== loadVersionRef.current) return;
+      const info = chatTurnErrorFromUnknown(error);
+      console.warn("load_conversation_list_failed", info.code, info.message);
+      setListLoadError(info);
+      return;
+    }
 
     if (version !== undefined && version !== loadVersionRef.current) return;
     if (serverList === null) return;
+    setListLoadError(null);
 
     if (replace) {
       const items = serverList.length > 0
@@ -295,10 +386,14 @@ export function useConversationManager(
             ...(c.agent_id ? { agent_id: c.agent_id } : {}),
             ...(c.turn_agent_id ? { turn_agent_id: c.turn_agent_id } : {}),
             parent_conversation_id: c.parent_conversation_id,
+            ...(c.memory_extraction === false ? { memory_extraction: false } : {}),
           }))
         : [{ key: randomId(), label: "New Chat", timestamp: Date.now() }];
       setConversations(items);
-      restoreActiveForScope(scope, new Set(items.map((c) => c.key)));
+      const keys = new Set(items.map((c) => c.key));
+      const linked = linkedRef.current;
+      restoreActiveForScope(scope, keys);
+      if (linked && !keys.has(linked)) onLinkedMissingRef.current?.(linked);
     } else {
       const existingKeys = new Set(conversationsRef.current.map((c) => c.key));
       for (const c of serverList) {
@@ -311,19 +406,19 @@ export function useConversationManager(
               ...(c.agent_id ? { agent_id: c.agent_id } : {}),
               ...(c.turn_agent_id ? { turn_agent_id: c.turn_agent_id } : {}),
               parent_conversation_id: c.parent_conversation_id,
+              ...(c.memory_extraction === false ? { memory_extraction: false } : {}),
             },
             "append"
           );
         }
       }
     }
-  }, [addConversation, setConversations, setActiveConversationKey, scope?.agent_id, scope?.surface_id, prefix]);
+  }, [addConversation, setConversations, setActiveConversationKey, scope?.agent_id, scope?.surface_id, scope?.project_id, prefix]);
 
   // Load on auth/scope change. Logout and principal change reset locally;
   // JWT rotation for the same principal is a no-op. First mount keeps the
   // hydrated cache visible and replaces from the API when it arrives.
   useEffect(() => {
-    const identity = authIdentityKey(auth);
     const current = scopeKey(scope);
     const plan = planConversationListSync({
       identity,
@@ -335,8 +430,14 @@ export function useConversationManager(
     prevAuthIdentityRef.current = identity || "";
     prevScopeKeyRef.current = identity ? current : null;
 
+    // Signed out: drop every scope's cache. Signed in: a different
+    // principal's cache is cleared before this one writes to it.
+    claimConversationCaches(prefix, identity);
+
     if (plan.resetLocal) {
-      clearScopeLocalCache(scope);
+      setListLoadError(null);
+      setDeleteError(null);
+      if (identity) clearScopeLocalCache(scope);
       resetToFreshConversation();
     } else if (plan.restoreCached) {
       const cached = cachedConversationsFor(prefix, scope);
@@ -356,26 +457,29 @@ export function useConversationManager(
       version = loadVersionRef.current;
     }
     loadConversationList({ replace: plan.replace, _v: version });
-  }, [auth, auth?.jwt, auth?.serviceAccountToken, auth?.apiKey, scope?.agent_id, scope?.surface_id, loadConversationList, setConversations, setActiveConversationKey, prefix]);
+  }, [auth, identity, auth?.jwt, auth?.serviceAccountToken, auth?.apiKey, scope?.agent_id, scope?.surface_id, scope?.project_id, loadConversationList, setConversations, setActiveConversationKey, prefix]);
 
-  // Persist active conversation per scope
+  // Persist active conversation per scope (signed in only)
   useEffect(() => {
+    if (!identity) return;
     try {
       localStorage.setItem(scopeStorageKey(prefix, scope), conversationId);
     } catch { /* ignore */ }
-  }, [conversationId, scope?.agent_id, scope?.surface_id, prefix]);
+  }, [identity, conversationId, scope?.agent_id, scope?.surface_id, scope?.project_id, prefix]);
 
-  // Persist list snapshot
+  // Persist list snapshot (signed in only)
   useEffect(() => {
+    if (!identity) return;
     try {
-      const snapshot = (conversations || []).map((c: any) => ({
+      const snapshot: CachedConversation[] = (conversations || []).map((c: any) => ({
         id: c.key,
         title: c.label || "New Chat",
         updated_at: Number(c.timestamp || Date.now()),
+        ...(c.parent_conversation_id ? { parent_conversation_id: String(c.parent_conversation_id) } : {}),
       }));
       localStorage.setItem(scopeListCacheKey(prefix, scope), JSON.stringify(snapshot));
     } catch { /* ignore */ }
-  }, [conversations, scope?.agent_id, scope?.surface_id, prefix]);
+  }, [identity, conversations, scope?.agent_id, scope?.surface_id, scope?.project_id, prefix]);
 
   // Keep conversationId in sync
   useEffect(() => {
@@ -387,6 +491,7 @@ export function useConversationManager(
   // ─────────────────────────────────────────────────────────────────────────────
 
   const handleNewConversation = useCallback((): string => {
+    linkedRef.current = "";
     const newConvId = randomId();
     setConversationId(newConvId);
     addConversation({ key: newConvId, label: "New Chat", timestamp: Date.now() }, "prepend");
@@ -395,6 +500,7 @@ export function useConversationManager(
   }, [addConversation, setActiveConversationKey]);
 
   const handleConversationChange = useCallback((key: string) => {
+    linkedRef.current = "";
     setActiveConversationKey(key);
     setConversationId(key);
   }, [setActiveConversationKey]);
@@ -402,6 +508,7 @@ export function useConversationManager(
   const openConversation = useCallback((key: string, opts?: { title?: string; agentId?: string }) => {
     const id = String(key || "").trim();
     if (!id) return;
+    linkedRef.current = "";
     const exists = conversationsRef.current.some((c: { key?: string }) => c.key === id);
     if (!exists) {
       const title = String(opts?.title || "").trim() || "Sub-agent";
@@ -424,7 +531,7 @@ export function useConversationManager(
     async (convKey: string, title: string) => {
       if (!auth || !isAuthenticated(auth) || !title.trim()) return;
       try {
-        await updateConversationTitle(convKey, title.trim(), buildHeaders(auth));
+        await updateConversationTitle({ headers: buildHeaders(auth) }, convKey, title.trim());
         loadConversationList();
       } catch (e) {
         console.warn("persist_conversation_title_failed", convKey, e);
@@ -444,7 +551,7 @@ export function useConversationManager(
     if (conv) {
       if (auth && isAuthenticated(auth)) {
         try {
-          await updateConversationTitle(renameConvKey, renameValue.trim(), buildHeaders(auth));
+          await updateConversationTitle({ headers: buildHeaders(auth) }, renameConvKey, renameValue.trim());
         } catch (e) {
           console.warn("rename_conversation_api_failed", renameConvKey, e);
         }
@@ -457,7 +564,7 @@ export function useConversationManager(
     setRenameValue("");
   }, [renameConvKey, renameValue, conversations, setConversation, auth, loadConversationList]);
 
-  const handleDeleteConversation = useCallback(async (convKey: string) => {
+  const handleDeleteConversation = useCallback(async (convKey: string, options: DeleteConversationOptions = {}) => {
     if (conversations.length === 1) return;
 
     if (convKey === activeConversationKey) {
@@ -469,17 +576,25 @@ export function useConversationManager(
     }
 
     if (auth && isAuthenticated(auth)) {
+      setDeleteError(null);
       try {
-        await deleteConversation(convKey, buildHeaders(auth));
+        await deleteConversation({ headers: buildHeaders(auth) }, convKey, options);
       } catch (e) {
-        console.warn("delete_conversation_api_failed", convKey, e);
+        const info = chatTurnErrorFromUnknown(e);
+        // Never created on the server (a fresh local chat): nothing to delete.
+        if (info.code !== CONVERSATION_NOT_FOUND_CODE) {
+          console.warn("delete_conversation_api_failed", convKey, info.code, info.message);
+          setDeleteError({ ...info, message: `Could not delete the conversation. ${info.message}` });
+        }
       }
       loadConversationList({ replace: true });
     }
     removeConversation(convKey);
   }, [conversations, activeConversationKey, removeConversation, setActiveConversationKey, auth, loadConversationList]);
 
-  const handleDeleteAllConversations = useCallback(async (): Promise<string | undefined> => {
+  const handleDeleteAllConversations = useCallback(async (
+    options: DeleteConversationOptions = {},
+  ): Promise<string | undefined> => {
     if (conversations.length === 0) return undefined;
     const toDelete = [...conversations];
     const newId = randomId();
@@ -487,12 +602,17 @@ export function useConversationManager(
     setActiveConversationKey(newId);
     setConversationId(newId);
     const headers = auth && isAuthenticated(auth) ? buildHeaders(auth) : null;
+    setDeleteError(null);
     for (const c of toDelete) {
       if (headers) {
         try {
-          await deleteConversation(c.key, headers);
+          await deleteConversation({ headers }, c.key, options);
         } catch (e) {
-          console.warn("delete_conversation_api_failed", c.key, e);
+          const info = chatTurnErrorFromUnknown(e);
+          if (info.code !== CONVERSATION_NOT_FOUND_CODE) {
+            console.warn("delete_conversation_api_failed", c.key, info.code, info.message);
+            setDeleteError({ ...info, message: `Could not delete every conversation. ${info.message}` });
+          }
         }
       }
     }
@@ -515,6 +635,9 @@ export function useConversationManager(
     handleDeleteAllConversations,
     persistConversationTitle,
     refreshConversationList: loadConversationList,
+    /** List load failure, else the last delete failure; null when fine. */
+    conversationListError: listLoadError ?? deleteError,
+    dismissConversationListError,
 
     conversationId,
     setConversationId,

@@ -5,14 +5,15 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-29
+ * Last Modified: 2026-12-05
  *
  * Description:
- *     Which priced USD lines Chat Explorer shows, and how those prefs
- *     are read from localStorage.
+ *     Which priced USD lines Chat Explorer shows, and the history-sent
+ *     line beside them (how much of the conversation the reply's model was
+ *     sent), and how those prefs are read from localStorage.
  *
  * Dependencies:
- *     - ./storageMigration: chat_explorer_* key prefix
+ *     - ./storageKeys: chat_explorer_* key prefix
  *
  * Usage:
  *     const prefs = readCostDisplayPrefs();
@@ -22,9 +23,9 @@
  *     - Missing or invalid keys fall back to DEFAULT_COST_DISPLAY (all on).
  */
 
-import { storageKey } from "./storageMigration";
+import { storageKey } from "./storageKeys";
 
-export const COST_DISPLAY_KEYS = ["agent", "turn", "conversation"] as const;
+export const COST_DISPLAY_KEYS = ["agent", "turn", "conversation", "history"] as const;
 
 export type CostDisplayKey = (typeof COST_DISPLAY_KEYS)[number];
 
@@ -34,12 +35,14 @@ export const DEFAULT_COST_DISPLAY: CostDisplayPrefs = {
   agent: true,
   turn: true,
   conversation: true,
+  history: true,
 };
 
 export const COST_DISPLAY_TOGGLES: { key: CostDisplayKey; label: string }[] = [
   { key: "agent", label: "Show agent cost" },
-  { key: "turn", label: "Show turn cost" },
-  { key: "conversation", label: "Show conversation cost" },
+  { key: "turn", label: "Show reply cost" },
+  { key: "conversation", label: "Show chat cost" },
+  { key: "history", label: "Show history sent" },
 ];
 
 function preferBoolean(value: unknown, fallback: boolean): boolean {

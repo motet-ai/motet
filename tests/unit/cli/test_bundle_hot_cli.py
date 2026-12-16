@@ -5,21 +5,25 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-12-11
 
 Description:
-Unit tests for `motet-cli bundle hot-deploy` command behavior (Mutagen sync).
+Unit tests for `motet bundle hot-deploy`: Mutagen sync into discovered
+containers, and on the local stack a copy into the folder the platform and
+every seat mount at /tmp/imf_dev.
 
 Dependencies:
 - pytest: Test framework
 - click.testing: CliRunner for command invocation
-- motet.cli.bundle: bundle_group CLI
+- motet_sdk.cli.bundle: bundle_group CLI
 
 Usage:
 pytest tests/unit/cli/test_bundle_hot_cli.py
 
 Notes:
 - API calls are monkeypatched to avoid network access.
+- An autouse fixture points MOTET_COMPOSE_FILE at a compose file without the
+  /tmp/imf_dev mount, so the Mutagen tests are not on the local stack's path.
 """
 
 from __future__ import annotations
@@ -30,7 +34,84 @@ from typing import Any, Dict
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.bundle import bundle_group
+from motet_sdk.cli.bundle import _mirror_bundle_tree, bundle_group
+
+
+@pytest.fixture(autouse=True)
+def _not_the_local_stack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    compose = tmp_path / "compose-without-hot-mount.yml"
+    compose.write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setenv("MOTET_COMPOSE_FILE", str(compose))
+    monkeypatch.delenv("MOTET_HOT_DEPLOY_HOST_ROOT", raising=False)
+
+
+def _bundle(tmp_path: Path) -> Path:
+    root = tmp_path / "bundle"
+    (root / "tools").mkdir(parents=True)
+    (root / "manifest.yaml").write_text(
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (root / "tools" / "hi.py").write_text("X = 1\n", encoding="utf-8")
+    return root
+
+
+def test_outside_a_clone_a_local_api_is_not_this_folders_stack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No compose file to read: hot-deploy uploads as it does to any other API, and does not fail."""
+    from motet_sdk.cli.bundle import _local_hot_deploy_host_root
+
+    monkeypatch.delenv("MOTET_COMPOSE_FILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert _local_hot_deploy_host_root("http://localhost:8000") is None
+
+
+def _local_stack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    stack = tmp_path / "stack"
+    stack.mkdir()
+    compose = stack / "docker-compose.distributed.yml"
+    compose.write_text("services:\n  platform:\n    volumes:\n      - ./.motet/hot_deploy:/tmp/imf_dev:ro\n",
+                       encoding="utf-8")
+    monkeypatch.setenv("MOTET_COMPOSE_FILE", str(compose))
+    monkeypatch.setenv("USER", "matt")
+    return stack / ".motet" / "hot_deploy"
+
+
+def test_on_the_local_stack_the_bundle_is_copied_into_the_mounted_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No Mutagen and no containers: every seat mounts the folder, so a re-minted seat still has the bundle."""
+    root = _bundle(tmp_path)
+    host_root = _local_stack(monkeypatch, tmp_path)
+    posted: Dict[str, Any] = {}
+    monkeypatch.setattr("motet_sdk.cli._api.api_request",
+                        lambda method, url, **kw: posted.update(url=url, json=kw["json"]) or _FakeResponse({"status": "complete"}))
+    monkeypatch.setattr("motet_sdk.cli._auth.get_api_headers", lambda: {})
+    monkeypatch.setattr("motet_sdk.cli.bundle.subprocess.run",
+                        lambda *a, **k: pytest.fail(f"no subprocess on the local stack: {a}"))
+
+    result = CliRunner().invoke(bundle_group, ["hot-deploy", str(root), "--no-watch", "--api-url", "http://localhost:8000"])
+    assert result.exit_code == 0, result.output
+    assert posted["json"]["bundle_path"] == "/tmp/imf_dev/matt/hello-world"
+    assert (host_root / "matt" / "hello-world" / "tools" / "hi.py").read_text() == "X = 1\n"
+
+
+def test_bind_needs_the_local_stack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root = _bundle(tmp_path)
+    _local_stack(monkeypatch, tmp_path)
+    result = CliRunner().invoke(bundle_group, ["hot-deploy", str(root), "--sync", "bind", "--no-watch",
+                                               "--api-url", "https://dev.example.com"])
+    assert result.exit_code != 0 and "--sync bind needs the local stack" in result.output
+
+
+def test_the_mirror_removes_deleted_files_and_skips_unchanged_ones(tmp_path: Path) -> None:
+    root = _bundle(tmp_path)
+    dest = tmp_path / "dest"
+    assert _mirror_bundle_tree(root, dest) == 2
+    assert _mirror_bundle_tree(root, dest) == 0
+    (root / "tools" / "hi.py").unlink()
+    (root / "tools" / "new.py").write_text("Y = 2\n", encoding="utf-8")
+    assert _mirror_bundle_tree(root, dest) == 1
+    assert not (dest / "tools" / "hi.py").exists() and (dest / "tools" / "new.py").is_file()
 
 
 class _FakeResponse:
@@ -50,7 +131,7 @@ def test_bundle_hot_deploy_cli_creates_mutagen_sessions_and_posts_hot(
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -91,7 +172,7 @@ def test_bundle_hot_deploy_cli_creates_mutagen_sessions_and_posts_hot(
             "hot-deploy",
             str(bundle_root),
             "--containers",
-            "cloud_worker1,cloud_worker2",
+            "core_worker1,core_worker2",
             "--remote-path",
             "/tmp/imf_dev/matt/hello-world",
             "--no-watch",
@@ -108,8 +189,8 @@ def test_bundle_hot_deploy_cli_creates_mutagen_sessions_and_posts_hot(
     create_calls = [call for call in mutagen_calls if call[:4] == ["mutagen", "sync", "create", "--name"]]
     assert len(create_calls) == 2
     assert all("_" not in call[4] for call in create_calls)
-    assert any("docker://cloud_worker1/tmp/imf_dev/matt/hello-world" in call for call in create_calls)
-    assert any("docker://cloud_worker2/tmp/imf_dev/matt/hello-world" in call for call in create_calls)
+    assert any("docker://core_worker1/tmp/imf_dev/matt/hello-world" in call for call in create_calls)
+    assert any("docker://core_worker2/tmp/imf_dev/matt/hello-world" in call for call in create_calls)
 
 
 def test_bundle_hot_deploy_cli_requires_absolute_remote_path(tmp_path: Path) -> None:
@@ -117,7 +198,7 @@ def test_bundle_hot_deploy_cli_requires_absolute_remote_path(tmp_path: Path) -> 
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -128,7 +209,7 @@ def test_bundle_hot_deploy_cli_requires_absolute_remote_path(tmp_path: Path) -> 
             "hot-deploy",
             str(bundle_root),
             "--containers",
-            "cloud_worker1",
+            "core_worker1",
             "--remote-path",
             "relative/path",
             "--no-watch",
@@ -148,7 +229,7 @@ def test_bundle_hot_deploy_cli_uses_default_containers_and_remote_path(
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
     monkeypatch.setenv("USER", "matt")
@@ -163,9 +244,9 @@ def test_bundle_hot_deploy_cli_uses_default_containers_and_remote_path(
             return _FakeResponse(
                 {
                     "worker_health": {
-                        "cloud_worker1": {"healthy": True},
-                        "cloud_worker2": {"healthy": False},
-                        "cloud_lifecycle_management": {"healthy": True},
+                        "core_worker1": {"healthy": True},
+                        "core_worker2": {"healthy": False},
+                        "platform_a": {"healthy": True},
                     }
                 }
             )
@@ -210,20 +291,20 @@ def test_bundle_hot_deploy_cli_uses_default_containers_and_remote_path(
     )
 
     assert result.exit_code == 0, result.output
-    assert "Auto-discovered containers: cloud_worker1, cloud_lifecycle_management" in result.output
+    assert "Auto-discovered containers: core_worker1, platform_a" in result.output
     assert "Using default remote path: /tmp/imf_dev/matt/hello-world" in result.output
     assert any(
-        "docker://cloud_worker1/tmp/imf_dev/matt/hello-world" in call
+        "docker://core_worker1/tmp/imf_dev/matt/hello-world" in call
         for call in mutagen_calls
     )
     assert any(
-        "docker://cloud_lifecycle_management/tmp/imf_dev/matt/hello-world" in call
+        "docker://platform_a/tmp/imf_dev/matt/hello-world" in call
         for call in mutagen_calls
     )
     assert any(call[1].endswith("/api/v1/workers/health") for call in api_calls)
     assert written_config["hot_deploy_discovered_containers"] == [
-        "cloud_worker1",
-        "cloud_lifecycle_management",
+        "core_worker1",
+        "platform_a",
     ]
     hot_calls = [call for call in api_calls if call[1].endswith("/api/v1/deploy/hot")]
     assert hot_calls
@@ -237,7 +318,7 @@ def test_bundle_hot_deploy_cli_uses_cached_discovered_containers(
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -270,7 +351,7 @@ def test_bundle_hot_deploy_cli_uses_cached_discovered_containers(
     monkeypatch.setattr("motet_sdk.cli.bundle.subprocess.run", _fake_subprocess_run)
     monkeypatch.setattr(
         "motet_sdk.cli.bundle.get_cli_config",
-        lambda: {"hot_deploy_discovered_containers": ["cloud_worker1", "cloud_worker2"]},
+        lambda: {"hot_deploy_discovered_containers": ["core_worker1", "core_worker2"]},
     )
     monkeypatch.setattr("motet_sdk.cli.bundle.set_cli_config_value", lambda *_args, **_kwargs: None)
 
@@ -289,10 +370,10 @@ def test_bundle_hot_deploy_cli_uses_cached_discovered_containers(
     )
 
     assert result.exit_code == 0, result.output
-    assert "Using cached discovered containers: cloud_worker1, cloud_worker2" in result.output
+    assert "Using cached discovered containers: core_worker1, core_worker2" in result.output
     assert not any(call[1].endswith("/api/v1/workers/health") for call in api_calls)
     assert any(
-        "docker://cloud_worker1/tmp/imf_dev/matt/hello-world" in call
+        "docker://core_worker1/tmp/imf_dev/matt/hello-world" in call
         for call in mutagen_calls
     )
 
@@ -304,7 +385,7 @@ def test_bundle_hot_deploy_cli_refreshes_stale_cached_container_names(
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -318,8 +399,8 @@ def test_bundle_hot_deploy_cli_refreshes_stale_cached_container_names(
             return _FakeResponse(
                 {
                     "worker_health": {
-                        "cloud_worker1": {"healthy": True},
-                        "cloud_lifecycle_management": {"healthy": True},
+                        "core_worker1": {"healthy": True},
+                        "platform_a": {"healthy": True},
                     }
                 }
             )
@@ -343,12 +424,12 @@ def test_bundle_hot_deploy_cli_refreshes_stale_cached_container_names(
         if cmd == ["docker", "ps", "--format", "{{.Names}}"]:
             return _Proc(
                 returncode=0,
-                stdout="motet_dev-worker-1-1\nmotet_dev-worker-lcm-1\n",
+                stdout="motet_dev-worker-1-1\nmotet_dev-platform-1\n",
             )
         if cmd[:3] == ["docker", "inspect", "motet_dev-worker-1-1"]:
             return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=worker1"]')
-        if cmd[:3] == ["docker", "inspect", "motet_dev-worker-lcm-1"]:
-            return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=lifecycle_management"]')
+        if cmd[:3] == ["docker", "inspect", "motet_dev-platform-1"]:
+            return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=platform_a"]')
         return _Proc(returncode=0, stdout="ok")
 
     monkeypatch.setattr("motet_sdk.cli._api.api_request", _fake_api_request)
@@ -380,16 +461,16 @@ def test_bundle_hot_deploy_cli_refreshes_stale_cached_container_names(
     assert result.exit_code == 0, result.output
     assert "Using cached discovered containers: agent_worker1, agent_lifecycle_management" in result.output
     assert "Cached discovered containers are no longer running; refreshing discovery." in result.output
-    assert "Resolved Docker containers: motet_dev-worker-1-1, motet_dev-worker-lcm-1" in result.output
+    assert "Resolved Docker containers: motet_dev-worker-1-1, motet_dev-platform-1" in result.output
     assert any(call[1].endswith("/api/v1/workers/health") for call in api_calls)
     assert written_config["hot_deploy_discovered_containers"] == [
-        "cloud_worker1",
-        "cloud_lifecycle_management",
+        "core_worker1",
+        "platform_a",
     ]
     create_calls = [c for c in subprocess_calls if c[:4] == ["mutagen", "sync", "create", "--name"]]
     assert len(create_calls) == 2
     assert any("docker://motet_dev-worker-1-1/tmp/imf_dev/matt/hello-world" in c for c in create_calls)
-    assert any("docker://motet_dev-worker-lcm-1/tmp/imf_dev/matt/hello-world" in c for c in create_calls)
+    assert any("docker://motet_dev-platform-1/tmp/imf_dev/matt/hello-world" in c for c in create_calls)
 
 
 def test_bundle_hot_deploy_cli_disable_discovered_container_caching_ignores_cache(
@@ -399,7 +480,7 @@ def test_bundle_hot_deploy_cli_disable_discovered_container_caching_ignores_cach
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -435,7 +516,7 @@ def test_bundle_hot_deploy_cli_disable_discovered_container_caching_ignores_cach
     monkeypatch.setattr("motet_sdk.cli.bundle.subprocess.run", _fake_subprocess_run)
     monkeypatch.setattr(
         "motet_sdk.cli.bundle.get_cli_config",
-        lambda: {"hot_deploy_discovered_containers": ["cloud_worker1"]},
+        lambda: {"hot_deploy_discovered_containers": ["core_worker1"]},
     )
     monkeypatch.setattr(
         "motet_sdk.cli.bundle.set_cli_config_value",
@@ -474,7 +555,7 @@ def test_bundle_hot_deploy_cli_resolves_worker_ids_to_docker_container_names(
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -483,7 +564,7 @@ def test_bundle_hot_deploy_cli_resolves_worker_ids_to_docker_container_names(
     def _fake_api_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         if url.endswith("/api/v1/workers/health"):
             return _FakeResponse(
-                {"worker_health": {"cloud_worker1": {"healthy": True}, "cloud_worker2": {"healthy": True}}}
+                {"worker_health": {"core_worker1": {"healthy": True}, "core_worker2": {"healthy": True}}}
             )
         return _FakeResponse(
             {
@@ -547,7 +628,7 @@ def test_bundle_hot_deploy_cli_prefers_dev_container_over_test_for_same_worker_i
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -555,7 +636,7 @@ def test_bundle_hot_deploy_cli_prefers_dev_container_over_test_for_same_worker_i
 
     def _fake_api_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         if url.endswith("/api/v1/workers/health"):
-            return _FakeResponse({"worker_health": {"cloud_lifecycle_management": {"healthy": True}}})
+            return _FakeResponse({"worker_health": {"platform_a": {"healthy": True}}})
         return _FakeResponse(
             {
                 "deploy_job_id": "job-6",
@@ -574,11 +655,11 @@ def test_bundle_hot_deploy_cli_prefers_dev_container_over_test_for_same_worker_i
     def _fake_subprocess_run(cmd: list[str], **_kwargs: Any) -> _Proc:
         subprocess_calls.append(cmd)
         if cmd == ["docker", "ps", "--format", "{{.Names}}"]:
-            return _Proc(returncode=0, stdout="imf-test-deployer\nimf_dev-worker-lcm-1\n")
+            return _Proc(returncode=0, stdout="imf-test-deployer\nimf_dev-platform-1\n")
         if cmd[:3] == ["docker", "inspect", "imf-test-deployer"]:
-            return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=lifecycle_management"]')
-        if cmd[:3] == ["docker", "inspect", "imf_dev-worker-lcm-1"]:
-            return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=lifecycle_management"]')
+            return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=platform_a"]')
+        if cmd[:3] == ["docker", "inspect", "imf_dev-platform-1"]:
+            return _Proc(returncode=0, stdout='["MOTET_WORKER_ID=platform_a"]')
         return _Proc(returncode=0, stdout="ok")
 
     monkeypatch.setattr("motet_sdk.cli._api.api_request", _fake_api_request)
@@ -602,10 +683,10 @@ def test_bundle_hot_deploy_cli_prefers_dev_container_over_test_for_same_worker_i
     )
 
     assert result.exit_code == 0, result.output
-    assert "Resolved Docker containers: imf_dev-worker-lcm-1" in result.output
+    assert "Resolved Docker containers: imf_dev-platform-1" in result.output
     create_calls = [c for c in subprocess_calls if c[:4] == ["mutagen", "sync", "create", "--name"]]
     assert len(create_calls) == 1
-    assert "docker://imf_dev-worker-lcm-1/tmp/imf_dev/matt/hello-world" in create_calls[0]
+    assert "docker://imf_dev-platform-1/tmp/imf_dev/matt/hello-world" in create_calls[0]
 
 
 def test_bundle_hot_deploy_cli_creates_remote_path_before_mutagen_session(
@@ -615,7 +696,7 @@ def test_bundle_hot_deploy_cli_creates_remote_path_before_mutagen_session(
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "hello-world"\nversion: "0.1.0"\n',
+        'format_version: "1"\ntype: tools\nnamespace: "hello-world"\nname: "hello-world"\nversion: "0.1.0"\n',
         encoding="utf-8",
     )
 
@@ -623,7 +704,7 @@ def test_bundle_hot_deploy_cli_creates_remote_path_before_mutagen_session(
 
     def _fake_api_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         if url.endswith("/api/v1/workers/health"):
-            return _FakeResponse({"worker_health": {"cloud_worker1": {"healthy": True}}})
+            return _FakeResponse({"worker_health": {"core_worker1": {"healthy": True}}})
         return _FakeResponse(
             {
                 "deploy_job_id": "job-7",

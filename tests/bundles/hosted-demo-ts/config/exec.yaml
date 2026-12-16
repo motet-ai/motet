@@ -1,0 +1,2 @@
+runtime: node26
+worker_lockfile_path: package-lock.json

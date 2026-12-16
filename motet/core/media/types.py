@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-09-28
 
 Description:
     Type definitions for user uploads and attachments in conversation memory.
@@ -18,7 +18,7 @@ Usage:
     from motet.core.media.types import UploadAttachment
 """
 
-from typing import Optional, Dict, List
+from typing import Optional, Dict
 from pydantic import BaseModel, Field
 
 

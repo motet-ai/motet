@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-12
 
 Description:
     Parses HTTP Range headers and normalizes artifact payloads to bytes for
@@ -17,7 +17,7 @@ Dependencies:
 
 Usage:
     start, end = parse_byte_range("bytes=0-499", total_size=1000)
-    chunk = payload_bytes[payload_slice(start, end)]
+    chunk = slice_payload_bytes(payload_bytes, start, end)
 """
 
 from __future__ import annotations

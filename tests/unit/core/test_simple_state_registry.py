@@ -7,7 +7,6 @@ where execution tracking is optional and commands use _execute_impl.
 """
 
 import pytest
-import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 import json

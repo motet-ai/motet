@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-11-05
 
 Description:
     End-to-end journaled re-entry against live Taskiq workers. Executes the
@@ -15,7 +15,9 @@ Description:
     this test's parked wait (root-wait split: resume slices reuse the first
     slice's transport waiter id). Asserts result correctness and that the
     resume epoch proves suspension actually happened. Includes a parked
-    control run (suspend=False) that must complete in one slice.
+    control run (suspend=False) that must complete in one slice. Runs as
+    ``test-tenant`` (provisioned by ``catalog_test_tenants``): a command
+    with no tenant is refused at dispatch.
 
 Dependencies:
     - pytest: test framework
@@ -31,10 +33,13 @@ from __future__ import annotations
 
 import pytest
 
-from motet.core.commands.builtin.test_continuation_command import (
+from tests.fixtures.commands.continuation_echo import (
     TestContinuationData,
     test_continuation_command,
 )
+
+# The tenant the stack's worker-1 / worker-2 serve.
+TENANT = "test-tenant"
 
 
 @pytest.fixture
@@ -53,7 +58,7 @@ def worker_check():
 
 
 @pytest.fixture
-def invoker(worker_check):
+def invoker(worker_check, catalog_test_tenants):
     from motet.core.workers.command_invoker import new_global_invoker
 
     new_global_invoker.initialize()
@@ -66,6 +71,7 @@ def _run(invoker, *, suspend: bool, fanout: int, use_maybe: bool = False):
         data=TestContinuationData(
             message="e2e", fanout=fanout, suspend=suspend, use_maybe=use_maybe,
         ),
+        tenant_id=TENANT,
     )
     outcome = invoker.execute_command(cmd)
     assert outcome["status"] == "completed", outcome

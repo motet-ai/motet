@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-29
+Last Modified: 2026-10-11
 
 Description:
     Unit tests for per-credential OpenAI facade policy (ADR-0125 §4, §5c, §11a):
@@ -83,18 +83,6 @@ class TestAllowlist:
 
 class TestModeCeiling:
     """A request may weaken its mode but never escalate past the credential."""
-
-    def test_requested_mode_is_clamped_to_bound_mode(self):
-        policy = FacadePolicy(mode=FacadeMode.HOSTED_TOOLS)
-        assert policy.resolve_mode(FacadeMode.AGENT) is FacadeMode.HOSTED_TOOLS
-
-    def test_weaker_mode_is_allowed(self):
-        policy = FacadePolicy(mode=FacadeMode.AGENT)
-        assert policy.resolve_mode(FacadeMode.PASSTHROUGH) is FacadeMode.PASSTHROUGH
-
-    def test_absent_request_uses_bound_mode(self):
-        policy = FacadePolicy(mode=FacadeMode.AGENT)
-        assert policy.resolve_mode(None) is FacadeMode.AGENT
 
     def test_permits_mode_reports_ceiling(self):
         policy = FacadePolicy(mode=FacadeMode.PASSTHROUGH)

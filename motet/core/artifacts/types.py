@@ -5,22 +5,34 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-24
 
 Description:
-    Type definitions for the Artifact Store, including kinds and metadata models.
+    Type definitions for the Artifact Store, including kinds and metadata models,
+    and the metadata keys only the store's own methods write (``project_share``:
+    a file shared with its project, written by ``set_project_share``).
 
 Dependencies:
     - pydantic: Data validation
     - enum: Enumeration types
 
 Usage:
-    from motet.core.artifacts.types import ArtifactKind, ArtifactMetadata
+    from motet.core.artifacts.types import ArtifactKind, ArtifactMetadata, without_reserved_metadata
 """
 
 from enum import Enum
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
+
+#: Metadata key holding ``{"by": principal, "at": unix seconds}`` while a file is shared with its project.
+PROJECT_SHARE_KEY = "project_share"
+#: Metadata keys an ordinary ``put`` or ``update_metadata`` never writes (callers' values are dropped).
+RESERVED_METADATA_KEYS = frozenset({PROJECT_SHARE_KEY})
+
+
+def without_reserved_metadata(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A caller's metadata without the keys only the store's own methods write."""
+    return {key: value for key, value in (metadata or {}).items() if key not in RESERVED_METADATA_KEYS}
 
 
 class ArtifactKind(str, Enum):
@@ -45,6 +57,8 @@ class ArtifactKind(str, Enum):
     DERIVED_VIDEO_POSTER = "derived_video_poster"
     DERIVED_VIDEO_KEYFRAME = "derived_video_keyframe"
     DERIVED_VIDEO_TRANSCRIPT = "derived_video_transcript"
+    # A bundle package version: the bytes a tenant's bundle registry names
+    BUNDLE_PACKAGE = "bundle_package"
     UNKNOWN = "unknown"
 
 
@@ -73,7 +87,7 @@ class ArtifactMetadata(BaseModel):
     # Context/Scoping
     tenant_id: Optional[str] = None
     principal_id: Optional[str] = None
-    motet_id: Optional[str] = None
+    project_id: Optional[str] = None
     
     # Additional metadata
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Custom metadata bag")

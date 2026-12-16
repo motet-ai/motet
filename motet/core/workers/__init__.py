@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-11
 
 Description:
     Distributed worker system for the Motet framework.
@@ -18,14 +18,11 @@ Dependencies:
     - Distributed coordination primitives
 
 Usage:
-    from motet.core.workers import global_bus, Event, Observer
-    
-    # Publish events
-    await global_bus.publish(Event(...))
-    
-    # Register observers
-    observer = MyObserver()
-    global_bus.register_observer(observer)
+    from motet.core.workers import Event, global_bus, global_invoker, register_event_observer
+
+    global_bus.publish_event(Event(event_type="task_completed", source="orchestrator"))
+    register_event_observer(my_observer)
+    result = global_invoker.execute_command(command)
 
 Notes:
     - Provides distributed event bus with Redis support
@@ -34,91 +31,44 @@ Notes:
     - Integrates with distributed coordination
 """
 
-from .events import EventBus, global_bus, safe_publish
+from .events import global_bus
 from .observers import (
-    Event, EventFilter, EventPriority, Observer,
-    MemoryModuleObserver, PerformanceObserver,
-    # Distributed observers
-    WorkerObserver, CommandRoutingObserver, DistributedExecutionObserver,
-    # Streaming observers
-    StreamingObserver
+    Event, EventFilter, Observer,
+    PerformanceObserver, WorkerObserver, CommandRoutingObserver, DistributedExecutionObserver,
 )
 from .event_observer_manager import (
-    EventObserverManager, get_event_observer_manager,
     start_event_observers, stop_event_observers,
-    register_event_observer, unregister_event_observer
+    register_event_observer, unregister_event_observer,
 )
-# IMPORTANT:
 # Keep command_invoker imports lazy to avoid circular-import chains during early
 # startup (e.g., registry modules importing concurrency primitives).
 # Command routing is WorkerRouter; dispatch is Taskiq enqueue onto worker.{id}.
 
 __all__ = [
-    # Core event bus (Redis-only)
-    "EventBus", 
     "global_bus",
-    "safe_publish",
-    
-    # Enhanced observer system
     "Event",
-    "EventFilter", 
-    "EventPriority",
+    "EventFilter",
     "Observer",
-    
-    # Pre-built observers
-    "MemoryModuleObserver",
     "PerformanceObserver",
-    
-    # Distributed observers
     "WorkerObserver",
-    "CommandRoutingObserver", 
+    "CommandRoutingObserver",
     "DistributedExecutionObserver",
-    
-    # Streaming observers
-    "StreamingObserver",
-    
-    # Event observer system
-    "EventObserverManager",
-    "get_event_observer_manager",
     "start_event_observers",
     "stop_event_observers",
     "register_event_observer",
     "unregister_event_observer",
-    
-    # Command invocation (new system)
-    "DistributedCommandInvoker",
-    "DistributedInvokerNode", 
-    "new_global_invoker",
     "global_invoker",
 ]
 
 
 def __getattr__(name: str):
     """
-    Lazily resolve heavy command invoker symbols.
+    Resolve ``global_invoker`` lazily.
 
-    This keeps `import motet.core.workers` lightweight so importing
-    `motet.core.workers.concurrency_primitives` does not pull command
-    orchestration modules during module initialization.
+    This keeps `import motet.core.workers` from pulling command
+    orchestration modules while ``concurrency_primitives`` loads.
     """
-    if name in {
-        "DistributedCommandInvoker",
-        "DistributedInvokerNode",
-        "new_global_invoker",
-        "global_invoker",
-    }:
-        from .command_invoker import (
-            DistributedCommandInvoker,
-            DistributedInvokerNode,
-            new_global_invoker,
-        )
-        mapping = {
-            "DistributedCommandInvoker": DistributedCommandInvoker,
-            "DistributedInvokerNode": DistributedInvokerNode,
-            "new_global_invoker": new_global_invoker,
-            "global_invoker": new_global_invoker,  # legacy alias
-        }
-        return mapping[name]
+    if name == "global_invoker":
+        from .command_invoker import new_global_invoker
+        return new_global_invoker
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-

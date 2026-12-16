@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Finish signing in</title>
+    {% include "_page_head.html" %}
+</head>
+<body>
+    <main class="card">
+        {% include "_logo.html" %}
+        <h1>Finish signing in</h1>
+        <p class="secondary" id="confirm-status">Checking that this sign-in is yours…</p>
+        <p class="secondary" id="confirm-signed-out" style="display: none;">
+            This sign-in was started outside this browser. Sign in to Motet in this browser as the person who
+            started it, then reload this page. If you didn't start it, close this window: nothing is saved.
+        </p>
+        <div class="actions">
+            <button class="btn" onclick="window.close()">Close window</button>
+        </div>
+    </main>
+
+    <script>
+        // The browser that came back from the provider holds no binder for this sign-in (it was started
+        // elsewhere, for example in a terminal). The code is exchanged only when the person signed in to Motet in
+        // this browser is the one who started it: the API checks that before anything is stored.
+        (function() {
+            const payload = {{ payload|safe }};
+            const organization = {{ organization|safe }};
+            const tokens = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i) || "";
+                if (key.endsWith("_access_token") || key.endsWith("_jwt_token")) {
+                    const value = localStorage.getItem(key) || "";
+                    if (value.length > 20 && tokens.indexOf(value) < 0) tokens.push(value);
+                }
+            }
+            function signedOut() {
+                document.getElementById("confirm-status").style.display = "none";
+                document.getElementById("confirm-signed-out").style.display = "block";
+            }
+            function show(html) {
+                document.open();
+                document.write(html);
+                document.close();
+            }
+            function attempt(index) {
+                if (index >= tokens.length) { signedOut(); return; }
+                const headers = { "Content-Type": "application/json", "Authorization": "Bearer " + tokens[index] };
+                if (organization) headers["X-Motet-Organization"] = organization;
+                fetch("/api/v1/oauth/confirm", { method: "POST", headers: headers, body: JSON.stringify(payload),
+                                                credentials: "same-origin" })
+                    .then(function(res) {
+                        // Not this browser's sign-in to Motet, or someone else's: try the next one it holds.
+                        if (res.status === 401 || res.status === 403) {
+                            return res.text().then(function(text) {
+                                if (index + 1 >= tokens.length && res.status === 403) { show(text); return; }
+                                attempt(index + 1);
+                            });
+                        }
+                        return res.text().then(show);
+                    })
+                    .catch(function() { signedOut(); });
+            }
+            attempt(0);
+        })();
+    </script>
+</body>
+</html>

@@ -5,22 +5,60 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-05
 
 Description:
     Distributed commands for conversation list, get, clear, and register.
     Used by the Conversations API (thin HTTP layer) and callable from CLI or other services.
     Tenant/principal come from MotetContext (set by API when invoking).
-    conversation_get returns an optional warning when the conversation index
-    has rows but transcript replay is empty. conversation_clear also deletes
+    conversation_get reads a page of the conversation's turns (newest page
+    first, ``page_size`` turns, 50 unless set) from its turns index and
+    returns ``next_cursor`` for the page before; a cursor no page returned
+    raises ``ValueError``.
+    conversation_get raises ``RecordUnreadable`` when a stored transcript row
+    does not decrypt (the API answers ``record_unreadable``) and re-raises
+    any other history read failure; it never answers a failed read with an
+    empty history. conversation_get returns the conversation's summary (``text``,
+    ``sentences`` with the fact ids each states, ``summarized_at``) read
+    from its one summary row, or None before the conversation has gone
+    quiet, with summaries off, or after "don't remember this chat".
+    conversation_clear also deletes
     isolated descendants of the conversation (spawn children and
     workflow conversation_scope children), found by merging the lineage children index
-    with the registry's durable parent_conversation_id rows.
+    with the registry's durable parent_conversation_id rows. A descendant
+    no one owns (a workflow's isolated conversation) is cleared with it; one
+    another principal owns is skipped.
+    Clearing a conversation also deletes what it stored for its turns
+    (offloaded tool arguments, tool results that are not files, and what was
+    derived from them). The files it made (screenshots, generated images,
+    files tools wrote) stay with the person's files unless ``delete_files``
+    asks for them too; files uploaded in it always stay.
+    It discards the workspaces of every conversation it deletes (the
+    conversation workspace and each skill's, seat and volume) on the
+    platform (``core.discard_conversation_workspaces``), and the MCP server
+    seats started for them (an instance scoped to the conversation, running
+    or hibernated, with its warm snapshot: a browser's pages, cookies and
+    sessions). Their tombstones are written before anything is deleted, so
+    no workspace is made for them again and a workspace discard that fails
+    is logged and retried by the idle pass; an MCP server seat discard that
+    fails is logged at error with the seat; a tombstone that cannot be
+    written fails the delete.
+    It also appends a tombstone for its activity record entries
+    (``motet.core.activity.record.forget``), applied by the ingest after
+    what was recorded before it.
+    An id no one owns was never created: conversation_get answers it with
+    ``found: false`` and empty history, conversation_clear and
+    conversation_rename raise ``ConversationNotFound``.
 
 Dependencies:
     - conversation_registry (sync): list_conversations_sync, register_or_touch_conversation_sync, remove_conversation_sync
     - motet.command / decorator: get_motet_context
     - command_data_classes: ListConversationsData, GetConversationData, ClearConversationData, RegisterConversationData
+    - motet.memory (MemoryManager.conversation_summary): the conversation's summary row
+    - motet.core.artifacts.deletion (delete_conversation_artifacts): what a cleared conversation stored, and its files when asked
+    - motet.core.distributed.seats.workspace_tombstones (mark_conversations_deleted): the deleted conversations' marks
+    - motet.core.execution.workspace_seat_client (discard_conversation_workspaces): their workspaces and MCP server
+      seats, on the platform
 
 Usage:
     from motet.core.commands.builtin.conversation import conversations_list, conversation_get
@@ -31,13 +69,12 @@ Usage:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import structlog
 
 from motet import motet
 from motet.core.commands.decorator import get_motet_context
-from motet.core.commands.capabilities import WorkerCapability
 from motet.core.commands.utils import require_context_identity
 from motet.core.commands.command_data_classes import (
     ListConversationsData,
@@ -47,11 +84,13 @@ from motet.core.commands.command_data_classes import (
     UpdateConversationTitleData,
 )
 from motet.core.agents import resolve_agent_id
+from motet.core.security.record_errors import RecordUnreadable
 from motet.core.conversations.ownership import (
     ConversationAccessDenied,
     authorize_conversation_access_sync,
     delete_conversation_owner_sync,
     get_conversation_owner_sync,
+    require_conversation_exists_sync,
 )
 from motet.core.conversations.lineage import (
     forget_conversation_lineage_sync,
@@ -68,20 +107,19 @@ logger = structlog.get_logger(__name__)
 
 
 def _require_conversation_identity(operation: str) -> tuple[str, str, str]:
-    """Require motet/tenant/principal identity from MotetContext for user-scoped operations."""
+    """Require project/tenant/principal identity from MotetContext for user-scoped operations."""
     motet = get_motet_context()
-    motet_id, tenant_id, principal_id = require_context_identity(
+    project_id, tenant_id, principal_id = require_context_identity(
         motet,
         operation=operation,
         error_template="{field} is required for {operation}",
     )
-    return motet_id, tenant_id, principal_id
+    return project_id, tenant_id, principal_id
 
 
 @motet.command(
     description="List conversations for the current user and tenant, for browsing or picking a chat history.",
     timeout_seconds=30,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS],
 )
 def conversations_list(data: ListConversationsData) -> Dict[str, Any]:
     """
@@ -90,11 +128,11 @@ def conversations_list(data: ListConversationsData) -> Dict[str, Any]:
     Returns list of {id, title, created_at, updated_at, agent_id?, surface_id?,
     turn_agent_id?, parent_conversation_id?} sorted by updated_at desc.
     """
-    motet_id, tenant_id, principal_id = _require_conversation_identity("conversations_list")
+    project_id, tenant_id, principal_id = _require_conversation_identity("conversations_list")
     # Resolve agent_id to qualified form so filter matches registry (ADR-0083); None/empty -> core.default.
     effective_agent_id = resolve_agent_id(data.agent_id)
     convs = list_conversations_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         limit=data.limit,
@@ -107,58 +145,71 @@ def conversations_list(data: ListConversationsData) -> Dict[str, Any]:
 @motet.command(
     description="Fetch one conversation's transcript and metadata by conversation id.",
     timeout_seconds=30,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS],
 )
 def conversation_get(data: GetConversationData) -> Dict[str, Any]:
     """
-    Get one conversation: history from canonical conversation_transcript memories
-    (same as prepare_context replay) plus memory count. Memory count is
+    Get one conversation: a page of its history from canonical conversation_transcript
+    memories (rendered as prepare_context replays them) plus memory count. The
+    newest ``page_size`` turns without ``cursor``; with it, the turns before
+    the page that returned it. ``next_cursor`` reads the page before this one,
+    None at the conversation's start. Memory count is
     the conversation index size and does not decrypt payloads. ``counts.vector``
     stays 0 on this path (no Search).
     History items include attachments (artifact_id, content_type, etc.) when the
     message has media content_parts so the UI can display images and other artifacts.
     Assistant items may include thinking_text when provider reasoning was stored,
     tool_summaries (name, status, preview) when tools ran, cost_usd when
-    the loop recorded a priced estimate, and spawn_children when this turn
+    the loop recorded a priced estimate, history_sent (how much of the
+    conversation the model was sent), and spawn_children when this turn
     created isolated child conversations. Spawn cards include each child's
     thinking and tool summaries from the child transcript when the parent
     pointer omitted them. Isolated children include parent_conversation_id
-    from the registry row.
+    from the registry row. ``summary`` is the conversation's summary for its
+    owner (``text``, ``sentences`` [{``text``, ``fact_ids``}],
+    ``summarized_at``), or None when it has none; one row read by id.
     """
     motet = get_motet_context()
-    motet_id, tenant_id, principal_id = _require_conversation_identity("conversation_get")
+    project_id, tenant_id, principal_id = _require_conversation_identity("conversation_get")
     conversation_id = data.conversation_id
     # Issue #139: reject cross-principal transcript reads. Unclaimed ids that are
     # not in this principal's registry are treated as not-found (empty history)
     # so clients can probe freshly minted ids without a 403.
     try:
         authorize_conversation_access_sync(
-            motet_id=motet_id,
+            project_id=project_id,
             tenant_id=tenant_id,
             principal_id=principal_id,
             conversation_id=conversation_id,
             bind_if_unclaimed=False,
         )
     except ConversationAccessDenied:
-        if get_conversation_owner_sync(motet_id, tenant_id, conversation_id) is None:
+        if get_conversation_owner_sync(project_id, tenant_id, conversation_id) is None:
             return {
                 "conversation_id": conversation_id,
+                "found": False,
                 "history": [],
+                "next_cursor": None,
                 "counts": {"memory": 0, "vector": 0},
                 "summary": None,
-                "warning": None,
             }
         raise
 
     hist: List[Dict[str, Any]] = []
+    next_cursor = None
 
     if motet.memory:
+        from motet.core.conversations.transcript_replay import (
+            get_conversation_page, message_to_history_item, parse_page_cursor,
+        )
+
+        # A cursor no page returned is the caller's mistake, not a failed read.
+        parse_page_cursor(data.cursor)
         try:
-            from motet.core.conversations import load_history
-            from motet.core.conversations.transcript_replay import message_to_history_item
             from motet.core.conversations.children import hydrate_spawn_children
 
-            for created_at, msg in load_history(motet, conversation_id, limit=250):
+            page, next_cursor = get_conversation_page(motet, conversation_id, cursor=data.cursor,
+                                                      page_turns=data.page_size)
+            for created_at, msg in page:
                 item = message_to_history_item(msg, created_at)
                 if item is None:
                     continue
@@ -166,101 +217,159 @@ def conversation_get(data: GetConversationData) -> Dict[str, Any]:
                 if kids:
                     item["spawn_children"] = hydrate_spawn_children(motet, kids)
                 hist.append(item)
+        except RecordUnreadable:
+            # A stored row that does not decrypt fails the read; it is never empty history.
+            raise
         except Exception as e:
-            logger.debug("recall_conversation_failed", conversation_id=conversation_id, error=str(e))
+            # Any other failure fails the read too: an empty history would show
+            # the person a chat whose turns look deleted.
+            logger.error("recall_conversation_failed", conversation_id=conversation_id, error=str(e),
+                         error_type=type(e).__name__, exc_info=True)
+            raise
+
+    summary = motet.memory.conversation_summary(conversation_id, motet_context=motet) if motet.memory else None
 
     mem = {"memory": 0, "vector": 0}
-    warning: Optional[str] = None
     stack = motet.stack if motet else None
     if stack:
         try:
-            store = getattr(stack, "memory", None)
-            if store is not None and hasattr(store, "conversation_index_count"):
+            # The tenant's own store: the stack's is a template whose prefix is no tenant's.
+            store = _tenant_memory_store(stack, project_id=project_id, tenant_id=tenant_id)
+            if store is not None:
                 mem["memory"] = int(store.conversation_index_count(conversation_id))
         except Exception as e:
-            logger.debug("count_memory_failed", error=str(e))
+            logger.warning("count_memory_failed", conversation_id=conversation_id, error=str(e))
         # Vector tag listing SCANs the index. Skip it on the history GET path so
         # clicking a chat does not saturate Valkey while the thread is loading.
-
-    if mem["memory"] > 0 and not hist:
-        warning = (
-            "This conversation has stored messages that cannot be decrypted "
-            "with the current tenant encryption key. Start a new chat to continue."
-        )
-        logger.warning(
-            "conversation_history_unreadable",
-            conversation_id=conversation_id,
-            index_count=mem["memory"],
-        )
 
     turn_agent_id = None
     parent_conversation_id = None
     try:
         from motet.core.conversations.registry import get_conversation_sync
 
-        row = get_conversation_sync(motet_id, tenant_id, principal_id, conversation_id)
+        row = get_conversation_sync(project_id, tenant_id, principal_id, conversation_id)
         if isinstance(row, dict):
             turn_agent_id = str(row.get("turn_agent_id") or "").strip() or None
             parent_conversation_id = str(row.get("parent_conversation_id") or "").strip() or None
     except Exception as e:
-        logger.debug("conversation_registry_lookup_failed", conversation_id=conversation_id, error=str(e))
+        logger.warning("conversation_registry_lookup_failed", conversation_id=conversation_id, error=str(e))
 
     return {
         "conversation_id": conversation_id,
         "history": hist,
+        "next_cursor": next_cursor,
         "counts": mem,
-        "summary": None,
-        "warning": warning,
+        "summary": summary,
         "turn_agent_id": turn_agent_id,
         "parent_conversation_id": parent_conversation_id,
     }
 
 
+def _tenant_memory_store(stack: Any, *, project_id: str, tenant_id: str) -> Any:
+    """The tenant's Redis memory store (the stack's client and keys, the tenant's prefix), or None."""
+    from motet.core.memory.redis_store import RedisStore
+
+    mem = getattr(stack, "memory", None)
+    if isinstance(mem, RedisStore):
+        return RedisStore(redis_client=mem._r, project_id=project_id, tenant_id=tenant_id,
+                          encryption_service=mem._encryption_service)
+    from motet.core.distributed.redis_manager import get_redis_manager
+
+    return RedisStore(redis_client=get_redis_manager().get_sync_binary_client("memory_store"),
+                      project_id=project_id, tenant_id=tenant_id)
+
+
 def _clear_one_conversation(
     motet: Any,
     *,
-    motet_id: str,
+    project_id: str,
     tenant_id: str,
     principal_id: str,
     conversation_id: str,
+    delete_files: bool = False,
 ) -> Dict[str, int]:
-    """Registry, ownership, scoped memory/vector, and lineage rows for one id."""
+    """Registry, ownership, scoped memory/vector, the turns' stored artifacts (and, with ``delete_files``, the
+    files the chat made), and lineage rows for one id. A shelved conversation is put back first, so its rows are
+    deleted the one way (raises when it cannot be)."""
+    from motet.core.conversations.shelf import is_shelved, unshelve
+    from motet.core.distributed.redis_manager import get_portal_redis_client
+
+    if is_shelved(get_portal_redis_client("conversation_shelf"), tenant_id, project_id, conversation_id):
+        unshelve(tenant_id, project_id, principal_id, conversation_id)
     remove_conversation_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=conversation_id,
     )
-    delete_conversation_owner_sync(motet_id, tenant_id, conversation_id)
+    delete_conversation_owner_sync(project_id, tenant_id, conversation_id)
 
-    cleared = {"memory": 0, "vector": 0}
+    cleared = {"memory": 0, "vector": 0, "artifacts": 0}
+    try:
+        from motet.core.artifacts import get_artifact_store
+        from motet.core.artifacts.deletion import delete_conversation_artifacts
+
+        cleared["artifacts"], failed = delete_conversation_artifacts(
+            get_artifact_store(), tenant_id=tenant_id, project_id=project_id, principal_id=principal_id,
+            conversation_id=conversation_id, files=delete_files,
+        )
+        if failed:
+            logger.warning("clear_artifacts_incomplete", conversation_id=conversation_id, failed=failed)
+    except Exception as e:
+        logger.warning("clear_artifacts_failed", conversation_id=conversation_id, error=str(e))
     stack = motet.stack if motet else None
     if stack:
-        from motet.core.memory.constants import CONVERSATION_SCOPE_TAG_PREFIX
-
-        conv_tag = f"{CONVERSATION_SCOPE_TAG_PREFIX}{conversation_id}"
         try:
-            if getattr(stack, "memory", None):
-                cleared["memory"] = stack.memory.clear_by_tag(conv_tag)  # type: ignore[attr-defined]
+            store = _tenant_memory_store(stack, project_id=project_id, tenant_id=tenant_id)
+            if store is not None:
+                cleared["memory"] = store.clear_conversation(conversation_id)
         except Exception as e:
             logger.warning("clear_memory_failed", conversation_id=conversation_id, error=str(e))
         try:
             if getattr(stack, "vector", None):
-                cleared["vector"] = stack.vector.delete_by_tag(conv_tag)  # type: ignore[attr-defined]
+                cleared["vector"] = stack.vector.clear_all(  # type: ignore[attr-defined]
+                    tenant_id=tenant_id, conversation_id=conversation_id,
+                )
         except Exception as e:
             logger.warning("clear_vector_failed", conversation_id=conversation_id, error=str(e))
 
+    # The activity record's entries for it: a tombstone the ingest applies after what was written before.
+    from motet.core.activity.record import forget as forget_activity
+
+    forget_activity(tenant_id, conversation_id=conversation_id)
     forget_conversation_lineage_sync(tenant_id=tenant_id, conversation_id=conversation_id)
     return cleared
+
+
+def _discard_workspaces(*, tenant_id: str, conversation_ids: List[str], identity: Dict[str, str]) -> Dict[str, int]:
+    """Discard the deleted conversations' workspaces and MCP server seats; how many of each went.
+
+    A failure is logged at error: a workspace's is left to the idle pass, an MCP server seat's names the seat.
+    """
+    from motet.core.execution.workspace_seat_client import discard_conversation_workspaces
+
+    try:
+        answer = discard_conversation_workspaces(tenant_id=tenant_id, conversation_ids=conversation_ids,
+                                                 identity=identity)
+    except Exception as exc:  # the tombstones are written: the idle pass discards what is left
+        logger.error("clear_workspaces_failed", tenant_id=tenant_id, conversation_ids=conversation_ids,
+                     error_type=type(exc).__name__, error=str(exc), exc_info=True)
+        return {"workspaces": 0, "mcp_server_seats": 0}
+    if answer.get("errors"):
+        logger.error("clear_workspaces_incomplete", tenant_id=tenant_id, conversation_ids=conversation_ids,
+                     errors=answer["errors"])
+    return {"workspaces": len(answer.get("discarded") or []),
+            "mcp_server_seats": len(answer.get("mcp_server_seats_discarded") or [])}
 
 
 @motet.command(
     description=(
         "Delete a conversation and its isolated descendants: remove registry "
-        "rows and clear scoped memory and vector entries."
+        "rows, clear scoped memory and vector entries, delete the files the "
+        "chat made (tool results, screenshots, generated images) and discard its "
+        "workspaces with their files and its MCP server seats; uploads stay."
     ),
-    timeout_seconds=30,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS],
+    timeout_seconds=150,
 )
 def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
     """
@@ -271,11 +380,13 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
     """
     motet = get_motet_context()
     conversation_id = data.conversation_id
-    motet_id, tenant_id, principal_id = _require_conversation_identity("conversation_clear")
+    project_id, tenant_id, principal_id = _require_conversation_identity("conversation_clear")
 
+    # An id no one owns was never created: not found, not denied.
+    require_conversation_exists_sync(project_id, tenant_id, conversation_id)
     # Issue #139: authorize before clear_by_tag (tenant-shared memory).
     authorize_conversation_access_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=conversation_id,
@@ -293,7 +404,7 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
         )
         | set(
             list_descendant_conversations_from_registry_sync(
-                motet_id,
+                project_id,
                 tenant_id,
                 principal_id,
                 conversation_id,
@@ -302,9 +413,14 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
     )
     child_ids: List[str] = []
     for child_id in descendant_ids:
+        # A child no one owns (a workflow run's or step's isolated
+        # conversation) was minted under this conversation: it goes with it.
+        if get_conversation_owner_sync(project_id, tenant_id, child_id) is None:
+            child_ids.append(child_id)
+            continue
         try:
             authorize_conversation_access_sync(
-                motet_id=motet_id,
+                project_id=project_id,
                 tenant_id=tenant_id,
                 principal_id=principal_id,
                 conversation_id=child_id,
@@ -319,27 +435,39 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
             continue
         child_ids.append(child_id)
 
-    cleared = {"memory": 0, "vector": 0}
+    # Before anything goes: a delete that left no mark would leave workspaces nothing retries.
+    from motet.core.distributed.seats.workspace_tombstones import mark_conversations_deleted
+
+    deleted_ids = [*child_ids, conversation_id]
+    mark_conversations_deleted(tenant_id, deleted_ids)
+
+    cleared = {"memory": 0, "vector": 0, "artifacts": 0}
     for child_id in child_ids:
         part = _clear_one_conversation(
             motet,
-            motet_id=motet_id,
+            project_id=project_id,
             tenant_id=tenant_id,
             principal_id=principal_id,
             conversation_id=child_id,
+            delete_files=data.delete_files,
         )
-        cleared["memory"] += int(part.get("memory") or 0)
-        cleared["vector"] += int(part.get("vector") or 0)
+        for name in cleared:
+            cleared[name] += int(part.get(name) or 0)
 
     part = _clear_one_conversation(
         motet,
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=conversation_id,
+        delete_files=data.delete_files,
     )
-    cleared["memory"] += int(part.get("memory") or 0)
-    cleared["vector"] += int(part.get("vector") or 0)
+    for name in cleared:
+        cleared[name] += int(part.get(name) or 0)
+    cleared.update(_discard_workspaces(
+        tenant_id=tenant_id, conversation_ids=deleted_ids,
+        identity={"project_id": project_id, "principal_id": principal_id},
+    ))
 
     return {
         "conversation_id": conversation_id,
@@ -351,18 +479,17 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
 @motet.command(
     description="Register or touch a conversation in the registry so it exists and updated_at is current.",
     timeout_seconds=15,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS],
 )
 def conversation_register(data: RegisterConversationData) -> Dict[str, Any]:
     """
     Register or touch a conversation in the registry (ensure it exists, update updated_at).
     """
-    motet_id, tenant_id, principal_id = _require_conversation_identity("conversation_register")
+    project_id, tenant_id, principal_id = _require_conversation_identity("conversation_register")
 
     # Issue #139: do not let a foreign principal adopt another principal's id
     # into their registry list.
     authorize_conversation_access_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=data.conversation_id,
@@ -370,7 +497,7 @@ def conversation_register(data: RegisterConversationData) -> Dict[str, Any]:
     )
 
     register_or_touch_conversation_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=data.conversation_id,
@@ -384,16 +511,16 @@ def conversation_register(data: RegisterConversationData) -> Dict[str, Any]:
 @motet.command(
     description="Rename a conversation by updating its display title in the registry.",
     timeout_seconds=15,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS],
 )
 def conversation_rename(data: UpdateConversationTitleData) -> Dict[str, Any]:
     """
     Rename a conversation: update its display title in the registry.
     """
-    motet_id, tenant_id, principal_id = _require_conversation_identity("conversation_rename")
+    project_id, tenant_id, principal_id = _require_conversation_identity("conversation_rename")
 
+    require_conversation_exists_sync(project_id, tenant_id, data.conversation_id)
     authorize_conversation_access_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=data.conversation_id,
@@ -401,7 +528,7 @@ def conversation_rename(data: UpdateConversationTitleData) -> Dict[str, Any]:
     )
 
     register_or_touch_conversation_sync(
-        motet_id=motet_id,
+        project_id=project_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
         conversation_id=data.conversation_id,

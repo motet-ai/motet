@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-12-08
 
 Description:
     Unit tests for the facade execution backends (ADR-0125 §5c, §11b, §11d):
@@ -39,7 +39,7 @@ from motet.core.types import Message, Principal
 from motet.interfaces.api.openai_compat import execution
 from motet.interfaces.api.openai_compat.errors import FacadeError
 
-PRINCIPAL = Principal(id="service-account:facade", tenant_id="t1", motet_id="m1", roles=["member"])
+PRINCIPAL = Principal(id="service-account:facade", tenant_id="t1", project_id="m1", roles=["member"])
 
 
 def make_cfg(**overrides) -> SimpleNamespace:
@@ -118,7 +118,7 @@ class TestToolAllowlist:
         [
             ("*", "core.web_search", True),
             ("core.web_search", "core.web_search", True),
-            ("core.web_search", "core.file_read", False),
+            ("core.web_search", "core.device_file_read", False),
             ("mcp.github.*", "mcp.github.list_repos", True),
             ("mcp.github.*", "mcp.slack.post", False),
         ],
@@ -150,7 +150,7 @@ class TestToolAllowlist:
                     "description": "search",
                     "schema": {"type": "object", "properties": {"q": {"type": "string"}}},
                 },
-                {"name": "core.file_read", "description": "read", "schema": None},
+                {"name": "core.device_file_read", "description": "read", "schema": None},
             ]
 
         monkeypatch.setattr(execution, "_list_worker_tools", _list)
@@ -163,7 +163,7 @@ class TestToolAllowlist:
     @pytest.mark.asyncio
     async def test_unusable_schema_falls_back_to_open_object(self, monkeypatch):
         async def _list(ctx):
-            return [{"name": "core.file_read", "description": "read", "schema": {"path": "x"}}]
+            return [{"name": "core.device_file_read", "description": "read", "schema": {"path": "x"}}]
 
         monkeypatch.setattr(execution, "_list_worker_tools", _list)
         ctx = make_ctx(cfg=make_cfg(openai_compat_hosted_tools_allowlist="core.*"))
@@ -191,7 +191,7 @@ class TestToolCacheScoping:
         ctx_a = make_ctx()
         ctx_b = make_ctx(
             principal=Principal(
-                id="service-account:other", tenant_id="t2", motet_id="m1", roles=["member"]
+                id="service-account:other", tenant_id="t2", project_id="m1", roles=["member"]
             )
         )
 
@@ -354,7 +354,7 @@ class TestAgentContext:
         class _Registry:
             def get(self, key):
                 if key == "cursor.backend":
-                    return _Cfg(["cursor_ide"])
+                    return _Cfg(["cursor.cursor_ide"])
                 return _Cfg(None)
 
         def _resolve(raw):
@@ -363,22 +363,26 @@ class TestAgentContext:
                 return "cursor.backend"
             return text if "." in text else f"core.{text}"
 
-        def _allowlist(*, qualified_agent_id, config_allowed_surface_ids=None, **_kwargs):
+        tenants = []
+
+        def _allowlist(*, qualified_agent_id, config_allowed_surface_ids=None, tenant_id=None, **_kwargs):
+            tenants.append(tenant_id)
             if qualified_agent_id == "cursor.backend":
-                return ["cursor_ide"]
+                return ["cursor.cursor_ide"]
             return None  # all surfaces → facade default
 
-        monkeypatch.setattr("motet.core.agents.resolve_agent_id", _resolve)
-        monkeypatch.setattr("motet.core.agents.get_agent_registry", lambda: _Registry())
+        monkeypatch.setattr("motet.core.agents.agent_for_tenant",
+                            lambda raw, tenant_id: (_resolve(raw), _Registry().get(_resolve(raw))))
         monkeypatch.setattr(
             "motet.core.surfaces.resolve_effective_allowlist",
             _allowlist,
         )
 
-        assert execution._surface_id_for_agent("cursor.backend") == "cursor_ide"
-        assert execution._surface_id_for_agent("core.default") == "openai_compat"
+        assert execution._surface_id_for_agent("cursor.backend", "acme") == "cursor.cursor_ide"
+        assert execution._surface_id_for_agent("core.default", "acme") == "openai_compat"
         ctx = make_ctx(mode=FacadeMode.AGENT, agent_id="cursor.backend")
-        assert execution._agent_context(ctx)["surface_id"] == "cursor_ide"
+        assert execution._agent_context(ctx)["surface_id"] == "cursor.cursor_ide"
+        assert tenants[-1] == ctx.principal.tenant_id  # the caller's tenant's override
 
     def test_agent_result_shape_is_translatable(self):
         result = execution._agent_result("hello", citations=[{"id": "a"}])

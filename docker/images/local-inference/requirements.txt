@@ -1,9 +1,9 @@
 # Local Inference Manager — sibling control-plane image deps (ADR-0105 hoist).
 #
-# Base set is kept in parity with docker/images/mcp-manager/requirements.txt: importing the
+# Base set is kept in parity with the seat-runtime dependency group (pyproject.toml): importing the
 # manager pulls in the shared motet.core.workers chain (events -> observers -> security/auth),
-# which imports the web/auth stack (fastapi, httpx, aiohttp, asgiref). mcp-manager is the
-# proven-good curated set for that exact import graph, so we mirror it here.
+# which imports the web/auth stack (fastapi, httpx, aiohttp, asgiref). That group is the
+# curated set for that import graph, so it is mirrored here.
 #
 # On top of that base, the LocalInferenceManager needs:
 #   - psutil           : process health metrics in publish_health_to_redis()

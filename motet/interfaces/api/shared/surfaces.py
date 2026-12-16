@@ -5,22 +5,23 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-14
 
 Description:
     HTTP mapping for conversation surface catalog checks shared by chat and
-    conversations APIs. Catalog membership is "does this surface exist?";
-    agent allow-list checks stay in the chat path.
+    conversations APIs. Catalog membership is "is this surface in the
+    caller's tenant's catalog?"; agent allow-list checks stay in the chat
+    path.
 
 Dependencies:
     - fastapi: HTTPException for 400/500 mapping
     - motet.core.surfaces: require_existing_surface and catalog errors
-    - structlog: unexpected Redis/catalog failures
+    - structlog: unexpected Valkey/catalog failures
 
 Usage:
     from motet.interfaces.api.shared.surfaces import require_catalog_surface
 
-    surface_id = require_catalog_surface(req.surface_id)
+    surface_id = require_catalog_surface(req.surface_id, tenant_id=principal.tenant_id)
 
 Notes:
     - Invalid or unknown ids become HTTP 400
@@ -48,11 +49,12 @@ logger = structlog.get_logger(__name__)
 def require_catalog_surface(
     surface_id: str,
     *,
+    tenant_id: Optional[str] = None,
     registry: Optional[SurfaceRegistry] = None,
 ) -> str:
-    """Return a normalized catalog surface id, or raise HTTP 400/500."""
+    """Return a normalized surface id in ``tenant_id``'s catalog (or ``registry``'s), or raise HTTP 400/500."""
     try:
-        return require_existing_surface(surface_id, registry=registry)
+        return require_existing_surface(surface_id, tenant_id=tenant_id, registry=registry)
     except HTTPException:
         raise
     except (SurfaceValidationError, SurfaceNotFoundError) as e:

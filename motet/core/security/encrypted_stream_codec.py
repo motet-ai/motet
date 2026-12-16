@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-12
 
 Description:
     A small helper for encrypting and decrypting Redis Streams message payload fields
@@ -28,6 +28,20 @@ Usage:
         include_plaintext={"message_type": "requests"},
     )
     # => {"message_type":"requests","_envelope":"{...}"}
+
+    message = decode_encrypted_message_data(
+        envelope_json=fields["_envelope"],
+        context="mcp_stream",
+        store="mcp_stream",
+        key="mcp:requests#requests:req-1",
+        tenant_id="tenant-1",
+    )
+
+Notes:
+    - A `_envelope` that is there but does not open (wrong key or AAD, a
+      malformed envelope, a body that is not UTF-8 JSON) raises
+      ``RecordUnreadable`` named by ``store`` and ``key``; an outage (a KEK
+      that could not be fetched) propagates as itself.
 """
 
 from __future__ import annotations
@@ -41,7 +55,7 @@ def encode_encrypted_message_data(
     *,
     message_data: Any,
     tenant_id: str,
-    motet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
     context: str,
     include_plaintext: Optional[Dict[str, Any]] = None,
     aad: Optional[bytes] = None,
@@ -66,8 +80,8 @@ def encode_encrypted_message_data(
     out: Dict[str, Any] = dict(include_plaintext or {})
     if tenant_id:
         out["tenant_id"] = str(tenant_id)
-    if motet_id:
-        out["motet_id"] = str(motet_id)
+    if project_id:
+        out["project_id"] = str(project_id)
     out["_envelope"] = json.dumps(encrypt_result.envelope, ensure_ascii=False, separators=(",", ":"), default=str)
     return out
 
@@ -76,22 +90,29 @@ def decode_encrypted_message_data(
     *,
     envelope_json: str,
     context: str,
+    store: str,
+    key: str,
+    tenant_id: Optional[str],
     aad: Optional[bytes] = None,
 ) -> Any:
-    """Decode `_envelope` JSON string back to the original message payload."""
+    """Decode `_envelope` JSON string back to the original message payload.
+
+    ``store``, ``key`` and ``tenant_id`` name the entry in ``RecordUnreadable``
+    when it does not open.
+    """
     # Lazy imports to avoid circular dependencies during core import graph initialization.
     from .encryption_service import get_encryption_service
-    from .envelope_helper import envelope_decrypt_bytes
+    from .envelope_helper import envelope_decrypt_json
 
-    encryption_service = get_encryption_service()
-    envelope = json.loads(envelope_json)
-    decrypt_result = envelope_decrypt_bytes(
-        envelope=envelope,
-        encryption_service=encryption_service,
+    return envelope_decrypt_json(
+        envelope_json,
+        get_encryption_service(),
         context=context,
         aad=aad,
+        store=store,
+        key=key,
+        tenant_id=tenant_id,
     )
-    return json.loads(decrypt_result.plaintext.decode("utf-8", errors="ignore"))
 
 
 __all__ = ["encode_encrypted_message_data", "decode_encrypted_message_data"]

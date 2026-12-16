@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-30
+Last Modified: 2026-10-10
 
 Description:
     Standalone PoC fixtures for progressive capability disclosure: a fake Motet
@@ -252,7 +252,7 @@ META_TOOL_SCHEMAS: List[CanonicalToolSchema] = [
     CanonicalToolSchema(
         name=WIRE_TOOL_CALL,
         description=(
-            "Execute any authorized Motet catalog tool by canonical name after "
+            "Execute any authorized project catalog tool by canonical name after "
             "discovering it with core__tools_search. Canonical name: core.tool_call."
         ),
         json_schema={

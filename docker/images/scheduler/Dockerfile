@@ -1,26 +1,24 @@
 # Motet scheduler (Taskiq) — deps + thin runtime (Phase B).
 
 ARG DEPS_IMAGE=deps
+# The Python base image; --build-arg PYTHON_IMAGE=... builds on another.
+ARG PYTHON_IMAGE=python:3.14-slim
 
-FROM python:3.11-slim AS deps
+FROM ${PYTHON_IMAGE} AS deps
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    DISPLAY=:99 \
-    PLAYWRIGHT_HEADLESS=true \
-    PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-browsers \
-    CHROME_BIN=/usr/bin/chromium \
-    CHROME_PATH=/usr/bin/chromium \
-    CHROME_FLAGS="--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage --disable-gpu --remote-debugging-port=9222" \
-    NODE_ENV=production \
     DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /app
 
-COPY requirements.txt /app/
-COPY docker/images/scheduler/requirements.txt /app/docker/images/scheduler/requirements.txt
-COPY docker/images/scheduler/install_deps.sh /tmp/install_deps.sh
-RUN bash /tmp/install_deps.sh && rm /tmp/install_deps.sh
+COPY docker/locked/scheduler.txt /app/docker/locked/scheduler.txt
+COPY motet-sdk/src/motet_sdk/bundle_build/python_bytecode.py /usr/local/share/motet/python_bytecode.py
+# Every locked package installs from a prebuilt wheel: no system packages or
+# compiler. --only-binary makes a future dependency that needs one fail here.
+RUN pip install --no-cache-dir --require-hashes --no-deps --only-binary :all: -r /app/docker/locked/scheduler.txt \
+    && pip check \
+    && python /usr/local/share/motet/python_bytecode.py compile
 
 FROM ${DEPS_IMAGE} AS runtime
 
@@ -30,5 +28,10 @@ COPY docker /app/docker
 COPY external /app/external
 COPY scripts /app/scripts
 COPY pyproject.toml /app/
+# The runtime imports motet_sdk (shared ids and policy); the SDK's own deps are in the lock.
+COPY motet-sdk /app/motet-sdk
+RUN pip install --no-cache-dir --no-deps /app/motet-sdk \
+    && python /usr/local/share/motet/python_bytecode.py compile /app/motet \
+    && python /usr/local/share/motet/python_bytecode.py check --tree /app/motet motet.core.workers.taskiq_app taskiq.cli.scheduler.run
 
 CMD ["taskiq", "scheduler", "motet.core.workers.taskiq_app:scheduler"]

@@ -5,16 +5,18 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-12-05
 
 Description:
     The distributed commands that surround an agent turn, each a phase the turn
     passes through:
 
-        memory_reset       clear working / conversation memory before the turn
-    prepare_context assemble context via the provider pipeline
-        finalize_turn      persist the canonical transcript and memory writes
-        page_context       manage-app page context
+        prepare_context    assemble context via the provider pipeline
+        finalize_turn      persist the canonical transcript, then enqueue the
+                           turn's background memory work
+        page_context       manage-app page context (``MANAGE_PAGE_READS``
+                           maps a Manage route, ``activity/runs``, to the read
+                           that describes it)
 
     These are separate distributed commands rather than inline steps so each can
     be routed, retried, observed, and called on its own — `resume_agent_turn`
@@ -32,19 +34,8 @@ Dependencies:
     - motet.core.workers.observers: EventPriority for stream event ordering
 
 Usage:
-    from motet.core.orchestration.turn.phases import (
-        memory_reset, prepare_context,
-    )
-    from motet.core.commands.command_data_classes import (
-        MemoryResetData, PrepareContextData,
-    )
-
-    # Reset memory (decorator-based API)
-    reset_command = memory_reset(
-        data=MemoryResetData(reset_working_memory=True, reset_conversation_memory=True),
-        task_id="task_123", conversation_id="conv_123",
-    )
-    result = await reset_command.execute()
+    from motet.core.orchestration.turn.phases import prepare_context
+    from motet.core.commands.command_data_classes import PrepareContextData
 
     # Prepare context (decorator-based API)
     context_command = prepare_context(
@@ -65,17 +56,13 @@ Notes:
 """
 
 
-import time
-from typing import Any, Dict, List, Optional
-from uuid import uuid4
+from typing import Any, Dict
 import structlog
 
 from motet import motet
-from motet.core.commands.capabilities import WorkerCapability
 from motet.core.commands.decorator import get_motet_context  # noqa: F401  (re-exported for turn.py/tests)
 from motet.core.commands.command_data_classes import (
     FinalizeTurnData,
-    MemoryResetData,
     PageContextData,
     PrepareContextData,
 )
@@ -102,57 +89,10 @@ def _extract_analysis_metadata(analysis_data: Any) -> Dict[str, Any]:
 # ==================== DECORATOR-BASED COMMANDS (NEW) ====================
 
 @motet.command(
-    description="Reset working memory and/or conversation-scoped memory for a clean slate before or during a turn.",
-    timeout_seconds=30,
-    priority=EventPriority.HIGH,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS]
-)
-def memory_reset(data: MemoryResetData) -> Dict[str, Any]:
-    """
-    Reset memory (working memory and/or conversation memory).
-    
-    Clears working memory and optionally conversation-specific memory for cleanup
-    and initialization scenarios. High priority for initialization operations.
-    
-    Args:
-        data: Memory reset configuration
-        motet: Motet context for resource access
-        
-    Returns:
-        Dict with reset count and configuration
-    """
-    reset_count = 0
-    
-    motet = get_motet_context()
-
-    if data.reset_working_memory:
-        # Reset working memory (temporary items for this session)
-        if hasattr(motet.memory, 'clear_working_memory'):
-            reset_count += motet.memory.clear_working_memory()
-        elif hasattr(motet.memory, 'clear_by_tag'):
-            reset_count += motet.memory.clear_by_tag('working')
-    
-    if data.reset_conversation_memory and motet.conversation_id:
-        # Issue #139: never clear another principal's conversation memory.
-        from motet.core.conversations.ownership import authorize_motet_conversation_access
-
-        authorize_motet_conversation_access(motet, bind_if_unclaimed=False)
-        if hasattr(motet.memory, 'clear_by_tag'):
-            from motet.core.memory.constants import CONVERSATION_SCOPE_TAG_PREFIX
-            reset_count += motet.memory.clear_by_tag(f"{CONVERSATION_SCOPE_TAG_PREFIX}{motet.conversation_id}")
-    
-    return {
-        "reset_count": reset_count,
-        "reset_working_memory": data.reset_working_memory,
-        "reset_conversation_memory": data.reset_conversation_memory
-    }
-
-
-@motet.command(
     description="Prepare model context for a turn: assemble messages, memories, artifacts, and provider-pipeline context before inference.",
-    timeout_seconds=45,
+    # Room for the earlier-turns summary's calls to the extraction model (at most two a turn).
+    timeout_seconds=120,
     priority=EventPriority.HIGH,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS, WorkerCapability.VECTOR_OPERATIONS]
 )
 def prepare_context(data: PrepareContextData) -> Dict[str, Any]:
     """
@@ -209,7 +149,6 @@ def prepare_context(data: PrepareContextData) -> Dict[str, Any]:
     description="Finalize a completed turn: persist conversation transcript, update memory, and close turn bookkeeping.",
     timeout_seconds=30,
     priority=EventPriority.NORMAL,
-    required_capabilities=[WorkerCapability.MEMORY_OPERATIONS]
 )
 def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
     """
@@ -218,9 +157,15 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
     Stores the canonical conversation_transcript (impl-070) for this turn so
     prepare_context and conversation_get can replay history. Records
     ``agent_id`` on the final assistant message and transcript memory metadata
-    when resolvable (ADR-0083). Optionally stores assistant_response for long-term
-    memory (with ``agent_id`` in metadata when known). Normal priority for post-execution
-    finalization.
+    when resolvable (ADR-0083). The transcript row (the user's message and the
+    reply) is written inline on this worker, with ``core.memory_store``'s
+    checks and no command round trip. With ``update_memory`` ``after_turn``
+    then dispatches one ``core.memory_after_turn`` (no store round trip;
+    ``motet.dispatch`` routes and enqueues it here, no wait), which indexes the turn's exchange
+    for conversation search, dispatches background fact extraction and
+    schedules the conversation's summary, under the organization's memory
+    policy.
+    Normal priority for post-execution finalization.
     
     Args:
         data: Turn finalization configuration
@@ -232,10 +177,9 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
 
     motet = get_motet_context()
 
-    # Also holds "conversation_error"/"memory_error" strings on failure.
+    # Also holds a "conversation_error" string on failure.
     results: Dict[str, Any] = {
         "conversation_stored": False,
-        "memory_updated": False,
         "items_stored": 0,
         "canonical_transcript_stored": False,
     }
@@ -245,7 +189,7 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
 
     authorize_motet_conversation_access(motet, bind_if_unclaimed=True)
     
-    # Store conversation (canonical transcript only; legacy conversation_turn removed)
+    # Store conversation (canonical transcript only)
     if data.store_conversation and hasattr(motet.memory, "store"):
         try:
             from motet.core.conversations.transcript_storage import store_turn_transcript
@@ -259,83 +203,94 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
                 root_agent_id=data.root_agent_id,
                 transcript_sequence=data.transcript_sequence,
                 pending_action_carry=data.pending_action_carry,
+                assistant_metadata=data.assistant_metadata,
                 thinking_text=data.thinking_text,
+                thinking_ms=data.thinking_ms,
+                model_calls=data.model_calls,
                 tool_summaries=data.tool_summaries,
                 media=data.media,
                 cost_usd=data.cost_usd,
+                history_sent=data.history_sent,
                 spawn_children=data.spawn_children,
+                # A turn that called no tool has no tool invocation to attach: skip reading the conversation for them.
+                include_tool_invocations=bool(data.tool_summaries),
             )
             results.update(store_result)
+            if store_result.get("canonical_transcript_error"):
+                motet.add_warning(f"The turn's transcript was not stored: {store_result['canonical_transcript_error']}")
         except Exception as e:
+            logger.error("finalize_turn_transcript_store_failed", conversation_id=motet.conversation_id,
+                         task_id=motet.task_id, error=str(e), error_type=type(e).__name__, exc_info=True)
             results["conversation_error"] = str(e)
+            motet.add_warning(f"The turn's transcript was not stored: {e}")
     
-    # Update memory with assistant response
-    if data.update_memory and data.assistant_response and hasattr(motet.memory, "store"):
-        try:
-            # Store assistant response
-            from motet.core.conversations.transcript_storage import resolve_transcript_agent_id
-            from motet.core.memory.constants import CONVERSATION_SCOPE_TAG_PREFIX
+    # Background memory: one core.memory_after_turn is dispatched, never awaited.
+    if data.update_memory and data.store_conversation:
+        from motet.core.commands.builtin.memory_extraction import after_turn
 
-            response_tags = [f"{CONVERSATION_SCOPE_TAG_PREFIX}{motet.conversation_id}"] if motet.conversation_id else []
-            resolved_author = resolve_transcript_agent_id(motet, explicit=data.agent_id)
-            response_meta: Dict[str, Any] = {
-                "task_id": motet.task_id,
-                "conversation_id": motet.conversation_id,
-                "timestamp": time.time(),
-            }
-            if resolved_author:
-                response_meta["agent_id"] = resolved_author
+        results["memory_background"] = after_turn(
+            motet, messages=list(data.messages or []), agent_id=data.agent_id, root_turn=data.root_turn,
+            tool_summaries=data.tool_summaries, assistant_response=data.assistant_response,
+        )
 
-            motet.memory.store(
-                content=data.assistant_response,
-                type="assistant_response",
-                tags=response_tags,
-                metadata=response_meta,
-                item_id=str(uuid4()),
-                working=True  # Store in working memory for auto-detection
-            )
-            results["memory_updated"] = True
-            results["items_stored"] += 1
-        except Exception as e:
-            results["memory_error"] = str(e)
-    
     return results
+
+
+#: Manage's route (without its leading slash) to the ``motet_admin.*`` read
+#: that describes it, grouped as Manage's navigation groups them. The panel is
+#: shown to platform operators only; a page with no read here sends its raw
+#: page state.
+MANAGE_PAGE_READS: Dict[str, str] = {
+    # Infrastructure (operator)
+    "infrastructure/seats": "motet_admin.get_worker_summary",
+    "infrastructure/hosts": "motet_admin.get_worker_summary",
+    "infrastructure/snapshots": "motet_admin.get_worker_summary",
+    "infrastructure/instance-managers": "motet_admin.get_worker_summary",
+    "infrastructure/workspaces": "motet_admin.get_worker_summary",
+    # Activity
+    "activity/runs": "motet_admin.get_task_history",
+    "task-flow": "motet_admin.get_task_history",
+    "activity/audit": "motet_admin.get_task_history",
+    # Automations
+    "automations/schedules": "motet_admin.get_schedule_summary",
+    # Tools and skills
+    "tools/bundles": "motet_admin.get_deploy_summary",
+    "tools/mcp-servers": "motet_admin.get_mcp_status",
+    # Data
+    "data/conversations": "motet_admin.get_conversation_summary",
+    # Credentials
+    "credentials": "motet_admin.get_vault_summary",
+    # Cost
+    "cost": "motet_admin.get_cost_summary",
+    "cost/compute": "motet_admin.get_cost_summary",
+    "cost/calls": "motet_admin.get_cost_summary",
+    "cost/budgets": "motet_admin.get_cost_summary",
+}
 
 
 @motet.command(
     description="Resolve manage-app page context into a compact system message for UI-aware agent turns.",
     timeout_seconds=30,
-    required_capabilities=[WorkerCapability.TOOL_EXECUTION],
 )
 def page_context(data: PageContextData) -> Dict[str, Any]:
     """
     Resolve manage-app page context into a compact system message.
 
-    Maps `current_page` to a read-only `motet_admin.*` tool and returns additive
+    Maps `current_page` (a Manage route) to a read-only `motet_admin.*` tool
+    through `MANAGE_PAGE_READS` and returns additive
     context-injection payload (`system_messages`, optional `context_patch`).
     """
     import json
 
     motet = get_motet_context()
     context = dict(data.context or {})
-    page_ctx = context.get("page_context") or context.get("page") or context.get("ui_context") or {}
+    page_ctx = context.get("page_context") or {}
     if not isinstance(page_ctx, dict):
         page_ctx = {"raw": str(page_ctx)}
 
-    current_page = str(page_ctx.get("current_page") or "unknown").strip().lower()
+    current_page = str(page_ctx.get("current_page") or "unknown").strip().strip("/").lower()
 
-    page_to_tool = {
-        "workers": "motet_admin.get_worker_summary",
-        "tasks": "motet_admin.get_task_history",
-        "schedules": "motet_admin.get_schedule_summary",
-        "bundles": "motet_admin.get_deploy_summary",
-        "deploy": "motet_admin.get_deploy_summary",
-        "cost": "motet_admin.get_cost_summary",
-        "vault": "motet_admin.get_vault_summary",
-        "conversations": "motet_admin.get_conversation_summary",
-    }
-
-    tool_name = page_to_tool.get(current_page)
+    tool_name = MANAGE_PAGE_READS.get(current_page)
     if not tool_name:
         payload = json.dumps(page_ctx, ensure_ascii=True, default=str)
         return {
@@ -347,7 +302,6 @@ def page_context(data: PageContextData) -> Dict[str, Any]:
         tool_name,
         {},
         role=getattr(motet, "role", None),
-        persist_observation=False,
     )
     if not isinstance(result, dict) or result.get("status") != "success":
         error_text = result.get("error", "unavailable") if isinstance(result, dict) else "unavailable"
@@ -369,12 +323,11 @@ def page_context(data: PageContextData) -> Dict[str, Any]:
 
 __all__ = [
     # Decorator-based functions (ADR-0030)
-    "memory_reset",
     "prepare_context",
     "finalize_turn",
     "page_context",
+    "MANAGE_PAGE_READS",
     # Data classes
-    "MemoryResetData",
     "PrepareContextData",
     "FinalizeTurnData",
     "PageContextData",

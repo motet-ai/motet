@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-24
 
 Description:
     Unit tests for ADR-0063 artifact RAG retrieval selection, including
@@ -54,28 +54,13 @@ def _chunk(
         filename=filename,
         tenant_id="tenant-1",
         principal_id="principal-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         role="user",
         conversation_id="conv-1",
         created_at=1.0,
         vector_distance=max(0.0, 1.0 - similarity),
         similarity=similarity,
     )
-
-
-def test_format_chunk_includes_heading_path() -> None:
-    chunk = _chunk(
-        source_artifact_id="docx-source",
-        chunk_index=0,
-        content_text="Structured DOCX section content.",
-        similarity=0.88,
-        filename="requirements.docx",
-    )
-    chunk.coordinates.heading_path = ["EPIC 3", "Issue 3.1"]
-
-    formatted = ArtifactRagRetriever.format_chunk(chunk)
-
-    assert "[Source: requirements.docx, section EPIC 3 > Issue 3.1;" in formatted
 
 
 class _RepoStub:
@@ -93,7 +78,7 @@ class _RepoStub:
             )
         ]
 
-    def list_scoped_chunks(self, **kwargs):  # noqa: ANN001
+    def lexical_candidates(self, **kwargs):  # noqa: ANN001
         return [
             _chunk(
                 source_artifact_id="lexical",
@@ -134,7 +119,7 @@ class _AccountRepoStub:
         self.vector_top_k = kwargs["top_k"]
         return list(self._chunks)
 
-    def list_scoped_chunks(self, **kwargs):  # noqa: ANN001
+    def lexical_candidates(self, **kwargs):  # noqa: ANN001
         return list(self._chunks)
 
 
@@ -145,7 +130,7 @@ def test_hybrid_retrieval_promotes_keyword_exact_match() -> None:
     selection = retriever.retrieve(
         query_text="What is the Neptune launch budget?",
         tenant_id="tenant-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         principal_id="principal-1",
         role="user",
         conversation_id="conv-1",
@@ -160,7 +145,7 @@ def test_hybrid_retrieval_promotes_keyword_exact_match() -> None:
     assert selection.chunks[0].source_artifact_id == "lexical"
     assert selection.chunks[0].lexical_score > 0.0
     assert selection.chunks[0].hybrid_score > 0.0
-    assert "Neptune launch budget" in selection.context_text
+    assert "Neptune launch budget" in selection.chunks[0].content_text
 
 
 def test_hybrid_rerank_ignores_generic_stopwords_and_boosts_section_headings() -> None:
@@ -170,7 +155,7 @@ def test_hybrid_rerank_ignores_generic_stopwords_and_boosts_section_headings() -
     selection = retriever.retrieve(
         query_text="What about my account?",
         tenant_id="tenant-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         principal_id="principal-1",
         role="user",
         conversation_id="conv-1",
@@ -184,7 +169,7 @@ def test_hybrid_rerank_ignores_generic_stopwords_and_boosts_section_headings() -
     assert ArtifactRagRetriever._meaningful_query_terms("What about my account?") == ["account"]
     assert selection.chunks[0].chunk_index == 3
     assert ArtifactRagRetriever.rerank_boost("What about my account?", selection.chunks[0]) > 0.0
-    assert "6.1 Your Account" in selection.context_text
+    assert "6.1 Your Account" in selection.chunks[0].content_text
 
 
 def test_vector_only_retrieval_preserves_similarity_ranking() -> None:
@@ -194,7 +179,7 @@ def test_vector_only_retrieval_preserves_similarity_ranking() -> None:
     selection = retriever.retrieve(
         query_text="mission planning",
         tenant_id="tenant-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         principal_id="principal-1",
         role="user",
         conversation_id="conv-1",
@@ -206,3 +191,90 @@ def test_vector_only_retrieval_preserves_similarity_ranking() -> None:
     assert repo.vector_top_k == 1
     assert selection.chunks[0].source_artifact_id == "semantic"
     assert selection.chunks[0].hybrid_score == selection.chunks[0].similarity
+
+
+def test_a_lexical_hit_competes_with_the_weakest_vector_hit_whatever_the_models_cosine_floor() -> None:
+    """A model whose cosines all sit high (0.80 to 0.86) must not bury the chunk only the term index found."""
+
+    class _HighFloorRepo:
+        def search(self, **kwargs):  # noqa: ANN001
+            return [_chunk(source_artifact_id=f"near-{i}", chunk_index=0, similarity=0.86 - i * 0.002,
+                           content_text="General notes about depots, drivers and the autumn schedule.") for i in range(30)]
+
+        def lexical_candidates(self, **kwargs):  # noqa: ANN001
+            return [_chunk(source_artifact_id="register", chunk_index=0, similarity=0.0,
+                           content_text="The sorter controller cabinet is asset AST-30417, serial KX7-004418-B.")]
+
+    retriever = ArtifactRagRetriever(repository=_HighFloorRepo(), embedding_fn=lambda _text: [0.1, 0.2, 0.3])
+    selection = retriever.retrieve(
+        query_text="AST-30417", tenant_id="tenant-1", project_id="motet-1", principal_id="principal-1", role="user",
+        conversation_id="conv-1", scope=ArtifactRetrievalScope.PROJECT, top_k=5, candidate_multiplier=6,
+    )
+
+    assert selection.chunks[0].source_artifact_id == "register"
+    # The vector hits keep their order among themselves, read relative to each other: the best at 1, the weakest at 0.
+    near = [c for c in selection.chunks if c.source_artifact_id.startswith("near-")]
+    assert [c.source_artifact_id for c in near] == [f"near-{i}" for i in range(len(near))]
+
+
+class _TwoConversationsRepoStub:
+    """Two passages, the first-ranked from another conversation: equal, or (far_better) that one clearly better."""
+
+    def __init__(self, *, far_better: bool = False) -> None:
+        other = _chunk(source_artifact_id="other", chunk_index=0, similarity=0.80,
+                       content_text="The notice period for termination is ninety days.")
+        other.conversation_id = "conv-0"
+        here = _chunk(source_artifact_id="here", chunk_index=0, similarity=0.79,
+                      content_text="The notice period for termination is ninety days.")
+        self._vector = [other, here]
+        if far_better:
+            # This conversation's passage only half answers it; the other conversation's passage answers it.
+            here.content_text = "Termination is covered in section nine."
+            self._vector = [other, here]
+
+    def search(self, **kwargs):  # noqa: ANN001
+        return [c.model_copy() for c in self._vector]
+
+    def lexical_candidates(self, **kwargs):  # noqa: ANN001
+        return [c.model_copy() for c in self._vector]
+
+
+def _retrieve(repo, scope):  # noqa: ANN001
+    retriever = ArtifactRagRetriever(repository=repo, embedding_fn=lambda _text: [0.1, 0.2, 0.3])
+    return retriever.retrieve(query_text="What is the notice period for termination?", tenant_id="tenant-1",
+                              project_id="motet-1", principal_id="principal-1", role="user",
+                              conversation_id="conv-1", scope=scope, top_k=3)
+
+
+def test_outside_conversation_scope_this_conversations_file_comes_first_among_close_matches() -> None:
+    assert _retrieve(_TwoConversationsRepoStub(), ArtifactRetrievalScope.PRINCIPAL).chunks[0].source_artifact_id \
+        == "here"
+    # Conversation scope already holds only this conversation's chunks; nothing is boosted.
+    assert _retrieve(_TwoConversationsRepoStub(), ArtifactRetrievalScope.CONVERSATION).chunks[0].source_artifact_id \
+        == "other"
+
+
+def test_the_conversation_boost_never_beats_a_clearly_better_passage() -> None:
+    selection = _retrieve(_TwoConversationsRepoStub(far_better=True), ArtifactRetrievalScope.PRINCIPAL)
+    assert selection.chunks[0].source_artifact_id == "other"
+
+
+def test_identical_text_from_copies_of_a_file_is_one_passage() -> None:
+    class _Copies:
+        def search(self, **_k):  # noqa: ANN001
+            out = []
+            for copy in ("a", "b", "c"):
+                same = _chunk(source_artifact_id=copy, chunk_index=0, similarity=0.8,
+                              content_text="The notice period for termination is ninety days.")
+                same.content_hash = "h-same"
+                out.append(same)
+            other = _chunk(source_artifact_id="a", chunk_index=1, similarity=0.7, content_text="Liability is capped.")
+            out.append(other)
+            return out
+
+        def lexical_candidates(self, **_k):  # noqa: ANN001
+            return []
+
+    selection = _retrieve(_Copies(), ArtifactRetrievalScope.PRINCIPAL)
+    assert [c.content_text for c in selection.chunks] == ["The notice period for termination is ninety days.",
+                                                         "Liability is capped."]

@@ -1,0 +1,4 @@
+# The bundle's own requirements, installed into its worker image. Naming the
+# file makes the bundle hosted: its commands, tools and handlers run in their
+# own process on the tenant's bundle seat.
+worker_requirements_path: worker/requirements.txt

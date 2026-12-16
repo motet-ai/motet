@@ -2,10 +2,10 @@
  * Motet UI Common - Request Context Hook
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-07
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Manages model overrides (provider, name, thinking mode, reasoning effort)
@@ -15,13 +15,12 @@
  *
  * Dependencies:
  *     - React: useState, useCallback
- *     - requestContextStorage: map load/write and legacy single-object seed
+ *     - requestContextStorage: map load/write
  *
  * Usage:
  *     import { useRequestContext } from "@motet/ui-common";
  *     const { overrides, setOverrides } = useRequestContext({
  *       storageKey: "chat_explorer_overrides_by_conversation",
- *       legacyStorageKey: "chat_explorer_overrides",
  *       conversationId,
  *     });
  *
@@ -34,7 +33,7 @@
  */
 
 import { useCallback, useMemo, useState } from "react";
-import type { Overrides, ReasoningEffort } from "../types/overrides";
+import type { Overrides, ReasoningEffort } from "@motet/client";
 import {
   DEFAULT_REQUEST_OVERRIDES,
   loadOverridesForConversation,
@@ -55,8 +54,6 @@ export type UseRequestContextOptions = {
   defaults?: Partial<Overrides>;
   /** When set, persist and restore overrides for this conversation only. */
   conversationId?: string;
-  /** Single-object key used once to seed the open conversation when the map is empty. */
-  legacyStorageKey?: string;
 };
 
 type RequestContextState = {
@@ -68,15 +65,9 @@ function initialOverrides(
   storageKey: string,
   conversationId: string,
   defaults: Overrides,
-  legacyStorageKey?: string,
 ): Overrides {
   if (conversationId) {
-    return loadOverridesForConversation(
-      storageKey,
-      conversationId,
-      defaults,
-      legacyStorageKey,
-    );
+    return loadOverridesForConversation(storageKey, conversationId, defaults);
   }
   return readSingleOverrides(storageKey, defaults) ?? defaults;
 }
@@ -91,7 +82,6 @@ function initialOverrides(
 export function useRequestContext(options?: UseRequestContextOptions) {
   const storageKey = options?.storageKey || "motet_overrides";
   const conversationId = String(options?.conversationId || "").trim();
-  const legacyStorageKey = options?.legacyStorageKey;
   const optionDefaults = options?.defaults;
   const defaults = useMemo<Overrides>(
     () => ({ ...DEFAULT_REQUEST_OVERRIDES, ...optionDefaults }),
@@ -100,20 +90,20 @@ export function useRequestContext(options?: UseRequestContextOptions) {
 
   const [state, setState] = useState<RequestContextState>(() => ({
     conversationId,
-    overrides: initialOverrides(storageKey, conversationId, defaults, legacyStorageKey),
+    overrides: initialOverrides(storageKey, conversationId, defaults),
   }));
 
   if (conversationId !== state.conversationId) {
     setState({
       conversationId,
-      overrides: initialOverrides(storageKey, conversationId, defaults, legacyStorageKey),
+      overrides: initialOverrides(storageKey, conversationId, defaults),
     });
   }
 
   const overrides =
     conversationId === state.conversationId
       ? state.overrides
-      : initialOverrides(storageKey, conversationId, defaults, legacyStorageKey);
+      : initialOverrides(storageKey, conversationId, defaults);
 
   const setOverrides = useCallback((
     updater: Overrides | ((prev: Overrides) => Overrides),
@@ -122,12 +112,12 @@ export function useRequestContext(options?: UseRequestContextOptions) {
       const current =
         prev.conversationId === conversationId
           ? prev.overrides
-          : initialOverrides(storageKey, conversationId, defaults, legacyStorageKey);
+          : initialOverrides(storageKey, conversationId, defaults);
       const next = typeof updater === "function" ? updater(current) : updater;
       persistOverrides(storageKey, conversationId, next);
       return { conversationId, overrides: next };
     });
-  }, [conversationId, defaults, legacyStorageKey, storageKey]);
+  }, [conversationId, defaults, storageKey]);
 
   const setModelProvider = useCallback((provider: string) => {
     setOverrides((prev) => ({ ...prev, model_provider: provider }));

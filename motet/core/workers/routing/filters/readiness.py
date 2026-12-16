@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-19
 
 Description:
     Readiness filter for the Motet distributed framework.
@@ -33,7 +33,7 @@ Notes:
     - Integrates with distributed architecture
 """
 
-from typing import Dict, List, Any, Optional, Set
+from typing import Dict, List, Any
 
 from .base import WorkerFilter
 
@@ -84,14 +84,12 @@ class ReadinessFilter(WorkerFilter):
         
         return ready_workers
     
-    def wait_for_ready_workers(self, 
-                              required_capabilities: Optional[Set[str]] = None,
+    def wait_for_ready_workers(self,
                               min_workers: int = 1,
                               timeout_seconds: int = 30) -> bool:
         """Wait for minimum number of ready workers"""
         try:
             return self.readiness_service.wait_for_ready_workers(
-                required_capabilities=list(required_capabilities) if required_capabilities else None,
                 min_workers=min_workers,
                 timeout_seconds=timeout_seconds
             )

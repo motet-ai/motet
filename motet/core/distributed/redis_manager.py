@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-06
 
 Description:
     Centralized Redis connection manager for all distributed services in the Motet.
@@ -44,7 +44,8 @@ Notes:
     - Provides connection pooling for both sync and async operations
     - Includes event loop safe initialization and resource cleanup
     - Supports structured data storage with multiple format types (hash, json_string)
-    - Includes distributed lock management with TTL and renewal
+    - Includes distributed lock management with TTL and renewal; a renew is
+      one script that extends the lock only while the caller still holds it
     - Provides centralized Redis operations to prevent data type inconsistencies
     - Supports automatic reconnection and comprehensive error handling
     - Integrates with distributed architecture for state management
@@ -56,39 +57,57 @@ Notes:
     - ``*_sync`` store/retrieve and lock helpers await the async client
       when a command portal is open. ``get_sync_client()`` stays redis-py
       for threads, boot, and tests.
+    - Every pool gets an explicit read timeout (``REDIS_SOCKET_TIMEOUT``
+      default, ``MOTET_REDIS_SOCKET_TIMEOUT`` override). redis-py 8 defaults
+      socket_timeout to 5s at the connection level — below the 15s BLPOP
+      park chunk and a Valkey BGSAVE pause.
     - ``get_portal_redis_client(client_id)`` returns a redis-py-shaped facade
       whose every op is portal-aware — the preferred way to write command-path
       Redis in sync code. Its ``pipeline()`` buffers commands and replays them
-      as one round trip on ``execute()``. Pubsub, ``*scan_iter`` iterators,
+      as one round trip on ``execute()`` (MULTI/EXEC; ``pipeline(transaction=False)``
+      for a plain pipeline). Pubsub, ``*scan_iter`` iterators,
       and WATCH/MULTI are not supported on the facade (use the async client
       directly or ``run_blocking_io``).
     - ``portal_redis_call(op, ...)`` is the one-op dual-path primitive the
       facade is built on: the operation runs as ``lambda client: ...`` on the
       async client (awaited on the Taskiq loop) under a portal and on the
       sync client otherwise.
+    - ``disconnect_sockets`` closes live TCP without dropping pool objects
+      or client wrappers so a quiesced process can reconnect in place.
+    - When tenants' keys live apart from the platform's Valkey (each
+      tenant's own Valkey, or a test instance that is not the platform's) or
+      strict planes are on, every client handed out is a
+      ``plane_router.RoutingClient`` over this manager's client and, per
+      other URL, a manager of its own; when the test instance is the
+      platform's Valkey the plain clients are handed out unchanged.
 """
 
 
 import os
-import asyncio
 import ssl
-import base64
 
 from motet.core.constants import (
     DEFAULT_REDIS_URL,
     REDIS_MAX_CONNECTIONS,
     REDIS_PARK_HEADROOM,
     REDIS_PUBSUB_MAX_CONNECTIONS,
+    REDIS_SOCKET_CONNECT_TIMEOUT,
+    REDIS_SOCKET_TIMEOUT,
 )
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from motet.core.utils.env import env_float, env_int
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, cast
 import redis.asyncio as async_redis
-import redis
 import redis as sync_redis
 import structlog
+from motet.core.utils.redis_decode import decode_bytes
 
 logger = structlog.get_logger(__name__)
 
 from pydantic import BaseModel, Field
+
+
+# A client the manager hands out: plain, or the routing client standing in for it.
+_Client = TypeVar("_Client")
 
 
 class RedisConfig(BaseModel):
@@ -115,8 +134,18 @@ class UnifiedRedisManager:
     - Support for both synchronous and asynchronous clients
     """
     
-    def __init__(self, config: Optional[RedisConfig] = None):
+    def __init__(self, config: Optional[RedisConfig] = None, *, route_planes: bool = True):
+        from motet.core.workers.concurrency_primitives import WorkerLock
+
+        from .plane_router import routing_enabled
+
         self.config = config or self._get_default_config()
+        # Whether this manager's clients route by plane (``plane_router``), decided once: the
+        # per-instance managers it opens for other planes never do, nor does a one-instance stack.
+        self._route_planes = route_planes and routing_enabled()
+        self._planes_lock = WorkerLock()
+        self._routed: Dict[Tuple[str, str, int], Any] = {}
+        self._instance_managers: Dict[str, "UnifiedRedisManager"] = {}
         self._async_connection_pool: Optional[async_redis.ConnectionPool] = None
         self._sync_connection_pool: Optional[sync_redis.ConnectionPool] = None
         self._pubsub_connection_pool: Optional[async_redis.ConnectionPool] = None
@@ -124,41 +153,18 @@ class UnifiedRedisManager:
         self._sync_clients: Dict[str, Any] = {}
         self._pubsub_clients: Dict[str, async_redis.Redis] = {}
         self._initialized = False
-        self._encryption_service = None  # Lazy-loaded encryption service singleton
         self._valkey_backend = "redis"
         self._shared_sync_glide: Any = None
     
     @staticmethod
     def _resolve_max_connections(default: int = REDIS_MAX_CONNECTIONS) -> int:
         """Resolve command-pool size from MOTET_REDIS_MAX_CONNECTIONS."""
-        raw = os.getenv("MOTET_REDIS_MAX_CONNECTIONS")
-        if not raw:
-            return default
-        try:
-            return max(1, int(raw))
-        except ValueError:
-            logger.warning(
-                "Invalid MOTET_REDIS_MAX_CONNECTIONS; using default",
-                value=raw,
-                default=default,
-            )
-            return default
+        return max(1, env_int("MOTET_REDIS_MAX_CONNECTIONS", default))
 
     @staticmethod
     def _resolve_pubsub_max_connections(default: int = REDIS_PUBSUB_MAX_CONNECTIONS) -> int:
         """Resolve pub/sub pool size from MOTET_REDIS_PUBSUB_MAX_CONNECTIONS."""
-        raw = os.getenv("MOTET_REDIS_PUBSUB_MAX_CONNECTIONS")
-        if not raw:
-            return default
-        try:
-            return max(1, int(raw))
-        except ValueError:
-            logger.warning(
-                "Invalid MOTET_REDIS_PUBSUB_MAX_CONNECTIONS; using default",
-                value=raw,
-                default=default,
-            )
-            return default
+        return max(1, env_int("MOTET_REDIS_PUBSUB_MAX_CONNECTIONS", default))
 
     def _get_default_config(self) -> RedisConfig:
         """Get default Redis configuration from environment."""
@@ -184,35 +190,25 @@ class UnifiedRedisManager:
             "socket_keepalive_options": self.config.socket_keepalive_options,
             "health_check_interval": 30,
         }
+        # redis-py 8 defaults socket_timeout to 5s at the connection level
+        # (even when the pool passes None). That is shorter than the 15s
+        # task-control BLPOP park and a Valkey BGSAVE fork pause, so every
+        # parked wait or stall-window read raises TimeoutError. Always set
+        # an explicit read timeout above both.
+        timeout_s = env_float("MOTET_REDIS_SOCKET_TIMEOUT", REDIS_SOCKET_TIMEOUT)
+        connection_kwargs["socket_timeout"] = timeout_s
+        connection_kwargs["socket_connect_timeout"] = env_float(
+            "MOTET_REDIS_SOCKET_CONNECT_TIMEOUT", min(timeout_s, REDIS_SOCKET_CONNECT_TIMEOUT)
+        )
         connection_kwargs.update(ssl_params)
         return connection_kwargs
 
     def _get_ssl_params(self) -> Dict[str, Any]:
-        """Build SSL params for redis-py connection pools based on environment variables."""
-        ssl_params: Dict[str, Any] = {}
-        
-        # Only add SSL params if using rediss:// URL
-        redis_url = os.getenv('MOTET_REDIS_URL', DEFAULT_REDIS_URL)
-        if not redis_url.startswith('rediss://'):
-            return ssl_params
-        
-        ca_path = os.getenv('MOTET_REDIS_CA_CERT')
-        if ca_path:
-            ssl_params['ssl_ca_certs'] = ca_path
-
-        cert_reqs = os.getenv('MOTET_REDIS_SSL_CERT_REQS')
-        if cert_reqs:
-            normalized = cert_reqs.upper()
-            if normalized in {'NONE', 'OPTIONAL', 'REQUIRED'}:
-                ssl_params['ssl_cert_reqs'] = getattr(ssl, f'CERT_{normalized}')
-            else:
-                ssl_params['ssl_cert_reqs'] = cert_reqs
-        
-        # For development with self-signed certs, disable hostname checking
-        if cert_reqs and cert_reqs.upper() == 'NONE':
-            ssl_params['ssl_check_hostname'] = False
-        
-        logger.debug("SSL params for Redis", ssl_params=ssl_params, redis_url=redis_url)
+        """TLS params for this manager's pools: from its own URL (another plane's Valkey may be plain ``redis://``)."""
+        redis_url = self.config.url
+        ssl_params = redis_ssl_params(redis_url)
+        if ssl_params:
+            logger.debug("SSL params for Redis", ssl_params=ssl_params, redis_url=redacted_url(redis_url))
         return ssl_params
     
     def initialize(self) -> None:
@@ -260,7 +256,7 @@ class UnifiedRedisManager:
             self._initialized = True
             logger.info(
                 "Redis connection pools initialized (async + sync + pubsub)",
-                url=self.config.url,
+                url=redacted_url(self.config.url),
                 max_connections=self.config.max_connections,
                 pubsub_max_connections=self.config.pubsub_max_connections,
                 valkey_client=self._valkey_backend,
@@ -270,6 +266,49 @@ class UnifiedRedisManager:
             logger.error("Redis connection pool initialization failed", error=str(e))
             raise
     
+    def _routed_client(self, getter: str, client_id: str, plain: _Client, *, is_async: bool) -> _Client:
+        """``plain`` itself on a one-instance stack; else a client that routes each call by plane."""
+        if not self._route_planes:
+            return plain
+        from .plane_router import RoutingClient
+
+        # Keyed by the plain client too: an async client rebuilt on a new event loop gets a new router.
+        key = (getter, client_id, id(plain))
+        routed = self._routed.get(key)
+        if routed is None:
+            with self._planes_lock:
+                routed = self._routed.get(key)
+                if routed is None:
+                    routed = self._routed[key] = RoutingClient(
+                        plain,
+                        lambda url: getattr(self._instance_manager(url), getter)(client_id),
+                        is_async=is_async,
+                        platform_url=self.config.url,
+                    )
+        return cast(_Client, routed)
+
+    def reset_async_clients(self) -> None:
+        """Drop the async clients and pools (this manager's and every other plane's): they are bound to one event loop."""
+        for manager in (self, *self._instance_managers.values()):
+            manager._async_clients.clear()
+            manager._pubsub_clients.clear()
+            manager._async_connection_pool = None
+            manager._pubsub_connection_pool = None
+            manager._initialized = False
+        self._routed.clear()
+
+    def _instance_manager(self, url: str) -> "UnifiedRedisManager":
+        """The pools of another plane's Valkey at ``url`` (sized and configured as this manager's)."""
+        manager = self._instance_managers.get(url)
+        if manager is None:
+            with self._planes_lock:
+                manager = self._instance_managers.get(url)
+                if manager is None:
+                    manager = UnifiedRedisManager(self.config.model_copy(update={"url": url}), route_planes=False)
+                    self._instance_managers[url] = manager
+        manager.initialize()
+        return manager
+
     def get_client(self, client_id: str = "default") -> async_redis.Redis:
         """
         Get an async Redis client instance (synchronous, event-loop safe).
@@ -296,7 +335,7 @@ class UnifiedRedisManager:
             else:
                 self._async_clients[client_id] = redis_client
         
-        return self._async_clients[client_id]
+        return self._routed_client("get_client", client_id, self._async_clients[client_id], is_async=True)
     
     def get_pubsub_client(self, client_id: str = "pubsub_default") -> async_redis.Redis:
         """
@@ -316,7 +355,7 @@ class UnifiedRedisManager:
                 connection_pool=self._pubsub_connection_pool
             )
 
-        return self._pubsub_clients[client_id]
+        return self._routed_client("get_pubsub_client", client_id, self._pubsub_clients[client_id], is_async=True)
     
     def get_sync_client(self, client_id: str = "default") -> sync_redis.Redis:
         """
@@ -344,7 +383,7 @@ class UnifiedRedisManager:
             else:
                 self._sync_clients[client_id] = redis_client
         
-        return self._sync_clients[client_id]
+        return self._routed_client("get_sync_client", client_id, self._sync_clients[client_id], is_async=False)
     
     def get_binary_client(self, client_id: str = "binary_default") -> async_redis.Redis:
         """
@@ -386,7 +425,7 @@ class UnifiedRedisManager:
             else:
                 self._async_clients[binary_client_id] = redis_client
         
-        return self._async_clients[binary_client_id]
+        return self._routed_client("get_binary_client", client_id, self._async_clients[binary_client_id], is_async=True)
     
     def get_sync_binary_client(self, client_id: str = "binary_default") -> sync_redis.Redis:
         """
@@ -428,7 +467,8 @@ class UnifiedRedisManager:
             else:
                 self._sync_clients[binary_client_id] = redis_client
         
-        return self._sync_clients[binary_client_id]
+        return self._routed_client("get_sync_binary_client", client_id, self._sync_clients[binary_client_id],
+                                   is_async=False)
 
     def _evict_sync_glide_adapters(self) -> None:
         """Drop adapter wrappers after the shared GLIDE client is closed or replaced."""
@@ -439,9 +479,26 @@ class UnifiedRedisManager:
             if isinstance(adapter, SyncGlideRedisAdapter):
                 try:
                     adapter.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("redis_glide_adapter_close_failed", client_id=client_id, error=str(exc))
                 del self._sync_clients[client_id]
+                self._forget_routers(client_id)
+        for manager in self._instance_managers.values():
+            manager._evict_sync_glide_adapters()
+
+    def _forget_instances(self, urls: List[str]) -> None:
+        """Drop the pools of other planes' Valkeys at ``urls``: a tenant Valkey that moved or restarted on another
+        address is reached again at its current URL, which a router looks up on its next call."""
+        with self._planes_lock:
+            for url in urls:
+                self._instance_managers.pop(url, None)
+
+    def _forget_routers(self, client_id: str) -> None:
+        """Drop the routers of ``client_id``'s sync client: a router of an evicted client would keep it."""
+        with self._planes_lock:
+            for stale in [k for k in self._routed if k[:2] in (("get_sync_client", client_id),
+                                                               ("get_sync_binary_client", client_id))]:
+                del self._routed[stale]
 
     def _ensure_shared_sync_glide(self) -> Any:
         """Return the process-wide sync GLIDE client, recreating it if closed."""
@@ -456,18 +513,6 @@ class UnifiedRedisManager:
             self._evict_sync_glide_adapters()
         self._shared_sync_glide = create_sync_glide_client(self.config.url)
         return self._shared_sync_glide
-    
-    def _get_encryption_service(self):
-        """Get encryption service singleton (lazy-loaded)."""
-        if self._encryption_service is None:
-            try:
-                from ..security.encryption_service import get_encryption_service
-                self._encryption_service = get_encryption_service()
-            except Exception as e:
-                logger.warning("Failed to initialize encryption service",
-                             error=str(e))
-                self._encryption_service = None
-        return self._encryption_service
     
     async def health_check(self, client_id: str = "default") -> bool:
         """Check if Redis connection is healthy."""
@@ -484,17 +529,35 @@ class UnifiedRedisManager:
         try:
             client = self.get_sync_client(client_id)
             client.ping()
+            # A routing client's PING reaches the platform only: every other instance is checked too, but never
+            # through a login that wakes (``fleet:<T>``): a health check is no tenant's work, and reconnecting
+            # such a client to a tenant Valkey that sleeps since would wake it.
+            from motet.core.distributed.tenant_valkey_sleep import is_waking_login
+
+            unhealthy = [url for url, manager in list(self._instance_managers.items())
+                         if not is_waking_login(url) and not manager.health_check_sync(client_id)]
+            if unhealthy:
+                logger.warning("Redis sync health check failed on another plane", client_id=client_id,
+                               urls=[redacted_url(u) for u in unhealthy])
+                self._forget_routers(client_id)
+                self._forget_instances(unhealthy)
+                return False
             return True
         except Exception as e:
+            from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
+
+            if is_asleep_error(e):
+                return True  # a gateway answering for a tenant Valkey that sleeps is up
             logger.warning("Redis sync health check failed", client_id=client_id, error=str(e))
             # Evict this adapter wrapper only. SyncGlideRedisAdapter.close()
             # must not close the process-wide GLIDE client.
             if client_id in self._sync_clients:
                 try:
                     self._sync_clients[client_id].close()
-                except Exception:
-                    pass  # best-effort cleanup; client is being evicted
+                except Exception as exc:
+                    logger.warning("redis_sync_client_close_failed", client_id=client_id, error=str(exc))
                 del self._sync_clients[client_id]
+                self._forget_routers(client_id)
             if self._valkey_backend == "glide":
                 from .glide_backend import glide_client_is_closed
 
@@ -503,56 +566,37 @@ class UnifiedRedisManager:
                     self._evict_sync_glide_adapters()
             return False
     
-    async def close_client(self, client_id: str) -> None:
-        """Close a specific Redis client."""
-        if client_id in self._async_clients:
-            try:
-                await self._async_clients[client_id].close()
-                del self._async_clients[client_id]
-                logger.debug("Closed Redis client", client_id=client_id)
-            except Exception as e:
-                logger.warning("Error closing Redis client", client_id=client_id, error=str(e))
-    
-    async def close_all(self) -> None:
-        """Close all Redis clients and connection pools."""
-        for client_id in list(self._async_clients.keys()):
-            await self.close_client(client_id)
-
-        for client_id, client in list(self._pubsub_clients.items()):
-            try:
-                await client.aclose()
-            except Exception as e:
-                logger.warning("Error closing pub/sub Redis client", client_id=client_id, error=str(e))
-            finally:
-                self._pubsub_clients.pop(client_id, None)
-        
-        if self._async_connection_pool:
+    async def disconnect_sockets(self) -> None:
+        """Close live TCP. Keep pools, clients, and ``_initialized``."""
+        if self._async_connection_pool is not None:
             try:
                 await self._async_connection_pool.disconnect()
-                self._async_connection_pool = None
-                logger.debug("Redis async connection pool closed")
             except Exception as e:
-                logger.warning("Error closing Redis async connection pool", error=str(e))
-
-        if self._pubsub_connection_pool:
+                logger.warning(
+                    "redis_async_pool_disconnect_failed",
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+        if self._pubsub_connection_pool is not None:
             try:
                 await self._pubsub_connection_pool.disconnect()
-                self._pubsub_connection_pool = None
-                logger.debug("Redis pub/sub connection pool closed")
             except Exception as e:
-                logger.warning("Error closing Redis pub/sub connection pool", error=str(e))
-
-        if self._shared_sync_glide is not None:
-            closer = getattr(self._shared_sync_glide, "close", None)
-            if callable(closer):
-                try:
-                    closer()
-                except Exception as e:
-                    logger.warning("Error closing shared sync GLIDE client", error=str(e))
-            self._shared_sync_glide = None
-        self._evict_sync_glide_adapters()
-        
-        self._initialized = False
+                logger.warning(
+                    "redis_pubsub_pool_disconnect_failed",
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+        if self._sync_connection_pool is not None:
+            try:
+                self._sync_connection_pool.disconnect()
+            except Exception as e:
+                logger.warning(
+                    "redis_sync_pool_disconnect_failed",
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+        for manager in self._instance_managers.values():
+            await manager.disconnect_sockets()
     
     async def scan_keys(self, pattern: str, client_id: str = "default", limit: Optional[int] = None) -> List[str]:
         """
@@ -581,33 +625,6 @@ class UnifiedRedisManager:
             logger.warning("Redis key scan failed", pattern=pattern, error=str(e))
             return []
     
-    def scan_keys_sync(self, pattern: str, client_id: str = "default", limit: Optional[int] = None) -> List[str]:
-        """
-        Scan Redis keys matching a pattern (synchronous version).
-        
-        Args:
-            pattern: Redis key pattern to match (e.g., "cmd:meta:*")
-            client_id: Redis client ID to use
-            limit: Maximum number of keys to return (optional)
-            
-        Returns:
-            List of matching keys
-        """
-        try:
-            client = self.get_sync_client(client_id)
-            keys = []
-            
-            for key in client.scan_iter(match=pattern, count=1000):
-                keys.append(key)
-                if limit and len(keys) >= limit:
-                    break
-            
-            return keys
-            
-        except Exception as e:
-            logger.warning("Redis key scan failed", pattern=pattern, error=str(e))
-            return []
-
     def get_stats(self) -> Dict[str, Any]:
         """Get connection pool statistics."""
         if not self._async_connection_pool:
@@ -621,7 +638,7 @@ class UnifiedRedisManager:
             "active_pubsub_clients": len(self._pubsub_clients),
             "client_ids": list(self._async_clients.keys()),
             "pubsub_client_ids": list(self._pubsub_clients.keys()),
-            "redis_url": self.config.url,
+            "redis_url": redacted_url(self.config.url),
             "valkey_client": self._valkey_backend,
         }
 
@@ -825,11 +842,13 @@ class PortalPipeline:
     Commands queue locally and return ``self`` (chainable, like redis-py).
     ``execute()`` replays the queue as one portal-aware round trip: a real
     pipeline on the async client awaited on the Taskiq loop when a command
-    portal is open, a sync pipeline otherwise.
+    portal is open, a sync pipeline otherwise. It is MULTI/EXEC unless
+    ``transaction`` is False.
     """
 
-    def __init__(self, client: "PortalRedisClient") -> None:
+    def __init__(self, client: "PortalRedisClient", *, transaction: bool = True) -> None:
         self._client = client
+        self._transaction = transaction
         self._ops: List[Tuple[str, tuple, dict]] = []
 
     def __getattr__(self, name: str) -> Any:
@@ -847,18 +866,56 @@ class PortalPipeline:
     def __len__(self) -> int:
         return len(self._ops)
 
-    def execute(self) -> List[Any]:
+    def execute(self, raise_on_error: bool = True) -> List[Any]:
         ops, self._ops = self._ops, []
         if not ops:
             return []
 
         def _op(c: Any) -> Any:
-            pipe = c.pipeline()
+            pipe = c.pipeline() if self._transaction else c.pipeline(transaction=False)
             for name, args, kwargs in ops:
                 getattr(pipe, name)(*args, **kwargs)
-            return pipe.execute()
+            return pipe.execute() if raise_on_error else pipe.execute(raise_on_error=False)
 
         return self._client.call(_op)
+
+
+def redis_ssl_params(url: str) -> Dict[str, Any]:
+    """redis-py's TLS options for ``url`` from the environment (``MOTET_REDIS_CA_CERT``,
+    ``MOTET_REDIS_SSL_CERT_REQS``); none for a ``redis://`` URL. A direct client of the platform Valkey
+    passes them so it connects as the manager's pools do (local Compose's self-signed ``redis-tls``)."""
+    ssl_params: Dict[str, Any] = {}
+    if not (url or "").startswith('rediss://'):
+        return ssl_params
+    ca_path = os.getenv('MOTET_REDIS_CA_CERT')
+    if ca_path:
+        ssl_params['ssl_ca_certs'] = ca_path
+    cert_reqs = os.getenv('MOTET_REDIS_SSL_CERT_REQS')
+    if cert_reqs:
+        normalized = cert_reqs.upper()
+        if normalized in {'NONE', 'OPTIONAL', 'REQUIRED'}:
+            ssl_params['ssl_cert_reqs'] = getattr(ssl, f'CERT_{normalized}')
+        else:
+            ssl_params['ssl_cert_reqs'] = cert_reqs
+    # For development with self-signed certs, disable hostname checking
+    if cert_reqs and cert_reqs.upper() == 'NONE':
+        ssl_params['ssl_check_hostname'] = False
+    return ssl_params
+
+
+def redacted_url(url: str) -> str:
+    """``url`` with its password shown as ``***``.
+
+    A platform or gateway URL carries its ElastiCache login, a seat's
+    gateway URL its lease: log this, never the URL.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(url or "")
+    if not parts.password:
+        return url or ""
+    userinfo, host = parts.netloc.rsplit("@", 1)
+    return urlunsplit(parts._replace(netloc=f"{userinfo.split(':', 1)[0]}:***@{host}"))
 
 
 class PortalRedisClient:
@@ -869,7 +926,7 @@ class PortalRedisClient:
     the portal it uses ``sync_client`` (when given) or the registry sync
     client for ``client_id``. Callers write ordinary redis-py code — no
     lambdas or dual-path plumbing — and helpers that accept a client
-    (``hgetall_first``, ``smembers_union``, ``first_existing_key``) become
+    (``hgetall_or_empty``, ``smembers_ids``, ``first_existing_key``) become
     portal-aware by being handed this client.
 
     ``pipeline()`` returns a :class:`PortalPipeline` that buffers commands
@@ -901,8 +958,8 @@ class PortalRedisClient:
             sync_client=self._sync_client,
         )
 
-    def pipeline(self) -> PortalPipeline:
-        return PortalPipeline(self)
+    def pipeline(self, transaction: bool = True) -> PortalPipeline:
+        return PortalPipeline(self, transaction=transaction)
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in _PORTAL_CLIENT_UNSUPPORTED:
@@ -939,44 +996,53 @@ async def redis_health_check(client_id: str = "default") -> bool:
     return await manager.health_check(client_id)
 
 
-async def close_redis_client(client_id: str) -> None:
-    """Close a specific Redis client."""
-    manager = get_redis_manager()
-    await manager.close_client(client_id)
-
-
-async def close_all_redis_connections() -> None:
-    """Close all Redis connections (for cleanup)."""
-    global _redis_manager
-    if _redis_manager:
-        await _redis_manager.close_all()
-        _redis_manager = None
-
-
-def get_redis_stats() -> Dict[str, Any]:
-    """Get Redis connection statistics."""
-    manager = get_redis_manager()
-    return manager.get_stats()
-
-
-# Convenience functions for common patterns
-def create_redis_client_for_service(service_name: str) -> async_redis.Redis:
-    """
-    Create a Redis client for a specific service.
-    
-    This is the recommended pattern for all distributed services.
-    
-    Args:
-        service_name: Name of the service (e.g., "worker_readiness", "state_registry")
-        
-    Returns:
-        Redis client ready for async operations
-    """
-    return get_redis_client(f"service_{service_name}")
-
-
 # Standardized Redis Data Access Patterns
 # These methods enforce consistent data formats across all services
+
+def encode_hash_fields(data: Dict[str, Any]) -> Dict[str, str]:
+    """A dict as the string fields ``store_structured_data`` writes to a hash.
+
+    ``None`` becomes ``"None"``, booleans ``"true"`` / ``"false"``, lists and
+    dicts JSON, everything else ``str()``.
+    """
+    import json
+
+    fields: Dict[str, str] = {}
+    for k, v in data.items():
+        if v is None:
+            fields[k] = "None"
+        elif isinstance(v, bool):
+            fields[k] = "true" if v else "false"
+        elif isinstance(v, (list, dict)):
+            fields[k] = json.dumps(v)
+        else:
+            fields[k] = str(v)
+    return fields
+
+
+def decode_hash_fields(hash_data: Dict[Any, Any]) -> Dict[str, Any]:
+    """Hash fields as ``retrieve_structured_data`` returns them: JSON, booleans and numbers parsed."""
+    import json
+
+    result: Dict[str, Any] = {}
+    for k, v in hash_data.items():
+        key_str = decode_bytes(k)
+        val_str = decode_bytes(v)
+        if val_str.startswith(('[', '{')):
+            try:
+                result[key_str] = json.loads(val_str)
+            except json.JSONDecodeError:
+                result[key_str] = val_str
+        elif val_str.lower() in ('true', 'false'):
+            result[key_str] = val_str.lower() == 'true'
+        elif val_str.replace('.', '').replace('-', '').isdigit():
+            try:
+                result[key_str] = int(val_str) if '.' not in val_str else float(val_str)
+            except ValueError:
+                result[key_str] = val_str
+        else:
+            result[key_str] = val_str
+    return result
 
 async def store_structured_data(client_id: str, key: str, data: Dict[str, Any], 
                               format_type: str = "hash") -> None:
@@ -994,20 +1060,7 @@ async def store_structured_data(client_id: str, key: str, data: Dict[str, Any],
     client = get_redis_client(client_id)
     
     if format_type == "hash":
-        # Convert all values to strings for Redis hash storage
-        redis_data = {}
-        for k, v in data.items():
-            if v is None:
-                # Store None as the string "None" (will be converted back in retrieval)
-                redis_data[k] = "None"
-            elif isinstance(v, bool):
-                redis_data[k] = "true" if v else "false"
-            elif isinstance(v, (list, dict)):
-                redis_data[k] = json.dumps(v)
-            else:
-                redis_data[k] = str(v)
-        
-        await client.hset(key, mapping=redis_data)  # type: ignore[misc]
+        await client.hset(key, mapping=encode_hash_fields(data))  # type: ignore[misc]
     
     elif format_type == "json_string":
         await client.set(key, json.dumps(data))  # type: ignore[misc]
@@ -1037,32 +1090,7 @@ async def retrieve_structured_data(client_id: str, key: str,
         data: Dict[str, Any] = await client.hgetall(key)  # type: ignore[assignment]
         if not data:
             return None
-            
-        # Convert bytes to strings and parse JSON fields
-        result = {}
-        for k, v in data.items():
-            key_str = k.decode() if isinstance(k, bytes) else k
-            val_str = v.decode() if isinstance(v, bytes) else v
-            
-            # Try to parse as JSON for lists/dicts
-            if val_str.startswith(('[', '{')):
-                try:
-                    result[key_str] = json.loads(val_str)
-                except json.JSONDecodeError:
-                    result[key_str] = val_str
-            # Parse booleans
-            elif val_str.lower() in ('true', 'false'):
-                result[key_str] = val_str.lower() == 'true'
-            # Try to parse as numbers
-            elif val_str.replace('.', '').replace('-', '').isdigit():
-                try:
-                    result[key_str] = int(val_str) if '.' not in val_str else float(val_str)
-                except ValueError:
-                    result[key_str] = val_str
-            else:
-                result[key_str] = val_str
-                
-        return result
+        return decode_hash_fields(data)
     
     elif format_type == "json_string":
         raw: Optional[str] = await client.get(key)  # type: ignore[assignment]
@@ -1100,20 +1128,7 @@ def _store_structured_data_blocking(
     sync_client = get_sync_redis_client(client_id)
     
     if format_type == "hash":
-        # Convert all values to strings for Redis hash storage
-        redis_data = {}
-        for k, v in data.items():
-            if v is None:
-                # Store None as the string "None" (will be converted back in retrieval)
-                redis_data[k] = "None"
-            elif isinstance(v, bool):
-                redis_data[k] = "true" if v else "false"
-            elif isinstance(v, (list, dict)):
-                redis_data[k] = json.dumps(v)
-            else:
-                redis_data[k] = str(v)
-        
-        sync_client.hset(key, mapping=redis_data)
+        sync_client.hset(key, mapping=encode_hash_fields(data))
     
     elif format_type == "json_string":
         sync_client.set(key, json.dumps(data))
@@ -1148,25 +1163,7 @@ def _retrieve_structured_data_blocking(
         hash_data: Dict[str, str] = sync_client.hgetall(key)  # type: ignore[assignment]
         if not hash_data:
             return None
-            
-        result: Dict[str, Any] = {}
-        for k, v in hash_data.items():
-            if v.startswith(('[', '{')):
-                try:
-                    result[k] = json.loads(v)
-                except json.JSONDecodeError:
-                    result[k] = v
-            elif v.lower() in ('true', 'false'):
-                result[k] = v.lower() == 'true'
-            elif v.replace('.', '').replace('-', '').isdigit():
-                try:
-                    result[k] = int(v) if '.' not in v else float(v)
-                except ValueError:
-                    result[k] = v
-            else:
-                result[k] = v
-                
-        return result
+        return decode_hash_fields(hash_data)
     
     elif format_type == "json_string":
         raw_val: Optional[str] = sync_client.get(key)  # type: ignore[assignment]
@@ -1179,6 +1176,27 @@ def _retrieve_structured_data_blocking(
 
 
 # Distributed Lock Management
+# Atomic check-and-delete for DistributedLock.release. A module constant so
+# the Valkey gateway can put its SHA1 on the seats' script allowlist.
+RELEASE_LOCK_SCRIPT = """
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+                return redis.call("DEL", KEYS[1])
+            else
+                return 0
+            end
+            """
+
+# Renew only while the caller still holds the lock, in one step: a GET then
+# EXPIRE could extend a lock another holder took between the two.
+RENEW_LOCK_SCRIPT = """
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+                return redis.call("EXPIRE", KEYS[1], ARGV[2])
+            else
+                return 0
+            end
+            """
+
+
 class DistributedLock:
     """
     Redis-based distributed lock with TTL and automatic renewal.
@@ -1290,18 +1308,13 @@ class DistributedLock:
         
         try:
             client = get_redis_client(self.client_id)
-            
-            # Check if we still hold the lock
-            current_holder = await client.get(self.lock_key)
-            
-            if current_holder and current_holder == self.lock_value:
-                # We still hold the lock, renew it
-                await client.expire(self.lock_key, self.ttl_seconds)
+            renewed = await client.eval(  # type: ignore[misc]
+                RENEW_LOCK_SCRIPT, 1, self.lock_key, self.lock_value, int(self.ttl_seconds)
+            )
+            if renewed:
                 return True
-            else:
-                # We lost the lock
-                self._acquired = False
-                return False
+            self._acquired = False
+            return False
                 
         except Exception as e:
             import structlog
@@ -1314,10 +1327,7 @@ class DistributedLock:
             return False
     
     def renew_sync(self) -> bool:
-        """
-        Synchronous version of renew for worker tasks.
-        On a command portal this awaits the async client.
-        """
+        """Synchronous renew. On a command portal this awaits the async client."""
         from motet.core.workers.sync_portal import portal_call
 
         return portal_call(self.renew, self._renew_blocking)
@@ -1328,15 +1338,11 @@ class DistributedLock:
         
         try:
             sync_client = get_sync_redis_client(self.client_id)
-            
-            current_holder = sync_client.get(self.lock_key)
-            
-            if current_holder and current_holder == self.lock_value:
-                sync_client.expire(self.lock_key, self.ttl_seconds)
+            renewed = sync_client.eval(RENEW_LOCK_SCRIPT, 1, self.lock_key, self.lock_value, int(self.ttl_seconds))
+            if renewed:
                 return True
-            else:
-                self._acquired = False
-                return False
+            self._acquired = False
+            return False
                 
         except Exception as e:
             import structlog
@@ -1362,13 +1368,7 @@ class DistributedLock:
             client = get_redis_client(self.client_id)
             
             # Use Lua script for atomic check-and-delete
-            lua_script = """
-            if redis.call("GET", KEYS[1]) == ARGV[1] then
-                return redis.call("DEL", KEYS[1])
-            else
-                return 0
-            end
-            """
+            lua_script = RELEASE_LOCK_SCRIPT
             
             result = await client.eval(lua_script, 1, self.lock_key, self.lock_value)  # type: ignore[misc]
             
@@ -1404,13 +1404,7 @@ class DistributedLock:
         try:
             sync_client = get_sync_redis_client(self.client_id)
             
-            lua_script = """
-            if redis.call("GET", KEYS[1]) == ARGV[1] then
-                return redis.call("DEL", KEYS[1])
-            else
-                return 0
-            end
-            """
+            lua_script = RELEASE_LOCK_SCRIPT
             
             result = sync_client.eval(lua_script, 1, self.lock_key, self.lock_value)
             
@@ -1498,11 +1492,7 @@ __all__ = [
     'get_portal_redis_client',
     'PortalRedisClient',
     'PortalPipeline',
-    'create_redis_client_for_service',
     'redis_health_check',
-    'close_redis_client',
-    'close_all_redis_connections',
-    'get_redis_stats',
     # Standardized data access patterns
     'store_structured_data',
     'retrieve_structured_data', 
@@ -1514,3 +1504,23 @@ __all__ = [
     'acquire_distributed_lock',
     'acquire_distributed_lock_sync'
 ]
+
+
+# --- snapshot hygiene (ADR-0154 obligation 4) ---
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe  # noqa: E402
+
+
+async def _drop_for_snapshot() -> bool:
+    """Close every socket this manager holds and forget it; the next use rebuilds it."""
+    global _redis_manager
+    manager, _redis_manager = _redis_manager, None
+    if manager is None:
+        return False
+    try:
+        await manager.disconnect_sockets()
+    except Exception as exc:
+        logger.warning("redis_manager_disconnect_failed_at_snapshot", error=str(exc))
+    return True
+
+
+register_snapshot_unsafe("redis_manager", _drop_for_snapshot)

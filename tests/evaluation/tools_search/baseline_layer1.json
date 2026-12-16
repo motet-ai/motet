@@ -1,0 +1,4404 @@
+{
+  "cases": {
+    "builtin_connect_google": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.lockbox_ask"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 112.36129101598635,
+      "passed": true,
+      "query": "connect my Google account",
+      "rank_hybrid": 2,
+      "rank_hybrid_with_skills": 2,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "core.lockbox_list",
+        "core.lockbox_ask",
+        "core.lockbox_remove",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.list_contacts"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.lockbox_list",
+        "core.lockbox_ask",
+        "mcp.google_workspace.send_gmail_message",
+        "core.lockbox_remove",
+        "mcp.google_workspace.list_contacts",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.filesystem.read_file",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.google_workspace.create_calendar_event"
+      ],
+      "ranked_vector": [
+        "core.lockbox_list",
+        "core.lockbox_ask",
+        "mcp.google_workspace.list_contacts",
+        "core.lockbox_remove",
+        "mcp.google_workspace.send_gmail_message"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [],
+      "skills_vector": []
+    },
+    "builtin_draw": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.image_generation"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 135.45474997954443,
+      "passed": true,
+      "query": "draw a picture of a lighthouse at night",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.image_generation",
+        "core.code_file_read",
+        "core.skill_file_read",
+        "mcp.notion.create_page",
+        "core.http_get_browser"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.image_generation",
+        "core.code_file_read",
+        "core.skill_file_read",
+        "mcp.notion.create_page",
+        "core.http_get_browser",
+        "mcp.weather.get_current_conditions",
+        "mcp.weather.get_forecast",
+        "mcp.notion.search_pages",
+        "core.code_preview",
+        "mcp.filesystem.list_directory"
+      ],
+      "ranked_vector": [
+        "core.image_generation",
+        "core.code_file_read",
+        "core.skill_file_read",
+        "mcp.notion.create_page",
+        "core.http_get_browser"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "architecture-diagrammer",
+        "chart-maker",
+        "wireframe-sketcher"
+      ],
+      "skills_vector": [
+        "chart-maker",
+        "wireframe-sketcher",
+        "architecture-diagrammer"
+      ]
+    },
+    "builtin_every_monday": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.schedule_command"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 111.09520896570757,
+      "passed": true,
+      "query": "run this report every Monday at nine",
+      "rank_hybrid": 2,
+      "rank_hybrid_with_skills": 2,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "motet_admin.get_schedule_summary",
+        "core.schedule_command",
+        "core.scheduled_commands_list",
+        "core.manage_schedule",
+        "core.workflow_builder"
+      ],
+      "ranked_hybrid_with_skills": [
+        "motet_admin.get_schedule_summary",
+        "core.schedule_command",
+        "core.scheduled_commands_list",
+        "core.manage_schedule",
+        "core.workflow_builder",
+        "mcp.jira.list_sprints",
+        "mcp.linear.list_projects",
+        "core.tools_list",
+        "mcp.linear.create_issue",
+        "core.current_time"
+      ],
+      "ranked_vector": [
+        "motet_admin.get_schedule_summary",
+        "core.schedule_command",
+        "core.scheduled_commands_list",
+        "core.manage_schedule",
+        "mcp.jira.list_sprints"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "sql-report-builder",
+        "board-update-writer",
+        "expense-report-helper"
+      ],
+      "skills_vector": [
+        "board-update-writer",
+        "sql-report-builder",
+        "newsletter-composer"
+      ]
+    },
+    "builtin_forget_address": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.memory_forget"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 127.05120805185288,
+      "passed": true,
+      "query": "forget my home address",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.memory_forget",
+        "core.memory_store",
+        "core.code_file_edit",
+        "core.lockbox_remove",
+        "core.code_preview"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.memory_forget",
+        "core.memory_store",
+        "core.lockbox_remove",
+        "core.memory_recall",
+        "core.code_file_edit",
+        "core.code_preview",
+        "core.device_file_edit",
+        "core.manage_schedule",
+        "core.device_clipboard_write",
+        "core.skill_file_edit"
+      ],
+      "ranked_vector": [
+        "core.memory_forget",
+        "core.memory_store",
+        "core.lockbox_remove",
+        "core.memory_recall",
+        "core.device_file_edit"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "data-anonymizer",
+        "geo-data-mapper"
+      ],
+      "skills_vector": [
+        "data-anonymizer",
+        "geo-data-mapper",
+        "tax-prep-checklist"
+      ]
+    },
+    "builtin_how_to_workflow": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.docs_read",
+        "core.help"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 132.68104201415554,
+      "passed": true,
+      "query": "how do I write a workflow in Motet",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "core.help",
+        "core.workflow_builder",
+        "core.docs_read",
+        "motet_admin.get_task_detail",
+        "motet_admin.get_bundle_catalog"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.help",
+        "core.workflow_builder",
+        "core.docs_read",
+        "motet_admin.get_task_detail",
+        "motet_admin.get_task_flow",
+        "motet_admin.get_bundle_catalog",
+        "core.tools_search",
+        "motet_admin.get_deploy_summary",
+        "motet_admin.get_task_history",
+        "core.schedule_command"
+      ],
+      "ranked_vector": [
+        "core.workflow_builder",
+        "core.help",
+        "motet_admin.get_task_detail",
+        "core.schedule_command",
+        "core.docs_read"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "basic-script-skill",
+        "doc-coauthoring"
+      ],
+      "skills_vector": [
+        "basic-script-skill"
+      ]
+    },
+    "builtin_other_chat": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.conversation_search"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 135.31533401692286,
+      "passed": true,
+      "query": "what did we decide last week in our other chat",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.conversation_search",
+        "core.memory_recall",
+        "core.memory_store",
+        "mcp.slack.get_channel_history",
+        "core.artifact_list"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.conversation_search",
+        "core.memory_recall",
+        "core.memory_store",
+        "mcp.slack.get_channel_history",
+        "core.handoff",
+        "core.artifact_list",
+        "core.device_clipboard_read",
+        "mcp.slack.send_direct_message",
+        "motet_admin.get_conversation_summary",
+        "mcp.slack.search_messages"
+      ],
+      "ranked_vector": [
+        "core.conversation_search",
+        "core.memory_recall",
+        "core.handoff",
+        "core.memory_store",
+        "core.device_clipboard_read"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "project-retrospective",
+        "meeting-notes-summarizer"
+      ],
+      "skills_vector": [
+        "meeting-notes-summarizer",
+        "project-retrospective",
+        "tone-rewriter"
+      ]
+    },
+    "builtin_parallel": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.spawn_agents"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 134.50595899485052,
+      "passed": true,
+      "query": "run these three research tasks at the same time",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.spawn_agents",
+        "motet_admin.get_task_detail",
+        "core.workflow_builder",
+        "mcp.google_workspace.list_tasks",
+        "motet_admin.search_tasks"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.spawn_agents",
+        "motet_admin.get_task_detail",
+        "core.workflow_builder",
+        "mcp.google_workspace.list_tasks",
+        "motet_admin.search_tasks",
+        "motet_admin.get_task_history",
+        "mcp.google_workspace.update_task",
+        "core.search_artifacts",
+        "motet_admin.get_task_flow",
+        "core.manage_schedule"
+      ],
+      "ranked_vector": [
+        "core.spawn_agents",
+        "motet_admin.get_task_detail",
+        "mcp.google_workspace.list_tasks",
+        "motet_admin.get_task_history",
+        "core.workflow_builder"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "literature-review",
+        "statistical-test-advisor",
+        "survey-analyzer"
+      ],
+      "skills_vector": [
+        "literature-review",
+        "survey-analyzer",
+        "statistical-test-advisor"
+      ]
+    },
+    "builtin_remember_preference": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.memory_store"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 115.4244170174934,
+      "passed": true,
+      "query": "remember that I prefer short answers",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.memory_store",
+        "core.conversation_search",
+        "core.handoff",
+        "core.help",
+        "core.memory_recall"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.memory_store",
+        "core.conversation_search",
+        "core.memory_recall",
+        "core.help",
+        "core.memory_forget",
+        "core.handoff",
+        "core.web_search",
+        "core.search_artifacts",
+        "core.tools_search",
+        "core.device_clipboard_read"
+      ],
+      "ranked_vector": [
+        "core.memory_store",
+        "core.memory_recall",
+        "core.memory_forget",
+        "core.conversation_search",
+        "core.handoff"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "survey-analyzer",
+        "procurement-rfp-responder",
+        "tone-rewriter"
+      ],
+      "skills_vector": [
+        "survey-analyzer",
+        "procurement-rfp-responder",
+        "tone-rewriter"
+      ]
+    },
+    "builtin_uploaded_docs": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.search_artifacts"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 138.01058300305158,
+      "passed": true,
+      "query": "look through the documents I uploaded for the termination clause",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.search_artifacts",
+        "core.artifact_list",
+        "mcp.slack.upload_file",
+        "core.docs_read",
+        "core.code_file_read"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.search_artifacts",
+        "core.artifact_list",
+        "mcp.slack.upload_file",
+        "core.code_file_read",
+        "core.docs_read",
+        "core.artifact_read",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.list_docs_in_folder",
+        "core.skill_file_read"
+      ],
+      "ranked_vector": [
+        "core.search_artifacts",
+        "core.artifact_list",
+        "core.docs_read",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.slack.upload_file"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "contract-clause-explainer",
+        "legal-plain-language",
+        "tax-prep-checklist"
+      ],
+      "skills_vector": [
+        "contract-clause-explainer",
+        "legal-plain-language",
+        "tax-prep-checklist"
+      ]
+    },
+    "builtin_web_news": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.web_search"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 136.18787500308827,
+      "passed": true,
+      "query": "search the web for today's news about the election",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.web_search",
+        "core.http_get_browser",
+        "core.docs_read",
+        "core.search_artifacts",
+        "mcp.notion.search_pages"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.web_search",
+        "core.http_get_browser",
+        "core.docs_read",
+        "core.search_artifacts",
+        "mcp.notion.search_pages",
+        "core.memory_recall",
+        "core.code_preview",
+        "core.artifact_read",
+        "mcp.weather.get_current_conditions",
+        "core.http_post"
+      ],
+      "ranked_vector": [
+        "core.web_search",
+        "core.http_get_browser",
+        "core.docs_read",
+        "mcp.notion.search_pages",
+        "core.search_artifacts"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "press-release-writer",
+        "blog-post-writer",
+        "seo-optimizer"
+      ],
+      "skills_vector": [
+        "newsletter-composer",
+        "press-release-writer",
+        "seo-optimizer"
+      ]
+    },
+    "builtin_what_you_know": {
+      "category": "builtin",
+      "error": null,
+      "expected": [
+        "core.memory_recall"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 113.4533750009723,
+      "passed": true,
+      "query": "what do you already know about me",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.memory_recall",
+        "core.memory_store",
+        "core.conversation_search",
+        "core.memory_forget",
+        "core.tool_describe"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.memory_recall",
+        "core.memory_store",
+        "core.conversation_search",
+        "core.memory_forget",
+        "core.tool_describe",
+        "core.artifact_list",
+        "core.search_artifacts",
+        "core.docs_read",
+        "core.lockbox_list",
+        "core.help"
+      ],
+      "ranked_vector": [
+        "core.memory_recall",
+        "core.memory_store",
+        "core.conversation_search",
+        "core.memory_forget",
+        "core.artifact_list"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "gift-recommender",
+        "data-anonymizer",
+        "procurement-rfp-responder"
+      ],
+      "skills_vector": [
+        "gift-recommender",
+        "data-anonymizer",
+        "procurement-rfp-responder"
+      ]
+    },
+    "intent_book_meeting": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.create_calendar_event"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 134.5679999794811,
+      "passed": true,
+      "query": "book a meeting with Ana next Tuesday at ten",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "core.schedule_command",
+        "mcp.google_workspace.delete_calendar_event"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.update_calendar_event",
+        "core.schedule_command",
+        "mcp.google_workspace.delete_calendar_event",
+        "core.manage_schedule",
+        "core.scheduled_commands_list",
+        "core.help",
+        "mcp.hubspot.create_note",
+        "core.lockbox_ask"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_calendar_event",
+        "core.schedule_command",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "core.manage_schedule"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "travel-itinerary-planner",
+        "wedding-planner",
+        "meeting-notes-summarizer"
+      ],
+      "skills_vector": [
+        "wedding-planner",
+        "travel-itinerary-planner",
+        "event-planner"
+      ]
+    },
+    "intent_bug_report": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.github.create_issue"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 151.95550094358623,
+      "passed": true,
+      "query": "open a bug report on the repo about the login crash",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.github.create_issue",
+        "mcp.github.create_pull_request",
+        "mcp.github.list_issues",
+        "core.http_post",
+        "mcp.github.list_commits"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.create_issue",
+        "mcp.github.create_pull_request",
+        "mcp.github.list_issues",
+        "core.http_post",
+        "mcp.github.list_commits",
+        "mcp.github.list_pull_requests",
+        "mcp.github.create_branch",
+        "mcp.jira.create_issue",
+        "core.code_preview",
+        "mcp.github.list_releases"
+      ],
+      "ranked_vector": [
+        "mcp.github.create_issue",
+        "mcp.github.create_pull_request",
+        "mcp.github.list_issues",
+        "mcp.jira.create_issue",
+        "mcp.github.add_issue_comment"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "dependency-upgrader",
+        "ci-pipeline-fixer",
+        "webapp-testing"
+      ],
+      "skills_vector": [
+        "dependency-upgrader",
+        "ci-pipeline-fixer",
+        "log-investigator"
+      ]
+    },
+    "intent_calendar_tomorrow": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.list_calendar_events"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 109.18312502326444,
+      "passed": true,
+      "query": "what is on my calendar tomorrow",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "core.tools_search"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.delete_calendar_event",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "core.scheduled_commands_list",
+        "core.tools_search",
+        "core.lockbox_list",
+        "motet_admin.get_schedule_summary",
+        "core.help",
+        "core.manage_schedule"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "core.scheduled_commands_list",
+        "mcp.google_workspace.update_calendar_event"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "garden-planner",
+        "travel-itinerary-planner"
+      ],
+      "skills_vector": [
+        "travel-itinerary-planner",
+        "wedding-planner",
+        "event-planner"
+      ]
+    },
+    "intent_channel_this_morning": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.slack.get_channel_history"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 133.5119580035098,
+      "passed": true,
+      "query": "what did people say in the incidents channel this morning",
+      "rank_hybrid": 5,
+      "rank_hybrid_with_skills": 5,
+      "rank_vector": 5,
+      "ranked_hybrid": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.search_messages",
+        "core.conversation_search",
+        "motet_admin.get_conversation_summary",
+        "mcp.slack.get_channel_history"
+      ],
+      "ranked_hybrid_with_skills": [
+        "motet_admin.get_conversation_summary",
+        "mcp.slack.search_messages",
+        "core.conversation_search",
+        "mcp.slack.add_reaction",
+        "mcp.slack.get_channel_history",
+        "motet_admin.get_conversation_cost",
+        "mcp.slack.list_channels",
+        "mcp.weather.get_current_conditions",
+        "core.web_search",
+        "mcp.slack.upload_file"
+      ],
+      "ranked_vector": [
+        "motet_admin.get_conversation_summary",
+        "mcp.slack.search_messages",
+        "mcp.slack.add_reaction",
+        "mcp.weather.get_current_conditions",
+        "mcp.slack.get_channel_history"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "log-investigator",
+        "incident-postmortem",
+        "customer-churn-interview"
+      ],
+      "skills_vector": [
+        "log-investigator",
+        "incident-postmortem",
+        "customer-churn-interview"
+      ]
+    },
+    "intent_crm_note": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.hubspot.create_note"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 148.45683297608048,
+      "passed": true,
+      "query": "add a note to the customer's record in the CRM",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.hubspot.create_note",
+        "mcp.jira.add_comment",
+        "mcp.stripe.create_customer",
+        "mcp.zendesk.update_ticket",
+        "mcp.github.add_issue_comment"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.hubspot.create_note",
+        "mcp.jira.add_comment",
+        "mcp.stripe.create_customer",
+        "mcp.github.add_issue_comment",
+        "mcp.zendesk.update_ticket",
+        "mcp.stripe.list_customers",
+        "mcp.google_workspace.create_task",
+        "core.memory_store",
+        "mcp.stripe.list_invoices",
+        "mcp.hubspot.update_deal"
+      ],
+      "ranked_vector": [
+        "mcp.hubspot.create_note",
+        "mcp.jira.add_comment",
+        "mcp.zendesk.update_ticket",
+        "mcp.github.add_issue_comment",
+        "mcp.stripe.create_customer"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "podcast-show-notes",
+        "customer-journey-mapper",
+        "customer-churn-interview"
+      ],
+      "skills_vector": [
+        "customer-journey-mapper",
+        "customer-churn-interview",
+        "podcast-show-notes"
+      ]
+    },
+    "intent_dm_colleague": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.slack.send_direct_message"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 110.08354200748727,
+      "passed": true,
+      "query": "send Rui a private message on Slack",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.add_reaction",
+        "mcp.slack.upload_file",
+        "mcp.slack.list_channels"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.add_reaction",
+        "mcp.slack.upload_file",
+        "mcp.slack.list_channels",
+        "mcp.slack.search_messages",
+        "mcp.slack.get_channel_history",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.hubspot.create_note"
+      ],
+      "ranked_vector": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.add_reaction",
+        "mcp.slack.upload_file",
+        "mcp.slack.list_channels"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "slack-gif-creator",
+        "tone-rewriter"
+      ],
+      "skills_vector": [
+        "slack-gif-creator",
+        "tone-rewriter",
+        "internal-comms"
+      ]
+    },
+    "intent_email_report": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.send_gmail_message"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 133.6495000286959,
+      "passed": true,
+      "query": "email the quarterly report to the finance team",
+      "rank_hybrid": 2,
+      "rank_hybrid_with_skills": 4,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "mcp.hubspot.create_contact",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.linear.create_issue",
+        "mcp.linear.list_issues"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.hubspot.create_contact",
+        "mcp.linear.create_issue",
+        "mcp.linear.list_issues",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.stripe.list_customers",
+        "core.handoff",
+        "mcp.hubspot.search_contacts",
+        "mcp.linear.list_projects",
+        "mcp.google_workspace.search_gmail_messages"
+      ],
+      "ranked_vector": [
+        "mcp.hubspot.create_contact",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.linear.list_projects",
+        "mcp.google_workspace.create_gmail_draft",
+        "core.handoff"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "okr-planner",
+        "internal-comms",
+        "newsletter-composer"
+      ],
+      "skills_vector": [
+        "okr-planner",
+        "internal-comms",
+        "newsletter-composer"
+      ]
+    },
+    "intent_find_budget_sheet": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.search_drive_files"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 147.70791702903807,
+      "passed": true,
+      "query": "find the spreadsheet with the Q3 budget in my drive",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 3,
+      "ranked_hybrid": [
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.create_sheet"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.search_gmail_messages",
+        "core.search_artifacts",
+        "core.artifact_list",
+        "core.code_file_read"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.create_sheet"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "personal-budget-planner",
+        "xlsx",
+        "travel-itinerary-planner"
+      ],
+      "skills_vector": [
+        "personal-budget-planner",
+        "xlsx",
+        "expense-report-helper"
+      ]
+    },
+    "intent_last_emails_from": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.search_gmail_messages"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 133.15895904088393,
+      "passed": true,
+      "query": "find the emails Marta sent me last week",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.search_gmail_messages",
+        "core.conversation_search",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.get_gmail_message",
+        "motet_admin.get_conversation_summary"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.search_gmail_messages",
+        "core.conversation_search",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.get_gmail_message",
+        "motet_admin.get_conversation_summary",
+        "core.search_artifacts",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.hubspot.search_contacts",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.stripe.list_customers"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.google_workspace.search_drive_files",
+        "core.conversation_search",
+        "core.search_artifacts"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "newsletter-composer",
+        "email-template-designer"
+      ],
+      "skills_vector": [
+        "newsletter-composer",
+        "email-template-designer"
+      ]
+    },
+    "intent_merge_pr": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.github.merge_pull_request"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 113.37970901513472,
+      "passed": true,
+      "query": "merge the approved pull request",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.github.merge_pull_request",
+        "mcp.github.create_pull_request",
+        "mcp.github.get_pull_request_diff",
+        "mcp.github.list_pull_requests",
+        "mcp.github.add_issue_comment"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.merge_pull_request",
+        "mcp.github.create_pull_request",
+        "mcp.github.get_pull_request_diff",
+        "mcp.github.list_pull_requests",
+        "mcp.github.add_issue_comment",
+        "mcp.github.create_branch",
+        "mcp.github.create_or_update_file",
+        "mcp.github.list_commits",
+        "mcp.jira.transition_issue",
+        "mcp.jira.list_sprints"
+      ],
+      "ranked_vector": [
+        "mcp.github.merge_pull_request",
+        "mcp.github.create_pull_request",
+        "mcp.github.get_pull_request_diff",
+        "mcp.github.list_pull_requests",
+        "mcp.github.create_branch"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "code-review-checklist",
+        "release-notes-writer",
+        "ci-pipeline-fixer"
+      ],
+      "skills_vector": [
+        "code-review-checklist",
+        "release-notes-writer",
+        "ci-pipeline-fixer"
+      ]
+    },
+    "intent_open_tickets_project": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.jira.search_issues"
+      ],
+      "expected_skills": [],
+      "failures": [
+        "none of ['mcp.jira.search_issues'] in the top 5: ['mcp.zendesk.list_tickets', 'mcp.linear.list_projects', 'mcp.stripe.list_invoices', 'mcp.stripe.list_subscriptions', 'mcp.zendesk.get_ticket']"
+      ],
+      "latency_ms": 168.4705420047976,
+      "passed": false,
+      "query": "list the open tickets in the payments project",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.zendesk.list_tickets",
+        "mcp.linear.list_projects",
+        "mcp.stripe.list_invoices",
+        "mcp.stripe.list_subscriptions",
+        "mcp.zendesk.get_ticket"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.zendesk.list_tickets",
+        "mcp.linear.list_projects",
+        "mcp.stripe.list_invoices",
+        "mcp.stripe.list_subscriptions",
+        "mcp.zendesk.get_ticket",
+        "mcp.jira.list_sprints",
+        "mcp.zendesk.search_tickets",
+        "mcp.stripe.create_payment_link",
+        "mcp.zendesk.create_ticket",
+        "mcp.google_workspace.list_tasks"
+      ],
+      "ranked_vector": [
+        "mcp.zendesk.list_tickets",
+        "mcp.stripe.list_invoices",
+        "mcp.stripe.list_subscriptions",
+        "mcp.jira.list_sprints",
+        "mcp.linear.list_projects"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [],
+      "skills_vector": []
+    },
+    "intent_pr_diff": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.github.get_pull_request_diff"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 137.62408297043294,
+      "passed": true,
+      "query": "show me what changed in pull request 42",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.github.get_pull_request_diff",
+        "mcp.github.list_pull_requests",
+        "mcp.github.merge_pull_request",
+        "mcp.github.create_pull_request",
+        "core.code_file_edit"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.get_pull_request_diff",
+        "mcp.github.list_pull_requests",
+        "mcp.github.merge_pull_request",
+        "mcp.github.create_pull_request",
+        "core.code_file_edit",
+        "mcp.github.add_issue_comment",
+        "mcp.github.list_commits",
+        "core.lockbox_list",
+        "core.conversation_search",
+        "core.code_preview"
+      ],
+      "ranked_vector": [
+        "mcp.github.get_pull_request_diff",
+        "mcp.github.list_pull_requests",
+        "mcp.github.merge_pull_request",
+        "mcp.github.list_commits",
+        "mcp.github.create_pull_request"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "code-review-checklist",
+        "project-retrospective",
+        "dependency-upgrader"
+      ],
+      "skills_vector": [
+        "code-review-checklist",
+        "dependency-upgrader",
+        "project-retrospective"
+      ]
+    },
+    "intent_pro_plan_customers": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.stripe.list_subscriptions"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 132.8416250180453,
+      "passed": true,
+      "query": "how many customers are on the pro plan",
+      "rank_hybrid": 2,
+      "rank_hybrid_with_skills": 2,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "mcp.stripe.list_customers",
+        "mcp.stripe.list_subscriptions",
+        "mcp.stripe.create_customer",
+        "mcp.stripe.list_invoices",
+        "mcp.hubspot.list_deals"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.stripe.list_customers",
+        "mcp.stripe.list_subscriptions",
+        "mcp.stripe.create_customer",
+        "mcp.stripe.list_invoices",
+        "mcp.hubspot.list_deals",
+        "motet_admin.get_worker_summary",
+        "motet_admin.get_task_history",
+        "motet_admin.get_conversation_summary",
+        "motet_admin.get_deploy_summary",
+        "motet_admin.get_schedule_summary"
+      ],
+      "ranked_vector": [
+        "mcp.stripe.list_customers",
+        "mcp.stripe.list_subscriptions",
+        "mcp.hubspot.list_deals",
+        "motet_admin.get_worker_summary",
+        "motet_admin.get_conversation_summary"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "cohort-retention-analysis",
+        "customer-churn-interview",
+        "pricing-strategy"
+      ],
+      "skills_vector": [
+        "cohort-retention-analysis",
+        "customer-churn-interview",
+        "pricing-strategy"
+      ]
+    },
+    "intent_rain_lisbon": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.weather.get_forecast"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 133.28804197954014,
+      "passed": true,
+      "query": "is it going to rain in Lisbon tomorrow",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.weather.get_forecast",
+        "core.memory_forget",
+        "mcp.weather.get_current_conditions",
+        "core.memory_store",
+        "core.http_get_browser"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.weather.get_forecast",
+        "core.memory_forget",
+        "mcp.weather.get_current_conditions",
+        "core.memory_store",
+        "core.http_get_browser",
+        "core.current_time",
+        "core.web_search",
+        "core.tool_describe",
+        "core.http_get",
+        "core.tools_search"
+      ],
+      "ranked_vector": [
+        "mcp.weather.get_forecast",
+        "mcp.weather.get_current_conditions",
+        "core.memory_store",
+        "core.memory_forget",
+        "core.http_get_browser"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "travel-itinerary-planner",
+        "garden-planner",
+        "sales-forecaster"
+      ],
+      "skills_vector": [
+        "travel-itinerary-planner",
+        "garden-planner",
+        "sales-forecaster"
+      ]
+    },
+    "intent_read_repo_config": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.github.get_file_contents"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 174.1229160106741,
+      "passed": true,
+      "query": "read the config file from the main branch of the repo",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.github.get_file_contents",
+        "mcp.github.list_commits",
+        "mcp.github.create_branch",
+        "mcp.github.get_issue",
+        "mcp.github.get_pull_request_diff"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.get_file_contents",
+        "mcp.github.list_commits",
+        "mcp.github.create_branch",
+        "mcp.github.get_issue",
+        "mcp.github.get_pull_request_diff",
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.github.create_pull_request",
+        "core.code_file_read",
+        "mcp.filesystem.read_file",
+        "mcp.github.create_or_update_file"
+      ],
+      "ranked_vector": [
+        "mcp.github.get_file_contents",
+        "mcp.github.list_commits",
+        "mcp.github.create_branch",
+        "mcp.github.get_issue",
+        "mcp.github.get_pull_request_diff"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [],
+      "skills_vector": []
+    },
+    "intent_refund": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.stripe.refund_charge"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 134.97254200046882,
+      "passed": true,
+      "query": "refund the charge for order 8812",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.stripe.refund_charge",
+        "mcp.stripe.list_subscriptions",
+        "core.docs_read",
+        "mcp.stripe.list_invoices",
+        "motet_admin.get_conversation_cost"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.stripe.refund_charge",
+        "mcp.stripe.list_subscriptions",
+        "mcp.stripe.list_invoices",
+        "motet_admin.get_conversation_cost",
+        "core.docs_read",
+        "motet_admin.get_cost_summary",
+        "core.manage_schedule",
+        "mcp.google_workspace.delete_task",
+        "mcp.zendesk.search_tickets",
+        "motet_admin.get_task_detail"
+      ],
+      "ranked_vector": [
+        "mcp.stripe.refund_charge",
+        "mcp.stripe.list_subscriptions",
+        "mcp.stripe.list_invoices",
+        "motet_admin.get_conversation_cost",
+        "motet_admin.get_cost_summary"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [],
+      "skills_vector": [
+        "customer-churn-interview",
+        "expense-report-helper"
+      ]
+    },
+    "intent_reply_support": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.zendesk.update_ticket"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 132.94383295578882,
+      "passed": true,
+      "query": "reply to the support ticket from Jane and mark it solved",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.zendesk.update_ticket",
+        "mcp.zendesk.create_ticket",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.search_tickets"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.zendesk.update_ticket",
+        "mcp.zendesk.create_ticket",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.search_tickets",
+        "mcp.jira.get_issue",
+        "mcp.jira.search_issues",
+        "mcp.jira.add_comment",
+        "mcp.jira.transition_issue",
+        "core.handoff"
+      ],
+      "ranked_vector": [
+        "mcp.zendesk.update_ticket",
+        "mcp.zendesk.create_ticket",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.search_tickets"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "support-macro-writer",
+        "faq-builder"
+      ],
+      "skills_vector": [
+        "support-macro-writer",
+        "faq-builder",
+        "ci-pipeline-fixer"
+      ]
+    },
+    "intent_tell_team": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.slack.post_message"
+      ],
+      "expected_skills": [],
+      "failures": [
+        "none of ['mcp.slack.post_message'] in the top 5: ['motet_admin.get_deploy_history', 'core.handoff', 'mcp.slack.upload_file', 'motet_admin.get_deploy_summary', 'motet_admin.get_bundle_catalog']"
+      ],
+      "latency_ms": 141.81025000289083,
+      "passed": false,
+      "query": "tell the team in the ops channel that the deploy is done",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "motet_admin.get_deploy_history",
+        "core.handoff",
+        "mcp.slack.upload_file",
+        "motet_admin.get_deploy_summary",
+        "motet_admin.get_bundle_catalog"
+      ],
+      "ranked_hybrid_with_skills": [
+        "motet_admin.get_deploy_history",
+        "core.handoff",
+        "mcp.slack.upload_file",
+        "motet_admin.get_bundle_catalog",
+        "core.agents_list",
+        "motet_admin.get_deploy_summary",
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.linear.list_issues",
+        "mcp.slack.add_reaction"
+      ],
+      "ranked_vector": [
+        "core.handoff",
+        "motet_admin.get_deploy_history",
+        "mcp.slack.upload_file",
+        "motet_admin.get_deploy_summary",
+        "motet_admin.get_bundle_catalog"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "social-media-planner",
+        "terraform-module-author"
+      ],
+      "skills_vector": [
+        "terraform-module-author",
+        "data-pipeline-builder",
+        "feature-flag-planner"
+      ]
+    },
+    "intent_ticket_done": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.jira.transition_issue"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 135.67437505116686,
+      "passed": true,
+      "query": "move ticket PAY-123 to done",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.jira.transition_issue",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.update_ticket",
+        "mcp.google_workspace.update_task"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.jira.transition_issue",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.update_ticket",
+        "mcp.google_workspace.update_task",
+        "mcp.zendesk.create_ticket",
+        "mcp.google_workspace.delete_task",
+        "mcp.zendesk.search_tickets",
+        "mcp.jira.get_issue",
+        "core.manage_schedule"
+      ],
+      "ranked_vector": [
+        "mcp.jira.transition_issue",
+        "mcp.google_workspace.update_task",
+        "mcp.google_workspace.delete_task",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.get_ticket"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "data-pipeline-builder"
+      ],
+      "skills_vector": [
+        "data-pipeline-builder"
+      ]
+    },
+    "intent_todo_dentist": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.create_task"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 134.10324999131262,
+      "passed": true,
+      "query": "add a to-do to call the dentist on Friday",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_task",
+        "mcp.jira.add_comment",
+        "mcp.hubspot.create_note",
+        "core.memory_store",
+        "mcp.github.add_issue_comment"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_task",
+        "mcp.hubspot.create_note",
+        "mcp.google_workspace.list_tasks",
+        "mcp.jira.add_comment",
+        "core.memory_store",
+        "mcp.github.add_issue_comment",
+        "mcp.zendesk.update_ticket",
+        "mcp.linear.create_issue",
+        "mcp.google_workspace.update_task",
+        "mcp.jira.create_issue"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_task",
+        "mcp.hubspot.create_note",
+        "mcp.google_workspace.list_tasks",
+        "core.memory_store",
+        "mcp.linear.create_issue"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "study-flashcards",
+        "travel-itinerary-planner"
+      ],
+      "skills_vector": [
+        "study-flashcards",
+        "travel-itinerary-planner",
+        "resume-tailor"
+      ]
+    },
+    "intent_wiki_onboarding": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.notion.search_pages",
+        "mcp.confluence.search_pages"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 133.67412600200623,
+      "passed": true,
+      "query": "find the page about onboarding in our wiki",
+      "rank_hybrid": 3,
+      "rank_hybrid_with_skills": 3,
+      "rank_vector": 3,
+      "ranked_hybrid": [
+        "core.docs_read",
+        "mcp.confluence.create_page",
+        "mcp.confluence.search_pages",
+        "core.web_search",
+        "mcp.notion.search_pages"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.docs_read",
+        "mcp.confluence.create_page",
+        "mcp.confluence.search_pages",
+        "core.web_search",
+        "mcp.notion.search_pages",
+        "core.activate_skill",
+        "core.agents_list",
+        "core.workflows_list",
+        "core.lockbox_list",
+        "core.tools_list"
+      ],
+      "ranked_vector": [
+        "mcp.confluence.create_page",
+        "core.activate_skill",
+        "mcp.confluence.search_pages",
+        "core.docs_read",
+        "mcp.notion.search_pages"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "employee-onboarding-plan",
+        "ux-copy-writer",
+        "seo-optimizer"
+      ],
+      "skills_vector": [
+        "employee-onboarding-plan",
+        "ux-copy-writer",
+        "knowledge-base-article"
+      ]
+    },
+    "intent_write_numbers_sheet": {
+      "category": "intent",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.modify_sheet_values"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 111.1545410240069,
+      "passed": true,
+      "query": "put these numbers into the budget spreadsheet",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.create_sheet",
+        "core.code_file_read",
+        "mcp.hubspot.create_contact"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.create_sheet",
+        "core.code_file_read",
+        "mcp.hubspot.create_contact",
+        "mcp.google_workspace.list_contacts",
+        "core.math_eval",
+        "mcp.hubspot.create_note",
+        "mcp.notion.append_block",
+        "mcp.linear.create_issue"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.create_sheet",
+        "mcp.hubspot.create_contact",
+        "core.math_eval"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "personal-budget-planner",
+        "meal-planner",
+        "expense-report-helper"
+      ],
+      "skills_vector": [
+        "personal-budget-planner",
+        "meal-planner",
+        "expense-report-helper"
+      ]
+    },
+    "mixed_drive_pdf_text": {
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.search_drive_files"
+      ],
+      "expected_skills": [
+        "pdf"
+      ],
+      "failures": [
+        "none of ['pdf'] in the skill group: ['contract-clause-explainer', 'legal-plain-language']"
+      ],
+      "latency_ms": 145.54858300834894,
+      "passed": false,
+      "query": "read the text of the contract PDF in my Google Drive",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.search_drive_files"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.google_workspace.create_doc",
+        "core.artifact_list",
+        "core.search_artifacts",
+        "core.docs_read"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.get_gmail_message"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "contract-clause-explainer",
+        "legal-plain-language"
+      ],
+      "skills_vector": [
+        "contract-clause-explainer",
+        "legal-plain-language"
+      ]
+    },
+    "mixed_proposal_doc": {
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.create_doc"
+      ],
+      "expected_skills": [
+        "doc-coauthoring"
+      ],
+      "failures": [],
+      "latency_ms": 134.08495899057016,
+      "passed": true,
+      "query": "draft a project proposal as a new Google Doc",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_doc",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.google_workspace.create_task"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_doc",
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.create_task",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.jira.create_issue",
+        "mcp.linear.list_projects",
+        "mcp.google_workspace.update_task"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_doc",
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.create_task",
+        "mcp.google_workspace.get_doc_content"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "doc-coauthoring",
+        "procurement-rfp-responder",
+        "grant-proposal-writer"
+      ],
+      "skills_vector": [
+        "doc-coauthoring",
+        "grant-proposal-writer",
+        "docx"
+      ]
+    },
+    "mixed_sheet_budget": {
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values"
+      ],
+      "expected_skills": [
+        "xlsx"
+      ],
+      "failures": [
+        "none of ['xlsx'] in the skill group: ['personal-budget-planner', 'okr-planner', 'expense-report-helper']"
+      ],
+      "latency_ms": 132.36420799512416,
+      "passed": false,
+      "query": "build the quarterly budget spreadsheet with totals per department",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_sheet",
+        "motet_admin.get_cost_summary",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.linear.list_projects"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_sheet",
+        "motet_admin.get_cost_summary",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.modify_sheet_values",
+        "motet_admin.get_deploy_summary",
+        "motet_admin.get_conversation_summary",
+        "motet_admin.get_worker_summary",
+        "motet_admin.get_schedule_summary",
+        "mcp.linear.list_projects",
+        "motet_admin.get_mcp_status"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.linear.list_projects",
+        "motet_admin.get_cost_summary",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "personal-budget-planner",
+        "okr-planner",
+        "expense-report-helper"
+      ],
+      "skills_vector": [
+        "personal-budget-planner",
+        "okr-planner",
+        "expense-report-helper"
+      ]
+    },
+    "mixed_slack_gif_upload": {
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "mcp.slack.upload_file"
+      ],
+      "expected_skills": [
+        "slack-gif-creator"
+      ],
+      "failures": [],
+      "latency_ms": 147.74037501774728,
+      "passed": true,
+      "query": "make an animated GIF of the deploy chart and upload it to Slack",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.post_message",
+        "mcp.slack.send_direct_message",
+        "motet_admin.get_deploy_history"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.post_message",
+        "mcp.slack.send_direct_message",
+        "motet_admin.get_deploy_history",
+        "core.code_file_read",
+        "motet_admin.get_deploy_summary",
+        "core.skill_file_read",
+        "motet_admin.get_bundle_catalog",
+        "mcp.slack.list_channels"
+      ],
+      "ranked_vector": [
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.post_message",
+        "mcp.slack.send_direct_message",
+        "motet_admin.get_deploy_history"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "slack-gif-creator",
+        "chart-maker",
+        "dashboard-designer"
+      ],
+      "skills_vector": [
+        "slack-gif-creator",
+        "chart-maker",
+        "dashboard-designer"
+      ]
+    },
+    "mixed_slack_status": {
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "mcp.slack.post_message"
+      ],
+      "expected_skills": [
+        "internal-comms"
+      ],
+      "failures": [],
+      "latency_ms": 138.19891697494313,
+      "passed": true,
+      "query": "post this week's team status update in the ops Slack channel",
+      "rank_hybrid": 2,
+      "rank_hybrid_with_skills": 2,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.get_channel_history",
+        "mcp.slack.list_channels"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.get_channel_history",
+        "mcp.slack.list_channels",
+        "mcp.slack.send_direct_message",
+        "mcp.linear.list_issues",
+        "mcp.slack.search_messages",
+        "mcp.linear.list_projects",
+        "mcp.zendesk.update_ticket"
+      ],
+      "ranked_vector": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.get_channel_history",
+        "mcp.slack.list_channels"
+      ],
+      "skill_rank_hybrid": 3,
+      "skill_rank_vector": 3,
+      "skills_hybrid": [
+        "social-media-planner",
+        "okr-planner",
+        "internal-comms"
+      ],
+      "skills_vector": [
+        "okr-planner",
+        "social-media-planner",
+        "internal-comms"
+      ]
+    },
+    "mixed_web_app_screenshot": {
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "core.http_get_browser"
+      ],
+      "expected_skills": [
+        "webapp-testing"
+      ],
+      "failures": [],
+      "latency_ms": 156.93916694726795,
+      "passed": true,
+      "query": "open my local web app in a browser and screenshot the home page",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.http_get",
+        "core.web_search",
+        "core.http_post"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.web_search",
+        "core.http_get",
+        "core.http_post",
+        "core.help",
+        "core.skill_file_read",
+        "core.tools_search",
+        "mcp.notion.get_page",
+        "core.code_file_read"
+      ],
+      "ranked_vector": [
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.http_get",
+        "core.web_search",
+        "core.skill_file_read"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "webapp-testing",
+        "chrome-devtools-debugger",
+        "browser-extension-builder"
+      ],
+      "skills_vector": [
+        "webapp-testing",
+        "chrome-devtools-debugger",
+        "browser-extension-builder"
+      ]
+    },
+    "ml_de_issue_crash": {
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "mcp.github.create_issue"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 145.59995901072398,
+      "passed": true,
+      "query": "erstelle ein Issue im Repository f\u00fcr den Absturz beim Login",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.github.create_issue",
+        "mcp.github.list_issues",
+        "mcp.jira.create_issue",
+        "mcp.github.add_issue_comment",
+        "mcp.github.create_branch"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.create_issue",
+        "mcp.github.list_issues",
+        "mcp.jira.create_issue",
+        "mcp.github.add_issue_comment",
+        "mcp.github.create_branch",
+        "mcp.jira.add_comment",
+        "mcp.github.list_releases",
+        "mcp.linear.create_issue",
+        "mcp.jira.search_issues",
+        "mcp.jira.assign_issue"
+      ],
+      "ranked_vector": [
+        "mcp.github.create_issue",
+        "mcp.jira.create_issue",
+        "mcp.github.list_issues",
+        "mcp.github.add_issue_comment",
+        "mcp.github.create_pull_request"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "ci-pipeline-fixer",
+        "log-investigator",
+        "dependency-upgrader"
+      ],
+      "skills_vector": [
+        "ci-pipeline-fixer",
+        "dependency-upgrader",
+        "log-investigator"
+      ]
+    },
+    "ml_es_email_boss": {
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.send_gmail_message"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 173.71691699372604,
+      "passed": true,
+      "query": "env\u00eda un correo a mi jefe con el informe",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.hubspot.create_note",
+        "motet_admin.get_task_detail"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.hubspot.create_note",
+        "motet_admin.get_task_detail",
+        "motet_admin.get_worker_detail",
+        "motet_admin.get_worker_summary",
+        "mcp.slack.send_direct_message",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.slack.post_message"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.hubspot.create_note",
+        "motet_admin.get_task_detail"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "newsletter-composer",
+        "internal-comms",
+        "email-template-designer"
+      ],
+      "skills_vector": [
+        "newsletter-composer",
+        "internal-comms",
+        "email-template-designer"
+      ]
+    },
+    "ml_fr_rendezvous": {
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.list_calendar_events"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 120.29091699514538,
+      "passed": true,
+      "query": "quels sont mes rendez-vous demain",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "core.tools_search",
+        "mcp.google_workspace.delete_calendar_event"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "core.tools_search",
+        "core.scheduled_commands_list",
+        "core.manage_schedule",
+        "core.lockbox_ask",
+        "core.schedule_command",
+        "core.memory_forget"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "core.scheduled_commands_list"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "travel-itinerary-planner",
+        "data-anonymizer",
+        "wedding-planner"
+      ],
+      "skills_vector": [
+        "travel-itinerary-planner",
+        "wedding-planner",
+        "event-planner"
+      ]
+    },
+    "ml_it_remember_vegetarian": {
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "core.memory_store"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 110.10137503035367,
+      "passed": true,
+      "query": "ricorda che sono vegetariano",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.memory_store",
+        "core.memory_forget",
+        "core.memory_recall",
+        "mcp.notion.query_database",
+        "mcp.stripe.list_subscriptions"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.memory_store",
+        "core.memory_forget",
+        "core.memory_recall",
+        "mcp.notion.query_database",
+        "mcp.stripe.list_subscriptions",
+        "core.conversation_search",
+        "mcp.google_workspace.list_tasks",
+        "mcp.hubspot.create_note",
+        "core.http_post",
+        "motet_admin.get_vault_summary"
+      ],
+      "ranked_vector": [
+        "core.memory_store",
+        "core.memory_recall",
+        "core.memory_forget",
+        "mcp.notion.query_database",
+        "mcp.stripe.list_subscriptions"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "meal-planner",
+        "study-flashcards",
+        "pet-care-advisor"
+      ],
+      "skills_vector": [
+        "meal-planner",
+        "study-flashcards",
+        "pet-care-advisor"
+      ]
+    },
+    "ml_nl_web_news": {
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "core.web_search"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 133.1127910525538,
+      "passed": true,
+      "query": "zoek op het web naar het laatste nieuws",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 2,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "core.web_search",
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.docs_read",
+        "mcp.notion.search_pages"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.http_get_browser",
+        "core.web_search",
+        "mcp.notion.search_pages",
+        "core.code_preview",
+        "core.docs_read",
+        "core.http_post",
+        "motet_admin.get_deploy_history",
+        "core.search_artifacts",
+        "core.artifact_read",
+        "core.http_get"
+      ],
+      "ranked_vector": [
+        "core.web_search",
+        "core.http_get_browser",
+        "mcp.notion.search_pages",
+        "core.http_post",
+        "motet_admin.get_deploy_history"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "seo-optimizer",
+        "photo-batch-resizer",
+        "chrome-devtools-debugger"
+      ],
+      "skills_vector": [
+        "seo-optimizer",
+        "log-investigator",
+        "newsletter-composer"
+      ]
+    },
+    "ml_pt_channel_post": {
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "mcp.slack.post_message"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 136.37062499765307,
+      "passed": true,
+      "query": "publica uma mensagem no canal da equipa",
+      "rank_hybrid": 3,
+      "rank_hybrid_with_skills": 2,
+      "rank_vector": 2,
+      "ranked_hybrid": [
+        "mcp.slack.send_direct_message",
+        "mcp.zendesk.update_ticket",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.zendesk.update_ticket",
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.get_channel_history",
+        "mcp.slack.search_messages",
+        "mcp.hubspot.create_note",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.slack.list_channels"
+      ],
+      "ranked_vector": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.get_channel_history"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "social-media-planner",
+        "internal-comms",
+        "okr-planner"
+      ],
+      "skills_vector": [
+        "social-media-planner",
+        "okr-planner",
+        "newsletter-composer"
+      ]
+    },
+    "name_calendar_update": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.update_calendar_event"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 110.17187498509884,
+      "passed": true,
+      "query": "calendar event update",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.hubspot.update_deal"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.hubspot.update_deal",
+        "core.manage_schedule",
+        "mcp.google_workspace.update_task",
+        "mcp.zendesk.update_ticket",
+        "mcp.notion.update_page",
+        "mcp.linear.update_issue"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.delete_calendar_event",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "core.manage_schedule"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "dependency-upgrader",
+        "event-planner",
+        "wedding-planner"
+      ],
+      "skills_vector": [
+        "wedding-planner",
+        "dependency-upgrader",
+        "event-planner"
+      ]
+    },
+    "name_drive_content": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.get_drive_file_content"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 108.89737500110641,
+      "passed": true,
+      "query": "drive file content",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.filesystem.read_file",
+        "core.device_file_read"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.filesystem.read_file",
+        "core.device_file_read",
+        "mcp.filesystem.write_file",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.github.get_file_contents",
+        "mcp.filesystem.list_directory",
+        "core.code_file_write"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.get_drive_file_content",
+        "mcp.google_workspace.search_drive_files",
+        "mcp.google_workspace.list_docs_in_folder",
+        "mcp.filesystem.read_file",
+        "mcp.filesystem.list_directory"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [],
+      "skills_vector": []
+    },
+    "name_github_create_issue": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.github.create_issue"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 108.50095900241286,
+      "passed": true,
+      "query": "github create_issue",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.github.create_issue",
+        "mcp.jira.create_issue",
+        "mcp.github.add_issue_comment",
+        "mcp.github.list_issues",
+        "mcp.linear.create_issue"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.create_issue",
+        "mcp.jira.create_issue",
+        "mcp.github.add_issue_comment",
+        "mcp.github.list_issues",
+        "mcp.linear.create_issue",
+        "mcp.github.create_pull_request",
+        "mcp.github.get_issue",
+        "mcp.github.create_or_update_file",
+        "mcp.github.create_branch",
+        "mcp.jira.add_comment"
+      ],
+      "ranked_vector": [
+        "mcp.github.create_issue",
+        "mcp.jira.create_issue",
+        "mcp.github.list_issues",
+        "mcp.github.add_issue_comment",
+        "mcp.github.create_pull_request"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "ci-pipeline-fixer"
+      ],
+      "skills_vector": [
+        "ci-pipeline-fixer"
+      ]
+    },
+    "name_gmail_send": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.send_gmail_message"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 108.2258329843171,
+      "passed": true,
+      "query": "gmail send",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.slack.send_direct_message"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.slack.send_direct_message",
+        "core.http_post",
+        "mcp.slack.post_message",
+        "core.lockbox_remove",
+        "mcp.google_workspace.list_contacts",
+        "mcp.zendesk.create_ticket"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.send_gmail_message",
+        "mcp.google_workspace.create_gmail_draft",
+        "mcp.google_workspace.search_gmail_messages",
+        "mcp.google_workspace.get_gmail_message",
+        "mcp.slack.send_direct_message"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "newsletter-composer",
+        "email-template-designer"
+      ],
+      "skills_vector": [
+        "newsletter-composer",
+        "email-template-designer",
+        "sales-email-sequencer"
+      ]
+    },
+    "name_jira_transition": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.jira.transition_issue"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 109.49395899660885,
+      "passed": true,
+      "query": "jira transition",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.jira.transition_issue",
+        "mcp.jira.list_sprints",
+        "mcp.jira.assign_issue",
+        "mcp.jira.search_issues",
+        "mcp.jira.add_comment"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.jira.transition_issue",
+        "mcp.jira.list_sprints",
+        "mcp.jira.assign_issue",
+        "mcp.jira.search_issues",
+        "mcp.jira.add_comment",
+        "mcp.jira.create_issue",
+        "mcp.jira.get_issue",
+        "mcp.github.create_pull_request",
+        "mcp.linear.update_issue",
+        "mcp.confluence.create_page"
+      ],
+      "ranked_vector": [
+        "mcp.jira.transition_issue",
+        "mcp.jira.list_sprints",
+        "mcp.jira.assign_issue",
+        "mcp.jira.search_issues",
+        "mcp.jira.create_issue"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [],
+      "skills_vector": [
+        "feature-flag-planner",
+        "project-retrospective",
+        "ci-pipeline-fixer"
+      ]
+    },
+    "name_sheet_read": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.google_workspace.read_sheet_values"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 110.00995797803625,
+      "passed": true,
+      "query": "read_sheet_values",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.get_doc_content",
+        "core.artifact_read"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.notion.get_page",
+        "core.artifact_read",
+        "core.skill_file_read",
+        "motet_admin.get_vault_summary",
+        "mcp.google_workspace.get_drive_file_content",
+        "core.code_file_read"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.google_workspace.modify_sheet_values",
+        "core.artifact_read",
+        "core.skill_file_read",
+        "core.code_file_read"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "xlsx",
+        "csv-profiler"
+      ],
+      "skills_vector": [
+        "xlsx",
+        "csv-profiler"
+      ]
+    },
+    "name_slack_dm": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.slack.send_direct_message"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 125.92641700757667,
+      "passed": true,
+      "query": "slack direct message",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.search_messages"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.search_messages",
+        "mcp.slack.get_channel_history",
+        "mcp.slack.list_channels",
+        "mcp.google_workspace.send_gmail_message",
+        "core.handoff",
+        "mcp.google_workspace.create_gmail_draft"
+      ],
+      "ranked_vector": [
+        "mcp.slack.send_direct_message",
+        "mcp.slack.post_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.add_reaction",
+        "mcp.slack.search_messages"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "slack-gif-creator",
+        "tone-rewriter",
+        "commit-message-writer"
+      ],
+      "skills_vector": [
+        "slack-gif-creator",
+        "tone-rewriter",
+        "commit-message-writer"
+      ]
+    },
+    "name_stripe_payment_link": {
+      "category": "name",
+      "error": null,
+      "expected": [
+        "mcp.stripe.create_payment_link"
+      ],
+      "expected_skills": [],
+      "failures": [],
+      "latency_ms": 109.5172080094926,
+      "passed": true,
+      "query": "stripe payment link",
+      "rank_hybrid": 1,
+      "rank_hybrid_with_skills": 1,
+      "rank_vector": 1,
+      "ranked_hybrid": [
+        "mcp.stripe.create_payment_link",
+        "mcp.stripe.create_customer",
+        "mcp.stripe.list_invoices",
+        "mcp.stripe.refund_charge",
+        "mcp.stripe.list_subscriptions"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.stripe.create_payment_link",
+        "mcp.stripe.create_customer",
+        "mcp.stripe.list_invoices",
+        "mcp.stripe.refund_charge",
+        "mcp.stripe.list_subscriptions",
+        "mcp.stripe.list_customers",
+        "core.code_preview",
+        "core.lockbox_list",
+        "mcp.hubspot.list_deals",
+        "core.lockbox_remove"
+      ],
+      "ranked_vector": [
+        "mcp.stripe.create_payment_link",
+        "mcp.stripe.create_customer",
+        "mcp.stripe.list_invoices",
+        "mcp.stripe.list_subscriptions",
+        "mcp.stripe.refund_charge"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "seo-optimizer"
+      ],
+      "skills_vector": [
+        "legal-plain-language",
+        "invoice-pdf-generator",
+        "seo-optimizer"
+      ]
+    },
+    "skill_board_deck": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "pptx"
+      ],
+      "failures": [
+        "none of ['pptx'] in the skill group: ['board-update-writer', 'keynote-speaker-notes', 'meeting-notes-summarizer']"
+      ],
+      "latency_ms": 140.92470897594467,
+      "passed": false,
+      "query": "make a slide deck for the board meeting",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.jira.list_sprints",
+        "mcp.google_workspace.create_sheet",
+        "core.memory_recall",
+        "mcp.linear.list_projects",
+        "mcp.confluence.create_page"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.jira.list_sprints",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.create_sheet",
+        "mcp.linear.list_projects",
+        "mcp.google_workspace.delete_calendar_event",
+        "core.memory_recall",
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.confluence.create_page",
+        "mcp.hubspot.create_note",
+        "mcp.google_workspace.create_calendar_event"
+      ],
+      "ranked_vector": [
+        "mcp.jira.list_sprints",
+        "mcp.google_workspace.create_sheet",
+        "mcp.linear.list_projects",
+        "mcp.confluence.create_page",
+        "mcp.hubspot.create_note"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "board-update-writer",
+        "keynote-speaker-notes",
+        "meeting-notes-summarizer"
+      ],
+      "skills_vector": [
+        "board-update-writer",
+        "keynote-speaker-notes",
+        "meeting-notes-summarizer"
+      ]
+    },
+    "skill_brand_colors": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "brand-guidelines"
+      ],
+      "failures": [],
+      "latency_ms": 287.6314999884926,
+      "passed": true,
+      "query": "style this report in Anthropic's brand colors and fonts",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.workflow_builder",
+        "mcp.notion.append_block",
+        "core.docs_read",
+        "mcp.google_workspace.create_doc",
+        "mcp.confluence.create_page"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.workflow_builder",
+        "mcp.notion.append_block",
+        "core.docs_read",
+        "mcp.google_workspace.create_doc",
+        "core.code_file_read",
+        "core.schedule_command",
+        "mcp.confluence.create_page",
+        "core.artifact_read",
+        "mcp.hubspot.create_note",
+        "core.command_describe"
+      ],
+      "ranked_vector": [
+        "mcp.notion.append_block",
+        "core.docs_read",
+        "core.workflow_builder",
+        "mcp.google_workspace.create_doc",
+        "mcp.confluence.create_page"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "brand-guidelines",
+        "theme-factory",
+        "expense-report-helper"
+      ],
+      "skills_vector": [
+        "brand-guidelines",
+        "theme-factory",
+        "expense-report-helper"
+      ]
+    },
+    "skill_check_script_runs": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "basic-script-skill"
+      ],
+      "failures": [],
+      "latency_ms": 133.84900003438815,
+      "passed": true,
+      "query": "check that bundled skill scripts deploy and run",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.skill_shell",
+        "core.activate_skill",
+        "core.skill_file_write",
+        "core.code_shell",
+        "core.skill_process"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.skill_shell",
+        "core.activate_skill",
+        "core.skill_file_write",
+        "core.code_shell",
+        "core.skill_process",
+        "motet_admin.get_bundle_catalog",
+        "motet_admin.get_deploy_summary",
+        "core.workflow_builder",
+        "motet_admin.get_deploy_history",
+        "core.skill_file_edit"
+      ],
+      "ranked_vector": [
+        "core.skill_shell",
+        "core.activate_skill",
+        "core.skill_file_write",
+        "core.skill_process",
+        "core.workflow_builder"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "basic-script-skill",
+        "skill-creator",
+        "browser-extension-builder"
+      ],
+      "skills_vector": [
+        "basic-script-skill",
+        "skill-creator",
+        "claude-api"
+      ]
+    },
+    "skill_coffee_landing_page": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "frontend-design",
+        "web-artifacts-builder"
+      ],
+      "failures": [],
+      "latency_ms": 135.66820800770074,
+      "passed": true,
+      "query": "build a landing page for a coffee shop with a distinctive look",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.http_get_browser",
+        "mcp.notion.create_page",
+        "mcp.confluence.create_page",
+        "mcp.notion.get_page",
+        "core.code_preview"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.notion.create_page",
+        "core.http_get_browser",
+        "mcp.confluence.create_page",
+        "mcp.notion.get_page",
+        "core.code_preview",
+        "core.code_file_read",
+        "mcp.notion.update_page",
+        "mcp.notion.search_pages",
+        "mcp.notion.append_block",
+        "mcp.confluence.get_page"
+      ],
+      "ranked_vector": [
+        "mcp.notion.create_page",
+        "mcp.confluence.create_page",
+        "core.http_get_browser",
+        "mcp.notion.get_page",
+        "mcp.notion.search_pages"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "frontend-design",
+        "wireframe-sketcher",
+        "brand-guidelines"
+      ],
+      "skills_vector": [
+        "frontend-design",
+        "wireframe-sketcher",
+        "canvas-design"
+      ]
+    },
+    "skill_csv_pivot": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "xlsx"
+      ],
+      "failures": [],
+      "latency_ms": 143.28200102318078,
+      "passed": true,
+      "query": "open this csv and add a pivot table of sales by region",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.github.create_pull_request",
+        "core.code_preview"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "core.code_preview",
+        "mcp.github.create_pull_request",
+        "mcp.google_workspace.list_docs_in_folder",
+        "core.code_file_edit",
+        "mcp.google_workspace.get_drive_file_content",
+        "core.code_file_write",
+        "core.web_search"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "mcp.github.create_pull_request",
+        "mcp.hubspot.list_deals"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "xlsx",
+        "geo-data-mapper",
+        "csv-profiler"
+      ],
+      "skills_vector": [
+        "xlsx",
+        "csv-profiler",
+        "geo-data-mapper"
+      ]
+    },
+    "skill_de_presentation": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "pptx"
+      ],
+      "failures": [
+        "none of ['pptx'] in the skill group: ['okr-planner', 'infographic-builder', 'sql-report-builder']"
+      ],
+      "latency_ms": 132.84400099655613,
+      "passed": false,
+      "query": "erstelle eine Pr\u00e4sentation \u00fcber unsere Quartalszahlen",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.code_file_read",
+        "mcp.linear.list_projects",
+        "core.math_eval",
+        "core.memory_recall",
+        "core.web_search"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.code_file_read",
+        "mcp.linear.list_projects",
+        "core.math_eval",
+        "core.memory_recall",
+        "core.web_search",
+        "mcp.jira.list_sprints",
+        "core.conversation_search",
+        "mcp.google_workspace.create_sheet",
+        "core.code_preview",
+        "mcp.linear.create_issue"
+      ],
+      "ranked_vector": [
+        "core.code_file_read",
+        "mcp.linear.list_projects",
+        "core.math_eval",
+        "core.memory_recall",
+        "core.web_search"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "okr-planner",
+        "infographic-builder",
+        "sql-report-builder"
+      ],
+      "skills_vector": [
+        "okr-planner",
+        "infographic-builder",
+        "sql-report-builder"
+      ]
+    },
+    "skill_design_doc": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "doc-coauthoring"
+      ],
+      "failures": [],
+      "latency_ms": 135.8108750428073,
+      "passed": true,
+      "query": "help me co-write a technical design doc for the new API",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_doc",
+        "core.docs_read",
+        "core.http_post",
+        "mcp.google_workspace.get_doc_content",
+        "core.workflow_builder"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_doc",
+        "core.docs_read",
+        "core.http_post",
+        "mcp.google_workspace.get_doc_content",
+        "core.workflow_builder",
+        "core.command_describe",
+        "core.tool_describe",
+        "mcp.github.create_issue",
+        "core.http_get",
+        "mcp.google_workspace.create_sheet"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_doc",
+        "core.docs_read",
+        "core.command_describe",
+        "core.http_post",
+        "core.workflow_builder"
+      ],
+      "skill_rank_hybrid": 2,
+      "skill_rank_vector": 3,
+      "skills_hybrid": [
+        "api-contract-designer",
+        "doc-coauthoring",
+        "openapi-client-generator"
+      ],
+      "skills_vector": [
+        "api-contract-designer",
+        "openapi-client-generator",
+        "doc-coauthoring"
+      ]
+    },
+    "skill_es_merge_pdfs": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "pdf"
+      ],
+      "failures": [],
+      "latency_ms": 132.99266702961177,
+      "passed": true,
+      "query": "fusiona estos dos PDF en uno solo",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.artifact_list",
+        "core.search_artifacts",
+        "core.workflow_builder",
+        "core.spawn_agents",
+        "mcp.google_workspace.get_doc_content"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.artifact_list",
+        "core.workflow_builder",
+        "core.search_artifacts",
+        "core.spawn_agents",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.github.create_pull_request",
+        "core.tool_call",
+        "mcp.github.merge_pull_request",
+        "mcp.google_workspace.get_drive_file_content",
+        "core.skill_file_edit"
+      ],
+      "ranked_vector": [
+        "core.workflow_builder",
+        "core.artifact_list",
+        "core.spawn_agents",
+        "mcp.google_workspace.get_doc_content",
+        "mcp.github.create_pull_request"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "pdf",
+        "invoice-pdf-generator",
+        "canvas-design"
+      ],
+      "skills_vector": [
+        "pdf",
+        "invoice-pdf-generator",
+        "canvas-design"
+      ]
+    },
+    "skill_expense_formulas": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "xlsx"
+      ],
+      "failures": [
+        "none of ['xlsx'] in the skill group: ['personal-budget-planner', 'expense-report-helper', 'board-update-writer']"
+      ],
+      "latency_ms": 132.70987500436604,
+      "passed": false,
+      "query": "build a spreadsheet with formulas that total monthly expenses",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "motet_admin.get_cost_summary",
+        "mcp.google_workspace.read_sheet_values",
+        "motet_admin.get_conversation_cost"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_sheet",
+        "motet_admin.get_cost_summary",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "motet_admin.get_conversation_cost",
+        "core.math_eval",
+        "motet_admin.get_vault_summary",
+        "motet_admin.get_schedule_summary",
+        "motet_admin.get_deploy_summary",
+        "core.workflow_builder"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_sheet",
+        "motet_admin.get_cost_summary",
+        "mcp.google_workspace.modify_sheet_values",
+        "core.math_eval",
+        "mcp.google_workspace.read_sheet_values"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "personal-budget-planner",
+        "expense-report-helper",
+        "board-update-writer"
+      ],
+      "skills_vector": [
+        "personal-budget-planner",
+        "expense-report-helper",
+        "sales-forecaster"
+      ]
+    },
+    "skill_fill_pdf_form": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "pdf"
+      ],
+      "failures": [],
+      "latency_ms": 138.45454197144136,
+      "passed": true,
+      "query": "fill out the PDF application form with my details",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.artifact_list",
+        "core.docs_read",
+        "mcp.hubspot.create_contact",
+        "core.workflow_builder",
+        "mcp.stripe.create_customer"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.artifact_list",
+        "mcp.hubspot.create_contact",
+        "core.workflow_builder",
+        "core.docs_read",
+        "mcp.stripe.create_customer",
+        "core.activate_skill",
+        "mcp.notion.search_pages",
+        "core.search_artifacts",
+        "mcp.notion.get_page",
+        "mcp.notion.create_page"
+      ],
+      "ranked_vector": [
+        "mcp.hubspot.create_contact",
+        "core.workflow_builder",
+        "core.docs_read",
+        "mcp.stripe.create_customer",
+        "core.activate_skill"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 2,
+      "skills_hybrid": [
+        "pdf",
+        "invoice-pdf-generator",
+        "resume-tailor"
+      ],
+      "skills_vector": [
+        "resume-tailor",
+        "pdf",
+        "invoice-pdf-generator"
+      ]
+    },
+    "skill_flow_field_art": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "algorithmic-art"
+      ],
+      "failures": [],
+      "latency_ms": 144.0129170077853,
+      "passed": true,
+      "query": "draw a generative flow-field artwork with particles",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.image_generation",
+        "motet_admin.get_task_detail",
+        "motet_admin.get_task_flow",
+        "core.workflow_builder",
+        "core.spawn_agents"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.image_generation",
+        "motet_admin.get_task_flow",
+        "motet_admin.get_task_detail",
+        "core.workflow_builder",
+        "core.spawn_agents",
+        "core.skill_file_read",
+        "core.artifact_list",
+        "core.code_file_read",
+        "core.skill_file_write",
+        "core.tools_list"
+      ],
+      "ranked_vector": [
+        "core.image_generation",
+        "core.workflow_builder",
+        "motet_admin.get_task_detail",
+        "motet_admin.get_task_flow",
+        "core.skill_file_read"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "algorithmic-art",
+        "architecture-diagrammer",
+        "canvas-design"
+      ],
+      "skills_vector": [
+        "algorithmic-art",
+        "canvas-design",
+        "wireframe-sketcher"
+      ]
+    },
+    "skill_fr_expense_sheet": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "xlsx"
+      ],
+      "failures": [
+        "none of ['xlsx'] in the skill group: ['personal-budget-planner', 'expense-report-helper', 'chart-maker']"
+      ],
+      "latency_ms": 132.71295803133398,
+      "passed": false,
+      "query": "cr\u00e9e un tableur Excel avec les d\u00e9penses du mois",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "motet_admin.get_cost_summary",
+        "mcp.notion.create_page"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "motet_admin.get_cost_summary",
+        "core.code_file_read",
+        "core.skill_file_read",
+        "mcp.notion.create_page",
+        "mcp.linear.list_projects",
+        "motet_admin.get_deploy_summary",
+        "core.scheduled_commands_list"
+      ],
+      "ranked_vector": [
+        "mcp.google_workspace.create_sheet",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.google_workspace.read_sheet_values",
+        "motet_admin.get_cost_summary",
+        "mcp.notion.create_page"
+      ],
+      "skill_rank_hybrid": null,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "personal-budget-planner",
+        "expense-report-helper",
+        "chart-maker"
+      ],
+      "skills_vector": [
+        "personal-budget-planner",
+        "expense-report-helper",
+        "travel-itinerary-planner"
+      ]
+    },
+    "skill_launch_poster": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "canvas-design",
+        "frontend-design"
+      ],
+      "failures": [],
+      "latency_ms": 136.3904169993475,
+      "passed": true,
+      "query": "design a poster for our product launch event",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.notion.create_page",
+        "mcp.hubspot.create_contact"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.google_workspace.list_calendar_events",
+        "mcp.notion.create_page",
+        "mcp.google_workspace.delete_calendar_event",
+        "core.web_search",
+        "mcp.slack.post_message",
+        "mcp.hubspot.create_contact",
+        "mcp.confluence.create_page",
+        "mcp.stripe.create_payment_link"
+      ],
+      "ranked_vector": [
+        "mcp.notion.create_page",
+        "mcp.google_workspace.create_calendar_event",
+        "mcp.google_workspace.update_calendar_event",
+        "mcp.hubspot.create_contact",
+        "mcp.confluence.create_page"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": null,
+      "skills_hybrid": [
+        "canvas-design",
+        "speech-writer",
+        "event-planner"
+      ],
+      "skills_vector": [
+        "press-release-writer",
+        "speech-writer",
+        "event-planner"
+      ]
+    },
+    "skill_leadership_status": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "internal-comms"
+      ],
+      "failures": [],
+      "latency_ms": 135.43170900084078,
+      "passed": true,
+      "query": "write this week's status update for the leadership team",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.linear.list_projects",
+        "mcp.linear.list_issues",
+        "mcp.jira.list_sprints",
+        "mcp.google_workspace.update_task",
+        "mcp.linear.create_issue"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.linear.list_projects",
+        "mcp.linear.list_issues",
+        "mcp.zendesk.update_ticket",
+        "mcp.jira.list_sprints",
+        "mcp.notion.update_page",
+        "mcp.linear.create_issue",
+        "motet_admin.get_worker_detail",
+        "mcp.google_workspace.update_task",
+        "motet_admin.get_worker_summary",
+        "motet_admin.get_schedule_summary"
+      ],
+      "ranked_vector": [
+        "mcp.linear.list_projects",
+        "mcp.jira.list_sprints",
+        "motet_admin.get_worker_summary",
+        "mcp.linear.list_issues",
+        "motet_admin.get_worker_detail"
+      ],
+      "skill_rank_hybrid": 2,
+      "skill_rank_vector": 3,
+      "skills_hybrid": [
+        "board-update-writer",
+        "internal-comms",
+        "okr-planner"
+      ],
+      "skills_vector": [
+        "board-update-writer",
+        "okr-planner",
+        "internal-comms"
+      ]
+    },
+    "skill_mcp_server": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "mcp-builder"
+      ],
+      "failures": [],
+      "latency_ms": 135.70616696961224,
+      "passed": true,
+      "query": "build an MCP server that wraps our ticketing API",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.zendesk.create_ticket",
+        "mcp.zendesk.search_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.update_ticket"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.zendesk.create_ticket",
+        "mcp.zendesk.search_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.list_tickets",
+        "mcp.zendesk.update_ticket",
+        "mcp.jira.search_issues",
+        "mcp.stripe.create_customer",
+        "motet_admin.get_mcp_status",
+        "mcp.linear.list_projects",
+        "core.tools_list"
+      ],
+      "ranked_vector": [
+        "mcp.zendesk.create_ticket",
+        "mcp.zendesk.search_tickets",
+        "mcp.zendesk.get_ticket",
+        "mcp.zendesk.list_tickets",
+        "motet_admin.get_mcp_status"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "mcp-builder",
+        "openapi-client-generator",
+        "api-contract-designer"
+      ],
+      "skills_vector": [
+        "mcp-builder",
+        "openapi-client-generator",
+        "basic-script-skill"
+      ]
+    },
+    "skill_merge_pdfs": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "pdf"
+      ],
+      "failures": [],
+      "latency_ms": 110.18825002247468,
+      "passed": true,
+      "query": "merge these three PDFs into one file",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.github.merge_pull_request",
+        "core.artifact_list",
+        "core.search_artifacts",
+        "mcp.github.create_pull_request",
+        "core.skill_file_write"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.merge_pull_request",
+        "core.artifact_list",
+        "core.search_artifacts",
+        "mcp.github.create_pull_request",
+        "core.skill_file_write",
+        "core.skill_file_edit",
+        "core.workflow_builder",
+        "core.artifact_read",
+        "mcp.github.create_or_update_file",
+        "mcp.google_workspace.get_drive_file_content"
+      ],
+      "ranked_vector": [
+        "mcp.github.merge_pull_request",
+        "core.artifact_list",
+        "core.workflow_builder",
+        "core.skill_file_edit",
+        "core.search_artifacts"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "pdf",
+        "invoice-pdf-generator",
+        "docx"
+      ],
+      "skills_vector": [
+        "pdf",
+        "invoice-pdf-generator",
+        "pptx"
+      ]
+    },
+    "skill_new_skill": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "skill-creator"
+      ],
+      "failures": [],
+      "latency_ms": 133.6913750274107,
+      "passed": true,
+      "query": "create a new agent skill that summarizes invoices",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.stripe.list_invoices",
+        "core.activate_skill",
+        "core.spawn_agents",
+        "core.tools_search",
+        "core.handoff"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.activate_skill",
+        "mcp.stripe.list_invoices",
+        "core.spawn_agents",
+        "core.handoff",
+        "core.tools_search",
+        "motet_admin.get_conversation_summary",
+        "core.skill_file_read",
+        "core.skill_file_write",
+        "mcp.google_workspace.create_sheet",
+        "mcp.zendesk.list_tickets"
+      ],
+      "ranked_vector": [
+        "core.activate_skill",
+        "core.spawn_agents",
+        "mcp.stripe.list_invoices",
+        "motet_admin.get_conversation_summary",
+        "core.handoff"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 2,
+      "skills_hybrid": [
+        "skill-creator",
+        "invoice-pdf-generator",
+        "pdf"
+      ],
+      "skills_vector": [
+        "invoice-pdf-generator",
+        "skill-creator",
+        "expense-report-helper"
+      ]
+    },
+    "skill_outline_to_slides": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "pptx"
+      ],
+      "failures": [],
+      "latency_ms": 114.60704100318253,
+      "passed": true,
+      "query": "turn this outline into a PowerPoint presentation",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.github.create_pull_request",
+        "core.code_file_read",
+        "mcp.linear.list_projects",
+        "mcp.notion.append_block",
+        "core.workflow_builder"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.github.create_pull_request",
+        "mcp.linear.list_projects",
+        "core.code_file_read",
+        "core.agents_list",
+        "core.handoff",
+        "core.memory_store",
+        "mcp.google_workspace.modify_sheet_values",
+        "mcp.notion.append_block",
+        "core.workflow_builder",
+        "core.spawn_agents"
+      ],
+      "ranked_vector": [
+        "mcp.linear.list_projects",
+        "mcp.github.create_pull_request",
+        "core.code_file_read",
+        "mcp.notion.append_block",
+        "core.workflow_builder"
+      ],
+      "skill_rank_hybrid": 2,
+      "skill_rank_vector": 2,
+      "skills_hybrid": [
+        "keynote-speaker-notes",
+        "pptx",
+        "meeting-notes-summarizer"
+      ],
+      "skills_vector": [
+        "keynote-speaker-notes",
+        "pptx",
+        "storyboard-creator"
+      ]
+    },
+    "skill_prompt_caching_script": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "claude-api"
+      ],
+      "failures": [],
+      "latency_ms": 300.8915010141209,
+      "passed": true,
+      "query": "write a Python script that calls Claude with prompt caching",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.code_shell",
+        "core.skill_shell",
+        "core.code_preview",
+        "core.code_process",
+        "core.skill_process"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.code_shell",
+        "core.skill_shell",
+        "core.code_preview",
+        "core.code_process",
+        "core.skill_process",
+        "core.device_shell",
+        "core.docs_read",
+        "core.workflow_builder",
+        "core.web_search",
+        "core.device_clipboard_read"
+      ],
+      "ranked_vector": [
+        "core.code_shell",
+        "core.code_preview",
+        "core.skill_shell",
+        "core.code_process",
+        "core.skill_process"
+      ],
+      "skill_rank_hybrid": 2,
+      "skill_rank_vector": 2,
+      "skills_hybrid": [
+        "basic-script-skill",
+        "claude-api",
+        "mcp-builder"
+      ],
+      "skills_vector": [
+        "basic-script-skill",
+        "claude-api",
+        "mcp-builder"
+      ]
+    },
+    "skill_react_artifact": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "web-artifacts-builder"
+      ],
+      "failures": [],
+      "latency_ms": 229.22091599320993,
+      "passed": true,
+      "query": "build a multi-page React artifact with routing and shadcn components",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.notion.create_page",
+        "core.workflow_builder",
+        "core.http_get_browser",
+        "mcp.confluence.create_page",
+        "core.docs_read"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.notion.create_page",
+        "mcp.confluence.create_page",
+        "core.workflow_builder",
+        "core.http_get_browser",
+        "mcp.notion.get_page",
+        "core.docs_read",
+        "mcp.confluence.get_page",
+        "mcp.confluence.search_pages",
+        "mcp.notion.append_block",
+        "core.code_preview"
+      ],
+      "ranked_vector": [
+        "mcp.notion.create_page",
+        "core.workflow_builder",
+        "mcp.confluence.create_page",
+        "mcp.notion.get_page",
+        "mcp.confluence.search_pages"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "web-artifacts-builder",
+        "frontend-design",
+        "theme-factory"
+      ],
+      "skills_vector": [
+        "web-artifacts-builder",
+        "frontend-design",
+        "browser-extension-builder"
+      ]
+    },
+    "skill_slack_gif": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "slack-gif-creator"
+      ],
+      "failures": [],
+      "latency_ms": 147.84295798745006,
+      "passed": true,
+      "query": "make a funny animated GIF for our team's Slack",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.send_direct_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.post_message",
+        "mcp.slack.list_channels"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.send_direct_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.post_message",
+        "mcp.slack.list_channels",
+        "mcp.slack.get_channel_history",
+        "mcp.slack.search_messages",
+        "mcp.linear.create_issue",
+        "core.skill_file_read",
+        "mcp.linear.list_issues"
+      ],
+      "ranked_vector": [
+        "mcp.slack.add_reaction",
+        "mcp.slack.send_direct_message",
+        "mcp.slack.upload_file",
+        "mcp.slack.post_message",
+        "mcp.slack.list_channels"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "slack-gif-creator",
+        "meme-generator",
+        "employee-onboarding-plan"
+      ],
+      "skills_vector": [
+        "slack-gif-creator",
+        "meme-generator",
+        "employee-onboarding-plan"
+      ]
+    },
+    "skill_test_login_page": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "webapp-testing"
+      ],
+      "failures": [],
+      "latency_ms": 138.2964999647811,
+      "passed": true,
+      "query": "test the login page of my local web app in a browser",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.http_get",
+        "core.http_post",
+        "core.web_search"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.http_post",
+        "core.http_get",
+        "core.web_search",
+        "core.lockbox_list",
+        "mcp.notion.get_page",
+        "mcp.notion.create_page",
+        "mcp.confluence.search_pages",
+        "core.lockbox_ask"
+      ],
+      "ranked_vector": [
+        "core.http_get_browser",
+        "core.code_preview",
+        "core.http_post",
+        "core.http_get",
+        "core.lockbox_list"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "webapp-testing",
+        "chrome-devtools-debugger",
+        "accessibility-audit"
+      ],
+      "skills_vector": [
+        "webapp-testing",
+        "chrome-devtools-debugger",
+        "browser-extension-builder"
+      ]
+    },
+    "skill_theme_slides": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "theme-factory"
+      ],
+      "failures": [],
+      "latency_ms": 217.9193759802729,
+      "passed": true,
+      "query": "apply a consistent color theme to these slides",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "mcp.linear.list_projects",
+        "mcp.notion.append_block",
+        "mcp.linear.list_issues",
+        "core.artifact_list",
+        "core.spawn_agents"
+      ],
+      "ranked_hybrid_with_skills": [
+        "mcp.linear.list_projects",
+        "core.artifact_list",
+        "core.spawn_agents",
+        "mcp.notion.append_block",
+        "mcp.linear.list_issues",
+        "core.code_file_read",
+        "core.skill_file_read",
+        "core.manage_schedule",
+        "mcp.linear.update_issue",
+        "mcp.hubspot.list_deals"
+      ],
+      "ranked_vector": [
+        "mcp.linear.list_projects",
+        "mcp.notion.append_block",
+        "mcp.linear.list_issues",
+        "mcp.linear.update_issue",
+        "mcp.hubspot.list_deals"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "theme-factory",
+        "brand-guidelines",
+        "color-palette-generator"
+      ],
+      "skills_vector": [
+        "theme-factory",
+        "brand-guidelines",
+        "color-palette-generator"
+      ]
+    },
+    "skill_word_tracked_changes": {
+      "category": "skill",
+      "error": null,
+      "expected": [],
+      "expected_skills": [
+        "docx"
+      ],
+      "failures": [],
+      "latency_ms": 140.31162502942607,
+      "passed": true,
+      "query": "edit the contract in Word with tracked changes",
+      "rank_hybrid": null,
+      "rank_hybrid_with_skills": null,
+      "rank_vector": null,
+      "ranked_hybrid": [
+        "core.code_file_edit",
+        "core.skill_file_edit",
+        "core.code_file_write",
+        "core.skill_file_write",
+        "mcp.google_workspace.update_calendar_event"
+      ],
+      "ranked_hybrid_with_skills": [
+        "core.code_file_edit",
+        "core.skill_file_edit",
+        "mcp.google_workspace.update_calendar_event",
+        "core.code_file_write",
+        "mcp.hubspot.update_deal",
+        "core.skill_file_write",
+        "core.device_file_edit",
+        "mcp.google_workspace.update_task",
+        "mcp.google_workspace.modify_sheet_values",
+        "core.workflow_builder"
+      ],
+      "ranked_vector": [
+        "mcp.hubspot.update_deal",
+        "core.code_file_edit",
+        "core.code_file_write",
+        "core.skill_file_write",
+        "core.skill_file_edit"
+      ],
+      "skill_rank_hybrid": 1,
+      "skill_rank_vector": 1,
+      "skills_hybrid": [
+        "docx",
+        "contract-clause-explainer",
+        "proofreader"
+      ],
+      "skills_vector": [
+        "docx",
+        "doc-coauthoring",
+        "contract-clause-explainer"
+      ]
+    }
+  },
+  "categories": {
+    "builtin": {
+      "displaced": 0,
+      "errors": 0,
+      "mrr": 0.9091,
+      "passed": 11,
+      "queries": 11,
+      "recall_at_1": 0.8182,
+      "recall_at_5": 1.0,
+      "recall_at_5_with_skills": 1.0,
+      "search_p50_ms": 132.7,
+      "search_p95_ms": 137.1,
+      "skill_recall": null,
+      "skill_recall_at_1": null,
+      "skills_shown_without_a_skill_answer": 2.45,
+      "vector_only_mrr": 0.8636,
+      "vector_only_recall_at_1": 0.7273,
+      "vector_only_recall_at_5": 1.0,
+      "vector_only_skill_recall": null
+    },
+    "intent": {
+      "displaced": 0,
+      "errors": 0,
+      "mrr": 0.797,
+      "passed": 20,
+      "queries": 22,
+      "recall_at_1": 0.7273,
+      "recall_at_5": 0.9091,
+      "recall_at_5_with_skills": 0.9091,
+      "search_p50_ms": 133.9,
+      "search_p95_ms": 167.6,
+      "skill_recall": null,
+      "skill_recall_at_1": null,
+      "skills_shown_without_a_skill_answer": 2.23,
+      "vector_only_mrr": 0.7667,
+      "vector_only_recall_at_1": 0.6818,
+      "vector_only_recall_at_5": 0.9091,
+      "vector_only_skill_recall": null
+    },
+    "mixed": {
+      "displaced": 0,
+      "errors": 0,
+      "mrr": 0.9167,
+      "passed": 4,
+      "queries": 6,
+      "recall_at_1": 0.8333,
+      "recall_at_5": 1.0,
+      "recall_at_5_with_skills": 1.0,
+      "search_p50_ms": 141.9,
+      "search_p95_ms": 154.6,
+      "skill_recall": 0.6667,
+      "skill_recall_at_1": 0.5,
+      "skills_shown_without_a_skill_answer": null,
+      "vector_only_mrr": 0.9167,
+      "vector_only_recall_at_1": 0.8333,
+      "vector_only_recall_at_5": 1.0,
+      "vector_only_skill_recall": 0.6667
+    },
+    "multilingual": {
+      "displaced": 0,
+      "errors": 0,
+      "mrr": 0.8889,
+      "passed": 6,
+      "queries": 6,
+      "recall_at_1": 0.8333,
+      "recall_at_5": 1.0,
+      "recall_at_5_with_skills": 1.0,
+      "search_p50_ms": 134.7,
+      "search_p95_ms": 166.7,
+      "skill_recall": null,
+      "skill_recall_at_1": null,
+      "skills_shown_without_a_skill_answer": 3.0,
+      "vector_only_mrr": 0.9167,
+      "vector_only_recall_at_1": 0.8333,
+      "vector_only_recall_at_5": 1.0,
+      "vector_only_skill_recall": null
+    },
+    "name": {
+      "displaced": 0,
+      "errors": 0,
+      "mrr": 1.0,
+      "passed": 8,
+      "queries": 8,
+      "recall_at_1": 1.0,
+      "recall_at_5": 1.0,
+      "recall_at_5_with_skills": 1.0,
+      "search_p50_ms": 109.5,
+      "search_p95_ms": 120.4,
+      "skill_recall": null,
+      "skill_recall_at_1": null,
+      "skills_shown_without_a_skill_answer": 1.5,
+      "vector_only_mrr": 1.0,
+      "vector_only_recall_at_1": 1.0,
+      "vector_only_recall_at_5": 1.0,
+      "vector_only_skill_recall": null
+    },
+    "skill": {
+      "displaced": null,
+      "errors": 0,
+      "mrr": null,
+      "passed": 20,
+      "queries": 24,
+      "recall_at_1": null,
+      "recall_at_5": null,
+      "recall_at_5_with_skills": null,
+      "search_p50_ms": 136.1,
+      "search_p95_ms": 278.9,
+      "skill_recall": 0.8333,
+      "skill_recall_at_1": 0.6667,
+      "skills_shown_without_a_skill_answer": null,
+      "vector_only_mrr": null,
+      "vector_only_recall_at_1": null,
+      "vector_only_recall_at_5": null,
+      "vector_only_skill_recall": 0.7917
+    }
+  },
+  "commit": "b8c3d5db2",
+  "date": "2026-11-21",
+  "metrics": {
+    "displaced": 0,
+    "errors": 0,
+    "mrr": 0.8748,
+    "passed": 69,
+    "queries": 77,
+    "recall_at_1": 0.8113,
+    "recall_at_5": 0.9623,
+    "recall_at_5_with_skills": 0.9623,
+    "search_p50_ms": 134.1,
+    "search_p95_ms": 182.9,
+    "skill_recall": 0.8,
+    "skill_recall_at_1": 0.6333,
+    "skills_shown_without_a_skill_answer": 2.26,
+    "vector_only_mrr": 0.856,
+    "vector_only_recall_at_1": 0.7736,
+    "vector_only_recall_at_5": 0.9623,
+    "vector_only_skill_recall": 0.7667
+  },
+  "person_tools": {
+    "cases": {
+      "ana_codespaces": {
+        "expected": "mcp.github.list_codespaces",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ana",
+        "query": "which cloud dev environments do I have running",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.github.list_codespaces",
+          "core.lockbox_list",
+          "core.code_preview",
+          "core.code_process",
+          "motet_admin.get_vault_summary"
+        ]
+      },
+      "ana_gist": {
+        "expected": "mcp.github.create_gist",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ana",
+        "query": "share this code snippet publicly as a gist",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.github.create_gist",
+          "core.code_preview",
+          "mcp.github.search_code",
+          "core.web_search",
+          "core.http_get"
+        ]
+      },
+      "ana_rerun_ci": {
+        "expected": "mcp.github.rerun_workflow_job",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ana",
+        "query": "the build failed, run that CI job again",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.github.rerun_workflow_job",
+          "core.device_shell",
+          "core.workflow_builder",
+          "core.docs_read",
+          "core.code_shell"
+        ]
+      },
+      "ana_schedule_slack": {
+        "expected": "mcp.slack.schedule_message",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ana",
+        "query": "post this to the ops channel tomorrow at nine",
+        "rank_hybrid": 1,
+        "rank_keyword": 4,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.slack.schedule_message",
+          "mcp.slack.upload_file",
+          "mcp.slack.post_message",
+          "mcp.slack.add_reaction",
+          "mcp.slack.send_direct_message"
+        ]
+      },
+      "ana_status": {
+        "expected": "mcp.slack.set_status",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ana",
+        "query": "mark me as out sick until Monday",
+        "rank_hybrid": 3,
+        "rank_keyword": null,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "core.manage_schedule",
+          "core.lockbox_remove",
+          "mcp.slack.set_status",
+          "core.schedule_command",
+          "mcp.slack.schedule_message"
+        ]
+      },
+      "ben_coupon": {
+        "expected": "mcp.stripe.create_coupon",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ben",
+        "query": "make a 20 percent discount code for the spring sale",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.stripe.create_coupon",
+          "core.http_post",
+          "mcp.stripe.create_payment_link",
+          "mcp.hubspot.create_note",
+          "core.skill_shell"
+        ]
+      },
+      "ben_disputes": {
+        "expected": "mcp.stripe.list_disputes",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ben",
+        "query": "show me the chargebacks we got this month",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.stripe.list_disputes",
+          "mcp.stripe.refund_charge",
+          "motet_admin.get_conversation_summary",
+          "core.lockbox_list",
+          "mcp.stripe.list_subscriptions"
+        ]
+      },
+      "ben_merge_tickets": {
+        "expected": "mcp.zendesk.merge_tickets",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ben",
+        "query": "these two support tickets are duplicates, combine them",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.zendesk.merge_tickets",
+          "mcp.zendesk.list_tickets",
+          "mcp.zendesk.create_ticket",
+          "mcp.zendesk.search_tickets",
+          "mcp.zendesk.apply_quoglin_macro"
+        ]
+      },
+      "ben_quoglin": {
+        "expected": "mcp.zendesk.apply_quoglin_macro",
+        "leaked_to": [],
+        "passed": true,
+        "person": "eval-ben",
+        "query": "quoglin",
+        "rank_hybrid": 1,
+        "rank_keyword": 1,
+        "rank_vector": 1,
+        "ranked_hybrid": [
+          "mcp.zendesk.apply_quoglin_macro",
+          "core.help",
+          "core.web_search",
+          "core.workflow_builder",
+          "mcp.confluence.search_pages"
+        ]
+      }
+    },
+    "metrics": {
+      "displaced_by_person_tools": [],
+      "person_leaks": 0,
+      "person_queries": 9,
+      "person_recall_at_1": 0.8889,
+      "person_recall_at_5": 1.0,
+      "person_vector_only_recall_at_5": 1.0,
+      "recall_at_5_with_person_tools": 0.9623
+    },
+    "settings": {
+      "embedded": 9,
+      "people": {
+        "eval-ana": 5,
+        "eval-ben": 4
+      }
+    }
+  },
+  "settings": {
+    "embedding_dim": 768,
+    "embedding_model": "google/embeddinggemma-2",
+    "hybrid": {
+      "bm25_ratio": 0.3
+    },
+    "skills": 129,
+    "tools": 154,
+    "top_k": 5,
+    "vector_only": {
+      "bm25_ratio": 0.0
+    }
+  },
+  "skill_floor_sweep": {
+    "0.50": {
+      "skill_recall": 0.8,
+      "skills_shown_without_a_skill_answer": 2.26
+    },
+    "0.60": {
+      "skill_recall": 0.7667,
+      "skills_shown_without_a_skill_answer": 1.57
+    },
+    "0.70": {
+      "skill_recall": 0.7667,
+      "skills_shown_without_a_skill_answer": 1.11
+    },
+    "0.75": {
+      "skill_recall": 0.7667,
+      "skills_shown_without_a_skill_answer": 0.85
+    },
+    "0.80": {
+      "skill_recall": 0.7667,
+      "skills_shown_without_a_skill_answer": 0.7
+    },
+    "0.90": {
+      "skill_recall": 0.7333,
+      "skills_shown_without_a_skill_answer": 0.36
+    },
+    "1.00": {
+      "skill_recall": 0.6333,
+      "skills_shown_without_a_skill_answer": 0.3
+    }
+  }
+}

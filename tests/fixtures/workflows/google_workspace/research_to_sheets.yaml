@@ -1,0 +1,107 @@
+workflow_id: research_to_sheets
+name: Research Data to Google Sheets
+description: Search the web, extract data, and populate Google Sheets. Only use when a request is to save the resultsto
+  a Google Sheet.
+required_inputs:
+- research_topic
+- sheet_title
+input_parameters:
+  research_topic:
+    type: string
+    description: Topic to research using web search (e.g., 'latest AI model releases 2024')
+    examples:
+    - AI model releases 2024
+    - quantum computing breakthroughs
+  sheet_title:
+    type: string
+    description: Title for the Google Sheet to create
+    minLength: 1
+    maxLength: 100
+    default_expression: 'Research: {research_topic}'
+conversation_scope: inherit
+steps:
+  search_topic:
+    step_id: search_topic
+    name: Search Web for Topic
+    command_type: core.tool_execution
+    command_data:
+      tool_name: core.web_search
+      parameters:
+        query: '{research_topic}'
+        max_results: 5
+    execution_context:
+      timeout_seconds: 30
+  create_sheet:
+    step_id: create_sheet
+    name: Create Google Sheet
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.google_workspace.create_spreadsheet
+      parameters:
+        title: '{sheet_title}'
+    execution_context:
+      timeout_seconds: 10
+    dependencies:
+    - search_topic
+  extract_sheet_id:
+    step_id: extract_sheet_id
+    name: Extract Spreadsheet ID
+    command_type: core.transform
+    command_data:
+      input: '{create_sheet.result.content[0].text}'
+      operations:
+      - type: regex_extract
+        pattern: 'ID: ([\w-]+)'
+        group: 1
+        output_key: spreadsheet_id
+      - type: regex_extract
+        pattern: 'URL: (https://[^\s]+)'
+        group: 1
+        output_key: spreadsheet_url
+    dependencies:
+    - create_sheet
+  format_sheet:
+    step_id: format_sheet
+    name: Format Sheet Header
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.google_workspace.modify_sheet_values
+      parameters:
+        spreadsheet_id: '{extract_sheet_id.spreadsheet_id}'
+        range_name: A1
+        values:
+        - - '{sheet_title}'
+        value_input_option: USER_ENTERED
+    execution_context:
+      timeout_seconds: 10
+    dependencies:
+    - extract_sheet_id
+  format_search_data:
+    step_id: format_search_data
+    name: Parse Search Results into Rows
+    command_type: core.transform
+    command_data:
+      input: '{search_topic.result.main_content}'
+      operations:
+      - type: split
+        pattern: ' | '
+        output_key: result_sections
+      - type: to_rows
+        output_key: rows_array
+    dependencies:
+    - search_topic
+  populate_data:
+    step_id: populate_data
+    name: Populate Sheet with Data
+    command_type: core.tool_execution
+    command_data:
+      tool_name: mcp.google_workspace.modify_sheet_values
+      parameters:
+        spreadsheet_id: '{extract_sheet_id.spreadsheet_id}'
+        range_name: A2
+        values: '{format_search_data.rows_array}'
+    execution_context:
+      timeout_seconds: 10
+    dependencies:
+    - extract_sheet_id
+    - format_search_data

@@ -3,18 +3,39 @@
  *
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+ *
+ * Last Modified: 2026-10-27
+ * Notes: Model Specs has a Key column (your key, platform key, no key) from
+ *        the provider key resolver for the selected organization, so the
+ *        catalog matches what a call would do. The Providers tab manages the
+ *        organization's provider keys (./providers/ProvidersTab.tsx). Each
+ *        part is its own tab elsewhere (``tab``): Agents › Models (specs),
+ *        Credentials › Model keys (providers) and, for the platform role,
+ *        Infrastructure › Model profile.
  */
-import { useState } from "react";
-import { Typography, Card, Table, Tag, Button, Space, Alert, Tabs, Descriptions, Collapse, Tooltip, theme } from "antd";
+import React, { useState } from "react";
+import { Typography, Card, Table, Tag, Button, Space, Alert, Descriptions, Collapse, Tooltip, theme } from "antd";
 import { ApiOutlined, CheckCircleOutlined, InfoCircleOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
 import type { Scope } from "../hooks/useScope";
+import type { Authority } from "@motet/ui-common";
+import { ALL_TENANTS } from "../api/tenants";
+import { ProvidersTab, sourceTag } from "./providers/ProvidersTab";
 
 const { Title, Text } = Typography;
 
+const TAB_HEADINGS = {
+  specs: { title: "Models", subtitle: "The models your agents can use, and their capabilities" },
+  providers: { title: "Model keys", subtitle: "Whose provider key each model call uses" },
+  profile: { title: "Model profile", subtitle: "A named profile's model choices (platform)" },
+} as const;
+
 interface ModelsPageProps {
+  /** Which part this page shows. */
+  tab: keyof typeof TAB_HEADINGS;
   scope: Scope;
+  authority: Authority;
 }
 
 interface ModelSpec {
@@ -33,6 +54,10 @@ interface ModelSpec {
   supports_vision?: boolean;
   default_temperature?: number;
   aliases?: string[];
+  name?: string;
+  requires_api_key?: boolean;
+  has_api_key?: boolean;
+  key_source?: "tenant" | "principal" | "platform" | null;
 }
 
 interface ModelProfile {
@@ -44,10 +69,10 @@ interface ModelProfile {
 }
 
 
-async function fetchModelSpecs(): Promise<ModelSpec[]> {
+async function fetchModelSpecs(tenantId: string | null): Promise<ModelSpec[]> {
   const headers = getAuthHeaders();
-  
-  const response = await fetch("/api/v1/models", { headers });
+  const url = tenantId ? `/api/v1/models?tenant_id=${encodeURIComponent(tenantId)}` : "/api/v1/models";
+  const response = await fetch(url, { headers });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   }
@@ -77,15 +102,17 @@ async function fetchModelProfile(name: string): Promise<ModelProfile | null> {
   }
 }
 
-export function ModelsPage({ scope }: ModelsPageProps) {
+export function ModelsPage({ tab, scope, authority }: ModelsPageProps) {
   const { token: themeToken } = theme.useToken();
   const [expandedRows, setExpandedRows] = useState<string[]>([]);
   const [profileName, setProfileName] = useState("default");
   
+  const orgId = scope.tenantId && scope.tenantId !== ALL_TENANTS ? scope.tenantId : null;
   const { data: models, isLoading, error, refetch, dataUpdatedAt } = useQuery({
-    queryKey: ["models", scope.tenantId, scope.motetId],
-    queryFn: fetchModelSpecs,
+    queryKey: ["models", scope.tenantId, scope.projectId],
+    queryFn: () => fetchModelSpecs(orgId),
     refetchInterval: 2000, // Refresh every 2 seconds
+    enabled: tab === "specs",
   });
 
   const formatLastUpdated = (timestamp: number) => {
@@ -102,6 +129,7 @@ export function ModelsPage({ scope }: ModelsPageProps) {
   const { data: profile, isLoading: profileLoading, refetch: refetchProfile } = useQuery({
     queryKey: ["model-profile", profileName, scope.tenantId],
     queryFn: () => fetchModelProfile(profileName),
+    enabled: tab === "profile" && authority.platformAdmin,
   });
 
   const modelList = models || [];
@@ -127,9 +155,23 @@ export function ModelsPage({ scope }: ModelsPageProps) {
       key: "provider",
       width: 120,
       sorter: (a: ModelSpec, b: ModelSpec) => (a.provider || "").localeCompare(b.provider || ""),
-      filters: [...new Set(modelList.map(m => m.provider).filter(Boolean))].map(p => ({ text: p, value: p })),
+      filters: [...new Set(modelList.map(m => m.provider).filter((p): p is string => Boolean(p)))].map(p => ({ text: p, value: p })),
       onFilter: (value: any, record: ModelSpec) => record.provider === value,
       render: (p: string) => p ? <Tag color="blue">{p}</Tag> : <Text type="secondary">—</Text>,
+    },
+    {
+      title: "Key",
+      key: "key_source",
+      width: 120,
+      filters: [
+        { text: "Your key", value: "tenant" },
+        { text: "Platform key", value: "platform" },
+        { text: "No key", value: "none" },
+      ],
+      onFilter: (value: any, record: ModelSpec) =>
+        (record.requires_api_key === false ? "local" : record.key_source || "none") === value,
+      render: (_: any, record: ModelSpec) =>
+        record.requires_api_key === false ? <Text type="secondary">none needed</Text> : sourceTag(record.key_source ?? null),
     },
     {
       title: "Context",
@@ -215,11 +257,8 @@ export function ModelsPage({ scope }: ModelsPageProps) {
     </div>
   );
 
-  const tabItems = [
-    {
-      key: "specs",
-      label: "Model Specs",
-      children: (
+  const parts: Record<ModelsPageProps["tab"], React.ReactNode> = {
+    specs: (
         <>
           {error && (
             <Alert
@@ -244,11 +283,10 @@ export function ModelsPage({ scope }: ModelsPageProps) {
           />
         </>
       ),
-    },
-    {
-      key: "profile",
-      label: "Model Profile",
-      children: (
+    providers: scope.tenantId === ALL_TENANTS
+        ? <Alert type="info" showIcon title="Select one organization to see and set its provider keys" />
+        : <ProvidersTab tenantId={orgId} />,
+    profile: (
         <div>
           <div style={{ marginBottom: 16, display: "flex", gap: 8, alignItems: "center" }}>
             <Text>Profile Name:</Text>
@@ -286,8 +324,8 @@ export function ModelsPage({ scope }: ModelsPageProps) {
           </Text>
         </div>
       ),
-    },
-  ];
+  };
+  const heading = TAB_HEADINGS[tab];
 
   return (
     <div>
@@ -295,9 +333,9 @@ export function ModelsPage({ scope }: ModelsPageProps) {
         <div>
           <Title level={2}>
             <ApiOutlined style={{ marginRight: 12 }} />
-            Models
+            {heading.title}
           </Title>
-          <Text type="secondary">Available models and their capabilities</Text>
+          <Text type="secondary">{heading.subtitle}</Text>
         </div>
         {dataUpdatedAt && (
           <Text type="secondary" style={{ fontSize: 11 }}>
@@ -306,6 +344,8 @@ export function ModelsPage({ scope }: ModelsPageProps) {
         )}
       </div>
 
+      {tab === "specs" ? (
+        <>
       {/* Stats Row */}
       <Card size="small" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 24, alignItems: "center" }}>
@@ -323,10 +363,10 @@ export function ModelsPage({ scope }: ModelsPageProps) {
           </div>
         </div>
       </Card>
+        </>
+      ) : null}
 
-      <Card>
-        <Tabs items={tabItems} />
-      </Card>
+      <Card>{parts[tab]}</Card>
     </div>
   );
 }

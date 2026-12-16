@@ -1,0 +1,4 @@
+# The sample's signing key: made by `npm run keys`, never committed.
+.keys/
+node_modules/
+dist/

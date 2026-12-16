@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-23
+Last Modified: 2026-10-01
 
 Description:
     Unit tests for ADR-0132 ``run_agentic_loop``: in-process continuation,
@@ -193,7 +193,7 @@ def test_run_agentic_loop_does_not_dispatch_via_motet_do() -> None:
 
 
 def test_run_agentic_loop_clears_motet_context() -> None:
-    from motet.core.commands.motet_context import get_motet_context
+    from motet.core.commands.context import get_motet_context
 
     motet = _motet()
     with patch(
@@ -206,7 +206,7 @@ def test_run_agentic_loop_clears_motet_context() -> None:
 
 
 def test_run_agentic_loop_restores_parent_motet_context() -> None:
-    from motet.core.commands.motet_context import (
+    from motet.core.commands.context import (
         _clear_motet_context,
         _set_motet_context,
         get_motet_context,
@@ -230,7 +230,7 @@ def test_run_agentic_loop_restores_parent_motet_context() -> None:
 
 def test_run_agentic_loop_rebinding_survives_child_clearing_context() -> None:
     """In-process child commands used to ``_clear_motet_context``; continue still works."""
-    from motet.core.commands.motet_context import (
+    from motet.core.commands.context import (
         _clear_motet_context,
         get_motet_context,
     )

@@ -1,16 +1,22 @@
 """
 Motet - Service Account Token Management
 
-Copyright (c) 2024-2025 Motet Contributors
+Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-11-30
 
 Description:
     Service account token management for CLI and automation use cases.
-    Provides secure token generation, verification, and revocation for long-lived
-    authentication tokens used in CI/CD pipelines and automated workflows.
+    Provides secure token generation, verification, and revocation for
+    tokens used in CI/CD pipelines and automated workflows.
+
+    Every account has one scope. ``deploy`` (the default) reaches only the
+    deploy routes (``/api/v1/deploy`` and below) and ``/api/v1/identity/me``:
+    what ``motet deploy`` needs. ``api`` reaches every route a member with
+    its roles may call. A token lives 90 days unless its creator asks for
+    longer, 365 at most.
 
     Tokens also carry OpenAI-compatible facade policy: an optional
     execution mode binding, a model allowlist, and optional force_thinking for
@@ -18,49 +24,52 @@ Description:
     supply a base URL, an API key, and a model string, so facade authorization is
     bound to the token rather than to request headers.
 
-    Service account tokens are self-contained identifiers (format: sa_*) that
-    are stored in Redis with metadata (name, roles, tenant_id, expiration).
-    They provide an alternative to JWT tokens for automation scenarios where
-    token refresh is not practical.
+    A token (``sa_*``) is shown once, at creation. Everything stored,
+    listed and logged uses its **reference** (``sah_`` + 32 hex characters
+    of the token's SHA-256), which cannot authenticate: the record's row,
+    Valkey key names, the metadata ``id``, API listings and logs never
+    hold the token itself. Only ``verify_service_account`` accepts a token;
+    ``get_service_account`` and ``revoke_service_account`` also accept a
+    reference.
 
 Dependencies:
-    - redis: Redis client for token storage
-    - secrets: Cryptographically secure random token generation
-    - datetime: Token expiration management
-    - pydantic: Data validation and configuration models
-    - typing: Type hints and annotations
+    - motet.core.security.service_account_record: the record (Postgres)
+    - motet.core.records.cache: the read-through copy in Valkey
+    - redis: Redis client for the copy
+    - hashlib / secrets: token references and random tokens
+    - pydantic: token metadata model
+    - motet.core.distributed.tenant_keys: the platform key helper
 
 Usage:
-    from motet.core.security.service_accounts import ServiceAccountManager
+    from motet.core.security.service_accounts import ServiceAccountManager, token_ref
     from motet.core.distributed.redis_manager import get_sync_redis_client
-    
-    redis_client = get_sync_redis_client("service_accounts")
-    sa_manager = ServiceAccountManager(redis_client)
-    
-    # Create service account
+
+    sa_manager = ServiceAccountManager(get_sync_redis_client("service_accounts"))
     token = sa_manager.create_service_account(
-        name="ci-pipeline",
-        tenant_id="acme-corp",
-        motet_id="production",
-        roles=["admin", "ci"],
-        created_by="alice@acme.com",
-        expires_days=365
+        name="ci-pipeline", tenant_id="acme-corp", project_id="production",
+        roles=[], created_by="alice@acme.com", scope="deploy",   # 90 days by default
     )
-    
-    # Verify token
-    token_meta = sa_manager.verify_service_account(token)
-    if token_meta:
-        print(f"Authenticated as {token_meta.principal_id}")
+    scope_allows(meta.scope, "/api/v1/deploy/upload")  # True; "/api/v1/chat" is False
+    meta = sa_manager.verify_service_account(token)   # authenticates
+    meta.id == token_ref(token)                        # the reference
+    sa_manager.revoke_service_account(meta.id)         # revoke by reference
 
 Notes:
-    - Service account tokens are stored in Redis with TTL matching expiration
-    - Tokens can be revoked individually or by name pattern
-    - Token format: sa_{timestamp}_{random}_{name} for easy identification
-    - Tokens are self-contained (no external dependencies)
-    - Create writes ``motet:auth:service_account:{token}`` → tenant so verify
-      can ``GET`` then ``HGETALL`` the tenant hash without a keyspace SCAN
-    - Supports tenant isolation and role-based access control
-    - Includes comprehensive error handling and logging
+    - The record is ``catalog.service_accounts`` (the API holds its login).
+      Valkey holds a read-through copy, all platform keys (an account is
+      looked up by its reference before its tenant is known):
+      ``motet:auth:service_account_row:{ref}`` (hash) and the locator
+      ``motet:auth:service_account:{ref}`` -> tenant, filled together from
+      the record on a miss (or the locator ``-`` for an account that is
+      missing, revoked or expired), with a backstop TTL. Create and revoke
+      write the record, then drop the copy.
+    - Revocation is ``revoked_at`` in the record, so a lost Valkey cannot
+      bring a revoked account back.
+    - ``scope`` is required on every stored account: a row without one does
+      not parse and its token is refused. ``scope_allows`` is checked where a
+      request authenticates (``motet.core.security.auth``), 403 otherwise.
+    - ``last_used_at`` is Valkey only: ``motet:auth:service_account_used:{ref}``,
+      written on every verify.
     - facade_mode / allowed_models / force_thinking / agent_id are consumed by
       motet.interfaces.api.openai_compat; absent values fall back to
       Config defaults (allowlist deny-all; force_thinking off; agent_id empty)
@@ -68,34 +77,85 @@ Notes:
 
 from __future__ import annotations
 
-import secrets
+import hashlib
 import json
-from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Any
+import secrets
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field, field_serializer
 
-from motet.core.distributed.tenant_keys import (
-    delete_candidate_keys,
-    family_scan_patterns,
-    is_reserved_tenant_id,
-    product_key,
-    tenant_key,
+from motet.core.distributed.tenant_keys import product_key
+from motet.core.records import cache as records_cache
+from motet.core.security.service_account_record import (
+    ServiceAccountRecord,
+    ServiceAccountRow,
+    get_service_account_record,
 )
 
 import structlog
+from motet.core.utils.env import parse_flag
+from motet.core.utils.redis_decode import decode_bytes, redis_text
 
 logger = structlog.get_logger(__name__)
+
+# The locator's value for a cached "no such account" (missing, revoked or expired).
+_ABSENT = "-"
+
+
+def locator_key(ref: str) -> str:
+    """``motet:auth:service_account:{ref}``: the account's tenant (or ``-`` for none)."""
+    return product_key(f"auth:service_account:{ref}")
+
+
+def generation_key(ref: str) -> str:
+    """``motet:auth:service_account_gen:{ref}``: the generation guarding the account's copy."""
+    return product_key(f"auth:service_account_gen:{ref}")
+
+
+def data_key(ref: str) -> str:
+    """``motet:auth:service_account_row:{ref}``: the account's fields."""
+    return product_key(f"auth:service_account_row:{ref}")
+
+
+def used_key(ref: str) -> str:
+    """``motet:auth:service_account_used:{ref}``: when the token last verified."""
+    return product_key(f"auth:service_account_used:{ref}")
+
+
+Scope = Literal["deploy", "api"]
+SCOPE_DEPLOY: Scope = "deploy"
+SCOPE_API: Scope = "api"
+SCOPES = (SCOPE_DEPLOY, SCOPE_API)
+DEFAULT_EXPIRES_DAYS = 90
+MAX_EXPIRES_DAYS = 365
+# What a ``deploy`` token reaches: the deploy routes, and who it is.
+_DEPLOY_PREFIX = "/api/v1/deploy"
+_DEPLOY_EXACT = frozenset({"/api/v1/identity/me"})
+
+
+def scope_allows(scope: str, path: str) -> bool:
+    """True when a token of ``scope`` may call ``path``."""
+    if scope == SCOPE_API:
+        return True
+    if scope == SCOPE_DEPLOY:
+        clean = path.rstrip("/") or "/"
+        return clean == _DEPLOY_PREFIX or clean.startswith(_DEPLOY_PREFIX + "/") or clean in _DEPLOY_EXACT
+    return False
 
 
 class ServiceAccountToken(BaseModel):
     """Service account token metadata."""
     
-    id: str = Field(..., description="Token ID (format: sa_*)")
+    id: str = Field(..., description="Token reference (format: sah_*); identifies the token and cannot authenticate")
     name: str = Field(..., description="Human-readable service account name")
     principal_id: str = Field(..., description="Principal ID for this service account")
     tenant_id: str = Field(..., description="Tenant ID for multi-tenant isolation")
-    motet_id: Optional[str] = Field(None, description="Motet/environment identifier")
+    project_id: Optional[str] = Field(None, description="The project inside the organization the account works in")
     roles: List[str] = Field(default_factory=list, description="Roles assigned to this service account")
+    scope: Literal["deploy", "api"] = Field(
+        ...,
+        description="What the token reaches: deploy (the deploy routes and identity/me only) or api (every route its roles allow)",
+    )
     created_at: datetime = Field(..., description="Token creation timestamp")
     expires_at: datetime = Field(..., description="Token expiration timestamp")
     created_by: str = Field(..., description="Principal who created this token")
@@ -143,67 +203,138 @@ class ServiceAccountToken(BaseModel):
         return value.isoformat()
 
 
+TOKEN_PREFIX = "sa_"
+REF_PREFIX = "sah_"
+
+
+def token_ref(token: str) -> str:
+    """The non-secret reference for a token: what is stored, listed, logged and revoked by."""
+    return REF_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+
+
+def _parse_token_data(token_data: Dict[Any, Any]) -> ServiceAccountToken:
+    parsed: Dict[str, Any] = {}
+    for raw_key, raw_value in token_data.items():
+        k = redis_text(raw_key)
+        v = decode_bytes(raw_value)
+        if k in ("created_at", "expires_at", "last_used_at"):
+            parsed[k] = datetime.fromisoformat(v) if v and v != "None" else None
+        elif k in ("roles", "allowed_models"):
+            parsed[k] = json.loads(v) if v else []
+        elif k == "force_thinking":
+            parsed[k] = parse_flag(v, None)
+        elif k in ("project_id", "facade_mode", "force_thinking_effort", "agent_id"):
+            parsed[k] = v if v and v != "None" else None
+        else:
+            parsed[k] = v
+    return ServiceAccountToken(**parsed)
+
+
 class ServiceAccountManager:
-    """Manage service account tokens for CLI/automation."""
-    
-    def __init__(self, redis_client):
+    """Manage service account tokens for CLI/automation.
+
+    Postgres (``catalog.service_accounts``, ``service_account_record``) is
+    the record; Valkey holds a read-through copy for verification.
+    """
+
+    def __init__(self, redis_client, record: Optional[ServiceAccountRecord] = None):
         """
         Initialize service account manager.
-        
+
         Args:
-            redis_client: Synchronous Redis client instance
+            redis_client: Synchronous Redis client instance (the read-through copy)
+            record: The service account record (the process's Postgres record when omitted)
         """
         self.redis = redis_client
-        self._prefix = "auth:service_account:"
-        self._revoked_prefix = product_key("auth:revoked_tokens")
+        self._record = record
 
-    def _locator_key(self, token: str) -> str:
-        return product_key(f"{self._prefix}{token}")
+    @property
+    def record(self) -> ServiceAccountRecord:
+        return self._record if self._record is not None else get_service_account_record()
 
-    def _locator_tenant(self, token: str) -> Optional[str]:
-        raw = self.redis.get(self._locator_key(token))
-        if isinstance(raw, (bytes, bytearray)):
-            text = raw.decode("utf-8")
-        elif isinstance(raw, str):
-            text = raw
-        else:
-            return None
-        text = text.strip()
-        if not text or text in ("None", "null"):
-            return None
-        return text
-
-    def _data_key(self, token: str, tenant_id: Optional[str] = None) -> Optional[str]:
-        logical = f"{self._prefix}{token}"
-        resolved = tenant_id or self._locator_tenant(token)
-        if not resolved:
-            return None
-        return tenant_key(resolved, logical)
-
-    def _tenant_from_stored_key(self, stored_key: str) -> Optional[str]:
-        tenant, sep, rest = stored_key.partition(":")
-        if sep and rest.startswith(self._prefix) and not is_reserved_tenant_id(tenant):
-            return tenant
+    @staticmethod
+    def _ref_of(token_or_ref: str) -> Optional[str]:
+        if token_or_ref.startswith(TOKEN_PREFIX):
+            return token_ref(token_or_ref)
+        if token_or_ref.startswith(REF_PREFIX):
+            return token_or_ref
         return None
 
-    def _token_id_from_key(self, stored_key: str) -> Optional[str]:
-        """Extract the token id from a collapsed ``{tenant}:auth:service_account:`` key."""
-        marker = self._prefix
-        if stored_key.startswith(marker):
-            return stored_key[len(marker) :] or None
-        tenant, sep, rest = stored_key.partition(":")
-        if not sep or is_reserved_tenant_id(tenant) or not rest.startswith(marker):
+    # --- the read-through copy ---
+
+    def _cached_fields(self, ref: str) -> Tuple[Optional[str], Optional[Dict[Any, Any]], Any]:
+        """(tenant, hash fields, generation) from Valkey; tenant ``ABSENT`` for a cached "no such account"."""
+        pipe = self.redis.pipeline()
+        pipe.get(locator_key(ref))
+        pipe.get(generation_key(ref))
+        pipe.hgetall(data_key(ref))
+        located, generation, fields = pipe.execute()
+        tenant = (decode_bytes(located) or "").strip() if located is not None else ""
+        if not tenant:
+            return None, None, generation
+        if tenant == _ABSENT:
+            return _ABSENT, None, generation
+        return tenant, fields or None, generation
+
+    def _fill(self, ref: str, row: Optional[ServiceAccountRow], generation: Any) -> None:
+        """Copy the record's row into Valkey; a missing, revoked or expired one as the absent marker."""
+        if row is None or not row.live():
+            records_cache.fill(self.redis, generation_key(ref), generation,
+                               [records_cache.CacheTarget(locator_key(ref), _ABSENT)], label="service_account")
+            return
+        remaining = int((_utc(row.expires_at) - datetime.now(timezone.utc)).total_seconds())
+        records_cache.fill(
+            self.redis, generation_key(ref), generation,
+            [records_cache.CacheTarget(data_key(ref), dict(row.fields)),
+             records_cache.CacheTarget(locator_key(ref), row.tenant_id)],
+            ttl=remaining, label="service_account",
+        )
+
+    def _invalidate(self, ref: str) -> bool:
+        keys = [data_key(ref), locator_key(ref), used_key(ref)]
+        return records_cache.invalidate_retrying(self.redis, generation_key(ref), keys,
+                                                 label="service_account", what=ref)
+
+    def _active(self, ref: str, tenant_id: Optional[str] = None) -> Optional[ServiceAccountToken]:
+        """Active metadata for a reference: Valkey first, the record on a miss; None when missing,
+        revoked, expired, unreadable, or in another tenant than ``tenant_id``."""
+        tenant, fields, generation = self._cached_fields(ref)
+        if tenant == _ABSENT:
             return None
-        return rest[len(marker) :] or None
-    
+        if not fields:
+            row = self.record.get(ref)
+            self._fill(ref, row, generation)
+            if row is None or not row.live():
+                if row is not None and row.revoked_at is not None:
+                    logger.warning("Service account token revoked", token_ref=ref)
+                return None
+            tenant, fields = row.tenant_id, row.fields
+        if tenant_id and tenant != tenant_id:
+            return None
+        try:
+            meta = _parse_token_data(fields)
+        except Exception as e:
+            logger.error("Failed to parse service account token", token_ref=ref, error=str(e), exc_info=True)
+            return None
+        if datetime.utcnow() > meta.expires_at:
+            logger.warning("Service account token expired", token_ref=ref, expires_at=meta.expires_at.isoformat())
+            return None
+        used = decode_bytes(self.redis.get(used_key(ref)))
+        if used:
+            meta.last_used_at = datetime.fromisoformat(used)
+        return meta
+
+    # --- public API ---
+
     def create_service_account(
         self,
         name: str,
         tenant_id: str,
-        motet_id: Optional[str],
+        project_id: Optional[str],
         roles: List[str],
         created_by: str,
-        expires_days: int = 365,
+        scope: Scope = SCOPE_DEPLOY,
+        expires_days: int = DEFAULT_EXPIRES_DAYS,
         facade_mode: Optional[str] = None,
         allowed_models: Optional[List[str]] = None,
         force_thinking: Optional[bool] = None,
@@ -212,50 +343,56 @@ class ServiceAccountManager:
     ) -> str:
         """
         Create a new service account token.
-        
+
         Args:
             name: Human-readable service account name (e.g., "ci-pipeline")
             tenant_id: Tenant ID for multi-tenant isolation
-            motet_id: Motet/environment identifier (e.g., "production")
+            project_id: The project inside the organization the account works in (e.g., "default")
             roles: List of roles assigned to this service account
             created_by: Principal ID who created this token
-            expires_days: Token expiration in days (default: 365)
-            facade_mode: Optional OpenAI facade mode binding (ADR-0125 §5c)
-            allowed_models: Optional facade model allowlist as "provider/model" ids (ADR-0125 §11a)
-            force_thinking: Optional facade force-thinking policy (ADR-0125)
+            scope: ``deploy`` (the default; the deploy routes only) or ``api`` (every route)
+            expires_days: Token lifetime in days, 1 to 365 (default: 90)
+            facade_mode: Optional OpenAI facade mode binding
+            allowed_models: Optional facade model allowlist as "provider/model" ids
+            force_thinking: Optional facade force-thinking policy
             force_thinking_effort: Optional default effort when force_thinking applies
             agent_id: Optional default Motet agent id for facade agent mode
-            
+
         Returns:
-            Service account token string (format: sa_*) - store securely, shown only once!
-            
+            The token (format: sa_*), shown only here; ``token_ref(token)`` names it afterwards.
+
         Raises:
-            ValueError: If name or tenant_id is empty
+            ValueError: If name, tenant_id or project_id is empty, the scope is
+                unknown, or the lifetime is outside 1 to 365 days
         """
+        if scope not in SCOPES:
+            raise ValueError(f"Service account scope must be one of {', '.join(SCOPES)}")
+        if not 1 <= int(expires_days) <= MAX_EXPIRES_DAYS:
+            raise ValueError(f"Service account lifetime must be 1 to {MAX_EXPIRES_DAYS} days")
         if not name or not name.strip():
             raise ValueError("Service account name cannot be empty")
         if not tenant_id or not tenant_id.strip():
             raise ValueError("Tenant ID cannot be empty")
-        if not motet_id or not str(motet_id).strip():
-            raise ValueError("Motet ID cannot be empty")
-        
+        if not project_id or not str(project_id).strip():
+            raise ValueError("Project ID cannot be empty")
+
         tenant_id = tenant_id.strip()
-        motet_id = str(motet_id).strip()
-        
-        # Generate secure random token
+        project_id = str(project_id).strip()
+
         random_part = secrets.token_urlsafe(32)
         timestamp = datetime.utcnow().strftime("%Y%m%d")
-        token_id = f"sa_{timestamp}_{random_part}_{name.replace(' ', '-').lower()}"
-        
-        # Create metadata
+        token = f"{TOKEN_PREFIX}{timestamp}_{random_part}_{name.replace(' ', '-').lower()}"
+        ref = token_ref(token)
+
         now = datetime.utcnow()
         token_meta = ServiceAccountToken(
-            id=token_id,
+            id=ref,
             name=name,
             principal_id=f"service-account:{name}",
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             roles=roles,
+            scope=scope,
             created_at=now,
             expires_at=now + timedelta(days=expires_days),
             created_by=created_by,
@@ -266,190 +403,125 @@ class ServiceAccountManager:
             force_thinking_effort=force_thinking_effort,
             agent_id=agent_id,
         )
-        
-        # Store metadata in Redis
-        redis_key = tenant_key(tenant_id, f"{self._prefix}{token_id}")
         token_data = token_meta.model_dump(mode="json")
-        
-        # Convert datetime objects to ISO strings for Redis storage
         token_data["created_at"] = token_meta.created_at.isoformat()
         token_data["expires_at"] = token_meta.expires_at.isoformat()
-        if token_meta.last_used_at:
-            token_data["last_used_at"] = token_meta.last_used_at.isoformat()
-        
-        # Store as hash
-        self.redis.hset(redis_key, mapping={
-            k: json.dumps(v) if isinstance(v, (list, dict)) else str(v)
-            for k, v in token_data.items()
-        })
-        
-        # Set expiration TTL (add 1 day grace period for cleanup)
-        ttl_seconds = int((token_meta.expires_at - now).total_seconds()) + 86400
-        self.redis.expire(redis_key, ttl_seconds)
-        self.redis.set(self._locator_key(token_id), tenant_id)
-        self.redis.expire(self._locator_key(token_id), ttl_seconds)
-        
+        token_data.pop("last_used_at", None)
+        fields = {k: json.dumps(v) if isinstance(v, (list, dict)) else str(v) for k, v in token_data.items()}
+
+        self.record.insert(ServiceAccountRow(
+            ref=ref, tenant_id=tenant_id, project_id=project_id, name=name, fields=fields,
+            created_at=_utc(token_meta.created_at), expires_at=_utc(token_meta.expires_at),
+        ))
+        # A cached "no such account" for this reference (never expected) must not outlive the create.
+        self._invalidate(ref)
+
         logger.info(
             "Service account created",
-            token_id=token_id,
+            token_ref=ref,
             name=name,
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
+            scope=scope,
             expires_at=token_meta.expires_at.isoformat(),
-            created_by=created_by
+            created_by=created_by,
         )
-        
-        return token_id
-    
+        return token
+
     def verify_service_account(
         self, token: str, tenant_id: Optional[str] = None
     ) -> Optional[ServiceAccountToken]:
         """
-        Verify service account token and return metadata.
-        
-        Args:
-            token: Service account token string (format: sa_*)
-            
+        Authenticate a token (``sa_*`` only; a reference never authenticates).
+
         Returns:
-            ServiceAccountToken metadata if valid, None otherwise
+            ServiceAccountToken metadata (``id`` is the reference) if valid, None otherwise
         """
-        if not token or not token.startswith("sa_"):
+        if not token or not token.startswith(TOKEN_PREFIX):
             return None
-        
-        # Check if revoked
-        if self.redis.sismember(self._revoked_prefix, token):
-            logger.warning("Service account token revoked", token_id=token)
+        ref = token_ref(token)
+        meta = self._active(ref, tenant_id)
+        if meta is None:
+            logger.warning("Service account token not accepted", token_ref=ref)
             return None
-        
-        redis_key = self._data_key(token, tenant_id)
-        if not redis_key:
-            logger.warning("Service account token not found", token_id=token)
-            return None
-        token_data = self.redis.hgetall(redis_key)
-        
-        if not token_data:
-            logger.warning("Service account token not found", token_id=token)
-            return None
-        
-        try:
-            # Parse token data
-            parsed_data = {}
-            for k, v in token_data.items():
-                if k in ["created_at", "expires_at", "last_used_at"]:
-                    # Handle None values (stored as string "None" in Redis)
-                    if v and v != "None" and v != "":
-                        parsed_data[k] = datetime.fromisoformat(v)
-                    else:
-                        parsed_data[k] = None
-                elif k in ("roles", "allowed_models"):
-                    parsed_data[k] = json.loads(v) if v else []
-                elif k == "force_thinking":
-                    if v in (None, "", "None"):
-                        parsed_data[k] = None
-                    elif isinstance(v, bool):
-                        parsed_data[k] = v
-                    else:
-                        text = str(v).strip().lower()
-                        if text in ("1", "true", "yes", "on"):
-                            parsed_data[k] = True
-                        elif text in ("0", "false", "no", "off"):
-                            parsed_data[k] = False
-                        else:
-                            parsed_data[k] = None
-                elif k in ("motet_id", "facade_mode", "force_thinking_effort", "agent_id"):
-                    parsed_data[k] = v if v and v != "None" else None
-                else:
-                    parsed_data[k] = v
-            
-            token_meta = ServiceAccountToken(**parsed_data)
-            
-            # Check expiration
-            if datetime.utcnow() > token_meta.expires_at:
-                logger.warning("Service account token expired", token_id=token, expires_at=token_meta.expires_at.isoformat())
-                return None
-            
-            # Update last used timestamp
-            now = datetime.utcnow()
-            self.redis.hset(redis_key, "last_used_at", now.isoformat())
-            token_meta.last_used_at = now
-            
-            logger.debug("Service account token verified", token_id=token, name=token_meta.name)
-            return token_meta
-            
-        except Exception as e:
-            logger.error("Failed to parse service account token", token_id=token, error=str(e), exc_info=True)
-            return None
-    
-    def revoke_service_account(self, token: str) -> bool:
+        now = datetime.utcnow()
+        remaining = int((meta.expires_at - now).total_seconds())
+        self.redis.set(used_key(ref), now.isoformat(), ex=max(remaining, 1))
+        meta.last_used_at = now
+        logger.debug("Service account token verified", token_ref=ref, name=meta.name)
+        return meta
+
+    def get_service_account(
+        self, token_or_ref: str, tenant_id: Optional[str] = None
+    ) -> Optional[ServiceAccountToken]:
+        """Active metadata by token or reference, for management; does not count as a use."""
+        ref = self._ref_of(token_or_ref or "")
+        return self._active(ref, tenant_id) if ref else None
+
+    def revoke_service_account(self, token_or_ref: str) -> bool:
         """
-        Revoke a service account token.
-        
-        Args:
-            token: Service account token string (format: sa_*)
-            
+        Revoke a service account by token or reference.
+
+        The revocation is the record's (``revoked_at``), so it survives the
+        loss of Valkey; the copy is dropped in the same step.
+
         Returns:
-            True if token was revoked, False if token not found
+            True if revoked, False if not found (or already revoked or expired), or if
+            the copy could not be dropped (the revocation is recorded; retry)
         """
-        if not token or not token.startswith("sa_"):
+        ref = self._ref_of(token_or_ref or "")
+        if not ref:
             return False
-        
-        # Get token metadata to determine TTL
-        token_meta = self.verify_service_account(token)
-        if not token_meta:
+        meta = self._active(ref)
+        if meta is None:
             return False
-        
-        # Add to revocation list (with TTL matching token expiration)
-        ttl = int((token_meta.expires_at - datetime.utcnow()).total_seconds())
-        if ttl > 0:
-            self.redis.sadd(self._revoked_prefix, token)
-            self.redis.expire(self._revoked_prefix, ttl)
-        
-        delete_candidate_keys(
-            self.redis,
-            (
-                tenant_key(token_meta.tenant_id, f"{self._prefix}{token}"),
-                self._locator_key(token),
-            ),
-        )
-        
-        logger.info("Service account token revoked", token_id=token, name=token_meta.name)
+        if not self.record.revoke(ref, datetime.now(timezone.utc)):
+            return False
+        if not self._invalidate(ref):
+            return False
+        logger.info("Service account token revoked", token_ref=ref, name=meta.name)
         return True
-    
+
     def list_service_accounts(
         self,
         tenant_id: Optional[str] = None,
-        motet_id: Optional[str] = None
+        project_id: Optional[str] = None
     ) -> List[ServiceAccountToken]:
         """
-        List all service accounts (optionally filtered by tenant).
-        
-        Args:
-            tenant_id: Optional tenant ID filter
-            motet_id: Optional motet/environment filter
-            
-        Returns:
-            List of ServiceAccountToken metadata
+        List active service accounts (optionally filtered by tenant and project), from the record.
+
+        Each entry's ``id`` is the token's reference, never the token.
         """
         accounts = []
-        seen: set[str] = set()
-        for pattern in family_scan_patterns(self._prefix):
-            for key in self.redis.scan_iter(match=pattern):
-                decoded = key.decode("utf-8") if isinstance(key, (bytes, bytearray)) else str(key)
-                token_id = self._token_id_from_key(decoded)
-                if not token_id or token_id in seen:
-                    continue
-                seen.add(token_id)
-                token_meta = self.verify_service_account(
-                    token_id, tenant_id=self._tenant_from_stored_key(decoded)
-                )
-                if token_meta:
-                    tenant_match = tenant_id is None or token_meta.tenant_id == tenant_id
-                    motet_match = motet_id is None or token_meta.motet_id == motet_id
-                    if tenant_match and motet_match:
-                        accounts.append(token_meta)
-        
+        for row in self.record.list_active(tenant_id, project_id):
+            try:
+                meta = _parse_token_data(row.fields)
+            except Exception as e:
+                logger.error("Failed to parse service account token", token_ref=row.ref, error=str(e))
+                continue
+            used = decode_bytes(self.redis.get(used_key(row.ref)))
+            if used:
+                meta.last_used_at = datetime.fromisoformat(used)
+            accounts.append(meta)
         return accounts
 
 
-__all__ = ["ServiceAccountManager", "ServiceAccountToken"]
+def _utc(moment: datetime) -> datetime:
+    """A naive UTC datetime (how the model holds them) as an aware one."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+__all__ = [
+    "DEFAULT_EXPIRES_DAYS",
+    "MAX_EXPIRES_DAYS",
+    "REF_PREFIX",
+    "SCOPES",
+    "SCOPE_API",
+    "SCOPE_DEPLOY",
+    "ServiceAccountManager",
+    "ServiceAccountToken",
+    "TOKEN_PREFIX",
+    "scope_allows",
+    "token_ref",
+]
 

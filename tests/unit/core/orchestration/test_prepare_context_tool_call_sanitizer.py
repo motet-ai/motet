@@ -5,18 +5,18 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-29
+Last Modified: 2026-10-11
 
 Description:
     Unit tests for orphan tool-call sanitization in `core.prepare_context`.
     Verifies malformed assistant tool-call spans are pruned while valid spans
     are preserved, preventing provider-side 400 errors for missing tool results.
-    Uses the shared sanitizer delegated from orchestration.context.tool_calls.
+    Uses the sanitizer the provider adapters share (message_history_sanitizer).
 
 Dependencies:
     - pytest for assertions and test execution
     - unittest.mock.patch for command context isolation
-    - motet.core.orchestration.context.tool_calls sanitizer (ADR-0109 canonical home)
+    - motet.core.models.adapters.providers.message_history_sanitizer: the shared sanitizer
     - motet.core.orchestration.turn.phases prepare_context
     - motet.core.types.Message canonical message model
 
@@ -36,7 +36,7 @@ from unittest.mock import patch
 
 from motet.core.commands.command_data_classes import PrepareContextData
 from motet.core.orchestration.turn.phases import prepare_context
-from motet.core.orchestration.context.tool_calls import (
+from motet.core.models.adapters.providers.message_history_sanitizer import (
     sanitize_orphan_tool_call_messages as _sanitize_orphan_tool_call_messages,
 )
 from motet.core.types import Message

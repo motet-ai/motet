@@ -1,4 +1,4 @@
-# Motet python-office image stack — Python wheels for document/PDF skill runners.
+# Motet python-office image stack — Python wheels for document/PDF skill scripts.
 # System packages (LibreOffice, poppler, ghostscript, pandoc, Node) are in the Dockerfile.
 
 pypdf>=4.0,<6
@@ -8,4 +8,4 @@ python-docx>=1.1,<2
 openpyxl>=3.1,<4
 python-pptx>=0.6.21,<2
 reportlab>=4.0,<5
-lxml>=5.0,<6
+lxml>=5.0,<7

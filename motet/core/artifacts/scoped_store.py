@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Wrapper for ArtifactStore that pre-binds isolation context (tenant_id,
-    principal_id, motet_id) to eliminate repetitive parameter passing.
+    principal_id, project_id) to eliminate repetitive parameter passing.
     
     Used primarily via MotetContext.artifact_store property to provide
     a convenient, scoped artifact store for distributed commands.
@@ -33,12 +33,12 @@ Usage:
         store=get_artifact_store(),
         tenant_id="tenant-123",
         principal_id="user-456",
-        motet_id="default"
+        project_id="default"
     )
     meta = scoped.get_metadata(artifact_id)
 
 Notes:
-    - All isolation parameters (tenant_id, principal_id, motet_id) are pre-bound
+    - All isolation parameters (tenant_id, principal_id, project_id) are pre-bound
     - Methods delegate to underlying store with isolation context automatically applied
     - Includes convenience methods like find_derived for common query patterns
 """
@@ -52,7 +52,7 @@ class ScopedArtifactStore:
     """
     Artifact store wrapper with pre-bound isolation context.
     
-    This eliminates the need to pass tenant_id/principal_id/motet_id on every call,
+    This eliminates the need to pass tenant_id/principal_id/project_id on every call,
     making command code cleaner and reducing the risk of forgetting isolation parameters.
     
     All methods delegate to the underlying store with the pre-bound context.
@@ -63,7 +63,7 @@ class ScopedArtifactStore:
         store: ArtifactStoreProtocol,
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ):
         """
         Initialize scoped artifact store.
@@ -72,12 +72,12 @@ class ScopedArtifactStore:
             store: Underlying artifact store implementation
             tenant_id: Tenant ID for isolation
             principal_id: Principal ID for isolation
-            motet_id: Motet ID for isolation
+            project_id: Project ID for isolation
         """
         self._store = store
         self._tenant_id = tenant_id
         self._principal_id = principal_id
-        self._motet_id = motet_id
+        self._project_id = project_id
     
     def put(
         self,
@@ -111,7 +111,7 @@ class ScopedArtifactStore:
             source_artifact_id=source_artifact_id,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
     
     def get(self, artifact_id: str) -> Optional[Any]:
@@ -128,7 +128,7 @@ class ScopedArtifactStore:
             artifact_id=artifact_id,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
 
     def get_range(self, artifact_id: str, start: int, end: int) -> Optional[bytes]:
@@ -140,7 +140,7 @@ class ScopedArtifactStore:
             end=end,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
     
     def get_metadata(self, artifact_id: str) -> Optional[ArtifactMetadata]:
@@ -157,7 +157,7 @@ class ScopedArtifactStore:
             artifact_id=artifact_id,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
 
     def update_metadata(
@@ -180,7 +180,7 @@ class ScopedArtifactStore:
             metadata_patch=metadata_patch,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
 
     def list(
@@ -212,7 +212,7 @@ class ScopedArtifactStore:
             offset=offset,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
     
     def delete(self, artifact_id: str) -> bool:
@@ -229,13 +229,13 @@ class ScopedArtifactStore:
             artifact_id=artifact_id,
             tenant_id=self._tenant_id,
             principal_id=self._principal_id,
-            motet_id=self._motet_id,
+            project_id=self._project_id,
         )
     
     def find_derived(
         self,
         source_artifact_id: str,
-        kind: ArtifactKind,
+        kind: Union[ArtifactKind, str],
     ) -> Optional[ArtifactMetadata]:
         """
         Find existing derived artifact of specified kind.
@@ -280,7 +280,7 @@ class ScopedArtifactStore:
         return self._principal_id
     
     @property
-    def motet_id(self) -> Optional[str]:
-        """Get the bound motet ID."""
-        return self._motet_id
+    def project_id(self) -> Optional[str]:
+        """Get the bound project ID."""
+        return self._project_id
 

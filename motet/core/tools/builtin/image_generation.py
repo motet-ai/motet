@@ -5,11 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-09
 
 Description:
-    Agent-facing built-in tool for image generation. Wraps the distributed
-    `core.image_generation` command so agentic loops can generate images from a text prompt.
+    Agent-facing built-in tool for image generation and editing. Wraps the distributed
+    `core.image_generation` command so agentic loops can generate images from a text prompt,
+    or edit existing images (`source_image_artifact_ids`: an attached photo, an image made
+    earlier) following the prompt, e.g. redraw a photo as a cartoon.
     Generated images are stored as artifacts (ArtifactKind.GENERATED_IMAGE) and returned as
     artifact IDs / canonical MediaParts. presentation.observation_media=image lets the
     agentic loop attach those parts as a vision sidecar on the next model step.
@@ -21,19 +23,24 @@ Dependencies:
 
 Usage:
     Tool call: core.image_generation({"prompt": "a watercolor fox in a misty forest"})
+    Tool call: core.image_generation({"prompt": "redraw this photo as a cartoon",
+                                      "source_image_artifact_ids": ["<attached photo's artifact_id>"]})
 
 Notes:
     - Provider/model routing follows precedence; capability-gated on image generation.
     - The tool is capability-gated by the command, which fails fast on text-only models.
+    - Source images are read as the person the call runs for (their own, or shared with the
+      project); a bundle running the tool with sources needs `artifacts: read`.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
 
 
 class ImageGenerationParams(BaseModel):
@@ -47,26 +54,28 @@ class ImageGenerationParams(BaseModel):
     )
     quality: Optional[str] = Field(
         default=None,
-        description="Optional provider quality hint (e.g. 'high').",
+        description="Optional. Rendering quality: 'low', 'medium', 'high' or 'auto' on every image model; gpt-image-2.6 also takes 'xhigh' and 'max'. Each step up costs more. A request that names none is drawn at 'medium'.",
     )
-
-
-def _get_motet_context_optional() -> Any:
-    """Return current MotetContext if the tool runs inside tool_execution."""
-
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
+    complexity: Optional[str] = Field(
+        default=None,
+        description="Optional: how much the model plans the image before drawing it ('low', 'medium' or 'high').",
+    )
+    source_image_artifact_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=4,
+        description=(
+            "Artifact IDs of existing images to edit instead of drawing from scratch, such as a photo "
+            "the user attached (its artifact_id on the attachment label) or an image this tool made "
+            "earlier. The prompt then says what to change, e.g. 'redraw this photo as a cartoon'."
+        ),
+    )
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """Execute image generation and return stored artifact IDs / MediaParts."""
 
     parsed = ImageGenerationParams(**(params or {}))
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     if motet is None:
         return {
             "status": "error",
@@ -85,6 +94,8 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             n=parsed.n,
             size=parsed.size,
             quality=parsed.quality,
+            complexity=parsed.complexity,
+            input_image_artifact_ids=parsed.source_image_artifact_ids or None,
         ),
     )
     if not isinstance(result, dict):
@@ -94,6 +105,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         "status": "ok",
         "prompt": parsed.prompt,
         "image_count": result.get("image_count", len(result.get("artifact_ids", []) or [])),
+        "edited_from": result.get("edited_from", []),
         "artifact_ids": result.get("artifact_ids", []),
         "media": result.get("media", []),
         "provider": result.get("provider"),
@@ -105,15 +117,20 @@ def _format_observation(result: Dict[str, Any]) -> str:
     status = result.get("status", "unknown")
     count = int(result.get("image_count") or 0)
     model = result.get("model_name") or "image-model"
-    return f"image_generation(status={status}, images={count}, model={model})"
+    edited = len(result.get("edited_from") or [])
+    source = f", edited_from={edited}" if edited else ""
+    return f"image_generation(status={status}, images={count}, model={model}{source})"
 
 
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.image_generation",
         description=(
-            "Generate one or more images from a text prompt. Use when the user asks to create, "
-            "draw, render, or illustrate an image. Returns stored image artifact IDs. To display a "
+            "Generate one or more images from a text prompt, or edit existing images. Use when the user "
+            "asks to create, draw, render, or illustrate an image, or to change one: restyle a photo "
+            "(cartoon, watercolor), add or remove something, or combine images. To edit, pass the "
+            "images' artifact IDs in source_image_artifact_ids and say in the prompt what to change. "
+            "Returns stored image artifact IDs. To display a "
             "generated image to the user, embed each returned artifact_id in your reply as a "
             "Markdown image using the artifact URI scheme, e.g. ![a blue cat](artifact:<artifact_id>). "
             "The chat surface resolves artifact: image links to the stored image. Do NOT paste base64 "
@@ -122,7 +139,6 @@ def register(registry: ToolRegistry) -> None:
         func=run,
         tool_schema=ImageGenerationParams,
         category="media",
-        contextualize_observation=True,
         observation_formatter=_format_observation,
         default_timeout_seconds=120.0,
         suggested_max_calls=3,
@@ -139,9 +155,11 @@ def register(registry: ToolRegistry) -> None:
             "art",
             "dall-e",
             "gpt-image",
+            "edit image",
+            "cartoon",
+            "restyle",
         ],
-        required_capabilities=["tool_execution", "model_inference"],
-        presentation={"observation_media": "image"},
+        presentation={"activity": "Creating an image", "observation_media": "image"},
     )
 
 

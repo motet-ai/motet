@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-05
 
 Description:
     Optional Valkey GLIDE client for UnifiedRedisManager. GLIDE is the official
@@ -29,8 +29,14 @@ Usage:
         client = create_sync_glide_adapter(url, fallback=redis_client)
 
 Notes:
-    - Opt in with MOTET_VALKEY_CLIENT=glide. Default remains redis-py.
+    - Opt in with MOTET_VALKEY_CLIENT=glide; the default is redis-py. The packages
+      are the `glide` dependency group, which no image installs; asking for GLIDE
+      without them raises.
     - get_pubsub_redis_client() always uses redis-py (callback/subscribe API).
+    - zrange / zrevrange take index ranges with ``desc``, ``withscores`` and
+      ``score_cast_func``. WITHSCORES comes back from GLIDE as a map, so the
+      adapter re-ranks it (score, then member bytes). Other redis-py ZRANGE
+      options (byscore, bylex, offset/num) raise TypeError.
     - pipeline() / pubsub() delegate to the redis-py fallback when provided.
     - SCAN cursors are sent to GLIDE as bytes. The adapter still returns an
       int cursor to redis-py callers; scan_iter re-encodes that int on the
@@ -47,30 +53,34 @@ Notes:
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 import structlog
+from motet.core.utils.env import env_int
 
 logger = structlog.get_logger(__name__)
 
-_GLIDE_UNAVAILABLE_LOGGED = False
 
 
 def resolve_valkey_client_backend() -> str:
     """
     Return ``glide`` or ``redis``.
 
-    ``MOTET_VALKEY_CLIENT=glide`` selects GLIDE. Default is ``redis`` so
-    existing images and unit tests keep redis-py until the packages are
-    installed and the flag is set.
+    ``MOTET_VALKEY_CLIENT=glide`` selects GLIDE; the default is ``redis``.
+    GLIDE is the ``glide`` dependency group, which no image installs, so
+    asking for it where it is not installed raises instead of quietly
+    running on redis-py.
     """
     raw = (os.getenv("MOTET_VALKEY_CLIENT") or "redis").strip().lower()
     if raw in {"glide", "valkey-glide", "valkey_glide"}:
         if _glide_importable():
             return "glide"
-        _log_glide_unavailable("MOTET_VALKEY_CLIENT=glide but packages are missing")
-        return "redis"
+        raise RuntimeError(
+            "MOTET_VALKEY_CLIENT=glide, but valkey-glide / valkey-glide-sync are not installed. "
+            "They are the `glide` dependency group (docker/locked/glide.txt), which no image "
+            "installs; unset MOTET_VALKEY_CLIENT to use redis-py."
+        )
     return "redis"
 
 
@@ -82,14 +92,6 @@ def _glide_importable() -> bool:
         return True
     except Exception:
         return False
-
-
-def _log_glide_unavailable(reason: str) -> None:
-    global _GLIDE_UNAVAILABLE_LOGGED
-    if _GLIDE_UNAVAILABLE_LOGGED:
-        return
-    _GLIDE_UNAVAILABLE_LOGGED = True
-    logger.warning("valkey_glide_unavailable_using_redis_py", reason=reason)
 
 
 def parse_valkey_url(url: str) -> Dict[str, Any]:
@@ -125,34 +127,12 @@ def parse_valkey_url(url: str) -> Dict[str, Any]:
 
 def resolve_glide_request_timeout_ms(default_ms: int = 30_000) -> int:
     """``MOTET_VALKEY_GLIDE_TIMEOUT_MS`` or *default_ms* (minimum 1000)."""
-    raw = (os.getenv("MOTET_VALKEY_GLIDE_TIMEOUT_MS") or "").strip()
-    if not raw:
-        return default_ms
-    try:
-        return max(1000, int(raw))
-    except ValueError:
-        logger.warning(
-            "invalid_motet_valkey_glide_timeout_ms",
-            value=raw,
-            default_ms=default_ms,
-        )
-        return default_ms
+    return max(1000, env_int("MOTET_VALKEY_GLIDE_TIMEOUT_MS", default_ms))
 
 
 def resolve_glide_inflight_limit(default: int = 128) -> int:
     """``MOTET_VALKEY_GLIDE_INFLIGHT`` or *default* (minimum 2)."""
-    raw = (os.getenv("MOTET_VALKEY_GLIDE_INFLIGHT") or "").strip()
-    if not raw:
-        return default
-    try:
-        return max(2, int(raw))
-    except ValueError:
-        logger.warning(
-            "invalid_motet_valkey_glide_inflight",
-            value=raw,
-            default=default,
-        )
-        return default
+    return max(2, env_int("MOTET_VALKEY_GLIDE_INFLIGHT", default))
 
 
 def build_glide_client_configuration(
@@ -270,6 +250,31 @@ def _decode(value: Any, *, decode_responses: bool) -> Any:
     return value
 
 
+def _refuse_zrange_options(options: Mapping[str, Any]) -> None:
+    """Raise on redis-py ZRANGE options the adapter does not implement."""
+    used = sorted(k for k, v in options.items() if v not in (None, False))
+    if used:
+        raise TypeError(
+            f"GLIDE adapter zrange does not support {', '.join(used)}; "
+            "only index ranges with desc / withscores / score_cast_func"
+        )
+
+
+def _rank_scored(scored: Mapping[Any, float], *, reverse: bool) -> List[Tuple[Any, float]]:
+    """Order GLIDE's member->score map the way ZRANGE ranks it.
+
+    GLIDE returns WITHSCORES as a map, so the rank order the server sent is
+    not part of the contract. Valkey ranks by score, ties by member bytes;
+    REV reverses both.
+    """
+    def _key(item: Tuple[Any, float]) -> Tuple[float, bytes]:
+        member = item[0]
+        raw = member.encode("utf-8") if isinstance(member, str) else bytes(member)
+        return (float(item[1]), raw)
+
+    return sorted((scored or {}).items(), key=_key, reverse=reverse)
+
+
 class SyncGlideRedisAdapter:
     """redis-py-shaped sync client over GLIDE, with optional redis-py fallback."""
 
@@ -384,16 +389,39 @@ class SyncGlideRedisAdapter:
         members = {str(member): float(score) for member, score in mapping.items()}
         return int(self._glide.zadd(name, members))
 
-    def zrevrange(self, name: str, start: int, end: int, withscores: bool = False) -> List[Any]:
+    def zrevrange(
+        self,
+        name: str,
+        start: int,
+        end: int,
+        withscores: bool = False,
+        score_cast_func: Callable[[float], Any] = float,
+    ) -> List[Any]:
+        return self.zrange(
+            name, start, end, desc=True, withscores=withscores, score_cast_func=score_cast_func
+        )
+
+    def zrange(
+        self,
+        name: str,
+        start: int,
+        end: int,
+        desc: bool = False,
+        withscores: bool = False,
+        score_cast_func: Callable[[float], Any] = float,
+        **kwargs: Any,
+    ) -> List[Any]:
         from glide_sync import RangeByIndex
 
-        rows = self._glide.zrange(name, RangeByIndex(int(start), int(end)), reverse=True)
-        return self._out(rows) or []
-
-    def zrange(self, name: str, start: int, end: int, desc: bool = False, **kwargs: Any) -> List[Any]:
-        from glide_sync import RangeByIndex
-
-        rows = self._glide.zrange(name, RangeByIndex(int(start), int(end)), reverse=bool(desc))
+        _refuse_zrange_options(kwargs)
+        query = RangeByIndex(int(start), int(end))
+        if withscores:
+            scored = self._glide.zrange_withscores(name, query, reverse=bool(desc))
+            return [
+                (self._out(member), score_cast_func(score))
+                for member, score in _rank_scored(scored, reverse=bool(desc))
+            ]
+        rows = self._glide.zrange(name, query, reverse=bool(desc))
         return self._out(rows) or []
 
     def blpop(self, keys: Sequence[str], timeout: float = 0) -> Optional[List[Any]]:

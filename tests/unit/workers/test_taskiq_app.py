@@ -3,22 +3,20 @@
 from unittest.mock import AsyncMock, Mock, patch
 
 from motet.core.workers.taskiq_app import (
+    broker_connect_args,
     enqueue_process_command,
     enqueue_process_commands,
-    resolve_broker_url,
 )
 
 
-def test_resolve_broker_url_prefers_taskiq_env(monkeypatch) -> None:
+def test_broker_url_prefers_taskiq_env(monkeypatch) -> None:
     monkeypatch.setenv("MOTET_TASKIQ_BROKER_URL", "redis://taskiq:6379/3")
     monkeypatch.setenv("MOTET_REDIS_URL", "redis://other:6379/0")
-    assert resolve_broker_url() == "redis://taskiq:6379/3"
+    assert broker_connect_args()[0] == "redis://taskiq:6379/3"
 
 
 def test_broker_connect_args_strips_redis_ssl_query(monkeypatch) -> None:
     import ssl as ssl_mod
-
-    from motet.core.workers.taskiq_app import broker_connect_args
 
     monkeypatch.setenv(
         "MOTET_REDIS_URL",
@@ -39,10 +37,10 @@ def test_enqueue_process_command_returns_waiter_id() -> None:
         "motet.core.workers.taskiq_app.kick_process_command",
         new_callable=AsyncMock,
     ) as kick:
-        waiter = enqueue_process_command("{}", queue_name="worker.cloud_worker1")
+        waiter = enqueue_process_command("{}", queue_name="worker.core_worker1")
     assert waiter
     kick.assert_awaited_once()
-    assert kick.await_args.kwargs["queue_name"] == "worker.cloud_worker1"
+    assert kick.await_args.kwargs["queue_name"] == "worker.core_worker1"
     assert kick.await_args.kwargs["task_id"] == waiter
 
 
@@ -207,3 +205,41 @@ def test_run_on_kick_loop_uses_future_result_off_portal() -> None:
         dummy_fut.result.assert_called_once_with(timeout=30.0)
         for coro in submitted:
             coro.close()
+
+
+def test_a_wake_command_to_the_platform_is_kicked_onto_its_wake_lane(monkeypatch) -> None:
+    import asyncio
+    import json
+
+    from motet.core.workers import taskiq_app
+
+    labels: list[str] = []
+    dispatched: list[str] = []
+
+    class _Kicker:
+        def with_broker(self, _b):
+            return self
+
+        def with_task_id(self, _t):
+            return self
+
+        def with_labels(self, queue_name: str):
+            labels.append(queue_name)
+            return self
+
+        async def kiq(self, _data):
+            return None
+
+    async def _dispatched(_data, *, queue_name: str) -> None:
+        dispatched.append(queue_name)
+
+    monkeypatch.setattr(taskiq_app, "ensure_kick_broker_started", AsyncMock())
+    monkeypatch.setattr(taskiq_app, "_get_kick_broker", Mock())
+    monkeypatch.setattr("motet.core.workers.command_tasks.process_distributed_command.kicker", lambda: _Kicker())
+    monkeypatch.setattr("motet.core.audit.events.emit_dispatched", _dispatched)
+    wake = json.dumps({"envelope": {"command_type": "core.ensure_tenant_seat"}})
+    release = json.dumps({"envelope": {"command_type": "core.release_tenant_seats"}})
+    for data in (wake, release):
+        asyncio.run(taskiq_app.kick_process_command(data, queue_name="worker.platform", task_id="w"))
+    assert labels == ["worker.platform:wake", "worker.platform"]
+    assert dispatched == labels

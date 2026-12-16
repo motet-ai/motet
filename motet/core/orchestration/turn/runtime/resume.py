@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-12-06
 
 Description:
     Resume half of Turn Runtime. Lives in ``turn/runtime/resume.py``
@@ -79,6 +79,10 @@ Notes:
     - Observations must cover ALL handed-back tool_call_ids — strict providers
       (Anthropic) reject an assistant tool_calls message without a result for
       every call; partial resumes would wedge the transcript.
+    - A resume is a new root command. A turn a schedule fired carries the
+      fire's cancel scope again from its checkpoint (``fired_by``,
+      ``task_control.carry_schedule_fire``), so what the resumed turn
+      dispatches is still that schedule's work.
     - Returns ``TurnResult``. Resume-only keys (``resumed_from_checkpoint``,
       ``agent_id``, rebound ``conversation_id``, ``usage_this_request``,
       ``motet_owned_tool_observations``) live on ``.payload``. History is not
@@ -94,14 +98,16 @@ Notes:
 
 from __future__ import annotations
 
+from motet.core.constants import AGENT_MAX_ITERATIONS
 import json
-from typing import Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, List, Optional
 
 import structlog
 from pydantic import Field
 
 from motet.core.commands.base_command_data import BaseCommandData
 from motet.core.commands.decorator import get_motet_context
+from motet.core.distributed.task_control import carry_schedule_fire
 from motet.core.distributed.tenant_keys import task_response_stream_for
 from motet.core.types import Message
 from motet.core.reasoning.react.loop_driver import run_agentic_loop, stamp_agentic_loop_iteration
@@ -113,6 +119,7 @@ from motet.core.checkpoints import (
     load_turn_checkpoint,
 )
 from motet.core.orchestration.turn.runtime.result import TurnResult, coerce_turn_result
+from motet.core.skills.turn_skills import stamp_skill_checkpoint_fields
 
 logger = structlog.get_logger(__name__)
 
@@ -138,6 +145,17 @@ class ResumeTurnData(BaseCommandData):
             "{tool_call_id, content} (content coerced to string; dicts are JSON-encoded). "
             "Must cover every handed-back tool_call_id; unknown ids are rejected."
         ),
+    )
+    approval_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Set when an approver's decision resumes a turn that waited for approval: the approved calls run "
+            "(core.tool_execution checks the decision) and the rejected ones carry their refusal in observations."
+        ),
+    )
+    parameter_overrides: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Arguments an approver edited, by tool_call_id: the call runs with these instead.",
     )
     orchestrated: bool = Field(
         default=False,
@@ -186,7 +204,7 @@ def _bind_resume_conversation(motet: Any, checkpoint: TurnCheckpoint) -> Optiona
     )
 
 
-def _motet_owned_handback_ids(checkpoint: TurnCheckpoint) -> set:
+def _motet_owned_handback_ids(checkpoint: TurnCheckpoint, observed_ids: AbstractSet[str] = frozenset()) -> set:
     """
     Handed-back tool_call_ids Motet executes itself at resume (issue #159).
 
@@ -194,8 +212,15 @@ def _motet_owned_handback_ids(checkpoint: TurnCheckpoint) -> set:
     (``handback_tool_names`` plus ``handback_tools`` schema names): a
     handed-back call whose tool is not externally owned is Motet's to execute.
     Empty for pure-client turns, so those resume exactly as before.
+
+    An approval checkpoint's calls are all Motet's but those the decision
+    answered (``observed_ids``: the rejected ones, with their refusal).
     """
-    from motet.core.checkpoints import split_calls_by_ownership
+    from motet.core.checkpoints import CheckpointKind, split_calls_by_ownership
+
+    if checkpoint.checkpoint_kind == CheckpointKind.APPROVAL:
+        return {str(c.get("tool_call_id") or "") for c in checkpoint.handed_back_tool_calls
+                if c.get("tool_call_id") and str(c.get("tool_call_id")) not in observed_ids}
 
     external_names = {
         str(n).strip()
@@ -243,7 +268,7 @@ def _validate_observations(
         for c in checkpoint.handed_back_tool_calls
         if c.get("tool_call_id")
     }
-    motet_owned_ids = _motet_owned_handback_ids(checkpoint)
+    motet_owned_ids = _motet_owned_handback_ids(checkpoint, _observed_ids(observations))
     try:
         return validate_handback_observations(
             recorded_ids,
@@ -262,10 +287,16 @@ def _validate_observations(
         raise
 
 
+def _observed_ids(observations: List[Dict[str, Any]]) -> set:
+    return {str(o.get("tool_call_id") or "") for o in observations or [] if o.get("tool_call_id")}
+
+
 def _execute_motet_owned_calls_at_resume(
     motet: Any,
     loop_data: Any,
     checkpoint: TurnCheckpoint,
+    observed_ids: AbstractSet[str] = frozenset(),
+    parameter_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, str]]:
     """
     Execute Motet-owned handed-back calls before loop re-entry (issue #159).
@@ -282,7 +313,7 @@ def _execute_motet_owned_calls_at_resume(
     (issue #160) so the orchestration finalize path can rebuild a complete
     transcript without re-scanning the full conversation history.
     """
-    motet_owned_ids = _motet_owned_handback_ids(checkpoint)
+    motet_owned_ids = _motet_owned_handback_ids(checkpoint, observed_ids)
     if not motet_owned_ids:
         return []
     stamp_agentic_loop_iteration(motet, loop_data.current_iteration)
@@ -291,6 +322,12 @@ def _execute_motet_owned_calls_at_resume(
         for c in checkpoint.handed_back_tool_calls
         if str(c.get("tool_call_id") or "") in motet_owned_ids
     ]
+    if parameter_overrides:
+        # An approver edited these calls' arguments: they run with the approved ones.
+        from motet.core.oversight.approvals import with_target_parameters
+
+        motet_calls = [with_target_parameters(c, parameter_overrides[str(c.get("tool_call_id") or "")])
+                       if str(c.get("tool_call_id") or "") in parameter_overrides else c for c in motet_calls]
 
     from motet.core.reasoning.react.loop_execution import execute_tools_and_append_results
 
@@ -371,6 +408,41 @@ def _execute_motet_owned_calls_at_resume(
     return motet_owned_tool_observations
 
 
+def _finish_spawn_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint) -> List[Dict[str, str]]:
+    """Rebuild a waited-on ``core.spawn_agents`` fan-in from the kept results and append it as that call's result."""
+    from motet.core.orchestration.turn.subagent_wait import child_results, load_wait
+    from motet.core.tools.builtin.spawn_agents import SpawnTask, finish_fan_in
+
+    state = load_wait(motet, str(checkpoint.spawn_wait_id))
+    waiting = list(state.get("waiting") or [])
+    found = child_results(motet, [str(w.get("child_conversation_id") or "") for w in waiting])
+    results = list(state.get("results") or [])
+    for row in waiting:
+        index = int(row.get("index") or 0)
+        cid = str(row.get("child_conversation_id") or "")
+        while len(results) <= index:
+            results.append(None)
+        results[index] = found.get(cid, {"_error": True, "message": "the sub-agent's result was not kept"})
+    envelope = finish_fan_in(
+        motet, tasks=[SpawnTask(**t) for t in state.get("tasks") or []], results=results,
+        child_cids=list(state.get("child_cids") or []), brief_written=set(state.get("brief_written") or []),
+        parent_agent_id=str(state.get("parent_agent_id") or "agent"), undeclared=int(state.get("undeclared") or 0),
+        stream_key=getattr(loop_data, "stream_key", None),
+    )
+    text = str(envelope.get("text") or "")
+    if not text:
+        text = f"spawn_agents(error={envelope.get('error')})" if envelope.get("status") != "success" else "spawn_agents(ok)"
+    pointers = (envelope.get("meta") or {}).get("spawn_children") or []
+    if pointers:
+        loop_data.spawn_children.extend(pointers)
+    call_id = str(checkpoint.spawn_tool_call_id or "")
+    loop_data.conversation_history.append(Message(role="tool", tool_call_id=call_id, name="core.spawn_agents",
+                                                  content=text))
+    logger.info("resume_turn_subagents_finished", checkpoint_id=checkpoint.checkpoint_id,
+                waited=len(waiting), found=len(found))
+    return [{"role": "tool", "tool_call_id": call_id, "name": "core.spawn_agents", "content": text}]
+
+
 def resume_turn(data: ResumeTurnData) -> TurnResult:
     """
     Resume a suspended agent turn from its checkpoint (ADR-0127).
@@ -383,13 +455,13 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
     motet = get_motet_context()
 
     tenant_id = getattr(motet, "tenant_id", None)
-    motet_id = getattr(motet, "motet_id", None) or "default"
+    project_id = getattr(motet, "project_id", None) or "default"
 
     checkpoint_id = (data.checkpoint_id or "").strip()
     if not checkpoint_id and data.tool_call_id:
         checkpoint_id = find_checkpoint_id_by_tool_call(
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
             tool_call_id=str(data.tool_call_id).strip(),
         ) or ""
     if not checkpoint_id:
@@ -399,14 +471,14 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
         )
 
     checkpoint = load_turn_checkpoint(
-        tenant_id=tenant_id, motet_id=motet_id, checkpoint_id=checkpoint_id
+        tenant_id=tenant_id, project_id=project_id, checkpoint_id=checkpoint_id
     )
     if checkpoint is None:
         raise ValueError(
             f"resume_turn: checkpoint '{checkpoint_id}' not found or expired"
         )
 
-    # Re-authorization (ADR-0127): the tenant/motet scope is enforced by key
+    # Re-authorization (ADR-0127): the tenant/project scope is enforced by key
     # scoping; the principal must match the one that suspended the turn.
     from motet.core.checkpoints.redis_store import assert_checkpoint_principal
 
@@ -433,6 +505,11 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
         )
 
     observations_by_id = _validate_observations(checkpoint, data.observations)
+    # The turn hooks do not run again: the suspended turn's skill keys come from its checkpoint.
+    stamp_skill_checkpoint_fields(motet.metadata, checkpoint)
+    # A resume is a new root command. A turn a schedule fired stays that schedule's: the commands this
+    # resume dispatches inherit the fire's scope, as the ones before the suspension did.
+    carry_schedule_fire(getattr(getattr(motet, "_command", None), "distributed_context", None), checkpoint.fired_by)
     caller_owns_history = bool(data.conversation_history)
 
     # Nested workflow resume (issue #149): apply observations to the workflow
@@ -464,7 +541,7 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
     )
 
     resume_max_model_calls = int(checkpoint.max_model_calls or 0) or max(
-        int(checkpoint.max_iterations or 20) * 3, 30
+        int(checkpoint.max_iterations or AGENT_MAX_ITERATIONS) * 3, 30
     )
     resume_model_calls_used = max(int(checkpoint.model_calls_used or 0), 0)
 
@@ -485,8 +562,12 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
     # they count as executed below. No-op for pure-client turns. Returns the
     # Motet-owned role=tool observations for finalize (issue #160).
     motet_owned_tool_observations = _execute_motet_owned_calls_at_resume(
-        motet, loop_data, checkpoint
+        motet, loop_data, checkpoint, _observed_ids(data.observations), data.parameter_overrides
     )
+    if checkpoint.spawn_wait_id:
+        # The sub-agents this turn waited on have finished: their fan-in is the spawn call's result.
+        motet_owned_tool_observations = list(motet_owned_tool_observations) + _finish_spawn_wait(
+            motet, loop_data, checkpoint)
 
     # Duplicate-detection signatures follow whichever history won. A signature is
     # a claim about the transcript ("this call ran and its result is above"), so
@@ -538,6 +619,27 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
     return coerce_turn_result(result)
 
 
+def _resume_nested_workflow_confirmation(
+    *,
+    motet: Any,
+    data: ResumeTurnData,
+    checkpoint: TurnCheckpoint,
+    checkpoint_id: str,
+    observations_by_id: Dict[str, Dict[str, Any]],
+) -> TurnResult:
+    """An approver decided the workflow step this turn waited on: answer the run's confirmation, then go on as a
+    nested handback resume does (the workflow's result is the workflow call's result)."""
+    first = next(iter(observations_by_id.values()), {})
+    decision = str(first.get("decision") or "approve").strip().lower()
+    edited = first.get("edited_parameters") if isinstance(first.get("edited_parameters"), dict) else None
+    logger.info("resume_turn_nested_workflow_confirmation", checkpoint_id=checkpoint_id,
+                workflow_run_id=checkpoint.workflow_run_id, decision=decision)
+    confirmed = {call_id: {**obs, "kind": "confirmation", "decision": decision, "edited_parameters": edited}
+                 for call_id, obs in observations_by_id.items()}
+    return _resume_nested_workflow_turn(motet=motet, data=data, checkpoint=checkpoint, checkpoint_id=checkpoint_id,
+                                        observations_by_id=confirmed, bound_conversation_id=None, confirmation=True)
+
+
 def _resume_nested_workflow_turn(
     *,
     motet: Any,
@@ -546,14 +648,19 @@ def _resume_nested_workflow_turn(
     checkpoint_id: str,
     observations_by_id: Dict[str, Dict[str, Any]],
     bound_conversation_id: Optional[str],
+    confirmation: bool = False,
 ) -> TurnResult:
-    """Forward client observations into resume_workflow, then continue the loop."""
+    """Forward client observations into resume_workflow, then continue the loop (or an approver's decision on the
+    workflow's confirmation, ``confirmation``)."""
     from motet.core.commands.builtin.workflow import resume_workflow
     from motet.core.commands.command_data_classes import ResumeWorkflowData
     from motet.core.reasoning.react.loop_observations import format_workflow_steps
 
     kind = (checkpoint.suspend_reason or "handback_tools").strip() or "handback_tools"
-    if kind != "handback_tools":
+    if kind == "confirmation" and not confirmation:
+        return _resume_nested_workflow_confirmation(motet=motet, data=data, checkpoint=checkpoint,
+                                                    checkpoint_id=checkpoint_id, observations_by_id=observations_by_id)
+    if kind not in ("handback_tools", "confirmation"):
         raise ValueError(
             f"resume_turn: nested workflow suspend_reason '{kind}' is not "
             f"agent-path consumable; resume via resume_workflow / HTTP with the "
@@ -582,14 +689,15 @@ def _resume_nested_workflow_turn(
         stream_key=task_response_stream_for(motet),
     )
 
-    wf_result = motet.do(
-        resume_workflow,
-        data=ResumeWorkflowData(
-            workflow_run_id=str(checkpoint.workflow_run_id),
-            kind=kind,
-            observations=observations,
-        ),
-    )
+    if confirmation:
+        first = next(iter(observations_by_id.values()), {})
+        resume_data = ResumeWorkflowData(workflow_run_id=str(checkpoint.workflow_run_id), kind="confirmation",
+                                         decision=str(first.get("decision") or "approve"),
+                                         edited_parameters=first.get("edited_parameters"))
+    else:
+        resume_data = ResumeWorkflowData(workflow_run_id=str(checkpoint.workflow_run_id), kind=kind,
+                                         observations=observations)
+    wf_result = motet.do(resume_workflow, data=resume_data)
 
     # Workflow paused again — create a new turn checkpoint (facade re-handback).
     if isinstance(wf_result, dict) and (
@@ -600,7 +708,7 @@ def _resume_nested_workflow_turn(
         from motet.core.reasoning.react.loop_intents import is_turn_intent
 
         resume_max_model_calls = int(checkpoint.max_model_calls or 0) or max(
-            int(checkpoint.max_iterations or 20) * 3, 30
+            int(checkpoint.max_iterations or AGENT_MAX_ITERATIONS) * 3, 30
         )
         loop_data = LoopStateSnapshot.from_checkpoint(
             checkpoint,
@@ -624,13 +732,14 @@ def _resume_nested_workflow_turn(
             "pending_interactions": list(wf_result.get("pending_interactions") or []),
             "nested_workflow_tool_call_id": checkpoint.nested_workflow_tool_call_id,
             "nested_workflow_tool_name": checkpoint.nested_workflow_tool_name,
+            "approval": wf_result.get("approval"),
         }
         result = _suspend_for_nested_workflow(
             motet,
             loop_data,
             nested_payload,
             "",
-            max(int(checkpoint.max_iterations or 20) - int(checkpoint.remaining_iterations or 0), 1),
+            max(int(checkpoint.max_iterations or AGENT_MAX_ITERATIONS) - int(checkpoint.remaining_iterations or 0), 1),
             dict(checkpoint.usage_accumulator or {}),
             list(checkpoint.media_accumulator or []),
         )
@@ -667,7 +776,7 @@ def _resume_nested_workflow_turn(
         )
 
     resume_max_model_calls = int(checkpoint.max_model_calls or 0) or max(
-        int(checkpoint.max_iterations or 20) * 3, 30
+        int(checkpoint.max_iterations or AGENT_MAX_ITERATIONS) * 3, 30
     )
     loop_data = LoopStateSnapshot.from_checkpoint(
         checkpoint,
@@ -719,7 +828,7 @@ def build_resume_history(
     on the result (GitHub issue #160), so the finalized transcript is complete.
     """
     observations_by_id = _validate_observations(checkpoint, observations)
-    motet_owned_ids = _motet_owned_handback_ids(checkpoint)
+    motet_owned_ids = _motet_owned_handback_ids(checkpoint, _observed_ids(observations))
     if caller_history:
         history: List[Message] = [
             m if isinstance(m, Message) else Message.model_validate(m)

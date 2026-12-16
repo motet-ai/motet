@@ -6,10 +6,7 @@ with real components and API endpoints.
 """
 
 import pytest
-import asyncio
-import json
 from unittest.mock import Mock, patch
-from typing import Dict, Any
 
 from motet.core.workers.command_invoker import DistributedCommandInvoker
 from motet.core.commands.builtin.model import model_inference
@@ -49,6 +46,9 @@ class TestDistributedCommandInvokerIntegration:
              patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
+                 'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.store_command_data',
+                 return_value='cmd:data:test',
+             ), patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
                  return_value={'content': 'Test response'},
              ):
@@ -58,8 +58,9 @@ class TestDistributedCommandInvokerIntegration:
             mock_readiness_service.get_all_workers = Mock(return_value={
                 'worker-1': Mock(
                     worker_id='worker-1',
+                    assigned_tenant_id='test-tenant-123',
                     state=Mock(value='ready'),
-                    capabilities=['model_inference'],
+                    serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                     active_commands=1,
                     max_concurrency=5,
                     tool_count=10,
@@ -69,17 +70,12 @@ class TestDistributedCommandInvokerIntegration:
                     startup_time=1234567800
                 )
             })
-            mock_readiness_service.get_worker_info = Mock(return_value=Mock(
-                state=Mock(value='ready'),
-                active_commands=1,
-                max_concurrency=5,
-                warmup_completed=True,
-                last_heartbeat=1234567890
-            ))
+            mock_readiness_service.get_worker_info = Mock(side_effect=lambda wid: mock_readiness_service.get_all_workers().get(wid))
             mock_readiness_service.get_readiness_stats = Mock(return_value={
                 'total_workers': 1,
                 'ready_workers': 1
             })
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -94,6 +90,7 @@ class TestDistributedCommandInvokerIntegration:
             
             command = model_inference(
                 task_id="test-task-123",
+                tenant_id="test-tenant-123",
                 data=ModelInferenceData(
                     messages=messages,
                     model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.1, "max_tokens": 100}
@@ -108,7 +105,7 @@ class TestDistributedCommandInvokerIntegration:
             assert result == {'content': 'Test response'}
             
             mock_enqueue.assert_called_once()
-            assert mock_enqueue.call_args.kwargs.get("queue_name") == "worker.worker-1"
+            assert mock_enqueue.call_args.kwargs.get("queue_name") == "test-tenant-123:worker.worker-1"
     
     @pytest.mark.asyncio
     @pytest.mark.requires_vault
@@ -117,9 +114,12 @@ class TestDistributedCommandInvokerIntegration:
         invoker = DistributedCommandInvoker()
         
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness, \
-             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1'), \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
+                 'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.store_command_data',
+                 return_value='cmd:data:test',
+             ), patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
                  return_value={'content': 'Tenant response'},
              ):
@@ -129,8 +129,9 @@ class TestDistributedCommandInvokerIntegration:
             mock_readiness_service.get_all_workers = Mock(return_value={
                 'tenant-worker-1': Mock(
                     worker_id='tenant-worker-1',
+                    assigned_tenant_id='test-tenant-123',
                     state=Mock(value='ready'),
-                    capabilities=['model_inference'],
+                    serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                     active_commands=0,
                     max_concurrency=5,
                     tool_count=10,
@@ -140,17 +141,12 @@ class TestDistributedCommandInvokerIntegration:
                     startup_time=1234567800
                 )
             })
-            mock_readiness_service.get_worker_info = Mock(return_value=Mock(
-                state=Mock(value='ready'),
-                active_commands=0,
-                max_concurrency=5,
-                warmup_completed=True,
-                last_heartbeat=1234567890
-            ))
+            mock_readiness_service.get_worker_info = Mock(side_effect=lambda wid: mock_readiness_service.get_all_workers().get(wid))
             mock_readiness_service.get_readiness_stats = Mock(return_value={
                 'total_workers': 1,
                 'ready_workers': 1
             })
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -166,12 +162,15 @@ class TestDistributedCommandInvokerIntegration:
                     model_settings={"provider": "openai", "model_name": "gpt-4o-mini"}
                 )
             )
-            command.tenant_id = "test-tenant-123"
+            # Stamp the routing context, not a stray attribute: Command has no
+            # tenant_id property, so the old `command.tenant_id = ...` never
+            # reached TenantDomainFilter and this dispatched tenant-less work.
+            command.distributed_context.tenant_id = "test-tenant-123"
             
             # Execute with tenant routing
             result = invoker.execute_command(
                 command,
-                strategy_override="tenant_affinity"
+                strategy_override="seat_spread"
             )
             
             assert result is not None
@@ -184,9 +183,12 @@ class TestDistributedCommandInvokerIntegration:
         invoker = DistributedCommandInvoker()
         
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness, \
-             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
+             patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1'), \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
+                 'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.store_command_data',
+                 return_value='cmd:data:test',
+             ), patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
                  return_value={'content': 'Specific worker response'},
              ):
@@ -196,8 +198,9 @@ class TestDistributedCommandInvokerIntegration:
             mock_readiness_service.get_all_workers = Mock(return_value={
                 'specific-worker-123': Mock(
                     worker_id='specific-worker-123',
+                    assigned_tenant_id='test-tenant-123',
                     state=Mock(value='ready'),
-                    capabilities=['model_inference'],
+                    serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                     active_commands=0,
                     max_concurrency=5,
                     tool_count=10,
@@ -207,13 +210,8 @@ class TestDistributedCommandInvokerIntegration:
                     startup_time=1234567800
                 )
             })
-            mock_readiness_service.get_worker_info = Mock(return_value=Mock(
-                state=Mock(value='ready'),
-                active_commands=0,
-                max_concurrency=5,
-                warmup_completed=True,
-                last_heartbeat=1234567890
-            ))
+            mock_readiness_service.get_worker_info = Mock(side_effect=lambda wid: mock_readiness_service.get_all_workers().get(wid))
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -223,6 +221,7 @@ class TestDistributedCommandInvokerIntegration:
             from motet.core.commands.command_data_classes import ModelInferenceData
             command = model_inference(
                 task_id="specific-test-123",
+                tenant_id="test-tenant-123",
                 data=ModelInferenceData(
                     messages=messages,
                     model_settings={"model": "gpt-4o-mini", "provider": "openai"}
@@ -251,6 +250,7 @@ class TestDistributedCommandInvokerIntegration:
                 'ready_workers': 0,
                 'workers': {}
             })
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -273,8 +273,9 @@ class TestDistributedCommandInvokerIntegration:
             mock_readiness_service.get_all_workers = Mock(return_value={
                 'worker-1': Mock(
                     worker_id='worker-1',
+                    assigned_tenant_id='platform',
                     state=Mock(value='ready'),
-                    capabilities=['model_inference'],
+                    serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                     active_commands=1,
                     max_concurrency=5,
                     tool_count=10,
@@ -285,8 +286,9 @@ class TestDistributedCommandInvokerIntegration:
                 ),
                 'worker-2': Mock(
                     worker_id='worker-2',
+                    assigned_tenant_id='platform',
                     state=Mock(value='busy'),
-                    capabilities=['data_processing'],
+                    serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                     active_commands=5,
                     max_concurrency=5,
                     tool_count=8,
@@ -305,6 +307,7 @@ class TestDistributedCommandInvokerIntegration:
                     last_heartbeat=1234567890
                 ) if wid in ['worker-1', 'worker-2'] else None
             )
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -323,6 +326,7 @@ class TestDistributedCommandInvokerIntegration:
         with patch('motet.core.workers.command_invoker.get_readiness_service') as mock_readiness:
             mock_readiness_service = Mock()
             mock_readiness_service.get_all_workers = Mock(return_value={})
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -367,7 +371,7 @@ class TestAPIIntegration:
             
             # Simulate the endpoint logic
             text = "Test message"
-            strategy = "tenant_affinity"
+            strategy = "seat_spread"
             tenant_id = "test-tenant"
             target_worker_id = None
             
@@ -380,6 +384,7 @@ class TestAPIIntegration:
             from motet.core.commands.command_data_classes import ModelInferenceData
             model_cmd = model_inference(
                 task_id=f"new-routing-test-{int(1234567890)}",
+                tenant_id="test-tenant-123",
                 data=ModelInferenceData(
                     messages=messages,
                     model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.1, "max_tokens": 200}
@@ -465,6 +470,7 @@ class TestErrorHandling:
                 'total_workers': 0,
                 'ready_workers': 0
             })
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -474,6 +480,7 @@ class TestErrorHandling:
             from motet.core.commands.command_data_classes import ModelInferenceData
             command = model_inference(
                 task_id="fail-test-123",
+                tenant_id="test-tenant-123",
                 data=ModelInferenceData(
                     messages=messages,
                     model_settings={"model": "gpt-4o-mini", "provider": "openai"}
@@ -498,6 +505,9 @@ class TestPerformance:
              patch('motet.core.workers.taskiq_app.enqueue_process_command', return_value='taskiq-waiter-1') as mock_enqueue, \
              patch('motet.core.distributed.task_control.wait_for_command_outcome', return_value='completed'), \
              patch(
+                 'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.store_command_data',
+                 return_value='cmd:data:test',
+             ), patch(
                  'motet.core.distributed.redis_command_data_manager.RedisCommandDataManager.retrieve_command_wait_outcome',
                  return_value={'content': 'Performance test response'},
              ):
@@ -507,8 +517,9 @@ class TestPerformance:
             mock_readiness_service.get_all_workers = Mock(return_value={
                 'perf-worker-1': Mock(
                     worker_id='perf-worker-1',
+                    assigned_tenant_id='test-tenant-123',
                     state=Mock(value='ready'),
-                    capabilities=['model_inference'],
+                    serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                     active_commands=0,
                     max_concurrency=10,
                     tool_count=10,
@@ -518,17 +529,12 @@ class TestPerformance:
                     startup_time=1234567800
                 )
             })
-            mock_readiness_service.get_worker_info = Mock(return_value=Mock(
-                state=Mock(value='ready'),
-                active_commands=0,
-                max_concurrency=10,
-                warmup_completed=True,
-                last_heartbeat=1234567890
-            ))
+            mock_readiness_service.get_worker_info = Mock(side_effect=lambda wid: mock_readiness_service.get_all_workers().get(wid))
             mock_readiness_service.get_readiness_stats = Mock(return_value={
                 'total_workers': 1,
                 'ready_workers': 1
             })
+            mock_readiness_service.routing_workers = lambda tenant_id: (mock_readiness_service.get_all_workers(), False)
             mock_readiness.return_value = mock_readiness_service
             
             invoker.initialize()
@@ -540,6 +546,7 @@ class TestPerformance:
                 from motet.core.commands.command_data_classes import ModelInferenceData
                 command = model_inference(
                     task_id=f"perf-test-{i}",
+                    tenant_id="test-tenant-123",
                     data=ModelInferenceData(
                         messages=messages,
                         model_settings={"provider": "openai", "model_name": "gpt-4o-mini"}

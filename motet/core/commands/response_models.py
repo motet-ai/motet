@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-08
 
 Description:
     Comprehensive response models for distributed commands in the Motet distributed framework.
@@ -17,7 +17,7 @@ Dependencies:
     - pydantic: Data validation and model definitions
     - datetime: Timestamp and time-based operations
     - typing: Type hints and annotations
-    - Worker capability system
+    - Component routing (the component each command belongs to)
     - Response and error handling
 
 Usage:
@@ -30,9 +30,9 @@ Usage:
     envelope = parse_command_envelope(payload)
     data = envelope.data
     
-    # Create command result
-    result = CommandResult(
-        success=True,
+    # A success envelope
+    result = BaseCommandResponse(
+        status="success",
         data={"result": "success"},
         metadata=CommandMetadata(
             command_id="cmd_123",
@@ -54,7 +54,7 @@ Notes:
     - Supports performance metrics and execution metadata
     - Includes worker information and pool type tracking
     - Supports streaming responses and progress tracking
-    - Integrates with distributed worker routing and capability management
+    - Integrates with distributed worker routing by component
     - Supports comprehensive observability and monitoring
 """
 
@@ -63,7 +63,6 @@ from typing import Any, Dict, List, Literal, Optional
 from datetime import datetime
 from pydantic import BaseModel, Field, model_validator, ConfigDict, ValidationError
 
-from .capabilities import WorkerCapability
 
 
 class CommandError(BaseModel):
@@ -115,6 +114,32 @@ class CommandError(BaseModel):
     )
 
 
+def spend_amount(raw: Any) -> Optional[float]:
+    """A spend figure as a float, or None when ``raw`` is not a finite number at or above zero."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    amount = float(raw)
+    if amount != amount or amount in (float("inf"), float("-inf")) or amount < 0:
+        return None
+    return amount
+
+
+def merge_spend(total: Optional[float], more: Any) -> Optional[float]:
+    """``total`` plus ``more``. None stays None until a number is added: unknown, not free."""
+    amount = spend_amount(more)
+    if amount is None:
+        return total
+    return (total or 0.0) + amount
+
+
+def metadata_spend(metadata: Any) -> Optional[float]:
+    """``spend_usd`` from a command's envelope metadata, given as a model or a dict."""
+    if metadata is None:
+        return None
+    raw = metadata.get("spend_usd") if isinstance(metadata, dict) else getattr(metadata, "spend_usd", None)
+    return spend_amount(raw)
+
+
 class CommandMetadata(BaseModel):
     """
     Standard execution metadata for all commands.
@@ -162,10 +187,10 @@ class CommandMetadata(BaseModel):
         description="Number of retry attempts for this command"
     )
     
-    # Capabilities and resources
-    capabilities_used: List[WorkerCapability] = Field(
-        default_factory=list,
-        description="Worker capabilities required/used for execution"
+    # Component and resources
+    component: Optional[str] = Field(
+        None,
+        description="The component the command belongs to, which decided where it ran (core, core.media, platform, mcp, bundle:<id>, ...)"
     )
     resource_usage: Optional[Dict[str, Any]] = Field(
         None,
@@ -174,6 +199,14 @@ class CommandMetadata(BaseModel):
     data_size_bytes: Optional[int] = Field(
         None,
         description="Size of response data in bytes (useful for large results)"
+    )
+    spend_usd: Optional[float] = Field(
+        None,
+        description=(
+            "Estimated USD of the priced model calls made by this command and by the commands it "
+            "waited for. Absent when none of them was priced: unknown, not free."
+        ),
+        json_schema_extra={"example": 0.0061},
     )
     
     # Streaming metadata (ADR-0028 integration)
@@ -207,7 +240,7 @@ class CommandMetadata(BaseModel):
                 "queue_time_ms": 45.2,
                 "worker_id": "worker-1",
                 "retry_count": 0,
-                "capabilities_used": ["tool_execution"],
+                "component": "core",
                 "resource_usage": {
                     "api_calls": 2,
                     "tokens_used": 150
@@ -222,8 +255,8 @@ class CommandMetadata(BaseModel):
 class CommandExecutionError(Exception):
     """Raised by ``motet.do()`` when a command fails (ADR-0133).
 
-    Bundle authors catch this via ``from motet_sdk import CommandExecutionError``.
-    The SDK bridge replaces the SDK stub with this class so ``except`` matches.
+    Bundle code catches the SDK's own class (``from motet_sdk import
+    CommandExecutionError``), which its bundle process raises.
     """
 
     def __init__(
@@ -402,7 +435,7 @@ class BaseCommandResponse(BaseModel):
                             "execution_time_ms": 1500.0,
                             "worker_id": "worker-1",
                             "retry_count": 0,
-                            "capabilities_used": ["tool_execution"]
+                            "component": "core"
                         },
                         "warnings": []
                     }
@@ -425,7 +458,7 @@ class BaseCommandResponse(BaseModel):
                             "execution_time_ms": 30000.0,
                             "worker_id": "worker-2",
                             "retry_count": 2,
-                            "capabilities_used": ["tool_execution"]
+                            "component": "core"
                         },
                         "warnings": []
                     }
@@ -455,7 +488,7 @@ class BaseCommandResponse(BaseModel):
                             "execution_time_ms": 5000.0,
                             "worker_id": "worker-3",
                             "retry_count": 0,
-                            "capabilities_used": ["workflow_execution"]
+                            "component": "core"
                         },
                         "warnings": ["Some operations took longer than expected"]
                     }
@@ -501,11 +534,11 @@ def child_command_envelope(
     try:
         meta = CommandMetadata.model_validate(meta_raw)
     except ValidationError:
-        meta = CommandMetadata(
-            command_id=command_id,
-            command_type=command_type,
-            execution_time_ms=float(meta_raw.get("execution_time_ms") or 0.0),
-        )
+        meta = CommandMetadata.model_validate({
+            "command_id": command_id,
+            "command_type": command_type,
+            "execution_time_ms": float(meta_raw.get("execution_time_ms") or 0.0),
+        })
 
     if error:
         err_raw = dict(error) if isinstance(error, dict) else {}

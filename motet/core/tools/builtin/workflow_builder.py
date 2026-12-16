@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-12-09
 
 Description:
     Built-in tool ``core.workflow_builder`` that lets an agent author a workflow
-    in bundle YAML shape, validate it, execute it ephemerally, register it as a
-    callable ``workflow_<id>`` tool (``user.*`` namespace), or unregister a prior
-    LLM-authored definition. Delegates to ``motet.core.workflow.builder``.
+    in bundle YAML shape, validate it, execute it ephemerally, register it as
+    the person's own callable ``workflow_<id>`` tool (``user.<handle>.<local>``),
+    share it with the project it was registered in or stop, or unregister or
+    export one. Delegates to ``motet.core.workflow.builder``.
 
 Dependencies:
     - pydantic: Parameter schema for the tool
@@ -25,10 +26,15 @@ Usage:
         yaml="workflow_id: brief\\nname: Brief\\nsteps:\\n  ...",
     )
     core.workflow_builder(mode="register", yaml=..., replace=False)
-    core.workflow_builder(mode="unregister", workflow_id="user.acme.brief")
+    core.workflow_builder(mode="share", workflow_id="user.k3x9q2a1.brief", shared=True)
+    core.workflow_builder(mode="unregister", workflow_id="user.k3x9q2a1.brief")
 
 Notes:
-    - Registered workflows become discoverable as ``workflow_user.<owner>.<name>``.
+    - Registered workflows become discoverable as ``workflow_user.<handle>.<name>``:
+      to the person only, and to everyone in its project once shared.
+    - Register and share wait for the person's yes (``asks_person``, for those
+      modes only); an organization tool-policy rule allowing the tool by name
+      turns that off.
     - Allowlisted step command_types: core.tool_execution, core.transform,
       core.workflow_execution.
     - YAML contract and placeholders live in developer docs; call
@@ -42,9 +48,10 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 
-from ...workflow.builder import run_workflow_builder, sanitize_scope_slug
+from ...workflow.builder import run_workflow_builder
 from ..protocol import err, ok
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
 
 _YAML_TEMPLATE = """\
 workflow_id: my_workflow
@@ -79,34 +86,41 @@ steps:
 
 _TOOL_DESCRIPTION = (
     "Author a multi-step Motet workflow from YAML (same shape as bundle "
-    "workflows/*.yaml). "
+    "workflows/*.yaml). Use when the user wants a reusable pipeline saved as "
+    "a workflow_* tool; for a one-off task, call the tools directly instead. "
     "Recipe: (1) mode=validate until ok, (2) mode=execute with context covering "
-    "required_inputs to dry-run, (3) mode=register to persist as "
-    "workflow_user.<owner>.<local>. Also: unregister, export (bundle YAML). "
+    "required_inputs to dry-run, (3) mode=register to save it as the person's "
+    "own workflow_user.<handle>.<local>, which only they can list, find and run. "
+    "mode=share (shared=true) shares a saved workflow with the project it was "
+    "saved in, so everyone working there can run it; shared=false stops. "
+    "Register and share wait for the person's yes. "
+    "Also: unregister, export (bundle YAML). "
     "Allowed command_type: core.tool_execution, core.transform, "
     "core.workflow_execution. Discover tools with core.tools_search; "
-    "use core.command_describe on core.transform for operation types "
+    "call core.command_describe on core.transform for operation types "
     "(mcp_text unwraps MCP envelopes; playwright_result then json_parse "
     "for Playwright browser_evaluate reports). "
+    "Each mode returns ok with its result (validation errors, dry-run step "
+    "results, the registered workflow_id, the share state, or exported YAML). "
     "If validate fails, do not guess — call core.docs_read: "
-    "doc_id=11-workflow-system section='YAML structure' (contract, "
+    "doc_id=workflow-system section='YAML structure' (contract, "
     "placeholders, required_inputs vs input_parameters); "
     "section='Runtime-authored workflows (`user.*`)' for the register path; "
-    "doc_id=17-building-workflows for the authoring tutorial. "
+    "doc_id=building-workflows for the authoring tutorial. "
     "Omit doc_id on core.docs_read to list the catalog. "
     "Minimal template:\n" + _YAML_TEMPLATE
 )
 
 
 class WorkflowBuilderParams(BaseModel):
-    """Parameters for core.workflow_builder."""
+    """The workflow YAML and what to do with it."""
 
     mode: str = Field(
         ...,
         description=(
             "Builder mode. Recommended order when authoring: "
             "'validate' → 'execute' (with context) → 'register'. "
-            "Also: 'unregister' (remove user.*), 'export' (bundle-shaped YAML)."
+            "Also: 'share' (with shared), 'unregister' (remove user.*), 'export' (bundle-shaped YAML)."
         ),
     )
     yaml: Optional[str] = Field(
@@ -115,14 +129,15 @@ class WorkflowBuilderParams(BaseModel):
             "Bundle-shaped workflow YAML. Required for validate/execute/register. "
             "Must include workflow_id; required_inputs as a string list; steps as a "
             "map with command_type + command_data. Read core.docs_read "
-            "doc_id=11-workflow-system section='YAML structure' for the contract."
+            "doc_id=workflow-system section='YAML structure' for the contract."
         ),
     )
     workflow_id: Optional[str] = Field(
         default=None,
         description=(
             "Optional id override for validate/execute/register (rewritten to "
-            "user.<owner>.<local>). Required for unregister/export of an existing id."
+            "user.<handle>.<local>, the handle the person's own). Required for share, "
+            "unregister and export of an existing id."
         ),
     )
     context: Optional[Dict[str, Any]] = Field(
@@ -134,43 +149,40 @@ class WorkflowBuilderParams(BaseModel):
     )
     replace: bool = Field(
         default=False,
-        description="When true, allow overwriting an existing user.* workflow on register.",
+        description="When true, allow overwriting the person's own user.* workflow on register.",
+    )
+    shared: bool = Field(
+        default=True,
+        description="For mode=share: true shares the workflow with its project, false stops sharing it.",
     )
 
 
-def _get_motet_context_optional() -> Any:
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
+#: The modes that save or share a workflow for others' agents: each waits for the person's yes.
+ASKING_MODES = frozenset({"register", "share"})
 
 
-def _scope_slug_from_motet(motet: Any) -> str:
-    if motet is None:
-        return "default"
-    tenant = getattr(motet, "tenant_id", None) or ""
-    principal = getattr(motet, "principal_id", None) or ""
-    return sanitize_scope_slug(tenant or principal or "default")
+def asks_person(params: Dict[str, Any]) -> bool:
+    """A register or a share asks the person first (``call_gate.asks_person``)."""
+    return str((params or {}).get("mode") or "").strip().lower() in ASKING_MODES
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Author / validate / execute / register / unregister a workflow definition."""
+    """Author / validate / execute / register / share / unregister / export a workflow definition."""
     try:
         parsed = WorkflowBuilderParams(**(params or {}))
     except Exception as exc:
         return err(f"validation error: {exc}")
 
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     result = run_workflow_builder(
         mode=parsed.mode,
         yaml_text=parsed.yaml,
         workflow_id=parsed.workflow_id,
         context=parsed.context,
         replace=bool(parsed.replace),
-        scope_slug=_scope_slug_from_motet(motet),
+        shared=bool(parsed.shared),
         motet=motet,
+        side="command",
     )
     payload = result.to_dict()
     if not result.ok:
@@ -194,6 +206,8 @@ def register(registry: ToolRegistry) -> None:
         default_timeout_seconds=120.0,
         suggested_max_calls=4,
         cost_class="medium",
+        presentation={"activity": "Building a workflow"},
+        asks_person=asks_person,
     )
 
 

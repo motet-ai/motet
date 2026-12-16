@@ -1,0 +1,7 @@
+format_version: "1"
+# One MCP server; its name is the server id, so its tools are mcp.weather.<tool>.
+type: mcp
+namespace: "weather"
+name: "weather"
+version: "0.1.0"
+description: "Weather forecasts and current conditions (AccuWeather)"

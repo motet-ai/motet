@@ -1,0 +1,17 @@
+format_version: "1"
+type: tools
+namespace: "deep-research"
+name: "deep-research-tools"
+version: "0.1.0"
+description: "The commands and tools of the deep-research bundle."
+# Its code reaches the agents and workflows of the deep-research bundle.
+depends_on:
+  - deep-research
+load_order:
+  - commands
+  - tools
+  - workflows
+# What the code may reach through MotetContext (nothing it does not name).
+permissions:
+  tools: ["core.web_search", "core.http_get_browser"]
+  models: infer

@@ -5,38 +5,44 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-03
+Last Modified: 2026-10-12
 
 Description:
-Unit tests for the expert-panel bundle's recall_discussion tool. The panel
-itself is three core.agent_turn steps with no custom command code, so the
-recall path is the bundle's only Python surface — and the place where it can
-silently return nothing by querying tags no one writes. These tests pin the
-recall contract to what core.finalize_turn actually stores: an
-"agent:<agent_id>" tag and an agent_id in metadata.
+Unit tests for the expert-panel bundle's Python surface: the
+record_discussion workflow step, which keeps each finished panel in the
+bundle's user-scoped motet.state and passes the synthesis through, and the
+recall_discussion tool, which reads those panels back by topic. Recall is
+where a bundle can silently return nothing, so these tests drive it with
+exactly what record_discussion writes.
 
 Dependencies:
 - pytest
-- motet_sdk.testing.MockMotetContext: SDK test double for MotetContext
+- motet_sdk.testing.MockMotetContext: SDK test double with in-memory state
 - _expert_panel_test_loader: canonical-name bundle module loading
 
 Usage:
   pytest tests/unit/bundles/test_expert_panel_bundle.py -q
 
 Notes:
-- No memory backend or LLM is involved: memory is injected as a mock through
-  MockMotetContext and get_motet_context is monkeypatched.
+- No stack or LLM is involved: MockMotetContext's state is in memory and
+  get_motet_context is monkeypatched for the tool.
 """
 
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock
 
 import pytest
 
 from motet_sdk.testing import MockMotetContext
 
-from _expert_panel_test_loader import load_tool_module
+from _expert_panel_test_loader import load_command_module, load_tool_module
+
+
+@pytest.fixture(scope="module")
+def record_mod():
+    return load_command_module("record_discussion")
 
 
 @pytest.fixture(scope="module")
@@ -44,125 +50,161 @@ def recall_mod():
     return load_tool_module("recall_discussion")
 
 
-def _turn_memory(agent: str, topic: str, *, in_metadata: bool = True) -> dict:
-    """A response as core.finalize_turn stores it."""
-    agent_id = f"expert-panel.{agent}"
-    return {
-        "content": f"Analysis of {topic} from the {agent} perspective.",
-        "type": "assistant_response",
-        "tags": ["conversation:conv-1", f"agent:{agent_id}", "wm", "stm"],
-        "metadata": {"agent_id": agent_id, "conversation_id": "conv-1"} if in_metadata else {},
-        "created_at": "2026-08-03T00:00:00Z",
+def _record(record_mod, motet, topic: str, tag: str = "") -> dict:
+    return record_mod.record_discussion(
+        record_mod.RecordDiscussionData(
+            topic=topic,
+            optimist=f"Optimist on {topic}{tag}",
+            skeptic=f"Skeptic on {topic}{tag}",
+            synthesizer=f"Synthesis of {topic}{tag}",
+        ),
+        motet,
+    )
+
+
+def _ctx(recall_mod, monkeypatch, motet=None) -> MockMotetContext:
+    motet = motet or MockMotetContext()
+    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: motet)
+    return motet
+
+
+# --- record_discussion -------------------------------------------------------
+
+
+def test_record_keeps_the_panel_and_passes_the_synthesis_through(record_mod):
+    motet = MockMotetContext(conversation_id="conv-1")
+
+    result = _record(record_mod, motet, "Four-day work week")
+
+    assert result["final_response"] == "Synthesis of Four-day work week"
+    assert result["store_status"] == "stored"
+    assert result["state_key"] == "panel:four-day-work-week"
+    stored = motet.state.get("panel:four-day-work-week", scope="user")
+    assert stored["topic"] == "Four-day work week"
+    [discussion] = stored["discussions"]
+    assert discussion["conversation_id"] == "conv-1"
+    assert discussion["contributions"] == {
+        "optimist": "Optimist on Four-day work week",
+        "skeptic": "Skeptic on Four-day work week",
+        "synthesizer": "Synthesis of Four-day work week",
     }
 
 
-def _ctx(items, recall_mod, monkeypatch) -> Mock:
-    memory = Mock()
-    memory.recall = Mock(return_value=items)
-    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: MockMotetContext(memory=memory))
-    return memory
+def test_record_keeps_the_latest_three_panels_within_the_value_limit(record_mod):
+    motet = MockMotetContext()
+    for n in range(5):
+        record_mod.record_discussion(
+            record_mod.RecordDiscussionData(
+                topic="remote work", optimist="o" * 50_000, skeptic=f"run {n}", synthesizer="s" * 50_000
+            ),
+            motet,
+        )
+
+    stored = motet.state.get("panel:remote-work", scope="user")
+    assert [d["contributions"]["skeptic"] for d in stored["discussions"]] == ["run 2", "run 3", "run 4"]
+    assert all(len(d["contributions"]["optimist"]) == 20_000 for d in stored["discussions"])
+    assert len(json.dumps(stored).encode("utf-8")) <= 256 * 1024
 
 
-def test_recall_queries_the_tags_finalize_turn_writes(recall_mod, monkeypatch):
-    """The panel stores "agent:<id>" tags; querying a "panel" tag finds nothing."""
-    memory = _ctx([_turn_memory("optimist", "remote work")], recall_mod, monkeypatch)
+def test_record_failure_does_not_fail_the_panel(record_mod):
+    state = Mock()
+    state.get = Mock(return_value=None)
+    state.set = Mock(side_effect=RuntimeError("state backend down"))
+    motet = MockMotetContext(state=state)
 
-    recall_mod.recall_discussion({"topic": "remote work"})
+    result = _record(record_mod, motet, "remote work")
 
-    tags = memory.recall.call_args.kwargs["tags"]
-    assert tags == [
-        "agent:expert-panel.optimist",
-        "agent:expert-panel.skeptic",
-        "agent:expert-panel.synthesizer",
+    assert result["final_response"] == "Synthesis of remote work"
+    assert result["store_status"] == "error"
+    assert "state backend down" in result["store_error"]
+
+
+# --- recall_discussion -------------------------------------------------------
+
+
+def test_recall_returns_all_three_perspectives(record_mod, recall_mod, monkeypatch):
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "remote work")
+
+    result = recall_mod.recall_discussion({"topic": "Remote work"})
+
+    assert result["recall_path"] == "exact"
+    assert result["result_count"] == 3
+    assert result["perspectives_found"] == ["optimist", "skeptic", "synthesizer"]
+    assert [r["perspective"] for r in result["results"]] == ["optimist", "skeptic", "synthesizer"]
+    assert {r["state_key"] for r in result["results"]} == {"panel:remote-work"}
+
+
+def test_recall_lists_the_newest_panel_first(record_mod, recall_mod, monkeypatch):
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "remote work", " (first)")
+    _record(record_mod, motet, "remote work", " (second)")
+
+    result = recall_mod.recall_discussion({"topic": "remote work", "perspective": "synthesizer"})
+
+    assert [r["content"] for r in result["results"]] == [
+        "Synthesis of remote work (second)",
+        "Synthesis of remote work (first)",
     ]
 
 
-def test_recall_returns_all_three_perspectives(recall_mod, monkeypatch):
-    _ctx(
-        [
-            _turn_memory("optimist", "remote work"),
-            _turn_memory("skeptic", "remote work"),
-            _turn_memory("synthesizer", "remote work"),
-        ],
-        recall_mod,
-        monkeypatch,
-    )
-
-    result = recall_mod.recall_discussion({"topic": "remote work"})
-
-    assert result["result_count"] == 3
-    assert result["perspectives_found"] == ["optimist", "skeptic", "synthesizer"]
-
-
-def test_perspective_derived_from_agent_tag_without_metadata(recall_mod, monkeypatch):
-    _ctx([_turn_memory("skeptic", "remote work", in_metadata=False)], recall_mod, monkeypatch)
-
-    result = recall_mod.recall_discussion({"topic": "remote work"})
-
-    assert result["perspectives_found"] == ["skeptic"]
-
-
-def test_perspective_filter_narrows_to_one_agent(recall_mod, monkeypatch):
-    memory = _ctx(
-        [_turn_memory("skeptic", "remote work"), _turn_memory("optimist", "remote work")],
-        recall_mod,
-        monkeypatch,
-    )
+def test_perspective_filter_narrows_to_one_agent(record_mod, recall_mod, monkeypatch):
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "remote work")
 
     result = recall_mod.recall_discussion({"topic": "remote work", "perspective": "skeptic"})
 
-    assert memory.recall.call_args.kwargs["tags"] == ["agent:expert-panel.skeptic"]
     assert result["perspectives_found"] == ["skeptic"]
-
-
-def test_synthesis_alias_maps_to_synthesizer(recall_mod, monkeypatch):
-    memory = _ctx([_turn_memory("synthesizer", "remote work")], recall_mod, monkeypatch)
-
-    recall_mod.recall_discussion({"topic": "remote work", "perspective": "synthesis"})
-
-    assert memory.recall.call_args.kwargs["tags"] == ["agent:expert-panel.synthesizer"]
-
-
-def test_non_panel_memories_are_dropped(recall_mod, monkeypatch):
-    """Tag filters are OR-matched upstream, so foreign memories can come back."""
-    stray = {
-        "content": "Remote work notes from some other agent.",
-        "tags": ["conversation:conv-1", "agent:core.default"],
-        "metadata": {"agent_id": "core.default"},
-    }
-    _ctx([stray, _turn_memory("optimist", "remote work")], recall_mod, monkeypatch)
-
-    result = recall_mod.recall_discussion({"topic": "remote work"})
-
     assert result["result_count"] == 1
-    assert result["perspectives_found"] == ["optimist"]
 
 
-def test_topic_recall_asks_core_for_a_strict_relevance_floor(recall_mod, monkeypatch):
-    """
-    Topic filtering belongs on MemoryManager (query coverage, head-biased).
-    This tool must request a strict floor so buried single-word hits stay out.
-    """
-    memory = _ctx([], recall_mod, monkeypatch)
+@pytest.mark.parametrize("alias,expected", [("synthesis", "synthesizer"), ("moderator", "synthesizer"),
+                                            ("critic", "skeptic")])
+def test_perspective_aliases(record_mod, recall_mod, monkeypatch, alias, expected):
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "remote work")
 
-    recall_mod.recall_discussion({"topic": "AI and future jobs"})
+    result = recall_mod.recall_discussion({"topic": "remote work", "perspective": alias})
 
-    kwargs = memory.recall.call_args.kwargs
-    assert kwargs["query"] == "AI and future jobs"
-    assert kwargs["min_relevance"] == 0.8
+    assert result["perspectives_found"] == [expected]
 
 
-def test_limit_caps_results_after_formatting(recall_mod, monkeypatch):
-    memory = _ctx(
-        [_turn_memory(a, "remote work") for a in ("optimist", "skeptic", "synthesizer")],
-        recall_mod,
-        monkeypatch,
-    )
+def test_recall_matches_topics_covering_the_query(record_mod, recall_mod, monkeypatch):
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "AI and the future of jobs")
+    _record(record_mod, motet, "remote work")
+
+    result = recall_mod.recall_discussion({"topic": "future jobs AI"})
+
+    assert result["recall_path"] == "topic_match"
+    assert {r["topic"] for r in result["results"]} == {"AI and the future of jobs"}
+
+
+def test_recall_does_not_invent_hits(record_mod, recall_mod, monkeypatch):
+    """A topic sharing one word of the query is not a match."""
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "remote work")
+
+    result = recall_mod.recall_discussion({"topic": "remote sensing satellites"})
+
+    assert result["result_count"] == 0
+    assert result["recall_path"] == "none"
+
+
+def test_recall_is_per_user(record_mod, recall_mod, monkeypatch):
+    motet = MockMotetContext()
+    _record(record_mod, motet, "remote work")
+    _ctx(recall_mod, monkeypatch, MockMotetContext(principal_id="someone-else", state=motet.state))
+
+    assert recall_mod.recall_discussion({"topic": "remote work"})["result_count"] == 0
+
+
+def test_limit_caps_results(record_mod, recall_mod, monkeypatch):
+    motet = _ctx(recall_mod, monkeypatch)
+    _record(record_mod, motet, "remote work")
 
     result = recall_mod.recall_discussion({"topic": "remote work", "limit": 2})
 
-    # Over-fetch upstream so perspective derivation has candidates to keep.
-    assert memory.recall.call_args.kwargs["limit"] > 2
     assert result["result_count"] == 2
 
 
@@ -175,12 +217,12 @@ def test_reports_missing_context(recall_mod, monkeypatch):
     assert result["error"]
 
 
-def test_reports_memory_failure(recall_mod, monkeypatch):
-    memory = Mock()
-    memory.recall = Mock(side_effect=RuntimeError("vector store down"))
-    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: MockMotetContext(memory=memory))
+def test_reports_state_failure(recall_mod, monkeypatch):
+    state = Mock()
+    state.get = Mock(side_effect=RuntimeError("state backend down"))
+    _ctx(recall_mod, monkeypatch, MockMotetContext(state=state))
 
     result = recall_mod.recall_discussion({"topic": "remote work"})
 
     assert result["result_count"] == 0
-    assert "vector store down" in result["error"]
+    assert "state backend down" in result["error"]

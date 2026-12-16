@@ -27,7 +27,7 @@ graph TD
  R["orchestration/.../turn/resume<br/>(handback: keep budget)"] --> C
  B["orchestration/.../budget_continue<br/>(Continue: fresh budget)"] --> C
  F["interfaces/api/openai_compat<br/>(reads to resolve tool_call_id → checkpoint)"] --> C
- C --> Redis[("Redis<br/>TTL'd record + indexes")]
+ C --> Redis[("Redis<br/>sealed TTL'd record + id indexes")]
 ```
 
 While the store lived under the ReAct strategy package (`reasoning/react/`), the facade
@@ -42,8 +42,8 @@ layers, so all three callers depend downward.
 
 | Module | Purpose |
 |--------|---------|
-| `checkpoint.py` | `TurnCheckpoint` / `CheckpointKind` plus store/load/index helpers; Redis blobs are nested v1 (`schema_version` + `identity` / `loop_state` / `handback`) with flat dual-read for older blobs; handback indexes by `tool_call_id`, budget Continue by conversation+kind |
-| `redis_store.py` | Shared Redis blob/index helpers + principal assert, conversation bind, handback observation validation (used by turn + workflow checkpoint stores) |
+| `checkpoint.py` | `TurnCheckpoint` / `CheckpointKind` plus store/load/index helpers; a checkpoint made in a schedule's fire names the schedule (`fired_by`, read from the running command), so the turn's resume stays that schedule's work; a checkpoint is a sealed hash (`_envelope` under the tenant's key, context `turn_checkpoint`; the blob inside is nested v1: `schema_version` + `identity` / `loop_state` / `handback`, explicit `checkpoint_kind`) with a day's TTL, change-logged as stored (family `turn`); load opens it under the caller's tenant and project and reads only that shape, and a row that does not open is `RecordUnreadable`, never absent; handback indexes by `tool_call_id`, budget Continue by conversation+kind (ids, in clear, change-logged too); a checkpoint needs a tenant |
+| `redis_store.py` | Shared Redis helpers: the sealed blob (`queue_sealed_blob` and `queue_id_index` queue a store's checkpoint, its handles and their change-log entries on one pipeline; `load_sealed_blob` opens one, on the encrypted payload store), the clear JSON blob for ids and control signals, id-index lookup and clear, principal assert, conversation bind, handback observation validation (used by turn + workflow checkpoint stores and migration 0012) |
 | `ownership.py` | Shared `classify_turn_ownership` → `execute` \| `handback_all` (issue #157) plus `split_calls_by_ownership` for mixed-turn execute-at-resume (issue #159); consumed by agentic loop + OpenAI HOSTED_TOOLS |
 
 ## Usage
@@ -68,8 +68,8 @@ checkpoint = TurnCheckpoint(tenant_id=tenant_id,
 store_turn_checkpoint(checkpoint)
 
 # On resume: callers usually hold only a tool_call_id, so resolve it first.
-checkpoint_id = find_checkpoint_id_by_tool_call(tenant_id=tenant_id, motet_id=motet_id, tool_call_id="call_1")
-cp = load_turn_checkpoint(tenant_id=tenant_id, motet_id=motet_id, checkpoint_id=checkpoint_id)
+checkpoint_id = find_checkpoint_id_by_tool_call(tenant_id=tenant_id, project_id=project_id, tool_call_id="call_1")
+cp = load_turn_checkpoint(tenant_id=tenant_id, project_id=project_id, checkpoint_id=checkpoint_id)
 ```
 
 ## Behavior worth knowing
@@ -77,10 +77,14 @@ cp = load_turn_checkpoint(tenant_id=tenant_id, motet_id=motet_id, checkpoint_id=
 - **Reads are non-consuming.** Resume is retried in practice (clients re-POST
  tool results), so loading a checkpoint must be idempotent. Records expire on
  their own after `MOTET_TURN_CHECKPOINT_TTL_SECONDS` (default 24h).
+- **Unreadable is not absent.** A missing or expired checkpoint loads as
+ `None`. A blob stored under the key that is not a v1 checkpoint (another
+ `schema_version`, a missing section, no `checkpoint_kind`) raises
+ `RecordUnreadable`.
 - **Writes fail loudly.** `store_turn_checkpoint` raises on Redis failure. A
  suspension whose checkpoint was lost can never be resumed, so silent
  degradation would strand the turn.
-- **Keys are tenant/motet-scoped**, which makes cross-tenant reads structurally
+- **Keys are tenant/project-scoped**, which makes cross-tenant reads structurally
  impossible. Principal re-authorization is still performed on resume by
  `resume_turn`.
 - **Which fields the checkpoint owns** is defined by 's authority split:

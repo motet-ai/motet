@@ -1,0 +1,14 @@
+format_version: "1"
+type: tools
+namespace: "lockbox-google-tools"
+name: "lockbox-google-tools"
+version: "1.0.0"
+description: "Lockbox test bundle: a tool whose own code uses the calling person's Google sign-in, which must hold the Drive scope."
+load_order:
+  - tools
+permissions:
+  entries:
+    - entry: google_workspace
+      scopes_needed: ["https://www.googleapis.com/auth/drive"]
+runtime: python3.14
+worker_requirements_path: worker/requirements.txt

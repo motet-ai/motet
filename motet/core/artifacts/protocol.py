@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-29
 
 Description:
     Defines the protocol for Artifact Stores, which manage large, raw, or binary
@@ -44,7 +44,7 @@ class ArtifactStoreProtocol(Protocol):
         # Isolation fields
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> str:
         """
         Store an artifact and return its ID.
@@ -57,7 +57,7 @@ class ArtifactStoreProtocol(Protocol):
         # Context for access control and isolation (ADR-0027, ADR-0058)
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Optional[Any]:
         """
         Retrieve an artifact by ID.
@@ -72,7 +72,7 @@ class ArtifactStoreProtocol(Protocol):
         end: int,
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Optional[bytes]:
         """
         Return payload bytes for the inclusive range [start, end] (ADR-0118).
@@ -88,7 +88,7 @@ class ArtifactStoreProtocol(Protocol):
         # Context for access control and isolation
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Optional[ArtifactMetadata]:
         """
         Retrieve just the metadata for an artifact.
@@ -102,9 +102,38 @@ class ArtifactStoreProtocol(Protocol):
         # Context for access control and isolation
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Optional[ArtifactMetadata]:
-        """Merge metadata_patch into artifact metadata and return updated metadata."""
+        """Merge metadata_patch into artifact metadata and return updated metadata.
+
+        Reserved keys (``RESERVED_METADATA_KEYS``) in the patch are dropped.
+        """
+        ...
+
+    def set_project_share(
+        self,
+        artifact_id: str,
+        share: Optional[Dict[str, Any]],
+        *,
+        tenant_id: str,
+        project_id: str,
+    ) -> Optional[ArtifactMetadata]:
+        """Write (``share``) or clear (None) the file's ``project_share`` mark, at tenant and project scope.
+
+        The only writer of the mark; callers check who may share first. It
+        also puts the file in, or takes it out of, the project's shared set.
+        """
+        ...
+
+    def list_shared(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[ArtifactMetadata]:
+        """The project's files shared with it, newest first, whoever owns them (metadata only)."""
         ...
 
     def list(
@@ -118,7 +147,7 @@ class ArtifactStoreProtocol(Protocol):
         # Context for access control and isolation
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> List[ArtifactMetadata]:
         """
         List artifacts matching criteria (metadata only).
@@ -134,7 +163,7 @@ class ArtifactStoreProtocol(Protocol):
         # Context for access control and isolation (ADR-0027, ADR-0058)
         tenant_id: Optional[str] = None,
         principal_id: Optional[str] = None,
-        motet_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> bool:
         """Delete an artifact."""
         ...

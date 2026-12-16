@@ -5,15 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-03
+Last Modified: 2026-10-13
 
 Description:
 Unit tests for the deep-research example bundle, doubling as the worked
 example of testing bundle code with the SDK's MockMotetContext (ADR-0080).
 Covers the tool-output normalization every bundle needs (context-processed
 keys are namespaced and scalars are label-prefixed), the LLM planning /
-extraction / synthesis commands with mocked model inference, principal-scoped
-memory persistence, and topic-scoped recall.
+extraction / synthesis commands with mocked model inference, report storage
+in the bundle's user-scoped state, and topic-scoped recall.
 
 Dependencies:
 - pytest
@@ -27,8 +27,8 @@ Notes:
 - Bundle modules are not on the default PYTHONPATH; tests load them by file
   path under their canonical package names (bundle.deep-research.commands.*)
   so relative imports resolve the same way they do in a worker.
-- No network or LLM calls: model inference, tool execution, and memory are
-  injected as mocks through MockMotetContext.
+- No network or LLM calls: model inference and tool execution are injected
+  as mocks through MockMotetContext; its in-memory ``state`` stores reports.
 """
 
 from __future__ import annotations
@@ -274,6 +274,29 @@ def test_gather_sources_dedupes_urls_and_skips_failed_searches(gather_mod):
 
     assert [s["url"] for s in result["sources"]] == ["https://a.test", "https://b.test"]
     assert result["queries_executed"] == 3
+    assert result["failed_queries"] == [{"query": "q3", "error": "boom"}]
+
+
+def test_gather_sources_names_a_search_the_platform_refused(gather_mod):
+    motet = MockMotetContext()
+    motet.apply = Mock(return_value=[
+        {"ok": True, "query": "q1", "results": [{"url": "https://a.test", "title": "A"}]},
+        {"_error": True, "error_type": "PermissionError", "message": "user grant refused"},
+    ])
+
+    result = gather_mod.gather_sources(gather_mod.GatherSourcesData(topic="t", queries=["q1", "q2"]), motet)
+
+    assert result["source_count"] == 1
+    assert result["failed_queries"] == [{"query": "q2", "error": "user grant refused"}]
+
+
+def test_gather_sources_fails_when_every_search_fails(gather_mod):
+    """An empty source list would read as "no findings"; every search failing fails the step (G145)."""
+    motet = MockMotetContext()
+    motet.apply = Mock(side_effect=RuntimeError("All commands in batch failed"))
+
+    with pytest.raises(RuntimeError, match="All commands in batch failed"):
+        gather_mod.gather_sources(gather_mod.GatherSourcesData(topic="t", queries=["q1"]), motet)
 
 
 def test_gather_sources_skips_apply_when_no_queries(gather_mod):
@@ -307,58 +330,93 @@ def test_analyze_sources_caps_pages_and_ranks_by_relevance(analyze_mod):
     assert len(motet.apply.call_args.kwargs["inputs"]) == 2
     assert [r["relevance"] for r in result["analyzed"]] == ["high", "low"]
     assert result["high_relevance_count"] == 1
+    assert result["failed_pages"] == []
 
 
-# --- synthesis + memory persistence ------------------------------------------
+def test_analyze_sources_names_a_page_whose_extraction_failed(analyze_mod):
+    motet = MockMotetContext()
+    motet.apply = Mock(return_value=[
+        {"ok": True, "url": "https://0.test", "relevance": "high", "findings": ["f"]},
+        {"_error": True, "message": "user grant refused"},
+    ])
+
+    result = analyze_mod.analyze_sources(
+        analyze_mod.AnalyzeSourcesData(topic="t", sources=[{"url": f"https://{i}.test"} for i in range(2)]),
+        motet,
+    )
+
+    assert [r["url"] for r in result["analyzed"]] == ["https://0.test"]
+    assert result["failed_pages"] == [{"url": "https://1.test", "error": "user grant refused"}]
 
 
-def test_synthesize_stores_report_principal_scoped(synth_mod):
+# --- synthesis + report storage ---------------------------------------------
+
+
+def _analyzed(findings=("tokio dominates",)):
+    return [{"url": "https://a.test", "title": "A", "findings": list(findings), "relevance": "high"}]
+
+
+def test_synthesize_stores_report_in_user_state(synth_mod):
     models = Mock()
     models.infer = Mock(return_value={"content": "# Report\n\nFindings..."})
-    memory = Mock()
-    memory.store = Mock(return_value={"memory_id": "mem-1", "stored": True})
+    motet = MockMotetContext(models=models)
 
     result = synth_mod.synthesize(
-        synth_mod.SynthesizeData(
-            topic="rust async runtimes",
-            analyzed=[
-                {
-                    "url": "https://a.test",
-                    "title": "A",
-                    "findings": ["tokio dominates"],
-                    "relevance": "high",
-                }
-            ],
-        ),
-        MockMotetContext(models=models, memory=memory),
+        synth_mod.SynthesizeData(topic="Rust async runtimes", analyzed=_analyzed()), motet
     )
 
-    assert result["memory_store_status"] == "stored"
-    assert result["memory_id"] == "mem-1"
+    assert result["store_status"] == "stored"
+    assert result["state_key"] == "report:rust-async-runtimes"
     assert result["source_count"] == 1
-    kwargs = memory.store.call_args.kwargs
-    assert kwargs["scope_type"] == "principal"
-    assert kwargs["type"] == "research_report"
-    assert "deep-research" in kwargs["tags"]
-    assert kwargs["metadata"]["topic"] == "rust async runtimes"
+    stored = motet.state.get("report:rust-async-runtimes", scope="user")
+    assert stored["topic"] == "Rust async runtimes"
+    assert stored["report"] == "# Report\n\nFindings..."
+    assert stored["source_urls"] == ["https://a.test"]
+    # Per person: the project scope does not hold it.
+    assert motet.state.get("report:rust-async-runtimes") is None
 
 
-def test_synthesize_surfaces_memory_failure(synth_mod):
+def test_synthesize_cuts_an_oversized_report_to_fit(synth_mod):
+    models = Mock()
+    models.infer = Mock(return_value={"content": "x" * 400_000})
+    motet = MockMotetContext(models=models)
+
+    result = synth_mod.synthesize(synth_mod.SynthesizeData(topic="t", analyzed=_analyzed()), motet)
+
+    assert result["store_status"] == "stored_truncated"
+    assert len(result["report"]) == 400_000
+    stored = motet.state.get(result["state_key"], scope="user")
+    assert stored["truncated"] is True
+    assert len(json.dumps(stored).encode("utf-8")) <= 256 * 1024
+
+
+def test_synthesize_surfaces_state_failure(synth_mod):
     models = Mock()
     models.infer = Mock(return_value={"content": "# Report"})
-    memory = Mock()
-    memory.store = Mock(side_effect=RuntimeError("memory backend down"))
+    state = Mock()
+    state.set = Mock(side_effect=RuntimeError("state backend down"))
 
     result = synth_mod.synthesize(
-        synth_mod.SynthesizeData(
-            topic="t",
-            analyzed=[{"url": "https://a.test", "findings": ["f"], "relevance": "high"}],
-        ),
-        MockMotetContext(models=models, memory=memory),
+        synth_mod.SynthesizeData(topic="t", analyzed=_analyzed(["f"])),
+        MockMotetContext(models=models, state=state),
     )
 
-    assert result["memory_store_status"] == "error"
-    assert "memory backend down" in result["memory_store_error"]
+    assert result["store_status"] == "error"
+    assert "state backend down" in result["store_error"]
+    assert result["state_key"] is None
+
+
+def test_synthesize_skips_storage_when_not_requested(synth_mod):
+    models = Mock()
+    models.infer = Mock(return_value={"content": "# Report"})
+    motet = MockMotetContext(models=models)
+
+    result = synth_mod.synthesize(
+        synth_mod.SynthesizeData(topic="t", analyzed=_analyzed(), store_report=False), motet
+    )
+
+    assert result["store_status"] == "not_requested"
+    assert motet.state.keys(scope="user") == []
 
 
 def test_synthesize_skips_llm_when_no_findings(synth_mod):
@@ -369,10 +427,10 @@ def test_synthesize_skips_llm_when_no_findings(synth_mod):
         synth_mod.SynthesizeData(
             topic="t", analyzed=[{"url": "https://a.test", "findings": [], "relevance": "low"}]
         ),
-        MockMotetContext(models=models, memory=Mock()),
+        MockMotetContext(models=models),
     )
 
-    assert result["memory_store_status"] == "skipped_no_findings"
+    assert result["store_status"] == "skipped_no_findings"
     assert "Next Step" in result["report"]
     models.infer.assert_not_called()
 
@@ -380,48 +438,63 @@ def test_synthesize_skips_llm_when_no_findings(synth_mod):
 # --- recall tool -------------------------------------------------------------
 
 
-def _report_memory(topic: str) -> dict:
-    return {
-        "content": f"Research report about {topic}",
-        "type": "research_report",
-        "tags": ["deep-research", "research"],
-        "metadata": {"topic": topic},
-        "created_at": "2026-08-03T00:00:00Z",
-        "id": f"mem-{topic}",
-        "scope_type": "principal",
-    }
+def _store(synth_mod, motet, topic: str, report: str) -> None:
+    motet.models.infer = Mock(return_value={"content": report})
+    synth_mod.synthesize(synth_mod.SynthesizeData(topic=topic, analyzed=_analyzed()), motet)
 
 
-def test_recall_research_prefers_principal_scope(recall_mod, monkeypatch):
-    memory = Mock()
-    memory.recall_principal = Mock(return_value=[_report_memory("rust async runtimes")])
-    memory.recall = Mock()
-    ctx = MockMotetContext(memory=memory)
-    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: ctx)
+def _ctx_with_reports(synth_mod, recall_mod, monkeypatch, reports) -> MockMotetContext:
+    motet = MockMotetContext(models=Mock())
+    for topic, report in reports:
+        _store(synth_mod, motet, topic, report)
+    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: motet)
+    return motet
 
-    result = recall_mod.recall_research({"topic": "rust async runtimes", "limit": 3})
 
-    assert result["recall_path"] == "principal"
+def test_recall_research_reads_the_exact_topic(synth_mod, recall_mod, monkeypatch):
+    _ctx_with_reports(
+        synth_mod, recall_mod, monkeypatch,
+        [("rust async runtimes", "Report on rust"), ("python packaging", "Report on python")],
+    )
+
+    result = recall_mod.recall_research({"topic": "Rust async runtimes", "limit": 3})
+
+    assert result["recall_path"] == "exact"
     assert result["result_count"] == 1
-    memory.recall.assert_not_called()
-    kwargs = memory.recall_principal.call_args.kwargs
-    assert kwargs["query"] == "rust async runtimes"
-    assert kwargs["min_relevance"] == 0.8
-    assert "deep-research" in (kwargs.get("tags") or [])
+    row = result["results"][0]
+    assert row["content"] == "Report on rust"
+    assert row["state_key"] == "report:rust-async-runtimes"
+    assert row["source_urls"] == ["https://a.test"]
 
 
-def test_recall_research_trusts_core_when_topic_misses(recall_mod, monkeypatch):
-    """When core returns nothing for the query, the tool must not invent hits."""
-    memory = Mock()
-    memory.recall_principal = Mock(return_value=[])
-    memory.recall = Mock(return_value=[])
-    ctx = MockMotetContext(memory=memory)
-    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: ctx)
+def test_recall_research_matches_topics_covering_the_query(synth_mod, recall_mod, monkeypatch):
+    _ctx_with_reports(
+        synth_mod, recall_mod, monkeypatch,
+        [("rust async runtimes in 2026", "Report on rust"), ("python packaging", "Report on python")],
+    )
 
-    result = recall_mod.recall_research({"topic": "zeppelin metallurgy", "limit": 3})
+    result = recall_mod.recall_research({"topic": "async rust"})
+
+    assert result["recall_path"] == "topic_match"
+    assert [r["content"] for r in result["results"]] == ["Report on rust"]
+
+
+def test_recall_research_does_not_invent_hits(synth_mod, recall_mod, monkeypatch):
+    """A topic sharing one word of the query is not a match."""
+    _ctx_with_reports(synth_mod, recall_mod, monkeypatch, [("rust async runtimes", "Report on rust")])
+
+    result = recall_mod.recall_research({"topic": "zeppelin rust metallurgy", "limit": 3})
 
     assert result["result_count"] == 0
-    assert memory.recall_principal.call_args.kwargs["min_relevance"] == 0.8
+    assert result["recall_path"] == "none"
+
+
+def test_recall_research_is_per_user(synth_mod, recall_mod, monkeypatch):
+    motet = _ctx_with_reports(synth_mod, recall_mod, monkeypatch, [("rust async", "Report on rust")])
+    other = MockMotetContext(principal_id="someone-else", state=motet.state)
+    monkeypatch.setattr(recall_mod, "get_motet_context", lambda: other)
+
+    assert recall_mod.recall_research({"topic": "rust async"})["result_count"] == 0
 
 
 def test_recall_research_reports_missing_context(recall_mod, monkeypatch):

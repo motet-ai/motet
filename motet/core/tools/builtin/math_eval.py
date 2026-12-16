@@ -5,13 +5,12 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-29
 
 Description:
     Math evaluation builtin for the Motet distributed framework.
     Provides safe mathematical expression evaluation with character
-    validation and comprehensive error handling. Includes synchronous
-    execution for gevent/eventlet compatibility in distributed workers.
+    validation and comprehensive error handling.
 
 Dependencies:
     - pydantic: Data validation and model definitions
@@ -38,18 +37,19 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..protocol import ok, err
 from ..registry import ToolRegistry
 
 
 class Params(BaseModel):
-    expression: str
+    """The arithmetic expression to evaluate."""
 
-
-def _parse(ln: str, trig: str) -> Dict[str, Any]:
-    return {"expression": ln[len(trig):].strip()}
+    expression: str = Field(
+        ...,
+        description="Arithmetic using digits, + - * / ( ) . and spaces only, e.g. '(17.5 * 3) / 4'. ** is power.",
+    )
 
 
 def _fmt(res: Dict[str, Any]) -> str:
@@ -57,13 +57,16 @@ def _fmt(res: Dict[str, Any]) -> str:
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Synchronous math evaluation (ADR-0033: gevent/eventlet compatible)."""
+    """Evaluate a validated arithmetic expression."""
     expression = params.get("expression")
     if not expression:
         return err("expression is required")
     allowed = set("0123456789+-*/(). ")
     if any(ch not in allowed for ch in expression):
-        return err("invalid characters in expression")
+        return err(
+            "invalid characters in expression: use only digits, + - * / ( ) . "
+            "and spaces (no names, functions or ^; write powers as **)"
+        )
     try:
         result = eval(expression, {"__builtins__": {}}, {})
     except Exception as exc:
@@ -74,15 +77,22 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.math_eval",
-        description="Evaluate a simple arithmetic expression",
+        description=(
+            "Evaluate an arithmetic expression exactly. Use for sums, "
+            "products, percentages and unit arithmetic where a mental slip "
+            "would matter. Only digits, + - * / ( ) . and spaces are allowed; "
+            "do not use it for functions (sqrt, log), variables, symbolic "
+            "algebra or dates. Returns the numeric result, or an error naming "
+            "what is not allowed."
+        ),
         func=run,
         tool_schema=Params,
         triggers=["math:"],
         priority=1,
         estimate_tokens=lambda _: 50,
-        parse_params=_parse,
         observation_formatter=_fmt,
         category="math",
+        presentation={"activity": "Calculating"},
     )
 
 

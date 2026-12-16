@@ -1,5 +1,29 @@
 """
-Unit tests for TurnOutcome / HandedBackToolCall (issue #147).
+Motet - Turn Outcome Tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-11
+
+Description:
+    Unit tests for TurnOutcome classification and the turn outcome gate:
+    complete, suspended (with typed handed-back tool calls) and
+    auth_required loop payloads, and what the gate streams and returns for
+    each.
+
+Dependencies:
+    - pytest: test framework
+    - unittest.mock: MotetContext stand-in for the gate's stream events
+    - motet.core.orchestration.turn.outcome: classifier and gate under test
+
+Usage:
+    pytest tests/unit/core/test_turn_outcome.py -q
+
+Notes:
+    - Any payload that is neither suspended nor auth_required classifies as
+      complete and finalizes.
 """
 
 from __future__ import annotations
@@ -53,21 +77,6 @@ def test_classify_auth_required_does_not_finalize() -> None:
     )
     assert outcome.kind is TurnOutcomeKind.AUTH_REQUIRED
     assert outcome.should_finalize is False
-
-
-def test_classify_has_no_escalation_kind() -> None:
-    """ADR-0138 deleted the executor swap, so nothing produces this stop_reason.
-
-    A stored payload from before the deletion must still finalize rather than
-    fall through to an unhandled kind.
-    """
-    assert not hasattr(TurnOutcomeKind, "ESCALATION")
-
-    outcome = classify_loop_outcome(
-        {"stop_reason": "escalation", "escalation": {"strategy": "cot"}}
-    )
-    assert outcome.kind is TurnOutcomeKind.COMPLETE
-    assert outcome.should_finalize is True
 
 
 def test_parse_handed_back_skips_incomplete_entries() -> None:

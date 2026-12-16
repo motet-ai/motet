@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-28
 
 Description:
     Isolated conversations use an opaque id plus stored parent and root
@@ -31,21 +31,22 @@ Usage:
         mint_isolated_conversation,
         root_conversation_id_of,
         parent_conversation_id_of,
+        spawn_parent_conversation_id,
         record_conversation_lineage_sync,
         list_child_conversations_sync,
         list_descendant_conversations_sync,
         forget_conversation_lineage_sync,
     )
 
-    iso = mint_isolated_conversation("api-exec-123", tenant_id="motet-global")
+    iso = mint_isolated_conversation("api-exec-123", tenant_id="platform")
     # iso.conversation_id == "iso-…"
     # iso.parent_conversation_id == "api-exec-123"
     # iso.root_conversation_id == "api-exec-123"
     # once_id + redis_client: same IsolatedConversation on journal re-entry
-    root_conversation_id_of(iso.conversation_id, tenant_id="motet-global")
+    root_conversation_id_of(iso.conversation_id, tenant_id="platform")
 
-    list_child_conversations_sync(tenant_id="motet-global", conversation_id="api-exec-123")
-    list_descendant_conversations_sync(tenant_id="motet-global", conversation_id="api-exec-123")
+    list_child_conversations_sync(tenant_id="platform", conversation_id="api-exec-123")
+    list_descendant_conversations_sync(tenant_id="platform", conversation_id="api-exec-123")
 
 Notes:
     - Child ids do not encode the parent. Re-running an isolated step mints
@@ -53,13 +54,22 @@ Notes:
       in which case the first mint is reused on journal re-entry.
     - Root is denormalized on mint so cost events do not walk Redis.
     - Nested isolation uses the parent's stored root when present.
-    - The lineage index is best-effort (30-day TTL, refreshed on write).
+    - The parentage hash also stores the child's ``kind``
+      (``SPAWN_CHILD_KIND`` for a ``core.spawn_agents`` child, a workflow
+      kind otherwise). ``spawn_parent_conversation_id`` reads it for the
+      workspace a call runs in, and raises ``LineageUnreadable`` when the
+      read fails, so a sub-agent is never quietly given a workspace of
+      its own.
+    - The lineage index and parentage are durable, as conversations are:
+      each write and forget is one transaction with its change in the
+      tenant's change log. Recording stays best-effort (a failure is logged).
     - Command-path Redis (parentage lookup on memory_store and transcript
       replay) awaits the async client when a portal is open.
 """
 
 from __future__ import annotations
 
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -67,6 +77,8 @@ from uuid import uuid4
 import structlog
 
 from ..distributed.tenant_keys import tenant_key
+from ..records import change_log
+from ..utils.redis_decode import normalize_redis_str_mapping
 
 logger = structlog.get_logger(__name__)
 
@@ -75,8 +87,8 @@ LINEAGE_CLIENT_ID = "conversation_lineage"
 #: Prefix for minted isolated conversation ids (logs / support).
 ISOLATED_ID_PREFIX = "iso-"
 
-#: TTL for lineage index and parentage keys, refreshed on every write.
-_LINEAGE_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+#: ``kind`` of a ``core.spawn_agents`` child in its parentage hash.
+SPAWN_CHILD_KIND = "spawn"
 
 #: Cap when walking descendants for cascade delete (cycle / corrupt index).
 _MAX_DESCENDANT_DEPTH = 16
@@ -110,15 +122,6 @@ def _parentage_key(tenant_id: str, conversation_id: str) -> str:
     return tenant_key(tenant_id, _logical_parentage_key(conversation_id))
 
 
-def _decode_redis_map(raw: Any) -> Dict[str, str]:
-    decoded: Dict[str, str] = {}
-    for key, value in (raw or {}).items():
-        k = key.decode("utf-8", errors="replace") if isinstance(key, (bytes, bytearray)) else str(key)
-        v = value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else str(value)
-        decoded[k] = v
-    return decoded
-
-
 def _lineage_call(op: Any) -> Any:
     """Run one lineage Redis op; awaits the Taskiq loop on a command portal."""
     from motet.core.distributed.redis_manager import portal_redis_call
@@ -126,16 +129,20 @@ def _lineage_call(op: Any) -> Any:
     return portal_redis_call(op, client_id=LINEAGE_CLIENT_ID)
 
 
+def _read_parentage(cid: str, tid: str) -> Dict[str, str]:
+    """The stored parentage hash (parent, root, kind), empty when there is none; raises when it cannot be read."""
+    key = _parentage_key(tid, cid)
+    return normalize_redis_str_mapping(_lineage_call(lambda client: client.hgetall(key))) or {}
+
+
 def _parentage_of(conversation_id: str, tenant_id: str) -> Optional[Dict[str, str]]:
     """Load stored parent/root for a conversation, or None."""
     cid = (conversation_id or "").strip()
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     if not cid or not tid:
         return None
-    key = _parentage_key(tid, cid)
     try:
-        raw = _lineage_call(lambda client: client.hgetall(key))
-        decoded = _decode_redis_map(raw)
+        decoded = _read_parentage(cid, tid)
         if not decoded:
             return None
         parent = (decoded.get("parent") or "").strip()
@@ -165,7 +172,7 @@ def resolve_root_conversation_id(
     if explicit:
         return explicit
     parent = (parent_conversation_id or "").strip()
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     if parent and tid:
         found = _parentage_of(parent, tid)
         if found:
@@ -237,7 +244,7 @@ def mint_isolated_conversation(
     concurrently, so read-then-set is race-free. Omit them when the
     caller is not resumable.
     """
-    tid = (tenant_id or "").strip() or None
+    tid = normalize_tenant_id(tenant_id) or None
     if once_id and redis_client is not None:
         existing = _load_once_isolate(redis_client, once_id, tid)
         if existing is not None:
@@ -275,7 +282,7 @@ def is_child_conversation_id(
 ) -> bool:
     """True when a parentage record exists for this id."""
     cid = (conversation_id or "").strip()
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     if not cid or not tid:
         return False
     return _parentage_of(cid, tid) is not None
@@ -292,7 +299,7 @@ def root_conversation_id_of(
     Requires ``tenant_id`` to read the parentage hash.
     """
     cid = (conversation_id or "").strip()
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     if not cid or not tid:
         return None
     found = _parentage_of(cid, tid)
@@ -313,13 +320,38 @@ def parent_conversation_id_of(
     parentage from the conversation id string.
     """
     cid = (conversation_id or "").strip()
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     if not cid or not tid:
         return None
     found = _parentage_of(cid, tid)
     if not found:
         return None
     return found["parent"]
+
+
+class LineageUnreadable(RuntimeError):
+    """A conversation's parentage could not be read; the message is the cause."""
+
+
+def spawn_parent_conversation_id(conversation_id: Optional[str], *, tenant_id: Optional[str]) -> Optional[str]:
+    """The parent of a ``core.spawn_agents`` child; None for any other conversation.
+
+    Raises ``LineageUnreadable`` when the parentage hash cannot be read
+    (unlike the lookups above, which log and answer None).
+    """
+    cid = (conversation_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
+    if not cid or not tid:
+        return None
+    try:
+        decoded = _read_parentage(cid, tid)
+    except Exception as e:
+        logger.warning("conversation_parentage_unreadable", tenant_id=tid, conversation_id=cid,
+                       error=str(e), error_type=type(e).__name__)
+        raise LineageUnreadable(f"the parentage of conversation {cid} could not be read: {e}") from e
+    if decoded.get("kind") != SPAWN_CHILD_KIND:
+        return None
+    return (decoded.get("parent") or "").strip() or None
 
 
 def record_conversation_lineage_sync(
@@ -336,7 +368,7 @@ def record_conversation_lineage_sync(
     Returns the root id when recorded, None when inputs are incomplete
     or the write failed. Never raises.
     """
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     child = (child_conversation_id or "").strip()
     parent = (parent_conversation_id or "").strip()
     root = (root_conversation_id or parent).strip()
@@ -354,12 +386,12 @@ def record_conversation_lineage_sync(
         def _record(client: Any) -> Any:
             pipe = client.pipeline()
             pipe.hset(parentage, mapping=mapping)
-            pipe.expire(parentage, _LINEAGE_TTL_SECONDS)
+            change_log.put_hash(pipe, tid, _logical_parentage_key(child), mapping, family="conversation")
             pipe.sadd(root_key, child)
-            pipe.expire(root_key, _LINEAGE_TTL_SECONDS)
+            change_log.add_member(pipe, tid, _logical_lineage_key(root), child, family="conversation")
             if parent_key is not None:
                 pipe.sadd(parent_key, child)
-                pipe.expire(parent_key, _LINEAGE_TTL_SECONDS)
+                change_log.add_member(pipe, tid, _logical_lineage_key(parent), child, family="conversation")
             return pipe.execute()
 
         _lineage_call(_record)
@@ -386,7 +418,7 @@ def list_child_conversations_sync(
 
     Best-effort: returns [] on any failure or when nothing is indexed.
     """
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     cid = (conversation_id or "").strip()
     if not tid or not cid:
         return []
@@ -423,7 +455,7 @@ def list_descendant_conversations_sync(
     conversations too. Does not include ``conversation_id`` itself.
     Best-effort: returns [] on failure or when nothing is indexed.
     """
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     cid = (conversation_id or "").strip()
     if not tid or not cid:
         return []
@@ -454,7 +486,7 @@ def forget_conversation_lineage_sync(
 
     Removes this id from its parent and root sets. Never raises.
     """
-    tid = (tenant_id or "").strip()
+    tid = normalize_tenant_id(tenant_id)
     cid = (conversation_id or "").strip()
     if not tid or not cid:
         return
@@ -462,17 +494,23 @@ def forget_conversation_lineage_sync(
         found = _parentage_of(cid, tid)
         parentage_key = _parentage_key(tid, cid)
         children_key = _lineage_key(tid, cid)
+        children = list_child_conversations_sync(tenant_id=tid, conversation_id=cid)
 
         def _forget(client: Any) -> Any:
             pipe = client.pipeline()
             pipe.delete(parentage_key)
+            change_log.delete(pipe, tid, _logical_parentage_key(cid), family="conversation")
             pipe.delete(children_key)
+            for child in children:
+                change_log.delete(pipe, tid, _logical_lineage_key(cid), family="conversation", member=child,
+                                  kind=change_log.KIND_MEMBER)
             if found:
                 parent = found["parent"]
                 root = found["root"]
-                pipe.srem(_lineage_key(tid, parent), cid)
-                if root != parent:
-                    pipe.srem(_lineage_key(tid, root), cid)
+                for holder in dict.fromkeys((parent, root)):
+                    pipe.srem(_lineage_key(tid, holder), cid)
+                    change_log.delete(pipe, tid, _logical_lineage_key(holder), family="conversation", member=cid,
+                                      kind=change_log.KIND_MEMBER)
             return pipe.execute()
 
         _lineage_call(_forget)
@@ -489,6 +527,9 @@ def forget_conversation_lineage_sync(
 __all__ = [
     "ISOLATED_ID_PREFIX",
     "IsolatedConversation",
+    "LineageUnreadable",
+    "SPAWN_CHILD_KIND",
+    "spawn_parent_conversation_id",
     "mint_isolated_conversation",
     "is_child_conversation_id",
     "root_conversation_id_of",

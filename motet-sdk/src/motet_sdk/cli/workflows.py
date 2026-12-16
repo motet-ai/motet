@@ -5,31 +5,34 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-07
+Last Modified: 2026-11-30
 
 Description:
     CLI for workflows — calls /api/v1/workflows.
-    List/validate/register/unregister/execute templates, plus run control for
+    List/validate/register/share/unregister/execute templates, plus run control for
     checkpointed runs (list/get/pause/cancel/resume) matching the HTTP surface
     from #149 and the workflow builder design note.
 
 Dependencies:
     - click: CLI framework
-    - motet.cli._auth: get_api_headers
-    - motet.cli._api: api_request, normalize_base_url
+    - motet_sdk.cli._auth: get_api_headers
+    - motet_sdk.cli._api: api_request, normalize_base_url
+    - motet_sdk.cli._output: --json and the failure contract
 
 Usage:
-    motet-cli workflows list
-    motet-cli workflows validate --yaml-file wf.yaml
-    motet-cli workflows register --yaml-file wf.yaml [--replace]
-    motet-cli workflows unregister <workflow_id>
-    motet-cli workflows execute --workflow-id <id> --workflow-name <name> --steps <steps.json or stdin>
-    motet-cli workflows runs list [--status paused] [--limit 50]
-    motet-cli workflows runs get <workflow_run_id>
-    motet-cli workflows runs pause <workflow_run_id> [--reason ...]
-    motet-cli workflows runs cancel <workflow_run_id> [--reason ...]
-    motet-cli workflows runs resume <workflow_run_id> --kind operator
-    motet-cli workflows runs resume <workflow_run_id> --kind handback_tools --observations '[{...}]'
+    motet workflows list
+    motet workflows validate --yaml-file wf.yaml
+    motet workflows register --yaml-file wf.yaml [--replace]
+    motet workflows share <workflow_id> [--stop]
+    motet workflows unregister <workflow_id>
+    motet workflows execute --workflow-id <id> --workflow-name <name> --steps <steps.json or stdin>
+    motet workflows runs list [--status paused] [--limit 50]
+    motet workflows runs get <workflow_run_id>
+    motet workflows runs watch <workflow_run_id> [--follow] [--after <task_id>:<entry_id>]
+    motet workflows runs pause <workflow_run_id> [--reason ...]
+    motet workflows runs cancel <workflow_run_id> [--reason ...]
+    motet workflows runs resume <workflow_run_id> --kind operator
+    motet workflows runs resume <workflow_run_id> --kind handback_tools --observations '[{...}]'
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ import click
 
 from ._api import api_request, api_url_option, normalize_base_url
 from ._auth import get_api_headers
+from ._output import emit_json, json_flag, json_option
 
 API_TIMEOUT = 120
 RESUME_TIMEOUT = 7200
@@ -72,12 +76,16 @@ def workflows_group() -> None:
 
 
 @workflows_group.command("list")
+@json_option()
 @api_url_option()
-def list_workflows(api_url: str) -> None:
+def list_workflows(as_json: bool, api_url: str) -> None:
     """List registered workflow templates (GET /api/v1/workflows)."""
     base = normalize_base_url(api_url)
     r = api_request("GET", f"{base}/api/v1/workflows", headers=get_api_headers(), timeout=API_TIMEOUT)
     data = r.json()
+    if as_json:
+        emit_json(data)
+        return
     for w in data.get("registered_workflows", []):
         click.echo(f"  {w.get('workflow_id')}  {w.get('name')}  steps={w.get('step_count', 0)}")
 
@@ -124,6 +132,7 @@ def _load_definition_payload(
 @click.option("--yaml", "yaml_text", help="Inline workflow YAML string")
 @click.option("--workflow-json", help="Inline workflow JSON object (or '-' for stdin)")
 @click.option("--workflow-id", help="Optional workflow_id override")
+@json_flag()
 @api_url_option()
 def validate_workflow_cmd(
     yaml_file: Optional[str],
@@ -148,7 +157,7 @@ def validate_workflow_cmd(
         json=payload,
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 @workflows_group.command("register")
@@ -182,7 +191,28 @@ def register_workflow_cmd(
         json=payload,
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
+
+
+@workflows_group.command("share")
+@click.argument("workflow_id")
+@click.option("--stop", is_flag=True, default=False, help="Stop sharing it: only you can run it again")
+@api_url_option()
+def share_workflow_cmd(workflow_id: str, stop: bool, api_url: str) -> None:
+    """Share your workflow with the project you registered it in, or stop (POST .../share).
+
+    Everyone working in that project can then find and run it; the project's
+    workflow sharing setting decides who may share.
+    """
+    base = normalize_base_url(api_url)
+    r = api_request(
+        "POST",
+        f"{base}/api/v1/workflows/{workflow_id}/share",
+        headers=get_api_headers(),
+        json={"shared": not stop},
+        timeout=API_TIMEOUT,
+    )
+    emit_json(r.json())
 
 
 @workflows_group.command("unregister")
@@ -197,11 +227,12 @@ def unregister_workflow_cmd(workflow_id: str, api_url: str) -> None:
         headers=get_api_headers(),
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 @workflows_group.command("export")
 @click.argument("workflow_id")
+@json_flag()
 @api_url_option()
 def export_workflow_cmd(workflow_id: str, api_url: str) -> None:
     """Export a user.* workflow as bundle YAML (GET .../export)."""
@@ -217,7 +248,7 @@ def export_workflow_cmd(workflow_id: str, api_url: str) -> None:
     if isinstance(yaml_text, str):
         click.echo(yaml_text)
     else:
-        click.echo(json.dumps(data, indent=2))
+        emit_json(data)
 
 
 @workflows_group.command("execute")
@@ -248,7 +279,7 @@ def execute_workflow(
     r = api_request(
         "POST", f"{base}/api/v1/workflows/execute", headers=get_api_headers(), json=payload, timeout=API_TIMEOUT
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 # ---------------------------------------------------------------------------
 # Run control (checkpointed / paused runs — issue #149)
@@ -261,6 +292,26 @@ def runs_group() -> None:
     pass
 
 
+@runs_group.command("watch")
+@click.argument("workflow_run_id")
+@click.option("--follow", is_flag=True, help="After a pause, keep watching for the resume's task until the run ends.")
+@click.option("--after", "after", default=None, help="Resume after this frame id (<task_id>:<entry_id>).")
+@api_url_option()
+def watch_run(workflow_run_id: str, follow: bool, after: Optional[str], api_url: str) -> None:
+    """Print a run's frames as they arrive, task by task (GET /api/v1/workflows/runs/{id}/events)."""
+    from ._output import print_sse_frames
+
+    headers = {**get_api_headers(), "Accept": "text/event-stream"}
+    if after:
+        headers["Last-Event-ID"] = after
+    try:
+        r = api_request("GET", f"{normalize_base_url(api_url)}/api/v1/workflows/runs/{workflow_run_id}/events",
+                        headers=headers, params={"follow": "true"} if follow else None, stream=True, timeout=API_TIMEOUT)
+        print_sse_frames(r)
+    except KeyboardInterrupt:
+        click.echo("\nStopped (the run goes on).")
+
+
 @runs_group.command("list")
 @click.option(
     "--status",
@@ -270,8 +321,9 @@ def runs_group() -> None:
 )
 @click.option("--limit", default=50, show_default=True, type=int, help="Max runs to return (1–200).")
 @click.option("--offset", default=0, show_default=True, type=int, help="Pagination offset.")
+@json_option()
 @api_url_option()
-def list_runs(status: str, limit: int, offset: int, api_url: str) -> None:
+def list_runs(status: str, limit: int, offset: int, as_json: bool, api_url: str) -> None:
     """List paused workflow runs (GET /api/v1/workflows/runs)."""
     base = normalize_base_url(api_url)
     r = api_request(
@@ -282,13 +334,16 @@ def list_runs(status: str, limit: int, offset: int, api_url: str) -> None:
         timeout=API_TIMEOUT,
     )
     data = r.json()
+    if as_json:
+        emit_json(data)
+        return
     runs = data.get("runs") or []
     click.echo(f"status={data.get('status', status)} count={data.get('count', len(runs))}")
     for run in runs:
         if not isinstance(run, dict):
             click.echo(f"  {run}")
             continue
-        rid = run.get("workflow_run_id") or run.get("run_id") or "?"
+        rid = run.get("workflow_run_id") or "?"
         wid = run.get("workflow_id") or ""
         reason = run.get("suspend_reason") or ""
         click.echo(f"  {rid}  workflow={wid}  suspend_reason={reason}")
@@ -296,6 +351,7 @@ def list_runs(status: str, limit: int, offset: int, api_url: str) -> None:
 
 @runs_group.command("get")
 @click.argument("workflow_run_id")
+@json_flag()
 @api_url_option()
 def get_run(workflow_run_id: str, api_url: str) -> None:
     """Get a workflow run summary (GET /api/v1/workflows/runs/{id})."""
@@ -306,7 +362,7 @@ def get_run(workflow_run_id: str, api_url: str) -> None:
         headers=get_api_headers(),
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 @runs_group.command("pause")
@@ -326,7 +382,7 @@ def pause_run(workflow_run_id: str, reason: Optional[str], api_url: str) -> None
         json=payload,
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 @runs_group.command("cancel")
@@ -346,7 +402,7 @@ def cancel_run(workflow_run_id: str, reason: Optional[str], api_url: str) -> Non
         json=payload,
         timeout=API_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 @runs_group.command("resume")
@@ -426,7 +482,7 @@ def resume_run(
         json=body,
         timeout=RESUME_TIMEOUT,
     )
-    click.echo(json.dumps(r.json(), indent=2))
+    emit_json(r.json())
 
 
 __all__ = ["workflows_group"]

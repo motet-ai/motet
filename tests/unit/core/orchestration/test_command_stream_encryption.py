@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-10-20
 
 Description:
     Unit tests for ADR-0056 command streaming encryption. Ensures that
@@ -13,7 +13,8 @@ Description:
 
 Dependencies:
     - pytest: test runner
-    - unittest.mock: patching encryption service and redis client
+    - unittest.mock: patching the encryption service
+    - tests.fixtures.memory_redis: in-memory Valkey the stream is written to
 
 Usage:
     pytest tests/unit/core/orchestration/test_command_stream_encryption.py
@@ -24,9 +25,10 @@ from __future__ import annotations
 import base64
 import os
 from typing import Any, Dict
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from motet.core.commands.decorator import MotetContext
+from tests.fixtures.memory_redis import MemoryRedis
 
 
 class DummyEncryptionService:
@@ -43,18 +45,22 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 def test_stream_event_writes_encrypted_envelope_not_plaintext():
-    # Minimal MotetContext with required fields and a mocked redis client
-    # MotetContext wraps the injected client in the portal-aware facade, so
-    # assert against our own mock reference (off-portal calls delegate to it).
-    mock_redis = MagicMock()
+    # MotetContext wraps the injected client in the portal-aware facade;
+    # off-portal calls delegate to it, so read the stream back from it.
+    redis = MemoryRedis()
     ctx = MotetContext(
-        redis=mock_redis,
+        redis=redis,
         task_id="task-1",
         command_id="cmd-1",
         tenant_id="tenant-a",
-        motet_id="motet-a",
+        project_id="motet-a",
     )
 
     # Token events are buffered; force an immediate flush by shrinking the buffer size.
@@ -63,12 +69,9 @@ def test_stream_event_writes_encrypted_envelope_not_plaintext():
     with patch("motet.core.security.encryption_service.get_encryption_service", return_value=DummyEncryptionService()):
         ctx.stream_event("token", data="secret-token")
 
-    assert mock_redis.xadd.called
-    _, kwargs = mock_redis.xadd.call_args
-    # stream_key is positional in call; fields are second positional
-    args = mock_redis.xadd.call_args[0]
-    assert len(args) >= 2
-    fields = args[1]
+    entries = redis.xrange(ctx.stream_key)
+    assert len(entries) == 1
+    fields = entries[0][1]
 
     assert fields["event"] == "token"
     assert "_envelope" in fields
@@ -76,13 +79,13 @@ def test_stream_event_writes_encrypted_envelope_not_plaintext():
 
 
 def test_stream_event_writes_parent_agent_id_plaintext():
-    mock_redis = MagicMock()
+    redis = MemoryRedis()
     ctx = MotetContext(
-        redis=mock_redis,
+        redis=redis,
         task_id="task-1",
         command_id="cmd-1",
         tenant_id="tenant-a",
-        motet_id="motet-a",
+        project_id="motet-a",
         metadata={
             "agent_id": "core.default.spawn-1",
             "parent_agent_id": "core.default",
@@ -96,7 +99,7 @@ def test_stream_event_writes_parent_agent_id_plaintext():
     ):
         ctx.stream_event("token", data="secret-token")
 
-    fields = mock_redis.xadd.call_args[0][1]
+    fields = redis.xrange(ctx.stream_key)[0][1]
     assert fields["agent_id"] == "core.default.spawn-1"
     assert fields["parent_agent_id"] == "core.default"
     assert "data" not in fields

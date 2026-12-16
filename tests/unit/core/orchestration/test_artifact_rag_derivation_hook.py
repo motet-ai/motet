@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-16
+Last Modified: 2026-10-21
 
 Description:
     Unit tests for the ADR-0063 indexing dispatch hook that runs after derived
@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any, Optional
+
+import pytest
 
 from motet.core.commands.builtin.derivation import _dispatch_artifact_rag_index, _dispatch_artifact_rag_source_index
 
@@ -50,7 +52,7 @@ def _make_meta(
         checksum_sha256=f"checksum-{id_}",
         tenant_id="tenant-1",
         principal_id="principal-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         metadata=md,
         bytes=100,
         created_at=0.0,
@@ -62,7 +64,7 @@ class _MotetStub:
     conversation_id = "conv-1"
     tenant_id = "tenant-1"
     principal_id = "principal-1"
-    motet_id = "motet-1"
+    project_id = "motet-1"
 
     def __init__(
         self,
@@ -77,8 +79,6 @@ class _MotetStub:
                 artifact_rag_index_on_derivation=True,
                 artifact_rag_chunk_size=3200,
                 artifact_rag_chunk_overlap=400,
-                artifact_prep_json_max_depth=3,
-                artifact_rag_native_text_mode="auto",
             )
         )
         self.dispatched: list[Any] = []
@@ -146,12 +146,16 @@ def test_dispatch_artifact_rag_index_builds_child_command_when_enabled() -> None
     assert child.data.derived_artifact_id == "derived-1"
 
 
-def test_dispatch_artifact_rag_index_uses_source_for_docx_strategy() -> None:
-    motet = _MotetStub(
-        enabled=True,
-        source_content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        source_filename="structured-plan.docx",
-    )
+@pytest.mark.parametrize(
+    ("content_type", "filename"),
+    [
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "structured-plan.docx"),
+        ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "deck.pptx"),
+        ("application/pdf", "scan.pdf"),
+    ],
+)
+def test_dispatch_artifact_rag_index_passes_both_ids_and_the_command_chooses(content_type: str, filename: str) -> None:
+    motet = _MotetStub(enabled=True, source_content_type=content_type, source_filename=filename)
 
     _dispatch_artifact_rag_index(
         motet=motet,
@@ -162,26 +166,7 @@ def test_dispatch_artifact_rag_index_uses_source_for_docx_strategy() -> None:
     assert len(motet.dispatched) == 1
     child = motet.dispatched[0]
     assert child.data.source_artifact_id == "source-1"
-    assert child.data.derived_artifact_id is None
-
-
-def test_dispatch_artifact_rag_index_uses_source_for_pptx_strategy() -> None:
-    motet = _MotetStub(
-        enabled=True,
-        source_content_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        source_filename="deck.pptx",
-    )
-
-    _dispatch_artifact_rag_index(
-        motet=motet,
-        source_artifact_id="source-1",
-        derived_artifact_id="derived-1",
-    )
-
-    assert len(motet.dispatched) == 1
-    child = motet.dispatched[0]
-    assert child.data.source_artifact_id == "source-1"
-    assert child.data.derived_artifact_id is None
+    assert child.data.derived_artifact_id == "derived-1"
 
 
 def test_dispatch_artifact_rag_source_index_queues_pptx_after_empty_text() -> None:

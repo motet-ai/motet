@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-11-03
 
 Description:
     Allocate-once string cache keyed by a command id (or command:step).
@@ -47,7 +47,7 @@ from typing import Any, Callable, Dict, Optional
 
 import structlog
 
-from motet.core.distributed.tenant_keys import tenant_key
+from motet.core.distributed.tenant_keys import tenant_or_platform_key
 
 logger = structlog.get_logger(__name__)
 
@@ -55,9 +55,8 @@ DEFAULT_ONCE_TTL_SECONDS = 7 * 24 * 3600
 
 
 def once_redis_key(logical: str, tenant_id: Optional[str] = None) -> str:
-    """Tenant-prefix ``logical`` the same way other command keys do."""
-    tid = (tenant_id or "").strip()
-    return tenant_key(tid, logical) if tid else logical
+    """``logical`` under the command's tenant, the platform tenant's without one, as other command keys are."""
+    return tenant_or_platform_key(tenant_id, logical)
 
 
 def decode_once_text(raw: Any) -> Optional[str]:

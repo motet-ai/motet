@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-23
 
 Description:
-    Unit tests for ADR-0062 attachment-derived text injection in `prepare_context`.
+    Unit tests for attachment-derived text injection in `prepare_context`.
 
     Specifically validates that derived text injection works even when:
     - there is no conversation history (first turn / missing conversation_id)
@@ -18,6 +18,7 @@ Dependencies:
     - pytest
     - unittest.mock
     - motet.core.orchestration.turn.phases.prepare_context
+    - tests.fixtures.memory_redis.MemoryRedis: conversation ownership store when a test sets conversation_id
 
 Usage:
     pytest tests/unit/core/orchestration/test_prepare_context_attachments.py
@@ -26,10 +27,12 @@ Usage:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 import pytest
+
+from tests.fixtures.memory_redis import MemoryRedis
 
 
 class FakeStore:
@@ -90,7 +93,7 @@ class FakeNoDerivedStore:
 class FakeMotet:
     tenant_id: str = "tenant-a"
     principal_id: str = "principal-1"
-    motet_id: str = "default"
+    project_id: str = "default"
     task_id: str = "task-123"
     command_id: str = "cmd-123"
     conversation_id: str = ""  # No conversation history
@@ -252,7 +255,9 @@ def test_prepare_context_uses_derived_image_content_type_for_media_part():
     assert getattr(media_part, "mime_type", None) == "image/jpeg"
 
 
-def test_prepare_context_auto_includes_prior_attachment_metadata_when_text_not_ready():
+def test_prepare_context_describes_an_earlier_attachment_without_text_on_its_own_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from motet.core.types import Message
     from motet.core.commands.command_data_classes import PrepareContextData
     from motet.core.orchestration.turn.phases import prepare_context
@@ -260,6 +265,12 @@ def test_prepare_context_auto_includes_prior_attachment_metadata_when_text_not_r
     source_artifact_id = "pptx-source-1"
     fake_store = FakeNoDerivedStore()
     fake_motet = FakeMotet(conversation_id="conv-123", artifact_store=fake_store)
+    # A conversation id makes prepare_context claim ownership in Redis.
+    redis = MemoryRedis()
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_sync_redis_client",
+        lambda *_a, **_k: redis,
+    )
 
     data = PrepareContextData(
         messages=[
@@ -284,9 +295,10 @@ def test_prepare_context_auto_includes_prior_attachment_metadata_when_text_not_r
     with patch("motet.core.orchestration.turn.phases.get_motet_context", return_value=fake_motet):
         out = prepare_context.__wrapped__(data)
 
-    current_msg = out["prepared_messages"][-1]
+    # The attachment stays on the message it was sent with.
+    sent_with = out["prepared_messages"][0]
     combined_chunks: List[str] = []
-    for part in current_msg["content_parts"]:
+    for part in sent_with["content_parts"]:
         part_type = getattr(part, "type", None) if not isinstance(part, dict) else part.get("type")
         if part_type != "text":
             continue
@@ -298,6 +310,9 @@ def test_prepare_context_auto_includes_prior_attachment_metadata_when_text_not_r
     assert f"artifact_id='{source_artifact_id}'" in combined
     assert "DISCORD_ProposersDay_releasable.pptx" in combined
     assert "content_status='pending_text_extraction'" in combined
+    # The first turn claimed the conversation and released the claim lock.
+    assert redis.exists("tenant-a:conv:owner:default:conv-123") == 1
+    assert list(redis.scan_iter("*lock:*")) == []
     assert "do not claim to have read its contents" in combined
 
 
@@ -394,6 +409,6 @@ def test_prepare_context_injects_pending_video_metadata_when_transcript_not_read
     combined = "\n".join(combined_chunks)
     assert f"artifact_id='{source_artifact_id}'" in combined
     assert "content_status='pending_video_transcript'" in combined
-    assert "do not claim to know spoken content" in combined
+    assert "Do not claim to know what is said in it." in combined
 
 

@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-12
 
 Description:
     Unified workflow management system.
     Provides command-based workflow definitions, execution, state management, and discovery.
-    Fixed MCP tool naming: Uses canonical dot-separated format (mcp.server_id.tool_name) with proper tool names.
-    Fixed Playwright tools: Cut over to Microsoft @playwright/mcp browser_* tools (navigate / snapshot / take_screenshot).
+    MCP tool steps name tools in the canonical dot form (mcp.server_id.tool_name);
+    Playwright steps use the @playwright/mcp browser_* tools (navigate / snapshot /
+    take_screenshot).
 
     Every workflow step is a distributed command execution.
 
@@ -44,8 +45,8 @@ Description:
 
     **Discovery keywords**: optional ``keywords`` plus tokens from the workflow
     id, name, and step ``tool_name`` values are indexed for ``core.tools_search``
-    so composed workflows (e.g. navigate_screenshot) rank as "browser" /
-    "playwright" / "url", not only as ``workflow_navigate_screenshot``.
+    so composed workflows (e.g. playwright.navigate_screenshot) rank as "browser" /
+    "playwright" / "url", not only as ``workflow_playwright.navigate_screenshot``.
 
 Dependencies:
     - pydantic: Data validation and serialization
@@ -76,10 +77,17 @@ Usage:
 
 Notes:
     - Every workflow step is a distributed command execution via motet.do()
-    - Supports declarative parallelism via dependency analysis
+    - Supports declarative parallelism via dependency analysis; each level of
+      ``execution_order`` lists its steps in the order the workflow defines them
     - Automatic context propagation (task_id, conversation_id, etc.)
     - WorkflowRegistry for predefined workflow templates
     - WorkflowExecutor for stateless workflow execution
+    - ``Workflow.from_dict`` raises ``ValueError`` naming the step when a step
+      does not parse (checkpoint resume, the user and bundle catalogs, discovery
+      indexing); the catalog loaders log and skip that one workflow. A
+      stored ``created_at``, ``started_at`` or ``completed_at`` (the
+      workflow's or a step's) that is not ISO text raises ``ValueError``
+      naming the field; an absent one is None (``created_at``: now)
 """
 
 from __future__ import annotations
@@ -87,17 +95,19 @@ from __future__ import annotations
 from pydantic import BaseModel, Field, field_validator, model_validator
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Set, Generator
+from typing import Any, Dict, List, Literal, Optional, Set
 
-# Note: TransformData and TransformOperation are now in commands/transform.py
-# They are imported here for backward compatibility in test files
-try:
-    from motet.core.commands.builtin.transform import TransformData, TransformOperation, transform
-except ImportError:
-    # During initial import this may not be available yet
-    TransformData = None
-    TransformOperation = None
-    transform = None
+def _stored_time(data: Dict[str, Any], field: str) -> Optional[datetime]:
+    """``data[field]`` as a datetime; None when absent. ``ValueError`` naming the field when it does not parse."""
+    raw = data.get(field)
+    if not raw:
+        return None
+    if isinstance(raw, datetime):
+        return raw
+    try:
+        return datetime.fromisoformat(str(raw))
+    except ValueError as exc:
+        raise ValueError(f"{field} {raw!r} is not an ISO time") from exc
 
 
 class WorkflowStepStatus(str, Enum):
@@ -132,11 +142,6 @@ class WorkflowStep(BaseModel):
     command_type: str = ""  # Command function name (e.g., "tool_execution")
     command_data: Dict[str, Any] = Field(default_factory=dict)  # Command data as dict
     dependencies: List[str] = Field(default_factory=list)
-    
-    # Alternate field names still accepted (module_name / operation / parameters)
-    module_name: str = ""
-    operation: str = ""
-    parameters: Dict[str, Any] = Field(default_factory=dict)
     
     # Execution Context
     execution_context: Optional[Dict[str, Any]] = Field(default=None)
@@ -205,11 +210,7 @@ class WorkflowStep(BaseModel):
             "invocation (or foreach iteration)."
         ),
     )
-    
-    # Legacy
-    timeout_seconds: int = 30
-    retry_attempts: int = 0
-    
+
     # Runtime State
     status: WorkflowStepStatus = WorkflowStepStatus.PENDING
     result: Optional[Any] = None
@@ -244,8 +245,7 @@ class WorkflowStep(BaseModel):
         return cmd in (
             "tool_execution",
             "core.tool_execution",
-            "",  # legacy tool_name-only steps
-        ) or bool(self.command_data.get("tool_name") or self.parameters.get("tool_name"))
+        ) or bool(self.command_data.get("tool_name"))
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization"""
@@ -260,9 +260,6 @@ class WorkflowStep(BaseModel):
             "requires_confirmation": self.requires_confirmation,
             "elicitation_schema": self.elicitation_schema,
             "elicitation_prompt": self.elicitation_prompt,
-            "module_name": self.module_name,
-            "operation": self.operation,
-            "parameters": self.parameters,
             "dependencies": self.dependencies,
             "continue_on_failure": self.continue_on_failure,
             "fallback_step_id": self.fallback_step_id,
@@ -274,8 +271,6 @@ class WorkflowStep(BaseModel):
             "max_loop_iterations": self.max_loop_iterations,
             "until": self.until,
             "conversation_scope": self.conversation_scope,
-            "timeout_seconds": self.timeout_seconds,
-            "retry_attempts": self.retry_attempts,
             "status": self.status.value,
             "error": self.error,
             "started_at": self.started_at.isoformat() if self.started_at else None,
@@ -290,16 +285,8 @@ class WorkflowStep(BaseModel):
         step_status = data.get("status", WorkflowStepStatus.PENDING)
         if isinstance(step_status, str):
             step_status = WorkflowStepStatus(step_status)
-        started_at = data.get("started_at")
-        completed_at = data.get("completed_at")
-        try:
-            started_at_dt = datetime.fromisoformat(started_at) if started_at else None
-        except Exception:
-            started_at_dt = None
-        try:
-            completed_at_dt = datetime.fromisoformat(completed_at) if completed_at else None
-        except Exception:
-            completed_at_dt = None
+        started_at_dt = _stored_time(data, "started_at")
+        completed_at_dt = _stored_time(data, "completed_at")
         # command_type and command_data (bundle YAML uses "parameters" -> command_data)
         command_type = str(data.get("command_type", ""))
         raw_command_data = data.get("command_data")
@@ -333,11 +320,6 @@ class WorkflowStep(BaseModel):
             conversation_scope=(
                 "step" if data.get("conversation_scope") == "step" else "inherit"
             ),
-            module_name=str(data.get("module_name", "")),
-            operation=str(data.get("operation", "")),
-            parameters=dict(data.get("parameters") or {}),
-            timeout_seconds=int(data.get("timeout_seconds", 30)),
-            retry_attempts=int(data.get("retry_attempts", 0)),
             status=step_status,
             result=data.get("result"),
             error=data.get("error"),
@@ -393,7 +375,7 @@ def workflow_discovery_keywords(workflow: Any) -> List[str]:
 
     Combines author-supplied ``keywords`` with tokens from the workflow id,
     display name, and step ``tool_name`` values so a composed workflow like
-    navigate_screenshot is findable as "browser" / "playwright" even when those
+    playwright.navigate_screenshot is findable as "browser" / "playwright" even when those
     words appear only on the nested MCP tools.
     """
     ordered: List[str] = []
@@ -543,7 +525,14 @@ class Workflow(BaseModel):
     created_at: datetime = Field(default_factory=datetime.utcnow)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
-    
+    start_step_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Steps already complete when the command running this run started it; "
+            "written with the run so a later slice of that command starts there."
+        ),
+    )
+
     def model_post_init(self, __context):
         """Calculate execution order after initialization"""
         if self.steps and not self.execution_order:
@@ -595,8 +584,9 @@ class Workflow(BaseModel):
         remaining = set(self.steps.keys())
         
         while remaining:
-            # Find steps with no dependencies
-            current_level = [step_id for step_id in remaining if in_degree[step_id] == 0]
+            # Steps with no dependencies left, in the order the workflow defines them: the same
+            # order in every process, so a replayed level join lines its results up with its steps.
+            current_level = [step_id for step_id in self.steps if step_id in remaining and in_degree[step_id] == 0]
             
             if not current_level:
                 # Circular dependency detected
@@ -671,39 +661,6 @@ class Workflow(BaseModel):
         
         return inputs
     
-    def get_ready_steps(self) -> List[str]:
-        """Get steps that are ready to execute (dependencies completed)"""
-        ready_steps = []
-        
-        for step_id, step in self.steps.items():
-            if step.status != WorkflowStepStatus.PENDING:
-                continue
-            
-            # Check if all dependencies are completed
-            dependencies_met = all(
-                self.steps[dep_id].status == WorkflowStepStatus.COMPLETED
-                for dep_id in step.dependencies
-                if dep_id in self.steps
-            )
-            
-            if dependencies_met:
-                ready_steps.append(step_id)
-        
-        return ready_steps
-    
-    def get_step_results(self, step_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Get results from specified steps or all completed steps"""
-        if step_ids is None:
-            step_ids = list(self.steps.keys())
-        
-        results = {}
-        for step_id in step_ids:
-            step = self.steps.get(step_id)
-            if step and step.status == WorkflowStepStatus.COMPLETED and step.result is not None:
-                results[step_id] = step.result
-        
-        return results
-    
     def is_complete(self) -> bool:
         """Check if workflow is complete (all steps completed or failed)"""
         if not self.steps:
@@ -713,10 +670,6 @@ class Workflow(BaseModel):
             step.status in [WorkflowStepStatus.COMPLETED, WorkflowStepStatus.FAILED, WorkflowStepStatus.SKIPPED]
             for step in self.steps.values()
         )
-    
-    def has_failures(self) -> bool:
-        """Check if workflow has any failed steps"""
-        return any(step.status == WorkflowStepStatus.FAILED for step in self.steps.values())
     
     def merge_context(self, overrides: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -851,25 +804,10 @@ class Workflow(BaseModel):
             if not step_id:
                 continue
 
-            # Check if it's new format (has command_type) or old format (has tool_name)
-            if "command_type" in step_dict:
-                # New format - rebuild from a copy so frames stay isolated
-                steps[step_id] = WorkflowStep(**dict(step_dict))
-            elif "tool_name" in step_dict:
-                # Old format - convert to new format
-                steps[step_id] = WorkflowStep(
-                    step_id=step_id,
-                    name=step_dict.get("name", step_id),
-                    command_type="tool_execution",
-                    command_data={
-                        "tool_name": step_dict.get("tool_name"),
-                        "parameters": step_dict.get("parameters", {}) or step_dict.get("params_template", {})
-                    },
-                    dependencies=step_dict.get("dependencies", []),
-                    execution_context=step_dict.get("execution_context")
-                )
-            else:
-                raise ValueError(f"Step {step_id} missing command_type or tool_name")
+            if "command_type" not in step_dict:
+                raise ValueError(f"Step {step_id} missing command_type")
+            # Rebuild from a copy so frames stay isolated
+            steps[step_id] = WorkflowStep(**dict(step_dict))
         
         data_handback = getattr(data, "handback_tools", None)
         # Create Workflow object, preserving metadata from original if provided
@@ -910,25 +848,18 @@ class Workflow(BaseModel):
         wf_status = data.get("status", WorkflowStatus.CREATED)
         if isinstance(wf_status, str):
             wf_status = WorkflowStatus(wf_status)
-        created_at = data.get("created_at")
-        started_at = data.get("started_at")
-        completed_at = data.get("completed_at")
-        try:
-            created_at_dt = datetime.fromisoformat(created_at) if created_at else datetime.utcnow()
-        except Exception:
-            created_at_dt = datetime.utcnow()
-        try:
-            started_at_dt = datetime.fromisoformat(started_at) if started_at else None
-        except Exception:
-            started_at_dt = None
-        try:
-            completed_at_dt = datetime.fromisoformat(completed_at) if completed_at else None
-        except Exception:
-            completed_at_dt = None
+        # A definition with no created_at (bundle YAML) is created now; one that
+        # does not parse raises, never an age or ordering that is made up.
+        created_at_dt = _stored_time(data, "created_at") or datetime.utcnow()
+        started_at_dt = _stored_time(data, "started_at")
+        completed_at_dt = _stored_time(data, "completed_at")
 
         # Build steps; input may be dict keyed by step_id or a list of step dicts
         steps_in = data.get("steps") or {}
         steps: Dict[str, WorkflowStep] = {}
+        # A step that does not parse fails the whole load (naming the step):
+        # a resumed or loaded workflow never runs without one of its steps.
+        workflow_id = data.get("workflow_id")
         if isinstance(steps_in, dict):
             for sid, sdata in steps_in.items():
                 try:
@@ -936,16 +867,22 @@ class Workflow(BaseModel):
                     sdata = dict(sdata or {})
                     sdata.setdefault("step_id", sid)
                     step = WorkflowStep.from_dict(sdata)
-                    steps[sid] = step
-                except Exception:
-                    continue  # skip malformed step data during deserialization
+                except (TypeError, ValueError, AttributeError) as exc:
+                    raise ValueError(
+                        f"workflow {workflow_id!r} step {sid!r} cannot be parsed: {type(exc).__name__}: {exc}"
+                    ) from exc
+                steps[sid] = step
         elif isinstance(steps_in, list):
-            for sdata in steps_in:
+            for position, sdata in enumerate(steps_in):
                 try:
                     step = WorkflowStep.from_dict(sdata)
-                    steps[step.step_id] = step
-                except Exception:
-                    continue  # skip malformed step data during deserialization
+                except (TypeError, ValueError, AttributeError) as exc:
+                    sid = sdata.get("step_id") if isinstance(sdata, dict) else None
+                    raise ValueError(
+                        f"workflow {workflow_id!r} step {sid or position!r} cannot be parsed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                steps[step.step_id] = step
 
         presentation_raw = data.get("presentation")
         presentation = (
@@ -989,7 +926,6 @@ class Workflow(BaseModel):
 
 from .utils import (
     get_command_by_name,
-    list_registered_commands,
     validate_workflow,
     validate_execution_context,
     substitute_parameters,
@@ -999,7 +935,6 @@ from .builder import (
     BuilderResult,
     BuilderError,
 )
-from .builtins import register_builtin_workflows
 from .executor import WorkflowExecutor as WorkflowExecutor
 from .registry import WorkflowRegistry as WorkflowRegistry
 from .checkpoint import (
@@ -1017,9 +952,7 @@ from .checkpoint import (
     store_workflow_checkpoint,
 )
 
-# NOTE: Command registration is automatic via @distributed_command decorator.
-# Built-in workflow templates are registered at import time.
-register_builtin_workflows(Workflow=Workflow, WorkflowStep=WorkflowStep, WorkflowRegistry=WorkflowRegistry)
+# NOTE: Command registration is automatic via the @motet.command decorator.
 
 
 __all__ = [
@@ -1032,7 +965,6 @@ __all__ = [
     "WorkflowExecutor",
     "WorkflowRegistry",
     "get_command_by_name",
-    "list_registered_commands",
     "validate_workflow",
     "validate_execution_context",
     "substitute_parameters",

@@ -13,7 +13,6 @@ from motet.core.resilience import (
     bulkhead_sync,
     exponential_backoff,
     retry,
-    retry_sync,
 )
 
 
@@ -87,22 +86,6 @@ def test_retry_should_retry_predicate_blocks_non_retryable():
 
 
 @pytest.mark.unit
-def test_retry_sync_succeeds_after_failures():
-    """Test retry_sync with sync functions (async retry removed)"""
-    calls = {"n": 0}
-
-    def sometimes_fails():
-        calls["n"] += 1
-        if calls["n"] < 2:
-            raise RuntimeError("temporary")
-        return "ok"
-
-    result = retry_sync(sometimes_fails, max_attempts=5)
-    assert result == "ok"
-    assert calls["n"] == 2
-
-
-@pytest.mark.unit
 def test_bulkhead_limits_concurrency():
     import threading
     import concurrent.futures
@@ -113,7 +96,6 @@ def test_bulkhead_limits_concurrency():
     lock = threading.Lock()
 
     def task():
-        nonlocal active, max_active
         def _inner():
             nonlocal active, max_active
             with lock:

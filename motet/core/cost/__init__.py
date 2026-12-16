@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-11
 
 Description:
     Cost tracking, budget enforcement, and cost-aware routing for the
@@ -31,7 +31,7 @@ Usage:
         provider="openai",
         model="gpt-4o-mini",
         usage=response.usage,
-        tenant_id="default"
+        tenant_id="acme"
     )
 
 Notes:
@@ -43,6 +43,7 @@ Notes:
 
 from .pricing import (
     ModelPricing,
+    PricingTier,
     get_model_pricing,
     get_model_pricing_with_overrides,
 )
@@ -68,6 +69,7 @@ from .tracking_hooks import (
 __all__ = [
     # Pricing models
     "ModelPricing",
+    "PricingTier",
     "get_model_pricing",
     "get_model_pricing_with_overrides",
     # Cost calculator

@@ -18,7 +18,7 @@ The default agent id, `client_system_primary` prompt policy, and
 | Capability | Where |
 |---|---|
 | Drop-in OpenAI `/v1` surface | Cursor (or any OpenAI client) → Motet |
-| Conversation surface `cursor_ide` | `config/surfaces.yaml`; agent `allowed_surface_ids` |
+| Conversation surface `cursor.cursor_ide` (each installing organization's) | `config/surfaces.yaml` (`id: cursor_ide`); agent `allowed_surface_ids` |
 | Facade **agent** mode | Motet owns the tool loop (not bare passthrough) |
 | Client harness as primary system prompt | `metadata.prompt_policy: client_system_primary` |
 | Motet tools / workflows / skills | Agent `system_prompt` appendix |
@@ -68,21 +68,23 @@ flowchart TB
 
 **Discovery vs Cursor MCP:** Motet-hosted tools/MCP (e.g. Zoom) use Motet
 `core.tools_search` / `core.help`. Cursor `GetMcpTools` only lists IDE MCP
-servers. Interactive Motet memory uses `core.memory_store` /
-`core.memory_recall`, admitted by memory keyword pins
-(`remember`, `recall`, …) rather than resident in every request.
-`core.memory_forget` is admitted on forget-intent phrases
-(`forget that`, `please forget`), not on “don’t forget”.
+servers. Motet memory needs no tool on most turns: background extraction
+stores and forgets what the user says, and each turn's memory section tells
+the agent when a memory tool is needed and how to search earlier
+conversations with `core.conversation_search`.
 
 **Tool footprint:** Cursor already sends ~26 client tools. Motet keeps a small
 frozen meta bag (`core.help` / `core.tools_search` / `core.tool_call`) so the
 tools-prefix cache stays stable; catalog Motet tools are reached via
 `tools_search` → `tool_call`. Keyword pins admit memory, scheduling/temporal,
-oauth, and exec tools on intent. `max_tools: 8` is headroom for always-sticky
-(3) plus the largest pin group (4), not a discovery budget.
+oauth, and exec tools on intent. The meta bag and a turn's pins are always
+sent; `max_tools: 12` is how many names the conversation keeps from turn to
+turn, enough for the largest pin group (7, the workspace tools) to stay
+listed after the turn that pinned it. It is not a discovery budget.
 
-Motet stays invisible: when asked who you are, identify as the selected model,
-not as Motet.
+Motet stays invisible: when asked who you are, the agent names the selected
+model, not Motet. Its prompt says `This request runs on {{model}}.`, and Motet
+replaces `{{model}}` with the request's model (`openai/gpt-5.4-mini`).
 
 ## Prompt assembly
 
@@ -127,7 +129,7 @@ the IDE — hence not `ide`.
 ### 1. Deploy the bundle
 
 ```bash
-motet-cli bundles deploy./motet-sdk/examples/bundles/cursor
+motet deploy dir-deploy ./motet-sdk/examples/bundles/cursor
 ```
 
 Confirm the agent is registered as `cursor.backend` (alias `cursor`).
@@ -155,10 +157,10 @@ Cursor can only send base URL, API key, and model id — it does **not** send
 `motet_agent_id` or reasoning opt-in. Bind those on the token:
 
 ```bash
-motet-cli service-account create \
+motet service-account create \
  --name cursor-facade \
- --tenant motet-global \
- --motet default \
+ --tenant platform \
+ --project default \
  --roles member \
  --facade-mode agent \
  --allowed-models 'openai/*,deepseek/*,moonshot/*' \

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for `/api/v1/agents` behavior. Verifies the API uses the
@@ -42,7 +42,7 @@ client = TestClient(app)
 MOCK_PRINCIPAL_HEADERS = {
     "X-Principal-Id": "test-user",
     "X-Tenant-Id": "test-tenant",
-    "X-Motet-Id": "test-motet",
+    "X-Project-Id": "test-project",
 }
 
 
@@ -53,7 +53,7 @@ def override_principal_dependency() -> Iterator[None]:
         id="test-user",
         roles=["member"],
         tenant_id="test-tenant",
-        motet_id="test-motet",
+        project_id="test-project",
     )
     yield
     app.dependency_overrides.pop(get_current_principal, None)
@@ -65,7 +65,7 @@ def test_agents_list_uses_distributed_command() -> None:
     def _execute_command(command: object) -> dict:
         data = getattr(command, "data", None)
         roles = list(getattr(data, "principal_roles", []) or [])
-        assert "ops" in roles
+        assert roles == ["member"]  # the caller's own roles; X-Role cannot add one
         return {
             "status": "completed",
             "result": {
@@ -92,7 +92,7 @@ def test_agents_list_uses_distributed_command() -> None:
     with patch("motet.core.workers.global_invoker.execute_command", side_effect=_execute_command):
         response = client.get(
             "/api/v1/agents",
-            headers={**MOCK_PRINCIPAL_HEADERS, "X-Role": "ops"},
+            headers=MOCK_PRINCIPAL_HEADERS,
         )
 
     assert response.status_code == 200

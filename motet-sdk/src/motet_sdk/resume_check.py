@@ -4,29 +4,33 @@ Motet SDK - Resume check harness for resumable commands.
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
-``run_resume_check`` verifies that a resumable command body honors the
-authoring contract: every ``suspend=True`` composition call is forced
-through a real suspend/resume cycle in memory, the body is re-entered
-from the top each time, and the journal fails closed on any divergence
-in composition-call order or a child executed twice. It is the resumable
-analogue of the on-loop blocking check: run it in the bundle's unit
-tests so a contract violation fails in CI instead of stranding a
-suspended command in production.
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-19
 
-Usage:
-    from motet_sdk import run_resume_check
+Description:
+    ``run_resume_check`` verifies that a resumable command body honors the
+    authoring contract: every ``suspend=True`` composition call is forced
+    through a real suspend/resume cycle in memory, the body is re-entered
+    from the top each time, and the journal fails closed on any divergence
+    in composition-call order or a child executed twice. It is the resumable
+    analogue of the on-loop blocking check: run it in the bundle's unit
+    tests so a contract violation fails in CI instead of stranding a
+    suspended command in production.
 
-    def test_my_command_is_resume_safe():
-        report = run_resume_check(
-            my_command,
-            MyCommandData(topic="x"),
-            child_results={"fetch_page": {"content": "..."}},
-        )
-        assert report.resume_count >= 1
+    Usage:
+        from motet_sdk import run_resume_check
 
-The command function must accept the context as its second parameter
-(``def my_command(data, motet)``), which is how the harness injects its
-recording context without a runtime.
+        def test_my_command_is_resume_safe():
+            report = run_resume_check(
+                my_command,
+                MyCommandData(topic="x"),
+                child_results={"fetch_page": {"content": "..."}},
+            )
+            assert report.resume_count >= 1
+
+    The command function must accept the context as its second parameter
+    (``def my_command(data, motet)``), which is how the harness injects its
+    recording context without a runtime.
 """
 
 from __future__ import annotations

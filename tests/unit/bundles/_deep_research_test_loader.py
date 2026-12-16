@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-03
+Last Modified: 2026-10-30
 
 Description:
 Loads deep-research bundle modules under their canonical package names
@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
-BUNDLE_ROOT = ROOT / "motet-sdk" / "examples" / "bundles" / "deep-research"
+BUNDLE_ROOT = ROOT / "motet-sdk" / "examples" / "bundles" / "deep-research-tools"
 BUNDLE_COMMANDS = BUNDLE_ROOT / "commands"
 BUNDLE_TOOLS = BUNDLE_ROOT / "tools"
 

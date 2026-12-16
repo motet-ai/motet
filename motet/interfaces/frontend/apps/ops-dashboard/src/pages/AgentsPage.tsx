@@ -4,7 +4,17 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-08-27
+ * Last Modified: 2026-10-30
+ *
+ * Description:
+ *     Lists agents from GET /api/v1/agents with core/bundle counts, the
+ *     bundle each comes from (its ``bundle_id``, or core), per-agent
+ *     detail (roles, hooks, model, surfaces), each agent's last 7 days
+ *     (turns, failures, median reply; GET /api/v1/health/agents, read every
+ *     five minutes), and the selected
+ *     organization's surface allow-list override editor (its admin's). When the list request fails, the page shows the API's message
+ *     with a Retry button instead of zero counts and an empty table; if an
+ *     earlier load succeeded, that list stays visible under the error.
  */
 import { useState, type ReactNode } from "react";
 import {
@@ -23,14 +33,17 @@ import {
   theme,
 } from "antd";
 import { message } from "../antdApp";
-import { RobotOutlined } from "@ant-design/icons";
+import { ReloadOutlined, RobotOutlined } from "@ant-design/icons";
+import { chatTurnErrorFromUnknown, motetApiErrorFromResponse, retryAfterHint } from "@motet/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { failureRate, fetchAgentsHealth, healthKeys } from "../api/health";
+import { replyText } from "../api/vocabulary";
 import { getAuthHeaders } from "../api/http";
 import { scopedUrl } from "../api/scope";
 import type { Scope } from "../hooks/useScope";
 import {
-  SURFACES_CATALOG_QUERY_KEY,
   fetchSurfaces,
+  surfacesQueryKey,
   putAgentSurfaces,
 } from "../api/surfaces";
 
@@ -40,7 +53,6 @@ const { Title, Text } = Typography;
 const TURN_HOOK_PHASES: { key: string; label: string; multi?: boolean }[] = [
   { key: "conversation_analysis", label: "Conversation analysis" },
   { key: "context_inject", label: "Context inject", multi: true },
-  { key: "memory_reset", label: "Memory reset" },
   { key: "context_prepare", label: "Context prepare" },
   { key: "finalize", label: "Finalize" },
   { key: "after_finalize", label: "After finalize", multi: true },
@@ -224,7 +236,7 @@ async function fetchAgents(scope: Scope): Promise<AgentListItem[]> {
   const headers = getAuthHeaders();
   const response = await fetch(scopedUrl("/api/v1/agents", scope), { headers });
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    throw await motetApiErrorFromResponse(response);
   }
   const data = (await response.json()) as AgentListResponse;
   return Array.isArray(data?.agents) ? data.agents : [];
@@ -236,15 +248,26 @@ export function AgentsPage({ scope }: AgentsPageProps) {
   const [allSurfaces, setAllSurfaces] = useState(true);
   const [selectedSurfaceIds, setSelectedSurfaceIds] = useState<string[]>([]);
 
-  const { data, isLoading, error, dataUpdatedAt } = useQuery({
-    queryKey: ["agents", scope.tenantId, scope.motetId],
+  const { data, isLoading, error, dataUpdatedAt, refetch, isFetching } = useQuery({
+    queryKey: ["agents", scope.tenantId, scope.projectId],
     queryFn: () => fetchAgents(scope),
     refetchInterval: 5000,
   });
 
+  // Each agent's turns over the last week, from the audit record (the organization's admin; none on All
+  // organizations). A week's numbers move slowly: read every five minutes, not on every run.
+  const stats = useQuery({
+    queryKey: healthKeys.agents(scope.tenantId),
+    queryFn: () => fetchAgentsHealth(scope),
+    enabled: Boolean(scope.tenantId),
+    refetchInterval: 300_000,
+    retry: false,
+  });
+  const statsByAgent = new Map((stats.data?.agents ?? []).map((a) => [a.agent_id, a]));
+
   const { data: surfacesData } = useQuery({
-    queryKey: SURFACES_CATALOG_QUERY_KEY,
-    queryFn: fetchSurfaces,
+    queryKey: surfacesQueryKey(scope),
+    queryFn: () => fetchSurfaces(scope),
   });
 
   const surfacesMutation = useMutation({
@@ -253,7 +276,7 @@ export function AgentsPage({ scope }: AgentsPageProps) {
       allowed_surface_ids?: string[] | null;
       clear?: boolean;
     }) =>
-      putAgentSurfaces(input.qualified_id, {
+      putAgentSurfaces(scope, input.qualified_id, {
         allowed_surface_ids: input.allowed_surface_ids,
         clear: input.clear,
       }),
@@ -265,6 +288,9 @@ export function AgentsPage({ scope }: AgentsPageProps) {
     onError: (err: Error) => message.error(err.message),
   });
 
+  const loadError = error ? chatTurnErrorFromUnknown(error) : null;
+  // Failed with nothing loaded yet: show the error, not zero counts and "No data".
+  const unavailable = Boolean(loadError) && data === undefined;
   const agents = data || [];
   const coreCount = agents.filter((a) => !a.bundle_id).length;
   const bundleCount = agents.length - coreCount;
@@ -331,7 +357,28 @@ export function AgentsPage({ scope }: AgentsPageProps) {
         ),
     },
     {
-      title: "Source",
+      title: "Last 7 days",
+      key: "health",
+      width: 190,
+      render: (_: unknown, record: AgentListItem) => {
+        const s = statsByAgent.get(record.qualified_id) ?? statsByAgent.get(record.agent_id);
+        if (!s) return <Text type="secondary">{stats.data ? "no turns" : "—"}</Text>;
+        const rate = failureRate(s.failed, s.turns);
+        return (
+          <Space orientation="vertical" size={0}>
+            <Text style={{ fontSize: 12 }}>
+              {s.turns} turns
+              {s.failed ? <Text type="danger" style={{ fontSize: 12 }}>{` · ${s.failed} failed (${rate}%)`}</Text> : null}
+            </Text>
+            {s.median_reply_seconds !== null ? (
+              <Text type="secondary" style={{ fontSize: 12 }}>median reply {replyText(s.median_reply_seconds)}</Text>
+            ) : null}
+          </Space>
+        );
+      },
+    },
+    {
+      title: "Bundle",
       dataIndex: "bundle_id",
       key: "bundle_id",
       width: 140,
@@ -366,22 +413,40 @@ export function AgentsPage({ scope }: AgentsPageProps) {
           </Title>
           <Text type="secondary">Configured agents available through the agent registry</Text>
         </div>
-        {dataUpdatedAt && (
+        {dataUpdatedAt > 0 && (
           <Text type="secondary" style={{ fontSize: 12, marginTop: 8 }}>
             Updated: {formatLastUpdated(dataUpdatedAt)}
           </Text>
         )}
       </div>
 
-      {error && (
+      {loadError && (
         <Alert
-          type="error"
-          title="Failed to load agents"
-          description={String(error)}
+          type={loadError.retryable ? "warning" : "error"}
+          showIcon
+          title={unavailable ? "Agents could not be loaded" : "Agents could not be refreshed; showing the last loaded list"}
+          description={
+            <>
+              <div>{loadError.message}</div>
+              {retryAfterHint(loadError) ? <div>{retryAfterHint(loadError)}</div> : null}
+            </>
+          }
+          action={
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => void refetch()}
+              loading={isFetching}
+              aria-label="Retry loading agents"
+            >
+              Retry
+            </Button>
+          }
           style={{ marginBottom: 16 }}
         />
       )}
 
+      {!unavailable && (
       <Card size="small" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
           <Statistic title="Total Agents" value={agents.length} styles={{ content: { fontSize: 18 } }} />
@@ -389,7 +454,9 @@ export function AgentsPage({ scope }: AgentsPageProps) {
           <Statistic title="Bundle Agents" value={bundleCount} styles={{ content: { fontSize: 18, color: "#722ed1" } }} />
         </div>
       </Card>
+      )}
 
+      {!unavailable && (
       <Card>
         <Table
           dataSource={agents}
@@ -599,6 +666,7 @@ export function AgentsPage({ scope }: AgentsPageProps) {
           }}
         />
       </Card>
+      )}
 
       <Modal
         title={editAgent ? `Surfaces · ${editAgent.qualified_id}` : "Agent surfaces"}

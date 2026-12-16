@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-12-02
 
 Description:
     Serialization / Redis transport mixin for DistributedCommand (issue #158).
@@ -15,33 +15,80 @@ Usage:
     class DistributedCommand(DistributedCommandSerializationMixin, Command):
         ...
 
+Notes:
+    - A command type this process has not registered raises
+      ``UnknownCommandTypeError`` (a ``ValueError``). Its message starts
+      "Unknown command type: <type>" and says how many command types this
+      process holds, its boot id and which command modules failed to
+      import; the full report is logged as ``command_type_unknown``. When
+      the type is a bundle's command and this worker's load of that bundle
+      failed, ``BundleLoadFailedError`` carries the load's reason instead.
+    - A transport whose ``_redis_data_key`` names command data that is
+      stored but does not decrypt, or whose stored user grant is malformed,
+      raises ``RecordUnreadable`` (the worker
+      answers the command with that error type); data that is not stored
+      raises ``ValueError`` ("Command payload not available").
+    - Every command's data asks whether it goes to Valkey apart from its
+      transport (``MOTET_REDIS_COMMAND_SIZE_THRESHOLD_BYTES``, 0 = always),
+      read from the process's shared settings (``get_config``). A result is
+      never stored apart: the task layer keeps it in the command's outcome.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import uuid
 from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Type, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, Optional, Type, cast
 
-import msgpack
 import structlog
 from pydantic import BaseModel
 
 from motet.core.commands.base import Command, CommandStatus
-from motet.core.commands.capabilities import WorkerCapability
 from motet.core.commands.distributed_types import (
     DistributedCommandContext,
-    DistributionStrategy,
-    WorkerAssignment,
 )
 
 if TYPE_CHECKING:
     from motet.core.commands.distributed import DistributedCommand
 
 logger = structlog.get_logger(__name__)
+
+class UnknownCommandTypeError(ValueError):
+    """This process has no registration for the command type it was asked to run."""
+
+    def __init__(self, command_type: str, report: Dict[str, Any]) -> None:
+        self.command_type = command_type
+        self.report = report
+        detail = (
+            f"Unknown command type: {command_type}. This worker has {report.get('registry_size')} "
+            f"command types registered (boot {report.get('boot_id')})"
+        )
+        failures = sorted(report.get("import_failures") or {})
+        if failures:
+            detail += f"; command modules failed to import: {', '.join(failures)}"
+        super().__init__(detail)
+
+
+def _unknown_command_type(command_type: str) -> UnknownCommandTypeError:
+    """The error for an unregistered type, logged with this process's registry report."""
+    from motet.core.commands.command_type_registry import command_type_registry
+    from motet.core.workers.platform_commands import registry_report
+
+    report = registry_report(command_type)
+    logger.error(
+        "command_type_unknown",
+        command_type=command_type,
+        available_types=command_type_registry.get_command_types(),
+        **report,
+    )
+    return UnknownCommandTypeError(command_type, report)
+
+
+def _revealed_grant(context: Any) -> Optional[str]:
+    """The compact user grant for the encrypted payload, or None."""
+    grant = getattr(context, "user_grant", None)
+    return grant.reveal() if grant is not None else None
 
 
 class DistributedCommandSerializationMixin:
@@ -52,9 +99,7 @@ class DistributedCommandSerializationMixin:
     data: Any
     status: CommandStatus
     distributed_context: DistributedCommandContext
-    worker_assignments: List[WorkerAssignment]
     retry_count: int
-    last_retry_at: Optional[datetime]
     queue_time_ms: Optional[float]
     execution_time_ms: Optional[float]
     network_time_ms: Optional[float]
@@ -76,17 +121,20 @@ class DistributedCommandSerializationMixin:
         @classmethod
         def _get_data_class(cls) -> Type[BaseModel]: ...
 
-        @staticmethod
-        def _parse_required_capabilities(raw_caps: Any) -> Set[WorkerCapability]: ...
 
-    def serialize_for_transport(self) -> str:
+    def serialize_for_transport(self, target_worker_id: Optional[str] = None) -> str:
         """
         Serialize command for transport via Taskiq (synchronous version).
-        
+
+        Args:
+            target_worker_id: The worker this copy is sent to, when known: a
+                user grant is re-bound for it first (narrowed and bound into
+                a bundle seat; re-bound out of one).
+
         Returns:
             JSON string representation of the command
         """
-        # Option A transport format: envelope + payload (no legacy fallback).
+        # Option A transport format: envelope + payload.
         # The envelope contains execution context (routing/identity/tracing) and MUST be authoritative.
         # The payload contains only the command's Pydantic data model.
         envelope: Dict[str, Any] = {
@@ -96,34 +144,24 @@ class DistributedCommandSerializationMixin:
             "conversation_id": getattr(self.distributed_context, "conversation_id", "") or "",
             "tenant_id": getattr(self.distributed_context, "tenant_id", "") or "",
             "principal_id": getattr(self.distributed_context, "principal_id", "") or "",
-            # ADR-0056/stream encryption requires a non-empty motet_id; default to "default"
-            "motet_id": getattr(self.distributed_context, "motet_id", "") or "default",
+            # ADR-0056/stream encryption requires a non-empty project_id; default to "default"
+            "project_id": getattr(self.distributed_context, "project_id", "") or "default",
             "parent_command_id": getattr(self.distributed_context, "parent_command_id", None),
             "parent_worker_id": getattr(self.distributed_context, "parent_worker_id", None),
             "cancel_scopes": list(getattr(self.distributed_context, "cancel_scopes", None) or []),
             "own_cancel_scope": getattr(self.distributed_context, "own_cancel_scope", None),
             "metadata": getattr(self.distributed_context, "metadata", {}) or {},
             "trace_id": getattr(self.distributed_context, "trace_id", None),
-            "parent_span_id": getattr(self.distributed_context, "parent_span_id", None),
             "timeout_seconds": getattr(self.distributed_context, "timeout_seconds", None),
             "priority": getattr(self.distributed_context, "priority", None),
             "max_retries": getattr(self.distributed_context, "max_retries", None),
-            "retry_backoff_seconds": getattr(self.distributed_context, "retry_backoff_seconds", None),
-            "circuit_breaker_enabled": getattr(self.distributed_context, "circuit_breaker_enabled", None),
-            "distributed_trace_enabled": getattr(self.distributed_context, "distributed_trace_enabled", None),
             "tenant_isolation_required": getattr(self.distributed_context, "tenant_isolation_required", None),
             "worker_security_level": getattr(self.distributed_context, "worker_security_level", None),
-            "result_aggregation_strategy": getattr(self.distributed_context, "result_aggregation_strategy", None),
-            "partial_results_allowed": getattr(self.distributed_context, "partial_results_allowed", None),
             "target_worker_id": getattr(self.distributed_context, "target_worker_id", None),
             "preferred_worker_ids": getattr(self.distributed_context, "preferred_worker_ids", []) or [],
             "worker_affinity": getattr(self.distributed_context, "worker_affinity", None),
             "avoid_worker_ids": getattr(self.distributed_context, "avoid_worker_ids", []) or [],
             "schedule_name": getattr(self.distributed_context, "schedule_name", None),
-            "required_capabilities": [
-                cap.value for cap in getattr(self.distributed_context, "required_capabilities", set())
-            ],
-            "on_loop": bool(getattr(self.distributed_context, "on_loop", False)),
             "resumable": bool(getattr(self.distributed_context, "resumable", False)),
             "resume_epoch": int(getattr(self.distributed_context, "resume_epoch", 0) or 0),
             "continuation_parent_id": getattr(self.distributed_context, "continuation_parent_id", None),
@@ -139,8 +177,17 @@ class DistributedCommandSerializationMixin:
         command_specific_data = self._get_command_specific_data()
         
         
+        # A user grant rides only inside the encrypted payload (ADR-0158): a
+        # command carrying one always stores it, whatever its size. A grant
+        # about to expire is re-minted first.
+        from motet.core.security.user_grant_dispatch import bind_for_target, refresh_if_due
+
+        bind_for_target(self, target_worker_id)
+        refresh_if_due(self)
+        carries_grant = getattr(self.distributed_context, "user_grant", None) is not None
+
         # Check if data is large enough to warrant Redis storage
-        if self._should_use_redis_storage(command_specific_data):
+        if carries_grant or self._should_use_redis_storage(command_specific_data):
             # Store large data in Redis and include reference in transport payload
             redis_key = self._store_command_data_in_redis(command_specific_data)
             envelope["_redis_data_key"] = redis_key
@@ -163,7 +210,8 @@ class DistributedCommandSerializationMixin:
             Dict[str, Any]: Command-specific data to include in serialization
         """
         # Use Pydantic's JSON mode for proper serialization of complex types
-        return self.data.model_dump(mode='json')
+        dumped: Dict[str, Any] = self.data.model_dump(mode='json')
+        return dumped
 
 
     def _should_use_redis_storage(self, data: Dict[str, Any]) -> bool:
@@ -176,28 +224,17 @@ class DistributedCommandSerializationMixin:
         Returns:
             bool: True if data should be stored in Redis
         """
-        # Check if Redis storage is disabled for this command
-        if not self.distributed_context.use_redis_storage:
-            return False
-        
-        # ALWAYS store in Redis when debug mode is enabled (for debugging and consistency)
-        # This ensures all command inputs are available in debug API, even for small commands
-        import os
-        debug_mode = os.getenv("MOTET_DEBUG_MODE", "false").lower() == "true"
-        if debug_mode:
-            return True
-        
-        # Get configuration
-        from motet.core.config import Config
-        config = Config()
-        
+        from motet.core.config import get_config
+
+        threshold = get_config().redis_command_size_threshold_bytes
+
         # If threshold is 0, always use Redis (when enabled)
-        if config.redis_command_size_threshold_bytes == 0:
+        if threshold == 0:
             return True
-        
+
         # Use Redis storage if data is larger than threshold or contains complex objects
         estimated_size = self._estimate_data_size(data)
-        return estimated_size > config.redis_command_size_threshold_bytes or self._contains_complex_objects(data)
+        return estimated_size > threshold or self._contains_complex_objects(data)
 
 
     def _estimate_data_size(self, data: Dict[str, Any]) -> int:
@@ -229,90 +266,15 @@ class DistributedCommandSerializationMixin:
         Returns:
             bool: True if data contains complex objects
         """
-        from motet.core.config import Config
-        config = Config()
-        
+        from motet.core.config import get_config
+
+        complex_threshold = get_config().redis_command_complex_object_threshold
+
         for value in data.values():
-            if isinstance(value, (list, dict)) and len(str(value)) > config.redis_command_complex_object_threshold:
+            if isinstance(value, (list, dict)) and len(str(value)) > complex_threshold:
                 return True
             elif hasattr(value, '__dict__') and not isinstance(value, (str, int, float, bool)):
                 return True
-        return False
-
-
-    def _should_store_result_in_redis(self, result: Any) -> bool:
-        """
-        Determine if a command result should be stored in Redis based on size and complexity.
-        
-        Args:
-            result: Command execution result to evaluate
-            
-        Returns:
-            bool: True if result should be stored in Redis
-        """
-        from motet.core.config import Config
-        config = Config()
-        
-        # Check if Redis storage is disabled
-        if not self.distributed_context.use_redis_storage:
-            return False
-        
-        # If threshold is 0, always use Redis
-        if config.redis_command_size_threshold_bytes == 0:
-            return True
-        
-        # Estimate result size
-        estimated_size = self._estimate_result_size(result)
-        
-        # Use Redis if result is larger than threshold or contains complex objects
-        return estimated_size > config.redis_command_size_threshold_bytes or self._result_contains_complex_objects(result)
-
-
-    def _estimate_result_size(self, result: Any) -> int:
-        """
-        Estimate the size of a result in bytes.
-        
-        Args:
-            result: Result to estimate size for
-            
-        Returns:
-            int: Estimated size in bytes
-        """
-        try:
-            # Convert to string and estimate size
-            result_str = str(result)
-            return len(result_str.encode('utf-8'))
-        except Exception:
-            # Fallback: estimate based on object type
-            if isinstance(result, (list, dict)):
-                return len(str(result)) * 2  # Rough estimate
-            else:
-                return len(str(result))
-
-
-    def _result_contains_complex_objects(self, result: Any) -> bool:
-        """
-        Check if a result contains complex objects that benefit from MsgPack serialization.
-        
-        Args:
-            result: Result to check
-            
-        Returns:
-            bool: True if result contains complex objects
-        """
-        from motet.core.config import Config
-        config = Config()
-        
-        # Check if result is a complex structure
-        if isinstance(result, (list, dict)):
-            result_str = str(result)
-            if len(result_str) > config.redis_command_complex_object_threshold:
-                return True
-        
-        # Check for complex objects with attributes
-        if hasattr(result, '__dict__') and not isinstance(result, (str, int, float, bool)):
-            return True
-        
         return False
 
 
@@ -326,7 +288,7 @@ class DistributedCommandSerializationMixin:
         Returns:
             str: Redis key where data was stored
         """
-        from motet.core.distributed import get_redis_command_data_manager
+        from motet.core.distributed.redis_command_data_manager import get_redis_command_data_manager
         
         # Get Redis command data manager
         redis_manager = get_redis_command_data_manager()
@@ -347,13 +309,15 @@ class DistributedCommandSerializationMixin:
         
         # Store in Redis with TTL based on command timeout (sync version)
         # Pass tenant_id for encryption at rest (ADR-0056 Phase 1B)
+        grant = _revealed_grant(self.distributed_context)
         redis_key = redis_manager.store_command_data(
             command_id=self.command_id,
             data=data_to_store,
             command_timeout_seconds=self.distributed_context.timeout_seconds,
             command_type=self.get_command_type(),
             tenant_id=self.distributed_context.tenant_id if self.distributed_context.tenant_id else None,
-            motet_id=self.distributed_context.motet_id if self.distributed_context.motet_id else None
+            project_id=self.distributed_context.project_id if self.distributed_context.project_id else None,
+            **({"user_grant": grant} if grant else {}),
         )
         
         return redis_key
@@ -369,7 +333,7 @@ class DistributedCommandSerializationMixin:
         Returns:
             BaseCommandData: CommandData instance
         """
-        from motet.core.commands.command_data_classes import get_command_data_class, create_command_data
+        from motet.core.commands.command_data_classes import get_command_data_class
         from motet.core.commands.base_command_data import BaseCommandData
         
         # If data is already a BaseCommandData instance, return it directly
@@ -388,13 +352,20 @@ class DistributedCommandSerializationMixin:
             # (e.g., CreateArtifactData includes `conversation_id` and uses `metadata` for artifact metadata).
             #
             # Safer approach: keep only fields that are defined on the CommandData model.
-            allowed_fields = set(getattr(data_class, "model_fields", {}).keys())
-            filtered_data = {k: v for k, v in data.items() if k in allowed_fields}
+            # A data class that accepts any field (a proxy for a command whose
+            # code runs on another worker) keeps them all: the worker that runs
+            # the command validates the payload with the real class.
+            if (getattr(data_class, "model_config", None) or {}).get("extra") == "allow":
+                filtered_data = dict(data)
+            else:
+                allowed_fields = set(getattr(data_class, "model_fields", {}).keys())
+                filtered_data = {k: v for k, v in data.items() if k in allowed_fields}
             
             # NOTE: Removed noisy prints for model_inference deserialization.
             
             # Use Pydantic validation for command data creation
-            command_data = data_class.model_validate(filtered_data)
+            pydantic_class = cast(Type[BaseCommandData], data_class)
+            command_data = pydantic_class.model_validate(filtered_data)
             return command_data
         else:
             # No registered data class found (e.g. hot-loaded bundle commands whose data class
@@ -446,31 +417,6 @@ class DistributedCommandSerializationMixin:
         raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-    @classmethod
-    def _get_common_fields(cls) -> Set[str]:
-        """Return common fields that are not part of the config"""
-        return {
-            'command_id', 'command_type', 'task_id', 'conversation_id', 
-            'principal_id', 'tenant_id', 'motet_id', 'created_at', 'status',
-            'timeout_seconds', 'priority', 'max_retries', 'trace_id'
-        }
-
-
-    @classmethod
-    def _extract_distributed_params(cls, data: Dict[str, Any]) -> Dict[str, Any]:
-        """Extract distributed parameters from serialized data"""
-        return {
-            'conversation_id': data.get('conversation_id', ''),
-            'tenant_id': data.get('tenant_id', 'default'),
-            'principal_id': data.get('principal_id', ''),
-            'motet_id': data.get('motet_id', 'default'),
-            'trace_id': data.get('trace_id'),
-            'timeout_seconds': data.get('timeout_seconds', 60),
-            'priority': data.get('priority', 5),
-            'max_retries': data.get('max_retries', 3)
-        }
-
-
     def to_dict(self) -> Dict[str, Any]:
         """
         Override base to_dict() to include command-specific data (ADR-0017 Phase 3).
@@ -494,9 +440,9 @@ class DistributedCommandSerializationMixin:
         Convert command to a dictionary that can be serialized for network transport.
         
         Returns:
-            Dictionary representation suitable for msgpack serialization
+            Dictionary representation for transport
         """
-        # Option A transport format: envelope + payload (no legacy fallback).
+        # Option A transport format: envelope + payload.
         # Keep execution state fields at top-level for retry/status tracking.
         base_dict: Dict[str, Any] = {
             "command_id": self.command_id,
@@ -511,14 +457,13 @@ class DistributedCommandSerializationMixin:
                 "conversation_id": getattr(self.distributed_context, "conversation_id", "") or "",
                 "tenant_id": getattr(self.distributed_context, "tenant_id", "") or "",
                 "principal_id": getattr(self.distributed_context, "principal_id", "") or "",
-                "motet_id": getattr(self.distributed_context, "motet_id", "") or "default",
+                "project_id": getattr(self.distributed_context, "project_id", "") or "default",
                 "parent_command_id": getattr(self.distributed_context, "parent_command_id", None),
                 "parent_worker_id": getattr(self.distributed_context, "parent_worker_id", None),
                 "cancel_scopes": list(getattr(self.distributed_context, "cancel_scopes", None) or []),
                 "own_cancel_scope": getattr(self.distributed_context, "own_cancel_scope", None),
                 "metadata": getattr(self.distributed_context, "metadata", {}) or {},
                 "trace_id": getattr(self.distributed_context, "trace_id", None),
-                "parent_span_id": getattr(self.distributed_context, "parent_span_id", None),
                 "timeout_seconds": getattr(self.distributed_context, "timeout_seconds", None),
                 "priority": getattr(self.distributed_context, "priority", None),
                 "max_retries": getattr(self.distributed_context, "max_retries", None),
@@ -527,10 +472,6 @@ class DistributedCommandSerializationMixin:
                 "worker_affinity": getattr(self.distributed_context, "worker_affinity", None),
                 "avoid_worker_ids": getattr(self.distributed_context, "avoid_worker_ids", []) or [],
                 "schedule_name": getattr(self.distributed_context, "schedule_name", None),
-                "required_capabilities": [
-                    cap.value for cap in getattr(self.distributed_context, "required_capabilities", set())
-                ],
-                "on_loop": bool(getattr(self.distributed_context, "on_loop", False)),
                 "resumable": bool(getattr(self.distributed_context, "resumable", False)),
                 "resume_epoch": int(getattr(self.distributed_context, "resume_epoch", 0) or 0),
                 "continuation_parent_id": getattr(self.distributed_context, "continuation_parent_id", None),
@@ -543,38 +484,15 @@ class DistributedCommandSerializationMixin:
         # Add distributed-specific fields
         base_dict.update({
             "distributed_context": {
-                "required_capabilities": [cap.value for cap in self.distributed_context.required_capabilities],
-                "distribution_strategy": self.distributed_context.distribution_strategy.value,
-                "max_workers": self.distributed_context.max_workers,
                 "timeout_seconds": self.distributed_context.timeout_seconds,
                 "preferred_worker_ids": self.distributed_context.preferred_worker_ids,
                 "priority": self.distributed_context.priority,
                 "target_worker_id": self.distributed_context.target_worker_id,
                 "max_retries": self.distributed_context.max_retries,
-                "retry_backoff_seconds": self.distributed_context.retry_backoff_seconds,
-                "circuit_breaker_enabled": self.distributed_context.circuit_breaker_enabled,
                 "trace_id": self.distributed_context.trace_id,
-                "parent_span_id": self.distributed_context.parent_span_id,
-                "distributed_trace_enabled": self.distributed_context.distributed_trace_enabled,
                 "tenant_isolation_required": self.distributed_context.tenant_isolation_required,
                 "worker_security_level": self.distributed_context.worker_security_level,
-                "result_aggregation_strategy": self.distributed_context.result_aggregation_strategy,
-                "partial_results_allowed": self.distributed_context.partial_results_allowed,
             },
-            "worker_assignments": [
-                {
-                    "worker_id": assignment.worker_id,
-                    "worker_type": assignment.worker_type,
-                    "capabilities": [cap.value for cap in assignment.capabilities],
-                    "assigned_at": assignment.assigned_at.isoformat(),
-                    "started_at": assignment.started_at.isoformat() if assignment.started_at else None,
-                    "completed_at": assignment.completed_at.isoformat() if assignment.completed_at else None,
-                    "error": assignment.error,
-                }
-                for assignment in self.worker_assignments
-            ],
-            "retry_count": self.retry_count,
-            "last_retry_at": self.last_retry_at.isoformat() if self.last_retry_at else None,
             "queue_time_ms": self.queue_time_ms,
             "execution_time_ms": self.execution_time_ms,
             "network_time_ms": self.network_time_ms,
@@ -583,107 +501,35 @@ class DistributedCommandSerializationMixin:
         return base_dict
 
 
-    def serialize(self) -> bytes:
-        """
-        Serialize the command for network transport using msgpack.
-        
-        Returns:
-            Serialized command as bytes
-        """
-        data = self.to_serializable_dict()
-        return cast(bytes, msgpack.packb(data, use_bin_type=True))
-
-
     @classmethod
-    def deserialize(cls, data: bytes) -> DistributedCommand:
-        """
-        Deserialize a command from msgpack bytes (ADR-0017 Phase 3 - Simplified).
-        
-        Uses the same deserialization pattern as deserialize_from_transport()
-        to leverage Pydantic-based data reconstruction.
-        
-        Args:
-            data: Serialized command bytes
-            
-        Returns:
-            Deserialized DistributedCommand instance
-        """
-        unpacked = msgpack.unpackb(data, raw=False)
-        
-        envelope = unpacked.get("envelope")
-        if not isinstance(envelope, dict):
-            raise ValueError("Missing envelope in deserialized msgpack data")
-        command_type = envelope.get("command_type")
-        if not command_type:
-            raise ValueError("Missing command_type in deserialized msgpack data envelope")
-        
-        # Ensure all command types are registered
-        cls._ensure_commands_registered()
-        
-        # Look up the command class in the new CommandTypeRegistry
-        from motet.core.commands.command_type_registry import command_type_registry
-        registration = command_type_registry.get(command_type)
-        if not registration:
-            available_types = command_type_registry.get_command_types()
-            raise ValueError(f"Unknown command type: {command_type}. Available types: {', '.join(available_types)}")
-        
-        # Get the command class from the registration and use its deserialization method
-        # This works for both class-based and decorator-based commands since DecoratedCommand
-        # inherits from DistributedCommand and has the same deserialization interface
-        impl: Any = registration.implementation
-        command = impl._deserialize_from_data(unpacked)
-        
-        # Restore state
-        command.status = CommandStatus(unpacked["status"])
-        command.retry_count = unpacked.get("retry_count", 0)
-        
-        if unpacked.get("last_retry_at"):
-            command.last_retry_at = datetime.fromisoformat(unpacked["last_retry_at"])
-        
-        command.queue_time_ms = unpacked.get("queue_time_ms")
-        command.execution_time_ms = unpacked.get("execution_time_ms")
-        command.network_time_ms = unpacked.get("network_time_ms")
-        
-        return command
-
-
-    @classmethod
-    def _retrieve_command_data_from_redis(cls, redis_key: str, tenant_id: Optional[str] = None, motet_id: Optional[str] = None):
+    def _retrieve_command_data_from_redis(
+        cls, redis_key: str, *, tenant_id: Optional[str], project_id: Optional[str]
+    ):
         """
         Retrieve command data from Redis using RedisCommandDataManager.
         
         Args:
             redis_key: Redis key where command data is stored
-            tenant_id: Optional tenant ID for decryption (extracted from encrypted blob if not provided)
-            motet_id: Optional motet ID for decryption (used in AAD, falls back to metadata)
+            tenant_id: The command's tenant from the transport envelope (bound into the AAD)
+            project_id: The command's project from the transport envelope (bound into the AAD)
             
         Returns:
-            BaseCommandData: Retrieved command data or None if not found
+            (command data, user grant), or (None, None) when nothing is stored
+            at the key. Data that is stored but does not open raises
+            ``RecordUnreadable``; an outage raises as itself. With encryption
+            on, an envelope without a tenant or project raises ``ValueError``.
         """
-        from motet.core.distributed import get_redis_command_data_manager
-        
+        from motet.core.distributed.redis_command_data_manager import (
+            CommandDataMissing,
+            get_redis_command_data_manager,
+        )
+
         try:
-            # Get Redis command data manager
-            redis_manager = get_redis_command_data_manager()
-            
-            # Use the sync version for Taskiq workers
-            # tenant_id will be extracted from encrypted blob if not provided (handled in retrieve_command_data)
-            command_data = redis_manager.retrieve_command_data(redis_key, tenant_id=tenant_id, motet_id=motet_id)
-            
-            return command_data
-            
-        except Exception as e:
-            import structlog
-            logger = structlog.get_logger(__name__)
-            logger.error(
-                "Failed to retrieve command data from Redis (sync)",
-                redis_key=redis_key,
-                tenant_id=tenant_id,
-                motet_id=motet_id,
-                error=str(e),
-                exc_info=True
+            return get_redis_command_data_manager().retrieve_command_data_and_grant(
+                redis_key, tenant_id=tenant_id, project_id=project_id
             )
-            return None
+        except CommandDataMissing:
+            return None, None
 
 
     @classmethod
@@ -728,7 +574,7 @@ class DistributedCommandSerializationMixin:
         """
         Prepare data dict for Pydantic validation (ADR-0017 Phase 3).
         
-        Override in subclasses for custom preprocessing (e.g., legacy field migrations).
+        Override in subclasses for custom preprocessing.
         Default: pass through unchanged - Pydantic validators handle Message conversion.
         
         Args:
@@ -759,11 +605,10 @@ class DistributedCommandSerializationMixin:
             "conversation_id": data.get("conversation_id", "") or "",
             "tenant_id": data.get("tenant_id", "") or "",
             "principal_id": data.get("principal_id", "") or "",
-            # ADR-0056/stream encryption requires a non-empty motet_id; default to "default"
-            "motet_id": data.get("motet_id", "default") or "default",
+            # ADR-0056/stream encryption requires a non-empty project_id; default to "default"
+            "project_id": data.get("project_id", "default") or "default",
             "metadata": data.get("metadata", {}) or {},
             "trace_id": data.get("trace_id"),
-            "parent_span_id": data.get("parent_span_id"),
             "parent_command_id": data.get("parent_command_id"),
             "parent_worker_id": data.get("parent_worker_id"),
             "cancel_scopes": data.get("cancel_scopes") or [],
@@ -771,21 +616,14 @@ class DistributedCommandSerializationMixin:
             "timeout_seconds": data.get("timeout_seconds", 60),
             "priority": data.get("priority", 5),  # EventPriority.NORMAL
             "max_retries": data.get("max_retries", 3),
-            "retry_backoff_seconds": data.get("retry_backoff_seconds", 1.0),
-            "circuit_breaker_enabled": data.get("circuit_breaker_enabled", True),
-            "distributed_trace_enabled": data.get("distributed_trace_enabled", True),
             "tenant_isolation_required": data.get("tenant_isolation_required", True),
             "worker_security_level": data.get("worker_security_level", "standard"),
-            "result_aggregation_strategy": data.get("result_aggregation_strategy", "first_success"),
-            "partial_results_allowed": data.get("partial_results_allowed", False),
             # Worker targeting fields (ADR-0025)
             "target_worker_id": data.get("target_worker_id"),
             "preferred_worker_ids": data.get("preferred_worker_ids", []) or [],
             "worker_affinity": data.get("worker_affinity"),
             "avoid_worker_ids": data.get("avoid_worker_ids", []) or [],
             "schedule_name": data.get("schedule_name"),
-            "required_capabilities": data.get("required_capabilities", []) or [],
-            "on_loop": bool(data.get("on_loop", False)),
             "resumable": bool(data.get("resumable", False)),
             "resume_epoch": int(data.get("resume_epoch", 0) or 0),
             "continuation_parent_id": data.get("continuation_parent_id"),
@@ -834,237 +672,7 @@ class DistributedCommandSerializationMixin:
             command_id=envelope.get("command_id"),
             **distributed_kwargs,
         )
-        serialized_caps = cls._parse_required_capabilities(
-            envelope.get("required_capabilities", []) or []
-        )
-        if serialized_caps:
-            command.distributed_context.required_capabilities = serialized_caps
         return cast("DistributedCommand", command)
-
-
-    @classmethod
-    def _deserialize_from_data_legacy(cls, data: Dict[str, Any]) -> DistributedCommand:
-        """
-        Legacy deserialization method for backward compatibility.
-        
-        This is the old implementation before ADR-0017 Phase 3.
-        Kept for reference during migration.
-        
-        Args:
-            data: Dictionary containing command data
-            
-        Returns:
-            DistributedCommand: Deserialized command instance
-        """
-        # This is a base implementation - specific command types should override
-        # to properly reconstruct their specific attributes
-        
-        # Reconstruct context
-        # Handle metadata field - ensure it's always a dict, never None
-        metadata = data.get("metadata")
-        if metadata is None:
-            metadata = {}
-        
-        context = DistributedCommandContext(
-            task_id=data.get("task_id", ""),
-            conversation_id=data.get("conversation_id", ""),
-            tenant_id=data.get("tenant_id", ""),
-            principal_id=data.get("principal_id", ""),
-            # ADR-0056/stream encryption requires a non-empty motet_id; default to "default"
-            motet_id=data.get("motet_id", "default") or "default",
-            metadata=metadata,
-            required_capabilities=set(),
-            distribution_strategy=DistributionStrategy.SINGLE_WORKER,
-            max_workers=1,
-            timeout_seconds=data.get("timeout_seconds", 60),
-            preferred_worker_ids=[],
-            priority=data.get("priority", 5),  # EventPriority.NORMAL
-            target_worker_id=data.get("target_worker_id"),
-            max_retries=data.get("max_retries", 3),
-            retry_backoff_seconds=data.get("retry_backoff_seconds", 1.0),
-            circuit_breaker_enabled=data.get("circuit_breaker_enabled", True),
-            trace_id=data.get("trace_id", str(uuid.uuid4())),
-            parent_span_id=data.get("parent_span_id"),
-            parent_command_id=data.get("parent_command_id"),
-            parent_worker_id=data.get("parent_worker_id"),
-            cancel_scopes=data.get("cancel_scopes") or [],
-            own_cancel_scope=data.get("own_cancel_scope"),
-            distributed_trace_enabled=data.get("distributed_trace_enabled", True),
-            tenant_isolation_required=data.get("tenant_isolation_required", True),
-            worker_security_level=data.get("worker_security_level", "standard"),
-            result_aggregation_strategy=data.get("result_aggregation_strategy", "first_success"),
-            partial_results_allowed=data.get("partial_results_allowed", False),
-            schedule_name=data.get("schedule_name")  # Include schedule name during deserialization
-        )
-        
-        # Create command instance (legacy Command(command_id, context) signature)
-        command = cast(Any, cls)(data.get("command_id", ""), context)
-        
-        # Restore state
-        if data.get("status"):
-            command.status = CommandStatus(data["status"])
-        command.retry_count = data.get("retry_count", 0)
-        
-        if data.get("last_retry_at"):
-            command.last_retry_at = datetime.fromisoformat(data["last_retry_at"])
-        
-        command.queue_time_ms = data.get("queue_time_ms")
-        command.execution_time_ms = data.get("execution_time_ms")
-        command.network_time_ms = data.get("network_time_ms")
-        
-        return command
-
-
-    def store_result_in_redis(self, result: Any) -> str:
-        """
-        Store command result in Redis using RedisCommandDataManager.
-        
-        Args:
-            result: Command execution result to store
-            
-        Returns:
-            str: Redis key where result was stored
-        """
-        from motet.core.distributed import get_redis_command_data_manager
-        
-        # Get Redis command data manager
-        redis_manager = get_redis_command_data_manager()
-        
-        # Store result in Redis with TTL based on command timeout
-        redis_key = redis_manager.store_command_result(
-            command_id=self.command_id,
-            result=result,
-            command_timeout_seconds=self.distributed_context.timeout_seconds,
-            command_type=self.get_command_type(),
-            tenant_id=self.distributed_context.tenant_id,
-            motet_id=self.distributed_context.motet_id
-        )
-        
-        return redis_key
-
-
-    def retrieve_result_from_redis(self) -> Any:
-        """
-        Retrieve command result from Redis using RedisCommandDataManager.
-        
-        Returns:
-            Any: Retrieved command result or None if not found
-        """
-        from motet.core.distributed import get_redis_command_data_manager
-        
-        try:
-            # Get Redis command data manager
-            redis_manager = get_redis_command_data_manager()
-            
-            # Retrieve result from Redis
-            result = redis_manager.retrieve_command_result(
-                self.command_id,
-                tenant_id=self.distributed_context.tenant_id,
-                motet_id=self.distributed_context.motet_id
-            )
-            
-            return result
-            
-        except Exception as e:
-            import structlog
-            logger = structlog.get_logger(__name__)
-            logger.error(
-                "Failed to retrieve command result from Redis",
-                command_id=self.command_id,
-                error=str(e),
-                exc_info=True
-            )
-            return None
-
-
-    def get_full_result_from_task_result(self, task_result: Dict[str, Any]) -> Any:
-        """
-        Retrieve the full command result from a task result, handling Redis storage.
-        
-        This method can be used to get the complete result regardless of whether 
-        it's stored inline or in Redis.
-        
-        Args:
-            task_result: The task result dictionary from the worker
-            
-        Returns:
-            The full command result
-        """
-        if not task_result or task_result.get("status") != "completed":
-            return task_result
-        
-        result = task_result.get("result")
-        if not result:
-            return task_result
-        
-        # Check if result is stored in Redis
-        if isinstance(result, dict) and "_redis_result_key" in result:
-            redis_key = result["_redis_result_key"]
-            try:
-                # Retrieve result from Redis using the existing method
-                full_result = self.retrieve_result_from_redis_key(redis_key)
-                
-                # Return the task result with the full result
-                return {
-                    **task_result,
-                    "result": full_result,
-                    "result_retrieved_from_redis": True
-                }
-                
-            except Exception as e:
-                import structlog
-                logger = structlog.get_logger(__name__)
-                logger.error(
-                    "Failed to retrieve result from Redis key",
-                    redis_key=redis_key,
-                    error=str(e),
-                    exc_info=True
-                )
-                # Return the original result with error info
-                return {
-                    **task_result,
-                    "result_retrieval_error": str(e)
-                }
-        
-        # Result is stored inline, return as-is
-        return task_result
-
-
-    def retrieve_result_from_redis_key(self, redis_key: str) -> Any:
-        """
-        Retrieve command result from Redis using a specific Redis key.
-        
-        Args:
-            redis_key: The Redis key to retrieve the result from
-            
-        Returns:
-            Any: Retrieved command result or None if not found
-        """
-        from motet.core.distributed import get_redis_command_data_manager
-        
-        try:
-            # Get Redis command data manager
-            redis_manager = get_redis_command_data_manager()
-            
-            # Retrieve result from Redis using the key
-            result = redis_manager.retrieve_command_result(
-                redis_key,
-                tenant_id=self.distributed_context.tenant_id,
-                motet_id=self.distributed_context.motet_id
-            )
-            
-            return result
-            
-        except Exception as e:
-            import structlog
-            logger = structlog.get_logger(__name__)
-            logger.error(
-                "Failed to retrieve command result from Redis key",
-                redis_key=redis_key,
-                error=str(e),
-                exc_info=True
-            )
-            return None
 
 
     @classmethod
@@ -1090,14 +698,13 @@ class DistributedCommandSerializationMixin:
             raise ValueError("Option A transport requires envelope.command_type")
 
         payload: Dict[str, Any]
+        user_grant: Optional[str] = None
         redis_data_key = envelope.get("_redis_data_key")
         if redis_data_key:
             tenant_id = envelope.get("tenant_id")
-            motet_id = envelope.get("motet_id")
-            payload_data = cls._retrieve_command_data_from_redis(redis_data_key, tenant_id=tenant_id, motet_id=motet_id)
+            project_id = envelope.get("project_id")
+            payload_data, user_grant = cls._retrieve_command_data_from_redis(redis_data_key, tenant_id=tenant_id, project_id=project_id)
             if not isinstance(payload_data, dict):
-                import structlog
-                logger = structlog.get_logger(__name__)
                 logger.error(
                     "Failed to retrieve command payload from Redis (sync) - cannot proceed without command data",
                     redis_key=redis_data_key,
@@ -1124,64 +731,31 @@ class DistributedCommandSerializationMixin:
         from motet.core.commands.command_type_registry import command_type_registry
         registration = command_type_registry.get(command_type)
         if not registration:
-            available_types = command_type_registry.get_command_types()
-            raise ValueError(f"Unknown command type: {command_type}. Available types: {', '.join(available_types)}")
+            from motet.core.bundles.bundle_reload import load_failure_error
+
+            # A bundle this worker failed to load: the caller gets the load's reason.
+            failed = load_failure_error(command_type)
+            if failed is not None:
+                logger.error("command_bundle_load_failed", command_type=command_type, bundle_id=failed.bundle_id,
+                             bundle_version=failed.bundle_version, worker_id=failed.worker_id, reason=failed.reason)
+                raise failed
+            raise _unknown_command_type(command_type)
         
         # Get the command class from the registration and use its deserialization method
         # This works for both class-based and decorator-based commands since DecoratedCommand
         # inherits from DistributedCommand and has the same deserialization interface
         impl: Any = registration.implementation
-        return impl._deserialize_from_data(structured)
+        command: DistributedCommand = impl._deserialize_from_data(structured)
+        if user_grant:
+            from motet.core.security.record_errors import unreadable_record
+            from motet.core.security.user_grant_token import UserGrantError, UserGrantToken
 
-
-    @classmethod
-    def rehydrate_command_result(cls, task_result: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Rehydrate command result from Redis if it's stored there.
-        
-        This class method can be used by any consumer of command results
-        to automatically retrieve the full result from Redis if needed.
-        
-        Args:
-            task_result: The task result dictionary from the worker
-            
-        Returns:
-            The task result with the full result data (rehydrated from Redis if needed)
-        """
-        # Accept both "success" (event format) and "completed" (command envelope format)
-        status = task_result.get("status") if task_result else None
-        if not task_result or status not in ("completed", "success"):
-            return task_result
-        
-        result = task_result.get("result")
-        if not result:
-            return task_result
-        
-        if not (isinstance(result, dict) and result.get("_redis_result_key")):
-            return task_result
-
-        try:
-            from motet.core.distributed import get_redis_command_data_manager
-
-            tenant_id = task_result.get("tenant_id") or task_result.get(
-                "data", {}
-            ).get("tenant_id")
-            motet_id = task_result.get("motet_id") or task_result.get(
-                "data", {}
-            ).get("motet_id")
-            return get_redis_command_data_manager().hydrate_wait_outcome_envelope(
-                task_result,
-                tenant_id=tenant_id,
-                motet_id=motet_id,
-            )
-        except Exception as e:
-            redis_key = result.get("_redis_result_key")
-            logger.error(
-                "Failed to retrieve result from Redis",
-                redis_key=redis_key,
-                error=str(e),
-                exc_info=True,
-            )
-            return {**task_result, "result_retrieval_error": str(e)}
-
-
+            try:
+                command.distributed_context.user_grant = UserGrantToken(user_grant)
+            except UserGrantError as exc:
+                # The sealed payload opened but its grant is malformed: the
+                # command must not run as if no user had been named.
+                raise unreadable_record(
+                    "command_data", str(redis_data_key), envelope.get("tenant_id"), exc,
+                ) from exc
+        return command

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-21
+Last Modified: 2026-10-26
 
 Description:
     Unit tests for the ADR-0121 Phase 1 pending-action confirmation state:
@@ -61,6 +61,7 @@ from motet.core.conversations.pending_action import (
     load_pending_action,
 )
 from motet.core.conversations import transcript_storage
+from motet.core.conversations.transcript_replay import load_root_turn_tail
 from motet.core.commands.builtin.conversation_analysis.conversation_analysis import (
     _should_analyze_conversation,
 )
@@ -225,7 +226,7 @@ class TestEvaluatePendingAction:
 
     def test_fresh_confirm_state(self) -> None:
         marker = {"marker_id": "pa_1", "question": "Send it?", "carried_forward": 0}
-        state = evaluate_pending_action(self._fresh_marker_motet(marker), "conv-1", "ok")
+        state = evaluate_pending_action(load_root_turn_tail(self._fresh_marker_motet(marker), "conv-1"), "ok")
         assert state.marker == marker
         assert state.status == "fresh"
         assert state.reply == "confirm"
@@ -234,8 +235,7 @@ class TestEvaluatePendingAction:
 
     def test_fresh_other_carries_forward(self) -> None:
         marker = {"marker_id": "pa_1", "question": "Send it?", "carried_forward": 0}
-        state = evaluate_pending_action(
-            self._fresh_marker_motet(marker), "conv-1", "hold on"
+        state = evaluate_pending_action(load_root_turn_tail(self._fresh_marker_motet(marker), "conv-1"), "hold on"
         )
         assert state.reply == "other"
         assert state.carry is not None
@@ -243,8 +243,7 @@ class TestEvaluatePendingAction:
 
     def test_fresh_other_at_cap_does_not_carry(self) -> None:
         marker = {"marker_id": "pa_1", "question": "Send it?", "carried_forward": 2}
-        state = evaluate_pending_action(
-            self._fresh_marker_motet(marker), "conv-1", "hold on"
+        state = evaluate_pending_action(load_root_turn_tail(self._fresh_marker_motet(marker), "conv-1"), "hold on"
         )
         assert state.carry is None
 
@@ -253,7 +252,7 @@ class TestEvaluatePendingAction:
         motet = _motet_with_rows(
             [_transcript_row(1, marker=marker, timestamp=time.time() - 7200)]
         )
-        state = evaluate_pending_action(motet, "conv-1", "hold on")
+        state = evaluate_pending_action(load_root_turn_tail(motet, "conv-1"), "hold on")
         assert state.status == "stale"
         assert state.carry is None
         assert state.routing_hint["status"] == "stale"
@@ -262,12 +261,12 @@ class TestEvaluatePendingAction:
         # Even when the latest assistant text ends with "?", pendingness is
         # marker-only: detection happened (or not) at write time.
         motet = _motet_with_rows([_transcript_row(1, assistant_text="Want me to post it?")])
-        state = evaluate_pending_action(motet, "conv-1", "ok")
+        state = evaluate_pending_action(load_root_turn_tail(motet, "conv-1"), "ok")
         assert state.marker is None
         assert state.routing_hint == {"status": "none"}
 
     def test_no_rows_yields_empty_state(self) -> None:
-        state = evaluate_pending_action(_motet_with_rows([]), "conv-1", "ok")
+        state = evaluate_pending_action(load_root_turn_tail(_motet_with_rows([]), "conv-1"), "ok")
         assert state.marker is None
         assert state.routing_hint == {"status": "none"}
 
@@ -319,7 +318,7 @@ class TestLoadPendingAction:
         motet = _motet_with_rows(
             [_transcript_row(1), _transcript_row(2, assistant_text="Send it?", marker=marker)]
         )
-        lookup = load_pending_action(motet, "conv-1")
+        lookup = load_pending_action(load_root_turn_tail(motet, "conv-1"))
         assert lookup.marker == marker
         assert lookup.status == "fresh"
 
@@ -328,7 +327,7 @@ class TestLoadPendingAction:
         motet = _motet_with_rows(
             [_transcript_row(1, marker=marker, timestamp=time.time() - 7200)]
         )
-        lookup = load_pending_action(motet, "conv-1")
+        lookup = load_pending_action(load_root_turn_tail(motet, "conv-1"))
         assert lookup.status == "stale"
 
     def test_freshness_window_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,7 +336,7 @@ class TestLoadPendingAction:
         motet = _motet_with_rows(
             [_transcript_row(1, marker=marker, timestamp=time.time() - 7200)]
         )
-        assert load_pending_action(motet, "conv-1").status == "fresh"
+        assert load_pending_action(load_root_turn_tail(motet, "conv-1")).status == "fresh"
 
     def test_newer_turn_buries_older_marker(self) -> None:
         marker = {"marker_id": "pa_1", "question": "Send it?"}
@@ -347,7 +346,7 @@ class TestLoadPendingAction:
                 _transcript_row(2, assistant_text="Sent."),
             ]
         )
-        lookup = load_pending_action(motet, "conv-1")
+        lookup = load_pending_action(load_root_turn_tail(motet, "conv-1"))
         assert lookup.marker is None
         assert lookup.status is None
 
@@ -359,16 +358,16 @@ class TestLoadPendingAction:
                 _transcript_row(2, assistant_text="sub-agent detail", root_turn=False),
             ]
         )
-        lookup = load_pending_action(motet, "conv-1")
+        lookup = load_pending_action(load_root_turn_tail(motet, "conv-1"))
         assert lookup.marker == marker
 
     def test_no_rows_returns_empty(self) -> None:
         motet = _motet_with_rows([])
-        assert load_pending_action(motet, "conv-1") == PendingActionLookup(None, None)
+        assert load_pending_action(load_root_turn_tail(motet, "conv-1")) == PendingActionLookup(None, None)
 
     def test_no_conversation_id_returns_empty(self) -> None:
         motet = _motet_with_rows([_transcript_row(1)])
-        assert load_pending_action(motet, None) == PendingActionLookup(None, None)
+        assert load_pending_action(load_root_turn_tail(motet, None)) == PendingActionLookup(None, None)
 
     def test_recall_failure_falls_open(self) -> None:
         def _boom(**kwargs: Any) -> List[Any]:
@@ -378,7 +377,7 @@ class TestLoadPendingAction:
             memory=SimpleNamespace(recall_conversation=_boom),
             conversation_id="conv-1",
         )
-        assert load_pending_action(motet, "conv-1") == PendingActionLookup(None, None)
+        assert load_pending_action(load_root_turn_tail(motet, "conv-1")) == PendingActionLookup(None, None)
 
 
 class TestPendingActionSystemMessage:
@@ -417,12 +416,12 @@ class _FakeMemory:
     def __init__(self) -> None:
         self.stored: List[Dict[str, Any]] = []
 
-    def store(self, **kwargs: Any) -> Dict[str, Any]:
+    def store_row(self, **kwargs: Any) -> Dict[str, Any]:
         self.stored.append(kwargs)
         return {"id": kwargs.get("item_id")}
 
     def store_memory(self, **kwargs: Any) -> Dict[str, Any]:
-        return self.store(**kwargs)
+        return self.store_row(**kwargs)
 
     def recall_conversation(self, **kwargs: Any) -> List[Any]:
         return []

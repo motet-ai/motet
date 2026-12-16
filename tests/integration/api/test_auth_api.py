@@ -1,14 +1,31 @@
 """
-Integration tests for Auth API endpoints.
+Motet - Auth API Integration Tests
 
-Tests all authentication endpoints including:
-- OAuth login initiation
-- OAuth callback handling
-- JWT claims debugging
-- Logout
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
-Note: Auth tests require JWT/OAuth configuration.
-Tests will skip gracefully if not configured.
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-11
+
+Description:
+    Integration tests for the /api/v1/auth endpoints against the full HTTP
+    app: OAuth login initiation, the OAuth callback (an unknown state
+    restarts sign-in with a 303 and the ``motet_login_restart`` cookie; a
+    second bad state within the cookie's two minutes shows the error page),
+    JWT claims debugging, and logout.
+
+Dependencies:
+    - motet.interfaces.http.create_app: the app under test
+    - httpx.ASGITransport: in-process requests, redirects not followed
+    - tests/integration/api/conftest.py: with_env / get_test_env_vars
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner \
+        python -m pytest tests/integration/api/test_auth_api.py -q
+
+Notes:
+    - Needs Redis (OAuth state) and JWT/OAuth settings; a 503 means OAuth is
+      not configured and the test skips.
 """
 
 from __future__ import annotations
@@ -78,7 +95,7 @@ async def test_initiate_login_without_jwt_config():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_oauth_callback():
-    """Test OAuth callback endpoint."""
+    """An unknown state is never exchanged: the callback restarts sign-in once."""
     with with_env(get_test_env_vars()):
         app = create_app()
         response = await _client_request(
@@ -88,9 +105,34 @@ async def test_oauth_callback():
         )
         if response.status_code == 503:
             pytest.skip("JWT/OAuth not configured (expected in test environment)")
-        assert response.status_code in [200, 400], \
-            f"Expected 200 or 400, got {response.status_code}: {response.text}"
+        assert response.status_code == 303, \
+            f"Expected 303 to sign in again, got {response.status_code}: {response.text}"
+        assert response.headers["location"] == "/api/v1/auth/login"
+        cookie = response.headers.get("set-cookie", "")
+        assert "motet_login_restart=1" in cookie
+        assert "Max-Age=120" in cookie and "Path=/api/v1/auth" in cookie
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_oauth_callback_second_bad_state_shows_the_error_page():
+    """A second bad state while the restart cookie is set shows the error page instead of looping."""
+    with with_env(get_test_env_vars()):
+        app = create_app()
+        response = await _client_request(
+            app,
+            url="/api/v1/auth/callback",
+            params={"code": "invalid_code", "state": "invalid_state"},
+            headers={"Cookie": "motet_login_restart=1"},
+        )
+        if response.status_code == 503:
+            pytest.skip("JWT/OAuth not configured (expected in test environment)")
+        assert response.status_code == 400, \
+            f"Expected 400 error page, got {response.status_code}: {response.text}"
         assert "text/html" in response.headers.get("content-type", "")
+        assert "Sign-in could not be completed" in response.text
+        cookie = response.headers.get("set-cookie", "")
+        assert "motet_login_restart=" in cookie and "Max-Age=0" in cookie
 
 
 @pytest.mark.integration
@@ -173,7 +215,7 @@ async def test_logout_requires_auth():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initiate_login_with_redirect_uri():
-    """Test login initiation with custom redirect URI."""
+    """Login accepts a same-origin redirect URI and refuses another origin."""
     with with_env(get_test_env_vars(
         MOTET_JWT_JWKS_URL="http://keycloak:8080/realms/motet/protocol/openid-connect/certs",
         MOTET_JWT_ISSUER="http://localhost:8080/realms/motet",
@@ -185,7 +227,17 @@ async def test_initiate_login_with_redirect_uri():
             url="/api/v1/auth/login",
             params={"redirect_uri": "https://example.com/callback"},
         )
-        if response.status_code in (503, 404):
-            pytest.skip("JWT/OAuth not configured or auth routes not mounted (expected in test environment)")
-        assert response.status_code in [302, 307, 500, 503], \
-            f"Expected 302/307 or 500/503, got {response.status_code}: {response.text}"
+        if response.status_code == 404:
+            pytest.skip("Auth routes not mounted (expected in test environment)")
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == "invalid_redirect_uri"
+
+        response = await _client_request(
+            app,
+            url="/api/v1/auth/login",
+            params={"redirect_uri": "http://test/manage"},
+        )
+        if response.status_code == 503:
+            pytest.skip("JWT/OAuth not configured (expected in test environment)")
+        assert response.status_code in [302, 307, 500], \
+            f"Expected 302/307 or 500, got {response.status_code}: {response.text}"

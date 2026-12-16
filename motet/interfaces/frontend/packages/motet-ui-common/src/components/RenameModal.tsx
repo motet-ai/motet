@@ -2,10 +2,10 @@
  * Motet UI Common - Rename Modal
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-29
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Generic modal dialog for renaming an entity (conversation, scope, etc.).

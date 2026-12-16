@@ -1,0 +1,5142 @@
+{
+  "protocol": "motet.bundle",
+  "version": 1,
+  "doc": "The session between a bundle seat's runtime and its bundle process: JSON-RPC 2.0 over a Unix socket, both directions on one connection. See motet_sdk.process.wire for the frame and the streamed-reply conventions. Every upcall carries `call`, the id of the call it belongs to.",
+  "frame": {
+    "header": ">II (json length, attachments length)",
+    "max_bytes": 67108864,
+    "bytes_marker": "$bytes",
+    "stream_window": 64,
+    "ack_every": 16
+  },
+  "definitions": {
+    "bytes": {
+      "type": "object",
+      "required": [
+        "$bytes"
+      ],
+      "properties": {
+        "$bytes": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "additionalProperties": false
+    },
+    "memory_fact": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "preference",
+            "profile",
+            "instruction",
+            "plan",
+            "event",
+            "knowledge"
+          ]
+        },
+        "subject": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "user_stated",
+            "user_confirmed",
+            "admin",
+            "tool_result",
+            "inferred",
+            "bundle"
+          ]
+        },
+        "owner": {
+          "type": "string",
+          "enum": [
+            "you",
+            "organization"
+          ]
+        },
+        "bundle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "current",
+            "held",
+            "superseded"
+          ]
+        },
+        "conflicts_with": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "valid_from": {
+          "type": "string"
+        },
+        "valid_to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "superseded_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relevance": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "text",
+        "kind",
+        "subject",
+        "source",
+        "owner",
+        "bundle",
+        "status",
+        "conflicts_with",
+        "valid_from",
+        "valid_to",
+        "superseded_by",
+        "relevance"
+      ]
+    },
+    "memory_fact_ref": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "text"
+      ]
+    },
+    "memory_store_result": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stored": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "current",
+            "held"
+          ]
+        },
+        "superseded": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/memory_fact_ref"
+          }
+        },
+        "duplicate_of": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "stored",
+        "status",
+        "superseded",
+        "duplicate_of"
+      ]
+    },
+    "memory_forget_result": {
+      "type": "object",
+      "properties": {
+        "forgotten": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/memory_fact_ref"
+          }
+        },
+        "cascaded": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/memory_fact_ref"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/memory_fact"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "forgotten",
+        "cascaded",
+        "candidates"
+      ]
+    },
+    "conversation_passage": {
+      "type": "object",
+      "properties": {
+        "speaker": {
+          "type": "string",
+          "enum": [
+            "you",
+            "agent",
+            "summary"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "speaker",
+        "text"
+      ]
+    },
+    "conversation_match": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "at": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "passages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/conversation_passage"
+          }
+        },
+        "relevance": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "conversation_id",
+        "title",
+        "at",
+        "date",
+        "passages",
+        "relevance"
+      ]
+    },
+    "conversation_date_range": {
+      "type": "object",
+      "properties": {
+        "phrase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "phrase",
+        "start",
+        "end"
+      ]
+    },
+    "conversation_search_result": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/conversation_match"
+          }
+        },
+        "date_range": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/definitions/conversation_date_range"
+            }
+          ]
+        },
+        "older": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/definitions/conversation_older_search"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "results",
+        "date_range",
+        "older"
+      ]
+    },
+    "conversation_older_search": {
+      "type": "object",
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "searched": {
+          "type": "boolean"
+        },
+        "refused": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "searched",
+        "refused"
+      ]
+    }
+  },
+  "errors": {
+    "motet.bundle.Protocol": {
+      "code": -32000,
+      "doc": "a frame, method, version or parameter the receiver does not accept"
+    },
+    "motet.bundle.PermissionRefused": {
+      "code": -32001,
+      "doc": "the bundle's manifest does not let its code reach this",
+      "details": [
+        "bundle_id",
+        "area",
+        "reason"
+      ]
+    },
+    "motet.bundle.Cancelled": {
+      "code": -32002,
+      "doc": "the call this upcall belongs to was cancelled or has ended"
+    },
+    "motet.bundle.Timeout": {
+      "code": -32003,
+      "doc": "the call ran past its deadline"
+    },
+    "motet.bundle.ProcessGone": {
+      "code": -32004,
+      "doc": "the bundle process exited or the session closed"
+    },
+    "motet.bundle.CommandFailed": {
+      "code": -32010,
+      "doc": "a command sent by do / join / apply / run failed",
+      "details": [
+        "error_type",
+        "message",
+        "details",
+        "recoverable",
+        "command_type",
+        "command_id",
+        "partial_results?",
+        "total_inputs?",
+        "successful?",
+        "failed?"
+      ]
+    },
+    "motet.bundle.Suspended": {
+      "code": -32011,
+      "doc": "the body suspended a resumable wait; the slice ends and re-enters later"
+    },
+    "motet.bundle.HelperError": {
+      "code": -32020,
+      "doc": "a context helper raised",
+      "details": [
+        "exception",
+        "message"
+      ]
+    },
+    "motet.bundle.CallFailed": {
+      "code": -32030,
+      "doc": "the bundle's function raised",
+      "details": [
+        "exception",
+        "message"
+      ]
+    },
+    "motet.bundle.NotFound": {
+      "code": -32031,
+      "doc": "no command or tool of that name in the bundle process"
+    }
+  },
+  "methods": {
+    "ready": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "The first request on a session, from the bundle process. The runtime refuses a protocol or interface version it does not serve; at publish that refusal fails the publish.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "protocol": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ]
+          },
+          "interface": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "integer"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "version"
+            ]
+          },
+          "sdk": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ]
+          },
+          "bundle_id": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "slots": {
+            "type": "integer"
+          },
+          "language": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "protocol",
+          "interface",
+          "sdk",
+          "bundle_id",
+          "pid",
+          "slots"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "const": true
+          },
+          "protocol_version": {
+            "type": "integer"
+          },
+          "interface_version": {
+            "type": "integer"
+          },
+          "runtime": {
+            "type": "object"
+          },
+          "permission_mode": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "accepted",
+          "protocol_version",
+          "interface_version"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Protocol"
+      ]
+    },
+    "ping": {
+      "direction": "runtime>bundle",
+      "kind": "request",
+      "doc": "Liveness.",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "pong": {
+            "const": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "pong"
+        ]
+      },
+      "errors": []
+    },
+    "call": {
+      "direction": "runtime>bundle",
+      "kind": "request",
+      "doc": "Run a command (data validated by its data class), a tool (params as given) or an event handler (data: events, handler_id, handler, attempt, event_model; the events validated into its EventBatch) on a pool thread. The reply carries what the function returned; an exception is CallFailed with its traceback. Once any upcall of the call answered Suspended, the reply is Suspended whatever the function did after. A call the runtime cancelled gets no reply.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "command",
+              "tool",
+              "handler"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object"
+          },
+          "context": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "command_id": {
+                "type": "string"
+              },
+              "conversation_id": {
+                "type": "string"
+              },
+              "tenant_id": {
+                "type": "string"
+              },
+              "principal_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "bundle_id": {
+                "type": "string"
+              },
+              "metadata": {
+                "type": "object"
+              },
+              "stream_key": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "task_id",
+              "command_id",
+              "conversation_id",
+              "tenant_id",
+              "principal_id",
+              "project_id",
+              "bundle_id"
+            ]
+          },
+          "deadline_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "replaying": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "kind",
+          "name",
+          "data",
+          "context"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "data": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "data"
+        ]
+      },
+      "errors": [
+        "motet.bundle.CallFailed",
+        "motet.bundle.Cancelled",
+        "motet.bundle.NotFound",
+        "motet.bundle.Protocol",
+        "motet.bundle.Suspended",
+        "motet.bundle.Timeout"
+      ]
+    },
+    "cancel": {
+      "direction": "runtime>bundle",
+      "kind": "notification",
+      "doc": "The runtime has answered the call as timed out or cancelled: the next upcall raises Cancelled, the process sends no reply to the call, and the runtime drops one that arrives.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      }
+    },
+    "hook": {
+      "direction": "runtime>bundle",
+      "kind": "request",
+      "doc": "Run the bundle's lifecycle hooks of that kind, each on its own thread under the timeout.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "on_hibernate",
+              "on_wake"
+            ]
+          },
+          "timeout_seconds": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "kind"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ran": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "failed": {
+            "type": "object"
+          },
+          "timed_out": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "seconds": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ran",
+          "failed",
+          "timed_out",
+          "seconds"
+        ]
+      },
+      "errors": []
+    },
+    "quiesce": {
+      "direction": "runtime>bundle",
+      "kind": "request",
+      "doc": "The seat is about to snapshot: settle the heap. The runtime closes the session next; the process reconnects when the socket listens again.",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "settled": {
+            "type": "boolean"
+          },
+          "frozen": {
+            "type": "integer"
+          },
+          "collected": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "settled"
+        ]
+      },
+      "errors": []
+    },
+    "describe": {
+      "direction": "runtime>bundle",
+      "kind": "request",
+      "doc": "The bundle's command, tool and event handler descriptors: what the runtime registers, what publish stores.",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "bundle_id": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "sdk": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ]
+          },
+          "protocol": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              },
+              "interface": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version",
+              "interface"
+            ]
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "command"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "object"
+                },
+                "timeout_seconds": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "priority": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "resumable": {
+                  "type": "boolean"
+                },
+                "streaming_enabled": {
+                  "type": "boolean"
+                },
+                "stream_key": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "activity": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "scope_keys": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "name",
+                "description",
+                "schema"
+              ]
+            }
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "tool"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "object"
+                },
+                "category": {
+                  "type": "string"
+                },
+                "keywords": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "presentation": {
+                  "type": "object"
+                },
+                "timeout_seconds": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "priority": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "expose_to_agents": {
+                  "type": "boolean"
+                },
+                "scope_keys": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "name",
+                "description",
+                "schema"
+              ]
+            }
+          },
+          "hooks": {
+            "type": "object",
+            "properties": {
+              "on_hibernate": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "on_wake": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          "handlers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "handler"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "kinds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "where": {
+                  "type": "object"
+                },
+                "batch": {
+                  "type": "integer"
+                },
+                "window_seconds": {
+                  "type": "number"
+                },
+                "run_as": {
+                  "type": "string"
+                },
+                "concurrency": {
+                  "type": "integer"
+                },
+                "event_model": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name",
+                "kinds"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "bundle_id",
+          "namespace",
+          "sdk",
+          "protocol",
+          "commands",
+          "tools",
+          "hooks"
+        ]
+      },
+      "errors": []
+    },
+    "reload": {
+      "direction": "runtime>bundle",
+      "kind": "request",
+      "doc": "Stop taking calls, finish the ones in flight (bounded), then exit with status 75 so the launcher or init starts a process on the new code.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "drain_seconds": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "draining": {
+            "type": "boolean"
+          },
+          "calls_in_flight": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "draining",
+          "calls_in_flight"
+        ]
+      },
+      "errors": []
+    },
+    "more.ack": {
+      "direction": "both",
+      "kind": "notification",
+      "doc": "Streamed-reply backpressure: the receiver has taken this many parts of that request.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "received": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "received"
+        ]
+      }
+    },
+    "context.replaying": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Whether the runtime is fast-forwarding a resumable body's journal.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "replaying": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "replaying"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "state.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "namespace",
+              "project",
+              "user",
+              "conversation"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "key"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "value": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "value"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "state.set": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string"
+          },
+          "value": {},
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "namespace",
+              "project",
+              "user",
+              "conversation"
+            ]
+          },
+          "if_absent": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "key",
+          "value"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "stored": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "stored"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "state.delete": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "namespace",
+              "project",
+              "user",
+              "conversation"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "key"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "deleted"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "state.keys": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "namespace",
+              "project",
+              "user",
+              "conversation"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "keys"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "memory.store": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Write a fact about the person (core.memory_store), or with scope project a project fact of the calling bundle (memory: project_write; source bundle, set by the runtime); the result is motet_sdk.models.StoreResult. entities, confidence and evidence_span are hints the runtime may ignore or recompute.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "preference",
+              "profile",
+              "instruction",
+              "plan",
+              "event",
+              "knowledge",
+              null
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "user_stated",
+              "user_confirmed",
+              "tool_result",
+              "inferred",
+              null
+            ]
+          },
+          "entities": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "safety_critical": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "evidence_span": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "person",
+              "project",
+              null
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "text"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "$ref": "#/definitions/memory_store_result"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "memory.recall": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "The person's and the project's facts, most relevant first; newest first without a query (core.memory_recall). Each is motet_sdk.models.Fact.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "query": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "include_superseded": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "facts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/memory_fact"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "facts"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "memory.forget": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Forget the person's facts by id, description or subject (core.memory_forget), or with scope project the calling bundle's own project facts by id or subject (memory: project_write); the result is motet_sdk.models.ForgetResult.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "memory_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "person",
+              "project",
+              null
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "$ref": "#/definitions/memory_forget_result"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "tools.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "name"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "tool"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "schema": {
+                    "type": "object"
+                  },
+                  "category": {
+                    "type": "string"
+                  },
+                  "keywords": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "presentation": {
+                    "type": "object"
+                  },
+                  "timeout_seconds": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "priority": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "expose_to_agents": {
+                    "type": "boolean"
+                  },
+                  "scope_keys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name",
+                  "description",
+                  "schema"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "tool"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "tools.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "tool"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "object"
+                },
+                "category": {
+                  "type": "string"
+                },
+                "keywords": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "presentation": {
+                  "type": "object"
+                },
+                "timeout_seconds": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "priority": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "expose_to_agents": {
+                  "type": "boolean"
+                },
+                "scope_keys": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "name",
+                "description",
+                "schema"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "tools"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "tools.describe": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "name"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "tool"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "tools.execute": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Tool-level failure is the observation dict; only transport errors raise. `timeout` is the wait in seconds: when it passes, the result's status is `timeout`.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          },
+          "allow": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "deny": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "timeout": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "name",
+          "params"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "agents.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "principal_roles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "agents"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "agents.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "agent_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "agent_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "agent"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "agents.turn": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "context": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "overrides": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "agent_id",
+          "messages"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "models.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "models"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "models.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "provider",
+          "name"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "model"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "models.infer": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model_name": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "model_settings": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "temperature": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "max_tokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "stop": {},
+              "enable_thinking": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "reasoning_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tools": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "request_context": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "stream": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "provider",
+          "model_name",
+          "messages"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "models.stream": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Tokens go from the model's worker to the task's stream; only the final result crosses.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model_name": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "model_settings": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "temperature": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "max_tokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "stop": {},
+              "enable_thinking": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "reasoning_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tools": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "request_context": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "provider",
+          "model_name",
+          "messages"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "workflows.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "workflows": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "workflows"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "workflows.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "workflow_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "workflow_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "workflow": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "workflow"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "workflows.run": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "workflow_id": {
+            "type": "string"
+          },
+          "context": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "workflow_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max_parallel_steps": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "enable_parallel_execution": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "retry_failed_steps": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "max_step_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "handback_tools": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "conversation_scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "workflow_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "schedules.create": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_command_type": {
+            "type": "string"
+          },
+          "target_command_data": {
+            "type": "object"
+          },
+          "schedule_type": {
+            "type": "string"
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "max_executions": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "recurring_until": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scheduled_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "delay_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cron_expression": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "interval_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "timezone": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "schedule_context": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "target_command_type",
+          "target_command_data",
+          "schedule_type"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "schedules.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "schedules": {
+            "type": "array"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schedules"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "commands.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bundle_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "commands"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "commands.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command_type": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "command_type"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "schema": {
+                    "type": "object"
+                  },
+                  "timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "bundle_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "description",
+                  "schema",
+                  "timeout_seconds",
+                  "bundle_id"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "commands.run": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command_type": {
+            "type": "string"
+          },
+          "data": {},
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "command_type",
+          "data"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {},
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol",
+        "motet.bundle.Suspended"
+      ]
+    },
+    "conversations.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surface_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "conversations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "conversations"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "conversations.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "conversation_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "conversation": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "conversation"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "conversations.clear": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "conversation_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "conversation_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "conversations.register": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surface_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "conversation_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "conversations.rename": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "conversation_id",
+          "title"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "conversations.search": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Passages from the person's own conversations in the project (core.conversation_search); needs conversations: read. The result is motet_sdk.models.ConversationSearchResult.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_current": {
+            "type": "boolean"
+          },
+          "include_older": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "query"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "$ref": "#/definitions/conversation_search_result"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "vault.get_credential": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "credential_key": {
+            "type": "string"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "credential_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "required_scopes": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "credential_key"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "credential": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "credential"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "vault.store_credential": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "credential_key": {
+            "type": "string"
+          },
+          "credential_data": {
+            "type": "object"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "credential_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "credential_key",
+          "credential_data"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "stored": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "stored"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "vault.delete_credential": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "credential_key": {
+            "type": "string"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "credential_key"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "deleted"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "vault.get_shared_credential": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "A shared tenant credential the manifest's permissions.credentials declares, read-only.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "credential_key": {
+            "type": "string"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "credential_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "required_scopes": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "credential_key"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "credential": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "credential"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "vault.get_api_key": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "service_name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "service_name"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "api_key"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "vault.get_bearer_token": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "service_name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "service_name"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "token"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "lockbox.use": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "The value of a Lockbox entry of the person the call runs as, for this bundle. `use.value` is set only when `use.state` is `connected`; any other state (`needs_connection`, `needs_consent`, `needs_reconnect`, `needs_scopes`, `not_a_person`) gives none. With `needs_scopes`, `use.missing_scopes` names the scopes the manifest needs that the person's sign-in does not hold. `use.hosts` are the hosts the bundle's code may reach. The manifest names the entry under `permissions.entries`.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "entry": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "entry"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "use": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "minLength": 1
+              },
+              "value": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "account": {
+                "type": "string"
+              },
+              "expires_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "missing_scopes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "hosts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "state",
+              "value"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "use"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.put": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "payload": {},
+          "content_type": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "source_artifact_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "payload"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "artifact_id"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "artifact_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "artifact_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "present": {
+            "type": "boolean"
+          },
+          "payload": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "present",
+          "payload"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.get_range": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "artifact_id": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer"
+          },
+          "end": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "artifact_id",
+          "start",
+          "end"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "payload": {}
+        },
+        "additionalProperties": false,
+        "required": [
+          "payload"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.get_metadata": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "artifact_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "artifact_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "metadata"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.update_metadata": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "artifact_id": {
+            "type": "string"
+          },
+          "metadata_patch": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "artifact_id",
+          "metadata_patch"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "metadata"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.list": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_artifact_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "artifacts"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.delete": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "artifact_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "artifact_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "deleted"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "artifacts.find_derived": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_artifact_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "source_artifact_id",
+          "kind"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "metadata"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "compose.do": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command": {
+            "type": "string"
+          },
+          "data": {},
+          "suspend": {
+            "type": "boolean"
+          },
+          "command_template": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "command",
+          "data"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "data": {},
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "data"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol",
+        "motet.bundle.Suspended"
+      ]
+    },
+    "compose.join": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "data": {}
+              },
+              "additionalProperties": false,
+              "required": [
+                "command",
+                "data"
+              ]
+            }
+          },
+          "fail_fast": {
+            "type": "boolean"
+          },
+          "suspend": {
+            "type": "boolean"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "commands"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array"
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "results"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol",
+        "motet.bundle.Suspended"
+      ]
+    },
+    "compose.apply": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command": {
+            "type": "string"
+          },
+          "inputs": {
+            "type": "array"
+          },
+          "command_template": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "batch_size": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "suspend": {
+            "type": "boolean"
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "command",
+          "inputs"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array"
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "results"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.CommandFailed",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol",
+        "motet.bundle.Suspended"
+      ]
+    },
+    "compose.maybe": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command": {
+            "type": "string"
+          },
+          "data": {},
+          "suspend": {
+            "type": "boolean"
+          },
+          "command_template": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "command",
+          "data"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "data": {},
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "data",
+          "error"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol",
+        "motet.bundle.Suspended"
+      ]
+    },
+    "compose.dispatch": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "data": {}
+              },
+              "additionalProperties": false,
+              "required": [
+                "command",
+                "data"
+              ]
+            }
+          },
+          "max_parallel": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "commands"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "command_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "command_ids"
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ]
+    },
+    "events.observe": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "Streamed: the first part names the subscription, each later part carries one event the runtime's filter by type let through, and the last part closes it (when the bundle sends events.unobserve, or the call ends).",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "event_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "window": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "event_types"
+        ]
+      },
+      "result": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "subscription": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "subscription"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "event": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "event"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "closed": {
+                "const": true
+              },
+              "dropped": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "closed"
+            ]
+          }
+        ]
+      },
+      "errors": [
+        "motet.bundle.Cancelled",
+        "motet.bundle.HelperError",
+        "motet.bundle.PermissionRefused",
+        "motet.bundle.Protocol"
+      ],
+      "more": true
+    },
+    "events.unobserve": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "subscription": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "subscription"
+        ]
+      }
+    },
+    "events.publish": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "event": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "event"
+        ]
+      }
+    },
+    "stream.ensure": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ttl_seconds": {
+            "type": "integer"
+          },
+          "stream_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      }
+    },
+    "stream.event": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "stream_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fields": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "event_type"
+        ]
+      }
+    },
+    "stream.token": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "token": {
+            "type": "string"
+          },
+          "stream_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "token"
+        ]
+      }
+    },
+    "tool_output.send": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "A running tool's live output for the client, on that tool call's card: a piece (stream, text, skipped bytes) or, once at the cap, truncated. Held to the workspace shells' rules (motet_sdk.streams.ToolOutputBudget) by the bundle's context and again by the runtime; outside a tool call it is dropped. The model never sees it.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "stream": {
+            "type": "string",
+            "enum": [
+              "stdout",
+              "stderr"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call"
+        ]
+      }
+    },
+    "warning": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "message"
+        ]
+      }
+    },
+    "log": {
+      "direction": "bundle>runtime",
+      "kind": "notification",
+      "doc": "A line for the runtime's log, attributed to the bundle process.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "enum": [
+              "debug",
+              "info",
+              "warning",
+              "error"
+            ]
+          },
+          "event": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "object"
+          },
+          "call": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "level",
+          "event"
+        ]
+      }
+    },
+    "schedules.get": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "schedule_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "schedule": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "schedule"
+        ]
+      }
+    },
+    "schedules.suspend": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "schedule_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      }
+    },
+    "schedules.resume": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "schedule_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      }
+    },
+    "schedules.cancel": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "schedule_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      }
+    },
+    "schedules.delete": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "run_as": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "schedule_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      }
+    },
+    "workflows.start": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "workflow_id": {
+            "type": "string"
+          },
+          "context": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "kwargs": {
+            "type": "object",
+            "properties": {
+              "workflow_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max_parallel_steps": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "enable_parallel_execution": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "retry_failed_steps": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "max_step_retries": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "handback_tools": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "conversation_scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "workflow_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "run_id"
+        ]
+      }
+    },
+    "workflows.status": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "run_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "status"
+        ]
+      }
+    },
+    "workflows.cancel": {
+      "direction": "bundle>runtime",
+      "kind": "request",
+      "doc": "",
+      "params": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "type": "string",
+            "minLength": 1
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "call",
+          "run_id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ]
+      }
+    }
+  }
+}

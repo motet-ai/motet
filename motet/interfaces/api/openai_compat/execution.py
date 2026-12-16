@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-08
 
 Description:
     Execution backends for the OpenAI-compatible facade.
@@ -52,6 +52,8 @@ Notes:
       checkpoints import). Hosted_tools dispatches ``agent`` (runtime.start)
       with a fixed allowlist; mixed turns suspend through the loop like agent mode.
     - Agent mode reuses the same context contract as /api/v1/chat
+    - A failed agent turn is a FacadeError with the public error's status and
+      code; its message is the user-safe one
     - Agent-mode surface_id comes from the agent's effective allow-list when
       unambiguous (single id, or multi with ``openai_compat`` preferred); otherwise
       defaults to ``openai_compat``
@@ -90,7 +92,7 @@ from ....core.orchestration.turn.runtime.result import TurnResultKind, coerce_tu
 from ....core.security.facade_policy import FacadeMode, FacadePolicy
 from ....core.types import CanonicalToolSchema, Message, OutputContract, Principal
 from .errors import FacadeError
-from motet.core.distributed.tenant_keys import task_response_stream
+from motet.core.distributed.tenant_keys import task_response_stream, normalize_tenant_id
 
 from .streaming import consume_task_events
 
@@ -103,7 +105,7 @@ HOSTED_TOOLS_LOOP_ID = "openai-compat-hosted-tools"
 
 # Cached worker tool listing. Hosted tool schemas change only when the registry
 # changes, and a round trip per loop iteration would dominate latency. Keyed by
-# (motet_id, tenant_id, principal_id): tool listings are becoming tenant- and
+# (project_id, tenant_id, principal_id): tool listings are becoming tenant- and
 # principal-scoped (ADR-0075 list_visible, ADR-0126 tenant catalogs), and a
 # process-global cache would leak one tenant's listing to another.
 _TOOL_CACHE_TTL_SECONDS = 60.0
@@ -146,15 +148,18 @@ class FacadeContext:
 
     @property
     def tenant_id(self) -> str:
-        return getattr(self.principal, "tenant_id", None) or "default"
+        tenant_id = getattr(self.principal, "tenant_id", None)
+        if not normalize_tenant_id(tenant_id):
+            raise ValueError("principal.tenant_id is required")
+        return tenant_id
 
     @property
     def principal_id(self) -> str:
         return getattr(self.principal, "id", None) or ""
 
     @property
-    def motet_id(self) -> str:
-        return getattr(self.principal, "motet_id", None) or "default"
+    def project_id(self) -> str:
+        return getattr(self.principal, "project_id", None) or "default"
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +221,7 @@ def _build_request_context(ctx: FacadeContext) -> Any:
     return RequestContext(
         tenant_id=ctx.tenant_id,
         principal_id=ctx.principal_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         conversation_id=ctx.conversation_id,
         task_id=ctx.task_id,
         trace_id=ctx.trace_id,
@@ -232,7 +237,7 @@ def _inference_command(ctx: FacadeContext, messages: List[Message], tools: Any) 
         conversation_id=ctx.conversation_id,
         tenant_id=ctx.tenant_id,
         principal_id=ctx.principal_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         trace_id=ctx.trace_id,
         data=ModelInferenceData(
             messages=messages,
@@ -255,7 +260,7 @@ def _stream_command(ctx: FacadeContext, messages: List[Message], tools: Any, tas
         conversation_id=ctx.conversation_id,
         tenant_id=ctx.tenant_id,
         principal_id=ctx.principal_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         trace_id=ctx.trace_id,
         data=ModelStreamData(
             messages=messages,
@@ -472,7 +477,7 @@ def _tool_allowed(name: str, patterns: List[str]) -> bool:
 async def _list_worker_tools(ctx: FacadeContext) -> List[Dict[str, Any]]:
     """Fetch the worker tool registry listing, cached briefly per identity scope."""
     now = time.monotonic()
-    cache_key = (ctx.motet_id, ctx.tenant_id, ctx.principal_id)
+    cache_key = (ctx.project_id, ctx.tenant_id, ctx.principal_id)
     entry = _tool_cache.get(cache_key)
     if entry and entry["expires_at"] > now:
         return list(entry["tools"])
@@ -485,7 +490,7 @@ async def _list_worker_tools(ctx: FacadeContext) -> List[Dict[str, Any]]:
         conversation_id=ctx.conversation_id,
         tenant_id=ctx.tenant_id,
         principal_id=ctx.principal_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         data=ToolListData(),
     )
     data = await _execute(command, operation="tool listing")
@@ -597,7 +602,7 @@ def _hosted_tools_command(ctx: FacadeContext, hosted_schemas: List[CanonicalTool
         conversation_id=ctx.conversation_id,
         tenant_id=ctx.tenant_id,
         principal_id=ctx.principal_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         trace_id=ctx.trace_id,
         data=build_hosted_tools_agent_data(ctx, hosted_schemas),
     )
@@ -659,11 +664,11 @@ def _client_tools_enabled(cfg: Any) -> bool:
     return bool(getattr(cfg, "openai_compat_agent_client_tools", True))
 
 
-def _surface_id_for_agent(agent_id: Optional[str]) -> str:
+def _surface_id_for_agent(agent_id: Optional[str], tenant_id: Optional[str]) -> str:
     """
     Conversation surface stamped for facade agent-mode turns.
 
-    Asks the agent config (plus manage-UI overlay) for an effective allow-list:
+    Asks the agent config (plus the tenant's override) for an effective allow-list:
     - one allowed surface → stamp that
     - several → prefer ``openai_compat`` if listed, else the first
     - none / all / lookup failure → ``openai_compat`` (facade default channel)
@@ -673,11 +678,10 @@ def _surface_id_for_agent(agent_id: Optional[str]) -> str:
     if not raw:
         return facade_default
     try:
-        from ....core.agents import get_agent_registry, resolve_agent_id
+        from ....core.agents import agent_for_tenant
         from ....core.surfaces import resolve_effective_allowlist
 
-        qid = resolve_agent_id(raw)
-        cfg = get_agent_registry().get(qid)
+        qid, cfg = agent_for_tenant(raw, tenant_id)
         config_ids = None
         if cfg is not None:
             raw_ids = getattr(cfg, "allowed_surface_ids", None)
@@ -686,6 +690,7 @@ def _surface_id_for_agent(agent_id: Optional[str]) -> str:
         allowed = resolve_effective_allowlist(
             qualified_agent_id=qid,
             config_allowed_surface_ids=config_ids,
+            tenant_id=tenant_id,
         )
         if not allowed:
             return facade_default
@@ -710,9 +715,11 @@ def _agent_context(ctx: FacadeContext) -> Dict[str, Any]:
         "agent_id": ctx.agent_id,
         "conversation_id": ctx.conversation_id,
         "principal_roles": principal_roles,
-        "surface_id": _surface_id_for_agent(ctx.agent_id),
+        "surface_id": _surface_id_for_agent(ctx.agent_id, ctx.principal.tenant_id),
         "model_provider": ctx.provider,
         "model_name": ctx.registry_key,
+        # An OpenAI client cannot show a turn waiting for approval: such a call is refused, with a message.
+        "approvals_unavailable": True,
     }
     # Client-opted thinking (ADR-0125): model_settings already gated on
     # CAP_REASONING at the HTTP edge; pass through so agent_turn prefers
@@ -738,7 +745,7 @@ def _agent_context(ctx: FacadeContext) -> Dict[str, Any]:
 
 
 def _build_stack(ctx: FacadeContext) -> Any:
-    from ....core import MotetStack
+    from ....core.stack import MotetStack
     from ..shared.identity import apply_principal_to_config, attach_principal_to_stack
 
     apply_principal_to_config(ctx.cfg, ctx.principal)
@@ -910,7 +917,7 @@ async def _maybe_resume(
     handle = await asyncio.to_thread(
         resolve_resume,
         tenant_id=ctx.tenant_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         tool_call_ids=[o["tool_call_id"] for o in observations],
     )
     if handle is None:
@@ -950,12 +957,12 @@ def _resume_command(
         resume_agent_turn,
     )
 
-    return resume_agent_turn(
+    command = resume_agent_turn(
         task_id=ctx.task_id,
         conversation_id=ctx.conversation_id,
         tenant_id=ctx.tenant_id,
         principal_id=ctx.principal_id,
-        motet_id=ctx.motet_id,
+        project_id=ctx.project_id,
         trace_id=ctx.trace_id,
         data=ResumeAgentTurnData(
             checkpoint_id=checkpoint_id,
@@ -968,6 +975,11 @@ def _resume_command(
             ],
         ),
     )
+    # The user grant minted for the resumed turn signs the caller's roles.
+    roles = [str(r) for r in getattr(ctx.principal, "roles", None) or [] if r]
+    if roles:
+        command.distributed_context.metadata["principal_roles"] = roles
+    return command
 
 
 def _map_resume_error(exc: FacadeError) -> FacadeError:
@@ -1142,7 +1154,17 @@ async def run_agent(ctx: FacadeContext) -> Dict[str, Any]:
         return await _run_resume(ctx, *resume)
 
     stack = _build_stack(ctx)
-    response = await stack.chat(ctx.messages, context=_agent_context(ctx))
+    from ....core.commands.public_errors import PublicErrorException
+
+    try:
+        response = await stack.chat(ctx.messages, context=_agent_context(ctx))
+    except PublicErrorException as exc:
+        raise FacadeError(
+            exc.error.http_status,
+            f"agent turn failed: {exc.error.message}",
+            error_type="api_error" if exc.error.http_status >= 500 else None,
+            code=exc.error.code.value,
+        ) from exc
     raw = getattr(response, "raw", None) or {}
     if isinstance(raw, dict) and raw.get("suspended"):
         # ADR-0127: the turn suspended on a client-owned tool call; hand the
@@ -1220,6 +1242,7 @@ async def stream_agent(ctx: FacadeContext) -> AsyncGenerator[Tuple[str, Any], No
                 502,
                 f"agent turn failed: {_error_message(event.get('error'))}",
                 error_type="api_error",
+                code=event.get("code"),
             )
         elif kind == "suspended":
             # ADR-0127 terminal handback event: the turn continues later via a

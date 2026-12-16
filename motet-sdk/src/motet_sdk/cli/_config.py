@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-02-24
+Last Modified: 2026-12-11
 
 Description:
     Reads/writes ~/.motet/config.json for default API URL and other CLI settings.
-    Env MOTET_API_URL or MOTET_API_URL overrides the config file.
-    Also supports optional local->container workspace path mapping for hot deploy.
+    Env MOTET_API_URL overrides the config file. `motet chat` keeps its
+    conversation here between runs: the conversation's id and the agent it
+    is with (no agent saved means the default agent).
 
 Dependencies:
     - pathlib, json, os
@@ -18,7 +19,6 @@ Dependencies:
 Usage:
     from motet_sdk.cli._config import (
         get_default_api_url, get_cli_config, set_cli_config_value,
-        map_local_path_to_worker_path,
     )
     url = get_default_api_url()
 """
@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import Any, Dict
 
 DEFAULT_API_URL = "http://localhost:8000"
-DEFAULT_WORKSPACE_CONTAINER_ROOT = "/app"
 
 
 def get_config_path() -> Path:
@@ -67,16 +66,31 @@ def get_chat_conversation_id() -> str | None:
     return get_cli_config().get("chat_conversation_id")
 
 
-def set_chat_conversation_id(conversation_id: str) -> None:
-    """Set the current chat conversation ID (persisted for next motet-cli chat)."""
-    set_cli_config_value("chat_conversation_id", conversation_id)
+def get_chat_agent_id() -> str | None:
+    """The agent the saved chat conversation is with (None: the default agent)."""
+    return get_cli_config().get("chat_agent_id") or None
+
+
+def set_chat_conversation(conversation_id: str | None, agent_id: str | None) -> None:
+    """Save the chat conversation and the agent it is with in one write; None clears a value."""
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    config = get_cli_config()
+    for key, value in (("chat_conversation_id", conversation_id), ("chat_agent_id", agent_id)):
+        if value:
+            config[key] = value
+        else:
+            config.pop(key, None)
+    with open(path, "w") as f:
+        json.dump(config, f, indent=2)
+    path.chmod(0o600)
 
 
 def get_default_api_url() -> str:
     """
-    Default API URL for CLI: env MOTET_API_URL or MOTET_API_URL, then config api_url, then DEFAULT_API_URL.
+    Default API URL for CLI: env MOTET_API_URL, then config api_url, then DEFAULT_API_URL.
     """
-    url = os.getenv("MOTET_API_URL") or os.getenv("MOTET_API_URL")
+    url = os.getenv("MOTET_API_URL")
     if url:
         return url.rstrip("/")
     config = get_cli_config()
@@ -86,47 +100,3 @@ def get_default_api_url() -> str:
     return DEFAULT_API_URL
 
 
-def map_local_path_to_worker_path(local_path: str) -> str | None:
-    """
-    Map a host-local path to its container-visible path using CLI setup config.
-
-    Requires both config values:
-      - workspace_host_root
-      - workspace_container_root
-
-    Returns:
-      Mapped container path if local_path is under workspace_host_root; else None.
-    """
-    cfg = get_cli_config()
-    host_root_raw = cfg.get("workspace_host_root")
-    container_root_raw = cfg.get("workspace_container_root")
-    if not host_root_raw or not container_root_raw:
-        return None
-
-    try:
-        local = Path(local_path).expanduser().resolve()
-        host_root = Path(str(host_root_raw)).expanduser().resolve()
-
-        if local == host_root:
-            relative = Path(".")
-        elif host_root in local.parents:
-            relative = local.relative_to(host_root)
-        else:
-            return None
-
-        container_root = Path(str(container_root_raw))
-        mapped = container_root / relative
-        return str(mapped)
-    except Exception:
-        return None
-
-
-def infer_default_workspace_mapping() -> tuple[str, str]:
-    """
-    Infer default workspace mapping for local Docker development.
-
-    Returns:
-      (workspace_host_root, workspace_container_root)
-    """
-    host_root = str(Path.cwd().expanduser().resolve())
-    return host_root, DEFAULT_WORKSPACE_CONTAINER_ROOT

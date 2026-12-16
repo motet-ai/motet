@@ -41,7 +41,7 @@ class _FakeMotet:
     command_id: str = "cmd-test"
     tenant_id: str = "tenant-test"
     principal_id: str = "principal-test"
-    motet_id: str = "default"
+    project_id: str = "default"
 
     def stream_token(self, _token: str, stream_key: Optional[str] = None) -> None:
         return None
@@ -96,6 +96,9 @@ def test_model_stream_uses_gemini_adapter_without_network_calls() -> None:
     ), patch(
         "motet.core.commands.builtin.model._select_adapter_and_effective_model_settings",
         return_value=(selection, effective_model_settings, None, None),
+    ), patch(
+        "motet.core.commands.builtin.model._resolve_provider_key",
+        return_value=None,
     ), patch(
         "motet.core.models.adapters.adapter_registry.build",
         return_value=_FakeGeminiAdapter(),

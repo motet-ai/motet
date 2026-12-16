@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-10-12
 
 Description:
     Unit tests for DeepSeek-V4.1-Flash ModelSpec registration, adapter
@@ -39,6 +39,7 @@ from motet.core.models.adapters.providers.deepseek_chat_completions import (
 from motet.core.models.registry import get_model_spec
 from motet.core.models.specs import CAP_REASONING, CAP_TOOL_USE, CAP_VISION
 from motet.core.commands.builtin.model import _normalize_adapter_credentials
+from motet.core.models.provider_keys import KeySource, ResolvedProviderKey
 from motet.core.types import Message
 
 
@@ -78,14 +79,14 @@ def test_normalize_deepseek_credentials_defaults_base_url() -> None:
     assert creds["base_url"] == DEFAULT_DEEPSEEK_BASE_URL
 
 
-def test_normalize_credentials_deepseek_env_base_url(monkeypatch) -> None:
+def test_a_host_variable_never_redirects_the_deepseek_platform_key(monkeypatch) -> None:
     monkeypatch.setenv("DEEPSEEK_API_BASE", "https://example.deepseek.test")
     out = _normalize_adapter_credentials(
         provider="deepseek",
-        credentials={"deepseek_api_key": "k"},
+        key=ResolvedProviderKey(provider="deepseek", key_source=KeySource.PLATFORM, api_key="k"),
         spec=None,
     )
-    assert out["base_url"] == "https://example.deepseek.test"
+    assert out.get("base_url") != "https://example.deepseek.test"
     assert out["api_key"] == "k"
 
 
@@ -100,7 +101,6 @@ def test_deepseek_v41_flash_model_spec() -> None:
     assert CAP_VISION in spec.capabilities
     assert spec.default_adapter == "responses"
     assert spec.supported_adapters == ["responses", "chat_completions"]
-    assert spec.fallback_adapters == ["chat_completions"]
     assert spec.supported_builtin_tools == ["deepseek.web_search"]
     assert spec.base_url == "https://api.deepseek.com"
     assert spec.max_output_tokens == 384000
@@ -125,7 +125,6 @@ def test_deepseek_flash_model_spec() -> None:
     assert CAP_VISION in spec.capabilities
     assert spec.default_adapter == "responses"
     assert spec.supported_adapters == ["responses", "chat_completions"]
-    assert spec.fallback_adapters == ["chat_completions"]
     assert spec.supported_builtin_tools == ["deepseek.web_search"]
     assert spec.base_url == "https://api.deepseek.com"
     assert spec.max_output_tokens == 384000
@@ -150,7 +149,6 @@ def test_deepseek_v4_flash_model_spec() -> None:
     assert CAP_VISION in spec.capabilities
     assert spec.default_adapter == "responses"
     assert spec.supported_adapters == ["responses", "chat_completions"]
-    assert spec.fallback_adapters == ["chat_completions"]
     assert spec.supported_builtin_tools == ["deepseek.web_search"]
     assert spec.base_url == "https://api.deepseek.com"
     assert spec.max_output_tokens == 384000

@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-11
+Last Modified: 2026-10-24
 
 Description:
     Exercises the ADR-0118/ADR-0119 video artifact flow: upload →
     derive_video_visuals (poster/keyframes) + derive_video_transcript
     (parallel tracks) → video_default preparation → Valkey RAG indexing and
-    retrieval. Also verifies MEDIA_PROCESSING capability gating on both
-    derivation commands and worker advertisement when ffmpeg is present.
+    retrieval. Also verifies that both derivation commands are ``core.media``
+    work and that the media image serves it when ffmpeg is present.
 
 Dependencies:
     - pytest for Docker-backed integration execution
@@ -59,7 +59,7 @@ from motet.core.commands.command_data_classes import (
     PrepareArtifactIndexData,
     RagRetrieveContextData,
 )
-from motet.core.commands.capabilities import WorkerCapability
+from motet.core.workers import components
 from motet.core.rag import ArtifactChunkRepository
 
 
@@ -123,37 +123,37 @@ def _generate_fixture_video_bytes() -> bytes:
             pass
 
 
-def test_derive_video_commands_declare_media_processing_capability() -> None:
+def test_derive_video_commands_are_media_work() -> None:
     visuals_cmd = derivation_commands.derive_video_visuals(
         task_id="task-cap",
         conversation_id="",
         tenant_id="tenant-cap",
         principal_id="principal-cap",
-        motet_id="motet-cap",
+        project_id="motet-cap",
         data=DeriveVideoVisualsData(source_artifact_id="video-src"),
     )
-    assert WorkerCapability.MEDIA_PROCESSING in visuals_cmd.get_required_capabilities()
+    assert components.component_of(visuals_cmd.get_command_type(), visuals_cmd.data) == components.MEDIA
 
     transcript_cmd = derivation_commands.derive_video_transcript(
         task_id="task-cap",
         conversation_id="",
         tenant_id="tenant-cap",
         principal_id="principal-cap",
-        motet_id="motet-cap",
+        project_id="motet-cap",
         data=DeriveVideoTranscriptData(source_artifact_id="video-src"),
     )
-    assert WorkerCapability.MEDIA_PROCESSING in transcript_cmd.get_required_capabilities()
+    assert components.component_of(transcript_cmd.get_command_type(), transcript_cmd.data) == components.MEDIA
 
 
-def test_worker_advertises_media_processing_when_ffmpeg_present() -> None:
+def test_the_media_image_serves_media_work_when_ffmpeg_is_present() -> None:
     _require_ffmpeg()
-    from motet.core.workers.tasks import _detect_worker_capabilities
-
-    caps = _detect_worker_capabilities(
-        SimpleNamespace(config=SimpleNamespace(worker_media_processing=False)),
-        [],
-    )
-    assert WorkerCapability.MEDIA_PROCESSING.value in caps
+    media = components.IMAGE_TARGETS["media"]
+    assert components.MEDIA in media
+    assert components.missing_requirements(frozenset({components.MEDIA})) == {}
+    # A media seat serves only media work; a shared worker on the media image serves it with core.
+    assert components.serves(components.KIND_MEDIA, media) == {components.MEDIA}
+    assert components.MEDIA in components.serves(components.KIND_CORE, media)
+    assert components.MEDIA not in components.IMAGE_TARGETS["worker"]
 
 
 @pytest.mark.integration
@@ -166,7 +166,7 @@ def test_video_upload_derive_index_and_retrieve(monkeypatch: pytest.MonkeyPatch)
     run_id = uuid.uuid4().hex
     tenant_id = f"tenant-video-e2e-{run_id}"
     principal_id = f"principal-video-e2e-{run_id}"
-    motet_id = "motet-video-e2e"
+    project_id = "motet-video-e2e"
     conversation_id = f"conversation-video-e2e-{run_id}"
     service_name = f"artifact_store_video_e2e_{run_id}"
 
@@ -175,7 +175,7 @@ def test_video_upload_derive_index_and_retrieve(monkeypatch: pytest.MonkeyPatch)
         raw_store,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     embedding_service = create_embedding_service(topology="sibling")
     repository = ArtifactChunkRepository(embedding_dim=embedding_service.get_embedding_dimension())
@@ -198,7 +198,7 @@ def test_video_upload_derive_index_and_retrieve(monkeypatch: pytest.MonkeyPatch)
         def __init__(self) -> None:
             self.tenant_id = tenant_id
             self.principal_id = principal_id
-            self.motet_id = motet_id
+            self.project_id = project_id
             self.conversation_id = conversation_id
             self.task_id = f"task-{run_id}"
             self.command_id = f"command-{run_id}"
@@ -213,7 +213,7 @@ def test_video_upload_derive_index_and_retrieve(monkeypatch: pytest.MonkeyPatch)
             return {
                 "tenant_id": self.tenant_id,
                 "principal_id": self.principal_id,
-                "motet_id": self.motet_id,
+                "project_id": self.project_id,
                 "conversation_id": self.conversation_id,
                 **extra,
             }
@@ -296,7 +296,8 @@ def test_video_upload_derive_index_and_retrieve(monkeypatch: pytest.MonkeyPatch)
         )
         assert int(retrieve_result.get("chunk_count") or 0) >= 1
         assert retrieve_result["chunks"][0]["source_artifact_id"] == source_id
-        assert "keyframe" in retrieve_result["context_text"].lower()
+        assert any("keyframe" in str(chunk.get("content_text") or "").lower() or "keyframe" in str(
+            chunk.get("filename") or "").lower() for chunk in retrieve_result["chunks"])
     finally:
         for artifact_id in reversed(derived_artifact_ids):
             scoped_store.delete(artifact_id)

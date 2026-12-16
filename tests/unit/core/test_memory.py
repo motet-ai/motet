@@ -1,70 +1,53 @@
-import asyncio
-import httpx
+"""
+Motet - Memory manager tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-20
+
+Description:
+    Memory manager behaviour: identity context is required; metadata
+    conversation ids file rows; long-term recall reads the principal's own
+    facts and never filters the vector query by conversation; recalled
+    items are injected with their text; keyword relevance is query
+    coverage.
+
+Dependencies:
+    - motet.core.memory: MemoryManager, RedisStore, InMemoryStore
+
+Usage:
+    pytest tests/unit/core/test_memory.py -q
+
+Notes:
+    - Stores are InMemoryStore, RedisStore construction, or small doubles.
+"""
+
+import pytest
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
-from motet.interfaces.http import create_app
 from motet.core.memory.redis_store import RedisStore
 from motet.core.memory.manager import MemoryManager
-from motet.core.types import MemoryItem
+from motet.core.types import FactRecord, FactSource, MemoryItem
 
 
-def test_memory_consolidation_promotes_long_text(monkeypatch):
-    # Consolidation is API/command driven (no unread MOTET_CONSOLIDATION_* knobs).
-    monkeypatch.setenv("MOTET_ENABLE_VECTOR_MEMORY", "true")
-
-    # Override JWT config to avoid auth on endpoints for this test
-    monkeypatch.setenv("MOTET_JWT_JWKS_URL", "")
-    monkeypatch.setenv("MOTET_JWT_PUBLIC_KEY_PEM", "")
-    # Ensure API key is not required
-    monkeypatch.setenv("MOTET_API_KEY", "")
-    # Allow insecure principal headers for in-process ASGI test
-    monkeypatch.setenv("MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS", "true")
-    app = create_app()
-    transport = httpx.ASGITransport(app=app)
-
-    async def _run():
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Add some messages to memory via chat calls
-            long_text = "This is a sufficiently long memory entry for consolidation."
-            auth_headers = {"X-API-Key": "", "X-Principal-Id": "test-principal", "X-Tenant-Id": "test-tenant"}
-            r = await client.post("/api/v1/chat", json={"messages":[{"role":"user","content": long_text}], "stream": False}, headers=auth_headers)
-            assert r.status_code == 200
-            # Trigger consolidation via endpoint
-            r = await client.post("/api/v1/memories/consolidate", headers=auth_headers)
-            assert r.status_code == 200
-            # Check vector summaries list for tag
-            r = await client.get("/api/v1/memories/vector/list", params={"limit": 10, "tag": "episodic"}, headers=auth_headers)
-            assert r.status_code == 200
-            # Either nothing (if vector disabled in env) or a list
-            assert isinstance(r.json(), list)
-
-    asyncio.run(_run())
-
-
-def test_redis_store_defaults_tenant_to_default():
-    store = RedisStore(redis_client=object(), motet_id="default")
-    assert store._tenant_id == "default"
-    assert store._prefix.startswith("default:mem:default:")
+def test_redis_store_requires_tenant_id():
+    with pytest.raises(ValueError, match="tenant_id is required"):
+        RedisStore(redis_client=object(), project_id="default")
+    store = RedisStore(redis_client=object(), project_id="default", tenant_id="acme")
+    assert store._tenant_id == "acme"
+    assert store._prefix.startswith("acme:mem:default:")
 
 
 def test_memory_manager_store_requires_identity_context():
     manager = MemoryManager(SimpleNamespace(memory=object(), vector=None, config=None))
 
     try:
-        manager.store_memory(content="x", type="note", tags=["t"])
+        manager.store_memory(content="x", type="note")
         assert False, "Expected ValueError when MotetContext is missing"
     except ValueError as e:
         assert "store_memory requires MotetContext" in str(e)
-
-
-def test_memory_manager_recall_requires_identity_context():
-    manager = MemoryManager(SimpleNamespace(memory=object(), vector=None, config=None))
-
-    try:
-        manager.recall(tags=["t"], limit=5)
-        assert False, "Expected ValueError when MotetContext is missing"
-    except ValueError as e:
-        assert "recall requires MotetContext" in str(e)
 
 
 def test_memory_manager_recall_conversation_requires_identity_context():
@@ -100,14 +83,13 @@ def test_memory_manager_store_with_explicit_context_succeeds():
     ctx = SimpleNamespace(
         principal_id="user-1",
         tenant_id="tenant-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         conversation_id="conv-1",
     )
 
     result = manager.store_memory(
         content="hello",
         type="note",
-        tags=["demo"],
         motet_context=ctx,
     )
 
@@ -117,7 +99,7 @@ def test_memory_manager_store_with_explicit_context_succeeds():
     stored = mem.items[0]
     assert stored.principal_id == "user-1"
     assert stored.tenant_id == "tenant-1"
-    assert stored.motet_id == "motet-1"
+    assert stored.project_id == "motet-1"
 
 
 def test_memory_manager_store_metadata_conversation_id_overrides_context():
@@ -139,14 +121,13 @@ def test_memory_manager_store_metadata_conversation_id_overrides_context():
     ctx = SimpleNamespace(
         principal_id="user-1",
         tenant_id="tenant-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         conversation_id="parent-conv",
     )
 
     result = manager.store_memory(
         content="child turn",
         type="conversation_transcript",
-        tags=["conversation:iso-child"],
         metadata={"conversation_id": "iso-child"},
         motet_context=ctx,
     )
@@ -158,12 +139,9 @@ def test_memory_manager_store_metadata_conversation_id_overrides_context():
     assert "conversation:parent-conv" not in (stored.tags or [])
 
 
-def test_hybrid_retrieve_does_not_implicitly_scope_vector_to_conversation():
-    """Vector branch must not inject identity conversation_id unless caller asked."""
-
-    class _Mem:
-        def recent(self, limit: int):
-            return []
+def test_hybrid_retrieve_never_filters_vector_by_conversation():
+    """Long-term recall: the vector query names the principal and project, never a conversation."""
+    from motet.core.memory.inmemory import InMemoryStore
 
     class _Vector:
         def __init__(self):
@@ -174,105 +152,107 @@ def test_hybrid_retrieve_does_not_implicitly_scope_vector_to_conversation():
             return []
 
     vector = _Vector()
-    manager = MemoryManager(SimpleNamespace(memory=_Mem(), vector=vector, config=None))
+    manager = MemoryManager(SimpleNamespace(memory=InMemoryStore(), vector=vector, config=None))
     ctx = SimpleNamespace(
         principal_id="user-1",
         tenant_id="tenant-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         conversation_id="conv-current",
         agent_id=None,
     )
 
-    manager.hybrid_retrieve(
-        query="boats",
-        tags=["deep-research"],
-        limit=3,
-        min_relevance=0.0,
-        motet_context=ctx,
-    )
+    manager.hybrid_retrieve(query="boats", limit=3, motet_context=ctx)
 
     assert vector.kwargs is not None
-    assert vector.kwargs.get("conversation_id") is None
-    assert vector.kwargs.get("principal_id") == "user-1"
+    assert "conversation_id" not in vector.kwargs
+    assert vector.kwargs["principal_id"] == "user-1" and vector.kwargs["project_id"] == "motet-1"
 
 
-def test_memory_manager_hybrid_retrieve_query_with_tags_includes_older_candidates():
-    """Tagged query recall should search a broader recent window and find older matches."""
-
-    class _Mem:
-        def __init__(self, items):
-            self._items = items
-
-        def recent(self, limit: int):
-            return self._items[:limit]
+def test_hybrid_retrieve_recent_branch_reads_only_the_principals_facts():
+    """The recent branch reads the principal's principal-scope rows: an older match is
+    found past newer rows, while another principal's fact and the principal's own transcript
+    and reply rows are never returned."""
+    from motet.core.memory.inmemory import InMemoryStore
 
     now = datetime.now(timezone.utc)
-    non_matching = [
-        MemoryItem(
-            id=f"m{i}",
-            type="research_report",
-            content=f"unrelated topic {i}",
-            tags=["deep-research"],
-            metadata={"topic": f"other {i}"},
-            created_at=now - timedelta(minutes=i),
-        )
-        for i in range(6)
-    ]
-    banana = MemoryItem(
-        id="banana-hit",
-        type="research_report",
-        content="banana market outlook report",
-        tags=["deep-research"],
-        metadata={"topic": "banana research"},
-        created_at=now - timedelta(minutes=7),
-    )
-    mem = _Mem(non_matching + [banana])
-    manager = MemoryManager(SimpleNamespace(memory=mem, vector=None, config=None))
-    ctx = SimpleNamespace(
-        principal_id="user-1",
-        tenant_id="tenant-1",
-        motet_id="motet-1",
-        conversation_id=None,
-    )
+    store = InMemoryStore()
 
-    found = manager.hybrid_retrieve(
-        query="banana",
-        tags=["deep-research"],
-        limit=3,  # small limit, but tagged-query window should be broadened
-        motet_context=ctx,
-    )
+    def _row(mid, content, *, principal="user-1", scope="principal", mtype="research_report",
+             minutes=0, tags=("deep-research",)):
+        fact = FactRecord(source=FactSource.INFERRED) if scope == "principal" else None
+        store.upsert(MemoryItem(id=mid, type=mtype, content=content, tags=list(tags),
+                                metadata={"topic": content}, tenant_id="tenant-1", project_id="motet-1",
+                                principal_id=principal, scope_type=scope,
+                                conversation_id=None if scope == "principal" else "conv-1",
+                                created_at=now - timedelta(minutes=minutes), fact=fact))
 
-    assert any(m.id == "banana-hit" for m in found)
+    for i in range(6):
+        _row(f"m{i}", f"unrelated topic {i}", minutes=i)
+    _row("banana-hit", "banana market outlook report", minutes=7)
+    _row("other-person", "banana prices for someone else", principal="user-2")
+    _row("reply", "banana banana", mtype="assistant_response", scope="conversation", tags=("deep-research",))
+    _row("transcript", "banana", mtype="conversation_transcript", scope="conversation")
+
+    manager = MemoryManager(SimpleNamespace(memory=store, vector=None, config=None))
+    ctx = SimpleNamespace(principal_id="user-1", tenant_id="tenant-1", project_id="motet-1",
+                          conversation_id=None)
+
+    found = manager.hybrid_retrieve(query="banana", limit=3, motet_context=ctx)
+
+    assert [m.id for m in found] == ["banana-hit"]
 
 
-def test_apply_vector_recall_uses_passed_memory_items():
-    """apply_vector_recall should skip internal hybrid_retrieve when memory_items is set (#132)."""
+def test_the_fact_block_goes_before_the_user_message_and_labels_each_fact():
+    from motet.core.memory.facts import render_fact_block, select_turn_facts
     from motet.core.types import Message
 
+    stated = MemoryItem(id="a", type="fact", content="The user lives in Lisbon", scope_type="principal",
+                        fact=FactRecord(source=FactSource.USER_STATED, valid_from=datetime(2026, 10, 1, tzinfo=timezone.utc)))
+    guess = MemoryItem(id="b", type="fact", content="The user may like jazz", scope_type="principal",
+                       fact=FactRecord(source=FactSource.INFERRED, valid_from=datetime(2026, 10, 2, tzinfo=timezone.utc)))
+    project = MemoryItem(id="c", type="fact", content="Our fiscal year starts in April", scope_type="global",
+                         fact=FactRecord(source=FactSource.ADMIN, valid_from=datetime(2026, 9, 1, tzinfo=timezone.utc)))
+    recalled, pinned = select_turn_facts([stated, guess], [project, stated])
+    block = render_fact_block(recalled, pinned)
     manager = MemoryManager(SimpleNamespace(memory=None, vector=None, config=None))
-
-    class _FakeItem:
-        def __init__(self, content: str, score: float):
-            self.content = content
-            self.metadata = {"hybrid_score": score}
-
-    pre_retrieved = [_FakeItem("already fetched item", 0.85)]
     messages_in = [Message(role="user", content="query")]
 
-    # Should succeed without needing hybrid_retrieve — no ValueError raised
-    # when the stack has no real memory backend
-    messages_out = manager.apply_vector_recall(
-        messages=messages_in,
-        query="ignored when memory_items is set",
-        memory_items=pre_retrieved,
-        max_context_items=3,
-        min_relevance=0.5,
-    )
+    messages_out = manager.inject_fact_block(messages_in, block)
 
-    assert messages_out is not None
-    assert len(messages_out) > len(messages_in), (
-        "Expected memory context message to be inserted"
-    )
+    assert [m.role for m in messages_out] == ["system", "user"]
+    context = messages_out[0]
+    assert context.metadata == {"source": "memory_recall", "cache_volatile": True}
+    assert context.content.splitlines()[1:] == [
+        "- [stated 2026-10-01] The user lives in Lisbon",
+        "- [inferred, unconfirmed 2026-10-02] The user may like jazz",
+        "- [project 2026-09-01] Our fiscal year starts in April",
+    ]
+    assert manager.inject_fact_block(messages_in, "") is messages_in
+
+
+def test_the_turn_budget_skips_a_fact_that_does_not_fit_and_caps_the_count():
+    from motet.core.memory.facts import select_turn_facts
+
+    def _fact(i: int, words: int) -> MemoryItem:
+        return MemoryItem(id=f"f{i}", type="fact", content=" ".join(["word"] * words), scope_type="principal",
+                          fact=FactRecord(source=FactSource.USER_STATED))
+
+    long_one, short = _fact(0, 600), [_fact(i, 3) for i in range(1, 12)]
+    recalled, _pinned = select_turn_facts([long_one, *short])
+
+    assert long_one not in recalled  # 3,000 characters: over the 600-token budget, skipped not cut
+    assert [f.id for f in recalled] == [f"f{i}" for i in range(1, 9)]  # at most 8
+
+
+def test_a_fact_without_text_is_refused_not_injected():
+    """Every fact is rehydrated from KV, so an empty one is a bug, never an empty line."""
+    from motet.core.memory.facts import render_fact_block
+
+    empty = MemoryItem(id="hit", type="fact", content="", scope_type="principal",
+                       fact=FactRecord(source=FactSource.USER_STATED))
+
+    with pytest.raises(ValueError, match="no content"):
+        render_fact_block([empty])
 
 
 def test_keyword_relevance_is_query_coverage_not_jaccard():
@@ -317,65 +297,3 @@ def test_keyword_relevance_keeps_two_character_topic_words():
         "# Synthesis of AI Regulation Analyses\n\nPolicy trade-offs.",
     )
     assert score >= 0.8
-
-
-def test_recall_principal_ranks_and_filters_by_query():
-    """Topic recall on principal scope should not return unrelated recent memories."""
-    from motet.core.types import MemoryScopeType
-
-    now = datetime.now(timezone.utc)
-
-    class _Mem:
-        def by_principal(self, *, principal_id, limit, types=None):
-            items = [
-                MemoryItem(
-                    id="work-week",
-                    type="research_report",
-                    content=(
-                        "# Synthesis of the Four-Day Work Week Analyses\n\n"
-                        + ("padding " * 80)
-                        + "Teams plan for the future of jobs under coverage constraints."
-                    ),
-                    tags=["deep-research", "research_report"],
-                    metadata={"topic": "four-day work week"},
-                    created_at=now,
-                    scope_type=MemoryScopeType.PRINCIPAL.value,
-                    principal_id=principal_id,
-                ),
-                MemoryItem(
-                    id="ai-jobs",
-                    type="research_report",
-                    content="# Synthesis of AI and Future Jobs Analyses\n\n"
-                    "AI reshapes labor markets.",
-                    tags=["deep-research", "research_report"],
-                    metadata={"topic": "AI and future jobs"},
-                    created_at=now - timedelta(minutes=5),
-                    scope_type=MemoryScopeType.PRINCIPAL.value,
-                    principal_id=principal_id,
-                ),
-            ]
-            if types:
-                items = [m for m in items if m.type in types]
-            return items[:limit]
-
-    manager = MemoryManager(SimpleNamespace(memory=_Mem(), vector=None, config=None))
-    ctx = SimpleNamespace(
-        principal_id="user-1",
-        tenant_id="tenant-1",
-        motet_id="motet-1",
-        conversation_id=None,
-    )
-
-    found = manager.recall_principal(
-        principal_id="user-1",
-        query="AI and future jobs",
-        tags=["deep-research"],
-        types=["research_report"],
-        min_relevance=0.8,
-        limit=5,
-        motet_context=ctx,
-    )
-
-    assert [m.id for m in found] == ["ai-jobs"]
-    assert found[0].metadata.get("relevance_score", 0) >= 0.8
-

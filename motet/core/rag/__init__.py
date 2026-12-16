@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-23
 
 Description:
     Provides artifact retrieval over PreparedArtifactChunk records.
@@ -29,13 +29,17 @@ Notes:
 
 from __future__ import annotations
 
-from .repository import ArtifactChunkRepository
+from ..distributed.search_errors import SearchIndexNotProvisioned
+from .repository import ArtifactChunkRepository, ensure_tenant_artifact_indexes
 from .retriever import ArtifactRagRetriever
-from .types import ArtifactChunkSearchResult, ArtifactRetrievalScope
+from .types import ArtifactChunkSearchResult, ArtifactRetrievalScope, IndexedFile
 
 __all__ = [
     "ArtifactChunkRepository",
     "ArtifactChunkSearchResult",
     "ArtifactRagRetriever",
     "ArtifactRetrievalScope",
+    "IndexedFile",
+    "SearchIndexNotProvisioned",
+    "ensure_tenant_artifact_indexes",
 ]

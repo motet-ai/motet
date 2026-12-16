@@ -5,11 +5,20 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-12-15
 
 Description:
     Unit tests for ADR-0131 sticky task cancel + per-waiter BLPOP wakes + live
-    index, plus gather/map wait-many (issue #242).
+    index, plus gather/map wait-many (issue #242), and the wait's watch (a
+    caller that reclaimed its command ends the wait; a failing watch does not).
+
+Notes:
+    - ``fake_redis`` backs both Redis paths task_control can take: the sync
+      client off a portal and the async client on a command portal (the
+      portal facade awaits ``get_redis_client``). A test that opens a portal
+      with ``run_sync_command_with_portal`` therefore stays on the fake; it
+      never reads the developer's local Redis, where sticky control keys
+      from other runs would answer the cancel probe.
 """
 
 from __future__ import annotations
@@ -126,9 +135,56 @@ class _FakeRedis:
         return 0, found
 
 
+@pytest.fixture(autouse=True)
+def _task_tenant():
+    """Task keys need a tenant; a command binds its own for its lifetime."""
+    token = tc.bind_task_key_tenant("acme")
+    yield
+    tc.reset_task_key_tenant(token)
+
+
+class _AsyncFakePipeline:
+    """The async client's pipeline: buffers like the sync one, awaits on execute()."""
+
+    def __init__(self, redis: "_FakeRedis") -> None:
+        self._pipe = _FakePipeline(redis)
+
+    def __getattr__(self, name: str) -> Any:
+        queue = getattr(self._pipe, name)
+
+        def _chain(*args: Any, **kwargs: Any) -> "_AsyncFakePipeline":
+            queue(*args, **kwargs)
+            return self
+
+        return _chain
+
+    async def execute(self) -> List[Any]:
+        return self._pipe.execute()
+
+
+class _AsyncFakeRedis:
+    """Async facade over one ``_FakeRedis`` for the on-portal client path."""
+
+    def __init__(self, redis: "_FakeRedis") -> None:
+        self._redis = redis
+
+    def pipeline(self) -> _AsyncFakePipeline:
+        return _AsyncFakePipeline(self._redis)
+
+    def __getattr__(self, name: str) -> Any:
+        sync_op = getattr(self._redis, name)
+
+        async def _call(*args: Any, **kwargs: Any) -> Any:
+            return sync_op(*args, **kwargs)
+
+        return _call
+
+
 @pytest.fixture
 def fake_redis(monkeypatch: pytest.MonkeyPatch) -> _FakeRedis:
+    """One in-memory Redis behind the sync client and the on-portal async client."""
     fake = _FakeRedis()
+    async_fake = _AsyncFakeRedis(fake)
 
     def _store(service: str, key: str, payload: Dict[str, Any], format_type: str = "json_string") -> None:
         fake.kv[key] = dict(payload)
@@ -140,6 +196,10 @@ def fake_redis(monkeypatch: pytest.MonkeyPatch) -> _FakeRedis:
     monkeypatch.setattr(
         "motet.core.distributed.redis_manager.get_sync_redis_client",
         lambda _service="default": fake,
+    )
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_redis_client",
+        lambda _service="default": async_fake,
     )
     monkeypatch.setattr(
         "motet.core.distributed.redis_manager.store_structured_data_sync",
@@ -178,8 +238,8 @@ def test_request_task_cancel_wakes_registered_waiters(fake_redis: _FakeRedis) ->
     )
     assert payload["action"] == "cancel"
     assert tc.is_task_cancelled("task-abc", tenant_id="t1") is True
-    assert fake_redis.lists.get(tc.cancel_wake_key("transport-1"))
-    assert fake_redis.lists.get(tc.cancel_wake_key("transport-2"))
+    assert fake_redis.lists.get(tc.cancel_wake_key("transport-1", "t1"))
+    assert fake_redis.lists.get(tc.cancel_wake_key("transport-2", "t1"))
     assert fake_redis.streams.get("t1:task:task-abc:response")
 
 
@@ -193,6 +253,70 @@ def test_subscribe_after_publish_still_sees_sticky(fake_redis: _FakeRedis) -> No
     assert waited.cancelled_scope == "task-race"
 
 
+def test_a_wait_goes_on_past_its_limit_while_its_command_still_runs(fake_redis: _FakeRedis) -> None:
+    """A caller's wait follows a command that outlasts one limit: asked at each limit, it ends when the answer is no."""
+    asked: list = []
+
+    def _still_running() -> bool:
+        asked.append(len(asked))
+        return len(asked) < 3
+
+    waited = tc.wait_for_command_outcome("task-long", "transport-long", timeout_seconds=0.05, still_running=_still_running)
+    assert waited.outcome == "timeout" and asked == [0, 1, 2]
+    # A result that arrives in a later round is the outcome.
+    rounds: list = []
+
+    def _finishes_in_round_two() -> bool:
+        rounds.append(1)
+        tc.signal_command_result("transport-late")
+        return True
+
+    waited = tc.wait_for_command_outcome("task-late", "transport-late", timeout_seconds=0.05,
+                                         still_running=_finishes_in_round_two)
+    assert waited.outcome == "completed" and rounds == [1]
+
+    def _raises() -> bool:
+        raise RuntimeError("the stream cannot be read")
+
+    assert tc.wait_for_command_outcome("task-x", "transport-x", timeout_seconds=0.05, still_running=_raises).outcome == "timeout"
+
+
+def test_only_a_resumable_command_waited_for_outside_a_command_follows_its_stream(monkeypatch) -> None:
+    import time as _time
+    from types import SimpleNamespace
+
+    from motet.core.workers.routing.worker_communicator import WorkerCommunicator
+
+    entries: list = []
+    asked: list = []
+
+    class _Client:
+        def xrevrange(self, key: str, count: int = 1):
+            asked.append(key)
+            return entries[:count]
+
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_sync_redis_client", lambda *a, **kw: _Client())
+    turn = SimpleNamespace(command_id="c1", distributed_context=SimpleNamespace(resumable=True))
+    tool = SimpleNamespace(command_id="c2", distributed_context=SimpleNamespace(resumable=False))
+    follows = WorkerCommunicator._follows_its_stream
+    # Not resumable, no task or no tenant: the wait keeps its fixed limit.
+    assert follows(tool, "task-1", "acme", 600) is None
+    assert follows(turn, "", "acme", 600) is None and follows(turn, "task-1", None, 600) is None
+    # Waited for inside a command (a parent's own budget bounds it): fixed too.
+    monkeypatch.setattr("motet.core.commands.context.core.get_motet_context_optional",
+                        lambda: SimpleNamespace(_command=object()))
+    assert follows(turn, "task-1", "acme", 600) is None
+    monkeypatch.setattr("motet.core.commands.context.core.get_motet_context_optional", lambda: None)
+    moved = follows(turn, "task-1", "acme", 600)
+    # No entry, or a newest entry older than the limit: the turn is not moving. A newer one: the wait goes on.
+    assert moved() is False
+    now_ms = int(_time.time() * 1000)
+    entries[:] = [(f"{now_ms - 700_000}-0".encode(), {})]
+    assert moved() is False
+    entries[:] = [(f"{now_ms - 5_000}-0", {})]
+    assert moved() is True and asked == ["acme:task:task-1:response"] * 3
+
+
 def test_wait_for_command_outcome_completed(fake_redis: _FakeRedis) -> None:
     tc.signal_command_result("transport-done")
     waited = tc.wait_for_command_outcome(
@@ -201,6 +325,18 @@ def test_wait_for_command_outcome_completed(fake_redis: _FakeRedis) -> None:
         timeout_seconds=1.0,
     )
     assert waited.outcome == "completed"
+
+
+def test_a_wait_with_a_tenant_registers_its_waiter_under_that_tenant(fake_redis: _FakeRedis, monkeypatch) -> None:
+    """A process with no bound task tenant passes the command's tenant explicitly."""
+    registered = []
+    real = tc.register_command_waiter
+    monkeypatch.setattr(tc, "register_command_waiter",
+                        lambda tid, wid, scopes=None, tenant_id=None: (registered.append(tc.waiter_registry_key(tid)),
+                                                                        real(tid, wid, scopes=scopes, tenant_id=tenant_id)))
+    tc.signal_command_result("transport-acme")
+    tc.wait_for_command_outcome("task-9", "transport-acme", timeout_seconds=1.0, tenant_id="acme")
+    assert registered == ["acme:task:waiters:task-9"]
 
 
 def test_wait_for_command_outcome_cancelled(fake_redis: _FakeRedis) -> None:
@@ -231,8 +367,10 @@ def test_live_index_register_list_unregister(fake_redis: _FakeRedis) -> None:
     assert tc.live_task_owned_by(listed[0], principal_id="other") is False
     assert tc.live_task_owned_by(listed[0], principal_id="") is False
 
-    tc.unregister_live_task("task-live", tenant_id="t1", principal_id="u1")
+    tc.unregister_live_task("task-live", tenant_id="t1", principal_id="u1", status="completed")
     assert tc.list_live_tasks(tenant_id="t1", principal_id="u1") == []
+    # The row stays, with the final status, for the stream's hour: the task's owner can still read its stream.
+    assert tc.get_live_task("task-live", tenant_id="t1")["status"] == "completed"
 
 
 def test_live_index_hides_cancelled_by_default(fake_redis: _FakeRedis) -> None:
@@ -271,6 +409,7 @@ def test_dispatch_gate_refuses_cancelled_task(fake_redis: _FakeRedis) -> None:
     cmd.command_id = "c1"
     cmd.get_command_type.return_value = "core.agent_loop"
     cmd.distributed_context = MagicMock(
+        tenant_id="acme",
         task_id="task-gate",
         parent_command_id="root-1",
         cancel_scopes=["task-gate", "root-1"],
@@ -289,6 +428,51 @@ def test_dispatch_gate_refuses_cancelled_task(fake_redis: _FakeRedis) -> None:
     assert payload["result"]["error"]["details"]["task_id"] == "task-gate"
 
 
+def _turn_slice(command_id: str, *, resume_epoch: int, parent_command_id: Optional[str] = None,
+                command_type: str = "core.agent_turn") -> MagicMock:
+    cmd = MagicMock()
+    cmd.command_id = command_id
+    cmd.get_command_type.return_value = command_type
+    cmd.distributed_context = MagicMock(tenant_id="acme", task_id="task-stop", parent_command_id=parent_command_id,
+                                        cancel_scopes=["task-stop"], resume_epoch=resume_epoch)
+    return cmd
+
+
+def _gate(cmd: MagicMock) -> Optional[Dict[str, Any]]:
+    from motet.core.workers.command_tasks import dispatch_cancel_gate_result
+
+    return dispatch_cancel_gate_result(cmd, start_time=0.0, worker_id="w1", transport_task_id="t",
+                                       cancel_scopes=["task-stop"], motet_task_id="task-stop")
+
+
+def test_dispatch_gate_runs_a_stopped_turns_resume_slice(fake_redis: _FakeRedis) -> None:
+    """A stopped root turn resumes once to store its exchange; its own cancel check ends it."""
+    tc.request_task_cancel("task-stop", reason="stop", source="test")
+    assert _gate(_turn_slice("turn-1", resume_epoch=2)) is None
+
+
+def test_a_stopped_turns_resume_slice_does_not_register_the_task_again(fake_redis: _FakeRedis) -> None:
+    """Registering would turn the task's cancelled row back to running, and nothing would end it."""
+    from motet.core.workers.command_tasks import _stopped_turn_resume
+
+    assert _stopped_turn_resume(_turn_slice("turn-1", resume_epoch=2), ["task-stop"]) is False  # not stopped yet
+    tc.request_task_cancel("task-stop", reason="stop", source="test")
+    assert _stopped_turn_resume(_turn_slice("turn-1", resume_epoch=2), ["task-stop"]) is True
+    assert _stopped_turn_resume(_turn_slice("turn-1", resume_epoch=0), ["task-stop"]) is False
+    assert _stopped_turn_resume(_turn_slice("turn-1", resume_epoch=2, parent_command_id="p"), ["task-stop"]) is False
+
+
+@pytest.mark.parametrize("cmd_kwargs", [
+    {"resume_epoch": 0},                                        # the turn's first slice
+    {"resume_epoch": 1, "parent_command_id": "parent-turn"},    # a sub-agent's turn
+    {"resume_epoch": 1, "command_type": "core.model_stream"},   # any other command
+])
+def test_dispatch_gate_refuses_everything_else_after_a_stop(fake_redis: _FakeRedis, cmd_kwargs: Dict[str, Any]) -> None:
+    tc.request_task_cancel("task-stop", reason="stop", source="test")
+    payload = _gate(_turn_slice("c-other", **cmd_kwargs))
+    assert payload is not None and payload["cancelled"] is True
+
+
 def test_dispatch_gate_refuses_cancelled_workflow(fake_redis: _FakeRedis) -> None:
     from motet.core.workers.command_tasks import dispatch_cancel_gate_result
     from motet.core.workflow.checkpoint import WORKFLOW_CANCELLED_CODE
@@ -296,6 +480,7 @@ def test_dispatch_gate_refuses_cancelled_workflow(fake_redis: _FakeRedis) -> Non
     tc.request_scope_cancel("wfrun-gate", reason="ops", source="test")
     cmd = MagicMock()
     cmd.command_id = "c-wf"
+    cmd.distributed_context.tenant_id = "acme"
     cmd.get_command_type.return_value = "core.workflow_execution"
     payload = dispatch_cancel_gate_result(
         cmd,
@@ -314,6 +499,7 @@ def test_dispatch_gate_allows_active_command(fake_redis: _FakeRedis) -> None:
 
     cmd = MagicMock()
     cmd.command_id = "c-ok"
+    cmd.distributed_context.tenant_id = "acme"
     cmd.get_command_type.return_value = "core.agent_loop"
     payload = dispatch_cancel_gate_result(
         cmd,
@@ -329,7 +515,8 @@ def test_dispatch_gate_allows_active_command(fake_redis: _FakeRedis) -> None:
 def test_communicator_pre_send_refuses_cancelled(fake_redis: _FakeRedis) -> None:
     from motet.core.workers.routing.worker_communicator import WorkerCommunicator
 
-    tc.request_task_cancel("task-pre", reason="stop", source="test")
+    # Under the command's own tenant: the communicator checks that tenant's keys.
+    tc.request_task_cancel("task-pre", reason="stop", source="test", tenant_id="t1")
 
     cmd = MagicMock()
     cmd.command_id = "cmd-1"
@@ -339,7 +526,7 @@ def test_communicator_pre_send_refuses_cancelled(fake_redis: _FakeRedis) -> None
         timeout_seconds=30,
         metadata={},
         tenant_id="t1",
-        motet_id="default",
+        project_id="default",
         cancel_scopes=["task-pre"],
         own_cancel_scope=None,
         parent_command_id=None,
@@ -367,7 +554,7 @@ def test_communicator_timeout_cancels_waiter_own_scope(
         timeout_seconds=1,
         metadata={},
         tenant_id="t1",
-        motet_id="default",
+        project_id="default",
         parent_command_id="parent-1",
         cancel_scopes=["task-to", "parent-1"],
         own_cancel_scope=None,
@@ -414,7 +601,7 @@ def test_request_task_cancel_bridges_workflow_runs(fake_redis: _FakeRedis) -> No
         return_value=[
             {
                 "tenant_id": "t1",
-                "motet_id": "default",
+                "project_id": "default",
                 "workflow_run_id": "wfrun-bridge",
             }
         ],
@@ -441,7 +628,6 @@ def test_probe_unknown_on_connection_error(monkeypatch: pytest.MonkeyPatch) -> N
     assert tc.probe_task_cancelled("task-x") == "unknown"
     assert tc.is_task_cancelled("task-x") is True
     assert tc.probe_command_result_done("w1") == "unknown"
-    assert tc.is_command_result_done("w1") is False
     assert tc.probe_task_cancelled("") == "active"
     assert tc.is_task_cancelled("") is False
     assert tc.probe_scopes_cancelled(["a", "b"]) == "unknown"
@@ -503,7 +689,7 @@ def test_persist_missing_wait_outcome_signals_when_envelope_exists() -> None:
             waiter_id="transport-1",
         )
     manager.store_command_wait_outcome.assert_not_called()
-    sig.assert_called_once_with("transport-1")
+    sig.assert_called_once_with("transport-1", "t1")
 
 
 def test_persist_missing_wait_outcome_writes_error_when_missing() -> None:
@@ -525,7 +711,7 @@ def test_persist_missing_wait_outcome_writes_error_when_missing() -> None:
                 "command_id": "g1",
                 "command_type": "core.gather",
                 "tenant_id": "t1",
-                "motet_id": "default",
+                "project_id": "default",
             },
             waiter_id="transport-1",
             state="FAILURE",
@@ -534,7 +720,7 @@ def test_persist_missing_wait_outcome_writes_error_when_missing() -> None:
     assert stored["command_id"] == "g1"
     assert stored["envelope"]["status"] == "error"
     assert WAIT_OUTCOME_MISSING_ERROR in stored["envelope"]["error"]
-    sig.assert_called_once_with("transport-1")
+    sig.assert_called_once_with("transport-1", "t1")
 
 
 def test_communicator_send_task_uses_shared_task_name(
@@ -550,7 +736,7 @@ def test_communicator_send_task_uses_shared_task_name(
         timeout_seconds=30,
         metadata={},
         tenant_id="t1",
-        motet_id="default",
+        project_id="default",
         cancel_scopes=["task-name"],
         own_cancel_scope=None,
         parent_command_id=None,
@@ -571,14 +757,11 @@ def test_communicator_send_task_uses_shared_task_name(
     ), patch(
         "motet.core.distributed.redis_command_data_manager.get_redis_command_data_manager",
         return_value=manager,
-    ), patch(
-        "motet.core.commands.distributed.DistributedCommand.rehydrate_command_result",
-        side_effect=lambda r: r,
     ):
         comm.send_command({"worker_id": "w1"}, cmd)
 
     enqueue.assert_called_once()
-    assert enqueue.call_args.kwargs.get("queue_name") == "worker.w1"
+    assert enqueue.call_args.kwargs.get("queue_name") == "t1:worker.w1"
     manager.retrieve_command_wait_outcome.assert_called_once()
 
 
@@ -670,6 +853,21 @@ def test_is_cancelled_variadic_exists(fake_redis: _FakeRedis) -> None:
     assert tc.probe_scopes_cancelled([]) == "active"
 
 
+def test_first_cancelled_scope_warns_on_a_valkey_error(fake_redis: _FakeRedis, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed lookup names no scope and logs at warning (the cancel decision itself fails closed)."""
+    from structlog.testing import capture_logs
+
+    def _down(*_a: Any, **_k: Any) -> int:
+        raise ConnectionError("valkey down")
+
+    monkeypatch.setattr(fake_redis, "exists", _down)
+    with capture_logs() as logs:
+        assert tc.first_cancelled_scope(["scope-a"]) is None
+    assert tc.is_cancelled(["scope-a"]) is True
+    events = [e for e in logs if e["event"] == "task_control_first_cancelled_scope_failed"]
+    assert events and events[0]["log_level"] == "warning" and events[0]["scopes"] == ["scope-a"]
+
+
 def test_unregister_waiter_deletes_result_done_key(fake_redis: _FakeRedis) -> None:
     tc.signal_command_result("transport-leak")
     assert tc.result_done_key("transport-leak") in fake_redis.kv
@@ -713,8 +911,9 @@ def test_unregister_root_live_task_on_error_keeps_cancelled(
         tenant_id="t1",
         principal_id="u1",
     )
-    _unregister_root_live_task_unless_cancelled(cmd)
-    assert tc.get_live_task("task-err", tenant_id="t1") is None
+    _unregister_root_live_task_unless_cancelled(cmd, status="failed")
+    assert tc.get_live_task("task-err", tenant_id="t1")["status"] == "failed"
+    assert tc.list_live_tasks(tenant_id="t1", principal_id="u1") == []
 
     tc.register_live_task(
         "task-cxl-keep",
@@ -741,7 +940,12 @@ def test_bind_task_key_tenant_prefixes_control_keys(fake_redis: _FakeRedis) -> N
         assert fake_redis.kv.get("acme:task:control:scope-1")
     finally:
         tc.reset_task_key_tenant(token)
-    assert tc.control_key("scope-1") == "task:control:scope-1"
+    unbound = tc.bind_task_key_tenant(None)
+    try:
+        with pytest.raises(ValueError, match="needs a tenant"):
+            tc.control_key("scope-1")
+    finally:
+        tc.reset_task_key_tenant(unbound)
 
 
 def test_persist_command_wait_outcome_stores_then_signals() -> None:
@@ -758,7 +962,7 @@ def test_persist_command_wait_outcome_stores_then_signals() -> None:
     cmd = MagicMock()
     cmd.command_id = "cmd-1"
     cmd.distributed_context = MagicMock(
-        tenant_id="acme", motet_id="default", timeout_seconds=30
+        tenant_id="acme", project_id="default", timeout_seconds=30
     )
     envelope = {
         "status": "completed",
@@ -771,7 +975,7 @@ def test_persist_command_wait_outcome_stores_then_signals() -> None:
         return_value=manager,
     ), patch(
         "motet.core.distributed.task_control.signal_command_result",
-        side_effect=lambda _wid: order.append("signal"),
+        side_effect=lambda _wid, _tenant: order.append("signal"),
     ):
         persist_command_wait_outcome(cmd, envelope, waiter_id="transport-1")
 
@@ -823,7 +1027,7 @@ def test_communicator_raises_on_motet_error_envelope(
         timeout_seconds=30,
         metadata={},
         tenant_id="t1",
-        motet_id="default",
+        project_id="default",
         cancel_scopes=["task-err"],
         own_cancel_scope=None,
         parent_command_id=None,
@@ -954,3 +1158,34 @@ def test_wait_for_command_outcomes_leftovers_gather_with_portal(
     assert len(started) == 2
     assert abs(started[0] - started[1]) < 0.05
     assert elapsed < 0.26
+
+
+def test_a_watch_that_reclaims_ends_the_wait(fake_redis: _FakeRedis) -> None:
+    """The caller pulled its undelivered command back from a worker that left routing."""
+    calls = []
+    waited = tc.wait_for_command_outcome(
+        "task-r", "transport-r", timeout_seconds=5.0,
+        watch=lambda: calls.append(1) or "reclaimed", watch_every_seconds=0.0,
+    )
+    assert waited.outcome == "reclaimed" and calls == [1]
+
+
+def test_a_failing_watch_does_not_end_the_wait(fake_redis: _FakeRedis) -> None:
+    def _boom():
+        raise RuntimeError("roster unreadable")
+
+    tc.signal_command_result("transport-w")
+    waited = tc.wait_for_command_outcome("task-w", "transport-w", timeout_seconds=1.0, watch=_boom, watch_every_seconds=0.0)
+    assert waited.outcome == "completed"
+
+
+def test_a_cancel_without_a_tenant_is_refused_and_nothing_is_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task's keys are its tenant's: there is no platform-wide locator to find a tenant from a task id."""
+    import motet.core.distributed.task_control as tc
+
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_portal_redis_client",
+                        lambda *_a, **_k: pytest.fail("no Valkey read without a tenant"))
+    monkeypatch.setattr(tc, "_resolve_tenant", lambda _tenant: None)  # no tenant in the request or the context
+    with pytest.raises(ValueError, match="needs a tenant"):
+        tc.request_scope_cancel("task-9", reason="user_stop")
+    assert tc.get_live_task("task-9") is None

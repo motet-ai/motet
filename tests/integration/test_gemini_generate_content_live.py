@@ -4,10 +4,13 @@ Motet - Gemini generateContent Integration Test
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-12
+
 Description:
     Live integration test for `GeminiGenerateContentAdapter` (native Gemini API).
 
-    Skips unless `MOTET_GEMINI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` is set.
+    Skips unless `MOTET_GEMINI_API_KEY` is set.
 
 Usage:
     MOTET_GEMINI_API_KEY=... pytest tests/integration/test_gemini_generate_content_live.py -v
@@ -22,11 +25,7 @@ import pytest
 
 
 def _get_gemini_api_key() -> str | None:
-    return (
-        os.getenv("MOTET_GEMINI_API_KEY")
-        or os.getenv("GEMINI_API_KEY")
-        or os.getenv("GOOGLE_API_KEY")
-    )
+    return os.getenv("MOTET_GEMINI_API_KEY")
 
 
 @pytest.mark.integration
@@ -34,7 +33,7 @@ def test_gemini_generate_content_adapter_complete_live() -> None:
     api_key = _get_gemini_api_key()
     if not api_key:
         pytest.skip(
-            "MOTET_GEMINI_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY not set; skipping live Gemini test."
+            "MOTET_GEMINI_API_KEY not set; skipping live Gemini test."
         )
     if importlib.util.find_spec("google.genai") is None:
         pytest.skip("google-genai package is not installed; skipping live Gemini test.")

@@ -1,8 +1,29 @@
 """
-Motet - CLI Logging Configuration
+Motet SDK - CLI Logging Configuration
 
-Shared logging configuration for all CLI modules.
-Must be imported before any other CLI modules to ensure proper setup.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Apache License, Version 2.0.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-08
+
+Description:
+    Shared logging configuration for every ``motet`` module: the root
+    logger is wired to click-log so ``-v`` / ``--quiet`` control it, and
+    structlog renders through it. Import it before any other CLI module so
+    the handlers exist when they log.
+
+Dependencies:
+    - click_log: the root logger's click-aware handler and level options
+    - structlog: structured log rendering for the CLI
+
+Usage:
+    from motet_sdk.cli._logging import logger
+
+Notes:
+    - Tracebacks render as plain text (frames and the exception), never with
+      local variables.
+    - Imported for its side effect by ``motet_sdk.cli``; nothing else configures logging in the CLI.
 """
 
 import logging
@@ -33,7 +54,8 @@ structlog.configure(
         structlog.processors.TimeStamper(fmt="iso"),
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
-        structlog.dev.ConsoleRenderer(),
+        # Plain tracebacks: frames and the exception, never local variables.
+        structlog.dev.ConsoleRenderer(exception_formatter=structlog.dev.plain_traceback),
     ],
     logger_factory=structlog.stdlib.LoggerFactory(),
     cache_logger_on_first_use=False,  # Don't cache so our config takes effect

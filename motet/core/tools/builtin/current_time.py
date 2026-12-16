@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-29
 
 Description:
     Wall-clock / timezone tool for the Motet distributed framework.
@@ -50,11 +50,6 @@ class Params(BaseModel):
         default="UTC",
         description="IANA timezone name (e.g. 'UTC', 'America/New_York'). Defaults to UTC.",
     )
-
-
-def _parse(ln: str, trig: str) -> Dict[str, Any]:
-    tz = ln[len(trig) :].strip()
-    return {"timezone": tz} if tz else {}
 
 
 def _fmt(res: Dict[str, Any]) -> str:
@@ -107,14 +102,14 @@ def register(registry: ToolRegistry) -> None:
         description=(
             "Return the current wall-clock datetime (UTC and optional IANA timezone). "
             "Use when you need an accurate now for absolute ISO timestamps, timezone "
-            "conversion, or date reasoning. For one-shot delayed Motet schedules, prefer "
-            "core.schedule_command with delay_seconds instead of computing scheduled_at."
+            "conversion, or date reasoning. Returns ISO, unix and human-readable forms "
+            "in UTC and the requested timezone. Do not use it to compute a delay for a "
+            "one-shot Motet schedule; pass delay_seconds to core.schedule_command instead."
         ),
         func=run,
         tool_schema=Params,
         triggers=["time:", "current_time:", "now:"],
         priority=2,
-        parse_params=_parse,
         observation_formatter=_fmt,
         category="system",
         default_timeout_seconds=5.0,
@@ -132,6 +127,7 @@ def register(registry: ToolRegistry) -> None:
             "wall clock",
             "current time",
         ],
+        presentation={"activity": "Checking the time"},
     )
 
 

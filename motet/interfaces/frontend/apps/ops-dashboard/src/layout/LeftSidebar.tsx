@@ -5,13 +5,17 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-25
+ * Last Modified: 2026-10-27
  *
  * Description:
- *     Collapsible left sidebar using Ant Design Layout.Sider.
- *     Navigation is grouped into Runtime / Data / Platform / Docs sections.
- *     The Motet product version sits in the chrome row to the left of
- *     the collapse control.
+ *     Collapsible left sidebar using Ant Design Layout.Sider. The menu is
+ *     built from the navigation model (./navModel.ts): one item per entry
+ *     by what an admin does (Home, Activity, Oversight, Privacy, Agents,
+ *     Automations, Tools and skills, Data, Credentials, Cost,
+ *     Organization), then the Platform operator group for the platform
+ *     role. An entry's pages are tabs above the page (./EntryTabs.tsx). An approver or reviewer who is not an admin sees only
+ *     their pages. The Motet product version sits in the chrome row to the
+ *     left of the collapse control.
  *
  * Notes:
  *     Light mode uses a stronger hairline on the sider edge so the nav
@@ -19,33 +23,48 @@
  *     Version comes from GET /api/v1/developer-docs (same product version
  *     as the documentation rail). Hidden when the sider is collapsed;
  *     when expanded it sits in the chrome row left of the collapse button.
+ *     A menu click keeps the shell's scope (the URL's tenant / project);
+ *     an entry stays selected on every tab and detail route under it.
  */
+import { useMemo } from "react";
 import { Button, Layout, Menu, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import {
   MenuUnfoldOutlined,
   MenuFoldOutlined,
-  ClusterOutlined,
-  UnorderedListOutlined,
+  HomeOutlined,
+  HistoryOutlined,
+  SafetyOutlined,
+  SafetyCertificateOutlined,
+  RobotOutlined,
   ClockCircleOutlined,
+  ToolOutlined,
   DatabaseOutlined,
   LockOutlined,
-  ApartmentOutlined,
-  FileOutlined,
-  ApiOutlined,
   DollarOutlined,
-  BookOutlined,
-  CloudUploadOutlined,
-  ContainerOutlined,
-  RobotOutlined,
-  ThunderboltOutlined,
-  ToolOutlined,
+  BankOutlined,
+  DeploymentUnitOutlined,
   GlobalOutlined,
-  AppstoreOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { ADMIN_ROLES, hasAnyRole } from "@motet/ui-common";
 import { useTheme } from "../context/ThemeContext";
+import { NO_READER, entryItemLabel, entryKeyOf, visibleEntry, visibleNav, type ManageReader, type NavIcon } from "./navModel";
+
+const ICONS: Record<NavIcon, React.ReactNode> = {
+  home: <HomeOutlined />,
+  activity: <HistoryOutlined />,
+  oversight: <SafetyOutlined />,
+  privacy: <SafetyCertificateOutlined />,
+  agents: <RobotOutlined />,
+  automations: <ClockCircleOutlined />,
+  tools: <ToolOutlined />,
+  data: <DatabaseOutlined />,
+  credentials: <LockOutlined />,
+  cost: <DollarOutlined />,
+  organization: <BankOutlined />,
+  infrastructure: <DeploymentUnitOutlined />,
+  organizations: <GlobalOutlined />,
+};
 
 async function fetchMotetVersion(): Promise<string> {
   const response = await fetch("/api/v1/developer-docs");
@@ -56,81 +75,13 @@ async function fetchMotetVersion(): Promise<string> {
 
 const { Sider } = Layout;
 
-const menuItems: MenuProps["items"] = [
-  {
-    type: "group",
-    label: "Runtime",
-    children: [
-      { key: "/agents", icon: <RobotOutlined />, label: "Agents" },
-      { key: "/workers", icon: <ClusterOutlined />, label: "Agent Workers" },
-      { key: "/instance-managers", icon: <ApiOutlined />, label: "Instance Managers" },
-      { key: "/mcp-servers", icon: <ApiOutlined />, label: "MCP Servers" },
-      { key: "/workspace-containers", icon: <ContainerOutlined />, label: "Skill Workspaces" },
-      { key: "/tasks", icon: <UnorderedListOutlined />, label: "Tasks" },
-      { key: "/schedules", icon: <ClockCircleOutlined />, label: "Schedules" },
-    ],
-  },
-  {
-    type: "group",
-    label: "Data",
-    children: [
-      { key: "/memory", icon: <DatabaseOutlined />, label: "Memory" },
-      { key: "/vault", icon: <LockOutlined />, label: "Vault" },
-      { key: "/artifacts", icon: <FileOutlined />, label: "Artifacts" },
-    ],
-  },
-  {
-    type: "group",
-    label: "Platform",
-    children: [
-      { key: "/tenants", icon: <GlobalOutlined />, label: "Tenants" },
-      { key: "/bundles", icon: <CloudUploadOutlined />, label: "Bundles" },
-      { key: "/commands", icon: <ThunderboltOutlined />, label: "Commands" },
-      { key: "/tools", icon: <ToolOutlined />, label: "Tools" },
-      { key: "/skills", icon: <BookOutlined />, label: "Skills" },
-      { key: "/surfaces", icon: <AppstoreOutlined />, label: "Surfaces" },
-      { key: "/workflows", icon: <ApartmentOutlined />, label: "Workflows" },
-      { key: "/models", icon: <ApiOutlined />, label: "Models" },
-      { key: "/cost", icon: <DollarOutlined />, label: "Cost" },
-    ],
-  },
-  {
-    type: "group",
-    label: "Docs",
-    children: [
-      { key: "/api-docs", icon: <ApiOutlined />, label: "API" },
-      { key: "/developer-docs", icon: <BookOutlined />, label: "Documentation" },
-    ],
-  },
-];
-
-const ADMIN_ONLY_KEYS = new Set(["/vault", "/tenants"]);
-
-function filterMenuItems(
-  items: MenuProps["items"],
-  isAdmin: boolean,
-): MenuProps["items"] {
-  if (isAdmin || !items) {
-    return items;
-  }
-  return items
-    .map((item) => {
-      if (!item) {
-        return item;
-      }
-      if ("children" in item && Array.isArray(item.children)) {
-        const children = filterMenuItems(item.children, isAdmin);
-        if (!children || children.length === 0) {
-          return null;
-        }
-        return { ...item, children };
-      }
-      if ("key" in item && item.key && ADMIN_ONLY_KEYS.has(String(item.key))) {
-        return null;
-      }
-      return item;
-    })
-    .filter((item): item is NonNullable<typeof item> => item != null);
+function menuItems(reader: ManageReader): MenuProps["items"] {
+  return visibleNav(reader).map((group) => ({
+    type: "group" as const,
+    key: `group:${group.key}`,
+    label: group.label ?? undefined,
+    children: group.entries.map((entry) => ({ key: entry.path, icon: ICONS[entry.icon], label: entryItemLabel(entry) })),
+  }));
 }
 
 interface LeftSidebarProps {
@@ -139,8 +90,7 @@ interface LeftSidebarProps {
   setCollapsed: (collapsed: boolean) => void;
   currentPath: string;
   onNavigate: (path: string) => void;
-  userRoles?: string[];
-  principalId?: string | null;
+  reader?: ManageReader;
 }
 
 export function LeftSidebar({
@@ -149,8 +99,7 @@ export function LeftSidebar({
   setCollapsed,
   currentPath,
   onNavigate,
-  userRoles = [],
-  principalId = null,
+  reader = NO_READER,
 }: LeftSidebarProps) {
   const darkMode = useTheme();
   const { data: version } = useQuery({
@@ -158,12 +107,10 @@ export function LeftSidebar({
     queryFn: fetchMotetVersion,
     staleTime: 5 * 60 * 1000,
   });
-  const selectedKey =
-    currentPath.startsWith("/developer-docs")
-      ? "/developer-docs"
-      : currentPath === "/task-flow"
-        ? "/tasks"
-        : currentPath;
+  const items = useMemo(() => menuItems(reader), [reader]);
+  // An entry's item selects for every tab and detail route under it.
+  const currentEntry = entryKeyOf(currentPath);
+  const selectedKey = currentEntry ? visibleEntry(reader, currentEntry)?.path : undefined;
 
   const collapseButton = (
     <Button
@@ -215,8 +162,8 @@ export function LeftSidebar({
 
       <Menu
         mode="inline"
-        selectedKeys={[selectedKey]}
-        items={filterMenuItems(menuItems, hasAnyRole(userRoles, ADMIN_ROLES, principalId))}
+        selectedKeys={selectedKey ? [selectedKey] : []}
+        items={items}
         onClick={({ key }) => onNavigate(key)}
         inlineCollapsed={collapsed}
         className="app-sider-menu"

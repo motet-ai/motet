@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 from pydantic import BaseModel, Field
 
-from motet_sdk import MotetContext, WorkerCapability, motet
+from motet_sdk import MotetContext, motet
 
 
 class EchoData(BaseModel):
@@ -18,7 +18,6 @@ class EchoData(BaseModel):
 
 @motet.command(
     timeout_seconds=30,
-    required_capabilities=[WorkerCapability.TOOL_EXECUTION],
 )
 def echo(data: EchoData, motet: MotetContext) -> Dict[str, Any]:
     """Echo the message and include task/conversation context from motet."""

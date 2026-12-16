@@ -1,4 +1,8 @@
 format_version: "1"
+type: app
+namespace: "agent-configured"
 name: "agent-configured"
 version: "0.1.0"
 description: "Bundle fixture that defines agent registry entries via agents/agents.yaml."
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

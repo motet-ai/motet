@@ -1,13 +1,23 @@
 # Redis TLS
 
-Local Compose talks to Valkey through the `redis-tls` stunnel proxy
-(`rediss://redis-tls:6380`). The proxy loads `tls/redis.crt` and `tls/redis.key`.
+Local Compose runs one Valkey of its own, `redis`: the platform's (seat
+placement, platform lanes, locators, the blank pool, the map of tenant
+Valkeys). Services reach it through the stunnel proxy `redis-tls`
+(`rediss://redis-tls:6380`, `MOTET_REDIS_URL`), which loads `tls/redis.crt`
+and `tls/redis.key` and looks up the Valkey on each connection, so it follows
+a restarted Valkey container to its new address.
+
+Each tenant's keys live in that tenant's own Valkey, a seat the platform's
+Docker backend starts (`motet-seat-valkey_*`, from `MOTET_VALKEY_IMAGE`, its
+AOF on a named volume) when the tenant is provisioned. The backend names each
+one to the `valkey-gateway` through the `tenant_valkey_handoff` volume; every
+service reaches a tenant's Valkey through the gateway, never directly.
 
 `tls/` is gitignored. A clean clone does not include those files.
 
 ## What creates the certificates
 
-- `motet-cli local up` and `motet-cli local recreate` write `tls/` when it is
+- `motet local up` and `motet local recreate` write `tls/` when it is
   missing. They prefer `docker/redis/generate-tls-certs.sh`, and fall back to
   host `openssl`.
 - The `redis-tls` image entrypoint generates ephemeral certificates inside the
@@ -35,6 +45,6 @@ crash-looping, Sign in with SSO returns `Name or service not known` for
 `redis-tls:6380`. Recreate the stack after `tls/` exists:
 
 ```bash
-motet-cli local down
-motet-cli local up --build
+motet local down
+motet local up --build
 ```

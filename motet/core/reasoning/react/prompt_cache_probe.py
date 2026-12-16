@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-03
 
 Description:
     Diagnostic probe that explains provider prompt-cache misses in the agentic
@@ -44,7 +44,7 @@ Usage:
 
         record_prompt_fingerprint(
             tenant_id=motet.tenant_id,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             conversation_id=getattr(motet, "conversation_id", None),
             tools=sorted_tools,          # the exact list handed to the model
             messages=data.conversation_history,
@@ -73,7 +73,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+from motet.core.utils.env import env_flag
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import structlog
@@ -96,20 +96,17 @@ _MAX_LABEL_CHARS = 80
 
 def probe_enabled() -> bool:
     """Whether the prompt-cache probe is enabled (``MOTET_PROMPT_CACHE_PROBE``)."""
-    return os.getenv("MOTET_PROMPT_CACHE_PROBE", "false").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return env_flag("MOTET_PROMPT_CACHE_PROBE")
 
 
 def _probe_key(
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     conversation_id: str,
 ) -> str:
-    return f"prompt_cache_probe:{tenant_id or 'global'}:{motet_id or 'default'}:{conversation_id}"
+    from motet.core.distributed.tenant_keys import tenant_or_platform_key
+
+    return tenant_or_platform_key(tenant_id, f"prompt_cache_probe:{project_id or 'default'}:{conversation_id}")
 
 
 def _digest(text: str) -> str:
@@ -130,7 +127,7 @@ def _canonical_json(value: Any) -> str:
 
 
 def _tool_payload(schema: Any) -> Any:
-    """Best-effort canonical payload for a canonical or legacy tool schema."""
+    """Best-effort canonical payload for a tool schema (pydantic model or dict)."""
     if hasattr(schema, "model_dump"):
         try:
             return schema.model_dump()
@@ -149,10 +146,10 @@ def _message_payload(message: Any) -> Any:
         "name": getattr(message, "name", None),
         "tool_call_id": getattr(message, "tool_call_id", None),
     }
-    for field in ("tool_calls", "content_parts", "reasoning_content"):
+    for field in ("tool_calls_canonical", "content_parts", "reasoning_content"):
         value = getattr(message, field, None)
         if value:
-            payload[field] = _tool_payload(value) if hasattr(value, "model_dump") else value
+            payload[field] = [_tool_payload(v) for v in value] if isinstance(value, list) else _tool_payload(value)
     return payload
 
 
@@ -216,7 +213,7 @@ def _describe(
 def record_prompt_fingerprint(
     *,
     tenant_id: Optional[str],
-    motet_id: Optional[str],
+    project_id: Optional[str],
     conversation_id: Optional[str],
     tools: Optional[Sequence[Any]],
     messages: Optional[Sequence[Any]],
@@ -253,7 +250,7 @@ def record_prompt_fingerprint(
         chain = _chain(segments)
         total_chars = sum(length for _, length, _ in segments)
 
-        key = _probe_key(tenant_id, motet_id, conversation_id)
+        key = _probe_key(tenant_id, project_id, conversation_id)
         stored = retrieve_structured_data_sync(_SERVICE, key, format_type="json_string") or {}
         stored_chain = stored.get("chain")
         previous_chain: List[str] = (

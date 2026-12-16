@@ -13,10 +13,25 @@ services:
   # NOTE: This file is in tests/ directory, so paths are relative to project root (..)
   
   redis:
-    image: ${MOTET_VALKEY_IMAGE:-valkey/valkey-bundle:9.1.2}
+    image: ${MOTET_VALKEY_IMAGE:-valkey/valkey-bundle:9.1.3}
     ports:
       - "6479:6379"  # External:Internal - Mapped to 6479 to avoid conflict with distributed Valkey
-    command: valkey-server --appendonly yes
+    command: valkey-server --appendonly yes --save ""
+    networks:
+      - motet_test
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # The tenant Valkey every test tenant maps to; ``redis`` above is the
+  # platform's. Processes route each key to its plane (MOTET_TENANT_VALKEY_TEST_INSTANCE).
+  redis-tenant:
+    image: ${MOTET_VALKEY_IMAGE:-valkey/valkey-bundle:9.1.3}
+    ports:
+      - "6489:6379"
+    command: valkey-server --appendonly yes --save ""
     networks:
       - motet_test
     healthcheck:
@@ -26,7 +41,7 @@ services:
       retries: 5
 
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.7-pg16-bookworm
     environment:
       POSTGRES_DB: motet_test
       POSTGRES_USER: motet
@@ -36,7 +51,6 @@ services:
       - "5532:5432"  # External:Internal - Mapped to 5532 to avoid conflict with distributed Postgres
     volumes:
       - postgres_test_data:/var/lib/postgresql/data
-      - ../sql/init.sql:/docker-entrypoint-initdb.d/init.sql
     networks:
       - motet_test
     healthcheck:
@@ -52,13 +66,13 @@ services:
     command:
       - start-dev
       - --import-realm
-      - --features=preview,organization,scripts
+      - --features=organization,scripts
       - --http-enabled=true
       - --hostname-strict=false
     environment:
       KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
-      KC_FEATURES: preview,organization,scripts
+      KC_FEATURES: organization,scripts
       KC_HOSTNAME: localhost
       KC_HEALTH_ENABLED: "true"
       KC_HTTP_MANAGEMENT_HEALTH_ENABLED: "false"
@@ -88,7 +102,7 @@ services:
       context: ..
       dockerfile: docker/keycloak/bootstrap.Dockerfile
       args:
-        KEYCLOAK_VERSION: "26.4.0"
+        KEYCLOAK_VERSION: "26.8.2"
     command: >
       --server http://keycloak:8080
       --realm motet
@@ -122,7 +136,7 @@ services:
         exec python -m motet.core.embedding.server --host 0.0.0.0 --port 8091
       "
     environment:
-      MOTET_EMBEDDING_TEXT_MODEL: "sentence-transformers/all-MiniLM-L12-v2"
+      MOTET_EMBEDDING_MODEL: "google/embeddinggemma-2"
       HF_HOME: "/opt/imf_hf_cache"
       TRANSFORMERS_CACHE: "/opt/imf_hf_cache/transformers"
       SENTENCE_TRANSFORMERS_HOME: "/opt/imf_hf_cache/sentence_transformers"
@@ -141,6 +155,38 @@ services:
       start_period: 120s
     profiles: ["workers"]
 
+  # Valkey gateway in enforce mode: the verification harness
+  # (tests/integration/test_valkey_gateway_inventory.py) reaches Valkey
+  # through it as real seats, with their leases. The runner
+  # itself is the platform and talks to Valkey directly.
+  valkey-gateway:
+    build:
+      context: ..
+      dockerfile: docker/images/test-runner/Dockerfile
+    command: ["python", "-m", "motet.core.valkey_gateway"]
+    working_dir: /app
+    environment:
+      PYTHONPATH: "/app:/app/motet-sdk/src"
+      MOTET_REDIS_URL: "redis://redis:6379/1"
+      MOTET_TENANT_VALKEY_TEST_INSTANCE: "redis://redis-tenant:6379/1"
+      MOTET_VALKEY_GATEWAY_MODE: "enforce"
+      MOTET_VALKEY_GATEWAY_LISTEN: "0.0.0.0:6390"
+      MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
+    volumes:
+      - ..:/app
+    networks:
+      - motet_test
+    depends_on:
+      redis:
+        condition: service_healthy
+      redis-tenant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 6390), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   # Test runner service
   test-runner:
     build:
@@ -153,19 +199,28 @@ services:
         required: false
     environment:
       # Make motet_sdk importable (motet CLI re-exports from motet_sdk; volume mounts project root at /app)
-      PYTHONPATH: "/app:/app/motet-sdk/src"
+      PYTHONPATH: "/app:/app/motet-sdk/src:/app/motet-device/src"
       # Test configuration
       MOTET_TEST_MODE: "true"
+      # The test runner builds worker contexts in-process as a standard worker would.
+      MOTET_IMAGE_TARGET: "worker"
+      MOTET_TEST_COMMAND_MODULES: "tests.fixtures.commands.decorator_echo,tests.fixtures.commands.continuation_echo"
       MOTET_LOG_LEVEL: "INFO"
       MOTET_API_KEY: "test-key"
       
       # Database configuration
-      MOTET_PGVECTOR_DSN: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
       MOTET_POSTGRES_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_VAULT_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_CATALOG_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
       
       # Redis configuration (invoker same DB as readiness so E2E deploy test sees deployer-worker)
       MOTET_REDIS_URL: "redis://redis:6379/1"
+      MOTET_TENANT_VALKEY_TEST_INSTANCE: "redis://redis-tenant:6379/1"
       MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: "redis://redis:6379/1"
+      # The gateway the verification harness connects through as seats.
+      MOTET_VALKEY_GATEWAY_URL: "redis://valkey-gateway:6390/1"
+      # A unit of work whose keys span the planes fails the test that ran it.
+      MOTET_VALKEY_PLANES_STRICT: "1"
       # Wheels are in the test-runner image. Live GLIDE tests opt in themselves;
       # do not flip the whole suite (Taskiq broker stays redis-py).
 
@@ -174,16 +229,10 @@ services:
       # frames and the runner reading them must agree or decryption fails.
       MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
       
-      # Distributed system configuration
-      MOTET_STATE_REGISTRY_ENABLED: "true"
-      
       # OAuth/JWT configuration for Auth tests
       MOTET_JWT_JWKS_URL: "http://keycloak:8080/realms/motet/protocol/openid-connect/certs"
       MOTET_JWT_ISSUER: "http://keycloak:8080/realms/motet"
       MOTET_KEYCLOAK_CLIENT_ID: "motet-ai-stack"
-      MOTET_KEYCLOAK_CLIENT_SECRET: "test-secret"
-      MOTET_KEYCLOAK_REALM: "motet"
-      MOTET_KEYCLOAK_BASE_URL: "http://keycloak:8080"
       
       # Test-specific settings
       MOTET_MODEL_PROVIDER: "mock"
@@ -196,9 +245,12 @@ services:
       # The runner is a pytest driver, not the worker image. Vector behavior is
       # validated by worker-profile services wired to embedding-server.
       MOTET_ENABLE_VECTOR_MEMORY: "false"
+      # The model the embedding server preloads: the evaluations name it in every request and read the
+      # memory floors for it.
+      MOTET_EMBEDDING_MODEL: "google/embeddinggemma-2"
+      MOTET_EMBEDDING_ENDPOINT: "http://embedding-server:8091"
       MOTET_RATE_LIMIT_PER_MINUTE: "0"
       MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS: "false"
-      MOTET_WORKER_EXEC_CWD_ALLOWLIST: "/var/motet/worker-exec"
       
       # External services flag
       EXTERNAL_SERVICES_AVAILABLE: "true"
@@ -214,6 +266,10 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      redis-tenant:
+        condition: service_healthy
+      valkey-gateway:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       keycloak:
@@ -223,20 +279,27 @@ services:
     working_dir: /app
     command: ["python", "-m", "pytest", "tests/", "-v", "--tb=short", "-m", "not distributed"]
 
-  # Worker 1 - Mirrors distributed setup for realistic testing
+  # Worker 1 - test-tenant's worker (every tenant worker serves one tenant)
   # NOTE: Workers are optional - use --profile workers to enable them
   # For basic API tests, workers are not needed (test-runner calls services directly)
-  # The worker.cloud_<worker_id> queue is required: the router dispatches every
-  # command to that per-worker queue, so omitting it silently strands commands.
+  # The integration tests that need a live worker send their commands as
+  # test-tenant (tests/fixtures/catalog_projects.py provisions it); a worker
+  # with no assignment refuses to boot. A tenant worker reads its tenant's
+  # roster from the platform worker's publisher, so start deployer-worker too.
   worker-1:
     build:
       context: ..
       dockerfile: docker/images/worker/Dockerfile
+      target: worker
     environment:
       MOTET_REDIS_URL: "redis://redis:6379/1"
+      MOTET_TENANT_VALKEY_TEST_INSTANCE: "redis://redis-tenant:6379/1"
       MOTET_POSTGRES_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_VAULT_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_CATALOG_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
       MOTET_LOG_LEVEL: "INFO"
       MOTET_WORKER_ID: "test-worker-1"
+      MOTET_WORKER_ASSIGNED_TENANT_ID: "test-tenant"
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
       # Pass through so turn-suspend tests can flip the wait policy. Leave
@@ -247,24 +310,22 @@ services:
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       MOTET_ENABLE_VECTOR_MEMORY: "true"
-      MOTET_STORE_ASSISTANT_VECTOR: "true"
       MOTET_MEMORY_AGENT_SCOPE_MODE: "prefer"
       MOTET_EMBEDDING_TOPOLOGY: "sibling"
+      # The test stack's echo commands (production never registers them).
+      MOTET_TEST_COMMAND_MODULES: "tests.fixtures.commands.decorator_echo,tests.fixtures.commands.continuation_echo"
       MOTET_EMBEDDING_ENDPOINT: "http://embedding-server:8091"
       MOTET_EMBEDDING_REQUEST_TIMEOUT_SECONDS: "10"
       MOTET_EMBEDDING_REQUEST_MAX_ATTEMPTS: "3"
       MOTET_EMBEDDING_RETRY_BACKOFF_SECONDS: "0.25"
       MOTET_EMBEDDING_CIRCUIT_BREAKER_FAILURE_THRESHOLD: "3"
       MOTET_EMBEDDING_CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS: "30"
-      MOTET_STORE_TOOL_OBSERVATIONS: "true"
-      MOTET_TOOL_OBSERVATION_MAX_BYTES: "2048"
       # Must match test-runner: the invoker coordinates dispatch through this DB,
       # so a worker on a different one never receives the runner's commands
       # (the distributed dev stack likewise shares one invoker DB).
       MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: "redis://redis:6379/1"
       # Must match test-runner: shared tenant key derivation (ADR-0056)
       MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
-      MOTET_WORKER_EXEC_CWD_ALLOWLIST: "/var/motet/worker-exec"
       MOTET_WORKER_CONCURRENCY: "200"
     volumes:
       - ..:/app
@@ -272,6 +333,8 @@ services:
       - motet_test
     depends_on:
       redis:
+        condition: service_healthy
+      redis-tenant:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -283,17 +346,22 @@ services:
     command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 200 --log-level INFO"
     profiles: ["workers"]
 
-  # Worker 2 - Mirrors distributed setup for realistic testing
+  # Worker 2 - test-tenant's second worker (fan-outs spread over both)
   # NOTE: Workers are optional - use --profile workers to enable them
   worker-2:
     build:
       context: ..
       dockerfile: docker/images/worker/Dockerfile
+      target: worker
     environment:
       MOTET_REDIS_URL: "redis://redis:6379/1"
+      MOTET_TENANT_VALKEY_TEST_INSTANCE: "redis://redis-tenant:6379/1"
       MOTET_POSTGRES_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_VAULT_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_CATALOG_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
       MOTET_LOG_LEVEL: "INFO"
       MOTET_WORKER_ID: "test-worker-2"
+      MOTET_WORKER_ASSIGNED_TENANT_ID: "test-tenant"
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
       # Pass through so turn-suspend tests can flip the wait policy. Leave
@@ -304,24 +372,22 @@ services:
       MOTET_ENABLE_MEMORY: "true"
       MOTET_MEMORY_BACKEND: "redis"
       MOTET_ENABLE_VECTOR_MEMORY: "true"
-      MOTET_STORE_ASSISTANT_VECTOR: "true"
       MOTET_MEMORY_AGENT_SCOPE_MODE: "prefer"
       MOTET_EMBEDDING_TOPOLOGY: "sibling"
+      # The test stack's echo commands (production never registers them).
+      MOTET_TEST_COMMAND_MODULES: "tests.fixtures.commands.decorator_echo,tests.fixtures.commands.continuation_echo"
       MOTET_EMBEDDING_ENDPOINT: "http://embedding-server:8091"
       MOTET_EMBEDDING_REQUEST_TIMEOUT_SECONDS: "10"
       MOTET_EMBEDDING_REQUEST_MAX_ATTEMPTS: "3"
       MOTET_EMBEDDING_RETRY_BACKOFF_SECONDS: "0.25"
       MOTET_EMBEDDING_CIRCUIT_BREAKER_FAILURE_THRESHOLD: "3"
       MOTET_EMBEDDING_CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS: "30"
-      MOTET_STORE_TOOL_OBSERVATIONS: "true"
-      MOTET_TOOL_OBSERVATION_MAX_BYTES: "2048"
       # Must match test-runner: the invoker coordinates dispatch through this DB,
       # so a worker on a different one never receives the runner's commands
       # (the distributed dev stack likewise shares one invoker DB).
       MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: "redis://redis:6379/1"
       # Must match test-runner: shared tenant key derivation (ADR-0056)
       MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
-      MOTET_WORKER_EXEC_CWD_ALLOWLIST: "/var/motet/worker-exec"
       MOTET_WORKER_CONCURRENCY: "200"
     volumes:
       - ..:/app
@@ -329,6 +395,8 @@ services:
       - motet_test
     depends_on:
       redis:
+        condition: service_healthy
+      redis-tenant:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -339,17 +407,86 @@ services:
     command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 200 --log-level INFO"
     profiles: ["workers"]
 
+  # The staff's organization's worker: ``operator``'s commands (the API
+  # key's chats) run here.
+  operator-worker:
+    build:
+      context: ..
+      dockerfile: docker/images/worker/Dockerfile
+      target: worker
+    environment:
+      MOTET_REDIS_URL: "redis://redis:6379/1"
+      MOTET_TENANT_VALKEY_TEST_INSTANCE: "redis://redis-tenant:6379/1"
+      MOTET_POSTGRES_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_VAULT_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_CATALOG_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_LOG_LEVEL: "INFO"
+      MOTET_WORKER_ID: "test-operator-worker"
+      MOTET_WORKER_ASSIGNED_TENANT_ID: "operator"
+      MOTET_MODEL_PROVIDER: "mock"
+      MOTET_MODEL_NAME: "mock-small"
+      # Pass through so turn-suspend tests can flip the wait policy. Leave
+      # unset here so the default suite stays parked; set 1 for suspend.
+      # Local and EC2 stacks default on.
+      MOTET_TURN_SUSPEND_WAITS: "${MOTET_TURN_SUSPEND_WAITS:-}"
+      MOTET_WORKFLOW_SUSPEND_WAITS: "${MOTET_WORKFLOW_SUSPEND_WAITS:-}"
+      MOTET_ENABLE_MEMORY: "true"
+      MOTET_MEMORY_BACKEND: "redis"
+      MOTET_ENABLE_VECTOR_MEMORY: "true"
+      MOTET_MEMORY_AGENT_SCOPE_MODE: "prefer"
+      MOTET_EMBEDDING_TOPOLOGY: "sibling"
+      # The test stack's echo commands (production never registers them).
+      MOTET_TEST_COMMAND_MODULES: "tests.fixtures.commands.decorator_echo,tests.fixtures.commands.continuation_echo"
+      MOTET_EMBEDDING_ENDPOINT: "http://embedding-server:8091"
+      MOTET_EMBEDDING_REQUEST_TIMEOUT_SECONDS: "10"
+      MOTET_EMBEDDING_REQUEST_MAX_ATTEMPTS: "3"
+      MOTET_EMBEDDING_RETRY_BACKOFF_SECONDS: "0.25"
+      MOTET_EMBEDDING_CIRCUIT_BREAKER_FAILURE_THRESHOLD: "3"
+      MOTET_EMBEDDING_CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS: "30"
+      # Must match test-runner: the invoker coordinates dispatch through this DB,
+      # so a worker on a different one never receives the runner's commands
+      # (the distributed dev stack likewise shares one invoker DB).
+      MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: "redis://redis:6379/1"
+      # Must match test-runner: shared tenant key derivation (ADR-0056)
+      MOTET_VAULT_MASTER_KEY: "test-shared-master-key-change-in-production"
+      MOTET_WORKER_CONCURRENCY: "50"
+    volumes:
+      - ..:/app
+    networks:
+      - motet_test
+    depends_on:
+      redis:
+        condition: service_healthy
+      redis-tenant:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      embedding-server:
+        condition: service_healthy
+    working_dir: /app
+    # Single line: see the note on worker-1
+    command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 50 --log-level INFO"
+    profiles: ["workers"]
+
   # Deployer worker (ADR-0071) — runs deploy/validate/publish/rollback/undeploy commands
   # Must consume command_processing so deploy tasks are received; worker_id set so capabilities include deployment
   deployer-worker:
     build:
       context: ..
-      dockerfile: docker/images/worker_lifecycle/Dockerfile
+      dockerfile: docker/images/worker/Dockerfile
+      target: platform
     environment:
       MOTET_REDIS_URL: "redis://redis:6379/1"
+      MOTET_TENANT_VALKEY_TEST_INSTANCE: "redis://redis-tenant:6379/1"
       MOTET_POSTGRES_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_VAULT_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
+      MOTET_CATALOG_DATABASE_URL: "postgresql://motet:motet_test_password@postgres:5432/motet_test"
       MOTET_LOG_LEVEL: "INFO"
-      MOTET_WORKER_ID: "cloud_lifecycle_management"
+      # A platform member, configured like the EC2 one: the platform
+      # assignment, its own worker id and the lane receiver below.
+      MOTET_WORKER_ID: "platform_a"
+      MOTET_WORKER_ASSIGNED_TENANT_ID: "platform"
+      MOTET_PLATFORM_WAKE_SLOTS: "4"
       MOTET_MODEL_PROVIDER: "mock"
       MOTET_MODEL_NAME: "mock-small"
       # Pass through so turn-suspend tests can flip the wait policy. Leave
@@ -373,12 +510,14 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      redis-tenant:
+        condition: service_healthy
       postgres:
         condition: service_healthy
     working_dir: /app
-    # Single line: see the note on worker-1. The per-worker queue matches
-    # MOTET_WORKER_ID so router-dispatched deploy commands land here.
-    command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 8 --log-level INFO"
+    # Single line: see the note on worker-1. It reads the platform role's
+    # lane streams (worker.platform, worker.platform:wake) with 4 + 4 slots.
+    command: bash -c "exec taskiq worker motet.core.workers.taskiq_app:broker --workers 1 --max-async-tasks 8 --receiver motet.core.workers.platform_lanes:LaneReceiver --log-level INFO"
     profiles: ["workers"]
 
 volumes:

@@ -2,7 +2,7 @@
 Unit tests for ToolFilter and resolve_tools (ADR-0078, ADR-0093).
 
 Tests ToolFilter model, get_discovery_filter_metadata, and resolve_tools
-for mode handling, exclude/required filters, and migration from explicit_tools.
+for mode handling and exclude/required filters.
 """
 
 from __future__ import annotations
@@ -112,9 +112,9 @@ def test_resolve_tools_explicit_empty() -> None:
     assert result == []
 
 
-def test_resolve_tools_explicit_tools_migration() -> None:
-    """explicit_tools is used as fallback for required_tools (migration)."""
-    tf = ToolFilter(mode="explicit", explicit_tools=["core.foo"])
+def test_resolve_tools_explicit_mode_uses_required_tools() -> None:
+    """explicit mode exports exactly required_tools."""
+    tf = ToolFilter(mode="explicit", required_tools=["core.foo"])
     registry = MagicMock()
     registry.list_items.return_value = {"core.foo": MagicMock()}
     exporter = MagicMock()
@@ -124,6 +124,11 @@ def test_resolve_tools_explicit_tools_migration() -> None:
     exporter.export_canonical.assert_called_once()
     call_kw = exporter.export_canonical.call_args[1]
     assert "core.foo" in call_kw["preselected_tools"]
+
+
+def test_tool_filter_has_no_explicit_tools_field() -> None:
+    """explicit_tools is not a ToolFilter field; required_tools names the set."""
+    assert "explicit_tools" not in ToolFilter.model_fields
 
 
 def test_resolve_tools_prefix_mode() -> None:

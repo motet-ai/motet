@@ -5,15 +5,12 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-01-28
+ * Last Modified: 2026-10-11
  *
  * Description:
- *     Re-exports shared utilities from @motet/ui-common and adds chat-specific utilities.
+ *     Chat-specific utilities (JSON tree data for the event inspector, event labels).
  */
 import { Typography } from "antd";
-
-// Re-export shared utilities
-export { randomId, debugLog, parseSseBuffer } from "@motet/ui-common";
 
 const { Text } = Typography;
 

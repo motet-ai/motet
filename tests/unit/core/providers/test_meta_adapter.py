@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-12
 
 Description:
     Unit tests for Meta Model API Responses adapter registration, Muse Spark
@@ -20,6 +20,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from motet.core.commands.builtin.model import _normalize_adapter_credentials
+from motet.core.models.provider_keys import KeySource, ResolvedProviderKey
 from motet.core.models.adapters import adapter_registry
 from motet.core.models.adapters.providers.meta_responses import (
     DEFAULT_META_BASE_URL,
@@ -51,14 +52,14 @@ def test_normalize_meta_credentials_defaults_base_url() -> None:
     assert creds["base_url"] == DEFAULT_META_BASE_URL
 
 
-def test_normalize_credentials_meta_env_base_url(monkeypatch) -> None:
+def test_a_host_variable_never_redirects_the_meta_platform_key(monkeypatch) -> None:
     monkeypatch.setenv("META_API_BASE", "https://example.meta.ai/v1")
     out = _normalize_adapter_credentials(
         provider="meta",
-        credentials={"meta_api_key": "k"},
+        key=ResolvedProviderKey(provider="meta", key_source=KeySource.PLATFORM, api_key="k"),
         spec=None,
     )
-    assert out["base_url"] == "https://example.meta.ai/v1"
+    assert out.get("base_url") != "https://example.meta.ai/v1"
     assert out["api_key"] == "k"
 
 

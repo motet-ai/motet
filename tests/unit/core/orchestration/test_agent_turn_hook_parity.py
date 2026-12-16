@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-    Last Modified: 2026-08-22
+    Last Modified: 2026-11-30
 
 Description:
 Focused unit tests that validate `core.agent_turn` lifecycle parity for
@@ -32,6 +32,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
+import pytest
+
 from motet.core.agents.registry import AgentConfig, ToolFilter, TurnHooks
 from motet.core.commands.command_data_classes import AgentTurnData
 from motet.core.orchestration.turn import agent_turn
@@ -49,7 +51,7 @@ class _FakeMotet:
         self.conversation_id = None
         self.tenant_id = "tenant-1"
         self.principal_id = "principal-1"
-        self.motet_id = "motet-1"
+        self.project_id = "motet-1"
         self.command_id = "cmd-1"
         self.trace_id = "trace-1"
         self.metadata: Dict[str, Any] = {}
@@ -62,9 +64,6 @@ class _FakeMotet:
         self.do_calls: List[Tuple[str, Any]] = []
         self.agent_calls: List[Any] = []
         self.finalize_payload: Optional[Any] = None
-
-    def ensure_stream(self, ttl_seconds: int) -> None:
-        _ = ttl_seconds
 
     def stream_event(self, event_type: str, **payload: Any) -> None:
         self.events.append((event_type, payload))
@@ -96,15 +95,7 @@ class _FakeMotet:
             return (
                 {
                     "prepared_messages": data.messages,
-                    "context_info": {
-                        "artifact_rag_citations": [
-                            {
-                                "citation_id": "A1",
-                                "source_label": "sample.pdf",
-                                "artifact_id": "source-1",
-                            }
-                        ]
-                    },
+                    "context_info": {},
                 },
                 None,
             )
@@ -162,6 +153,10 @@ def _install_agent_stub(
             "completion_tokens": 22,
             "total_tokens": 33,
         },
+        "tool_summaries": [
+            {"tool_name": "core.search_artifacts", "status": "success",
+             "sources": [{"kind": "file", "artifact_id": "a1", "file": "msa.pdf", "page": 81}]},
+        ],
     }
 
     def _run(_motet: Any, data: Any) -> Dict[str, Any]:
@@ -254,12 +249,9 @@ def test_agent_turn_emits_turn_states_in_expected_order(monkeypatch):
     assert event_types[0] == "start"
     assert event_types[-1] == "end"
     end_payload = fake_motet.events[-1][1]
-    assert end_payload["artifact_rag_citations"] == [
-        {
-            "citation_id": "A1",
-            "source_label": "sample.pdf",
-            "artifact_id": "source-1",
-        }
+    assert end_payload["citations"] == [
+        {"citation_id": "S1", "kind": "file", "artifact_id": "a1", "file": "msa.pdf", "page": 81, "label": "msa.pdf, page 81",
+         "tool_name": "core.search_artifacts", "api_path": "/api/v1/artifacts/a1/download", "cited": False}
     ]
     assert end_payload["usage"] == {
         "prompt_tokens": 11,
@@ -342,3 +334,45 @@ def test_agent_turn_extracts_loop_response(monkeypatch):
     )
 
     assert result["final_response"] == "nested final answer"
+
+
+def test_agent_turn_refuses_the_platform_tenant(monkeypatch):
+    """``platform`` holds no people: no agent turn runs under it, whatever path sent it."""
+    fake_motet = _FakeMotet()
+    fake_motet.tenant_id = "platform"
+    monkeypatch.setattr(phases_module, "get_motet_context", lambda: fake_motet)
+    looked_up: list = []
+    monkeypatch.setattr("motet.core.agents.resolve_agent_id", lambda raw: looked_up.append(raw) or "core.default")
+
+    with pytest.raises(RuntimeError, match="platform"):
+        agent_turn.__wrapped__(data=AgentTurnData(agent_id="default", messages=[Message(role="user", content="hi")]))
+    assert looked_up == []
+
+
+@pytest.mark.parametrize("mode, kept", [("explicit", None), ("discovery", {"prefix": ["acme."]})])
+def test_a_turn_sets_its_own_tool_filter_on_its_command(monkeypatch, mode, kept):
+    """A filter a caller or a parent turn left on the metadata never carries over: the agent's own does, or none.
+    (A handoff target with no filter of its own used to inherit its caller's and with it core.spawn_agents.)"""
+    fake_motet = _FakeMotet()
+    agent_config = _make_agent_config()
+    agent_config.tool_filter = ToolFilter(mode=mode, prefix=["acme."] if mode == "discovery" else None)
+    command = SimpleNamespace(distributed_context=SimpleNamespace(
+        metadata={"tool_filter_metadata": {"required_tools": ["core.spawn_agents"]}, "agent_id": "acme.lead"},
+        conversation_id=None, parent_command_id="parent-1",
+    ))
+    fake_motet._command = command
+    fake_motet.stream_key = "stream-1"
+    fake_motet.distributed_context = command.distributed_context
+    monkeypatch.setattr(phases_module, "get_motet_context", lambda: fake_motet)
+    monkeypatch.setattr("motet.core.agents.resolve_agent_id", lambda _raw: "core.default")
+    monkeypatch.setattr("motet.core.agents.get_agent_registry", lambda: SimpleNamespace(get=lambda _qid: agent_config))
+    monkeypatch.setattr("motet.core.agents.resolve_tools", lambda *args, **kwargs: [])
+    _install_agent_stub(monkeypatch, fake_motet)
+
+    agent_turn.__wrapped__(data=AgentTurnData(agent_id="default", messages=[Message(role="user", content="hi")]))
+
+    filter_now = command.distributed_context.metadata.get("tool_filter_metadata")
+    if kept is None:
+        assert filter_now is None
+    else:
+        assert filter_now["prefix"] == kept["prefix"] and "core.spawn_agents" not in filter_now["required_tools"]

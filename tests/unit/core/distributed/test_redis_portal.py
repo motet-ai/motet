@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-03
 
 Description:
     Command-path Redis *_sync helpers, stream/local waits, ``cmd:result``
@@ -120,9 +120,9 @@ def test_outcome_get_uses_sync_client_without_portal(monkeypatch: Any) -> None:
 
     manager = RedisCommandDataManager.__new__(RedisCommandDataManager)
     manager.redis = sync_client
-    data, key = manager._get_bytes_with_fallback("cmd:result:x")
+    data, key = manager._get_bytes("cmd:result:x")
     assert data == b"ok"
-    assert key == "cmd:result:x"
+    assert key == "platform:cmd:result:x"  # a tenantless command is the platform's
     sync_client.get.assert_called_once()
 
 
@@ -141,9 +141,9 @@ def test_outcome_get_awaits_async_client_with_portal(monkeypatch: Any) -> None:
     manager.redis.get.side_effect = AssertionError("sync get must not run on portal")
 
     def _cmd() -> Any:
-        return manager._get_bytes_with_fallback("cmd:result:x")
+        return manager._get_bytes("cmd:result:x")
 
-    assert asyncio.run(run_sync_command_with_portal(_cmd)) == (b"portal", "cmd:result:x")
+    assert asyncio.run(run_sync_command_with_portal(_cmd)) == (b"portal", "platform:cmd:result:x")
 
 
 # --- PortalRedisClient facade ---------------------------------------------
@@ -260,7 +260,7 @@ def test_portal_client_rejects_unsupported_surfaces() -> None:
 
 def test_motet_context_wraps_redis_in_portal_facade() -> None:
     """MotetContext exposes ``motet.redis`` as the portal-aware facade."""
-    from motet.core.commands.motet_context import MotetContext
+    from motet.core.commands.context import MotetContext
 
     sync_client = MagicMock()
     sync_client.get.return_value = "value"

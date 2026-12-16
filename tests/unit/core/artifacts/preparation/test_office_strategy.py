@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for ADR-0110 office-document preparation, covering successful
@@ -49,7 +49,7 @@ def _context() -> ArtifactPrepContext:
         artifact_tags=["review"],
         tenant_id="tenant",
         principal_id="principal",
-        motet_id="motet",
+        project_id="motet",
         conversation_id="conv",
         config={"chunk_size": 256, "chunk_overlap": 0},
     )

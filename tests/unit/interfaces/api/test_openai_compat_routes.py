@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-30
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the OpenAI-compatible facade routes (ADR-0125): model listing
@@ -22,6 +22,7 @@ Description:
 Dependencies:
     - pytest / fastapi.testclient: route exercising
     - motet.interfaces.api.openai_compat: system under test
+    - tests.fixtures.memory_redis.MemoryRedis: conversation ownership store for agent-mode requests
 
 Usage:
     pytest tests/unit/interfaces/api/test_openai_compat_routes.py
@@ -29,6 +30,8 @@ Usage:
 Notes:
     - The router is mounted on a bare app so the test does not depend on the
       facade being enabled in the ambient environment
+    - Agent-mode requests that keep the real ownership pre-flight read it
+      from a MemoryRedis, never a server
 """
 
 import json
@@ -41,12 +44,13 @@ from fastapi.testclient import TestClient
 from motet.core.types import Principal
 from motet.interfaces.api.openai_compat import execution, routes, sessions
 from motet.interfaces.api.shared.auth import get_current_principal
+from tests.fixtures.memory_redis import MemoryRedis
 
 PRINCIPAL = Principal(
     id="service-account:facade",
     roles=["member"],
     tenant_id="test-tenant",
-    motet_id="test-motet",
+    project_id="test-project",
     claims={"type": "service_account", "name": "facade"},
 )
 
@@ -54,7 +58,7 @@ HEADER_PRINCIPAL = Principal(
     id="dev-user",
     roles=["member"],
     tenant_id="test-tenant",
-    motet_id="test-motet",
+    project_id="test-project",
     claims={"type": "header", "source": "dev_mode"},
 )
 
@@ -709,6 +713,12 @@ class TestModeSelection:
 
     def test_bound_mode_applies_without_alias(self, client, stub_run, monkeypatch):
         monkeypatch.setenv("MOTET_OPENAI_COMPAT_DEFAULT_MODE", "agent")
+        # Agent mode runs the conversation-ownership pre-flight against Redis.
+        redis = MemoryRedis()
+        monkeypatch.setattr(
+            "motet.core.distributed.redis_manager.get_sync_redis_client",
+            lambda *_a, **_k: redis,
+        )
         client.post(
             "/v1/chat/completions",
             json={"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
@@ -1176,7 +1186,6 @@ class TestResponsesEndpoint:
         )
         assert response.status_code == 200
         events = sse_events(response.text)
-        names = [e["type"] for e in events]
 
         # The message item is finished before the function call item opens.
         added = [

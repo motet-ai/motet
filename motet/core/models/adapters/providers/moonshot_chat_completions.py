@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-12-02
 
 Description:
     Moonshot/Kimi provider adapter that extends the OpenAI Chat Completions adapter
@@ -55,6 +55,9 @@ Notes:
     - LLMRequest.output_contract is mapped to response_format. A json_schema
       contract requests strict schema enforcement; a schema-less json contract falls back
       to json_object. Schema validation / fallback_policy is handled outside the adapter.
+    - A stream that fails ends with `provider_error_event`: a provider SDK's error
+      becomes a coded `ErrorEvent` (`provider_*` code, status, `retryable`), never the
+      SDK exception's text with its request and response.
 """
 
 from __future__ import annotations
@@ -67,13 +70,11 @@ import structlog
 
 from ....types import (
     CanonicalToolSchema,
-    ErrorEvent,
     LLMRequest,
     LLMResponse,
     LLMStreamEvent,
     LLMUsage,
     MediaPart,
-    Message,
     OutputContract,
     RequestContext,
     StopEvent,
@@ -81,18 +82,17 @@ from ....types import (
     TextDeltaEvent,
     TextPart,
     ThinkingEvent,
-    ToolCallCompleteEvent,
-    ToolCallDeltaEvent,
     ToolCallRequest,
     UsageEvent,
 )
 from ....observability.metrics import observe_model_latency, increment_model_errors
 from ....observability.tracing import get_tracer
-from ....config import Config
+from ....config import get_config
 from ....resilience import get_breaker_configured
 from ....workers.concurrency_primitives import worker_sleep
+from ..provider_errors import provider_error_event
 from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
-from ..base import CapabilityDescriptor
+from ..base import CapabilityDescriptor, require_model_name
 from ..prompt_caching import apply_prompt_cache_key
 from ...registry import get_model_spec
 from ...rendering import get_renderer
@@ -111,6 +111,7 @@ from ..tool_call_codec import (
     tool_call_requests_to_openai_chat,
     tool_calls_from_message,
 )
+from motet.log_safety import content_shape
 
 logger = structlog.get_logger(__name__)
 
@@ -266,9 +267,9 @@ def _map_kimi_k3_reasoning_effort(raw: Any) -> str:
     effort = str(raw or "max").lower().strip()
     if effort in {"low", "high", "max"}:
         return effort
-    if effort in {"medium", "xhigh"}:
-        # Clamp to nearest supported rung at or below the request.
-        return "low" if effort == "medium" else "high"
+    if effort in {"none", "medium", "xhigh"}:
+        # Clamp to nearest supported rung at or below the request (none to the cheapest).
+        return "high" if effort == "xhigh" else "low"
     return "max"
 
 
@@ -401,7 +402,7 @@ def _format_messages_for_moonshot(
                 model_name=model_name,
                 tenant_id=str(request_context.tenant_id),
                 principal_id=str(request_context.principal_id),
-                motet_id=str(request_context.motet_id) if request_context.motet_id is not None else None,
+                project_id=str(request_context.project_id) if request_context.project_id is not None else None,
                 artifact_store=get_artifact_store(),
                 max_images=int(getattr(request_context, "max_images", 8)),
                 max_image_bytes=int(getattr(request_context, "max_image_bytes", 20 * 1024 * 1024)),
@@ -601,9 +602,7 @@ class MoonshotChatCompletionsAdapter:
     def complete(self, request: LLMRequest) -> LLMResponse:
         """Execute non-streaming completion with Moonshot."""
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for Moonshot adapter")
+        model_name = require_model_name(request, adapter="Moonshot")
 
         client = _build_moonshot_client(self.credentials)
         moonshot_tools = _canonical_tools_to_moonshot(request.tools)
@@ -634,7 +633,7 @@ class MoonshotChatCompletionsAdapter:
                 start = time.perf_counter()
                 tracer = get_tracer("imf.model")
                 with tracer.start_as_current_span(f"model:moonshot:{model_name}"):
-                    cfg = Config()
+                    cfg = get_config()
                     br = get_breaker_configured(
                         f"model:moonshot:{model_name}",
                         default_failure_threshold=int(getattr(cfg, "breaker_model_failure_threshold", 5) or 5),
@@ -786,9 +785,7 @@ class MoonshotChatCompletionsAdapter:
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         """Execute streaming completion with Moonshot."""
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
-        if not model_name:
-            raise ValueError("LLMRequest.model_settings.model_name is required for Moonshot adapter")
+        model_name = require_model_name(request, adapter="Moonshot")
 
         client = _build_moonshot_client(self.credentials)
         moonshot_tools = _canonical_tools_to_moonshot(request.tools)
@@ -894,7 +891,7 @@ class MoonshotChatCompletionsAdapter:
                             index=idx,
                             role=msg.get("role"),
                             has_reasoning_content="reasoning_content" in msg,
-                            reasoning_content_value=repr(msg.get("reasoning_content"))[:50],
+                            reasoning_content=content_shape(msg.get('reasoning_content')),
                             reasoning_content_type=type(msg.get("reasoning_content")).__name__,
                             tool_calls_format=repr(msg.get("tool_calls", [])[:1])[:200] if msg.get("tool_calls") else None,
                         )
@@ -982,6 +979,6 @@ class MoonshotChatCompletionsAdapter:
                 increment_model_errors(self.provider, model_name, error_type)
             except Exception:
                 pass  # logging best-effort; must not crash error propagation
-            yield ErrorEvent(error_type=error_type, message=error_msg)
+            yield provider_error_event(exc, self.provider)
             yield StopEvent(reason=StopReason.ERROR)
             return

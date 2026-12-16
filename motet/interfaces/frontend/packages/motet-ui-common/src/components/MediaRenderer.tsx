@@ -2,10 +2,10 @@
  * Motet UI Common - Media Renderer
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-08
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Framework-shared, presentational renderer for canonical media parts
@@ -39,7 +39,7 @@
  */
 import React, { useEffect } from "react";
 import { FileCard } from "@ant-design/x";
-import type { MediaPart } from "../api/chat";
+import type { MediaPart } from "@motet/client";
 
 /** Props for {@link MediaRenderer}. */
 export interface MediaRendererProps {

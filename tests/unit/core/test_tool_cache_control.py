@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-12-06
 
 Description:
     Unit tests for response-level tool freshness: parse/default directives,
@@ -54,6 +54,10 @@ def _data(**overrides: Any) -> AgenticLoopData:
     return AgenticLoopData(**defaults)
 
 
+# The outcome core.tool_execution puts on every result it returns.
+SUCCESS = {"status": "success"}
+
+
 def _motet() -> MagicMock:
     motet = MagicMock()
     motet.stream_key = "task:t1:response"
@@ -94,6 +98,14 @@ def test_ok_accepts_cache_control_string() -> None:
     assert payload["status"] == "success"
 
 
+def test_ok_carries_reply_media_and_staged_images_at_the_top() -> None:
+    staged = [{"artifact_id": "a1", "mime_type": "image/png"}]
+    media = [{"type": "media", "media_type": "file", "mime_type": "text/csv", "artifact_id": "a2"}]
+    out = ok({"x": 1}, media=media, staged_media=staged)
+    assert out["media"] == media and out["staged_media"] == staged and "sidecar_required" not in out
+    assert set(ok({"x": 1}, media=[], staged_media=None)) == {"status", "result"}
+
+
 def test_err_is_never_cacheable() -> None:
     payload = err("failed")
     assert resolve_cache_control("core.http_get", payload).is_cacheable() is False
@@ -127,7 +139,7 @@ def test_web_search_empty_results_are_no_store() -> None:
 
 def test_file_read_defaults_to_no_store() -> None:
     assert resolve_cache_control(
-        "core.file_read",
+        "core.device_file_read",
         {"status": "success", "text": "class Foo:\n    pass\n" * 20},
     ) == NO_STORE
 
@@ -264,10 +276,10 @@ def test_fresh_hit_skips_join_and_appends_notice() -> None:
 
 
 def test_file_read_repeat_still_executes() -> None:
-    call = _call("core.file_read", {"path": "a.py"})
+    call = _call("core.device_file_read", {"path": "a.py"})
     data = _data(executed_signatures=[call["signature"]])
     motet = _motet()
-    motet.join.return_value = [{"result": "class Foo:\n    pass\n"}]
+    motet.join.return_value = [{"result": "class Foo:\n    pass\n", "tool_outcome": SUCCESS}]
     _run_execute(data, [call], motet)
     motet.join.assert_called_once()
 
@@ -281,6 +293,7 @@ def test_successful_snapshot_is_remembered_for_next_round() -> None:
         "results": [{"title": "RDS", "content": "On-demand"}],
         "main_content": "On-demand RDS pricing",
         "cache_control": {"same_turn": True},
+        "tool_outcome": SUCCESS,
     }]
     _run_execute(data, [call], motet)
     assert take_fresh_cache_hit(
@@ -295,7 +308,7 @@ def test_inherit_snapshot_cache_skips_non_snapshot_tools() -> None:
     dest_cache: Dict[str, Any] = {}
     dest_sigs: List[str] = []
     http_sig = "core.http_get:aaaa"
-    file_sig = "core.file_read:bbbb"
+    file_sig = "core.device_file_read:bbbb"
     count = inherit_snapshot_cache(
         dest_cache,
         dest_sigs,
@@ -307,7 +320,7 @@ def test_inherit_snapshot_cache_skips_non_snapshot_tools() -> None:
                 "artifact_id": "child-http-1",
             },
             file_sig: {
-                "tool_name": "core.file_read",
+                "tool_name": "core.device_file_read",
                 "cache_control": {"same_turn": True, "no_store": False},
                 "stored_at": 1.0,
             },
@@ -329,6 +342,7 @@ def test_spawn_meta_is_inherited_so_the_parent_304s_the_same_call() -> None:
     motet = _motet()
     motet.join.return_value = [{
         "status": "success",
+        "tool_outcome": SUCCESS,
         "result": {"results": [{"task": "a", "status": "success", "response": "ok"}]},
         "meta": {
             "snapshot_cache": {
@@ -359,7 +373,7 @@ def test_spawn_meta_is_inherited_so_the_parent_304s_the_same_call() -> None:
     assert data.conversation_history[-1].content == notice
 
 
-def test_remember_unwraps_tool_execution_wrapper_and_contextualized_body() -> None:
+def test_remember_unwraps_tool_execution_wrapper_and_stored_body() -> None:
     cache: Dict[str, Any] = {}
     remember_observation(
         cache,
@@ -369,11 +383,10 @@ def test_remember_unwraps_tool_execution_wrapper_and_contextualized_body() -> No
             "tool_name": "core.http_get_browser",
             "executed": True,
             "artifact_id": "offloaded-browser-1",
-            "result": {
-                "status": "success",
-                "_context_processed": True,
-                "_context_items": 4,
-            },
+            # A page too large to carry: its view keeps the head of its text and no directive of its own.
+            "result": {"status": "success", "text": "Pricing starts at ten dollars a seat. " * 40},
+            "result_view": {"total_chars": 900_000, "head_chars": 1520, "tail_chars": 0,
+                            "artifact_id": "offloaded-browser-1"},
         },
         now=1.0,
     )
@@ -388,7 +401,7 @@ def test_remember_unwraps_tool_execution_wrapper_and_contextualized_body() -> No
     assert hit.artifact_id == "offloaded-browser-1"
 
 
-def test_inherit_reads_contextualized_spawn_meta_alias() -> None:
+def test_inherit_reads_spawn_meta_on_the_inner_result() -> None:
     from motet.core.reasoning.react.loop_execution import _spawn_meta_from_payload
 
     meta = _spawn_meta_from_payload({
@@ -396,7 +409,7 @@ def test_inherit_reads_contextualized_spawn_meta_alias() -> None:
         "executed": True,
         "result": {
             "status": "success",
-            "spawn_agents.meta": {
+            "meta": {
                 "snapshot_cache": {"core.http_get:aa": {}},
                 "snapshot_signatures": ["core.http_get:aa"],
             },

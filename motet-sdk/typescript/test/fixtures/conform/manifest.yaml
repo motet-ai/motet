@@ -1,0 +1,16 @@
+format_version: "1"
+type: tools
+namespace: conform
+name: conform
+version: "0.1.0"
+description: "The TypeScript SDK's conformance bundle: one command that makes many upcalls, a tool, and an event handler."
+load_order:
+  - commands
+  - tools
+permissions:
+  tools: ["conform.*"]
+  models: infer
+  memory: read_write
+  artifacts: own
+  conversations: read
+  events: publish_observe

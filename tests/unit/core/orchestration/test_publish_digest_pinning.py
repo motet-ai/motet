@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-10
 
 ADR-0100 §rule 2 says the runtime ``oci_image_ref`` MUST use ``@sha256:...``
 in production. The catalog UI surfaces a "mutable tag" warning today; this
@@ -24,11 +24,12 @@ from __future__ import annotations
 import pytest
 
 from motet.core.bundles.deploy import (
-    BundleDeployError,
+    unbuilt_requirements_warning,
     _digest_pinning_enforced,
     _enforce_publish_digest_pinning,
     _is_oci_ref_digest_pinned,
 )
+from motet.core.bundles.deploy_models import BundleDeployError
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +56,7 @@ def test_digest_pinned_refs_recognized(ref: str) -> None:
 @pytest.mark.parametrize(
     "ref",
     [
-        "python:3.11-slim",                                 # mutable tag
+        "python:3.14-slim",                                 # mutable tag
         "registry.example.com/foo:v1",                      # tagged, no digest
         "registry.example.com/foo",                         # no tag, no digest
         "registry.example.com/foo@sha256:" + "a" * 63,      # short digest
@@ -72,7 +73,7 @@ def test_non_digest_refs_rejected(ref: str) -> None:
 
 def test_empty_ref_treated_as_pinned() -> None:
     """Empty / unset refs are *not* the enforcement target — a tier-only
-    bundle has nothing to pin and the worker_exec merge path handles
+    bundle has nothing to pin and the exec image merge path handles
     absence according to backend rules. The enforcement helper
     short-circuits on empty too (separate test below)."""
     assert _is_oci_ref_digest_pinned("") is True
@@ -112,7 +113,7 @@ def test_enforcement_off_allows_mutable_ref(monkeypatch: pytest.MonkeyPatch) -> 
     """When the gate is off, mutable refs MUST pass through unchanged —
     this is the dev / early-stage default path."""
     monkeypatch.delenv("MOTET_REQUIRE_DIGEST_PINNED_PUBLISH", raising=False)
-    _enforce_publish_digest_pinning("acme.demo", {"oci_image_ref": "python:3.11-slim"})
+    _enforce_publish_digest_pinning("acme.demo", {"oci_image_ref": "python:3.14-slim"})
 
 
 def test_enforcement_on_allows_digest_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,7 +126,7 @@ def test_enforcement_on_allows_digest_pinned(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_enforcement_on_allows_empty_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tier-only bundles (no concrete oci_image_ref) MUST NOT be rejected
-    by this check — they have nothing to pin and the worker_exec merge
+    by this check — they have nothing to pin and the exec image merge
     layer is the right place to enforce backend-specific rules."""
     monkeypatch.setenv("MOTET_REQUIRE_DIGEST_PINNED_PUBLISH", "true")
     _enforce_publish_digest_pinning("acme.demo", {})
@@ -138,13 +139,13 @@ def test_enforcement_on_rejects_mutable_ref(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(BundleDeployError) as exc:
         _enforce_publish_digest_pinning(
             "acme.demo",
-            {"oci_image_ref": "python:3.11-slim"},
+            {"oci_image_ref": "python:3.14-slim"},
         )
     msg = str(exc.value)
     assert "digest-pinned" in msg, msg
     # The error MUST carry actionable detail so operators can fix it.
     assert exc.value.details.get("bundle_id") == "acme.demo"
-    assert exc.value.details.get("oci_image_ref") == "python:3.11-slim"
+    assert exc.value.details.get("oci_image_ref") == "python:3.14-slim"
     assert exc.value.details.get("rule") == "ADR-0100 §rule 2"
 
 
@@ -159,3 +160,15 @@ def test_enforcement_on_rejects_tagged_ref_without_digest(
             "acme.demo",
             {"oci_image_ref": "registry.example.com/acme/demo:v1"},
         )
+
+
+def test_unbuilt_requirements_are_named_and_built_or_pinned_ones_are_not() -> None:
+    """Nothing installs packages when a skill runs, so a requirements file publish did not build is a warning."""
+    meta = {"requirements_path": "exec/requirements.txt"}
+    assert "exec/requirements.txt" in unbuilt_requirements_warning(meta, None)
+    assert unbuilt_requirements_warning(meta, {"oci_image_ref": "reg/x@sha256:aa"}) == ""
+    assert unbuilt_requirements_warning({**meta, "oci_image_ref": "reg/x@sha256:aa"}, None) == ""
+    assert unbuilt_requirements_warning({}, None) == ""
+    blocks = {"inline_scripts": [{"path": "skills/a/scripts/x.py"}]}
+    assert "'# /// script' dependencies was not built" in unbuilt_requirements_warning(blocks, None)
+    assert "were not built" in unbuilt_requirements_warning({**meta, **blocks}, None)

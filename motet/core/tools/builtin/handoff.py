@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-30
 
 Description:
     Per-agent delegation tool. In the function catalog like
@@ -41,12 +41,13 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from pydantic import BaseModel, Field
 
 from ..protocol import err, ok
 from ..registry import ToolRegistry
+from motet.core.commands.context import get_motet_context_optional
 
 MAX_HANDOFF_DEPTH = 2
 
@@ -60,15 +61,6 @@ class Params(BaseModel):
         ...,
         description="Instruction or question for the target agent. Returned as one observation.",
     )
-
-
-def _get_motet_context_optional() -> Any:
-    try:
-        from motet.core.commands.decorator import get_motet_context
-
-        return get_motet_context()
-    except Exception:
-        return None
 
 
 def _as_path(value: Any) -> List[str]:
@@ -93,7 +85,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     if not message:
         return err("message is required")
 
-    motet = _get_motet_context_optional()
+    motet = get_motet_context_optional()
     if motet is None:
         return err("core.handoff requires a distributed command context")
 
@@ -117,23 +109,11 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         return err(f"handoff depth {depth} exceeds the cap of {MAX_HANDOFF_DEPTH}")
 
     parent_id = str(metadata.get("agent_id") or "").strip()
-    child_context = {
-        key: value
-        for key, value in metadata.items()
-        if key
-        not in {
-            "handoffs",
-            "tool_filter_metadata",
-            "skill_refs",
-            "prefilled_tool_calls",
-            "handback_tools",
-            "handback_tool_names",
-        }
-    }
-    child_context["handoff_depth"] = depth + 1
-    child_context["handoff_path"] = path + ([parent_id] if parent_id else [])
-    if "agent_id" in child_context:
-        del child_context["agent_id"]
+    # The target turn reads the chain from its command's metadata (the caller's roles, surface and settings
+    # carry over); it sets its own handoffs and tool filter from its agent.
+    child_metadata = {key: value for key, value in metadata.items() if key not in {"handoffs", "tool_filter_metadata"}}
+    child_metadata["handoff_depth"] = depth + 1
+    child_metadata["handoff_path"] = path + ([parent_id] if parent_id else [])
 
     from motet.core.commands.command_data_classes import AgentTurnData
     from motet.core.orchestration.turn.agent_turn import agent_turn
@@ -142,11 +122,8 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     try:
         result = motet.do(
             agent_turn,
-            data=AgentTurnData(
-                agent_id=target,
-                messages=[Message(role="user", content=message)],
-                context=child_context,
-            ),
+            data=AgentTurnData(agent_id=target, messages=[Message(role="user", content=message)]),
+            metadata=child_metadata,
         )
     except Exception as exc:
         return err(f"handoff to {target} failed: {exc}")
@@ -200,6 +177,7 @@ def register(registry: ToolRegistry) -> None:
         suggested_max_calls=4,
         cost_class="high",
         keywords=["handoff", "delegate", "teammate", "agent", "transfer"],
+        presentation={"activity": "Handing off to another agent"},
     )
 
 

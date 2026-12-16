@@ -15,9 +15,8 @@ Test Strategy:
 
 import asyncio
 import contextvars
-import sys
 import time
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import patch
 import pytest
 
 from motet.core.workers.concurrency_primitives import (
@@ -28,8 +27,6 @@ from motet.core.workers.concurrency_primitives import (
     WorkerLocal,
     WorkerThread,
     worker_sleep,
-    detect_worker_pool_type,
-    get_current_pool_type,
     get_pool_info,
 )
 
@@ -313,7 +310,7 @@ class TestWorkerLocal:
         """Overlapping commands do not share get_motet_context()."""
         from types import SimpleNamespace
 
-        from motet.core.commands.motet_context import (
+        from motet.core.commands.context import (
             _clear_motet_context,
             _set_motet_context,
             get_motet_context,

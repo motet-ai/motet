@@ -5,15 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-08
 
 Description:
-Unit tests for `motet-cli agents` discovery commands.
+Unit tests for `motet agents` discovery commands.
 
 Dependencies:
 - pytest: Test framework
 - click.testing: CliRunner
-- motet.cli.agents: agents_group
+- motet_sdk.cli.agents: agents_group
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Any, Dict
 import pytest
 from click.testing import CliRunner
 
-from motet.cli.agents import agents_group
+from motet_sdk.cli.agents import agents_group
 
 
 class _Resp:
@@ -70,8 +70,8 @@ def test_agents_list_plain_output(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Source: sales" in result.output
 
 
-def test_agents_list_json_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    """agents list --json-output returns raw JSON payload."""
+def test_agents_list_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agents list --json returns raw JSON payload."""
     payload = {
         "agents": [{"qualified_id": "core.default", "display_name": "Motet Agent"}],
         "total": 1,
@@ -83,7 +83,7 @@ def test_agents_list_json_output(monkeypatch: pytest.MonkeyPatch) -> None:
     runner = CliRunner()
     result = runner.invoke(
         agents_group,
-        ["list", "--json-output", "--api-url", "http://localhost:8000"],
+        ["list", "--json", "--api-url", "http://localhost:8000"],
     )
 
     assert result.exit_code == 0, result.output

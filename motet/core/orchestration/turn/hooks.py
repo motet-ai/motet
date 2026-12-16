@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-12-06
 
 Description:
     Turn-hook helpers for `agent_turn`. Owns pre-reasoning hooks
     (conversation analysis, pending-action context, context_inject, skills
-    catalog/activation, memory_reset, context_prepare), post-reasoning
+    catalog/activation, context_prepare), post-reasoning
     finalize / history-persist helpers, and fail-soft ``after_finalize``
     export hooks. Every slot resolves through the command registry. Forced
     mode and the turn gate live in ``turn/gate.py``.
@@ -21,6 +21,7 @@ Dependencies:
     - motet.core.orchestration.turn.prepare: Message/tool-schema helpers
     - motet.core.orchestration.turn.hook_resolve: registry lookup and payload instantiate
     - motet.core.orchestration.turn.hook_models: declared hook payloads
+    - motet.core.skills.turn_skills: the turn's skill list (built once, stamped in metadata)
     - motet.core.skills.assembly: Progressive skill catalog / activation
     - Phase commands passed in by the caller so patches on turn.phases still
       apply for Motet defaults
@@ -39,6 +40,22 @@ Usage:
 Notes:
     - Mutates ``history`` and ``effective_context`` in place. Returns updated
       ``resolved_tools`` when skill pins append schemas.
+    - Builds the turn's skill list from the agent's selection and the turn's
+      tenant and project, never from request context, and writes its ids to
+      ``motet.metadata["turn_skill_ids"]`` on every turn (empty when none),
+      with ``turn_skill_catalog_listed`` (whether the prompt lists the whole
+      catalog or one line pointing at ``core.tools_search``).
+    - Loads the conversation's active skills (the ids the previous root turn
+      stored, read from ``root_turn_tail``, that are in the list; carried ids
+      outside the list stay active for a later turn) and the skills the user names (``/name``,
+      ``$name``) as protected ``agent_skill`` system messages, and writes their
+      ids to ``motet.metadata["active_skill_ids"]``. Finalize stores them in
+      the turn's ``assistant_metadata`` for the next turn.
+    - Passes the turn's token ratio (``token_ratio``, from the previous
+      turn's calibration on the same model) to ``core.prepare_context``;
+      finalize stores the turn's calibration
+      (``motet.metadata["token_calibration"]``: model, ratio, window) in
+      ``assistant_metadata`` for the next turn.
     - An unregistered hook name warns and skips except finalize, which falls
       back to core.finalize_turn.
     - Mode resolution lives in ``turn/gate.py`` (``resolve_turn_mode``).
@@ -57,7 +74,6 @@ import structlog
 from motet.core.agents.prompt_policy import ensure_protected_system_prefix
 from motet.core.commands.command_data_classes import (
     FinalizeTurnData,
-    MemoryResetData,
     PrepareContextData,
 )
 from motet.core.orchestration.turn.hook_models import (
@@ -77,6 +93,23 @@ from motet.core.orchestration.turn.hook_resolve import (
 from motet.core.orchestration.turn.prepare import (
     ensure_tool_schema,
     to_turn_messages,
+)
+from motet.core.conversations.auth_stop import (
+    auth_stop_transcript_metadata,
+    build_auth_stop_system_message,
+    load_auth_stop,
+)
+from motet.core.conversations.transcript_replay import RootTurnTail
+from motet.core.orchestration.context.prompt_fit import TOKEN_CALIBRATION_KEY, stored_calibration
+from motet.core.skills.turn_skills import (
+    ACTIVATE_SKILL_TOOL,
+    ACTIVE_SKILL_IDS_KEY,
+    TURN_SKILL_CATALOG_LISTED_KEY,
+    TURN_SKILL_IDS_KEY,
+    SKILL_WORKSPACE_TOOLS,
+    active_skills_transcript_metadata,
+    build_turn_skills,
+    stamped_active_skill_ids,
 )
 from motet.core.types import Message
 
@@ -102,7 +135,7 @@ class PreReasoningHooksResult:
     turn_skill_ref_payload: List[Dict[str, Any]] = field(default_factory=list)
     skill_catalog_ref_objs: List[Any] = field(default_factory=list)
     skill_catalog_messages: List[Message] = field(default_factory=list)
-    explicit_skill_messages: List[Message] = field(default_factory=list)
+    active_skill_messages: List[Message] = field(default_factory=list)
     # May be a new list when skill pins append schemas (same as prior rebinding).
     resolved_tools: Optional[List[Any]] = None
 
@@ -140,9 +173,9 @@ def resolve_analysis_routing(
         )
 
     if config is None:
-        from motet.core.config import Config
+        from motet.core.config import get_config
 
-        config = Config()
+        config = get_config()
     cfg_model = _blank_to_none(getattr(config, "analysis_model", None))
     if cfg_model:
         cfg_provider = _blank_to_none(getattr(config, "analysis_provider", None))
@@ -207,10 +240,14 @@ def _apply_context_inject_result(
             )
             insert_at += 1
 
-    hook_context = hook_result.get("context_patch") or hook_result.get("context")
+    hook_context = hook_result.get("context_patch")
     if isinstance(hook_context, dict):
+        from motet.core.orchestration.turn.turn_context import TURN_STAMP_KEYS
+
+        # A hook adds facts for later hooks, never one of Motet's stamps (a surface the turn dropped, say).
         for key, value in hook_context.items():
-            effective_context.setdefault(key, value)
+            if key not in TURN_STAMP_KEYS:
+                effective_context.setdefault(key, value)
 
 
 def run_pre_reasoning_hooks(
@@ -219,6 +256,7 @@ def run_pre_reasoning_hooks(
     turn_hooks: Any,
     history: List[Message],
     pending: Any,
+    root_turn_tail: RootTurnTail,
     effective_context: Dict[str, Any],
     agent_config: Any,
     input_text: Optional[str],
@@ -227,18 +265,20 @@ def run_pre_reasoning_hooks(
     protected_system_prefix: Sequence[Message],
     conversation_analysis: Any,
     ConversationAnalysisData: Any,
-    memory_reset: Any,
     prepare_context: Any,
     extract_analysis_metadata: Any,
     build_pending_action_system_message: Any,
     model_provider: Optional[str] = None,
     model_name: Optional[str] = None,
+    history_tokens: Optional[int] = None,
+    token_ratio: Optional[float] = None,
 ) -> PreReasoningHooksResult:
     """
     Run pre-reasoning turn hooks and related context injection.
 
     Order: conversation_analysis → pending-action system message →
-    context_inject → skills → memory_reset → context_prepare → skill
+    authorization-stop system message (the previous turn stopped for a card) →
+    context_inject → skills → context_prepare → skill
     system-message insert.
 
     Mutates ``history`` and ``effective_context`` in place. Returns an updated
@@ -250,8 +290,8 @@ def run_pre_reasoning_hooks(
     turn_skill_ref_payload: List[Dict[str, Any]] = []
     skill_catalog_messages: List[Message] = []
     skill_catalog_ref_objs: List[Any] = []
-    explicit_skill_messages: List[Message] = []
-    explicit_skill_ref_objs: List[Any] = []
+    active_skill_messages: List[Message] = []
+    active_skill_ref_objs: List[Any] = []
 
     # Hook: conversation_analysis
     conv_hook = getattr(turn_hooks, "conversation_analysis", None) if turn_hooks else None
@@ -343,6 +383,21 @@ def run_pre_reasoning_hooks(
             ),
         )
 
+    # The previous turn stopped for authorization (Connect, Allow or Reconnect), which the
+    # person answers outside the conversation: tell the loop to call the tool again.
+    auth_stop = load_auth_stop(root_turn_tail)
+    if auth_stop is not None:
+        history.insert(
+            _leading_system_insert_at(history),
+            Message(
+                role="system",
+                content=build_auth_stop_system_message(auth_stop),
+                # cache_volatile: per-turn content, kept out of the cached stable system prefix.
+                metadata={"source": "auth_stop", "cache_volatile": True},
+            ),
+        )
+        logger.info("agent_turn_after_auth_stop", service_id=auth_stop.get("service_id"), state=auth_stop.get("state"))
+
     # Hook: context_inject (additive; declared TurnContextHookData)
     context_hooks = getattr(turn_hooks, "context_inject", None) if turn_hooks else None
     if context_hooks:
@@ -383,81 +438,49 @@ def run_pre_reasoning_hooks(
                     error=str(e),
                 )
 
-    # ADR-0073 progressive disclosure: disclose catalog, activate full bodies only on explicit user request.
-    skill_allowlist = getattr(agent_config, "skill_ids", None) or []
-    skill_mode = str(getattr(agent_config, "skill_mode", "allowlist") or "allowlist").strip().lower()
-    skill_discovery = skill_mode == "discovery"
-    skill_max_per_turn = int(getattr(agent_config, "skill_max_per_turn", 3) or 3)
-    if skill_allowlist or skill_discovery:
-        from pathlib import Path
-
+    # ADR-0073 progressive disclosure: disclose the catalog; load full bodies
+    # for the conversation's active skills and the ones the user names.
+    # The turn's skill list is built once; its ids ride the command metadata so
+    # the skill tools (tool_execution children) hold calls to the same list.
+    # Stamped on every turn, empty included, so a child never keeps a parent's.
+    turn_skills = build_turn_skills(
+        getattr(agent_config, "skill_ids", None) or [],
+        discovery_mode=str(getattr(agent_config, "skill_mode", "allowlist") or "").strip().lower() == "discovery",
+        tenant_id=motet.tenant_id,
+        project_id=motet.project_id,
+    )
+    motet.metadata[TURN_SKILL_IDS_KEY] = list(turn_skills.ids)
+    motet.metadata[TURN_SKILL_CATALOG_LISTED_KEY] = turn_skills.catalog_listed
+    # Carried skills this turn's list lacks (another agent's turn, a worker
+    # still loading the bundle) stay active for a later turn; listed ones are
+    # active only once loaded below.
+    carried_ids = stamped_active_skill_ids(root_turn_tail.assistant_metadata)
+    unlisted_carried = [sid for sid in carried_ids if sid not in set(turn_skills.ids)]
+    motet.metadata[ACTIVE_SKILL_IDS_KEY] = unlisted_carried
+    if turn_skills.skills:
         from motet.core.skills.assembly import (
-            activate_explicit_skills_for_turn,
+            active_skills_for_turn,
             build_skill_catalog_for_turn,
         )
-        from motet.core.skills.filesystem import refresh_filesystem_skills
 
-        project_root_hint = (
-            effective_context.get("project_root")
-            or effective_context.get("workspace_path")
-            or effective_context.get("cwd")
-        )
-        try:
-            refresh_filesystem_skills(
-                project_root=Path(project_root_hint).expanduser() if isinstance(project_root_hint, str) and project_root_hint else None
-            )
-        except Exception as e:
-            logger.warning("agent_turn_filesystem_skill_refresh_failed", error=str(e))
-
-        skill_catalog_messages, skill_catalog_ref_objs, _skill_candidates = build_skill_catalog_for_turn(
-            skill_allowlist,
-            discovery_mode=skill_discovery,
-            bundle_version_by_id=None,
-        )
-        explicit_skill_messages, explicit_skill_ref_objs = activate_explicit_skills_for_turn(
+        skill_catalog_messages, skill_catalog_ref_objs = build_skill_catalog_for_turn(turn_skills)
+        active_skill_messages, active_skill_ref_objs = active_skills_for_turn(
             input_text or "",
-            skill_allowlist,
-            discovery_mode=skill_discovery,
-            max_skills=skill_max_per_turn,
-            bundle_version_by_id=None,
+            turn_skills,
+            carried_ids=carried_ids,
+            max_skills=int(getattr(agent_config, "skill_max_per_turn", 3) or 3),
         )
+        motet.metadata[ACTIVE_SKILL_IDS_KEY] = unlisted_carried + [ref.skill_id for ref in active_skill_ref_objs]
         if skill_catalog_messages:
             resolved_tools = ensure_tool_schema(
-                resolved_tools, "core.activate_skill", schema_exporter
+                resolved_tools, ACTIVATE_SKILL_TOOL, schema_exporter
             )
-        if explicit_skill_messages:
-            resolved_tools = ensure_tool_schema(
-                resolved_tools, "core.workspace_shell_exec", schema_exporter
-            )
+        if active_skill_messages:
+            for tool_name in SKILL_WORKSPACE_TOOLS:
+                resolved_tools = ensure_tool_schema(resolved_tools, tool_name, schema_exporter)
         turn_skill_ref_payload = [
-            r.model_dump(mode="json", exclude_none=True) for r in explicit_skill_ref_objs
+            r.model_dump(mode="json", exclude_none=True) for r in active_skill_ref_objs
         ]
-
-    # Hook: memory_reset
-    reset_hook = getattr(turn_hooks, "memory_reset", None) if turn_hooks else None
-    reset_impl = _slot_implementation(
-        reset_hook, slot="memory_reset", injected=memory_reset
-    )
-    if reset_impl is not None:
-        reset_payload = MemoryResetData(
-            reset_working_memory=True,
-            reset_conversation_memory=False,
-        )
-        try:
-            reset_data = (
-                reset_payload
-                if reset_hook in MOTE_DEFAULT_HOOK_COMMANDS
-                else instantiate_hook_data(str(reset_hook), reset_payload)
-            )
-        except HookPayloadError as exc:
-            logger.error(
-                "agent_turn_memory_reset_payload_mismatch",
-                hook=reset_hook,
-                error=str(exc),
-            )
-            reset_data = None
-        if reset_data is not None:
-            motet.dispatch([(reset_impl, reset_data)])
 
     # Hook: context_prepare
     prep_hook = getattr(turn_hooks, "context_prepare", None) if turn_hooks else None
@@ -467,6 +490,8 @@ def run_pre_reasoning_hooks(
     if prep_impl is not None:
         prepare_payload = PrepareContextData(
             messages=history,
+            max_context_tokens=history_tokens,
+            token_ratio=token_ratio,
             context=effective_context,
             analysis_metadata=analysis if analysis is not None else analysis_metadata or None,
         )
@@ -497,7 +522,7 @@ def run_pre_reasoning_hooks(
             elif prepared_error:
                 logger.warning("agent_turn_context_prepare_failed", error=prepared_error)
 
-    skill_context_messages = skill_catalog_messages + explicit_skill_messages
+    skill_context_messages = skill_catalog_messages + active_skill_messages
     if skill_context_messages:
         insert_at = _leading_system_insert_at(history)
         for sm in skill_context_messages:
@@ -510,7 +535,7 @@ def run_pre_reasoning_hooks(
         turn_skill_ref_payload=turn_skill_ref_payload,
         skill_catalog_ref_objs=skill_catalog_ref_objs,
         skill_catalog_messages=skill_catalog_messages,
-        explicit_skill_messages=explicit_skill_messages,
+        active_skill_messages=active_skill_messages,
         resolved_tools=resolved_tools,
     )
 
@@ -528,9 +553,12 @@ def persist_history_only(
     reserve_sequence: int,
     pending_action_carry: Any,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[int] = None,
+    model_calls: Optional[List[Any]] = None,
     tool_summaries: Optional[List[Any]] = None,
     media: Optional[List[Any]] = None,
     cost_usd: Optional[float] = None,
+    history_sent: Optional[Dict[str, Any]] = None,
     spawn_children: Optional[List[Any]] = None,
 ) -> None:
     """Store the exchange for an outcome that will never reach finalize.
@@ -552,10 +580,17 @@ def persist_history_only(
         root_agent_id=finalize_root_agent_id,
         transcript_sequence=reserve_sequence,
         pending_action_carry=pending_action_carry,
+        # An outcome stored this way may be an authorization stop: its marker goes with the exchange.
+        assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
+                            **auth_stop_transcript_metadata(motet.metadata),
+                            **stored_calibration(motet.metadata.get(TOKEN_CALIBRATION_KEY))},
         thinking_text=thinking_text,
+        thinking_ms=thinking_ms,
+        model_calls=model_calls,
         tool_summaries=tool_summaries,
         media=media,
         cost_usd=cost_usd,
+        history_sent=history_sent,
         spawn_children=spawn_children,
     )
     try:
@@ -594,9 +629,12 @@ def run_finalize_hook(
     reserve_sequence: int,
     pending_action_carry: Any,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[int] = None,
+    model_calls: Optional[List[Any]] = None,
     tool_summaries: Optional[List[Any]] = None,
     media: Optional[List[Any]] = None,
     cost_usd: Optional[float] = None,
+    history_sent: Optional[Dict[str, Any]] = None,
     spawn_children: Optional[List[Any]] = None,
 ) -> None:
     """COMPLETING-phase finalize hook (store conversation + update memory)."""
@@ -614,10 +652,15 @@ def run_finalize_hook(
         root_agent_id=finalize_root_agent_id,
         transcript_sequence=reserve_sequence,
         pending_action_carry=pending_action_carry,
+        assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
+                            **stored_calibration(motet.metadata.get(TOKEN_CALIBRATION_KEY))},
         thinking_text=thinking_text,
+        thinking_ms=thinking_ms,
+        model_calls=model_calls,
         tool_summaries=tool_summaries,
         media=media,
         cost_usd=cost_usd,
+        history_sent=history_sent,
         spawn_children=spawn_children,
     )
     try:

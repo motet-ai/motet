@@ -1,0 +1,11 @@
+{
+  "name": "@motet/sdk-spike",
+  "version": "0.0.0-spike",
+  "private": true,
+  "description": "Phase 0 spike: a hand-written TypeScript bundle process for the bundle-process interface v1.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "engines": { "node": ">=23.6" },
+  "dependencies": { "zod": "^4.1.0" }
+}

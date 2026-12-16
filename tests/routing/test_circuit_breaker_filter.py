@@ -5,8 +5,6 @@ Tests the circuit breaker integration into routing decisions as described in ADR
 """
 
 import pytest
-from unittest.mock import Mock
-from typing import Dict, Any, List
 
 from motet.core.workers.routing.filters.circuit_breaker import CircuitBreakerFilter
 from motet.core.resilience.breaker import CircuitState
@@ -20,19 +18,19 @@ def sample_workers():
             'worker_id': 'worker-1',
             'state': 'READY',
             'current_load': 0.2,
-            'capabilities': ['model_inference']
+            'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime']
         },
         {
             'worker_id': 'worker-2', 
             'state': 'READY',
             'current_load': 0.6,
-            'capabilities': ['model_inference']
+            'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime']
         },
         {
             'worker_id': 'worker-3',
             'state': 'READY', 
             'current_load': 0.1,
-            'capabilities': ['text_processing']
+            'serves': ['core', 'mcp'], 'implements': ['core', 'mcp', 'runtime']
         }
     ]
 

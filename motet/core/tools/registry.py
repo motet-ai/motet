@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-12-06
 
 Description:
     Comprehensive tool registry system for the Motet distributed framework.
@@ -15,22 +15,27 @@ Description:
 
 Dependencies:
     - pydantic: Data validation and model definitions
+    - motet_sdk.motet_namespace: checked_tool_params, the one check of a call's parameters against a tool's schema model
+    - motet.core.bundles.bundle_names: serving_bundle, the installed bundle that serves a tool
     - structlog: Structured logging and observability
     - typing: Type hints and annotations
     - Observability and metrics system
     - Resilience patterns and circuit breakers
 
 Usage:
-    from motet.core.tools.registry import ToolRegistry, register_tool
+    from motet.core.tools.registry import ToolRegistry
 
-    # Register tool
-    @register_tool("my_tool", "Description of my tool")
     def my_tool(params: Dict[str, Any]) -> Dict[str, Any]:
         return {"result": "success"}
 
-    # Get registry
     registry = ToolRegistry()
-    tools = registry.get_tools()
+    registry.register(name="my_tool", description="Description of my tool", func=my_tool)
+    names = registry.get_all_tool_names()
+
+    # Register a batch (one lock, one log line)
+    registry.register_many([
+        {"name": "mcp.weather.forecast", "description": "Forecast", "func": forecast},
+    ])
 
 Notes:
     - Provides centralized tool registration and discovery
@@ -44,6 +49,17 @@ Notes:
       ``get_tool_execution_context()`` (MotetContext), not MotetStack attrs
     - ``set_runtime_stack(None)`` is cosmetic; the getter falls through to
       the process MotetStack
+    - A bundle's tool runs marked with its bundle
+      (``bundle_names.serving_bundle`` its registered name, from the installed catalog), which is
+      whose ``motet.state`` it reads; it runs through ``run_blocking_io``. Core, MCP and the other reserved namespaces are
+      not a bundle's and run inline.
+    - ``asks_person=True`` at registration makes every call of the tool ask
+      the person first (``oversight.call_gate.asks_person``); a predicate
+      over the call's arguments makes the calls it names ask
+      (``RegisteredTool.asks_person_for``)
+    - ``register_many`` and ``unregister_by_prefix`` log one line per batch,
+      not per tool: a seat's console drains at serial speed and blocks the
+      process when it falls behind
 """
 
 from __future__ import annotations
@@ -52,17 +68,20 @@ import asyncio
 import inspect
 import json
 import time
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from typing import Any, Callable, Coroutine, Dict, Optional, List, Set, Tuple, Union, cast, get_args
 
 import structlog
+from motet_sdk.motet_namespace import ToolInputError, checked_tool_params
+from motet.core.bundles.bundle_names import serving_bundle
+from motet_sdk.bundle_types import namespace_of
 
-from ..config import Config
+from ..config import Config, get_config
 from ..observability.metrics import observe_tool_latency, increment_tool_errors, increment_tool_requests
 from ..observability.tracing import get_tracer
 from ..registry import RegistryScope, ScopeFilter, RegistryEntry, ScopedRegistry, scope_from_qualified_name
 from ..resilience import get_breaker
-from ..workers.concurrency_primitives import worker_sleep, WorkerLocal, WorkerLock
+from ..workers.concurrency_primitives import worker_sleep, WorkerLocal
 
 
 ToolFunc = Callable[[Dict[str, Any]], Dict[str, Any]]  # ADR-0033: Synchronous tools
@@ -119,7 +138,7 @@ def get_tool_execution_context() -> Dict[str, Any]:
     MotetStack — concurrent tool_execution commands share that object.
     """
     try:
-        from motet.core.commands.motet_context import get_motet_context
+        from motet.core.commands.context import get_motet_context
 
         motet = get_motet_context()
     except RuntimeError:
@@ -174,13 +193,8 @@ def _coerce_boolean_null_params(
 
 
 def _should_offload_bundle_tool(reg: "RegisteredTool") -> bool:
-    """True when a bundle-origin tool should run via run_blocking_io."""
-    name = getattr(reg, "name", "") or ""
-    if bool(getattr(reg, "on_loop", False)):
-        return False
-    if name.startswith("core.") or name.startswith("mcp."):
-        return False
-    return "." in name
+    """True when a bundle's tool (an installed bundle serves its name) should run via run_blocking_io."""
+    return bool(serving_bundle(getattr(reg, "name", "") or ""))
 
 
 class RegisteredTool(BaseModel):
@@ -196,14 +210,12 @@ class RegisteredTool(BaseModel):
     triggers: List[str] = Field(default_factory=list)
     priority: int = 10
     estimate_tokens: Optional[Callable[[Dict[str, Any]], int]] = None
-    parse_params: Optional[Callable[[str, str], Dict[str, Any]]] = None
     observation_formatter: Optional[Callable[[Dict[str, Any]], str]] = None
     breaker_failure_threshold: Optional[int] = None
     breaker_reset_timeout_seconds: Optional[float] = None
     max_retries: int = 0
     retry_backoff_seconds: float = 0.5
     category: str = "general"
-    contextualize_observation: Optional[bool] = None
     # Optional planner hints
     default_timeout_seconds: Optional[float] = None
     suggested_max_calls: Optional[int] = None
@@ -219,30 +231,40 @@ class RegisteredTool(BaseModel):
     #   "user_facing": true,
     #   "requires_llm": false,
     #   "content_kind": "list",
-    #   "observation_clip": "head",  # or "tail" (default)
+    #   "observation_clip": "tail",  # or "head" (default)
+    #   "observation_max_chars": 120000,  # own live-observation ceiling (default: clip-side budget)
     #   "observation_media": "image",  # attach artifact-backed vision sidecar
     #   "drop_arguments": ["filename"],  # hide and strip last-mile
+    #   "activity": "Searching your files",  # the call's row in a client's activity rail
     # }
     presentation: Optional[Dict[str, Any]] = None
     
+    @property
+    def json_schema(self) -> Dict[str, Any]:
+        """The tool's parameters as JSON Schema; empty when it declares none."""
+        from motet.core.commands.context.descriptors import tool_json_schema
+
+        return tool_json_schema(self)
+
     # Data capabilities for trace-based reasoning
     data_types: List[str] = Field(default_factory=list)  # Types of data this tool can provide
     keywords: List[str] = Field(default_factory=list)    # Keywords that indicate this tool should be used
 
-    # Routing hints (worker capabilities)
-    # These are declared by the registry at registration time (built-ins and MCP tools).
-    # Stored as strings to avoid import cycles into orchestration command modules.
-    required_capabilities: List[str] = Field(default_factory=list)
 
     # ADR-0110 artifact preparation manifest. Tools with a prep manifest are
     # hidden from ordinary agent tool export by default while remaining
     # available to the preparation selector/planner surface.
     prep_manifest: Optional[Any] = None
     expose_to_agents: bool = True
-    on_loop: bool = False
-    
-    # Context management
-    context_requirement: Optional[Any] = None  # ContextRequirement for this tool
+
+    # A call asks the person first: the approval gate (``oversight.call_gate``) waits for their yes, and a call
+    # nothing can wait for them on is refused where it runs, unless the organization's tool policy allows the tool
+    # by name. True asks on every call; a predicate over the call's arguments asks on the calls it names.
+    asks_person: Union[bool, Callable[[Dict[str, Any]], bool]] = False
+
+    def asks_person_for(self, params: Dict[str, Any]) -> bool:
+        """Whether a call with ``params`` asks the person first (``asks_person``)."""
+        return bool(self.asks_person(params) if callable(self.asks_person) else self.asks_person)
 
 
 
@@ -254,37 +276,6 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         self._log = structlog.get_logger()
         self._cfg: Optional[Config] = None
         self._role_policies: Optional[Dict[str, Set[str]]] = None  # Cached role policies
-        self._trigger_index: Dict[str, tuple[str, str]] = {}  # trigger -> (tool_name, trigger) for O(1) lookup
-        self._triggers_sorted: List[str] = []  # Triggers sorted by length (longest first) for efficient prefix matching
-        self._index_lock = WorkerLock()  # ADR-0069: thread-safe trigger index mutations
-
-    def _default_required_capabilities(self, *, tool_name: str, category: str) -> List[str]:
-        """
-        Determine default routing capabilities for a tool based on its declared category.
-
-        This is evaluated once at registration time so capability inference does not depend on
-        naming conventions (item 4) and works for both built-in and MCP-registered tools.
-        """
-        cat = (category or "general").lower().strip()
-        # Always require tool execution for any tool call
-        caps = ["TOOL_EXECUTION"]
-
-        if cat in {"http", "search"}:
-            caps.append("HTTP_OPERATIONS")
-        elif cat in {"memory"}:
-            caps.append("MEMORY_OPERATIONS")
-        elif cat in {"filesystem", "file"}:
-            caps.append("FILE_OPERATIONS")
-        elif cat in {"browser"}:
-            caps.append("BROWSER_OPERATIONS")
-
-        # MCP tools are handled by TOOL_EXECUTION by default; service-specific routing can be
-        # added later by setting required_capabilities explicitly at registration.
-        return caps
-
-    # ADR-0061 hard cutover:
-    # Tool observation persistence is removed in favor of ToolInvocation + ToolArtifact.
-    # The registry no longer writes MemoryItem(type="tool_observation").
 
     def set_config(self, cfg: Config) -> None:
         self._cfg = cfg
@@ -322,85 +313,138 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         description: Optional[str] = None,
         func: Optional[ToolFunc] = None,
         tool_schema: Optional[type[BaseModel]] = None,
-        # Backwards-compatible alias used by older call sites/tests.
-        schema: Optional[type[BaseModel]] = None,
         triggers: Optional[List[str]] = None,
         priority: int = 10,
         estimate_tokens: Optional[Callable[[Dict[str, Any]], int]] = None,
-        parse_params: Optional[Callable[[str, str], Dict[str, Any]]] = None,
         observation_formatter: Optional[Callable[[Dict[str, Any]], str]] = None,
         breaker_failure_threshold: Optional[int] = None,
         breaker_reset_timeout_seconds: Optional[float] = None,
         max_retries: int = 0,
         retry_backoff_seconds: float = 0.5,
         category: str = "general",
-        contextualize_observation: Optional[bool] = None,
         default_timeout_seconds: Optional[float] = None,
         suggested_max_calls: Optional[int] = None,
         cost_class: Optional[str] = None,
         data_types: Optional[List[str]] = None,
         keywords: Optional[List[str]] = None,
-        context_requirement: Optional[Any] = None,
         presentation: Optional[Dict[str, Any]] = None,
-        required_capabilities: Optional[List[str]] = None,
         prep_manifest: Optional[Any] = None,
         expose_to_agents: Optional[bool] = None,
-        on_loop: bool = False,
+        asks_person: Union[bool, Callable[[Dict[str, Any]], bool]] = False,
     ) -> None:
-        if tool_schema is None and schema is not None:
-            tool_schema = schema
-        trigger_list = list(triggers or [])
-
         if item is None:
-            if description is None or func is None:
-                raise ValueError("register requires either item or both description and func")
-
-            caps = list(required_capabilities or [])
-            if not caps:
-                caps = self._default_required_capabilities(tool_name=name, category=category)
-            resolved_expose_to_agents = bool(expose_to_agents) if expose_to_agents is not None else prep_manifest is None
-
-            item = RegisteredTool(
-                name=name,
+            item = self._build_tool(
+                name,
                 description=description,
                 func=func,
-                schema=tool_schema,
-                triggers=trigger_list,
+                tool_schema=tool_schema,
+                triggers=triggers,
                 priority=priority,
                 estimate_tokens=estimate_tokens,
-                parse_params=parse_params,
                 observation_formatter=observation_formatter,
                 breaker_failure_threshold=breaker_failure_threshold,
                 breaker_reset_timeout_seconds=breaker_reset_timeout_seconds,
                 max_retries=max_retries,
                 retry_backoff_seconds=retry_backoff_seconds,
                 category=category,
-                contextualize_observation=contextualize_observation,
                 default_timeout_seconds=default_timeout_seconds,
                 suggested_max_calls=suggested_max_calls,
                 cost_class=cost_class,
-                data_types=list(data_types or []),
-                keywords=list(keywords or []),
-                required_capabilities=caps,
-                context_requirement=context_requirement,
+                data_types=data_types,
+                keywords=keywords,
                 presentation=presentation,
                 prep_manifest=prep_manifest,
-                expose_to_agents=resolved_expose_to_agents,
-                on_loop=on_loop,
+                expose_to_agents=expose_to_agents,
+                asks_person=asks_person,
             )
-        else:
-            trigger_list = list(item.triggers or [])
 
-        with self._index_lock:
-            resolved_scope = scope or scope_from_qualified_name(name)
-            super().register(name, item, scope=resolved_scope, metadata=metadata)
-        
-            # Build trigger index for O(1) lookup (performance optimization)
-            for trigger in trigger_list:
-                self._trigger_index[trigger] = (name, trigger)
-            
-            # Update sorted trigger list for efficient prefix matching (longest first)
-            self._triggers_sorted = sorted(self._trigger_index.keys(), key=len, reverse=True)
+        super().register(name, item, scope=scope or scope_from_qualified_name(name), metadata=metadata)
+
+    def register_many(self, specs: List[Dict[str, Any]]) -> List[str]:
+        """
+        Register many tools at once: one registry lock, one log line.
+
+        Each spec is :meth:`register`'s keyword arguments, ``name`` included.
+        A spec that cannot be built is logged and skipped; the rest register.
+        Bulk callers use this (the MCP watcher registers a service's whole
+        tool list) so a seat's serial console does not get a line per tool.
+        Returns the names registered, in order.
+        """
+        built: List[Tuple[str, RegisteredTool, Optional[RegistryScope], Optional[Dict[str, Any]]]] = []
+        for spec in specs:
+            args = dict(spec)
+            name = args.pop("name")
+            scope = args.pop("scope", None)
+            metadata = args.pop("metadata", None)
+            item = args.pop("item", None)
+            try:
+                if item is None:
+                    item = self._build_tool(name, **args)
+            except Exception as exc:
+                self._log.warning("tool_register_failed", tool_name=name, error=str(exc),
+                                  error_type=type(exc).__name__, component="tool")
+                continue
+            built.append((name, item, scope or scope_from_qualified_name(name), metadata))
+        if not built:
+            return []
+        return super().register_many(built)
+
+    def _build_tool(
+        self,
+        name: str,
+        *,
+        description: Optional[str] = None,
+        func: Optional[ToolFunc] = None,
+        tool_schema: Optional[type[BaseModel]] = None,
+        triggers: Optional[List[str]] = None,
+        priority: int = 10,
+        estimate_tokens: Optional[Callable[[Dict[str, Any]], int]] = None,
+        observation_formatter: Optional[Callable[[Dict[str, Any]], str]] = None,
+        breaker_failure_threshold: Optional[int] = None,
+        breaker_reset_timeout_seconds: Optional[float] = None,
+        max_retries: int = 0,
+        retry_backoff_seconds: float = 0.5,
+        category: str = "general",
+        default_timeout_seconds: Optional[float] = None,
+        suggested_max_calls: Optional[int] = None,
+        cost_class: Optional[str] = None,
+        data_types: Optional[List[str]] = None,
+        keywords: Optional[List[str]] = None,
+        presentation: Optional[Dict[str, Any]] = None,
+        prep_manifest: Optional[Any] = None,
+        expose_to_agents: Optional[bool] = None,
+        asks_person: Union[bool, Callable[[Dict[str, Any]], bool]] = False,
+    ) -> RegisteredTool:
+        """The ``RegisteredTool`` that :meth:`register`'s keyword arguments describe."""
+        if description is None or func is None:
+            raise ValueError("register requires either item or both description and func")
+
+        resolved_expose_to_agents = bool(expose_to_agents) if expose_to_agents is not None else prep_manifest is None
+
+        return RegisteredTool(
+            name=name,
+            description=description,
+            func=func,
+            schema=tool_schema,
+            triggers=list(triggers or []),
+            priority=priority,
+            estimate_tokens=estimate_tokens,
+            observation_formatter=observation_formatter,
+            breaker_failure_threshold=breaker_failure_threshold,
+            breaker_reset_timeout_seconds=breaker_reset_timeout_seconds,
+            max_retries=max_retries,
+            retry_backoff_seconds=retry_backoff_seconds,
+            category=category,
+            default_timeout_seconds=default_timeout_seconds,
+            suggested_max_calls=suggested_max_calls,
+            cost_class=cost_class,
+            data_types=list(data_types or []),
+            keywords=list(keywords or []),
+            presentation=presentation,
+            prep_manifest=prep_manifest,
+            expose_to_agents=resolved_expose_to_agents,
+            asks_person=asks_person,
+        )
 
     # get / get_entry / list_items / list_entries inherited from ScopedRegistry
 
@@ -416,34 +460,15 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         Remove a single tool by exact name (registry key).
         Returns True if the tool was found and removed, False otherwise.
         """
-        with self._index_lock:
-            tool = self.get(key)
-            if tool is None:
-                return False
-            super().unregister(key)
-            if tool.triggers:
-                for t in tool.triggers:
-                    self._trigger_index.pop(t, None)
-            self._triggers_sorted = sorted(self._trigger_index.keys(), key=len, reverse=True)
-            return True
+        return super().unregister(key)
 
     def unregister_by_prefix(self, prefix: str) -> int:
         """
         Remove all tools whose name starts with prefix (ADR-0069).
         Used to unregister all tools for an MCP service: prefix = f"mcp.{service_id}.".
-        Returns the number of tools removed. Rebuilds trigger index after removal.
+        Returns the number of tools removed.
         """
-        with self._index_lock:
-            all_tools = self.list_items()
-            to_remove = [n for n in all_tools if n.startswith(prefix)]
-            for name in to_remove:
-                tool = all_tools.get(name)
-                super().unregister(name)
-                if tool and tool.triggers:
-                    for t in tool.triggers:
-                        self._trigger_index.pop(t, None)
-            self._triggers_sorted = sorted(self._trigger_index.keys(), key=len, reverse=True)
-            return len(to_remove)
+        return len(super().unregister_many([n for n in self.list_items() if n.startswith(prefix)]))
 
     def get_scope(self, name: str) -> Optional[RegistryScope]:
         """Return scope metadata for a tool name."""
@@ -458,178 +483,26 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         """Return visible entries with scope metadata."""
         return super().list_visible_entries(scope_filter)
 
+    def unregister_bundle(self, bundle_id: str) -> List[str]:
+        """Remove every tool the bundle ``bundle_id`` registered (its scope's ``bundle_id``) and return the keys."""
+        removed_keys = sorted(entry.key for entry in self.list_entries() if entry.scope.bundle_id == bundle_id)
+        super().unregister_many(removed_keys)
+        return removed_keys
+
     def unregister_namespace(self, namespace: str) -> List[str]:
         """
         Remove all tools in a namespace and return removed keys.
 
-        Visibility namespace is authoritative; key-prefix fallback is kept for legacy names.
+        Matches entries whose visibility namespace is ``namespace`` and any key
+        prefixed with ``{namespace}.``.
         """
-        with self._index_lock:
-            all_entries = self.list_entries()
-            removed_keys = sorted(
-                entry.key
-                for entry in all_entries
-                if entry.scope.namespace == namespace or entry.key.startswith(f"{namespace}.")
-            )
-            all_tools = self.list_items()
-            for name in removed_keys:
-                tool = all_tools.get(name)
-                super().unregister(name)
-                if tool and tool.triggers:
-                    for trigger in tool.triggers:
-                        self._trigger_index.pop(trigger, None)
-            self._triggers_sorted = sorted(self._trigger_index.keys(), key=len, reverse=True)
-            return removed_keys
-
-    def find_tools_for_trace(self, trace: str) -> List[tuple[str, RegisteredTool, float]]:
-        """Find tools that can provide data for a given trace, scored by relevance."""
-        trace_lower = trace.lower()
-        scored_tools = []
-        tools_snapshot = self.list_items()
-        for name, tool in tools_snapshot.items():
-            score = 0.0
-            
-            # Keyword matching (higher weight)
-            for keyword in tool.keywords:
-                if keyword.lower() in trace_lower:
-                    score += 3.0
-            
-            # Data type matching (medium weight)  
-            for data_type in tool.data_types:
-                if data_type.lower() in trace_lower:
-                    score += 2.0
-            
-            # Category matching (lower weight)
-            if tool.category != "general" and tool.category.lower() in trace_lower:
-                score += 1.0
-            
-            # Priority bonus (normalized)
-            score += tool.priority / 10.0
-            
-            if score > 0:
-                scored_tools.append((name, tool, score))
-        
-        # Sort by score descending
-        scored_tools.sort(key=lambda x: x[2], reverse=True)
-        return scored_tools
-    
-    def _apply_context_management(
-        self, 
-        result: Dict[str, Any], 
-        tool: RegisteredTool, 
-        tool_name: str
-    ) -> Dict[str, Any]:
-        """Apply context management to tool results if configured."""
-        try:
-            # Debug logging for web search
-            if tool_name in ("web_search", "core.web_search"):
-                try:
-                    import structlog
-                    logger = structlog.get_logger()
-                    logger.info("web_search_context_debug",
-                               tool_name=tool_name,
-                               has_context_requirement=bool(tool.context_requirement),
-                               should_skip=self._should_skip_context_processing(result),
-                               result_size=len(str(result)),
-                               main_content_size=len(str(result.get("main_content", ""))))
-                except Exception as e:
-                    # optional debug logging; failure non-critical
-                    self._log.debug("web_search_debug_log_failed", error=str(e))
-            
-            # Respect explicit contextualize_observation=False (user wants full output)
-            if tool.contextualize_observation is False:
-                return result
-            
-            # Only apply context management if tool has specific requirements
-            # or if the result is large enough to warrant processing
-            if not tool.context_requirement and self._should_skip_context_processing(result):
-                return result
-            
-            # Import here to avoid circular dependencies
-            from .context_manager import ContextManager
-            
-            # Get or create context manager
-            if not hasattr(self, '_context_manager'):
-                from .registry import get_runtime_stack
-                stack = get_runtime_stack()
-                self._context_manager = ContextManager(stack=stack)
-            
-            # Process the result (synchronous - ADR-0033)
-            processed_result = self._context_manager.process_tool_response(
-                response=result,
-                tool_name=tool_name,
-                tool_category=tool.category,
-                available_context_tokens=self._get_available_context_tokens(tool)
-            )
-            
-            return processed_result
-            
-        except Exception as e:
-            # If context management fails, return original result
-            try:
-                import structlog
-                structlog.get_logger().warning("context_management_failed", 
-                                              tool=tool_name, error=str(e))
-            except Exception as inner_e:
-                # best-effort error reporting; avoid raising during warning emit
-                self._log.debug("context_management_warning_emit_failed", error=str(inner_e))
-            return result
-    
-    def _should_skip_context_processing(self, result: Dict[str, Any]) -> bool:
-        """Determine if context processing should be skipped for small results."""
-        # Skip for small results or error responses
-        if "error" in result:
-            return True
-        
-        # Estimate result size
-        result_str = str(result)
-        if len(result_str) < 1000:  # Less than ~250 tokens
-            return True
-        
-        return False
-    
-    def _get_available_context_tokens(self, tool: RegisteredTool) -> int:
-        """Get available context tokens for a tool."""
-        if tool.context_requirement:
-            return getattr(tool.context_requirement, 'max_tokens', 4000)
-        
-        # Default based on category
-        category_defaults = {
-            "http": 8000,
-            "filesystem": 16000,
-            "memory": 6000,
-            "math": 1000,
-            "system": 4000
-        }
-        
-        return category_defaults.get(tool.category, 4000)
-
-    def parse_line(self, line: str) -> Optional[Dict[str, Any]]:
-        """Parse line using trigger index for O(T) lookup instead of O(N*M) where T=total triggers.
-        
-        Performance optimization: Uses pre-sorted trigger list and index for fast prefix matching.
-        Tries longest triggers first to handle cases like "math_advanced:" vs "math:".
-        """
-        ln = line.strip()
-        if not ln:
-            return None
-        
-        # Use cached sorted trigger list for fast lookup (avoid sorting on every call)
-        for trigger in self._triggers_sorted:
-            if ln.startswith(trigger):
-                tool_name, _ = self._trigger_index[trigger]
-                rt = self.get(tool_name)
-                if not rt:
-                    continue
-                
-                params: Dict[str, Any] = {}
-                if rt.parse_params:
-                    params = rt.parse_params(ln, trigger)
-                else:
-                    params = {"text": ln[len(trigger):].strip()}
-                return {"name": tool_name, "params": params, "priority": rt.priority}
-        
-        return None
+        removed_keys = sorted(
+            entry.key
+            for entry in self.list_entries()
+            if entry.scope.namespace == namespace or entry.key.startswith(f"{namespace}.")
+        )
+        super().unregister_many(removed_keys)
+        return removed_keys
 
     def estimate(self, name: str, params: Dict[str, Any]) -> int:
         rt = self.get(name)
@@ -711,9 +584,6 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
             # Attach x-extensions for non-standard metadata (for MCP/other consumers)
             try:
                 x = {
-                    "observation": {
-                        "contextualize": rt.contextualize_observation,
-                    },
                     "planner_hints": {
                         "default_timeout_seconds": rt.default_timeout_seconds,
                         "suggested_max_calls": rt.suggested_max_calls,
@@ -733,7 +603,9 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                         if hasattr(manifest, "model_dump")
                         else manifest
                     )
-                    x["required_capabilities"] = list(rt.required_capabilities or [])
+                    from motet.core.workers.components import tool_component
+
+                    x["component"] = tool_component(rt.name)
                 item["x-imf"] = x
             except Exception as e:
                 # non-critical x-extensions enrichment
@@ -748,9 +620,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         *,
         allow: Optional[set[str]] = None,
         deny: Optional[set[str]] = None,
-        timeout: Optional[float] = None,
         role: Optional[str] = None,
-        persist_observation: bool = True,
     ) -> Dict[str, Any]:
         """
         Execute a tool in-process only (no command delegation). ADR-0084 inner path.
@@ -776,24 +646,22 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                 status = "denied_by_role"
                 return {"status": status, "error": "tool not allowed for role"}
 
-        if reg.tool_schema is not None:
+        if isinstance(reg.tool_schema, type) and issubclass(reg.tool_schema, BaseModel):
+            params, coerced_fields = _coerce_boolean_null_params(reg.tool_schema, params)
+            if coerced_fields:
+                self._log.info(
+                    "tool_params_boolean_coerced_to_null",
+                    tool=reg.name,
+                    fields=coerced_fields,
+                )
             try:
-                if isinstance(reg.tool_schema, type) and issubclass(reg.tool_schema, BaseModel):
-                    params, coerced_fields = _coerce_boolean_null_params(reg.tool_schema, params)
-                    if coerced_fields:
-                        self._log.info(
-                            "tool_params_boolean_coerced_to_null",
-                            tool=reg.name,
-                            fields=coerced_fields,
-                        )
-                    validated = reg.tool_schema(**params)
-                    params = validated.model_dump()
-                elif isinstance(reg.tool_schema, dict):
-                    # JSON Schema dict is exported metadata; runtime validator remains optional.
-                    params = dict(params)
-            except ValidationError as exc:
-                status = "validation_error"
-                return {"status": status, "error": f"validation error: {exc.errors()}"}
+                # The SDK's check, so a mismatch reads the same here, on a seat and in LocalRuntime.
+                params = checked_tool_params(reg.name, reg.tool_schema, params)
+            except ToolInputError as exc:
+                return {"status": "validation_error", "error": str(exc)}
+        elif isinstance(reg.tool_schema, dict):
+            # JSON Schema dict is exported metadata; runtime validator remains optional.
+            params = dict(params)
 
         tracer = get_tracer("imf.tools")
         start = time.perf_counter()
@@ -812,6 +680,13 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                 )
 
                 def _invoke() -> Any:
+                    # motet.state inside a tool belongs to the tool's bundle.
+                    from motet.core.commands.context.state import running_bundle_tool
+
+                    with running_bundle_tool(serving_bundle(reg.name), namespace_of(reg.name)):
+                        return _invoke_tool()
+
+                def _invoke_tool() -> Any:
                     out = reg.func(params)
                     if asyncio.iscoroutine(out):
                         from ..utils.async_helpers import run_async_safe
@@ -834,7 +709,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                     return _invoke()
 
                 if use_breaker:
-                    cfg = self._cfg or Config()
+                    cfg = self._cfg or get_config()
                     failure_threshold = reg.breaker_failure_threshold or int(
                         getattr(cfg, "breaker_tool_failure_threshold", 5) or 5
                     )
@@ -847,13 +722,11 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                         reset_timeout_seconds=reset_timeout,
                     )
                     attempt = 0
-                    last_exc: Optional[Exception] = None
                     while True:
                         try:
                             result = br.call(_call_once)
                             break
-                        except Exception as exc:
-                            last_exc = exc
+                        except Exception:
                             if attempt >= max(0, reg.max_retries):
                                 raise
                             attempt += 1
@@ -877,12 +750,9 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                         "error" in result or "result" in result or "path" in result or "text" in result
                     ):
                         result = {"status": status, **result}
-                    result = self._apply_context_management(result, reg, name)
                     return result
 
-                final_result = {"status": status, "data": result}
-                final_result = self._apply_context_management(final_result, reg, name)
-                return final_result
+                return {"status": status, "data": result}
             except RuntimeError as exc:
                 if str(exc) in {"circuit_open", "circuit_half_open_probe_in_flight"}:
                     status = str(exc)
@@ -907,7 +777,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                         "tool_exec", name=reg.name, status=status, role=role,
                         duration=duration, component="tool"
                     )
-                except Exception as e:
+                except Exception:
                     # best-effort execution log; don't fail tool for log failure
                     pass  # avoid recursive log if structlog itself fails
 
@@ -918,15 +788,12 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         *,
         allow: Optional[set[str]] = None,
         deny: Optional[set[str]] = None,
-        timeout: Optional[float] = None,
         role: Optional[str] = None,
-        persist_observation: bool = True,
     ) -> Dict[str, Any]:
         """Execute a tool. When called directly on the registry, uses inner path only (ADR-0084)."""
         return self._execute_tool_only(
             name, params,
-            allow=allow, deny=deny, timeout=timeout, role=role,
-            persist_observation=persist_observation,
+            allow=allow, deny=deny, role=role,
         )
 
 

@@ -9,7 +9,6 @@ agents:
       mode: "discovery"
     turn_hooks:
       conversation_analysis: "core.conversation_analysis"
-      memory_reset: "core.memory_reset"
       context_prepare: "core.prepare_context"
       finalize: "core.finalize_turn"
 

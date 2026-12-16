@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-27
+Last Modified: 2026-10-10
 
 Description:
     ADR-0134 Turn Runtime allowlist and facade-safe helpers: only
@@ -255,7 +255,7 @@ def test_hosted_tools_builder_does_not_stamp_owning_agent() -> None:
     from motet.interfaces.api.openai_compat.execution import HOSTED_TOOLS_LOOP_ID
 
     loop = build_agent_loop_data(
-        SimpleNamespace(task_id="t1"),
+        SimpleNamespace(task_id="t1", tenant_id="acme"),
         AgentData(
             agent_id=HOSTED_TOOLS_LOOP_ID,
             input="list tools",
@@ -277,7 +277,7 @@ def test_build_agent_loop_data_forwards_parent_agent_id() -> None:
     from motet.core.reasoning.react.agent_data import AgentData
 
     loop = build_agent_loop_data(
-        SimpleNamespace(task_id="t1"),
+        SimpleNamespace(task_id="t1", tenant_id="acme"),
         AgentData(
             agent_id="researcher",
             parent_agent_id="core.default",
@@ -295,7 +295,7 @@ def test_build_agent_loop_data_use_task_stream_keeps_parent_key() -> None:
     from motet.core.reasoning.react.agent_data import AgentData
 
     loop = build_agent_loop_data(
-        SimpleNamespace(task_id="t1"),
+        SimpleNamespace(task_id="t1", tenant_id="acme"),
         AgentData(
             agent_id="core.default.spawn-1",
             use_task_stream=True,
@@ -313,7 +313,7 @@ def test_build_agent_loop_data_without_task_stream_scopes_the_key() -> None:
     from motet.core.reasoning.react.agent_data import AgentData
 
     loop = build_agent_loop_data(
-        SimpleNamespace(task_id="t1"),
+        SimpleNamespace(task_id="t1", tenant_id="acme"),
         AgentData(
             agent_id="core.default.spawn-1",
             use_task_stream=False,
@@ -385,7 +385,7 @@ def test_resolve_resume_returns_handle_not_checkpoint(monkeypatch) -> None:
         "motet.core.checkpoints.resolve_resume_checkpoint",
         lambda **_kwargs: _Checkpoint(),
     )
-    handle = resolve_resume(tenant_id="t", motet_id="m", tool_call_ids=["c1"])
+    handle = resolve_resume(tenant_id="t", project_id="m", tool_call_ids=["c1"])
     assert isinstance(handle, ResumeHandle)
     assert handle.checkpoint_id == "suspend-abc"
     assert handle.conversation_id == "conv-1"

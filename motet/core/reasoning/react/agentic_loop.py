@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-12-11
 
 Description:
     One in-process ReAct iteration (model → tools → observation). Not a queued worker
@@ -44,15 +44,25 @@ Notes:
       findings survive instead of scaffolding text.
     - After each real model fold the loop emits ``usage`` with the running
       token envelope and top-level ``cost_usd`` when priced.
+    - Each iteration's schemas drop the tools the tenant's tool policy
+      denies, and hold ``core.activate_skill``, ``core.skill_shell`` and
+      the skill file tools to the turn's skill list (``motet.core.skills.turn_skills``).
+    - Before each model call the prompt is fitted under the turn's prompt
+      limit (``loop_prompt_fit``: older tool outputs cleared, then past turns
+      cut); after it the reported prompt tokens calibrate the turn's
+      estimate; a "prompt is too long" refusal fits the prompt to the window
+      it named and the call is sent once more.
 """
 
-import json
 import structlog
-import os
 import time
 from typing import Dict, Any, List, Optional
 
 from motet.core.commands.decorator import get_motet_context
+from motet.core.skills.turn_skills import offered_skill_tools
+from motet.core.tools.observation_media import latest_media
+from motet.core.tools.presentation import tool_activity_label
+from motet.core.utils.env import env_int
 from .agent_data import DEFAULT_MODEL_NAME, DEFAULT_MODEL_PROVIDER
 from .agentic_loop_data import AgenticLoopData
 from .loop_discovery import (
@@ -70,38 +80,43 @@ from .loop_execution import (
 )
 from .loop_results import (
     accumulate_usage,
+    rail_cost_usd,
     build_loop_result,
     emit_usage_event,
     empty_usage_accumulator,
     extend_tool_summaries,
     join_thinking_text,
+    loop_display_fields,
 )
 from .loop_skills import (
     ATTACHMENT_TOOL_NAMES,
     conversation_has_attachments,
-    evict_stale_artifact_view_sidecars,
-    expose_activated_skill_runner_tools,
+    evict_stale_media_sidecars,
+    expose_activated_skill_tools,
+    record_activated_skills,
 )
 from ...models.adapters.providers.message_history_sanitizer import needs_user_turn
-from ...types import CanonicalToolSchema, Message, RequestContext, tool_schema_name
+from ...types import AUTHORED_PROMPT_KEY, Message, RequestContext, tool_schema_name
 from ..reasoning_events import emit_reasoning_event
 
 logger = structlog.get_logger(__name__)
 
 
-def _record_thinking_part(data: AgenticLoopData, reasoning_content: Any) -> None:
-    """Keep this loop's provider reasoning for display persist."""
-    text = join_thinking_text(reasoning_content)
+def _record_model_call(data: AgenticLoopData, stream_data: Any) -> None:
+    """Keep a model call's display parts for persist: its reasoning, how long it thought, and its activity row."""
+    stream_data = stream_data or {}
+    text = join_thinking_text(stream_data.get("reasoning_content"))
     if text:
         data.thinking_parts.append(text)
+        data.thinking_ms += max(0, int(stream_data.get("thinking_ms") or 0))
+    row = stream_data.get("model_call")
+    if isinstance(row, dict):
+        data.model_calls.append(dict(row))
 
 
 def _emit_loop_result(data: AgenticLoopData, *args: Any, **kwargs: Any) -> Dict[str, Any]:
-    """build_loop_result plus this loop's accumulated thinking, tool summaries, and spawn cards."""
-    kwargs.setdefault("thinking_text", join_thinking_text(*data.thinking_parts))
-    kwargs.setdefault("tool_summaries", list(data.tool_summaries or []))
-    kwargs.setdefault("spawn_children", list(data.spawn_children or []))
-    return build_loop_result(*args, **kwargs)
+    """build_loop_result plus this loop's accumulated thinking, model calls, tool summaries, and spawn cards."""
+    return build_loop_result(*args, **{**loop_display_fields(data), **kwargs})
 
 
 def _fold_model_usage(
@@ -118,7 +133,7 @@ def _fold_model_usage(
 # Consecutive iterations of repeat-only tool calls before the turn is stopped.
 # Two is normal (a re-read after an edit, a status poll); a sustained run means the
 # model is circling. Tune with MOTET_MAX_STALLED_ITERATIONS.
-MAX_STALLED_ITERATIONS = max(int(os.getenv("MOTET_MAX_STALLED_ITERATIONS", "3")), 1)
+MAX_STALLED_ITERATIONS = max(env_int("MOTET_MAX_STALLED_ITERATIONS", 3), 1)
 
 # Trailing user notice on the last N Motet-tool rounds. Lives off the system
 # prefix so ADR-0124 cache stays intact; the model does not otherwise see
@@ -220,7 +235,7 @@ def _model_request_context(motet: Any, data: AgenticLoopData) -> RequestContext:
     return RequestContext(
         tenant_id=motet.tenant_id or None,
         principal_id=motet.principal_id or None,
-        motet_id=motet.motet_id or None,
+        project_id=motet.project_id or None,
         task_id=motet.task_id or None,
         command_id=motet.command_id or None,
         parent_command_id=getattr(dctx, "parent_command_id", None) if dctx else None,
@@ -241,7 +256,9 @@ def _finalize_writeup_text(stop_reason: str) -> str:
     return (
         f"{BUDGET_FINALIZE_PREFIX} This turn's budget is exhausted "
         f"({stop_reason}). Do not call tools. Write up your findings from "
-        "the results above, with sources. A partial answer is better than silence."
+        "the results above, with sources. A partial answer is better than silence. "
+        "Offer the user only files that were written into /scratch/outputs or kept as artifacts; say which files "
+        "were written and not kept."
     )
 
 
@@ -319,7 +336,7 @@ def _try_finalize_writeup(
     data.model_calls_used = int(data.model_calls_used or 0) + 1
     _fold_model_usage(motet, data, accumulated_usage, stream_data)
     content = str((stream_data or {}).get("final_content") or "").strip()
-    _record_thinking_part(data, (stream_data or {}).get("reasoning_content"))
+    _record_model_call(data, stream_data)
     _append_assistant_message(history, content=content, tool_calls=[])
     if not content:
         logger.warning(
@@ -450,31 +467,17 @@ def _merge_tool_result_media(
     """Merge artifact-backed media from tool_results into accumulator in place (ADR-0113).
 
     Scans successful tool results for a canonical ``media`` list (e.g. produced by
-    ``core.image_generation``) and appends each part, de-duplicating by ``artifact_id``.
+    ``core.image_generation``, or the files a shell call wrote into
+    ``/scratch/outputs``) and keeps each artifact once and each filename's latest
+    version (``observation_media.latest_media``).
     """
-    if not tool_results:
-        return
-    seen: set = {
-        str(p.get("artifact_id"))
-        for p in accumulator
-        if isinstance(p, dict) and p.get("artifact_id")
-    }
-    for entry in tool_results:
-        if not isinstance(entry, dict) or entry.get("status") != "success":
-            continue
-        result = entry.get("result")
-        if not isinstance(result, dict):
-            continue
-        parts = result.get("media")
-        if not isinstance(parts, list):
-            continue
-        for part in parts:
-            if isinstance(part, dict) and part.get("artifact_id"):
-                artifact_id = str(part["artifact_id"])
-                if artifact_id in seen:
-                    continue
-                seen.add(artifact_id)
-                accumulator.append(part)
+    parts: List[Any] = []
+    for entry in tool_results or []:
+        result = entry.get("result") if isinstance(entry, dict) and entry.get("status") == "success" else None
+        if isinstance(result, dict) and isinstance(result.get("media"), list):
+            parts.extend(result["media"])
+    if parts:
+        accumulator[:] = latest_media([*accumulator, *parts])
 
 
 def _append_assistant_message(
@@ -540,7 +543,7 @@ def _build_agentic_system_prompt(
 
 Client-provided tools (important):
 - The client supplied its own tools for this conversation: {names_line}.
-- These run in the client's environment (its files, shell, workspace). For any task in the client's environment — reading, editing, or searching files, running commands — PREFER these client tools over similar Motet tools (e.g. prefer them over `core.file_search`, `core.file_read`, `core.host_exec`).
+- These run in the client's environment (its files, shell, workspace). For any task in the client's environment — reading, editing, or searching files, running commands — PREFER these client tools over similar Motet tools (e.g. prefer them over `core.device_file_search`, `core.device_file_read`, `core.device_shell`).
 - Use Motet tools for server-side capabilities the client tools do not cover: scheduling, web fetch/search, admin/history, workflows."""
 
     return f"""You are Motet's assistant. Produce helpful, correct answers.{client_tools_section}
@@ -560,15 +563,9 @@ Tool calling rules (important):
   - Do NOT guess the current date or wall-clock time.
   - Call `core.current_time` when you need "now", today's date, an absolute ISO timestamp, or timezone conversion.
   - For one-shot delayed Motet schedules ("in N seconds/minutes"), prefer `core.schedule_command` with `delay_seconds` instead of computing `scheduled_at`.
-- Skill/bundle execution path rules:
-  - `bundle_id` is the bundle slug (e.g. `basic-skill-example`), not a skill id.
-  - If you have a skill id like `bundle.skill`, derive `bundle_id` as the text before the first dot.
-  - For `core.worker_exec`, prefer bundle-relative script paths like `skills/...` (not host absolute paths).
-  - If you see `/work/skills/...` or `${{MOTET_PLUGIN_ROOT:-/tmp/imf_bundles}}/<bundle_id>/skills/...`, normalize to `skills/...`.
-  - Do NOT assume `/work` is the runtime root unless a tool result explicitly confirms it.
+- Running code: your own code goes in `core.code_shell`; a skill's work goes in `core.skill_shell` after `core.activate_skill` loads the skill. A process that must keep running after the call (a dev server, a watcher, a REPL) goes in `core.code_process`, or `core.skill_process` for a skill's: a process a shell call leaves behind ends with the call. To show the person a server you run there, open a preview of its port with `core.code_preview` and give them its address. `core.device_shell` runs a shell command on the person's own device, in a folder they share.
 - For web requests, you MUST call `http_get_browser` to fetch the content before answering.
 - Built-in web tools may be blocked or restricted (robots/bot protection). If you suspect they are blocked, try `http_get_browser` and report the result; do not refuse without attempting the fetch.
-  - For bundled skill script execution, prefer `core.worker_exec`; `core.host_exec` is for host/edge domain commands, not deployed worker bundle paths.
 - If you want to use a workflow tool, confirm with the user first and execute it in the next turn.
 
 When unsure which tool/command to use:
@@ -576,7 +573,7 @@ When unsure which tool/command to use:
 - The 'help' tool searches internal registries (tools, commands, workflows) and returns ranked recommendations.
 - Prefer 'help' over external web search for internal system operations (e.g., "how to delete a schedule", "list scheduled commands").
 - NEVER invent or hallucinate tool/command names - only use tools/commands that are actually returned by 'help', 'tools_list', or 'commands_list'.
-- If 'commands_list' shows total > limit, call it again with limit=500 to get all commands. Do NOT invent command names to fill gaps.
+- 'tools_list' and 'commands_list' return one page with total and next_offset; for more, call again with offset=next_offset. Do NOT invent names to fill gaps.
 
 Constraints:
 - If you call tools/workflows, wait for results before finalizing."""
@@ -627,13 +624,10 @@ def _ensure_handback_tools_in_schemas(
 
 def _metadata_agent_id(motet: Any) -> Optional[str]:
     """Qualified agent id stamped into command metadata by agent_turn (ADR-0083)."""
-    try:
-        command = getattr(motet, "_command", None)
-        metadata = getattr(getattr(command, "distributed_context", None), "metadata", None) or {}
-        agent_id = metadata.get("agent_id")
-        return str(agent_id) if agent_id else None
-    except Exception:
-        return None
+    command = getattr(motet, "_command", None)
+    metadata = getattr(getattr(command, "distributed_context", None), "metadata", None)
+    agent_id = metadata.get("agent_id") if isinstance(metadata, dict) else None
+    return str(agent_id) if agent_id else None
 
 
 def _maybe_suspend_turn(
@@ -679,6 +673,93 @@ def _maybe_suspend_turn(
     )
 
 
+def _without_denied_tools(motet: Any, data: AgenticLoopData, tool_schemas: Optional[List[Any]]) -> Optional[List[Any]]:
+    """The schemas minus the tools the tenant's tool policy denies: the model is never offered them."""
+    from motet.core.oversight.tool_policy import denied_tools, tenant_rules
+
+    if not tool_schemas:
+        return tool_schemas
+    rules = tenant_rules(getattr(motet, "tenant_id", None))
+    if not rules:
+        return tool_schemas
+    denied = set(denied_tools(rules, [tool_schema_name(t) for t in tool_schemas],
+                              project_id=getattr(motet, "project_id", None),
+                              agent_id=_policy_agent_id(motet, data)))
+    return [t for t in tool_schemas if tool_schema_name(t) not in denied] if denied else tool_schemas
+
+
+def _policy_agent_id(motet: Any, data: AgenticLoopData) -> Optional[str]:
+    """The agent the tool policy names for this loop: a sub-agent is held to its parent's rules."""
+    parent = str(data.parent_agent_id or "").strip()
+    return parent or data.agent_id or _metadata_agent_id(motet)
+
+
+def _can_wait_for_approval(motet: Any, data: AgenticLoopData) -> bool:
+    """A chat turn's loop, or a sub-agent's in its own conversation, waits for an approver; a client-tool turn or an
+    agentless one does not (``core.tool_execution`` refuses its call)."""
+    parent = str(data.parent_agent_id or "").strip()
+    if parent and not str(getattr(motet, "conversation_id", "") or "").strip():
+        return False
+    command = getattr(motet, "_command", None)
+    metadata = getattr(getattr(command, "distributed_context", None), "metadata", None) or {}
+    if isinstance(metadata, dict) and metadata.get("approvals_unavailable"):
+        return False  # the OpenAI-compatible API: its client cannot show a wait
+    return bool(data.agent_id) and not data.handback_tools and bool(data.inject_meta_tools)
+
+
+def _approval_gate(motet: Any, data: AgenticLoopData, calls: List[Dict[str, Any]]) -> Any:
+    """The calls that wait for a decision (``call_gate.Gated``): a target the tool policy puts behind approval, a
+    command on the person's device that asks them, or a tool that asks them, not yet approved for this task. In a
+    schedule's fire nobody is there to ask: a tool that asks the person does not wait, and is refused where it runs."""
+    from motet.core.distributed.task_control import fire_of
+    from motet.core.oversight.approvals import approved_for_task
+    from motet.core.oversight.call_gate import CallContext, gate_calls
+
+    tenant_id = getattr(motet, "tenant_id", None)
+    task_id = getattr(motet, "task_id", None)
+    ctx = CallContext(tenant_id=tenant_id, principal_id=getattr(motet, "principal_id", None),
+                      conversation_id=getattr(motet, "conversation_id", None),
+                      project_id=getattr(motet, "project_id", None), agent_id=_policy_agent_id(motet, data),
+                      person_can_wait=fire_of(motet) is None)
+    return gate_calls(calls, ctx, approved=lambda tool, params: approved_for_task(tenant_id, task_id, tool, params))
+
+
+def _maybe_wait_for_approval(
+    motet: Any,
+    data: AgenticLoopData,
+    unique_tool_calls: List[Dict[str, Any]],
+    content: str,
+    iterations_used: int,
+    accumulated_usage: Dict[str, Any],
+    accumulated_media: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Suspend the turn for approval when a call needs it; None when none does or this loop cannot wait.
+
+    A loop that cannot wait (a sub-agent's) runs its calls, and
+    ``core.tool_execution`` refuses the one needing approval. Like a
+    handback, none of the step's calls run now: the approved ones and the
+    rest run when the turn resumes.
+    """
+    from motet.core.reasoning.react.loop_intents import INTENT_APPROVAL, turn_intent
+
+    if not _can_wait_for_approval(motet, data):
+        return None
+    gated = _approval_gate(motet, data, unique_tool_calls)
+    if not gated.ids:
+        return None
+    return turn_intent(
+        INTENT_APPROVAL,
+        unique_tool_calls=unique_tool_calls,
+        gated_ids=gated.ids,
+        deciders=gated.deciders().value,
+        notes=gated.notes,
+        content=content,
+        iterations_used=iterations_used,
+        accumulated_usage=dict(accumulated_usage),
+        accumulated_media=list(accumulated_media),
+    )
+
+
 def _suspend_for_nested_workflow(
     motet: Any,
     data: AgenticLoopData,
@@ -704,7 +785,15 @@ def _suspend_for_nested_workflow(
 
     suspend_reason = str(nested.get("suspend_reason") or "").strip()
     pending = list(nested.get("pending_tool_calls") or [])
-    if suspend_reason and suspend_reason != "handback_tools":
+    if suspend_reason == "confirmation" and isinstance(nested.get("approval"), dict) \
+            and _can_wait_for_approval(motet, data) and not str(data.parent_agent_id or "").strip():
+        # The workflow's step waits for approval: the turn waits on it like a handback, its paused steps
+        # as the handed-back calls (their ids find this turn when the approval is decided).
+        pending = [{"tool_call_id": i.get("interaction_id"), "tool_name": i.get("tool_name") or "",
+                    "parameters": dict(i.get("parameters") or {})}
+                   for i in nested.get("pending_interactions") or [] if isinstance(i, dict) and i.get("interaction_id")]
+        nested = {**nested, "pending_tool_calls": pending}
+    elif suspend_reason and suspend_reason != "handback_tools":
         raise WorkflowSuspendNotConsumable(
             f"Nested workflow suspended for '{suspend_reason}' which has no "
             f"agent-path consumer; resume via resume_workflow / "
@@ -744,9 +833,15 @@ def _maybe_stop_for_spend(
     means that rail is off. Tool time is join wall clock already on
     usage.tool_time_ms; a cache hit adds 0. Checked after each tool batch
     (this function runs at the start of the next iteration), not mid-call.
+    The prompt-token rail counts what was not read from the provider's
+    cache: every call resends the whole history, and a cache read is
+    priced at a fraction of the input rate.
     """
-    cost = float(accumulated_usage.get("cost_usd") or 0.0)
-    prompt_tokens = int(accumulated_usage.get("prompt_tokens") or 0)
+    # The loop's own model calls and its tools' model spend; spawned children have rails of their own.
+    cost = rail_cost_usd(accumulated_usage)
+    uncached_prompt_tokens = max(
+        int(accumulated_usage.get("prompt_tokens") or 0) - int(accumulated_usage.get("cache_read_tokens") or 0), 0,
+    )
     tool_time_ms = int(accumulated_usage.get("tool_time_ms") or 0)
     max_cost = float(getattr(data, "max_cost_usd", 0.0) or 0.0)
     max_prompt = int(getattr(data, "max_prompt_tokens", 0) or 0)
@@ -778,23 +873,23 @@ def _maybe_stop_for_spend(
             media=accumulated_media,
         )
 
-    if max_prompt > 0 and prompt_tokens >= max_prompt:
+    if max_prompt > 0 and uncached_prompt_tokens >= max_prompt:
         logger.warning(
             "agentic_loop_max_prompt_tokens_reached",
-            prompt_tokens=prompt_tokens,
+            uncached_prompt_tokens=uncached_prompt_tokens,
             max_prompt_tokens=max_prompt,
         )
         motet.stream_event(
             "agentic_loop_stopped",
             reason="max_prompt_tokens",
-            prompt_tokens=prompt_tokens,
+            uncached_prompt_tokens=uncached_prompt_tokens,
             max_prompt_tokens=max_prompt,
             stream_key=data.stream_key,
         )
         return _emit_loop_result(data,
             (
                 f"Stopped: this turn reached its prompt-token ceiling "
-                f"({prompt_tokens} of {max_prompt}). "
+                f"({uncached_prompt_tokens} uncached of {max_prompt}). "
                 "Say what you have, or ask to continue with a narrower goal."
             ),
             [],
@@ -962,7 +1057,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         handback_tool_count=len(data.handback_tools or []),
     )
 
-    evict_stale_artifact_view_sidecars(
+    evict_stale_media_sidecars(
         data.conversation_history,
         current_iteration=current_iteration,
     )
@@ -1080,7 +1175,10 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
                 # prefers them for client-environment work over Motet lookalikes.
                 handback_tool_names=sorted(_handback_tool_names(data)),
             )
-            data.conversation_history.insert(0, Message(role="system", content=system_prompt))
+            data.conversation_history.insert(
+                0,
+                Message(role="system", content=system_prompt, metadata={AUTHORED_PROMPT_KEY: True}),
+            )
             logger.debug("agentic_loop_added_system_prompt")
         if data.input and needs_user_turn(data.conversation_history):
             data.conversation_history.append(Message(role="user", content=data.input))
@@ -1096,28 +1194,30 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
     if prefilled:
         prefill_error = validate_prefilled_tool_calls(motet, data, prefilled)
         if prefill_error:
+            from motet.core.commands.public_errors import PREFILLED_REFUSED_PREFIX
+
             logger.error(
                 "agentic_loop_prefilled_tool_call_invalid",
                 error=prefill_error,
                 tool_names=[item.tool_name for item in prefilled],
             )
+            # With the prefix the caller's error frame is invalid_request and carries the reason
+            # (public_error_for); without it the reason would end as the generic turn_failed.
+            refusal = f"{PREFILLED_REFUSED_PREFIX}{prefill_error}"
             motet.stream_event(
                 "agentic_loop_error",
                 phase="prefilled_tool_call",
-                error=prefill_error,
+                error=refusal,
                 stream_key=data.stream_key,
             )
-            return _emit_loop_result(data,
-                f"Prefilled tool call rejected: {prefill_error}",
-                [], iterations_used, "error", accumulated_usage,
-            )
+            return _emit_loop_result(data, refusal, [], iterations_used, "error", accumulated_usage)
 
     # Step 1b: Resolve tool schemas for this model call (meta-tool disclosure).
     #
     # Only when tools is None (caller did not specify). When tools is [] (explicit
     # empty) or [schemas], honour the caller's choice — do NOT rebuild. This
-    # prevents workflow-nested agents (e.g. expert-panel optimist/skeptic with
-    # explicit_tools: []) from receiving unexpected tools.
+    # prevents workflow-nested agents (e.g. expert-panel optimist/skeptic in
+    # explicit mode with empty required_tools) from receiving unexpected tools.
     #
     # Shortlist is always frozen: sticky + always-sticky meta tools + keyword
     # pins + required_tools. Catalog reachability is tools_search → tool_call
@@ -1132,7 +1232,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         iter_query = build_context_query(data.input, data.conversation_history)
         sticky_names = load_tool_shortlist(
             tenant_id=motet.tenant_id,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             conversation_id=motet.conversation_id,
         )
         data.tools = merge_sticky_tool_schemas(
@@ -1152,11 +1252,13 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         # Persist the working set so the next turn starts from it (best-effort).
         store_tool_shortlist(
             tenant_id=motet.tenant_id,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             conversation_id=motet.conversation_id,
             tool_names=[tool_schema_name(t) for t in (data.tools or [])],
         )
     # else: tools was explicitly provided ([] or [schemas]), use as-is
+    data.tools = _without_denied_tools(motet, data, data.tools)
+    data.tools = offered_skill_tools(data.tools, getattr(motet, "metadata", None))
     timings["embedding_ms"] = (time.perf_counter() - t0_embedding) * 1000
 
     # Inject externally-owned handback tool schemas (ADR-0125 §5c.1) — always,
@@ -1223,42 +1325,58 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             )
             # Sort once: the probe must fingerprint the exact list the provider sees.
             sorted_tools = _sort_tool_schemas_for_caching(data.tools)
+            from .loop_prompt_fit import fit_before_call, note_model_call, refit_after_refusal
             from .prompt_cache_probe import record_prompt_fingerprint
+
+            # Over the prompt limit, the turn's older tool outputs are cleared (then past turns cut) first.
+            estimated_prompt = fit_before_call(motet, data, sorted_tools)
 
             record_prompt_fingerprint(
                 tenant_id=motet.tenant_id,
-                motet_id=motet.motet_id,
+                project_id=motet.project_id,
                 conversation_id=getattr(motet, "conversation_id", None),
                 tools=sorted_tools,
                 messages=data.conversation_history,
                 iteration=current_iteration,
                 model_calls_used=data.model_calls_used,
             )
-            from .suspend_policy import suspend_turn_waits
+            from motet.core.commands.suspend_policy import suspend_turn_waits
 
-            stream_data = motet.do(
-                model_stream,
-                data=ModelStreamData(
-                    messages=data.conversation_history,
-                    stream_key=data.stream_key,
-                    tools=sorted_tools,
-                    model_settings={
-                        "provider": data.model_provider or DEFAULT_MODEL_PROVIDER,
-                        "model_name": data.model_name or DEFAULT_MODEL_NAME,
-                        "temperature": data.temperature,
-                        # Always pass both keys explicitly so the adapter never silently activates thinking.
-                        "enable_thinking": data.enable_thinking,
-                        "reasoning_effort": data.reasoning_effort or "medium",
-                        # ADR-0124: agentic default on for CAP_PROMPT_CACHING models.
-                        "enable_prompt_caching": enable_prompt_caching,
-                    },
-                    request_context=request_context,
-                    skill_refs=data.skill_refs,
-                ),
-                # ADR-0150: release the worker slot for the model call when
-                # MOTET_TURN_SUSPEND_WAITS is on; tokens stream from the child.
-                suspend=suspend_turn_waits(motet),
-            )
+            def _stream_model() -> Any:
+                return motet.do(
+                    model_stream,
+                    data=ModelStreamData(
+                        messages=data.conversation_history,
+                        stream_key=data.stream_key,
+                        tools=sorted_tools,
+                        model_settings={
+                            "provider": data.model_provider or DEFAULT_MODEL_PROVIDER,
+                            "model_name": data.model_name or DEFAULT_MODEL_NAME,
+                            "temperature": data.temperature,
+                            # Always pass both keys explicitly so the adapter never silently activates thinking.
+                            "enable_thinking": data.enable_thinking,
+                            "reasoning_effort": data.reasoning_effort or "medium",
+                            # ADR-0124: agentic default on for CAP_PROMPT_CACHING models.
+                            "enable_prompt_caching": enable_prompt_caching,
+                        },
+                        request_context=request_context,
+                        skill_refs=data.skill_refs,
+                    ),
+                    # ADR-0150: release the worker slot for the model call when
+                    # MOTET_TURN_SUSPEND_WAITS is on; tokens stream from the child.
+                    suspend=suspend_turn_waits(motet),
+                )
+
+            try:
+                stream_data = _stream_model()
+            except CommandExecutionError as refusal:
+                # "Prompt is too long": fit the prompt to the window the provider named and send it once more.
+                refitted = refit_after_refusal(motet, data, sorted_tools, refusal)
+                if refitted is None:
+                    raise
+                estimated_prompt = refitted
+                stream_data = _stream_model()
+            note_model_call(motet, data, estimated_prompt, stream_data, first_call=is_first_model_call)
         timings["llm_ms"] = (time.perf_counter() - t0_llm) * 1000
 
         content = stream_data.get("final_content", "")
@@ -1266,7 +1384,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         finish_reason = stream_data.get("finish_reason", "stop")
         reasoning_content = stream_data.get("reasoning_content")
         reasoning_blocks = stream_data.get("reasoning_blocks")
-        _record_thinking_part(data, reasoning_content)
+        _record_model_call(data, stream_data)
 
         # Count real model inferences only (prefilled first action is not a model call).
         if not prefilled:
@@ -1384,6 +1502,14 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             accumulated_media=accumulated_media,
         )
 
+    # The organization's tool policy: a call that needs approval waits for an approver.
+    approval_result = _maybe_wait_for_approval(
+        motet, data, filter_result.unique_tool_calls, content,
+        iterations_used, accumulated_usage, accumulated_media,
+    )
+    if approval_result is not None:
+        return approval_result
+
     # ADR-0127: externally-owned tool requested — checkpoint state and hand the
     # turn's calls back instead of executing.
     suspend_result = _maybe_suspend_turn(
@@ -1407,7 +1533,10 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         exec_result.tool_results,
         step=current_iteration,
         tool_calls=filter_result.unique_tool_calls,
+        label_for=lambda name: tool_activity_label(getattr(motet, "tools", None), name),
     )
+    # Before any early return, so a checkpoint keeps what this batch activated.
+    record_activated_skills(exec_result.tool_results, motet)
 
     if exec_result.auth_response is not None:
         if accumulated_media:
@@ -1422,6 +1551,17 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             exec_result.early_return["tool_summaries"] = list(data.tool_summaries)
         if data.spawn_children:
             exec_result.early_return["spawn_children"] = list(data.spawn_children)
+        if exec_result.early_return.get("spawn_approval_wait"):
+            from motet.core.reasoning.react.loop_intents import INTENT_SPAWN_WAIT, turn_intent
+
+            # Sub-agents wait for approval: the turn waits for them (resumed when the last one finishes).
+            return turn_intent(
+                INTENT_SPAWN_WAIT,
+                wait=dict(exec_result.early_return),
+                iterations_used=iterations_used,
+                accumulated_usage=dict(accumulated_usage),
+                accumulated_media=list(accumulated_media),
+            )
         if exec_result.early_return.get("nested_workflow_suspend"):
             return _suspend_for_nested_workflow(
                 motet,
@@ -1436,7 +1576,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             exec_result.early_return.setdefault("media", accumulated_media)
         return exec_result.early_return
 
-    expose_activated_skill_runner_tools(
+    expose_activated_skill_tools(
         filter_result.unique_tool_calls,
         exec_result.tool_results,
         data,

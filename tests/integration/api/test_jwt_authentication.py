@@ -13,12 +13,14 @@ import pytest
 import asyncio
 from contextlib import contextmanager
 import os
+from unittest.mock import patch
 
 import httpx
 
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -52,11 +54,11 @@ def test_service_account_authentication():
         redis_client = get_sync_redis_client("test_service_accounts")
         sa_manager = ServiceAccountManager(redis_client)
         
-        token = sa_manager.create_service_account(
+        token = create_catalogued_service_account(sa_manager,
             name="test-integration",
             tenant_id="test-tenant",
-            motet_id="production",
-            roles=["admin", "user"],
+            project_id="production",
+            roles=["tenant-admin", "user"],
             created_by="test@example.com",
             expires_days=1
         )
@@ -98,7 +100,7 @@ def test_header_authentication_dev_mode():
                     "X-API-Key": "test-key",
                     "X-Principal-Id": "test-user",
                     "X-Tenant-Id": "test-tenant",
-                    "X-Roles": "admin,user"
+                    "X-Roles": "tenant-admin,user"
                 }
                 r = await client.get("/api/v1/commands", headers=headers)
                 assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
@@ -113,29 +115,40 @@ def test_service_account_token_expiration():
         "MOTET_API_KEY": "test-key",
         "MOTET_REDIS_URL": os.getenv("MOTET_REDIS_URL", "redis://localhost:6379/0")
     }):
-        app = create_app()
+        create_app()
         
         # Create service account token with very short expiration
         redis_client = get_sync_redis_client("test_service_accounts")
         sa_manager = ServiceAccountManager(redis_client)
         
-        # Note: This test would require time manipulation to properly test expiration
-        # For now, we test the verification logic
-        
-        token = sa_manager.create_service_account(
+        token = create_catalogued_service_account(sa_manager,
             name="test-expired",
             tenant_id="test-tenant",
-            motet_id="production",
-            roles=["admin"],
+            project_id="production",
+            roles=["tenant-admin"],
             created_by="test@example.com",
-            expires_days=0  # Expires immediately (in practice, this means expired)
+            expires_days=1,
         )
-        
-        # Token should be invalid immediately (or very soon)
-        token_meta = sa_manager.verify_service_account(token)
-        # May be None if expired, or valid if expiration check has grace period
-        # This test verifies the expiration logic exists
-        
+        assert sa_manager.verify_service_account(token) is not None
+
+        # Two days on, the one-day token is refused.
+        import motet.core.security.service_accounts as sa_module
+        from datetime import datetime as real_datetime, timedelta, timezone
+
+        later = real_datetime.now(timezone.utc) + timedelta(days=2)
+
+        class _Later(real_datetime):
+            @classmethod
+            def utcnow(cls):
+                return later.replace(tzinfo=None)
+
+            @classmethod
+            def now(cls, tz=None):
+                return later if tz else later.replace(tzinfo=None)
+
+        with patch.object(sa_module, "datetime", _Later):
+            assert sa_manager.verify_service_account(token) is None
+
         # Cleanup
         sa_manager.revoke_service_account(token)
 
@@ -152,11 +165,11 @@ def test_service_account_token_revocation():
         redis_client = get_sync_redis_client("test_service_accounts")
         sa_manager = ServiceAccountManager(redis_client)
         
-        token = sa_manager.create_service_account(
+        token = create_catalogued_service_account(sa_manager,
             name="test-revocation",
             tenant_id="test-tenant",
-            motet_id="production",
-            roles=["admin"],
+            project_id="production",
+            roles=["tenant-admin"],
             created_by="test@example.com",
             expires_days=1
         )

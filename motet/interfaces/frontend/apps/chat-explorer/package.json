@@ -7,8 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "lint": "eslint --ext .ts,.tsx src",
-    "test": "npx --yes tsx --test src/hooks/conversationHistoryApply.test.ts src/hooks/useChatProcessing.test.ts"
+    "test": "npx --yes tsx --test src/utils/conversationLink.test.ts src/hooks/conversationHistoryApply.test.ts src/hooks/useChatProcessing.test.ts src/hooks/turnRetry.test.ts src/hooks/replyVisibility.test.ts src/hooks/visiblePolling.test.ts src/components/LockboxCard.test.tsx src/components/WorkspaceCredentials.test.tsx src/components/KeepRunningControl.test.tsx src/components/KeepRunningCard.test.tsx src/components/ScheduleAccounts.test.tsx src/utils/memoryFacts.test.ts src/api/memoryFacts.test.ts src/api/files.test.ts src/api/fileRows.test.ts src/api/privacy.test.ts src/api/support.test.ts src/api/approvals.test.ts src/api/workspaces.test.ts src/api/previews.test.ts src/api/automations.test.ts src/api/conversationSearch.test.ts src/utils/surfaces.test.ts src/utils/conversationTree.test.ts"
   },
   "dependencies": {
     "@ant-design/icons": "^5.4.0",
@@ -16,7 +15,7 @@
     "@ant-design/x-markdown": "^2.1.0",
     "@ant-design/x-sdk": "^2.1.0",
     "antd": "^6.0.1",
-    "mermaid": "^11.12.2",
+    "mermaid": "^12.4.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
@@ -24,9 +23,10 @@
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.3",
-    "eslint": "^8.57.0",
-    "eslint-plugin-react-hooks": "^4.6.0",
     "typescript": "^5.6.3",
     "vite": "^5.2.0"
+  },
+  "overrides": {
+    "mermaid": "^12.4.1"
   }
 }

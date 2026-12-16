@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-22
+Last Modified: 2026-11-18
 
 Description:
     Single source of truth for registering all built-in agent tools onto a
@@ -33,6 +33,9 @@ Usage:
 
 Notes:
     - Adding a new built-in tool is a single-line edit to ``_BUILTIN_TOOL_SPECS``.
+    - One entry registers the device tools (``motet.core.devices.tools``):
+      every worker holds their schemas, and their calls run on the
+      organization's device broker seat.
     - A drift guard test (tests/unit/core/tools/test_builtin_registration.py)
       asserts every registrar in the table ends up in the registry.
 """
@@ -51,19 +54,14 @@ logger = structlog.get_logger(__name__)
 # Each entry is (label, module_name, register_attr) where module_name is relative
 # to this package and register_attr is the registration callable on that module.
 _BUILTIN_TOOL_SPECS: List[Tuple[str, str, str]] = [
-    ("file_read", "file_read", "register"),
-    ("file_write", "file_write", "register"),
-    ("file_edit", "file_edit", "register"),
-    ("file_search", "file_search", "register"),
-    ("file_grep", "file_grep", "register"),
-    ("clipboard_read", "clipboard_read", "register"),
-    ("clipboard_write", "clipboard_write", "register"),
-    ("host_exec", "host_exec", "register"),
-    ("worker_exec", "worker_exec", "register"),
-    ("edge_exec", "edge_exec", "register"),
-    ("workspace_shell_exec", "workspace_shell_exec", "register"),
+    # The device tools (motet.core.devices.tools: ``...`` reaches motet.core from this package).
+    ("device_tools", "..devices.tools", "register"),
+    ("code_shell", "code_shell", "register"),
+    ("skill_shell", "skill_shell", "register"),
+    ("workspace_files", "workspace_files", "register"),
+    ("workspace_processes", "workspace_processes", "register"),
+    ("workspace_previews", "workspace_previews", "register"),
     ("activate_skill", "activate_skill", "register"),
-    ("process_control", "process_control", "register"),
     ("http_get", "http_get", "register"),
     ("http_get_browser", "http_get_browser", "register_browser"),
     ("http_post", "http_post", "register"),
@@ -71,24 +69,23 @@ _BUILTIN_TOOL_SPECS: List[Tuple[str, str, str]] = [
     ("current_time", "current_time", "register"),
     ("memory_store", "memory_store", "register"),
     ("memory_recall", "memory_recall", "register"),
-    ("memory_tag", "memory_tag", "register"),
     ("memory_forget", "memory_forget", "register"),
-    ("note", "note", "register"),
+    ("conversation_search", "conversation_search", "register"),
     ("tool_describe", "tool_describe", "register"),
     ("tool_call", "tool_call", "register"),
     ("tools_list", "tools_list", "register"),
     ("tools_search", "tools_search", "register"),
     ("search_artifacts", "search_artifacts", "register"),
     ("artifact_read", "artifact_read", "register"),
+    ("artifact_list", "artifact_list", "register"),
     ("artifact_view", "artifact_view", "register"),
     ("image_generation", "image_generation", "register"),
     ("web_search", "web_search", "register"),
     ("spawn_agents", "spawn_agents", "register"),
     ("handoff", "handoff", "register"),
-    ("oauth_login", "oauth_login", "register"),
-    ("oauth_list", "oauth_list", "register"),
-    ("oauth_logout", "oauth_logout", "register"),
-    ("oauth_download_url_with_token", "oauth_download_url_with_token", "register"),
+    ("lockbox_ask", "lockbox_ask", "register"),
+    ("lockbox_list", "lockbox_list", "register"),
+    ("lockbox_remove", "lockbox_remove", "register"),
     ("schedule_command", "schedule_command", "register"),
     ("scheduled_commands_list", "scheduled_commands_list", "register"),
     ("manage_schedule", "manage_schedule", "register"),

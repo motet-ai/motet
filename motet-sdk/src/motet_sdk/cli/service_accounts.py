@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-30
 
 Description:
     CLI commands for managing service account tokens over the public API.
@@ -17,21 +17,31 @@ Description:
 
 Dependencies:
     - click: CLI framework
-    - requests: API communication
-    - motet.cli._auth: Authentication helper
+    - motet_sdk.cli._api: API requests and their errors
+    - motet_sdk.cli._auth: Authentication helper
+    - motet_sdk.cli._output: --json and the failure contract
 
 Usage:
-    motet-cli service-account create --name ci-pipeline --tenant acme-corp --roles admin,ci --store
-    motet-cli service-account create --name cursor --roles member \
+    motet service-account create --name ci-deploy --tenant acme-corp        # deploy scope, 90 days
+    motet service-account create --name cursor --scope api \
         --facade-mode agent --allowed-models 'openai/*,deepseek/*' \
         --force-thinking --agent-id cursor.backend
-    motet-cli service-account list
-    motet-cli service-account revoke <token>
+    motet service-account list [--json]
+    motet service-account revoke <token>
 
 Notes:
-    - Service accounts are stored in Redis by the API backend
+    - ``--scope deploy`` (the default) gives a token that reaches only the
+      deploy routes (``motet deploy`` in CI); ``--scope api`` one that
+      reaches every route its roles allow. ``--expires-days`` is 90 by
+      default, 365 at most
     - Tokens are prefixed with "sa_" for identification
-    - Part of Week 2-3: CLI JWT Support
+    - Creating, listing and revoking need ``tenant-admin`` (own tenant, roles
+      the caller holds) or a platform admin role (any tenant, any role); the
+      API answers 403 otherwise. ``list`` without ``--tenant`` shows every
+      tenant's accounts to a platform admin, the caller's own to a tenant admin
+    - The project is ``--project``, else the stored credentials'
+      ``X-Project-Id``, else ``MOTET_PROJECT_ID``, else ``default``
+    - ``create --json`` and ``list --json`` print the API's answer
 """
 
 from __future__ import annotations
@@ -40,11 +50,10 @@ import os
 from typing import Optional
 
 import click
-import requests
 
 from ._api import api_request, api_url_option
-from ._auth import get_api_headers, store_credentials
-from motet.core.config import Config
+from ._auth import forget_service_account_token, get_api_headers, stack_key, store_credentials
+from ._output import emit_json, json_option
 
 API_TIMEOUT_SECONDS = 30
 
@@ -58,9 +67,16 @@ def service_account_group() -> None:
 @service_account_group.command("create")
 @click.option("--name", required=True, help="Service account name (e.g., 'ci-pipeline')")
 @click.option("--tenant", help="Tenant ID (optional)")
-@click.option("--motet", help="Motet/environment ID (optional)")
-@click.option("--roles", required=True, help="Comma-separated roles (e.g., 'admin,ci')")
-@click.option("--expires-days", default=365, type=int, help="Expiration in days (default: 365)")
+@click.option("--project", help="Project ID (optional)")
+@click.option(
+    "--roles",
+    default="",
+    help="Comma-separated roles (e.g. 'ci'). Omit for none. A tenant admin grants only roles it holds.",
+)
+@click.option("--scope", type=click.Choice(["deploy", "api"]), default="deploy", show_default=True,
+              help="deploy: only the deploy routes (motet deploy in CI); api: every route its roles allow")
+@click.option("--expires-days", default=90, type=click.IntRange(1, 365), show_default=True,
+              help="Lifetime in days (365 at most)")
 @click.option(
     "--facade-mode",
     type=click.Choice(["passthrough", "hosted_tools", "agent"]),
@@ -93,12 +109,14 @@ def service_account_group() -> None:
     ),
 )
 @click.option("--store", is_flag=True, help="Store token in ~/.motet/credentials.json")
+@json_option()
 @api_url_option()
 def create_service_account(
     name: str,
     tenant: Optional[str],
-    motet: Optional[str],
+    project: Optional[str],
     roles: str,
+    scope: str,
     expires_days: int,
     facade_mode: Optional[str],
     allowed_models: Optional[str],
@@ -106,24 +124,25 @@ def create_service_account(
     force_thinking_effort: Optional[str],
     agent_id: Optional[str],
     store: bool,
+    as_json: bool,
     api_url: str,
 ) -> None:
     """Create a new service account token via the API."""
     headers = get_api_headers()
-    cfg = Config()
     resolved_tenant = tenant or headers.get("X-Tenant-Id") or os.getenv("MOTET_TENANT_ID")
-    resolved_motet = motet or headers.get("X-Motet-Id") or getattr(cfg, "motet_id", None) or os.getenv("MOTET_MOTET_ID", "default")
+    resolved_project = project or headers.get("X-Project-Id") or os.getenv("MOTET_PROJECT_ID") or "default"
 
     if not resolved_tenant:
         raise click.BadParameter("Tenant ID is required (use --tenant or MOTET_TENANT_ID)")
-    if not resolved_motet:
-        raise click.BadParameter("Motet ID is required (use --motet or MOTET_MOTET_ID)")
+    if not resolved_project:
+        raise click.BadParameter("Project ID is required (use --project or MOTET_PROJECT_ID)")
 
     payload = {
         "name": name,
         "tenant_id": resolved_tenant,
-        "motet_id": resolved_motet,
+        "project_id": resolved_project,
         "roles": [r.strip() for r in roles.split(",") if r.strip()],
+        "scope": scope,
         "expires_days": expires_days,
     }
     if facade_mode:
@@ -146,31 +165,37 @@ def create_service_account(
     )
     data = response.json()
     token = data["token"]
+    if store:
+        store_credentials(sa_token=token, api_url=api_url)
+    if as_json:
+        emit_json({**data, "stored": bool(store)})
+        return
 
     click.echo(f"✅ Service account '{name}' created successfully!")
     click.echo("\n🔑 Token (save this - it won't be shown again):")
     click.echo(f"   {token}")
     click.echo("\n📋 Usage:")
     click.echo(f"   export MOTET_SERVICE_ACCOUNT_TOKEN='{token}'")
-    click.echo("   motet-cli commands list")
+    click.echo("   motet deploy" if data.get("scope") == "deploy" else "   motet command list")
+    click.echo(f"\n⏳ Scope {data.get('scope')}; expires {data.get('expires_at')}")
 
     if store:
-        store_credentials(sa_token=token)
-        click.echo("\n💾 Token stored in ~/.motet/credentials.json")
+        click.echo(f"\n💾 Token stored for {stack_key(api_url)} in ~/.motet/credentials.json")
 
 
 @service_account_group.command("list")
-@click.option("--tenant", help="Filter by tenant ID")
-@click.option("--motet", help="Filter by motet/environment ID")
+@click.option("--tenant", help="Filter by tenant ID (omitted: every tenant for a platform admin, your own for a tenant admin)")
+@click.option("--project", help="Filter by project ID")
+@json_option()
 @api_url_option()
-def list_service_accounts(tenant: Optional[str], motet: Optional[str], api_url: str) -> None:
+def list_service_accounts(tenant: Optional[str], project: Optional[str], as_json: bool, api_url: str) -> None:
     """List service accounts via the API."""
     headers = get_api_headers()
     params = {}
     if tenant:
         params["tenant_id"] = tenant
-    if motet:
-        params["motet_id"] = motet
+    if project:
+        params["project_id"] = project
 
     response = api_request(
         "GET",
@@ -179,7 +204,11 @@ def list_service_accounts(tenant: Optional[str], motet: Optional[str], api_url: 
         params=params,
         timeout=API_TIMEOUT_SECONDS,
     )
-    accounts = response.json().get("service_accounts", [])
+    payload = response.json()
+    if as_json:
+        emit_json(payload)
+        return
+    accounts = payload.get("service_accounts", [])
 
     if not accounts:
         click.echo("No service accounts found.")
@@ -188,11 +217,12 @@ def list_service_accounts(tenant: Optional[str], motet: Optional[str], api_url: 
     click.echo(f"\n🔑 Service Accounts ({len(accounts)}):")
     for account in accounts:
         click.echo(f"\n  Name: {account['name']}")
-        click.echo(f"  Token ID: {account['id']}")
+        click.echo(f"  Reference: {account['id']}")
         click.echo(f"  Principal: {account['principal_id']}")
         click.echo(f"  Tenant: {account.get('tenant_id') or '(none)'}")
-        click.echo(f"  Motet: {account.get('motet_id') or '(none)'}")
+        click.echo(f"  Project: {account.get('project_id') or '(none)'}")
         click.echo(f"  Roles: {', '.join(account.get('roles', []))}")
+        click.echo(f"  Scope: {account.get('scope')}")
         click.echo(f"  Created: {account.get('created_at')}")
         click.echo(f"  Expires: {account.get('expires_at')}")
         if account.get("last_used_at"):
@@ -201,37 +231,35 @@ def list_service_accounts(tenant: Optional[str], motet: Optional[str], api_url: 
             click.echo(f"  ⚠️  Revoked: {account['revoked_at']}")
 
 
+def token_reference(token_or_ref: str) -> str:
+    """The reference the API names a token by (``sah_`` + 32 hex of its SHA-256); a reference is returned as is."""
+    import hashlib
+
+    if token_or_ref.startswith("sa_"):
+        return "sah_" + hashlib.sha256(token_or_ref.encode("utf-8")).hexdigest()[:32]
+    return token_or_ref
+
+
 @service_account_group.command("revoke")
 @click.argument("token")
 @api_url_option()
 def revoke_service_account(token: str, api_url: str) -> None:
-    """Revoke a service account token via the API."""
+    """Revoke a service account by its reference (``sah_*`` from ``list``) or its token.
+
+    A token is turned into its reference here, so it never travels in the URL.
+    """
     headers = get_api_headers()
     api_request(
         "DELETE",
-        f"{api_url.rstrip('/')}/api/v1/service-accounts/{token}",
+        f"{api_url.rstrip('/')}/api/v1/service-accounts/{token_reference(token)}",
         headers=headers,
         timeout=API_TIMEOUT_SECONDS,
     )
 
     click.echo("✅ Service account token revoked successfully!")
 
-    from ._auth import get_credentials_path
-    import json
-
-    creds_path = get_credentials_path()
-    if creds_path.exists():
-        try:
-            with open(creds_path) as f:
-                creds = json.load(f)
-            if creds.get("service_account_token") == token:
-                creds.pop("service_account_token", None)
-                with open(creds_path, "w") as f:
-                    json.dump(creds, f, indent=2)
-                creds_path.chmod(0o600)
-                click.echo("💾 Token removed from stored credentials")
-        except Exception:
-            pass
+    if forget_service_account_token(token, api_url):
+        click.echo("💾 Token removed from stored credentials")
 
 
 __all__ = ["service_account_group"]

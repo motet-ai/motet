@@ -4,22 +4,42 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-08-17
+ * Last Modified: 2026-12-08
+ *
+ * Description:
+ *     Automations › Schedules: each row says when it runs, what it runs
+ *     (an agent, a workflow, a tool or a command, linked to its page), how
+ *     its last run went, whom it runs as (its creator), and whether it is
+ *     paused, with suspend, resume and delete. Resume also starts a
+ *     schedule that ended failed again.
+ *
+ * Notes:
+ *     Worker targeting on a new schedule shows to the platform role only
+ *     (``platformOnly``); the API refuses it from anyone else.
  */
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { Typography, Card, Table, Tag, Button, Space, Alert, Statistic, Form, Input, Select, InputNumber, Popconfirm, Modal, Descriptions, Tooltip, theme, Tabs, DatePicker, Collapse } from "antd";
 import { message } from "../antdApp";
 import type { Dayjs } from "dayjs";
 import { ClockCircleOutlined, PlusOutlined, DeleteOutlined, PauseCircleOutlined, PlayCircleOutlined, InfoCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, SyncOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
-import { scopedUrl } from "../api/scope";
+import { scopedPath, scopedUrl } from "../api/scope";
+import { lastRunText, scheduleTarget } from "../api/automationRules";
+import { principalText } from "../api/principals";
+import { fetchSchedules, schedulesKey } from "../api/schedules";
+import { PrincipalName } from "../components/PrincipalName";
+import type { Authority } from "@motet/ui-common";
+import { forReader } from "../components/controlRules";
 import type { Scope } from "../hooks/useScope";
+import { useRecordsRefetch } from "../hooks/useRecordsRefetch";
 
 const { Title, Text } = Typography;
 
 interface SchedulesPageProps {
   scope: Scope;
+  authority: Authority;
 }
 
 interface ScheduleStats {
@@ -34,7 +54,6 @@ interface ScheduleStats {
     immediate: number;
     delayed: number;
     recurring: number;
-    conditional: number;
   };
   command_type_breakdown: Record<string, number>;
   last_updated: string;
@@ -53,6 +72,8 @@ interface Schedule {
   next_execution_at?: string;
   last_execution_at?: string;
   execution_count: number;
+  max_executions?: number | null;
+  recurring_until?: string | null;
   consecutive_failures: number;
   max_consecutive_failures?: number;
   created_at?: string;
@@ -75,19 +96,6 @@ async function fetchScheduleStats(scope: Scope): Promise<ScheduleStats | null> {
     return await response.json();
   } catch {
     return null;
-  }
-}
-
-async function fetchSchedules(scope: Scope): Promise<Schedule[]> {
-  const headers = getAuthHeaders();
-  
-  try {
-    const response = await fetch(scopedUrl("/api/v1/schedules/", scope), { headers });
-    if (!response.ok) return [];
-    const data = await response.json();
-    return Array.isArray(data) ? data : (data.schedules || []);
-  } catch {
-    return [];
   }
 }
 
@@ -183,24 +191,25 @@ async function resumeSchedule(scheduleId: string): Promise<boolean> {
   }
 }
 
-export function SchedulesPage({ scope }: SchedulesPageProps) {
+export function SchedulesPage({ scope, authority }: SchedulesPageProps) {
   const { token: themeToken } = theme.useToken();
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [creating, setCreating] = useState(false);
   const [expandedRows, setExpandedRows] = useState<string[]>([]);
   const [scheduleType, setScheduleType] = useState<"cron" | "interval" | "delayed">("interval");
   const [form] = Form.useForm();
-  
+  const { every } = useRecordsRefetch(["schedules"], [["schedule-stats"], ["schedules"]]);
+
   const { data: stats, isLoading: statsLoading, refetch: refetchStats, dataUpdatedAt } = useQuery({
-    queryKey: ["schedule-stats", scope.tenantId, scope.motetId],
+    queryKey: ["schedule-stats", scope.tenantId, scope.projectId],
     queryFn: () => fetchScheduleStats(scope),
-    refetchInterval: 2000, // Refresh every 2 seconds
+    refetchInterval: every(2000),
   });
 
-  const { data: schedules, isLoading: schedulesLoading, refetch: refetchSchedules } = useQuery({
-    queryKey: ["schedules", scope.tenantId, scope.motetId],
-    queryFn: () => fetchSchedules(scope),
-    refetchInterval: 2000, // Refresh every 2 seconds
+  const { data: schedules, isLoading: schedulesLoading, refetch: refetchSchedules, error: schedulesError } = useQuery({
+    queryKey: schedulesKey(scope),
+    queryFn: () => fetchSchedules<Schedule>(scope),
+    refetchInterval: every(2000),
   });
 
   const formatLastUpdated = (timestamp: number) => {
@@ -220,7 +229,7 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
     staleTime: 300000, // 5 minutes
   });
 
-  const scheduleList = schedules || [];
+  const scheduleList = schedules?.schedules ?? [];
   const commandTypeList = commandTypes || [];
 
   const handleDelete = async (scheduleId: string) => {
@@ -296,6 +305,10 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
       if (values.avoid_worker_ids?.length) scheduleData.avoid_worker_ids = values.avoid_worker_ids;
       if (values.timeout_seconds != null && values.timeout_seconds > 0) scheduleData.timeout_seconds = values.timeout_seconds;
       if (values.max_retries != null && values.max_retries >= 0) scheduleData.max_retries = values.max_retries;
+      if (scheduleType !== "delayed") {
+        if (values.max_executions != null && values.max_executions >= 1) scheduleData.max_executions = values.max_executions;
+        if (values.recurring_until) scheduleData.recurring_until = (values.recurring_until as Dayjs).toISOString();
+      }
 
       const result = await createSchedule(scheduleData);
       if (result.success) {
@@ -344,16 +357,19 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
       ),
     },
     {
-      title: "Command",
+      title: "What it runs",
       dataIndex: "command_type",
       key: "command_type",
       sorter: (a: Schedule, b: Schedule) => (a.command_type || "").localeCompare(b.command_type || ""),
       filters: [...new Set(scheduleList.map(s => s.command_type).filter(Boolean))].map(c => ({ text: c, value: c })),
       onFilter: (value: any, record: Schedule) => record.command_type === value,
-      render: (cmd: string) => <Tag color="blue">{cmd}</Tag>,
+      render: (cmd: string, record: Schedule) => {
+        const target = scheduleTarget(cmd, record.command_data);
+        return <Link to={scopedPath(target.path, scope)}>{target.label}</Link>;
+      },
     },
     {
-      title: "Schedule",
+      title: "When",
       key: "schedule",
       sorter: (a: Schedule, b: Schedule) => (a.interval_seconds || 0) - (b.interval_seconds || 0),
       render: (_: any, record: Schedule) => {
@@ -390,24 +406,37 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
       render: (ts: string) => ts ? new Date(ts).toLocaleString() : "Not scheduled",
     },
     {
-      title: "Runs",
-      dataIndex: "execution_count",
-      key: "execution_count",
-      width: 80,
-      sorter: (a: Schedule, b: Schedule) => (a.execution_count || 0) - (b.execution_count || 0),
-      render: (count: number) => count?.toLocaleString() || "0",
+      title: "Last run",
+      dataIndex: "last_execution_at",
+      key: "last_execution_at",
+      width: 170,
+      render: (ts: string | undefined, record: Schedule) => {
+        const last = lastRunText(record);
+        return (
+          <Space orientation="vertical" size={0}>
+            <Text type={last.failed ? "danger" : undefined}>{last.text}</Text>
+            {ts ? <Text type="secondary" style={{ fontSize: 11 }}>{new Date(ts).toLocaleString()}</Text> : null}
+          </Space>
+        );
+      },
     },
     {
-      title: "Created By",
+      title: "Times run",
+      dataIndex: "execution_count",
+      key: "execution_count",
+      width: 90,
+      sorter: (a: Schedule, b: Schedule) => (a.execution_count || 0) - (b.execution_count || 0),
+      render: (count: number, record: Schedule) =>
+        `${count?.toLocaleString() || "0"}${record.max_executions ? ` / ${record.max_executions.toLocaleString()}` : ""}`,
+    },
+    {
+      title: "Runs as",
       dataIndex: "created_by",
       key: "created_by",
       width: 140,
-      sorter: (a: Schedule, b: Schedule) => (a.created_by || "").localeCompare(b.created_by || ""),
-      render: (principal: string) => principal ? (
-        <Tooltip title={principal}>
-          <Text style={{ fontSize: 11 }}>👤 {principal.length > 12 ? `${principal.slice(0, 12)}...` : principal}</Text>
-        </Tooltip>
-      ) : <Text type="secondary">—</Text>,
+      sorter: (a: Schedule, b: Schedule) => principalText(a.created_by || "", schedules?.principals)
+        .localeCompare(principalText(b.created_by || "", schedules?.principals)),
+      render: (principal: string) => <PrincipalName id={principal} labels={schedules?.principals} fontSize={12} />,
     },
     {
       title: "Actions",
@@ -415,8 +444,8 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
       width: 160,
       render: (_: any, record: Schedule) => (
         <Space size={4}>
-          {record.status?.toLowerCase() === "paused" ? (
-            <Tooltip title="Resume">
+          {["paused", "failed"].includes(record.status?.toLowerCase()) ? (
+            <Tooltip title={record.status?.toLowerCase() === "failed" ? "Start again" : "Resume"}>
               <Button size="small" icon={<PlayCircleOutlined />} onClick={() => handleResume(record.schedule_id)} />
             </Tooltip>
           ) : record.status?.toLowerCase() === "active" ? (
@@ -448,7 +477,7 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
         <Descriptions.Item label="Created">
           {record.created_at ? new Date(record.created_at).toLocaleString() : "—"}
         </Descriptions.Item>
-        <Descriptions.Item label="Tenant">
+        <Descriptions.Item label="Organization">
           {record.tenant_id || "—"}
         </Descriptions.Item>
         <Descriptions.Item label="Last Execution">
@@ -460,7 +489,13 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
             {record.max_consecutive_failures ? ` / ${record.max_consecutive_failures}` : ""}
           </Text>
         </Descriptions.Item>
-        <Descriptions.Item label="Total Executions">{record.execution_count || 0}</Descriptions.Item>
+        <Descriptions.Item label="Total Executions">
+          {record.execution_count || 0}
+          {record.max_executions ? ` / ${record.max_executions}` : ""}
+        </Descriptions.Item>
+        <Descriptions.Item label="Ends">
+          {record.recurring_until ? new Date(record.recurring_until).toLocaleString() : "—"}
+        </Descriptions.Item>
         {record.command_data && Object.keys(record.command_data).length > 0 && (
           <Descriptions.Item label="Command Data" span={3}>
             <pre style={{ 
@@ -532,6 +567,16 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
           />
         </Card>
       </div>
+
+      {schedulesError ? (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 16 }}
+          title="Could not load the schedules"
+          description={schedulesError instanceof Error ? schedulesError.message : String(schedulesError)}
+        />
+      ) : null}
 
       {/* Schedules Table */}
       <Card>
@@ -637,7 +682,33 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
           </Form.Item>
 
           <Collapse
-            items={[
+            items={forReader([
+              ...(scheduleType !== "delayed"
+                ? [
+                    {
+                      key: "limits",
+                      label: "Stop after (optional)",
+                      children: (
+                        <>
+                          <Form.Item
+                            name="max_executions"
+                            label="Max runs"
+                            extra="Stop running after this many runs"
+                          >
+                            <InputNumber min={1} style={{ width: "100%" }} placeholder="No limit" />
+                          </Form.Item>
+                          <Form.Item
+                            name="recurring_until"
+                            label="Run until"
+                            extra="Stop running after this date and time"
+                          >
+                            <DatePicker showTime format="YYYY-MM-DD HH:mm:ss" style={{ width: "100%" }} />
+                          </Form.Item>
+                        </>
+                      ),
+                    },
+                  ]
+                : []),
               {
                 key: "timeout_retries",
                 label: "Timeout & retries (optional)",
@@ -662,6 +733,7 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
               },
               {
                 key: "worker_targeting",
+                platformOnly: true,
                 label: "Worker targeting (optional)",
                 children: (
                   <>
@@ -680,7 +752,7 @@ export function SchedulesPage({ scope }: SchedulesPageProps) {
                   </>
                 ),
               },
-            ]}
+            ], authority)}
           />
 
           <Form.Item style={{ marginTop: 24 }}>

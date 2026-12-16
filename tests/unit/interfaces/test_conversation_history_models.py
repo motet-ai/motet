@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-11-02
 
 Description:
     Validates ConversationHistoryMessage / Attachment and _coerce_conversation_history.
@@ -93,3 +93,23 @@ def test_coerce_filters_invalid_and_keeps_valid() -> None:
     )
     assert len(items) == 2
     assert items[1].agent_id == "core.x"
+
+
+def test_history_message_and_spawn_card_keep_thinking_time() -> None:
+    msg = ConversationHistoryMessage.model_validate(
+        {
+            "role": "assistant",
+            "content": "The ball costs $0.05.",
+            "created_at": "2026-11-02T12:00:00Z",
+            "thinking_text": "Let the ball cost b.",
+            "thinking_ms": 4200,
+            "model_calls": [{"step": 1, "label": "Calling the model", "status": "done", "model": "claude-haiku-5-5"}],
+            "spawn_children": [
+                {"child_conversation_id": "iso-1", "title": "check", "thinking_text": "Look.", "thinking_ms": 1500}
+            ],
+        }
+    )
+    dumped = msg.model_dump(exclude_none=True)
+    assert dumped["thinking_ms"] == 4200
+    assert dumped["model_calls"][0]["model"] == "claude-haiku-5-5"
+    assert dumped["spawn_children"][0]["thinking_ms"] == 1500

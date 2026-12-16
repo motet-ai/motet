@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-21
 
 Description:
     Unit tests for the ADR-0110 structure-aware DOCX preparation strategy. The
@@ -77,7 +77,7 @@ def _context(payload: bytes) -> ArtifactPrepContext:
         ),
         tenant_id="tenant-1",
         principal_id="principal-1",
-        motet_id="motet-1",
+        project_id="motet-1",
         conversation_id="conv-1",
         source_artifact_id="artifact-1",
         artifact_tags=["rag"],
@@ -103,17 +103,42 @@ def test_docx_strategy_emits_heading_and_table_chunks() -> None:
 
     assert result.prep_state == "prep_complete"
     assert result.chunk_cache_key
-    assert [chunk.chunk_kind for chunk in result.chunks] == ["section", "section", "table"]
+    assert [chunk.chunk_kind for chunk in result.chunks] == ["section", "table"]
     assert result.chunks[0].prep_strategy_id == DOCX_STRUCTURED_STRATEGY_ID
     assert isinstance(result.chunks[0].coordinates, TextCoord)
     assert result.chunks[0].coordinates.heading_path == ["EPIC 3: Artifact RAG"]
-    assert "Issue 3.1 describes chunking" in result.chunks[0].content_text
-    assert isinstance(result.chunks[1].coordinates, TextCoord)
-    assert result.chunks[1].coordinates.heading_path == ["EPIC 3: Artifact RAG", "Issue 3.2: Tables"]
-    assert isinstance(result.chunks[2].coordinates, TableCoord)
-    assert result.chunks[2].coordinates.kind == "table"
-    assert result.chunks[2].coordinates.headers == ["Field", "Value"]
-    assert result.chunks[2].coordinates.range == "table:1"
-    assert result.chunks[2].structured_payload is not None
-    assert result.chunks[2].structured_payload["heading_path"] == ["EPIC 3: Artifact RAG", "Issue 3.2: Tables"]
+    assert result.chunks[0].content_text.startswith("EPIC 3: Artifact RAG\n\nIssue 3.1 describes chunking")
+    # The heading over the table leads the table's chunk instead of being a chunk of its own.
+    assert isinstance(result.chunks[1].coordinates, TableCoord)
+    assert result.chunks[1].content_text.startswith("Issue 3.2: Tables\n\nTable 1\n")
+    assert result.chunks[1].coordinates.kind == "table"
+    assert result.chunks[1].coordinates.headers == ["Field", "Value"]
+    assert result.chunks[1].coordinates.range == "table:1"
+    assert result.chunks[1].structured_payload is not None
+    assert result.chunks[1].structured_payload["heading_path"] == ["EPIC 3: Artifact RAG", "Issue 3.2: Tables"]
 
+
+def test_a_heading_is_never_a_chunk_of_its_own() -> None:
+    document = docx.Document()
+    document.add_heading("Leave policy", level=1)
+    document.add_heading("Carry-over", level=2)
+    document.add_paragraph("Up to five unused days carry over into the next year. " * 12)
+    document.add_heading("Retired section", level=1)
+    document.add_heading("Sick leave", level=1)
+    document.add_paragraph("Sick leave needs a note after three days.")
+    document.add_heading("Appendix", level=1)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    context = _context(buffer.getvalue())
+    strategy = DocxStructuredPreparationStrategy()
+
+    chunks = strategy.prepare(strategy.plan(context), context).chunks
+
+    texts = [chunk.content_text for chunk in chunks]
+    assert all(len(text) > 40 for text in texts), texts
+    # Nested headings lead the first chunk of their content.
+    assert texts[0].startswith("Leave policy\n\nCarry-over\n\nUp to five")
+    assert chunks[0].coordinates.heading_path == ["Leave policy", "Carry-over"]
+    # An empty sibling heading is not carried into the next section; a trailing heading is dropped.
+    assert texts[-1] == "Sick leave\n\nSick leave needs a note after three days."
+    assert not any("Retired section" in text or "Appendix" in text for text in texts)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-11-08
 
 Description:
     Resolves the motet-sdk package version from motet-sdk/pyproject.toml
@@ -28,7 +28,7 @@ Notes:
       [project].version. It stays lockstep with the motet runtime
       version until a compatibility matrix is published.
     - A volume-mounted checkout wins over a stale wheel in site-packages.
-    - motet-cli --version uses this value.
+    - motet --version uses this value.
     - The SDK is Apache 2.0 and has no FSL conversion clock.
 """
 

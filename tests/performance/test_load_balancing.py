@@ -1,10 +1,14 @@
 import asyncio
 import httpx
+import pytest
+
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import catalog_test_tenants  # noqa: F401  (fixture)
 
 
+@pytest.mark.distributed  # the chat turns run on workers
+@pytest.mark.usefixtures("catalog_test_tenants")
 def test_scheduler_priority_and_queue_wait(monkeypatch):
-    monkeypatch.setenv("MOTET_SCHEDULER_MAX_CONCURRENT_TASKS", "2")
     monkeypatch.setenv("MOTET_API_KEY", "")
     monkeypatch.setenv("MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS", "true")
     monkeypatch.delenv("MOTET_RATE_LIMIT_PER_MINUTE", raising=False)

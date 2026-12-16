@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-05
+ * Last Modified: 2026-10-24
  *
  * Description:
  *     Calls POST /api/v1/tasks/{task_id}/cancel from the Manage Tasks views.
@@ -13,11 +13,11 @@
  */
 
 import { getAuthHeaders } from "../api/http";
+import { isCommandInProgressStatus } from "./taskFlowShared";
 
+/** A task can be cancelled while it is in flight: dispatched, started or suspended. */
 export function taskStatusIsCancellable(status: string | undefined): boolean {
-  return ["running", "executing", "pending", "suspended"].includes(
-    String(status || "").toLowerCase()
-  );
+  return isCommandInProgressStatus(status);
 }
 
 export async function cancelLiveTask(taskId: string, reason?: string): Promise<void> {

@@ -1,15 +1,33 @@
 """
-Comprehensive tests for Worker Readiness Architecture (ADR-0004)
+Motet - Worker readiness tests
 
-Tests the complete worker lifecycle, state management, and readiness signaling
-as defined in ADR-0004.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-12-11
+
+Description:
+    The worker readiness service with a mocked Valkey client: the worker row
+    (``WorkerInfo``, with the components a worker ``serves`` and
+    ``implements``), registration, the state changes from starting to ready,
+    heartbeats, the ready and registered sets, and the fleet listing.
+
+Dependencies:
+    - motet.core.distributed.worker_readiness: WorkerReadinessService, WorkerInfo, WorkerState
+    - unittest.mock: the Valkey client and the structured-data store
+
+Usage:
+    pytest tests/distributed/test_worker_readiness.py -q
+
+Notes:
+    - No Valkey is reached: every client call is a mock, so the file runs
+      anywhere the runtime imports.
 """
 
 import pytest
 import time
-import json
 from unittest.mock import MagicMock, patch
-from typing import Dict, Any
 
 from motet.core.distributed.worker_readiness import (
     WorkerReadinessService, 
@@ -40,7 +58,7 @@ class TestWorkerInfo:
         worker_info = WorkerInfo(
             worker_id="test-worker-1",
             state=WorkerState.READY,
-            capabilities=["model_inference", "tool_execution"],
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
             last_heartbeat=time.time(),
             warmup_completed=True,
             tool_count=15,
@@ -49,7 +67,8 @@ class TestWorkerInfo:
         
         assert worker_info.worker_id == "test-worker-1"
         assert worker_info.state == WorkerState.READY
-        assert worker_info.capabilities == ["model_inference", "tool_execution"]
+        assert worker_info.serves == ["core", "mcp"]
+        assert worker_info.implements == ["core", "mcp", "runtime"]
         assert worker_info.warmup_completed is True
         assert worker_info.tool_count == 15
         assert worker_info.mcp_tool_count == 8
@@ -59,7 +78,7 @@ class TestWorkerInfo:
         worker_info = WorkerInfo(
             worker_id="test-worker-1",
             state=WorkerState.READY,
-            capabilities=["model_inference"],
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
             last_heartbeat=1234567890.0,
             warmup_completed=True
         )
@@ -68,7 +87,8 @@ class TestWorkerInfo:
         
         assert data["worker_id"] == "test-worker-1"
         assert data["state"] == "ready"  # Enum converted to string
-        assert data["capabilities"] == ["model_inference"]
+        assert data["serves"] == ["core", "mcp"]
+        assert data["implements"] == ["core", "mcp", "runtime"]
         assert data["last_heartbeat"] == 1234567890.0
         assert data["warmup_completed"] is True
     
@@ -77,7 +97,7 @@ class TestWorkerInfo:
         data = {
             "worker_id": "test-worker-1",
             "state": "ready",
-            "capabilities": ["model_inference"],
+            "serves": ['core', 'mcp'], "implements": ['core', 'mcp', 'runtime'],
             "last_heartbeat": 1234567890.0,
             "warmup_completed": True,
             "active_commands": 2,
@@ -92,24 +112,66 @@ class TestWorkerInfo:
         
         assert worker_info.worker_id == "test-worker-1"
         assert worker_info.state == WorkerState.READY
-        assert worker_info.capabilities == ["model_inference"]
+        assert worker_info.serves == ["core", "mcp"]
+        assert worker_info.implements == ["core", "mcp", "runtime"]
         assert worker_info.last_heartbeat == 1234567890.0
         assert worker_info.warmup_completed is True
 
 
 class _RecordingPipeline:
-    """Minimal redis-py pipeline that executes queued HGETALLs against the mock."""
+    """Minimal redis-py pipeline that executes queued ops against the mock."""
 
     def __init__(self, redis):
         self._redis = redis
-        self._keys = []
+        self._ops = []
 
     def hgetall(self, key):
-        self._keys.append(key)
+        self._ops.append(("hgetall", key))
         return self
 
-    def execute(self):
-        return [self._redis.hgetall(key) for key in self._keys]
+    def exists(self, key):
+        self._ops.append(("exists", key))
+        return self
+
+    def hset(self, key, mapping=None, **kwargs):
+        self._ops.append(("hset", key, mapping))
+        return self
+
+    def expire(self, key, ttl):
+        self._ops.append(("expire", key, ttl))
+        return self
+
+    def sadd(self, key, *members):
+        self._ops.append(("sadd", key, members))
+        return self
+
+    def evalsha(self, sha, numkeys, key, delta, now):
+        """The readiness script's adjust: no row answers ``ROW_MISSING``, a row takes ``HINCRBY``."""
+        self._ops.append(("adjust", key, delta))
+        return self
+
+    def execute(self, raise_on_error=True):
+        out = []
+        for op in self._ops:
+            kind = op[0]
+            if kind == "hgetall":
+                out.append(self._redis.hgetall(op[1]))
+            elif kind == "exists":
+                out.append(self._redis.exists(op[1]))
+            elif kind == "hset":
+                out.append(self._redis.hset(op[1], mapping=op[2]))
+            elif kind == "expire":
+                out.append(self._redis.expire(op[1], op[2]))
+            elif kind == "sadd":
+                out.append(self._redis.sadd(op[1], *op[2]))
+            elif kind == "adjust":
+                from motet.core.distributed.readiness_scripts import ROW_MISSING
+
+                if not self._redis.exists(op[1]):
+                    out.append(ROW_MISSING)
+                else:
+                    out.append(self._redis.hincrby(op[1], "active_commands", op[2]))
+        return out
 
 
 @pytest.fixture
@@ -138,6 +200,8 @@ def readiness_service(mock_redis):
     with patch('motet.core.distributed.worker_readiness.get_sync_redis_client', return_value=mock_redis):
         service = WorkerReadinessService()
         service.redis_client = mock_redis
+        # Only the unprefixed scope (blank-pool and platform seats): no tenant in the index.
+        service.fleet_scopes = lambda: [""]
         return service
 
 
@@ -148,8 +212,11 @@ class TestWorkerReadinessService:
         """Test service initialization with distributed lock key."""
         with patch('motet.core.distributed.worker_readiness.get_sync_redis_client', return_value=mock_redis):
             service = WorkerReadinessService()
-        assert service._validation_lock_key == "lock:worker:readiness"
         assert service.WORKERS_KEY_PREFIX == "worker:registration:"
+        # A tenant's seat keeps its rows and sets under its tenant; a blank's are unprefixed.
+        assert service.registration_key("core_1", "acme") == "acme:worker:registration:core_1"
+        assert service.ready_set("acme") == "acme:worker:ready"
+        assert service.ready_set("") == "worker:ready"
         assert service.REGISTERED_WORKERS_SET == "worker:registered"
         assert service.READY_WORKERS_SET == "worker:ready"
         assert service.WORKER_HEARTBEAT_TTL == 120
@@ -158,10 +225,9 @@ class TestWorkerReadinessService:
     def test_register_worker(self, readiness_service, mock_redis):
         """Test worker registration in STARTING state (sync)."""
         worker_id = "test-worker-1"
-        capabilities = ["model_inference", "tool_execution"]
         with patch.object(readiness_service, '_cleanup_stale_worker_entries'):
             with patch('motet.core.distributed.redis_manager.store_structured_data_sync') as mock_store:
-                readiness_service.register_worker(worker_id, capabilities)
+                readiness_service.register_worker(worker_id, serves=["mcp", "core"], implements=["runtime", "core", "mcp"])
                 mock_store.assert_called_once()
                 call_args = mock_store.call_args
                 assert call_args[0][0] == "worker_readiness"
@@ -169,7 +235,8 @@ class TestWorkerReadinessService:
                 stored_data = call_args[0][2]
                 assert stored_data["worker_id"] == worker_id
                 assert stored_data["state"] == "starting"
-                assert stored_data["capabilities"] == capabilities
+                assert stored_data["serves"] == ["core", "mcp"]
+                assert stored_data["implements"] == ["core", "mcp", "runtime"]
                 assert stored_data["warmup_completed"] is False
                 assert stored_data["active_commands"] == 0
                 mock_redis.sadd.assert_called_with("worker:registered", worker_id)
@@ -180,7 +247,7 @@ class TestWorkerReadinessService:
         mock_worker_info = WorkerInfo(
             worker_id=worker_id,
             state=WorkerState.STARTING,
-            capabilities=["model_inference"],
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
             last_heartbeat=1234567890.0,
             warmup_completed=False,
             active_commands=0,
@@ -190,7 +257,7 @@ class TestWorkerReadinessService:
             startup_time=1234567880.0,
             warmup_duration_ms=0
         )
-        with patch.object(readiness_service, 'get_worker_info', return_value=mock_worker_info):
+        with patch.object(readiness_service, '_locate', return_value=("", mock_worker_info)):
             with patch('motet.core.distributed.redis_manager.store_structured_data_sync') as mock_store:
                 with patch('motet.core.distributed.redis_manager.get_sync_redis_client', return_value=mock_redis):
                     readiness_service.update_worker_state(
@@ -213,7 +280,7 @@ class TestWorkerReadinessService:
         mock_worker_info = WorkerInfo(
             worker_id=worker_id,
             state=WorkerState.WARMING,
-            capabilities=["model_inference"],
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
             last_heartbeat=1234567890.0,
             warmup_completed=False,
             active_commands=0,
@@ -223,7 +290,7 @@ class TestWorkerReadinessService:
             startup_time=1234567880.0,
             warmup_duration_ms=0
         )
-        with patch.object(readiness_service, 'get_worker_info', return_value=mock_worker_info):
+        with patch.object(readiness_service, '_locate', return_value=("", mock_worker_info)):
             with patch('motet.core.distributed.redis_manager.store_structured_data_sync') as mock_store:
                 with patch('motet.core.distributed.redis_manager.get_sync_redis_client', return_value=mock_redis):
                     readiness_service.mark_worker_ready(
@@ -242,6 +309,29 @@ class TestWorkerReadinessService:
                 assert "active_commands" not in stored_data
                 mock_redis.sadd.assert_called_with("worker:ready", worker_id)
 
+    def test_touch_worker_ready_when_hash_exists(self, readiness_service, mock_redis):
+        """Snapshot resume refreshes ready membership without a full hash rewrite."""
+        worker_id = "core_fc_blank_1"
+        mock_redis.exists.return_value = 1
+        assert readiness_service.touch_worker_ready(worker_id) is True
+        key = f"worker:registration:{worker_id}"
+        mock_redis.exists.assert_called_with(key)
+        mock_redis.hset.assert_called_once()
+        hset_kwargs = mock_redis.hset.call_args
+        assert hset_kwargs[0][0] == key
+        assert hset_kwargs[1]["mapping"]["state"] == "ready"
+        assert hset_kwargs[1]["mapping"]["warmup_completed"] == "true"
+        mock_redis.expire.assert_called_once_with(key, 600)
+        mock_redis.sadd.assert_any_call("worker:registered", worker_id)
+        mock_redis.sadd.assert_any_call("worker:ready", worker_id)
+
+    def test_touch_worker_ready_missing_hash_returns_false(
+        self, readiness_service, mock_redis
+    ):
+        mock_redis.exists.return_value = 0
+        assert readiness_service.touch_worker_ready("missing") is False
+        mock_redis.hset.assert_not_called()
+
     def test_get_ready_workers(self, readiness_service, mock_redis):
         """Test getting list of ready workers (sync)."""
         mock_redis.smembers.return_value = {b"worker-1", b"worker-2", b"worker-3"}
@@ -252,53 +342,13 @@ class TestWorkerReadinessService:
         assert "worker-3" in ready_workers
         mock_redis.smembers.assert_called_with("worker:ready")
 
-    def test_get_ready_workers_with_capabilities(self, readiness_service, mock_redis):
-        """Test getting ready workers filtered by capabilities (sync)."""
-        mock_redis.smembers.return_value = {"worker-1", "worker-2"}
-        def mock_get_worker_info(worker_id):
-            if worker_id == "worker-1":
-                return WorkerInfo(
-                    worker_id="worker-1",
-                    state=WorkerState.READY,
-                    capabilities=["model_inference", "tool_execution"],
-                    last_heartbeat=1234567890.0,
-                    warmup_completed=True,
-                    active_commands=0,
-                    max_concurrency=6,
-                    tool_count=15,
-                    mcp_tool_count=8,
-                    startup_time=1234567880.0,
-                    warmup_duration_ms=2000
-                )
-            elif worker_id == "worker-2":
-                return WorkerInfo(
-                    worker_id="worker-2",
-                    state=WorkerState.READY,
-                    capabilities=["model_inference"],
-                    last_heartbeat=1234567890.0,
-                    warmup_completed=True,
-                    active_commands=0,
-                    max_concurrency=6,
-                    tool_count=10,
-                    mcp_tool_count=5,
-                    startup_time=1234567880.0,
-                    warmup_duration_ms=1800
-                )
-            return None
-        with patch.object(readiness_service, 'get_worker_info', side_effect=mock_get_worker_info):
-            ready_workers = readiness_service.get_ready_workers(["model_inference"])
-            assert len(ready_workers) == 2
-            ready_workers = readiness_service.get_ready_workers(["tool_execution"])
-            assert len(ready_workers) == 1
-            assert "worker-1" in ready_workers
-
     def test_get_worker_info(self, readiness_service, mock_redis):
         """Test getting detailed worker information (sync)."""
         worker_id = "test-worker-1"
         mock_worker_data = {
             "worker_id": "test-worker-1",
             "state": "ready",
-            "capabilities": ["model_inference", "tool_execution"],
+            "serves": ['core', 'mcp'], "implements": ['core', 'mcp', 'runtime'],
             "last_heartbeat": 1234567890.0,
             "warmup_completed": True,
             "active_commands": 2,
@@ -313,7 +363,8 @@ class TestWorkerReadinessService:
         assert worker_info is not None
         assert worker_info.worker_id == "test-worker-1"
         assert worker_info.state == WorkerState.READY
-        assert worker_info.capabilities == ["model_inference", "tool_execution"]
+        assert worker_info.serves == ["core", "mcp"]
+        assert worker_info.implements == ["core", "mcp", "runtime"]
         assert worker_info.warmup_completed is True
         assert worker_info.tool_count == 15
         assert worker_info.mcp_tool_count == 8
@@ -328,22 +379,62 @@ class TestWorkerReadinessService:
         """Test removing worker from registry (sync)."""
         worker_id = "test-worker-1"
         readiness_service.remove_worker(worker_id)
-        mock_redis.delete.assert_called_with(f"worker:registration:{worker_id}")
+        mock_redis.delete.assert_called_with(f"worker:registration:{worker_id}", f"worker:tools:{worker_id}")
         mock_redis.srem.assert_any_call("worker:ready", worker_id)
         mock_redis.srem.assert_any_call("worker:registered", worker_id)
+
+    def test_cleanup_keeps_ready_worker_with_live_key_ttl(
+        self, readiness_service, mock_redis
+    ):
+        """Guest clock lag must not delete a worker whose Redis TTL is fresh."""
+        worker_id = "core_fc_blank_1"
+        stale = WorkerInfo(
+            worker_id=worker_id,
+            state=WorkerState.READY,
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
+            last_heartbeat=time.time() - 3600,
+            warmup_completed=True,
+        )
+        mock_redis.ttl.return_value = 500
+        with patch.object(
+            readiness_service, "_all_workers_by_scope", return_value={"": {worker_id: stale}}
+        ):
+            with patch.object(readiness_service, "_remove_in_scope") as mock_remove:
+                readiness_service._cleanup_stale_workers()
+        mock_redis.ttl.assert_called_with(f"worker:registration:{worker_id}")
+        mock_remove.assert_not_called()
+
+    def test_cleanup_removes_ready_worker_when_key_ttl_expired(
+        self, readiness_service, mock_redis
+    ):
+        worker_id = "dead-worker"
+        stale = WorkerInfo(
+            worker_id=worker_id,
+            state=WorkerState.READY,
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
+            last_heartbeat=time.time() - 3600,
+            warmup_completed=True,
+        )
+        mock_redis.ttl.return_value = -2
+        with patch.object(
+            readiness_service, "_all_workers_by_scope", return_value={"": {worker_id: stale}}
+        ):
+            with patch.object(readiness_service, "_remove_in_scope") as mock_remove:
+                readiness_service._cleanup_stale_workers()
+        mock_remove.assert_called_once_with(worker_id, "")
 
     def test_get_all_workers(self, readiness_service, mock_redis):
         """Test getting all registered workers including non-ready (sync)."""
         mock_redis.smembers.return_value = {"worker-1", "worker-2"}
         # get_all_workers uses redis_client.hgetall(key); _convert_worker_data_types + WorkerInfo.from_dict
         worker1_data = {
-            "worker_id": "worker-1", "state": "ready", "capabilities": "[\"model_inference\"]",
+            "worker_id": "worker-1", "state": "ready", "serves": "[\"core\"]", "implements": "[\"core\", \"runtime\"]",
             "last_heartbeat": "1234567890.0", "warmup_completed": "True", "active_commands": "0",
             "max_concurrency": "6", "tool_count": "10", "mcp_tool_count": "5",
             "startup_time": "1234567880.0", "warmup_duration_ms": "1500"
         }
         worker2_data = {
-            "worker_id": "worker-2", "state": "busy", "capabilities": "[\"tool_execution\"]",
+            "worker_id": "worker-2", "state": "busy", "serves": "[\"core\"]", "implements": "[\"core\"]",
             "last_heartbeat": "1234567890.0", "warmup_completed": "True", "active_commands": "3",
             "max_concurrency": "6", "tool_count": "10", "mcp_tool_count": "5",
             "startup_time": "1234567880.0", "warmup_duration_ms": "1800"
@@ -365,7 +456,7 @@ class TestWorkerReadinessService:
         """Stale membership entries with no hash are skipped and removed."""
         mock_redis.smembers.return_value = {b"worker-1", b"ghost"}
         worker1_data = {
-            "worker_id": "worker-1", "state": "warming", "capabilities": "[\"model_inference\"]",
+            "worker_id": "worker-1", "state": "warming", "serves": "[\"core\"]", "implements": "[\"core\"]",
             "last_heartbeat": "1234567890.0", "warmup_completed": "False", "active_commands": "0",
             "max_concurrency": "6", "tool_count": "0", "mcp_tool_count": "0",
             "startup_time": "1234567880.0", "warmup_duration_ms": "0"
@@ -427,7 +518,7 @@ class TestWorkerReadinessService:
         worker_data = {
             "worker_id": worker_id,
             "state": "ready",
-            "capabilities": ["model_inference"],
+            "serves": ['core', 'mcp'], "implements": ['core', 'mcp', 'runtime'],
             "last_heartbeat": "1234567890.0",
             "warmup_completed": True,
             "active_commands": 0,
@@ -445,14 +536,13 @@ class TestWorkerReadinessService:
         ), patch(
             "motet.core.distributed.redis_manager.retrieve_structured_data_sync",
             return_value=dict(worker_data),
-        ), patch(
-            "motet.core.distributed.redis_manager.store_structured_data_sync",
-        ) as mock_store:
+        ):
             assert readiness_service.worker_heartbeat(
                 worker_id, active_commands=1
             ) is True
-        stored = mock_store.call_args[0][2]
-        assert "active_commands" not in stored
+        # The heartbeat writes only its own fields, never the row it read.
+        stored = mock_redis.hset.call_args.kwargs["mapping"]
+        assert set(stored) == {"last_heartbeat", "state"}
         assert stored["state"] == "ready"
         mock_redis.hget.assert_called_with(worker_key, "active_commands")
 
@@ -464,7 +554,7 @@ class TestWorkerReadinessService:
         worker_data = {
             "worker_id": worker_id,
             "state": "ready",
-            "capabilities": ["model_inference"],
+            "serves": ['core', 'mcp'], "implements": ['core', 'mcp', 'runtime'],
             "last_heartbeat": "1234567890.0",
             "warmup_completed": True,
             "active_commands": 0,
@@ -482,12 +572,10 @@ class TestWorkerReadinessService:
         ), patch(
             "motet.core.distributed.redis_manager.retrieve_structured_data_sync",
             return_value=dict(worker_data),
-        ), patch(
-            "motet.core.distributed.redis_manager.store_structured_data_sync",
-        ) as mock_store:
+        ):
             readiness_service.worker_heartbeat(worker_id, active_commands=0)
-        stored = mock_store.call_args[0][2]
-        assert "active_commands" not in stored
+        stored = mock_redis.hset.call_args.kwargs["mapping"]
+        assert set(stored) == {"last_heartbeat", "state"}
         assert stored["state"] == "accepting"
 
 
@@ -497,10 +585,9 @@ class TestWorkerLifecycle:
     def test_complete_worker_lifecycle(self, readiness_service, mock_redis):
         """Test the complete worker lifecycle: STARTING → WARMING → READY (sync)."""
         worker_id = "lifecycle-test-worker"
-        capabilities = ["model_inference", "tool_execution"]
         with patch.object(readiness_service, '_cleanup_stale_worker_entries'):
             with patch('motet.core.distributed.redis_manager.store_structured_data_sync') as mock_store:
-                readiness_service.register_worker(worker_id, capabilities, max_concurrency=6)
+                readiness_service.register_worker(worker_id, serves=["core"], implements=["core"], max_concurrency=6)
                 mock_store.assert_called()
                 stored_data = mock_store.call_args[0][2]
                 assert stored_data["state"] == "starting"
@@ -515,10 +602,10 @@ class TestDistributedLockOptimization:
         """Test validation when no changes are needed (no lock acquired)."""
         mock_redis.smembers.return_value = {"worker-1", "worker-2"}
         mock_workers = {
-            "worker-1": WorkerInfo(worker_id="worker-1", state=WorkerState.READY, capabilities=["model_inference"], last_heartbeat=time.time(), warmup_completed=True),
-            "worker-2": WorkerInfo(worker_id="worker-2", state=WorkerState.ACCEPTING, capabilities=["tool_execution"], last_heartbeat=time.time(), warmup_completed=True)
+            "worker-1": WorkerInfo(worker_id="worker-1", state=WorkerState.READY, serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'], last_heartbeat=time.time(), warmup_completed=True),
+            "worker-2": WorkerInfo(worker_id="worker-2", state=WorkerState.ACCEPTING, serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'], last_heartbeat=time.time(), warmup_completed=True)
         }
-        with patch.object(readiness_service, 'get_all_workers', return_value=mock_workers):
+        with patch.object(readiness_service, '_all_workers_by_scope', return_value={"": mock_workers}):
             result = readiness_service._validate_ready_workers_set()
         assert result["total_workers"] == 2
         assert result["ready_set_size"] == 2
@@ -534,12 +621,12 @@ class TestDistributedLockOptimization:
             "worker-1": WorkerInfo(
                 worker_id="worker-1",
                 state=WorkerState.READY,
-                capabilities=["model_inference"],
+                serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
                 last_heartbeat=time.time(),
                 warmup_completed=True,
             ),
         }
-        with patch.object(readiness_service, 'get_all_workers', return_value=mock_workers):
+        with patch.object(readiness_service, '_all_workers_by_scope', return_value={"": mock_workers}):
             result = readiness_service._validate_ready_workers_set()
         assert result["missing_from_set"] == 0
         assert result["stale_in_set"] == 0
@@ -549,11 +636,11 @@ class TestDistributedLockOptimization:
         """Test validation when fixes are needed (lock acquired for writes)."""
         mock_redis.smembers.return_value = {"worker-1", "stale-worker"}
         mock_workers = {
-            "worker-1": WorkerInfo(worker_id="worker-1", state=WorkerState.READY, capabilities=["model_inference"], last_heartbeat=time.time(), warmup_completed=True),
-            "worker-2": WorkerInfo(worker_id="worker-2", state=WorkerState.READY, capabilities=["tool_execution"], last_heartbeat=time.time(), warmup_completed=True)
+            "worker-1": WorkerInfo(worker_id="worker-1", state=WorkerState.READY, serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'], last_heartbeat=time.time(), warmup_completed=True),
+            "worker-2": WorkerInfo(worker_id="worker-2", state=WorkerState.READY, serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'], last_heartbeat=time.time(), warmup_completed=True)
         }
         mock_lock = MagicMock()
-        with patch.object(readiness_service, 'get_all_workers', return_value=mock_workers):
+        with patch.object(readiness_service, '_all_workers_by_scope', return_value={"": mock_workers}):
             with patch('motet.core.distributed.redis_manager.acquire_distributed_lock_sync') as mock_acquire_lock:
                 mock_acquire_lock.return_value = mock_lock
                 result = readiness_service._validate_ready_workers_set()
@@ -570,9 +657,9 @@ class TestDistributedLockOptimization:
         """Test validation when distributed lock cannot be acquired."""
         mock_redis.smembers.return_value = {"worker-1"}
         mock_workers = {
-            "worker-2": WorkerInfo(worker_id="worker-2", state=WorkerState.READY, capabilities=["tool_execution"], last_heartbeat=time.time(), warmup_completed=True)
+            "worker-2": WorkerInfo(worker_id="worker-2", state=WorkerState.READY, serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'], last_heartbeat=time.time(), warmup_completed=True)
         }
-        with patch.object(readiness_service, 'get_all_workers', return_value=mock_workers):
+        with patch.object(readiness_service, '_all_workers_by_scope', return_value={"": mock_workers}):
             with patch('motet.core.distributed.redis_manager.acquire_distributed_lock_sync', return_value=None):
                 result = readiness_service._validate_ready_workers_set()
         assert "error" in result
@@ -586,8 +673,9 @@ class TestDistributedLockOptimization:
         mock_lock = MagicMock()
         with patch('motet.core.distributed.redis_manager.acquire_distributed_lock_sync') as mock_acquire_lock:
             mock_acquire_lock.return_value = mock_lock
-            result = readiness_service._apply_ready_set_fixes(missing_workers, stale_workers)
+            result = readiness_service._apply_ready_set_fixes("", missing_workers, stale_workers)
         mock_acquire_lock.assert_called_once()
+        assert mock_acquire_lock.call_args[0][1] == "lock:platform:worker:readiness"
         mock_redis.sadd.assert_called_once()
         call_args = mock_redis.sadd.call_args[0]
         assert call_args[0] == "worker:ready"
@@ -601,7 +689,7 @@ class TestDistributedLockOptimization:
         missing_workers = {"worker-2"}
         stale_workers = {"stale-worker"}
         with patch('motet.core.distributed.redis_manager.acquire_distributed_lock_sync', return_value=None):
-            result = readiness_service._apply_ready_set_fixes(missing_workers, stale_workers)
+            result = readiness_service._apply_ready_set_fixes("", missing_workers, stale_workers)
         assert result is False
         mock_redis.sadd.assert_not_called()
         mock_redis.srem.assert_not_called()
@@ -628,7 +716,6 @@ class TestWorkerReadinessIntegration:
         with patch('motet.core.distributed.worker_readiness.get_sync_redis_client', return_value=mock_redis):
             service = WorkerReadinessService()
         assert service.redis_client is not None
-        assert service._validation_lock_key == "lock:worker:readiness"
 
 
 class TestWorkerReadinessErrorHandling:
@@ -647,7 +734,7 @@ class TestWorkerReadinessErrorHandling:
         mock_worker_info = WorkerInfo(
             worker_id=worker_id,
             state=WorkerState.READY,
-            capabilities=["model_inference"],
+            serves=['core', 'mcp'], implements=['core', 'mcp', 'runtime'],
             last_heartbeat=time.time(),
             warmup_completed=True,
             active_commands=0,
@@ -657,7 +744,7 @@ class TestWorkerReadinessErrorHandling:
             startup_time=time.time(),
             warmup_duration_ms=2000
         )
-        with patch.object(readiness_service, 'get_worker_info', return_value=mock_worker_info):
+        with patch.object(readiness_service, '_locate', return_value=("", mock_worker_info)):
             with patch('motet.core.distributed.redis_manager.store_structured_data_sync') as mock_store:
                 for i in range(5):
                     readiness_service.update_worker_state(

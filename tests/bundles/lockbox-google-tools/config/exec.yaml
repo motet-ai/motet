@@ -1,0 +1,3 @@
+# A bundle that names a person's entry declares where its code can send it; the seat refuses any other host.
+network:
+  hosts: [www.googleapis.com]

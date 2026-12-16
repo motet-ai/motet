@@ -2,10 +2,10 @@
  * Motet UI Common - Attachments Hook
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-06-15
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Comprehensive file attachment management for chat UIs. Handles the full
@@ -41,7 +41,8 @@
  *     - Ensures only one request is in-flight per artifact ID
  *
  * Dependencies:
- *     - Browser APIs: fetch, FormData, URL.createObjectURL, URL.revokeObjectURL
+ *     - @motet/client: uploadFile, filePreview, videoPlayback and deleteFile (the requests), parseSseBuffer
+ *     - Browser APIs: fetch (the events stream), URL.createObjectURL, URL.revokeObjectURL
  *     - React: useState, useRef, useEffect, useCallback, useMemo
  *     - useAuth: buildAuthHeaders, buildHeaders for authenticated API calls
  *
@@ -64,7 +65,7 @@ import {
   videoDerivationTrackFromEventStatus,
 } from "../types/attachments";
 import type { AuthState } from "../types";
-import { parseSseBuffer } from "../utils";
+import { MotetApiError, deleteFile, filePreview, parseSseBuffer, uploadFile, videoPlayback } from "@motet/client";
 import { buildAuthHeaders, buildHeaders } from "./useAuth";
 
 /**
@@ -72,9 +73,8 @@ import { buildAuthHeaders, buildHeaders } from "./useAuth";
  *
  * @param auth - Current auth state for constructing authenticated headers
  * @param conversationId - Optional conversation ID to associate uploads with
- * @param overrides - Optional model overrides for derivation alignment
  */
-export function useAttachments(auth: AuthState, conversationId?: string, overrides?: any) {
+export function useAttachments(auth: AuthState, conversationId?: string) {
   // ─────────────────────────────────────────────────────────────────────────────
   // STATE: Attachment data and UI state
   // ─────────────────────────────────────────────────────────────────────────────
@@ -898,10 +898,7 @@ export function useAttachments(auth: AuthState, conversationId?: string, overrid
 
     const fetchPromise = (async () => {
       try {
-        const headers = buildAuthHeaders(auth);
-        const response = await fetch(`/api/v1/artifacts/${artifactId}/preview`, { headers });
-        if (!response.ok) return undefined;
-        const blob = await response.blob();
+        const blob = await filePreview({ headers: buildAuthHeaders(auth) }, artifactId);
         const blobUrl = URL.createObjectURL(blob);
         setImageBlobUrls((prev) => {
           const next = new Map(prev);
@@ -940,13 +937,7 @@ export function useAttachments(auth: AuthState, conversationId?: string, overrid
 
     const fetchPromise = (async () => {
       try {
-        const headers = buildAuthHeaders(auth);
-        const response = await fetch(`/api/v1/artifacts/${artifactId}/playback-token`, {
-          method: "POST",
-          headers
-        });
-        if (!response.ok) return undefined;
-        const data = await response.json();
+        const data = await videoPlayback({ headers: buildAuthHeaders(auth) }, artifactId);
         const streamUrl: string | undefined = data?.stream_url;
         if (!streamUrl) return undefined;
         const expiresInMs = (Number(data?.expires_in) || 300) * 1000;
@@ -970,14 +961,10 @@ export function useAttachments(auth: AuthState, conversationId?: string, overrid
 
   const deleteArtifactBestEffort = useCallback(async (artifactId: string): Promise<void> => {
     try {
-      const headers = buildAuthHeaders(auth);
-      const res = await fetch(`/api/v1/artifacts/${artifactId}`, { method: "DELETE", headers });
-      if (!res.ok && res.status !== 404) {
-        const body = await res.text().catch(() => "");
-        console.warn("artifact_delete_failed", artifactId, res.status, body);
-      }
+      await deleteFile({ headers: buildAuthHeaders(auth) }, artifactId);
     } catch (e) {
-      console.warn("artifact_delete_error", artifactId, e);
+      if (e instanceof MotetApiError && e.status === 404) return;
+      console.warn("artifact_delete_failed", artifactId, e);
     }
   }, [auth]);
 
@@ -1001,31 +988,7 @@ export function useAttachments(auth: AuthState, conversationId?: string, overrid
     bytes: number;
     derivations_pending: boolean;
   }> => {
-    const formData = new FormData();
-    formData.append("file", file);
-
-    const url = new URL("/api/v1/artifacts", window.location.origin);
-    if (conversationId) url.searchParams.set("conversation_id", conversationId);
-    const provider = String(overrides?.model_provider || "").trim();
-    const model = String(overrides?.model_name || "").trim();
-    const modelProfile = String(overrides?.model_profile_name || "").trim();
-    if (provider) url.searchParams.set("model_provider", provider);
-    if (model) url.searchParams.set("model_name", model);
-    if (modelProfile) url.searchParams.set("model_profile_name", modelProfile);
-
-    const uploadHeaders = buildAuthHeaders(auth);
-    const response = await fetch(url.toString(), {
-      method: "POST",
-      body: formData,
-      headers: uploadHeaders
-    });
-
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new Error(`Upload failed: ${response.status} ${response.statusText}${body ? ` - ${body}` : ""}`);
-    }
-
-    const data = await response.json();
+    const data = await uploadFile({ headers: buildAuthHeaders(auth) }, file, { conversationId });
 
     const existingExpected = expectedDerivationsRef.current.get(data.artifact_id);
     const existingTotalSteps = totalStepsRef.current.get(data.artifact_id);

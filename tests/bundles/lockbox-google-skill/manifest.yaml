@@ -1,0 +1,7 @@
+format_version: "1"
+type: skills
+namespace: "lockbox-google-skill"
+name: "lockbox-google-skill"
+version: "1.0.0"
+description: "Lockbox test bundle: a skill whose script lists a few Drive files as the person, through the workspace's proxy."
+permissions: {}

@@ -4,9 +4,23 @@ Motet - Upload & Context Injection Integration Test
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-17
+
 Description:
     Integration test for the full upload -> derivation -> context injection flow.
     Requires running services (Redis, Taskiq workers, API).
+
+Dependencies:
+    - requests: the API calls (artifact upload, metadata, listing, chat)
+    - pytest: the integration marker
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner \
+        pytest tests/integration/test_upload_context_injection.py
+
+Notes:
+    - Derivation may run asynchronously; the test waits a few seconds for it.
 """
 
 import pytest
@@ -87,7 +101,7 @@ def test_upload_flow(distributed_stack):
         "stream": False
     }
     
-    # Wait a bit for derivation if async (local workers might be slow)
+    # Wait a bit for derivation if async (workers might be slow)
     # Ideally we poll for metadata to see `derived_artifact_ids` but our API 
     # doesn't expose `derived_artifact_ids` on the *source* artifact metadata easily 
     # (metadata is in the envelope, we might need to fetch it).

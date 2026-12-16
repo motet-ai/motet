@@ -1,11 +1,32 @@
 """
-Integration tests covering identity plumbing from FastAPI down into the
-distributed command context.
+Motet - API Identity Plumbing Integration Tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-10
+
+Description:
+    Integration tests covering identity plumbing from FastAPI down into the
+    distributed command context: the authenticated principal's tenant and
+    project reach the command the route dispatches.
+
+Dependencies:
+    - fastapi.testclient: drives the app built by create_app
+    - motet.core.workers: event observers stubbed out of the lifespan
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner \
+        python -m pytest tests/integration/api/test_identity_plumbing.py -q
+
+Notes:
+    - The autouse fixture replaces the lifespan's event observer start and
+      stop with no-ops so the app starts without the bus.
 """
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from typing import Any, Dict
 
@@ -18,12 +39,7 @@ from motet.interfaces.api.shared.auth import get_current_principal
 from motet.core.commands.command_type_registry import (
     command_type_registry,
 )
-from motet.core.commands.command_data_registry import (
-    command_data_registry,
-)
 import motet.core.workers as workers_module
-import motet.core.workers.invoker_context as invoker_context
-import motet.core.security.oauth_token_refresher as oauth_token_refresher
 import motet.core.workers.event_observer_manager as observer_manager
 @pytest.fixture(autouse=True)
 def disable_background_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,8 +50,6 @@ def disable_background_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(workers_module, "stop_event_observers", _noop_async)
     monkeypatch.setattr(observer_manager, "start_event_observers", _noop_async)
     monkeypatch.setattr(observer_manager, "stop_event_observers", _noop_async)
-    monkeypatch.setattr(oauth_token_refresher, "start_token_refresher", _noop_async)
-    monkeypatch.setattr(oauth_token_refresher, "stop_token_refresher", _noop_async)
 
 
 def _build_client(principal: Principal) -> TestClient:
@@ -50,7 +64,7 @@ def test_run_command_uses_verified_principal_identity(monkeypatch: pytest.Monkey
     principal = Principal(
         id="user-123",
         tenant_id="tenant-xyz",
-        motet_id="motet-prod",
+        project_id="motet-prod",
         roles=["user"],
         claims={"source": "jwt"},
     )
@@ -67,6 +81,7 @@ def test_run_command_uses_verified_principal_identity(monkeypatch: pytest.Monkey
 
     def fake_get(command_type: str, version: str | None = None) -> Any:
         return SimpleNamespace(
+            command_type=command_type,
             implementation=capturing_impl,
             data_class=None,
             metadata=None,
@@ -99,7 +114,7 @@ def test_run_command_honors_service_account_principal(monkeypatch: pytest.Monkey
     principal = Principal(
         id="service-account:ci-bot",
         tenant_id="tenant-ci",
-        motet_id="motet-staging",
+        project_id="motet-staging",
         roles=["automation"],
         claims={"type": "service_account", "name": "ci-bot"},
     )
@@ -115,6 +130,7 @@ def test_run_command_honors_service_account_principal(monkeypatch: pytest.Monkey
 
     def fake_get(command_type: str, version: str | None = None) -> Any:
         return SimpleNamespace(
+            command_type=command_type,
             implementation=capturing_impl,
             data_class=None,
             metadata=None,
@@ -145,7 +161,7 @@ def test_hot_loaded_command_includes_identity_in_transport(monkeypatch: pytest.M
     principal = Principal(
         id="user-hot",
         tenant_id="tenant-hot",
-        motet_id="motet-hot",
+        project_id="motet-hot",
         roles=["user"],
         claims={"source": "jwt"},
     )

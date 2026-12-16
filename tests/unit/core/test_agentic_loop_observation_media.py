@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-29
 
 Description:
     Unit tests for presentation.observation_media: image tools offload
@@ -24,24 +24,24 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from motet.core.reasoning.react.loop_execution import _get_presentation_for_tool
-from motet.core.reasoning.react.loop_observations import (
-    observation_media_from_presentation,
-    resolve_clip_tool_name,
-)
+from motet.core.reasoning.react.loop_observations import dispatched_tool_name
+from motet.core.tools.observation_media import observation_media_from_presentation
 from motet.core.reasoning.react.loop_skills import (
-    _OBSERVATION_MEDIA_SIDECAR_KIND,
-    build_observation_media_sidecar,
-    evict_stale_artifact_view_sidecars,
+    _MEDIA_SIDECAR_KIND,
+    StepImages,
+    build_media_sidecar,
+    evict_stale_media_sidecars,
 )
-from motet.core.tools.builtin.clipboard_read import register as register_clipboard
+from motet.core.devices.tools import register as register_device_tools
 from motet.core.tools.builtin.http_get_browser import register_browser
 from motet.core.tools.builtin.image_generation import register as register_image_generation
 from motet.core.tools.observation_media import (
     collect_observation_media_refs,
+    media_part_dict,
     observation_image_filename,
     offload_inband_observation_images,
     redact_inband_image_payloads,
-    should_attach_observation_media,
+    wants_observation_media,
     store_observation_image_bytes,
 )
 from motet.core.tools.registry import ToolRegistry
@@ -82,14 +82,7 @@ def test_collect_refs_skips_non_image_binary() -> None:
 def test_plain_http_get_browser_text_has_no_media() -> None:
     result = {"status": 200, "title": "Example", "main_content": "Hello"}
     assert collect_observation_media_refs(result) == []
-    assert (
-        should_attach_observation_media(
-            result,
-            observation_media=None,
-            supports_vision=True,
-        )
-        is False
-    )
+    assert wants_observation_media(result, observation_media=None) is False
 
 
 def test_http_get_browser_screenshot_media_attaches() -> None:
@@ -98,15 +91,7 @@ def test_http_get_browser_screenshot_media_attaches() -> None:
         "main_content": "Hello",
         "media": [{"artifact_id": "shot-1", "mime_type": "image/png", "media_type": "image"}],
     }
-    assert should_attach_observation_media(
-        result, observation_media=None, supports_vision=True
-    )
-    assert (
-        should_attach_observation_media(
-            result, observation_media=None, supports_vision=False
-        )
-        is False
-    )
+    assert wants_observation_media(result, observation_media=None)
 
 
 def test_offload_mcp_image_strips_base64() -> None:
@@ -154,15 +139,15 @@ def test_redact_inband_image_payloads() -> None:
 
 
 def test_sidecar_from_presentation_and_artifact() -> None:
-    sidecar = build_observation_media_sidecar(
-        {"tool_call_id": "call-9", "tool_name": "core.image_generation"},
-        [{"artifact_id": "gen-1", "mime_type": "image/png"}],
+    sidecar = build_media_sidecar(
+        [StepImages(tool_call_id="call-9", tool_name="core.image_generation",
+                    media=[{"artifact_id": "gen-1", "mime_type": "image/png"}])],
         current_iteration=2,
     )
     assert sidecar is not None
     assert sidecar.role == "user"
-    assert sidecar.metadata["content_kind"] == _OBSERVATION_MEDIA_SIDECAR_KIND
-    assert sidecar.metadata["tool_call_id"] == "call-9"
+    assert sidecar.metadata["content_kind"] == _MEDIA_SIDECAR_KIND
+    assert sidecar.metadata["tool_call_ids"] == ["call-9"]
     media = [part for part in sidecar.content_parts if isinstance(part, MediaPart)]
     assert [part.artifact_id for part in media] == ["gen-1"]
     text = [part for part in sidecar.content_parts if isinstance(part, TextPart)]
@@ -170,16 +155,16 @@ def test_sidecar_from_presentation_and_artifact() -> None:
 
 
 def test_sidecar_eviction_drops_images_keeps_breadcrumb() -> None:
-    sidecar = build_observation_media_sidecar(
-        {"tool_call_id": "call-2", "tool_name": "mcp.playwright.browser_take_screenshot"},
-        [{"artifact_id": "shot-1", "mime_type": "image/png"}],
+    sidecar = build_media_sidecar(
+        [StepImages(tool_call_id="call-2", tool_name="mcp.playwright.browser_take_screenshot",
+                    media=[{"artifact_id": "shot-1", "mime_type": "image/png"}])],
         current_iteration=1,
     )
     assert sidecar is not None
     history = [sidecar]
-    evict_stale_artifact_view_sidecars(history, current_iteration=2)
+    evict_stale_media_sidecars(history, current_iteration=2)
     assert any(isinstance(part, MediaPart) for part in sidecar.content_parts)
-    evict_stale_artifact_view_sidecars(history, current_iteration=3)
+    evict_stale_media_sidecars(history, current_iteration=3)
     assert not any(isinstance(part, MediaPart) for part in sidecar.content_parts)
     assert any(isinstance(part, TextPart) for part in sidecar.content_parts)
 
@@ -194,7 +179,7 @@ def test_loop_reads_media_after_tool_call_unwrap() -> None:
             return None
 
     motet = SimpleNamespace(tools=FakeTools())
-    subject = resolve_clip_tool_name(
+    subject = dispatched_tool_name(
         "core.tool_call",
         tool_call={"parameters": {"tool_name": "core.image_generation"}},
     )
@@ -203,24 +188,23 @@ def test_loop_reads_media_after_tool_call_unwrap() -> None:
     )
     assert subject == "core.image_generation"
     assert media == "image"
-    assert should_attach_observation_media(
+    assert wants_observation_media(
         {"media": [{"artifact_id": "gen-1", "mime_type": "image/png"}]},
         observation_media=media,
-        supports_vision=True,
     )
 
 
 def test_image_builtins_register_observation_media() -> None:
     registry = ToolRegistry()
     register_image_generation(registry)
-    register_clipboard(registry)
+    register_device_tools(registry)
     register_browser(registry)
     assert (
         observation_media_from_presentation(registry.get("core.image_generation").presentation)
         == "image"
     )
     assert (
-        observation_media_from_presentation(registry.get("core.clipboard_read").presentation)
+        observation_media_from_presentation(registry.get("core.device_clipboard_read").presentation)
         == "image"
     )
     assert (
@@ -234,8 +218,8 @@ def test_observation_image_filename() -> None:
         observation_image_filename("mcp.playwright.browser_take_screenshot", "image/png")
         == "mcp_playwright_browser_take_screenshot.png"
     )
-    assert observation_image_filename("core.clipboard_read", "image/jpeg") == (
-        "core_clipboard_read.jpg"
+    assert observation_image_filename("core.device_clipboard_read", "image/jpeg") == (
+        "core_device_clipboard_read.jpg"
     )
     assert observation_image_filename("", "application/octet-stream") == "tool.png"
 
@@ -276,7 +260,7 @@ def test_store_observation_image_bytes_uses_create_artifact() -> None:
     assert getattr(data, "conversation_id") == "c1"
     assert getattr(data, "trigger_derivations") is True
     assert getattr(data, "include_text_derivation_for_json") is False
-    assert getattr(data, "ttl_seconds") == 604800
+    assert getattr(data, "ttl_seconds") is None  # kept as long as its conversation
     assert getattr(data, "payload") == b"\x89PNG"
     metadata = getattr(data, "metadata")
     assert metadata["source"] == "observation_media"
@@ -286,7 +270,7 @@ def test_store_observation_image_bytes_uses_create_artifact() -> None:
     assert metadata["byte_length"] == 4
 
 
-def test_store_observation_image_bytes_passes_extra_metadata_and_ttl() -> None:
+def test_store_observation_image_bytes_passes_extra_metadata_and_keeps_the_image() -> None:
     captured: dict[str, object] = {}
 
     def _do(cmd: object, data: object) -> dict[str, str]:
@@ -307,17 +291,16 @@ def test_store_observation_image_bytes_passes_extra_metadata_and_ttl() -> None:
         artifact_id = store_observation_image_bytes(
             b"jpeg",
             "image/jpeg",
-            source="clipboard_read",
-            tool_name="core.clipboard_read",
+            source="device_clipboard_read",
+            tool_name="core.device_clipboard_read",
             extra_metadata={"mode": "binary", "mime": "image/jpeg"},
-            ttl_seconds=120,
         )
     assert artifact_id == "art-clip-1"
     data = captured["data"]
-    assert getattr(data, "filename") == "core_clipboard_read.jpg"
-    assert getattr(data, "ttl_seconds") == 120
+    assert getattr(data, "filename") == "core_device_clipboard_read.jpg"
+    assert getattr(data, "ttl_seconds") is None
     metadata = getattr(data, "metadata")
-    assert metadata["source"] == "clipboard_read"
+    assert metadata["source"] == "device_clipboard_read"
     assert metadata["mode"] == "binary"
     assert metadata["mime"] == "image/jpeg"
 
@@ -336,3 +319,19 @@ def test_store_observation_image_bytes_skips_without_identity() -> None:
             store_observation_image_bytes(b"x", "image/png", source="observation_media")
             is None
         )
+
+
+def test_a_file_tools_staged_image_attaches_and_its_reply_media_merges() -> None:
+    """``ok(staged_media=...)`` shows the model an image; ``ok(media=...)`` goes into the turn's reply."""
+    from motet.core.reasoning.react.agentic_loop import _merge_tool_result_media
+    from motet.core.tools.protocol import ok
+
+    viewed = ok({"path": "/scratch/slide-1.png"}, staged_media=[media_part_dict("img-1", "image/png")])
+    assert wants_observation_media(viewed)  # staged_media alone asks; vision decides images or a note
+    assert "media" not in viewed and "sidecar_required" not in viewed
+
+    deck = {"type": "media", "media_type": "file", "mime_type": "application/pdf", "artifact_id": "deck-1",
+            "filename": "deck.pdf"}
+    reply: list = []
+    _merge_tool_result_media(reply, [{"status": "success", "result": ok({"returncode": 0}, media=[deck])}])
+    assert reply == [deck]

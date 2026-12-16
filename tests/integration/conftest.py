@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-05
 
 Description:
     Fixtures for integration tests that dispatch /api/v1/chat to real Taskiq
@@ -18,6 +18,8 @@ Dependencies:
     - motet.core.distributed.worker_readiness: ready-worker gate
     - motet.interfaces.http: create_app
     - httpx: ASGI transport client
+    - tests.fixtures.catalog_projects: ``catalog_test_tenants`` (the API-key
+      and dev-header tenants in the catalog), for suites that opt in
 
 Usage:
     async def test_chat(native_chat_client):
@@ -25,6 +27,9 @@ Usage:
 
 Notes:
     - Do not mark these autouse here; each suite opts in so lane B stays fast
+    - ``LIVE_WORKER_TENANT`` (``test-tenant``) is the tenant the stack's
+      ``worker-1`` / ``worker-2`` serve: a live-worker test sends its
+      commands as that tenant, with a principal of its own
     - mock/mock-small echoes "You said: <prompt>"
 """
 
@@ -39,6 +44,8 @@ import httpx
 import pytest
 
 from motet.interfaces.http import create_app
+from tests.fixtures.catalog_projects import LIVE_WORKER_TENANT, catalog_test_tenants  # noqa: F401  (fixture)
+
 
 
 @pytest.fixture
@@ -51,12 +58,7 @@ def isolated_async_redis():
     from motet.core.distributed import redis_manager
 
     def reset() -> None:
-        manager = redis_manager.get_redis_manager()
-        manager._async_clients.clear()
-        manager._pubsub_clients.clear()
-        manager._async_connection_pool = None
-        manager._pubsub_connection_pool = None
-        manager._initialized = False
+        redis_manager.get_redis_manager().reset_async_clients()
 
     reset()
     yield
@@ -99,10 +101,17 @@ def native_chat_app(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 async def native_chat_client(native_chat_app: Any) -> AsyncIterator[httpx.AsyncClient]:
-    """Authenticated ASGI client with a unique principal/tenant per test."""
+    """Authenticated ASGI client: the live workers' tenant and a unique principal per test.
+
+    The tenant and its ``default`` project are put in the catalog first: the
+    API refuses a request for a project its tenant does not have.
+    """
+    from tests.fixtures.catalog_projects import provision_catalog_project
+
+    provision_catalog_project(LIVE_WORKER_TENANT)
     headers = {
         "X-Principal-Id": f"dist-chat-{uuid.uuid4().hex[:8]}",
-        "X-Tenant-Id": f"tenant-dist-{uuid.uuid4().hex[:8]}",
+        "X-Tenant-Id": LIVE_WORKER_TENANT,
     }
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=native_chat_app),

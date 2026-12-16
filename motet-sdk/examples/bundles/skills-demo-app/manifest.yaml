@@ -1,0 +1,8 @@
+format_version: "1"
+type: app
+namespace: "skills-demo"
+name: "skills-demo-app"
+version: "0.2.0"
+description: "The agents that use the skills-demo bundle."
+depends_on:
+  - skills-demo

@@ -1,4 +1,4 @@
-# Minimal deps for motet/core/tools/mcp_adapters/openapi_adapter_server.py (stdio MCP).
+# Minimal deps for motet/core/mcp/adapters/openapi_adapter_server.py (stdio MCP).
 # Pin fastmcp to match external/workspace-mcp for predictable OpenAPI tool generation.
 fastmcp==2.12.4
 httpx>=0.28.0

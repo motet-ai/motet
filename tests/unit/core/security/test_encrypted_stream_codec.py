@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-20
 
 Description:
     Unit tests for the encrypted Redis Streams codec used to protect stream message bodies
@@ -46,6 +46,11 @@ class DummyEncryptionService:
     def unwrap_key(self, wrapped_blob: Dict[str, Any]) -> bytes:
         return base64.b64decode(wrapped_blob["wrapped_key"])
 
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """A stable tenant key (what a term index key derives from)."""
+        import hashlib
+
+        return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
 def test_roundtrip_encrypts_message_data():
     with patch("motet.core.security.encryption_service.get_encryption_service", return_value=DummyEncryptionService()):
@@ -60,7 +65,13 @@ def test_roundtrip_encrypts_message_data():
         assert "_envelope" in fields
         assert "hello" not in fields["_envelope"]  # ciphertext envelope json should not contain plaintext field
 
-        decoded = decode_encrypted_message_data(envelope_json=fields["_envelope"], context="mcp_stream")
+        decoded = decode_encrypted_message_data(
+            envelope_json=fields["_envelope"],
+            context="mcp_stream",
+            store="mcp_stream",
+            key="mcp:requests#requests:req-1",
+            tenant_id="tenant-a",
+        )
         assert decoded == {"hello": "world"}
 
 

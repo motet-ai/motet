@@ -1,0 +1,14 @@
+format_version: "1"
+type: tools
+namespace: "cred-reader"
+name: "cred-reader"
+version: "1.0.0"
+description: "Hosted bundle test: keeps a value in its own credential space, reads a shared tenant credential (an audit row per read) and schedules its own command with a run limit."
+load_order:
+  - commands
+# What the code may reach through MotetContext. Its own credential space
+# (bundle:cred-reader:*) needs no entry; credentials names the shared tenant
+# credentials it may read (its code receives the value), read-only.
+permissions:
+  credentials: ["audit-test-*"]
+  schedules: manage

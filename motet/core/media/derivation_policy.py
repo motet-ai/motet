@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-05
 
 Description:
     Policy logic for artifact derivation including:
@@ -111,16 +111,6 @@ def select_image_derivation(
         return "detail"
     
     return default
-
-
-def get_default_derivation_name() -> str:
-    """
-    Get the default derivation name for image processing.
-    
-    Returns:
-        "base" - the default derivation for LLM vision input
-    """
-    return "base"
 
 
 # ========================================

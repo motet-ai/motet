@@ -1,46 +1,25 @@
 """
-Tests for command development CLI tools.
-
-Tests:
-- Command validation and mock motet
-- Command listing and info (via API)
+Tests for the commands CLI: listing (via API).
 """
 
-import pytest
-from unittest.mock import Mock, patch, MagicMock
-from motet.cli.testing import create_mock_motet, run_command_test, validate_command_structure
+from unittest.mock import Mock
 
 
-def test_create_mock_motet():
-    """Test creating mock MotetContext."""
-    mock_motet = create_mock_motet(
-        tools_result={"result": "test"},
-        agent_result="AI response"
-    )
-    
-    assert mock_motet.tools is not None
-    assert mock_motet.do is not None  # model inference via motet.do(model_inference, ...)
-    assert mock_motet.memory is not None
-    assert mock_motet.stream_event is not None
-    assert mock_motet.publish_event is not None
+def test_command_list_shows_targeted_projects_from_metadata(monkeypatch):
+    """Projects come from metadata.targeting.project_ids; no targeting means all projects."""
+    from click.testing import CliRunner
+    from motet_sdk.cli.commands import commands_group
 
-
-def test_validate_command_structure():
-    """Test command structure validation."""
-    from motet.core.commands.decorator import distributed_command
-    from motet.core.commands.decorator import MotetContext
-    from pydantic import BaseModel
-    from typing import Dict, Any
-    
-    class TestData(BaseModel):
-        value: str
-    
-    @distributed_command()
-    def test_command(data: TestData, motet: MotetContext) -> Dict[str, Any]:
-        return {"result": "test"}
-    
-    result = validate_command_structure(test_command)
-    
-    assert result["valid"] is True
-    assert "data_class" in result["metadata"]
-
+    rows = [
+        {"command_type": "a.one", "metadata": {"targeting": {"project_ids": ["m1", "m2"]}}},
+        {"command_type": "b.two", "metadata": {}, "motet_compatibility": ["ignored"]},
+    ]
+    resp = Mock()
+    resp.json.return_value = {"commands": rows}
+    monkeypatch.setattr("motet_sdk.cli.commands.get_api_headers", lambda: {"Authorization": "Bearer t"})
+    monkeypatch.setattr("motet_sdk.cli.commands.api_request", lambda *a, **k: resp)
+    result = CliRunner().invoke(commands_group, ["list", "--api-url", "http://localhost:8000"])
+    assert result.exit_code == 0, result.output
+    assert "Projects: m1, m2" in result.output
+    assert "ignored" not in result.output
+    assert "Projects: All (no restrictions)" in result.output

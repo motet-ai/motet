@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for motet.core.conversations.children — the reusable
@@ -61,7 +61,7 @@ class _FakeMotet:
         self.conversation_id = "conv-1"
         self.tenant_id = "t1"
         self.principal_id = "p1"
-        self.motet_id = "default"
+        self.project_id = "default"
         self.memory = object()
         self.redis = _FakeRedis()
 
@@ -291,7 +291,7 @@ def test_complete_child_conversation_persists_reply_and_returns_pointer():
             pointer_agent_id="core.default.spawn-1",
             brief_written=True,
             thinking_text="look it up",
-            tool_summaries=[{"tool_name": "core.web_search"}],
+            tool_summaries=[{"tool_name": "core.web_search", "status": "success"}],
             cost_usd=0.004,
         )
 

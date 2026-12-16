@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "lint": "eslint --ext .ts,.tsx src"
+    "test": "npx --yes tsx --test src/api/organizationLockboxRules.test.ts src/components/scopeRules.test.ts src/components/controlRules.test.ts src/layout/navModel.test.ts src/api/projectDetailRules.test.ts src/api/workspaceAccountRules.test.ts src/api/budgetRules.test.ts src/api/historySizeRules.test.ts src/api/automationRules.test.ts src/api/activityRange.test.ts src/api/memoryFactRules.test.ts src/api/accessRows.test.ts src/api/adminAccessRules.test.ts src/api/peopleFileRules.test.ts src/api/conversationRules.test.ts src/api/privacyRules.test.ts src/api/caseSearchRules.test.ts src/api/logRules.test.ts src/api/commandContentRules.test.ts src/api/supportRules.test.ts src/api/oversightRules.test.ts src/api/actionRecordRules.test.ts src/api/checksRules.test.ts src/api/healthRules.test.ts src/api/vocabulary.test.ts src/api/seatRules.test.ts src/api/costRules.test.ts src/api/peopleRules.test.ts src/api/bundleRules.test.ts src/api/servicesRules.test.ts src/pages/TokenServiceFields.test.tsx src/pages/SignInServiceFields.test.tsx src/api/tenantServerRules.test.ts src/api/seatBudget.test.ts src/api/keptRunningRules.test.ts src/pages/seats/KeptRunningTable.test.tsx src/api/planRules.test.ts src/api/credentialReadRules.test.ts src/api/docsRules.test.ts"
   },
   "dependencies": {
     "@ant-design/icons": "^5.4.0",
@@ -30,5 +30,8 @@
     "@vitejs/plugin-react": "^4.3.3",
     "typescript": "^5.6.3",
     "vite": "^5.2.0"
+  },
+  "overrides": {
+    "mermaid": "^12.4.1"
   }
 }

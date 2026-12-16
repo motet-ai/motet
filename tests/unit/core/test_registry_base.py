@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-09
+Last Modified: 2026-10-16
 
 Description:
     Unit tests for ADR-0079 scoped registry foundation primitives. Validates
@@ -38,13 +38,13 @@ def test_scope_grant_matches_exact_and_wildcards() -> None:
     wildcard = ScopeGrant()
     assert wildcard.matches("tenant-a", "motet-a", "admin", "user-a")
 
-    grant = ScopeGrant(tenant_id="tenant-a", motet_id="motet-a", role="admin", principal_id="user-a")
+    grant = ScopeGrant(tenant_id="tenant-a", project_id="motet-a", role="admin", principal_id="user-a")
     assert grant.matches("tenant-a", "motet-a", "admin", "user-a")
     assert not grant.matches("tenant-b", "motet-a", "admin", "user-a")
 
 
 def test_scope_key_roundtrip_and_fail_closed() -> None:
-    grant = ScopeGrant(tenant_id="tenant-a", motet_id="prod", role="operator", principal_id="user-1")
+    grant = ScopeGrant(tenant_id="tenant-a", project_id="prod", role="operator", principal_id="user-1")
     serialized = grant.to_scope_key()
     parsed = ScopeGrant.from_scope_key(serialized)
     assert parsed == grant
@@ -76,10 +76,10 @@ def test_scoped_registry_visibility_and_namespace_unregistration() -> None:
     )
 
     admin_visible = registry.list_visible(
-        ScopeFilter(tenant_id="tenant-a", motet_id="prod", role="admin", principal_id="user-1")
+        ScopeFilter(tenant_id="tenant-a", project_id="prod", role="admin", principal_id="user-1")
     )
     operator_visible = registry.list_visible(
-        ScopeFilter(tenant_id="tenant-a", motet_id="prod", role="operator", principal_id="user-1")
+        ScopeFilter(tenant_id="tenant-a", project_id="prod", role="operator", principal_id="user-1")
     )
 
     assert set(admin_visible.keys()) == {"core.global", "bundle_a.admin_only"}
@@ -112,17 +112,17 @@ def test_tool_registry_common_api_surface() -> None:
     assert any(e.key == "bundle_x.echo" for e in registry.list_entries())
 
     visible = registry.list_visible(
-        ScopeFilter(tenant_id="tenant-a", motet_id="*", role="*", principal_id="*")
+        ScopeFilter(tenant_id="tenant-a", project_id="*", role="*", principal_id="*")
     )
     hidden = registry.list_visible(
-        ScopeFilter(tenant_id="tenant-b", motet_id="*", role="*", principal_id="*")
+        ScopeFilter(tenant_id="tenant-b", project_id="*", role="*", principal_id="*")
     )
     assert "bundle_x.echo" in visible
     assert "bundle_x.echo" not in hidden
     assert any(
         e.key == "bundle_x.echo"
         for e in registry.list_visible_entries(
-            ScopeFilter(tenant_id="tenant-a", motet_id="*", role="*", principal_id="*")
+            ScopeFilter(tenant_id="tenant-a", project_id="*", role="*", principal_id="*")
         )
     )
 
@@ -143,7 +143,7 @@ def test_command_type_registry_common_api_surface() -> None:
             command_type=key,
             implementation_type=CommandImplementationType.DECORATOR_BASED,
             implementation=lambda data, **kwargs: {"data": data, "kwargs": kwargs},
-            metadata={"capabilities": ["TOOL_EXECUTION"]},
+            metadata={"description": "echo"},
             version="1.0.0",
             bundle_id="bundle_x",
             hot_loadable=True,
@@ -165,17 +165,17 @@ def test_command_type_registry_common_api_surface() -> None:
         assert reg.get_scope(key).namespace == "bundle_x"
 
         visible = reg.list_visible(
-            ScopeFilter(tenant_id="tenant-a", motet_id="*", role="*", principal_id="*")
+            ScopeFilter(tenant_id="tenant-a", project_id="*", role="*", principal_id="*")
         )
         hidden = reg.list_visible(
-            ScopeFilter(tenant_id="tenant-b", motet_id="*", role="*", principal_id="*")
+            ScopeFilter(tenant_id="tenant-b", project_id="*", role="*", principal_id="*")
         )
         assert key in visible
         assert key not in hidden
         assert any(
             e.key == key
             for e in reg.list_visible_entries(
-                ScopeFilter(tenant_id="tenant-a", motet_id="*", role="*", principal_id="*")
+                ScopeFilter(tenant_id="tenant-a", project_id="*", role="*", principal_id="*")
             )
         )
 
@@ -187,6 +187,6 @@ def test_command_type_registry_common_api_surface() -> None:
         removed = reg.unregister_namespace("bundle_x")
         assert key in removed
         assert reg.get(key) is None
-        assert reg.get_versions(key) == []
+        assert not reg.is_registered(key, version="1.0.0")
     finally:
         reg.unregister_namespace("bundle_x")

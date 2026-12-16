@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from tests.fixtures.catalog_projects import create_catalogued_service_account
 
 
 @contextmanager
@@ -42,11 +43,11 @@ def test_service_account_token():
     redis_client = get_sync_redis_client("test_identity_api")
     sa_manager = ServiceAccountManager(redis_client)
     
-    token = sa_manager.create_service_account(
+    token = create_catalogued_service_account(sa_manager,
         name="test-identity-api",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -188,7 +189,7 @@ def test_get_current_principal_with_header_auth():
                     "X-API-Key": "test-key",
                     "X-Principal-Id": "header-user",
                     "X-Tenant-Id": "header-tenant",
-                    "X-Roles": "admin,user"
+                    "X-Roles": "tenant-admin,user"
                 }
                 
                 response = await client.get(
@@ -200,12 +201,12 @@ def test_get_current_principal_with_header_auth():
                 data = response.json()
                 # Principal may come from header (header-user) or API key (api_key) depending on resolution order
                 assert data["id"] in ("header-user", "api_key"), f"Expected header-user or api_key, got {data['id']}"
-                # Tenant may come from header (header-tenant) or default when API key is used
-                assert data["tenant_id"] in ("header-tenant", "default"), f"Expected header-tenant or default, got {data['tenant_id']}"
+                # Tenant may come from header (header-tenant) or operator when API key is used
+                assert data["tenant_id"] in ("header-tenant", "operator"), f"Expected header-tenant or operator, got {data['tenant_id']}"
                 # When principal is from header, roles are present; when api_key, roles may be empty
                 assert isinstance(data["roles"], list)
                 if data["id"] == "header-user":
-                    assert "admin" in data["roles"] and "user" in data["roles"]
+                    assert "tenant-admin" in data["roles"] and "user" in data["roles"]
         
         asyncio.run(_run())
 
@@ -235,8 +236,8 @@ def test_get_current_tenant_with_header_auth():
                 
                 assert response.status_code == 200, f"Expected 200, got {response.status_code}: {response.text}"
                 data = response.json()
-                # Tenant may come from header (custom-tenant) or default when API key is used
-                assert data["tenant_id"] in ("custom-tenant", "default"), f"Expected custom-tenant or default, got {data['tenant_id']}"
+                # Tenant may come from header (custom-tenant) or operator when API key is used
+                assert data["tenant_id"] in ("custom-tenant", "operator"), f"Expected custom-tenant or operator, got {data['tenant_id']}"
         
         asyncio.run(_run())
 

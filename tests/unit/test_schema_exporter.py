@@ -1,7 +1,28 @@
 """
-Unit tests for ToolSchemaExporter (canonical-only, ADR-0137).
+Motet - Tool Schema Exporter Tests
 
-Tests canonical export, caching, and JSON Schema extraction.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-11-05
+
+Description:
+    Unit tests for ToolSchemaExporter: canonical schema export, caching,
+    and JSON Schema extraction from Pydantic parameter models (including
+    nested models emitted under $defs).
+
+Dependencies:
+    - pytest: test framework
+    - pydantic: parameter models the exporter reads
+    - motet.core.tools.schema_exporter: ToolSchemaExporter under test
+
+Usage:
+    pytest tests/unit/test_schema_exporter.py -q
+
+Notes:
+    - The exporter emits canonical tool names only; provider adapters own
+      wire-format rendering.
 """
 
 import pytest
@@ -98,6 +119,21 @@ class TestToolSchemaExporter:
 
         assert len(tools) == 2
 
+    def test_failed_scoped_listing_exports_no_tools(self, mock_registry, monkeypatch):
+        """Inside a command a failed scoped listing never falls back to the unscoped registry list."""
+        from types import SimpleNamespace
+
+        from motet.core.commands import decorator
+
+        monkeypatch.setattr(decorator, "get_motet_context", lambda: SimpleNamespace(
+            tenant_id="acme", project_id="p1", principal_id="u1"))
+        mock_registry.list_visible.side_effect = ConnectionError("scope index unreadable")
+
+        tools = ToolSchemaExporter(mock_registry).export_canonical()
+
+        assert tools == []
+        mock_registry.list_items.assert_not_called()
+
     def test_export_caching(self, exporter):
         """Test schema export caching."""
         tools1 = exporter.export_canonical()
@@ -118,7 +154,7 @@ class TestToolSchemaExporter:
         """Test cache TTL."""
         import time
 
-        exporter.set_cache_ttl(1)
+        exporter._cache_ttl = 1
         exporter.export_canonical()
         time.sleep(1.1)
         exporter.export_canonical()
@@ -151,9 +187,3 @@ class TestToolSchemaExporter:
         assert schema["type"] == "object"
         assert schema["properties"] == {}
         assert schema["required"] == []
-
-    def test_export_for_provider_removed(self, exporter):
-        """ADR-0137: provider formatters are adapter-owned."""
-        assert not hasattr(exporter, "export_for_provider")
-        assert not hasattr(exporter, "_to_openai_format")
-        assert not hasattr(exporter, "_sanitize_tool_name")

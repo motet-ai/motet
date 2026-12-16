@@ -1,8 +1,5 @@
-import asyncio
-import pytest
 
 from motet.core.tools import registry
-from motet.core import MotetStack, Message, Config
 
 
 def test_registry_describe_and_categories_present():
@@ -16,14 +13,13 @@ def test_registry_describe_and_categories_present():
     assert post is not None
     x = post.get("x-imf") or {}
     obs = x.get("observation", {})
-    # Secure defaults: store False and/or contextualize False (API may expose contextualize only)
-    assert obs.get("store", False) is False or obs.get("contextualize") is False
+    assert obs.get("store", False) is False
     # Ensure file_read avoids storing by default
     read = next((t for t in items if (t.get("name") or "").endswith("file_read") or t.get("name") == "file_read"), None)
     assert read is not None
     rx = read.get("x-imf") or {}
     robs = rx.get("observation", {})
-    assert robs.get("store", False) is False or robs.get("contextualize") is False
+    assert robs.get("store", False) is False
 
 
 

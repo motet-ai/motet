@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-07-25
+Last Modified: 2026-12-14
 
 Description:
     Focused tests for metadata preservation in the distributed orchestrator
-    response aggregation path. These tests ensure terminal stream metadata,
-    including artifact RAG citations, survives non-streaming chat execution.
+    response aggregation path. These tests ensure terminal stream metadata
+    (media, usage) survives non-streaming chat execution, and that the reply
+    holds only the conversation's agent's text, not nested turns' tokens.
 
 Dependencies:
     - pytest for async test execution
@@ -36,22 +37,16 @@ from motet.core.types import Message
 
 
 @pytest.mark.asyncio
-async def test_run_preserves_terminal_artifact_rag_citations(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-streaming run should return terminal citation metadata in Response.raw."""
+async def test_run_preserves_terminal_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-streaming run should return the end frame's metadata in Response.raw."""
 
     orchestrator = DistributedOrchestrator()
-    citations = [
-        {
-            "citation_id": "A1",
-            "source_label": "sample.pdf",
-            "artifact_id": "source-1",
-        }
-    ]
+    media = [{"artifact_id": "image-1", "media_type": "image"}]
 
     async def _stream_events(*args: Any, **kwargs: Any) -> AsyncGenerator[dict[str, Any], None]:
         _ = args, kwargs
         yield {"event": "token", "data": "answer"}
-        yield {"event": "end", "content": "answer", "artifact_rag_citations": citations}
+        yield {"event": "end", "content": "answer", "media": media}
 
     monkeypatch.setattr(orchestrator, "stream_events", _stream_events)
 
@@ -59,7 +54,7 @@ async def test_run_preserves_terminal_artifact_rag_citations(monkeypatch: pytest
 
     assert response.content == "answer"
     assert response.raw is not None
-    assert response.raw["artifact_rag_citations"] == citations
+    assert response.raw["media"] == media
 
 
 @pytest.mark.asyncio
@@ -88,3 +83,32 @@ async def test_run_maps_terminal_usage_onto_response(monkeypatch: pytest.MonkeyP
     assert response.usage_tokens_output == 34
     assert response.raw is not None
     assert response.raw["usage"] == usage
+
+
+@pytest.mark.asyncio
+async def test_run_leaves_nested_turns_tokens_out_of_the_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """dev-ovh 2026-12-14: roundtable's facilitator invited two panelists at
+    once, and the non-streaming reply held both panelists' tokens interleaved
+    mid-word ahead of the facilitator's synthesis."""
+
+    orchestrator = DistributedOrchestrator()
+
+    async def _stream_events(*args: Any, **kwargs: Any) -> AsyncGenerator[dict[str, Any], None]:
+        _ = args, kwargs
+        yield {"event": "agent_turn_start", "agent_id": "roundtable.facilitator"}
+        yield {"event": "token", "data": "Asking two. ", "agent_id": "roundtable.facilitator"}
+        yield {"event": "agent_turn_start", "agent_id": "roundtable.researcher",
+               "parent_agent_id": "roundtable.facilitator"}
+        yield {"event": "token", "data": "Evid", "agent_id": "roundtable.researcher",
+               "parent_agent_id": "roundtable.facilitator"}
+        yield {"event": "token", "data": "Cover", "agent_id": "roundtable.practitioner"}
+        yield {"event": "token", "data": "ence.", "agent_id": "roundtable.researcher",
+               "parent_agent_id": "roundtable.facilitator"}
+        yield {"event": "token", "data": "Synthesis.", "agent_id": "roundtable.facilitator"}
+        yield {"event": "end", "content": "Asking two. Synthesis."}
+
+    monkeypatch.setattr(orchestrator, "stream_events", _stream_events)
+
+    response = await orchestrator.run(object(), [Message(role="user", content="question")])
+
+    assert response.content == "Asking two. Synthesis."

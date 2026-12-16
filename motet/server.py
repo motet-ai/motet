@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-11-11
 
 Description:
     Main server entry point for the Motet distributed framework.
@@ -36,33 +36,76 @@ Notes:
     - Supports development mode with auto-reload
     - Integrates with FastAPI and uvicorn
     - Includes comprehensive startup validation
+    - Beside the public app it serves the internal app
+      (``motet.interfaces.internal_http``: the vault record) on
+      ``MOTET_VAULT_RECORD_PORT`` (default 8010; 0 turns it off; never with
+      ``--reload``). Compose does not publish that port. The public server
+      owns signal handling; the internal one stops when it does.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import os
 import sys
+from typing import Iterator
 
 import uvicorn
+
+from motet.core.utils.env import env_int
+
+
+class _InternalServer(uvicorn.Server):
+    """The internal listener: leaves signals to the public server, stops when it does."""
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        yield
+
+
+def internal_port() -> int:
+    """``MOTET_VAULT_RECORD_PORT``: the internal app's port, 0 for none."""
+    raw = (os.getenv("MOTET_VAULT_RECORD_PORT") or "8010").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+async def serve_public_and_internal(host: str, port: int, record_port: int) -> None:
+    """The public app on ``port`` and the internal app on ``record_port``, one event loop."""
+    public = uvicorn.Server(uvicorn.Config("motet.interfaces.http:app", host=host, port=port, log_level="info"))
+    internal = _InternalServer(
+        uvicorn.Config("motet.interfaces.internal_http:app", host=host, port=record_port, log_level="info")
+    )
+    internal_task = asyncio.create_task(internal.serve())
+    try:
+        await public.serve()
+    finally:
+        internal.should_exit = True
+        await internal_task
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Motet API server")
     parser.add_argument("--host", default=os.getenv("MOTET_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("MOTET_PORT", "8000")))
+    parser.add_argument("--port", type=int, default=env_int("MOTET_PORT", 8000))
     parser.add_argument("--reload", action="store_true", default=False)
     parser.add_argument("--validate", action="store_true", default=False, help="Validate provider config and exit")
     args = parser.parse_args()
 
     if args.validate:
-        from .core.config import Config
-        cfg = Config()
+        from .core.config import get_config
+        cfg = get_config()
         ok = _startup_validation(cfg)
         if not ok:
             print("Startup validation detected issues.")
             sys.exit(1)
         print("Startup validation OK")
+        return
+
+    record_port = internal_port()
+    if record_port and not args.reload:
+        asyncio.run(serve_public_and_internal(args.host, args.port, record_port))
         return
 
     uvicorn.run(

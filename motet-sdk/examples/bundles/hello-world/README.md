@@ -16,8 +16,8 @@ See **`manifest.yaml`** — `description` documents the intended use (simple `he
 Lint and deploy against a dev stack:
 
 ```bash
-motet-cli bundle lint hello-world
-motet-cli bundle hot-deploy ./hello-world
+motet bundle lint hello-world
+motet bundle hot-deploy ./hello-world
 ```
 
 ## Related

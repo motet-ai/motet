@@ -5,10 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-10-14
 
 Description:
-    Unit tests for portal vs bundle-thread placement from transport JSON.
+    Unit tests for portal vs bundle-thread placement from transport JSON:
+    ``core.*`` commands run on the portal, every other command on the bundle
+    thread pool, and an envelope that does not parse stays on the portal.
 
 Dependencies:
     - pytest
@@ -28,13 +30,12 @@ from motet.core.workers.sync_portal import (
 )
 
 
-def _envelope(command_type: str, *, on_loop: bool = False) -> str:
+def _envelope(command_type: str) -> str:
     return json.dumps(
         {
             "envelope": {
                 "command_type": command_type,
                 "command_id": "c1",
-                "on_loop": on_loop,
             },
             "payload": {},
         }
@@ -42,35 +43,15 @@ def _envelope(command_type: str, *, on_loop: bool = False) -> str:
 
 
 def test_peek_core_stays_portal() -> None:
-    placement, command_type, on_loop = peek_command_placement(
-        _envelope("core.tool_execution")
-    )
-    assert placement == "portal"
-    assert command_type == "core.tool_execution"
-    assert on_loop is False
+    assert peek_command_placement(_envelope("core.tool_execution")) == ("portal", "core.tool_execution")
 
 
-def test_peek_bundle_defaults_to_thread() -> None:
-    placement, command_type, on_loop = peek_command_placement(_envelope("acme.scrape"))
-    assert placement == "bundle_thread"
-    assert command_type == "acme.scrape"
-    assert on_loop is False
-
-
-def test_peek_on_loop_opts_into_portal() -> None:
-    placement, command_type, on_loop = peek_command_placement(
-        _envelope("acme.scrape", on_loop=True)
-    )
-    assert placement == "portal"
-    assert command_type == "acme.scrape"
-    assert on_loop is True
+def test_peek_bundle_runs_on_the_bundle_thread() -> None:
+    assert peek_command_placement(_envelope("acme.scrape")) == ("bundle_thread", "acme.scrape")
 
 
 def test_peek_bad_json_stays_portal() -> None:
-    placement, command_type, on_loop = peek_command_placement("not-json")
-    assert placement == "portal"
-    assert command_type == "unknown"
-    assert on_loop is False
+    assert peek_command_placement("not-json") == ("portal", "unknown")
 
 
 def test_run_command_body_bundle_has_no_portal() -> None:
@@ -83,18 +64,6 @@ def test_run_command_body_bundle_has_no_portal() -> None:
     result = asyncio.run(run_command_body(_body, _envelope("acme.scrape")))
     assert result == "ok"
     assert seen == [False]
-
-
-def test_run_command_body_on_loop_has_portal() -> None:
-    seen: list[bool] = []
-
-    def _body(_data: str) -> str:
-        seen.append(has_command_portal())
-        return "ok"
-
-    result = asyncio.run(run_command_body(_body, _envelope("acme.scrape", on_loop=True)))
-    assert result == "ok"
-    assert seen == [True]
 
 
 def test_run_command_body_core_has_portal() -> None:

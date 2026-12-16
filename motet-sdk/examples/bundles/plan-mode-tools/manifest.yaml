@@ -1,0 +1,15 @@
+format_version: "1"
+type: tools
+namespace: "plan-mode"
+name: "plan-mode-tools"
+version: "0.1.0"
+description: "The commands and tools of the plan-mode bundle."
+# Its code reaches the agents and workflows of the plan-mode bundle.
+depends_on:
+  - plan-mode
+load_order:
+  - config
+  - tools
+# What the code may reach through MotetContext (nothing it does not name).
+permissions:
+  commands: ["core.create_artifact"]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-14
+Last Modified: 2026-11-05
 
 Description:
     Lane C coverage for ``/api/v1/chat/ws`` against real Taskiq workers.
@@ -53,9 +53,12 @@ def _workers(ready_workers):
 def test_ws_chat_echoes_prompt_from_worker(native_chat_app) -> None:
     """A streamed WebSocket turn returns the mock echo from a worker."""
     prompt = "distributed ws ping"
+    from tests.fixtures.catalog_projects import LIVE_WORKER_TENANT, provision_catalog_project
+
+    provision_catalog_project(LIVE_WORKER_TENANT)
     headers = {
         "X-Principal-Id": f"dist-ws-{uuid.uuid4().hex[:8]}",
-        "X-Tenant-Id": f"tenant-ws-{uuid.uuid4().hex[:8]}",
+        "X-Tenant-Id": LIVE_WORKER_TENANT,
     }
     with TestClient(native_chat_app) as client:
         with client.websocket_connect("/api/v1/chat/ws", headers=headers) as ws:
@@ -69,14 +72,13 @@ def test_ws_chat_echoes_prompt_from_worker(native_chat_app) -> None:
             saw_end = False
             for _ in range(40):
                 msg = ws.receive_json()
-                if msg.get("error") or msg.get("event") == "error":
+                body = msg.get("data") or {}
+                if msg.get("event") == "error":
                     raise AssertionError(f"worker stream error: {msg}")
-                token = msg.get("token")
-                if isinstance(token, str):
-                    parts.append(token)
-                content = msg.get("content")
-                if isinstance(content, str):
-                    parts.append(content)
+                if msg.get("event") == "token" and isinstance(body.get("t"), str):
+                    parts.append(body["t"])
+                if msg.get("event") == "end" and isinstance(body.get("content"), str):
+                    parts.append(body["content"])
                 if msg.get("event") == "end":
                     saw_end = True
                     break

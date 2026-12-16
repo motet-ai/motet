@@ -1,68 +1,18 @@
-/**
- * Motet - Motet UI Common - Shared Utilities
- *
- * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
- *
- * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
- *
- * Description:
- *     Shared utility functions for Motet UI components.
- *
- * Dependencies:
- *     - None (pure functions)
- *
- * Usage:
- *     import { randomId, debugLog, parseSseBuffer } from "@motet/ui-common/utils";
- */
 
-// Agent display utilities
-export { shortAgentLabel, resolveAgentDisplayName, isSpawnAgentId, spawnAgentOrdinal } from "./agents";
-export type { AgentRegistryEntry } from "./agents";
 export {
-  assistantTurnSlices,
-  assistantTranscriptTurnSlice,
-  asSpawnChildCards,
-  groupTranscriptAssistantTurns,
-  resolvePrimaryAgentKey,
-  resolveTranscriptPrimaryAgentKey,
-  spawnCardsForTurn,
-  peerSpeakerSlices,
-  spawnAgentKeyForChildConversation,
-  projectLiveSpawnChildMessage,
-  resolveDisplayedLiveMessage,
-} from "./assistantTurn";
-export {
-  LiveTurnRegistry,
-  chatOutputConversationId,
-  isRenderableLiveMessage,
-  shouldClearLiveTurn,
-  shouldKeepLiveStreamOverHistory,
-  tagChatOutputConversation,
-} from "./liveTurns";
-export type { LiveTurn } from "./liveTurns";
-export { consumeChatSse, parseSseBuffer } from "./chatSse";
-export type { AssistantTurnSlice, TranscriptHistoryMessage } from "./assistantTurn";
-
-// Execution status formatting
-export {
-  formatCostUsd,
-  formatExecutionStatusLine,
-  groupToolSummariesIntoSteps,
-  isConductorSidebarThought,
-  knownCostUsd,
-  positiveLoopStep,
-  stepsFromAgentStreamSlice,
-  sumKnownCostUsd,
-  toolExecutionsToSummaries,
-  toolSummaryStatusLines,
-} from "./formatting";
-export type { ToolSummaryRow } from "./formatting";
-export { CORE_NAMESPACE, namespaceFromQualifiedName, qualifyWithCoreNamespace } from "./namespacing";
-
-// Thinking / reasoning helpers (always-on models such as Kimi K3)
-export { isAlwaysOnThinkingModel, treatsThinkingAsAlwaysOn } from "./thinking";
+  MAX_TASK_IDS,
+  RECORDS_CHANGED,
+  RECORDS_FALLBACK_MS,
+  RECORDS_MIN_INTERVAL_MS,
+  RecordsFeed,
+  RecordsWatcher,
+  changeConcerns,
+  pollEvery,
+  recordsChangeFrom,
+} from "./recordsFeed";
+export type { FollowedTasks, RecordsChange, RecordsFeedOptions, RecordsWatcherOptions } from "./recordsFeed";
+export { IdleWatch, recordActivity, lastSharedActivity, ACTIVITY_STORAGE_KEY, ACTIVITY_WRITE_MS } from "./idleWatch";
+export type { IdleWatchOptions } from "./idleWatch";
 
 /**
  * Generates a random alphanumeric ID.

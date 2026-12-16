@@ -5,7 +5,7 @@ Tests the cron parsing, validation, and next execution calculation functionality
 """
 
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime
 from unittest.mock import patch
 
 from motet.core.orchestration.scheduling.cron_utils import (
@@ -113,7 +113,7 @@ class TestCronNextExecution:
             mock_datetime.utcnow.return_value = mock_now
             
             # Mock croniter to return a predictable result
-            with patch('motet.core.orchestration.scheduling.cron_utils.croniter') as mock_croniter:
+            with patch('motet.core.orchestration.scheduling.cron_utils._croniter') as mock_croniter:
                 mock_cron_instance = mock_croniter.return_value
                 expected_next = datetime(2024, 1, 1, 12, 1, 0)
                 mock_cron_instance.get_next.return_value = expected_next
@@ -274,3 +274,35 @@ class TestCronIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def test_a_cron_expression_is_read_in_its_time_zone_across_daylight_saving():
+    """09:00 in New York is 14:00 UTC in winter and 13:00 UTC in summer; with no zone it is 09:00 UTC."""
+    from datetime import datetime, timezone
+
+    from motet.core.orchestration.scheduling.cron_utils import get_next_execution_from_cron, timezone_problem
+
+    winter = get_next_execution_from_cron("0 9 * * *", datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc),
+                                          "America/New_York")
+    summer = get_next_execution_from_cron("0 9 * * *", datetime(2026, 7, 6, 12, 0, tzinfo=timezone.utc),
+                                          "America/New_York")
+    assert winter == datetime(2026, 1, 5, 14, 0, tzinfo=timezone.utc)
+    assert summer == datetime(2026, 7, 6, 13, 0, tzinfo=timezone.utc)
+    utc = get_next_execution_from_cron("0 9 * * *", datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc))
+    assert (utc.hour, utc.day) == (9, 6)
+    assert timezone_problem("America/New_York") == "" and timezone_problem(None) == ""
+    assert "not a time zone" in timezone_problem("Mars/Olympus")
+
+
+def test_schedule_data_takes_an_iana_time_zone_and_refuses_another():
+    import pytest
+    from pydantic import ValidationError
+
+    from motet.core.commands.command_data_classes import ScheduleData
+
+    data = ScheduleData(target_command_type="core.agent_turn", target_command_data={}, schedule_type="recurring",
+                        cron_expression="0 9 * * MON", timezone="Europe/Paris")
+    assert data.timezone == "Europe/Paris"
+    with pytest.raises(ValidationError, match="not a time zone"):
+        ScheduleData(target_command_type="core.agent_turn", target_command_data={}, schedule_type="recurring",
+                     cron_expression="0 9 * * MON", timezone="Paris")

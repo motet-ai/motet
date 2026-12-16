@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-10
 
 Description:
     Built-in "help" tool for the Motet distributed framework.
@@ -21,9 +21,20 @@ Description:
     behavior for accurate intent matching.
 
     It returns ranked recommendations and suggested next steps without executing
-    any tools or commands. This reduces the tendency to use external web search
-    for questions that should be answered by system introspection (e.g., "how do
-    I delete a schedule in this system?").
+    any tools or commands, and without schemas. ``core.tools_search`` is the
+    other discovery tool in the sticky prefix: it finds tools and workflows
+    to call now and returns their schemas for ``core.tool_call``. ``help``
+    answers how-to questions about Motet and is the only one that ranks
+    distributed commands (what ``core.schedule_command`` runs). It keeps
+    questions that system introspection answers ("how do I delete a schedule
+    in this system?") away from external web search.
+
+    A how-to question is often answered by Motet's documentation and not by
+    a tool ("how do I connect a device?", "how do I set a budget?"). When
+    pages of the documentation answer the question, the answer names them
+    (``documentation``) with the tool that reads them, ``core.docs_read``.
+    The pages are found by meaning, with the vector the tool search already
+    made of the question, so they cost no second embedding call.
 
 Dependencies:
     - re: Tokenization for schedule intent detection
@@ -31,6 +42,7 @@ Dependencies:
     - typing: Type hints and annotations
     - motet.core.tools.function_discovery_vector_store.FunctionDiscoveryVectorStore: semantic search
     - motet.core.tools.registry.ToolRegistry: tool registry access
+    - motet.core.developer_docs.search: the documentation pages that answer a question
     - motet.core.workflow.WorkflowRegistry: workflow registry access
 
 Usage:
@@ -56,8 +68,11 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 import structlog
 
+from ...developer_docs.search import search_on_worker
+from ..name_hints import model_tool_name
 from ..protocol import ok, err
 from ..registry import ToolRegistry
+from motet.log_safety import content_shape
 
 logger = structlog.get_logger(__name__)
 
@@ -193,8 +208,12 @@ def _search_with_vector_store(
     """
     store = _get_vector_store()
     
-    # Get more results than needed to allow filtering
-    raw_results = store.search_functions(query, top_k=limit * 2, enable_boosting=True)
+    kinds = [kind for kind, wanted in (("tool", include_tools), ("command", include_commands),
+                                       ("workflow", include_workflows)) if wanted]
+    if not kinds:
+        return []
+    # Get more results than needed to allow the adjustments below
+    raw_results = store.search_functions(query, top_k=limit * 2, search_types=kinds)
     
     tokens = _tokenize(query)
     internal_ops = _is_internal_ops_query(tokens)
@@ -205,21 +224,13 @@ def _search_with_vector_store(
     for item in raw_results:
         item_type = item.get("type")
         
-        # Filter by include flags
-        if item_type == "tool" and not include_tools:
-            continue
-        if item_type == "command" and not include_commands:
-            continue
-        if item_type == "workflow" and not include_workflows:
-            continue
-        
         score = item.get("similarity_score", 0.0)
         name = item.get("name", "")
         
         # Apply post-search adjustments for internal ops
         if internal_ops and item_type == "tool":
             # Penalize web search tools for internal operations
-            if name in ("web_search", "core.web_search") or name.startswith("mcp.web-search."):
+            if name == "core.web_search" or name.startswith("mcp.web-search."):
                 score *= 0.1  # Heavy penalty
             # Boost system-category tools
             if item.get("metadata", {}).get("category", "").lower() == "system":
@@ -227,11 +238,11 @@ def _search_with_vector_store(
         
         # Apply schedule-specific boosts
         if schedule_intent and item_type == "tool":
-            if name in ("scheduled_commands_list", "core.scheduled_commands_list") and schedule_intent in {"list", "describe", "unknown"}:
+            if name == "core.scheduled_commands_list" and schedule_intent in {"list", "describe", "unknown"}:
                 score *= 1.5
-            if name in ("schedule_command", "core.schedule_command") and schedule_intent in {"create", "unknown"}:
+            if name == "core.schedule_command" and schedule_intent in {"create", "unknown"}:
                 score *= 1.5
-            if name in ("manage_schedule", "core.manage_schedule") and schedule_intent in {"delete", "cancel", "suspend", "resume", "unknown"}:
+            if name == "core.manage_schedule" and schedule_intent in {"delete", "cancel", "suspend", "resume", "unknown"}:
                 score *= 1.5
         
         # Build recommendation entry
@@ -319,14 +330,23 @@ def _build_next_steps(
         if kind == "tool":
             step["tool_name"] = name
             step["category"] = result.get("category", "general")
-            step["hint"] = "Use tool_describe for full parameter schema."
+            step["hint"] = (
+                f"Call {model_tool_name('core.tool_describe')} for its parameter "
+                f"schema, then call it directly or through {model_tool_name('core.tool_call')}."
+            )
         elif kind == "command":
             step["command_type"] = result.get("command_type")
-            step["hint"] = "Use command_describe to see full data schema before executing."
+            step["hint"] = (
+                f"Call {model_tool_name('core.command_describe')} for its data schema "
+                f"before scheduling it with {model_tool_name('core.schedule_command')}."
+            )
         elif kind == "workflow":
             step["workflow_id"] = result.get("workflow_id")
             step["workflow_name"] = result.get("name", "")
-            step["hint"] = f"Callable as workflow_{result.get('workflow_id')} tool."
+            step["hint"] = (
+                f"Call it as workflow_{result.get('workflow_id')} directly or "
+                f"through {model_tool_name('core.tool_call')}."
+            )
         
         steps.append(step)
     
@@ -385,7 +405,46 @@ def _humanize_next_steps(steps: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
-def _human_summary(*, query: str, internal_ops: bool, next_steps: List[Dict[str, Any]], recs: List[Dict[str, Any]]) -> str:
+_DOCUMENTATION_PAGES = 3
+
+
+def _store_embed_query() -> Optional[Any]:
+    """The discovery store's question embedding: it keeps its last question's vector, so the docs search
+    of the same question makes no second call to the embedding service. None when this process has no store."""
+    try:
+        return _get_vector_store().question_embedder()
+    except RuntimeError:
+        return None
+
+
+def _documentation(query: str) -> Optional[Dict[str, Any]]:
+    """The documentation pages that answer the question, with the tool that reads them; None when none do."""
+    hits = search_on_worker(query, limit=_DOCUMENTATION_PAGES, embed_query=_store_embed_query()).hits
+    if not hits:
+        return None
+    reader = model_tool_name("core.docs_read")
+    return {
+        "note": (
+            "Motet's documentation has pages on this. If the question is how to do something in Motet "
+            f"or how Motet works, read one with {reader} (doc_id, and section to start at the heading) "
+            "before answering."
+        ),
+        "read_with": reader,
+        "pages": [
+            {"doc_id": hit.id, "title": hit.title, **({"section": hit.heading} if hit.heading else {})}
+            for hit in hits
+        ],
+    }
+
+
+def _human_summary(
+    *,
+    query: str,
+    internal_ops: bool,
+    next_steps: List[Dict[str, Any]],
+    recs: List[Dict[str, Any]],
+    documentation: Optional[Dict[str, Any]] = None,
+) -> str:
     """
     Create a short, user-facing summary.
     This should stay concise and defer to structured next_steps for exact params.
@@ -412,6 +471,10 @@ def _human_summary(*, query: str, internal_ops: bool, next_steps: List[Dict[str,
     if human_steps:
         lines.append("Suggested next steps:")
         lines.extend([f"- {s}" for s in human_steps[:4]])
+
+    if documentation:
+        lines.append("In the documentation:")
+        lines.extend(f"- {page['title']} (`{page['doc_id']}`)" for page in documentation["pages"])
 
     return "\n".join(lines).strip()
 
@@ -442,7 +505,7 @@ def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as exc:
         logger.error(
             "help_search_failed",
-            query=query,
+            query=content_shape(query),
             error=str(exc),
             error_type=type(exc).__name__,
             exc_info=True,
@@ -450,17 +513,26 @@ def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
         return err(f"semantic search failed: {exc}")
 
     next_steps = _build_next_steps(query=query, top_results=top_recs, limit=3)
+    documentation = _documentation(query)
 
     # Mode-specific response shaping (best practice: machine vs human output contracts).
     if p.mode == "human":
-        human = {
+        human: Dict[str, Any] = {
             "mode": "human",
             "query": query,
-            "summary": _human_summary(query=query, internal_ops=internal_ops, next_steps=next_steps, recs=top_recs),
+            "summary": _human_summary(
+                query=query,
+                internal_ops=internal_ops,
+                next_steps=next_steps,
+                recs=top_recs,
+                documentation=documentation,
+            ),
             "recommended_next_steps": next_steps,
             # Keep a tiny amount of structured ranking for transparency (but not overwhelming).
             "top_recommendations": top_recs[: min(5, len(top_recs))],
         }
+        if documentation:
+            human["documentation"] = documentation
         return ok(human)
 
     # Default: system mode (compact, machine-actionable).
@@ -472,13 +544,26 @@ def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
         "search_method": "semantic",  # Indicate that semantic search was used
         "policy": {
             "note": (
-                "For internal system operations, prefer first-party discovery (help/tools_search/tool_describe/commands_list/command_describe) "
-                "over external web search."
+                "For internal system operations, prefer first-party discovery "
+                "("
+                + ", ".join(
+                    model_tool_name(n)
+                    for n in (
+                        "core.help",
+                        "core.tools_search",
+                        "core.tool_describe",
+                        "core.commands_list",
+                        "core.command_describe",
+                    )
+                )
+                + ") over external web search."
             )
         },
         "recommendations": top_recs,
         "next_steps": next_steps,
     }
+    if documentation:
+        system["documentation"] = documentation
 
     # Explicitly discourage web search tools for internal ops.
     if internal_ops:
@@ -492,54 +577,27 @@ def run(registry: ToolRegistry, params: Dict[str, Any]) -> Dict[str, Any]:
     return ok(system)
 
 
-def _parse(line: str, trig: str) -> Dict[str, Any]:
-    rest = line[len(trig) :].strip()
-    if not rest:
-        return {}
-
-    # Support key=value tokens (mode=, limit=, include_tools=, etc.)
-    params: Dict[str, Any] = {}
-    # If user writes: help: limit=5 delete schedule
-    tokens = rest.split()
-    non_kv: List[str] = []
-    for tok in tokens:
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip('"').strip("'")
-            if v.lower() in {"true", "false"}:
-                params[k] = v.lower() == "true"
-            else:
-                try:
-                    params[k] = int(v)
-                except Exception:
-                    params[k] = v
-        else:
-            non_kv.append(tok)
-
-    if "query" not in params:
-        params["query"] = " ".join(non_kv).strip() if non_kv else rest
-    return params
-
-
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.help",
         description=(
-            "Internal help router for THIS system. Use when you don't know which tool/command/workflow to call next, "
-            "or when answering 'how do I...?' questions about system operations. "
-            "Examples: 'how do I delete a schedule?', 'how do I connect to Google?', 'how do I list my tasks?', "
-            "'what tool should I use for...?', 'how can I schedule a command?'. "
-            "Searches internal registries (tools, commands, workflows) via semantic search and returns ranked recommendations. "
-            "Best practice: use mode='system' (default) for machine-actionable routing; use mode='human' for user-facing guidance. "
-            "ALWAYS prefer this over external web search for internal system operations (scheduling, OAuth, memory, tools, workflows)."
+            "Answer 'how do I ...?' questions about Motet itself by searching its "
+            "tool, command and workflow registries. Use when you do not know "
+            "which tool, command or workflow fits (e.g. 'how do I delete a "
+            "schedule?', 'how do I connect to Google?'), or need a command to "
+            "schedule with core.schedule_command; only this tool ranks commands. "
+            "Returns ranked recommendations and next steps, without schemas, and "
+            "the documentation pages that cover the question, to read with "
+            "core.docs_read; "
+            "mode='human' adds a short summary to show the user. Do not use it "
+            "to get a tool to call now: core.tools_search returns tools with "
+            "schemas ready for core.tool_call. Prefer this over web search for "
+            "questions about this system (scheduling, OAuth, memory, tools, workflows)."
         ),
         func=lambda p, _r=registry: run(_r, p),
         tool_schema=HelpParams,
         triggers=["help:", "help ", "how do i ", "how to ", "what tool ", "what command ", "how can i "],
-        parse_params=_parse,
         category="system",
-        contextualize_observation=False,
         default_timeout_seconds=15.0,  # Semantic search can take 7+ seconds
         suggested_max_calls=1,
         cost_class="low",
@@ -549,6 +607,7 @@ def register(registry: ToolRegistry) -> None:
             "list", "delete", "create", "manage", "configure", "system", "internal"
         ],
         presentation={
+            "activity": "Looking up how Motet works",
             "user_facing": False,
             "content_kind": "router",
             "modes": ["system", "human"],

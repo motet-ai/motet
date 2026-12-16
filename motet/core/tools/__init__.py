@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-06
 
 Description:
     Tool ecosystem for the Motet distributed framework.
@@ -29,7 +29,7 @@ Usage:
     # Register tools
     registry.register("my_tool", tool_function)
     
-    # Discover tools via embedding search (ADR-0051 / ADR-0074)
+    # Discover tools via embedding search
     from motet.core.tools import ToolDiscoveryService, ToolDiscoveryContext
     discovery = ToolDiscoveryService()
     candidates = discovery.discover_tools(
@@ -57,7 +57,6 @@ from .registry import (  # re-export
     get_tool_execution_context,
 )
 from .distributed_discovery import ToolDiscoveryService, ToolCandidate, ToolDiscoveryContext  # re-export
-from .context_manager import ContextManager, ContextRequirement, ContextPriority, ContextStrategy  # re-export
 from .tool_calls_parser import extract_tool_calls_from_response, parse_tool_calls  # re-export
 from .function_discovery_vector_store import FunctionDiscoveryVectorStore  # re-export
 
@@ -72,7 +71,6 @@ __all__ = [
     "registry", "ToolRegistry", "set_runtime_stack", "get_runtime_stack",
     "get_tool_execution_context", 
     "ToolDiscoveryService", "ToolCandidate", "ToolDiscoveryContext", 
-    "ContextManager", "ContextRequirement", "ContextPriority", "ContextStrategy",
     "extract_tool_calls_from_response", "parse_tool_calls",
     "FunctionDiscoveryVectorStore"  # Semantic search for tool/workflow discovery
 ]

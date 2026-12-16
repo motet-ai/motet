@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-21
 
 Description:
     Lane C checks that chat, streaming, memory list, and a cheap builtin
@@ -26,7 +26,7 @@ Usage:
 Notes:
     - mock-small echoes ``You said: <prompt>``
     - Isolated async Redis prevents empty SSE bodies from a closed event loop
-    - Tool execute uses ``core.note`` (the registered name)
+    - Tool execute uses ``core.current_time`` (read-only, no side effects)
 """
 
 from __future__ import annotations
@@ -40,10 +40,6 @@ import psutil
 import pytest
 
 from tests.integration.conftest import (
-    isolated_async_redis,
-    native_chat_app,
-    native_chat_client,
-    ready_workers,
     sse_assembled_text,
     sse_event_names,
 )
@@ -203,7 +199,7 @@ class TestDistributedStress:
 
         responses = await asyncio.gather(
             *[
-                native_chat_client.get("/api/v1/memories", params={"limit": 5})
+                native_chat_client.get("/api/v1/memories/facts")
                 for _ in range(12)
             ],
             return_exceptions=True,
@@ -218,26 +214,26 @@ class TestDistributedStress:
     async def test_mixed_workload_performance(
         self, native_chat_client, performance_tracker
     ):
-        """Chat, memory list, tool list, and core.note all return 200."""
+        """Chat, memory list, tool list, and core.current_time all return 200."""
         calls = [
             ("chat", _chat(native_chat_client, "mixed chat 0")),
             ("chat", _chat(native_chat_client, "mixed chat 1")),
             ("chat", _chat(native_chat_client, "mixed chat 2")),
-            ("memory", native_chat_client.get("/api/v1/memories", params={"limit": 5})),
-            ("memory", native_chat_client.get("/api/v1/memories", params={"limit": 5})),
+            ("memory", native_chat_client.get("/api/v1/memories/facts")),
+            ("memory", native_chat_client.get("/api/v1/memories/facts")),
             ("tools", native_chat_client.get("/api/v1/tools")),
             (
-                "note",
+                "tool",
                 native_chat_client.post(
                     "/api/v1/tools/execute",
-                    json={"name": "core.note", "params": {"text": "mixed note"}},
+                    json={"name": "core.current_time", "params": {}},
                 ),
             ),
             (
-                "note",
+                "tool",
                 native_chat_client.post(
                     "/api/v1/tools/execute",
-                    json={"name": "core.note", "params": {"text": "mixed note 2"}},
+                    json={"name": "core.current_time", "params": {}},
                 ),
             ),
         ]

@@ -5,25 +5,18 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-02
+Last Modified: 2026-11-06
 
 Description:
-    Guards cross-worker coordination of the shared function discovery index (#156).
-
-    A rebuild is destructive: it drops the vector index and repopulates it from
-    the calling worker's registry. Workers do not have identical registries at
-    startup — MCP tools register asynchronously afterwards — and they do not
-    share a filesystem, so the on-disk manifest made every worker conclude no
-    index existed and rebuild the shared one from its own partial catalog. Each
-    parallel restart therefore evicted whole tool families.
+    Guards how workers share the function discovery manifest (#156). Workers
+    share no filesystem, so the manifest lives in Redis next to the index it
+    describes and the file under ``persist_dir`` is a cache.
 
     These tests pin:
     - the manifest is published to and read from Redis, with the file as cache
     - incremental publishes merge, so one worker cannot evict another's entries
     - removals still take effect through a merge
-    - exactly one worker rebuilds; the rest adopt what it published
-    - a worker that cannot take the writer lock waits rather than rebuilding
-    - waiting is bounded, and giving up is loud
+    - a worker adopts a published catalog, and re-adopting an unchanged one is cheap
 
 Dependencies:
     - motet.core.tools.function_discovery_vector_store: store under test
@@ -51,7 +44,7 @@ from motet.core.tools.function_discovery_vector_store import FunctionDiscoveryVe
 
 MANIFEST_KEY = "motet:function_discovery:manifest"
 INDEX_NAME = "imf_function_discovery_idx"
-MODEL = "sentence-transformers/all-MiniLM-L12-v2"
+MODEL = "google/embeddinggemma-2"
 
 
 class _WatchError(Exception):
@@ -125,27 +118,6 @@ class _FakeSharedRedis:
         return pipe
 
 
-class _FakeLock:
-    """Single-holder lock whose acquire returns None when already held."""
-
-    def __init__(self) -> None:
-        self.held_by: Optional[str] = None
-        self.acquisitions = 0
-
-    def factory(self, owner: str):
-        def _acquire():
-            if self.held_by is not None:
-                return None
-            self.held_by = owner
-            self.acquisitions += 1
-            return SimpleNamespace(release_sync=self._release)
-
-        return _acquire
-
-    def _release(self) -> None:
-        self.held_by = None
-
-
 def _tool(description: str) -> SimpleNamespace:
     return SimpleNamespace(
         description=description, category="general", keywords=[], tool_schema=None
@@ -160,10 +132,12 @@ def _store(redis: Optional[_FakeSharedRedis], *, tmp_path: Any = None) -> Functi
     store._id_to_entry = {}
     store._removed_doc_ids = set()
     store._keyword_index_cache = None
+    store._adopted_manifest_digest = None
+    store.tenant_id = None
     store.embedding_model = MODEL
     store.persist_dir = str(tmp_path) if tmp_path else "/nonexistent"
     store._manifest_path = str(tmp_path / "manifest.json") if tmp_path else ""
-    store._valkey_redis = redis
+    store._redis_client = redis
     store._valkey_index_name = INDEX_NAME
     store._shared_manifest_key = MANIFEST_KEY
     store._initialize_hybrid_retriever = lambda: None  # type: ignore[method-assign]
@@ -366,184 +340,50 @@ class TestLoadPrefersSharedManifest:
         redis.set(MANIFEST_KEY, FunctionDiscoveryVectorStore._encode_manifest(payload))
 
         reader = _store(redis)
-        assert reader.shared_index_is_current() is False
+        assert reader._manifest_is_current(reader._decode_manifest(reader._read_shared_manifest_raw_blocking())) is False
         assert reader._load_existing_index() is False
 
 
-class _RebuildRecorder:
-    """Stands in for a real rebuild: records the call and publishes authoritatively."""
+class TestAdoptPublishedCatalog:
+    def test_adopt_noops_when_blob_unchanged(self) -> None:
+        """A second adopt of the same published blob must skip the reload.
 
-    def __init__(self, store: FunctionDiscoveryVectorStore, tools: List[str]) -> None:
-        self.count = 0
-        self._store = store
-        self._tools = tools
-        store.index_tools_and_workflows = self._rebuild  # type: ignore[method-assign]
-
-    def _rebuild(self, **kwargs: Any) -> int:
-        self.count += 1
-        _with_entries(self._store, self._tools)
-        self._store._initialized = True
-        self._store._save_manifest(authoritative=True)
-        return len(self._tools)
-
-
-def _ensure(store: FunctionDiscoveryVectorStore, lock_factory, **kwargs: Any) -> str:
-    return store.ensure_shared_index(
-        SimpleNamespace(list_items=dict),
-        SimpleNamespace(list_all=list),
-        lock_factory=lock_factory,
-        sleep_fn=lambda _seconds: None,
-        **kwargs,
-    )
-
-
-class TestEnsureSharedIndex:
-    def test_rebuilds_when_nothing_is_published(self) -> None:
-        redis = _FakeSharedRedis()
-        lock = _FakeLock()
-        store = _store(redis)
-        rebuild = _RebuildRecorder(store, ["core.a"])
-
-        assert _ensure(store, lock.factory("a")) == "rebuilt"
-        assert rebuild.count == 1
-        assert _published_tools(redis) == {"core.a"}
-
-    def test_second_worker_adopts_instead_of_rebuilding(self) -> None:
-        """The core fix: only one worker may rebuild a shared, destructive index."""
-        redis = _FakeSharedRedis()
-        lock = _FakeLock()
-        first, second = _store(redis), _store(redis)
-        first_rebuild = _RebuildRecorder(first, ["core.a", "mcp.alpha.run"])
-        second_rebuild = _RebuildRecorder(second, ["core.a"])
-
-        assert _ensure(first, lock.factory("first")) == "rebuilt"
-        assert _ensure(second, lock.factory("second")) == "loaded"
-
-        assert (first_rebuild.count, second_rebuild.count) == (1, 0)
-        assert _published_tools(redis) == {"core.a", "mcp.alpha.run"}
-
-    def test_waits_for_the_lock_holder_then_loads(self) -> None:
-        """
-        A worker that loses the lock race must not rebuild alongside the winner.
-
-        The holder publishes on the second poll; the waiter should pick that up
-        and skip its own rebuild.
+        The claim path adopts during discovery_activate and again in
+        discovery_reconcile; the second adopt was a duplicate manifest
+        decode plus retriever re-init on the claim's critical path.
         """
         redis = _FakeSharedRedis()
-        winner = _store(redis)
-        _with_entries(winner, ["core.a", "mcp.alpha.run"])
-
-        polls = {"n": 0}
-
-        def _publish_on_second_poll(_seconds: float) -> None:
-            polls["n"] += 1
-            if polls["n"] == 2:
-                winner._save_manifest(authoritative=True)
-
-        waiter = _store(redis)
-        rebuild = _RebuildRecorder(waiter, ["core.a"])
-        outcome = waiter.ensure_shared_index(
-            SimpleNamespace(list_items=dict),
-            SimpleNamespace(list_all=list),
-            lock_factory=lambda: None,
-            sleep_fn=_publish_on_second_poll,
-            wait_timeout_seconds=60.0,
-        )
-
-        assert outcome == "loaded_after_wait"
-        assert rebuild.count == 0
-        assert _published_tools(redis) == {"core.a", "mcp.alpha.run"}
-
-    def test_rechecks_after_acquiring_a_contended_lock(self) -> None:
-        """
-        Whoever held the lock was probably rebuilding, so re-check before clearing.
-
-        Here the lock frees up only after the holder has published.
-        """
-        redis = _FakeSharedRedis()
-        holder = _store(redis)
-        _with_entries(holder, ["core.a"])
-
-        state = {"free": False}
-
-        def _lock_factory():
-            if not state["free"]:
-                return None
-            return SimpleNamespace(release_sync=lambda: None)
-
-        def _finish_holder(_seconds: float) -> None:
-            holder._save_manifest(authoritative=True)
-            state["free"] = True
-
-        waiter = _store(redis)
-        # Loading is disabled on the poll path so the re-check inside the lock is
-        # what has to catch the published manifest.
-        rebuild = _RebuildRecorder(waiter, ["core.b"])
-        loads = {"n": 0}
-        real_load = waiter._load_existing_index
-
-        def _load_only_under_lock() -> bool:
-            loads["n"] += 1
-            return False if loads["n"] == 2 else real_load()
-
-        waiter._load_existing_index = _load_only_under_lock  # type: ignore[method-assign]
-
-        outcome = waiter.ensure_shared_index(
-            SimpleNamespace(list_items=dict),
-            SimpleNamespace(list_all=list),
-            lock_factory=_lock_factory,
-            sleep_fn=_finish_holder,
-            wait_timeout_seconds=60.0,
-        )
-
-        assert outcome == "loaded_after_wait"
-        assert rebuild.count == 0
-
-    def test_gives_up_waiting_and_rebuilds(self) -> None:
-        """Running with no index at all is worse than a redundant rebuild."""
-        redis = _FakeSharedRedis()
-        store = _store(redis)
-        rebuild = _RebuildRecorder(store, ["core.a"])
-
-        outcome = _ensure(store, lambda: None, wait_timeout_seconds=0.0)
-
-        assert outcome == "rebuilt_after_timeout"
-        assert rebuild.count == 1
-
-    def test_force_reindex_rebuilds_even_with_a_current_manifest(self) -> None:
-        redis = _FakeSharedRedis()
-        lock = _FakeLock()
         publisher = _store(redis)
-        _with_entries(publisher, ["core.old"])
+        _with_entries(publisher, ["core.a"])
         publisher._save_manifest(authoritative=True)
 
-        store = _store(redis)
-        rebuild = _RebuildRecorder(store, ["core.new"])
-        assert _ensure(store, lock.factory("x"), force_reindex=True) == "rebuilt"
-        assert rebuild.count == 1
+        reader = _store(redis)
+        init_calls: List[int] = []
+        reader._initialize_hybrid_retriever = lambda: init_calls.append(1)  # type: ignore[method-assign]
 
-    def test_lock_is_released_when_the_rebuild_raises(self) -> None:
+        assert reader.adopt_published_catalog() == "adopted"
+        assert len(init_calls) == 1
+
+        assert reader.adopt_published_catalog() == "adopted"
+        assert len(init_calls) == 1  # no second retriever init
+
+    def test_adopt_reloads_when_blob_changes(self) -> None:
         redis = _FakeSharedRedis()
-        lock = _FakeLock()
-        store = _store(redis)
+        publisher = _store(redis)
+        _with_entries(publisher, ["core.a"])
+        publisher._save_manifest(authoritative=True)
 
-        def _boom(**_kwargs: Any) -> int:
-            raise RuntimeError("indexing blew up")
+        reader = _store(redis)
+        init_calls: List[int] = []
+        reader._initialize_hybrid_retriever = lambda: init_calls.append(1)  # type: ignore[method-assign]
+        assert reader.adopt_published_catalog() == "adopted"
 
-        store.index_tools_and_workflows = _boom  # type: ignore[method-assign]
+        _with_entries(publisher, ["mcp.new.run"])
+        publisher._save_manifest()
 
-        with pytest.raises(RuntimeError, match="indexing blew up"):
-            _ensure(store, lock.factory("a"))
-        assert lock.held_by is None
+        assert reader.adopt_published_catalog() == "adopted"
+        assert len(init_calls) == 2
+        assert "tool:mcp.new.run" in reader._id_to_entry
 
-    def test_lock_factory_failure_does_not_abort_startup(self) -> None:
-        """A broken lock backend should degrade to the timeout path, not raise."""
-        redis = _FakeSharedRedis()
-        store = _store(redis)
-        rebuild = _RebuildRecorder(store, ["core.a"])
-
-        def _explode():
-            raise RuntimeError("redis unreachable")
-
-        assert _ensure(store, _explode, wait_timeout_seconds=0.0) == "rebuilt_after_timeout"
-        assert rebuild.count == 1
+    def test_adopt_missing_when_nothing_published(self) -> None:
+        assert _store(_FakeSharedRedis()).adopt_published_catalog() == "missing"

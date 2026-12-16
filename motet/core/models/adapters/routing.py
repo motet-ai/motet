@@ -5,34 +5,36 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-11
 
 Description:
     Centralized adapter selection logic that bridges the model registry (ModelSpec) and the
     adapter registry (translation implementations).
 
-    This module implements 's routing rule:
-        request override -> ModelSpec/profile -> environment default
+    This module implements the routing rule:
+        request override -> ModelProfile -> ModelSpec -> provider default
 
     It is intentionally "pure" (no network calls) and safe to unit test.
 
 Dependencies:
     - motet.core.models.registry: get_model_spec
     - motet.core.models.adapters.registry: adapter_registry
-    - motet.core.config: Config (env-based defaults)
 
 Usage:
     from motet.core.models.adapters.routing import select_adapter_name
     adapter_name, source = select_adapter_name(provider="openai", model_name="gpt-4o-mini", model_settings={...})
 
 Notes:
-    - This does not implement per-tenant/per-motet profiles yet; it is a stepping stone toward them.
+    - The ModelProfile override arrives as ``profile_override`` from ``model_inference``;
+      this module does not read profiles itself.
+    - The provider default is fixed per provider (OpenAI: ``responses``); a request or
+      profile names ``chat_completions`` to use OpenAI Chat Completions.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 from ..registry import get_model_spec
 from .registry import adapter_registry
@@ -43,21 +45,17 @@ class AdapterSelection:
     provider: str
     model_name: str
     adapter_name: Optional[str]
-    source: str  # request_override | model_spec | env_default | none
+    source: str  # request_override | model_profile | model_spec | provider_default | none
 
 
-def _get_env_default_adapter(provider: str) -> Optional[str]:
+def _provider_default_adapter(provider: str) -> Optional[str]:
     """
-    Environment defaults (local/dev compatibility).
+    The provider's default adapter.
 
-    These are only used if ModelSpec does not specify an adapter and the request does not override.
+    Used only when neither the request, the profile nor the ModelSpec picks an adapter.
     """
     if provider == "openai":
-        from ...config import Config
-
-        cfg = Config()
-        api_mode = getattr(cfg, "openai_api_mode", "chat_completions")
-        return "responses" if api_mode == "responses" else "chat_completions"
+        return "responses"
     if provider == "anthropic":
         # Anthropic uses the Messages API; we only expose one adapter today.
         return "messages"
@@ -120,22 +118,16 @@ def select_adapter_name(
             if (supported is None or preferred in supported) and adapter_registry.supports(provider, preferred):
                 return AdapterSelection(provider=provider, model_name=model_name, adapter_name=preferred, source="model_spec")
 
-        fallbacks = getattr(spec, "fallback_adapters", None) or []
-        if isinstance(fallbacks, list):
-            for name in fallbacks:
-                if isinstance(name, str) and (supported is None or name in supported) and adapter_registry.supports(provider, name):
-                    return AdapterSelection(provider=provider, model_name=model_name, adapter_name=name, source="model_spec")
-
-    # 4) Env default
-    env_default = _get_env_default_adapter(provider)
-    if env_default and adapter_registry.supports(provider, env_default):
-        # Env defaults must still respect per-model adapter allowlist when present.
+    # 4) Provider default
+    provider_default = _provider_default_adapter(provider)
+    if provider_default and adapter_registry.supports(provider, provider_default):
+        # The provider default must still respect the per-model adapter allowlist when present.
         supported = None
         spec = get_model_spec(provider, model_name)
         if spec is not None:
             supported = getattr(spec, "supported_adapters", None)
-        if supported is None or env_default in supported:
-            return AdapterSelection(provider=provider, model_name=model_name, adapter_name=env_default, source="env_default")
+        if supported is None or provider_default in supported:
+            return AdapterSelection(provider=provider, model_name=model_name, adapter_name=provider_default, source="provider_default")
 
     return AdapterSelection(provider=provider, model_name=model_name, adapter_name=None, source="none")
 

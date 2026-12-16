@@ -1,0 +1,30 @@
+format_version: "1"
+type: tools
+namespace: "langfuse-cms"
+name: "langfuse-cms-tools"
+version: "0.1.0"
+description: "The commands and tools of the langfuse-cms bundle."
+# Its code reaches the agents and workflows of the langfuse-cms bundle.
+depends_on:
+  - langfuse-cms
+load_order:
+  - config
+  - commands
+  - tools
+# What the code may reach through MotetContext (nothing it does not name).
+# Its Langfuse keys are its own secrets (below), so it reads no shared credential.
+permissions:
+  models: infer
+# Set on the bundle by the tenant's admin (Manage's bundle drawer, the install
+# form, or motet bundle secrets set langfuse-cms-tools <name>); stored in the
+# bundle's own credential space and read with motet.vault.get_credential(name).
+secrets:
+  - name: public_key
+    description: Langfuse Cloud public key (pk-lf-…)
+    required: true
+  - name: secret_key
+    description: Langfuse Cloud secret key (sk-lf-…)
+    required: true
+  - name: host
+    description: Langfuse Cloud host, e.g. https://cloud.langfuse.com or https://us.cloud.langfuse.com
+    required: true

@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-05
+Last Modified: 2026-10-20
 
 Description:
-    Docker-backed integration test for the ADR-0063 artifact RAG Valkey Search
-    repository. It verifies real FT.CREATE, HSET vector storage, KNN retrieval,
-    metadata scope filters, and fail-closed query behavior against the test
-    Valkey bundle service.
+    Docker-backed integration test for the artifact RAG Valkey Search
+    repository. It verifies real FT.CREATE, HSET vector storage with the
+    chunk's content sealed in the row (no clear text in Valkey), KNN
+    retrieval that opens the content, metadata scope filters, and
+    fail-closed query behavior against the test Valkey service.
 
 Dependencies:
     - pytest for integration test structure
@@ -24,9 +25,8 @@ Usage:
 
 Notes:
     - This test uses deterministic local vectors and does not require an
-      embedding server or distributed workers.
-    - Native TEXT capability is probed explicitly. The test documents the
-      runtime capability without requiring TEXT support for the portable path.
+      embedding server or distributed workers. The stack's encryption
+      service (the vault master key) seals and opens the chunks.
 """
 
 from __future__ import annotations
@@ -62,14 +62,6 @@ def valkey_repository() -> Generator[ArtifactChunkRepository, None, None]:
 
 @pytest.mark.integration
 @pytest.mark.requires_redis
-def test_artifact_rag_valkey_native_text_capability_probe(valkey_repository: ArtifactChunkRepository) -> None:
-    supported = valkey_repository.supports_native_text_fields()
-
-    assert isinstance(supported, bool)
-
-
-@pytest.mark.integration
-@pytest.mark.requires_redis
 def test_artifact_rag_valkey_upsert_and_scoped_search(valkey_repository: ArtifactChunkRepository) -> None:
     tenant_id = f"tenant-rag-{uuid.uuid4().hex}"
     try:
@@ -81,7 +73,7 @@ def test_artifact_rag_valkey_upsert_and_scoped_search(valkey_repository: Artifac
             derived_artifact_id="derived-apollo",
             tenant_id=tenant_id,
             principal_id="principal-1",
-            motet_id="motet-1",
+            project_id="motet-1",
             conversation_id="conv-1",
             filename="apollo.txt",
             created_at=now,
@@ -94,10 +86,16 @@ def test_artifact_rag_valkey_upsert_and_scoped_search(valkey_repository: Artifac
         written = valkey_repository.upsert_chunks(chunks, [[0.1, 0.2, 0.3] for _ in chunks])
         assert written == len(chunks)
 
+        # The row in Valkey: an envelope, no clear text.
+        first_key = valkey_repository.chunk_key(tenant_id=tenant_id, source_artifact_id="source-apollo", chunk_index=0)
+        stored = {k.decode(): v for k, v in valkey_repository._redis.hgetall(first_key).items()}
+        assert "_envelope" in stored and "content_text" not in stored and "structured_payload" not in stored
+        assert b"Apollo" not in b"".join(v for k, v in stored.items() if k != "embedding")
+
         results = valkey_repository.search(
             query_embedding=[0.1, 0.2, 0.3],
             tenant_id=tenant_id,
-            motet_id="motet-1",
+            project_id="motet-1",
             principal_id="principal-1",
             role="user",
             conversation_id="conv-1",
@@ -116,7 +114,7 @@ def test_artifact_rag_valkey_upsert_and_scoped_search(valkey_repository: Artifac
             valkey_repository.search(
                 query_embedding=[0.1, 0.2, 0.3],
                 tenant_id=tenant_id,
-                motet_id="motet-1",
+                project_id="motet-1",
                 principal_id="principal-1",
                 role="user",
                 conversation_id="",

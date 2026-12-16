@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-30
 
 Description:
     Comprehensive scheduling models for the Motet distributed framework.
@@ -30,7 +30,7 @@ Usage:
         schedule_id="schedule_123",
         command_id="cmd_123",
         command_type="core.agent_turn",
-        schedule_type=ScheduleType.ONCE,
+        schedule_type=ScheduleType.DELAYED,
         scheduled_at=datetime.now(timezone.utc)
     )
     
@@ -43,13 +43,20 @@ Notes:
     - Provides comprehensive schedule metadata and tracking
     - Includes schedule status management and execution tracking
     - Supports worker targeting and affinity management
-    - Includes error tracking and retry management
-    - Supports various schedule types (once, recurring, condition-based)
+    - Includes error tracking and retry management; a
+      ``ScheduleExecutionResult`` with ``retryable=False`` ends a one-time
+      schedule as failed
+    - Schedule types are immediate, delayed (one time) and recurring (cron or interval)
     - Integrates with distributed command system
     - Includes comprehensive schedule lifecycle management
+    - ``target_digest`` is a short digest of what a schedule runs (its
+      command type and data). A fire carries it in its mark and a person's
+      approval of the schedule names it (``lockbox_uses.schedule_use``).
 """
 
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -74,6 +81,24 @@ class ScheduleStatus(str, Enum):
     EXPIRED = "expired"
 
 
+def target_digest(command_type: Any, command_data: Any) -> str:
+    """A short digest of what a schedule runs: its command type and the command's data.
+
+    A person's approval of a schedule names this digest, and each fire
+    carries the digest of what it is about to run, so an approval holds
+    only for the target it was given for. The same type and data always
+    give the same digest, whatever the order of the data's keys.
+    """
+    body = json.dumps({"command_type": str(getattr(command_type, "value", command_type) or ""),
+                       "command_data": command_data}, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:20]
+
+
+def schedule_target_digest(schedule: "ScheduleMetadata") -> str:
+    """``target_digest`` of a stored schedule: the type and data its fires are built from."""
+    return target_digest(schedule.command_type, (schedule.metadata or {}).get("original_command_data", {}))
+
+
 class ScheduleMetadata(BaseModel):
     """Metadata for a scheduled command execution"""
     
@@ -88,9 +113,8 @@ class ScheduleMetadata(BaseModel):
     created_at: datetime = Field(default_factory=_utc_now)
     scheduled_at: Optional[datetime] = None
     cron_expression: Optional[str] = None
+    timezone: Optional[str] = None  # The IANA time zone the cron expression is read in; UTC when None
     recurring_until: Optional[datetime] = None
-    condition_check_interval: Optional[int] = None
-    condition_expression: Optional[str] = None
     
     # Execution tracking
     status: ScheduleStatus = ScheduleStatus.ACTIVE
@@ -100,9 +124,14 @@ class ScheduleMetadata(BaseModel):
     next_execution_at: Optional[datetime] = None
     
     # Metadata and context
-    created_by: Optional[str] = None  # For audit trails (principal_id)
+    created_by: Optional[str] = None  # Whose schedule it is: its runs run as this principal (its owner)
+    #: Who made it: the owner, or a platform admin who made it for them. A schedule whose maker is not its owner
+    #: runs without the owner's Lockbox entries; one that names no maker does not fire.
+    made_by: str = ""
+    #: Whether it counts toward the schedule caps (``scheduling.caps``): False for a bundle's declared schedule.
+    counted: bool = True
     tenant_id: Optional[str] = None   # For multi-tenancy
-    motet_id: Optional[str] = None   # For multi-motet/environment isolation (ADR-0056)
+    project_id: Optional[str] = None   # For multi-project isolation (ADR-0056)
     metadata: Dict[str, Any] = Field(default_factory=dict)
     
     # Worker targeting (ADR-0025 enhancement)
@@ -179,6 +208,13 @@ class ScheduleExecutionResult(BaseModel):
     next_execution_at: Optional[datetime] = None
     execution_count: int
     consecutive_failures: int
+    retryable: bool = Field(
+        default=True,
+        description=(
+            "False when the failure must not be tried again: a one-time schedule ends FAILED instead "
+            "of falling due again (its target ran, but its outcome could not be read)"
+        ),
+    )
 
 
 class ScheduleFilter(BaseModel):
@@ -187,11 +223,7 @@ class ScheduleFilter(BaseModel):
     status: Optional[ScheduleStatus] = None
     schedule_type: Optional[ScheduleType] = None
     tenant_id: Optional[str] = None
-    motet_id: Optional[str] = None  # For multi-motet/environment isolation (ADR-0056)
+    project_id: Optional[str] = None  # For multi-project isolation (ADR-0056)
     created_by: Optional[str] = None  # Principal ID who created the schedule
-    created_after: Optional[datetime] = None
-    created_before: Optional[datetime] = None
-    next_execution_after: Optional[datetime] = None
-    next_execution_before: Optional[datetime] = None
-    limit: int = 100
+    limit: Optional[int] = 100  # None: every matching schedule
     offset: int = 0

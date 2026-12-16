@@ -1,0 +1,2 @@
+# Hosted: the bundle process runs in its own image (the runtime, the SDK and these packages).
+worker_requirements_path: worker/requirements.txt

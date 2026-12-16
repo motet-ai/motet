@@ -1,0 +1,10 @@
+format_version: "1"
+type: tools
+namespace: "evt-follow"
+name: "evt-follow"
+version: "1.0.0"
+description: "Event handler check: reacts to evt-watch's declared tool_seen event."
+depends_on: [evt-watch]
+permissions:
+  events:
+    observe: ["evt-watch.tool_seen"]

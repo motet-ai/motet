@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-26
 
 Description:
     Defines provider-native "built-in tools" that are executed by the provider itself
@@ -15,6 +15,11 @@ Description:
     - Built-ins are disabled by default and must be allowlisted.
     - Canonical names are namespaced (e.g. "openai.web_search") to avoid collisions.
     - Adapters are responsible for mapping canonical built-in tool names to provider wire formats.
+
+    It also holds the tool-name wire helpers: ``tool_canonical_to_wire`` /
+    ``tool_wire_to_canonical`` for names, and ``tool_names_in_text_to_wire``
+    for model-facing prose (tool and parameter descriptions), which authors
+    write with canonical names.
 
 Dependencies:
     - motet.core.types: CanonicalToolSchema
@@ -38,13 +43,19 @@ Usage:
         schema = get_unified_web_search_schema()
 
 Notes:
-    - These are NOT ToolRegistry tools; do not route them through tool_execution.
+    - These are not ToolRegistry tools. A request made for a tenant has them
+      attached only where its organization allows provider tools
+      (``motet.core.oversight.provider_tools``; denied by default, when the
+      agent searches with ``core.web_search``, which runs through
+      ``core.tool_execution`` and names the unified schema in its own
+      request to use the provider's search).
     - Only enable once the relevant provider adapter supports the built-in mapping.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional, Set
+import re
+from typing import Callable, List, Optional, Set
 
 from ...types import CanonicalToolSchema
 
@@ -199,3 +210,28 @@ def tool_wire_to_canonical(name: str) -> str:
     parts = name.split("__", maxsplit=2)
     return ".".join(parts)
 
+
+# A dotted name of two or three parts, not inside a word, a path or a URL, and
+# not right after a quote: a quoted name ('core.web_search') is an argument
+# value the model should pass as written.
+_TOOL_NAME_IN_TEXT_RE = re.compile(
+    r"(?<![\w.'\"/-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){1,2})(?![\w-])"
+)
+
+
+def tool_names_in_text_to_wire(text: str, is_tool: Callable[[str], bool]) -> str:
+    """Write each known tool name in ``text`` in wire form.
+
+    Authors name other tools in descriptions canonically (``core.tools_search``);
+    the model's tool list shows ``core__tools_search``. Only names ``is_tool``
+    accepts change, so command types (``core.agent_turn``), domains and
+    versions stay as written, and so does any quoted name.
+    """
+    if not text or "." not in text:
+        return text
+
+    def _swap(match: "re.Match[str]") -> str:
+        name = match.group(1)
+        return tool_canonical_to_wire(name) if is_tool(name) else name
+
+    return _TOOL_NAME_IN_TEXT_RE.sub(_swap, text)

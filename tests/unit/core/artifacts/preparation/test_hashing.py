@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for ADR-0110 hashing helpers used to make artifact preparation
@@ -76,7 +76,7 @@ def test_text_chunk_helper_fallback_hash_uses_normalized_text_bytes() -> None:
         derived_artifact_id=None,
         tenant_id="tenant",
         principal_id="principal",
-        motet_id="motet",
+        project_id="motet",
         conversation_id="conv",
         prep_strategy_id="text_default",
         prep_strategy_version="1.0.0",

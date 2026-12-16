@@ -5,15 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-11-11
 
 Description:
     Lets sync command bodies yield the Taskiq asyncio loop. The process
     task is ``async def`` and opens a greenback portal; ``motet.do`` wait
     and ``run_async_safe`` then ``await`` without occupying a thread-pool
     thread. Callers with no portal await on a reused loop so SDK
-    streams stay on one event loop. Bundle commands without ``on_loop``
-    run on a dedicated thread pool instead of the portal.
+    streams stay on one event loop. Non-core commands (a bundle seat's
+    forwarding stubs, proxies) run on a dedicated thread pool instead of
+    the portal.
 
 Dependencies:
     - greenback: portal so sync functions can await on the running task
@@ -42,7 +43,7 @@ Notes:
       redis-py client for off-loop callers.
     - ``portal_run_many`` gathers nested portals on the Taskiq loop; off-loop
       callers keep ``WorkerExecutor``.
-    - Bundle commands without ``on_loop`` run on a dedicated executor
+    - Non-core commands run on a dedicated executor
       (``MOTET_BUNDLE_THREAD_POOL``), not this portal.
 """
 
@@ -80,7 +81,6 @@ def _off_portal_thread_loop() -> asyncio.AbstractEventLoop:
 
 def _off_portal_sticky_loop() -> asyncio.AbstractEventLoop:
     """Shared loop for off-portal awaits when this thread already has a loop."""
-    global _sticky_loop
     with _sticky_lock:
         loop = _sticky_loop
         if loop is not None and not loop.is_closed():
@@ -116,26 +116,24 @@ def has_command_portal() -> bool:
         return False
 
 
-def peek_command_placement(command_data: str) -> Tuple[str, str, bool]:
-    """Return ``(placement, command_type, on_loop)`` from transport JSON.
+def peek_command_placement(command_data: str) -> Tuple[str, str]:
+    """Return ``(placement, command_type)`` from transport JSON.
 
     ``placement`` is ``portal`` or ``bundle_thread``. Core commands
-    (``core.*``) and ``on_loop=True`` stay on the portal. Peek failures
-    stay on the portal so deserialize errors keep the existing path.
+    (``core.*``) stay on the portal. Peek failures stay on the portal so
+    deserialize errors keep the existing path.
     """
     command_type = ""
-    on_loop = False
     try:
         transport = json.loads(command_data)
         envelope = transport.get("envelope") if isinstance(transport, dict) else None
         if isinstance(envelope, dict):
             command_type = str(envelope.get("command_type") or "")
-            on_loop = bool(envelope.get("on_loop"))
     except Exception:
-        return ("portal", command_type or "unknown", False)
-    if command_type.startswith("core.") or on_loop:
-        return ("portal", command_type or "unknown", on_loop)
-    return ("bundle_thread", command_type or "unknown", on_loop)
+        return ("portal", command_type or "unknown")
+    if command_type.startswith("core."):
+        return ("portal", command_type or "unknown")
+    return ("bundle_thread", command_type or "unknown")
 
 
 def bundle_thread_pool_size() -> int:
@@ -149,9 +147,9 @@ def bundle_thread_pool_size() -> int:
     deadlock when the pool is full of waiting parents).
     """
     try:
-        from motet.core.config import Config
+        from motet.core.config import get_config
 
-        configured = int(Config().bundle_thread_pool)
+        configured = int(get_config().bundle_thread_pool)
         if configured > 0:
             return configured
     except Exception:
@@ -179,6 +177,25 @@ def get_bundle_thread_pool() -> ThreadPoolExecutor:
         return _bundle_pool
 
 
+def reset_bundle_thread_pool_if_resized() -> bool:
+    """Drop the bundle executor when the advertised concurrency changed (rebuilt on next use).
+
+    A Firecracker worker seat restored from a warm tenant snapshot can wake
+    with a different slot count than the one its pool was built for; a
+    smaller pool than slots can deadlock bundle parents (see
+    ``bundle_thread_pool_size``). Idle threads of the old pool exit on their own.
+    """
+    global _bundle_pool
+    with _bundle_pool_lock:
+        pool = _bundle_pool
+        if pool is None or getattr(pool, "_max_workers", None) == bundle_thread_pool_size():
+            return False
+        _bundle_pool = None
+    pool.shutdown(wait=False)
+    logger.info("bundle_thread_pool_reset", previous_max_workers=getattr(pool, "_max_workers", None))
+    return True
+
+
 async def run_sync_command_on_bundle_thread(
     sync_fn: Callable[..., _T], *args: Any, **kwargs: Any
 ) -> _T:
@@ -196,13 +213,8 @@ async def run_command_body(
     sync_fn: Callable[..., _T], command_data: str
 ) -> _T:
     """Place a Taskiq ``imf.commands.process`` body on the portal or bundle pool."""
-    placement, command_type, on_loop = peek_command_placement(command_data)
-    logger.debug(
-        "command_placement",
-        placement=placement,
-        command_type=command_type,
-        on_loop=on_loop,
-    )
+    placement, command_type = peek_command_placement(command_data)
+    logger.debug("command_placement", placement=placement, command_type=command_type)
     if placement == "bundle_thread":
         return await run_sync_command_on_bundle_thread(sync_fn, command_data)
     return await run_sync_command_with_portal(sync_fn, command_data)

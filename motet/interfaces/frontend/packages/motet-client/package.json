@@ -1,0 +1,48 @@
+{
+  "name": "@motet/client",
+  "version": "0.5.0",
+  "description": "Put Motet's agents in your own app: chat turns as a stream, conversations, approvals and sign-ins, with no UI framework.",
+  "license": "Apache-2.0",
+  "private": true,
+  "author": "Motet Contributors",
+  "homepage": "https://motet.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/motet-ai/motet.git",
+    "directory": "motet/interfaces/frontend/packages/motet-client"
+  },
+  "bugs": {
+    "url": "https://github.com/motet-ai/motet/issues"
+  },
+  "keywords": [
+    "motet",
+    "agent",
+    "chat",
+    "sse",
+    "client"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "npx --yes tsx --test \"src/**/*.test.ts\"",
+    "pack": "node ../../scripts/pack-package.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

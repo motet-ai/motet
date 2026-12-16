@@ -8,12 +8,19 @@
 | **B — Docker integration (CI default)** | Unit + integration in Compose with Redis, Postgres, Keycloak. The `test-runner` command uses `-m "not distributed"`. | `cd tests && docker compose -f docker-compose.test.yml run --rm test-runner` |
 | **C — Full stack / distributed E2E** | Tests marked `@pytest.mark.distributed` dispatch to real Taskiq workers (`--profile workers`). Native chat uses in-process ASGI + `WorkerReadinessService`; a few suites still need `MOTET_DISTRIBUTED_STACK_HTTP_URL`. | See [TESTING_GUIDE.md](./TESTING_GUIDE.md); `--profile workers` + optional embedding env for artifact/RAG. |
 | **D — Live local models** | Gated GGUF smoke suite for all configured local models: chat/stop behavior plus capability-scoped structured output, tool use, and thinking controls. | `MOTET_RUN_LOCAL_MODEL_TESTS=1 MOTET_LOCAL_MODEL_DIR="$(pwd)/models" pytest tests/local_models/ -s` |
+| **E — Live onboarding samples** | The onboarding docs' curl and Python samples run against a running local stack: the quick start's health, chat and Python samples, the streaming page's clients, every chat stream frame against the stream reference, and (with a deploy credential) the first-command tutorial's publish and execute. The static checks and the no-stack tutorial runs are in lane A (`tests/unit/docs/`). | `MOTET_DOCS_LIVE=1 MOTET_JWT_TOKEN=<token> pytest tests/docs_live -m docs_live -o addopts=`; add `MOTET_DOCS_LIVE_DEPLOY_TOKEN=<sa_ token with deploy rights>` for the tutorial publish |
 
 Lane B is **not** the same as full E2E: it matches CI and skips distributed tests by default.
+
+Lane A needs no Redis. A unit test whose code reaches Redis patches the client factory (usually `motet.core.distributed.redis_manager.get_sync_redis_client`) with `tests/fixtures/memory_redis.MemoryRedis`. A test that runs a decorated command through `_do_execute` or `execute` pins the whole manager instead with `pin_redis_manager(monkeypatch, redis)` from the same module: the decorator's error path writes a sticky task-control key through the manager's clients, and a partial patch lets that write reach the Redis named by `MOTET_REDIS_URL`. Extend the fixture when a test needs another command; unknown commands raise `AttributeError`. Use `MemoryRedis` for every Redis fake; the test image has no other.
+
+**Valkey gateway:** the stack runs `valkey-gateway` in `enforce` mode. `tests/integration/test_valkey_gateway_inventory.py` connects through it as leased seats (`MOTET_VALKEY_GATEWAY_URL`) and checks every key family in `motet/core/valkey_gateway/inventory.py`. The runner itself is the platform and uses Valkey directly.
 
 **Compose:** Run integration tests from the `tests/` directory (project name `motet_test`) so services resolve (`redis`, `postgres`, `keycloak`) on the `motet_test` network. Using a different project name or `docker compose run --no-deps` without attaching that network breaks Redis/DNS.
 
 Services do **not** set `container_name:` (#126) — names are compose-project-prefixed (`motet_test-redis-1`, …) so concurrent compose projects (e.g. parallel app-builder test gates) do not collide. Prefer `docker compose ps -q <service>` or service DNS on the compose network over fixed container names.
+
+**From a git worktree:** the runner mounts the worktree at `/app`, and its `.git` is a file naming a directory on the host, so git cannot read the repository inside the container. The tests that ask git about the repository (`tests/fixtures/repo_git.py`, `require_repo_git`) skip there with that reason; they run in the unit suite on the host and in a runner started from the main checkout. To run them from a worktree, mount the main checkout's `.git` at its host path: `docker compose -f docker-compose.test.yml run --rm -v /path/to/main/.git:/path/to/main/.git:ro test-runner`.
 
 ## Quick Start
 
@@ -35,9 +42,6 @@ docker compose -f docker-compose.test.yml run --rm test-runner \
  python -m pytest tests/integration/api/ -v
 
 # Unit tests only (can run locally without Docker).
-# motet-host CLI tests need the sibling package (also pulled in by.[dev]):
-# pip install -e hosting/motet-host
-# The Docker test-runner skips them via importorskip.
 pytest tests/unit/ -v
 
 # Specific test file
@@ -50,13 +54,8 @@ docker compose -f docker-compose.test.yml run --rm test-runner \
 ```
 
 ### Run Artifact RAG E2E With Embeddings
-```bash
-# Starts the optional embedding server, then runs the full
-# upload -> derivation -> indexing -> chat/citation artifact RAG path.
-make test-artifact-rag-e2e
-```
-
-Equivalent explicit Docker commands:
+Start the optional embedding server, then run the full
+upload -> derivation -> indexing -> chat/citation artifact RAG path:
 
 ```bash
 docker compose -f docker-compose.test.yml --profile workers up -d embedding-server
@@ -68,8 +67,24 @@ docker compose -f docker-compose.test.yml run --rm \
 ```
 
 The artifact RAG E2E tests intentionally skip in default runs when
-`MOTET_EMBEDDING_ENDPOINT` is not set. Use this target for the full
+`MOTET_EMBEDDING_ENDPOINT` is not set. Use these commands for the full
 embedding-backed validation lane.
+
+### Run the Memory Evaluation
+Layer 1 runs every memory scenario against the real embedding model and
+Valkey Search, with no model calls, and compares with the committed baseline.
+It needs the embedding server:
+
+```bash
+docker compose -f docker-compose.test.yml --profile workers up -d embedding-server
+
+docker compose -f docker-compose.test.yml run --rm --no-deps test-runner \
+ python -m pytest tests/evaluation/memory/test_memory_eval_layer1.py -q -s
+```
+
+Without the embedding server the test skips (`MOTET_MEMORY_EVAL_REQUIRED=1`
+makes that a failure). Layer 2 runs real agent turns and is opt-in
+(`MOTET_MEMORY_EVAL_LIVE=1`). See [evaluation/memory/README.md](./evaluation/memory/README.md).
 
 ### Run the OpenAI-Compatible Facade Suites
 
@@ -136,7 +151,7 @@ docker compose -f docker-compose.test.yml run --rm test-runner \
 ### When to Rebuild
 
 **Only rebuild when**:
-- Requirements changed (`requirements.txt`)
+- Locked dependencies changed (`docker/locked/test.txt`, exported from `uv.lock`)
 - Service Dockerfiles (under `docker/images/`) changed
 - First time running tests
 - Dependencies are broken
@@ -169,24 +184,17 @@ See **[TESTING_GUIDE.md](./TESTING_GUIDE.md)** for full documentation.
 
 ## Test Organization
 
-```
-tests/
-├── README.md # This file (quick reference)
-├── TESTING_GUIDE.md # Complete testing documentation
-├── conftest.py # Shared pytest configuration
-├── unit/ # Unit tests (can run locally)
-│ ├── core/
-│ └── interfaces/
-├── integration/ # Integration tests (MUST use Docker)
-│ ├── api/ # API endpoint tests
-│ │ ├── conftest.py # API-specific fixtures
-│ │ ├── test_commands_api.py
-│ │ ├── test_auth_api.py
-│ │ └──...
-│ └── distributed/ # Distributed system tests
-├── local_models/ # Gated live GGUF tests (MOTET_RUN_LOCAL_MODEL_TESTS=1)
-└── e2e/ # End-to-end tests (MUST use Docker)
-```
+| Path | What it holds |
+|---|---|
+| `README.md` | This file (quick reference) |
+| `TESTING_GUIDE.md` | Complete testing documentation |
+| `conftest.py` | Shared pytest configuration |
+| `unit/` | Unit tests (run locally): `core/`, `interfaces/`, `evaluation/` and more |
+| `integration/` | Integration tests (Docker only): `api/` (with its `conftest.py`), `distributed/`, `memory/` and more |
+| `evaluation/` | Evaluations scored against a committed baseline: `memory/` (layer 1 in Docker, layer 2 opt-in with a real model) |
+| `local_models/` | Gated live GGUF tests (`MOTET_RUN_LOCAL_MODEL_TESTS=1`) |
+| `docs_live/` | Gated onboarding samples against a live stack (`MOTET_DOCS_LIVE=1`) |
+| `e2e/` | End-to-end tests (Docker only) |
 
 ## Test Services (Docker)
 
@@ -239,7 +247,6 @@ docker compose -f docker-compose.test.yml build test-runner
 ## Documentation
 
 - **[TESTING_GUIDE.md](./TESTING_GUIDE.md)** - Complete testing guide with troubleshooting
-- **[../docs/operations/port-allocation.md](../docs/operations/port-allocation.md)** - Port allocation reference
 - **[../AGENTS.md](../AGENTS.md)** - Agent instructions including testing requirements
 
 ## Test Development Workflow

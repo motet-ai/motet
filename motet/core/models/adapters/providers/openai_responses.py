@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-10
+Last Modified: 2026-12-09
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Responses API** (`/v1/responses`) and
@@ -37,7 +37,9 @@ Usage:
     resp = adapter.complete(LLMRequest(messages=[Message(role="user", content="Hello")]))
 
 Notes:
-    - System/developer messages are extracted into `instructions` to avoid double-injection.
+    - System/developer messages are extracted into `instructions` to avoid double-injection; the
+      turn's per-turn system text (`cache_volatile`) goes at the start of its user message instead,
+      so `instructions` is the same every turn and the provider's cache reaches the history.
     - Multimodal rendering is fail-closed and requires RequestContext isolation.
     - Streaming support is best-effort because SDK event objects can vary by version; we parse by dict keys.
     - LLMRequest.output_contract maps to the Responses `text.format`
@@ -53,12 +55,22 @@ Notes:
     - Native web search is sent as ``{"type": "web_search"}``. Canonical names
       are ``web_search`` and ``{provider}.web_search`` (OpenAI-compatible
       subclasses inherit this; they only override Responses params).
+    - A call to a reasoning model (o-series, gpt-5, gpt-6) always sends ``reasoning.effort``: the
+      turn's effort, clamped to the model (``openai_reasoning``). Thinking adds
+      ``summary=auto``. Without an effort OpenAI would apply the model's own default.
     - Stateless reasoning replay: every call sends ``store=false`` (no
       server-side retention, ZDR-compatible); when reasoning is enabled we request
       ``include=["reasoning.encrypted_content"]``, capture the turn's output items
       verbatim into ``reasoning_blocks``, and replay them on subsequent iterations so
       chain-of-thought carries across tool calls. xAI overrides
       ``_finalize_responses_params`` and does not inherit this behavior.
+    - ``generate_images`` calls ``images.generate`` for a prompt alone and ``images.edit``
+      when the request carries ``input_images``; the source images are read through the
+      canonical renderer as the requesting person (fail-closed without tenant and
+      principal), sniffed for their real type, and uploaded as files (at most 16).
+    - A stream that fails ends with `provider_error_event`: a provider SDK's error
+      becomes a coded `ErrorEvent` (`provider_*` code, status, `retryable`), never the
+      SDK exception's text with its request and response.
 """
 
 from __future__ import annotations
@@ -66,6 +78,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, cast
 
+import base64
 import json
 import time
 import structlog
@@ -97,19 +110,18 @@ from ....types import (
     ToolCallRequest,
     ToolUseEvent,
     UsageEvent,
-    normalize_reasoning_effort,
 )
 from ....observability.metrics import observe_model_latency, increment_model_errors
 from ....observability.tracing import get_tracer
-from ....config import Config
+from ....config import get_config
 from ....resilience import get_breaker_configured
 from ....workers.concurrency_primitives import worker_sleep
+from ..provider_errors import provider_error_event
 from ..async_sdk import await_sdk, build_async_openai, iter_sdk_stream
-from ..base import CapabilityDescriptor
-from ..prompt_caching import apply_prompt_cache_key
+from ..base import CapabilityDescriptor, request_model_name
+from ..prompt_caching import apply_prompt_cache_key, move_turn_notes_into_user_message
 from ..tool_call_codec import (
     inbound_tool_call_request,
-    tool_call_requests_from_unknown,
     tool_call_requests_to_responses_items,
     tool_calls_from_message,
 )
@@ -125,28 +137,30 @@ from ...specs import (
 )
 from ...registry import get_model_spec
 from .message_history_sanitizer import sanitize_orphan_tool_call_messages
+from .openai_reasoning import is_openai_reasoning_model, openai_reasoning_effort
 
 logger = structlog.get_logger(__name__)
 
-
-def _tool_calls_to_function_call_items(tool_calls: List[Any]) -> List[Dict[str, Any]]:
-    """Convert mixed assistant tool-call payloads into Responses function_call items (ADR-0137).
-
-    Names are passed through; ``model.py`` already applied wire format.
-    """
-    return tool_call_requests_to_responses_items(tool_call_requests_from_unknown(tool_calls))
+# images.edit takes at most 16 source images (GPT Image models).
+_MAX_EDIT_SOURCE_IMAGES = 16
+_IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
 
 
 def _extract_instructions_and_messages(messages: List[Message]) -> Tuple[Optional[str], List[Message]]:
     """
     Extract system/developer guidance into `instructions` and return remaining messages.
 
+    The turn's per-turn system text (``cache_volatile``: memory facts, Files,
+    notes) goes into the turn's user message first, so ``instructions`` holds
+    only the agent's prompt and stays the same from turn to turn, and the
+    provider's cached prefix reaches into the history.
+
     NOTE: `Message.role` is a free string in our codebase; treat "developer" as system-equivalent.
     """
 
     sys_chunks: List[str] = []
     remaining: List[Message] = []
-    for m in messages:
+    for m in move_turn_notes_into_user_message(messages):
         if m.role in {"system", "developer"}:
             if m.content:
                 sys_chunks.append(m.content)
@@ -176,13 +190,13 @@ def _format_messages_for_openai(
         (e.g. {"role": "user", "content": "..."}) *and* non-message items such as tool outputs
         (e.g. {"type": "function_call_output", ...}).
 
-        Our in-memory transcript currently uses legacy ChatCompletions-style fields on `Message`:
-        - assistant messages may include `tool_calls` (list of dicts)
+        Canonical `Message` carries tool calls as fields:
+        - assistant messages may include `tool_calls_canonical` (ToolCallRequest list)
         - tool messages include `tool_call_id`
 
-        The Responses API does NOT accept `tool_calls` as a field on an input message object,
+        The Responses API does NOT accept tool calls as a field on an input message object,
         so we translate these into Responses-native input items:
-        - assistant.tool_calls -> {"type": "function_call", "call_id": ..., "name": ..., "arguments": ...}
+        - assistant.tool_calls_canonical -> {"type": "function_call", "call_id": ..., "name": ..., "arguments": ...}
         - tool(role="tool")    -> {"type": "function_call_output", "call_id": ..., "output": ...}
 
     Notes:
@@ -237,7 +251,7 @@ def _format_messages_for_openai(
             model_name=model_name,
             tenant_id=str(request_context.tenant_id),
             principal_id=str(request_context.principal_id),
-            motet_id=str(request_context.motet_id) if request_context.motet_id is not None else None,
+            project_id=str(request_context.project_id) if request_context.project_id is not None else None,
             artifact_store=get_artifact_store(),
             max_images=int(getattr(request_context, "max_images", 8)),
             max_image_bytes=int(getattr(request_context, "max_image_bytes", 20 * 1024 * 1024)),
@@ -309,7 +323,7 @@ def _format_messages_for_openai(
                 msg_dict["name"] = m.name
             out_items.append(msg_dict)
 
-        # If this message contained legacy tool_calls, translate into Responses-native function_call items.
+        # Translate the message's tool calls into Responses-native function_call items.
         calls = tool_calls_from_message(m)
         if calls:
             out_items.extend(tool_call_requests_to_responses_items(calls))
@@ -648,58 +662,29 @@ def _valid_replay_items_for_message(m: Message) -> Optional[List[Dict[str, Any]]
 
 
 def _supports_temperature(model_name: str) -> bool:
-    """Return False for OpenAI models that reject temperature."""
-    model = (model_name or "").lower()
-    return not (
-        model.startswith("o1")
-        or model.startswith("o3")
-        or model.startswith("gpt-5")
-        or model.startswith("gpt-6")
-    )
-
-
-# OpenAI Responses ``reasoning.effort`` vocabulary. ``none``/``minimal`` are unused by Motet.
-# Most models top out at ``xhigh``; gpt-5.6 and gpt-6 (Responses only) also accept ``max``.
-_VALID_OPENAI_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
-_VALID_OPENAI_REASONING_EFFORTS_WITH_MAX = frozenset({"low", "medium", "high", "xhigh", "max"})
-
-
-def _openai_model_supports_max_reasoning_effort(model_name: str) -> bool:
-    """
-    True when OpenAI Responses accepts ``reasoning.effort=max`` for this model.
-
-    Verified against OpenAI docs: ``max`` is gpt-5.6 and gpt-6 on the
-    Responses API (Chat Completions rejects it). Model ids may be aliases
-    (``gpt-5.6``, ``gpt-6-astra``) or tiered (``gpt-5.6-sol`` / ``terra`` / ``luna``).
-    """
-    model = (model_name or "").lower().strip()
-    return (
-        model == "gpt-5.6"
-        or model.startswith("gpt-5.6-")
-        or model.startswith("gpt-6")
-    )
+    """Return False for OpenAI models that reject temperature: the reasoning models."""
+    return not is_openai_reasoning_model(model_name)
 
 
 def _resolve_openai_reasoning_effort(settings: Dict[str, Any]) -> str:
-    """
-    Map canonical reasoning effort onto OpenAI's ``reasoning.effort``.
+    """The request's reasoning effort clamped to what ``settings["model_name"]`` accepts on Responses."""
+    return openai_reasoning_effort(settings, str(settings.get("model_name") or ""), responses=True)
 
-    Supported rungs are model-dependent. gpt-5.6 and gpt-6 Responses accept
-    ``max``; earlier models (and Chat Completions) 400 on it, so Motet ``max``
-    clamps to ``xhigh`` there. Values still reach us from unvalidated
-    overrides, so normalize rather than pass through raw.
+
+def _reasoning_params(settings: Dict[str, Any], model_name: str) -> Optional[Dict[str, Any]]:
+    """``reasoning`` for a Responses call: the effort on every call to a reasoning model, summaries with thinking.
+
+    A reasoning model reasons whether or not Motet asks; sending the turn's
+    effort makes the depth Motet's choice rather than the model's default.
+    Thinking on also asks for reasoning summaries for the UI.
     """
-    model_name = str(settings.get("model_name") or settings.get("model") or "")
-    supported = (
-        _VALID_OPENAI_REASONING_EFFORTS_WITH_MAX
-        if _openai_model_supports_max_reasoning_effort(model_name)
-        else _VALID_OPENAI_REASONING_EFFORTS
-    )
-    return normalize_reasoning_effort(
-        settings.get("reasoning_effort"),
-        default="medium",
-        supported=supported,
-    )
+    thinking = bool(settings.get("enable_thinking"))
+    if not thinking and not is_openai_reasoning_model(model_name):
+        return None
+    reasoning: Dict[str, Any] = {"effort": _resolve_openai_reasoning_effort({**settings, "model_name": model_name})}
+    if thinking:
+        reasoning["summary"] = "auto"
+    return reasoning
 
 
 def _clean_web_search_url(url: str) -> str:
@@ -863,6 +848,8 @@ class OpenAIResponsesAdapter:
         return build_async_openai(
             api_key=creds.get("openai_api_key") or creds.get("api_key"),
             base_url=creds.get("base_url"),
+            organization=creds.get("organization"),
+            project=creds.get("project"),
         )
 
     def _web_search_canonical_names(self) -> Set[str]:
@@ -940,15 +927,17 @@ class OpenAIResponsesAdapter:
 
     def generate_images(self, request: ImageGenerationRequest) -> ImageGenerationResponse:
         """
-        ADR-0113: generate images via the OpenAI Images API (`client.images.generate`).
+        ADR-0113: generate images via the OpenAI Images API.
 
-        GPT Image models (gpt-image-1/1.5/2) return base64 by default; DALL·E supports
-        response_format. We pass through size/quality/n/background when set and normalize
-        the result into canonical GeneratedImage items.
+        Without source images this is ``client.images.generate`` (text to image). With
+        ``request.input_images`` it is ``client.images.edit``: the source images are read
+        from the artifact store as the requesting person and sent with the prompt, so the
+        model redraws them (restyle, extend, combine). GPT Image models return base64; we
+        pass through size/quality/n/background when set and normalize the result into
+        canonical GeneratedImage items.
         """
         client = self._client()
-        settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or "gpt-image-1"
+        model_name = request_model_name(request) or "gpt-image-2.6-sunburst"
 
         kwargs: Dict[str, Any] = {
             "model": model_name,
@@ -961,19 +950,26 @@ class OpenAIResponsesAdapter:
             kwargs["quality"] = request.quality
         if request.background:
             kwargs["background"] = request.background
-        # Only pass response_format for models that accept it (DALL·E); GPT Image rejects it.
-        response_format = settings.get("response_format")
-        if response_format and str(model_name).startswith("dall-e"):
-            kwargs["response_format"] = response_format
+        if request.complexity:
+            # Sent in the body: the SDK's images methods have no such argument.
+            kwargs["extra_body"] = {"complexity": request.complexity}
+
+        operation = "generate"
+        if request.input_images:
+            operation = "edit"
+            kwargs["image"] = self._input_image_files(request, model_name=str(model_name))
 
         try:
-            result = await_sdk(client.images.generate(**kwargs))
+            call = client.images.edit if operation == "edit" else client.images.generate
+            result = await_sdk(call(**kwargs))
         except Exception as exc:
-            increment_model_errors(provider=self.provider, model=str(model_name))
+            increment_model_errors(self.provider, str(model_name), type(exc).__name__)
             logger.error(
                 "openai_image_generation_failed",
                 provider=self.provider,
                 model=str(model_name),
+                operation=operation,
+                source_images=len(request.input_images or []),
                 error=str(exc),
                 error_type=type(exc).__name__,
             )
@@ -1009,11 +1005,58 @@ class OpenAIResponsesAdapter:
             images=images,
             model=str(model_name),
             usage=usage,
-            raw_provider_metadata={"adapter": "openai_responses"},
+            raw_provider_metadata={"adapter": "openai_responses", "operation": operation},
         )
+
+    def _input_image_files(
+        self, request: ImageGenerationRequest, *, model_name: str
+    ) -> List[Tuple[str, bytes, str]]:
+        """
+        The request's source images as ``(filename, bytes, mime_type)`` uploads for
+        ``images.edit``.
+
+        Bytes come through the canonical renderer, so the read is the same as an image in a
+        chat message: the person's own artifact or one shared with their project, fail-closed
+        without tenant and principal, oversized pixels fitted and unsupported containers
+        (AVIF) converted.
+        """
+        ctx = request.request_context
+        if not ctx or not ctx.tenant_id or not ctx.principal_id:
+            raise ValueError(
+                "Image editing requires RequestContext with tenant_id and principal_id to read the source images."
+            )
+        from ....artifacts import get_artifact_store
+        from ....media.image_processing import detect_image_content_type_from_bytes
+
+        rendered = get_renderer("canonical").render(
+            [Message(role="user", content="", content_parts=list(request.input_images or []))],
+            context=RenderingContext(
+                provider=self.provider,
+                model_name=model_name,
+                tenant_id=str(ctx.tenant_id),
+                principal_id=str(ctx.principal_id),
+                project_id=str(ctx.project_id) if ctx.project_id is not None else None,
+                artifact_store=get_artifact_store(),
+                max_images=_MAX_EDIT_SOURCE_IMAGES,
+                max_image_bytes=int(getattr(ctx, "max_image_bytes", 20 * 1024 * 1024)),
+            ),
+        )
+        files: List[Tuple[str, bytes, str]] = []
+        for message in rendered:
+            for part in message.content_parts or []:
+                if not isinstance(part, MediaPart) or not part.base64_data:
+                    continue
+                raw = base64.b64decode(part.base64_data)
+                mime = detect_image_content_type_from_bytes(raw, fallback=part.mime_type or "image/png")
+                ext = _IMAGE_EXTENSIONS.get(mime, ".png")
+                files.append((f"source_{len(files)}{ext}", raw, mime))
+        if not files:
+            raise ValueError("Image editing found no readable source image bytes.")
+        return files
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         client = self._client()
+        model_name = request_model_name(request)
 
         # Provider-boundary guard against orphan assistant tool-call history blocks.
         safe_messages, sanitize_stats = sanitize_orphan_tool_call_messages(request.messages)
@@ -1021,7 +1064,7 @@ class OpenAIResponsesAdapter:
             logger.warning(
                 "provider_boundary_orphan_tool_calls_pruned",
                 provider=self.provider,
-                model=(request.model_settings or {}).get("model_name") or (request.model_settings or {}).get("model") or "",
+                model=model_name,
                 removed_assistant_calls=sanitize_stats["removed_assistant_calls"],
                 removed_tool_messages=sanitize_stats["removed_tool_messages"],
             )
@@ -1030,12 +1073,11 @@ class OpenAIResponsesAdapter:
         instructions, remaining = _extract_instructions_and_messages(safe_messages)
         formatted = _format_messages_for_openai(
             messages=remaining,
-            model_name=(request.model_settings or {}).get("model_name") or (request.model_settings or {}).get("model") or "",
+            model_name=model_name,
             request_context=request.request_context,
         )
 
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
         temperature = settings.get("temperature")
         from ...output_limits import resolve_max_output_tokens
 
@@ -1059,11 +1101,10 @@ class OpenAIResponsesAdapter:
         if max_output_tokens is not None:
             params["max_output_tokens"] = int(max_output_tokens)
 
-        # ADR-0064: Enable reasoning with summaries for gpt-5/o-series models when enable_thinking is set.
-        # This activates the reasoning engine and requests human-readable reasoning summaries
-        # so ThinkingEvent can surface them to the UI.
-        if settings.get("enable_thinking"):
-            params["reasoning"] = {"effort": _resolve_openai_reasoning_effort(settings), "summary": "auto"}
+        # The turn's effort on every reasoning-model call; thinking adds summaries for ThinkingEvent.
+        reasoning = _reasoning_params(settings, model_name)
+        if reasoning is not None:
+            params["reasoning"] = reasoning
 
         openai_tools = self._responses_tools(request.tools)
         if openai_tools:
@@ -1096,7 +1137,7 @@ class OpenAIResponsesAdapter:
                 start = time.perf_counter()
                 tracer = get_tracer("imf.model")
                 with tracer.start_as_current_span(f"model:openai:{model_name}"):
-                    cfg = Config()
+                    cfg = get_config()
                     br = get_breaker_configured(
                         f"model:openai:{model_name}",
                         default_failure_threshold=int(getattr(cfg, "breaker_model_failure_threshold", 5) or 5),
@@ -1173,25 +1214,25 @@ class OpenAIResponsesAdapter:
 
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         client = self._client()
+        model_name = request_model_name(request)
 
         safe_messages, sanitize_stats = sanitize_orphan_tool_call_messages(request.messages)
         if sanitize_stats["removed_assistant_calls"] > 0 or sanitize_stats["removed_tool_messages"] > 0:
             logger.warning(
                 "provider_boundary_orphan_tool_calls_pruned",
                 provider=self.provider,
-                model=(request.model_settings or {}).get("model_name") or (request.model_settings or {}).get("model") or "",
+                model=model_name,
                 removed_assistant_calls=sanitize_stats["removed_assistant_calls"],
                 removed_tool_messages=sanitize_stats["removed_tool_messages"],
             )
         instructions, remaining = _extract_instructions_and_messages(safe_messages)
         formatted = _format_messages_for_openai(
             messages=remaining,
-            model_name=(request.model_settings or {}).get("model_name") or (request.model_settings or {}).get("model") or "",
+            model_name=model_name,
             request_context=request.request_context,
         )
 
         settings = request.model_settings or {}
-        model_name = settings.get("model_name") or settings.get("model") or ""
         temperature = settings.get("temperature")
         from ...output_limits import resolve_max_output_tokens
 
@@ -1215,9 +1256,10 @@ class OpenAIResponsesAdapter:
         if max_output_tokens is not None:
             params["max_output_tokens"] = int(max_output_tokens)
 
-        # ADR-0064: Enable reasoning with summaries for gpt-5/o-series models when enable_thinking is set.
-        if settings.get("enable_thinking"):
-            params["reasoning"] = {"effort": _resolve_openai_reasoning_effort(settings), "summary": "auto"}
+        # The turn's effort on every reasoning-model call; thinking adds summaries for ThinkingEvent.
+        reasoning = _reasoning_params(settings, model_name)
+        if reasoning is not None:
+            params["reasoning"] = reasoning
 
         openai_tools = self._responses_tools(request.tools)
         if openai_tools:
@@ -1264,7 +1306,7 @@ class OpenAIResponsesAdapter:
             )
             tracer = get_tracer("imf.model")
             with tracer.start_as_current_span(f"model_stream:openai:{model_name}"):
-                cfg = Config()
+                cfg = get_config()
                 br = get_breaker_configured(
                     f"model:openai:{model_name}",
                     default_failure_threshold=int(getattr(cfg, "breaker_model_failure_threshold", 5) or 5),
@@ -1435,7 +1477,7 @@ class OpenAIResponsesAdapter:
                         tool_name=self._web_search_tool_use_name(),
                     )
 
-                    # If we never saw text deltas, emit final text as a single delta for compatibility.
+                    # If we never saw text deltas, emit the final text as a single delta.
                     if output_text and not emitted_text:
                         yield TextDeltaEvent(text=output_text)
                         emitted_text = True
@@ -1510,7 +1552,7 @@ class OpenAIResponsesAdapter:
                 increment_model_errors("openai", model_name, error_type)
             except Exception:
                 pass  # logging best-effort; must not crash error propagation
-            yield ErrorEvent(error_type=error_type, message=error_msg)
+            yield provider_error_event(exc, self.provider)
             yield StopEvent(reason=StopReason.ERROR)
             return
 

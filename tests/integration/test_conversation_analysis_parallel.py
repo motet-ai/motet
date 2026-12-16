@@ -1,25 +1,42 @@
 """
-Integration tests for parallel conversation analysis system.
+Motet - Parallel Conversation Analysis Integration Tests
 
-Tests the new decorator-based parallel conversation analysis with motet.join().
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-12
+
+Description:
+    The decorated conversation analysis: one dimension (intent) with a
+    mocked model call and its fallback, and the orchestrator running the
+    dimensions in parallel with motet.join().
+
+Dependencies:
+    - unittest.mock: the MotetContext the commands read
+    - motet.core.commands.builtin.conversation_analysis: the commands
+
+Usage:
+    docker-compose -f tests/docker-compose.test.yml run --rm test-runner \
+        python -m pytest tests/integration/test_conversation_analysis_parallel.py -q
+
+Notes:
+    - A dimension reads its MotetContext in the shared classifier body
+      (``conversation_analysis.classifier``), so that is where it is patched.
 """
 
 import pytest
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import Mock, patch
 from motet.core.types import Message
 
 # Patch target: decorator uses get_motet_context() when building DecoratedCommand (for task_id etc.)
 DECORATOR_GET_MOTET = "motet.core.commands.decorator.get_motet_context"
-# Commands also use get_motet_context() at runtime; patch where they import it
-GET_MOTET_CONTEXT = "motet.core.commands.builtin.conversation_analysis.intent_analysis.get_motet_context"
+# Dimensions read get_motet_context() in the shared classifier body; patch it there
+GET_MOTET_CONTEXT = "motet.core.commands.builtin.conversation_analysis.classifier.get_motet_context"
 GET_MOTET_CONTEXT_ORCH = "motet.core.commands.builtin.conversation_analysis.conversation_analysis.get_motet_context"
 from motet.core.commands.builtin.conversation_analysis import (
     conversation_analysis,
     intent_analysis,
-    tone_analysis,
-    complexity_analysis,
-    context_analysis,
-    user_profile_analysis,
     ConversationAnalysisService,
     ConversationAnalysisData,
     IntentAnalysisData

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-03
 
 Description:
     Opt-in conversation analysis command for tone / profile / complexity on
@@ -76,7 +76,6 @@ from motet.core.commands.builtin.conversation_analysis.user_profile_analysis imp
 
 logger = structlog.get_logger(__name__)
 
-_TEXT_TOKEN_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 
 # Baseline tool-intent markers used by _lightweight_intent_detection for the
 # intent hint only (never as a skip gate). This static tuple is the fallback
@@ -149,82 +148,6 @@ def _tool_intent_pattern() -> "re.Pattern[str]":
     _tool_intent_pattern_cache = (names, pattern)
     return pattern
 
-_ARTIFACT_REFERENCE_TERMS = {
-    "artifact",
-    "artifacts",
-    "attachment",
-    "attachments",
-    "doc",
-    "docs",
-    "document",
-    "documents",
-    "file",
-    "files",
-    "pdf",
-    "report",
-    "spreadsheet",
-    "upload",
-    "uploaded",
-}
-_ARTIFACT_ACTION_TERMS = {
-    "analyze": "analyze",
-    "answer": "question",
-    "cite": "question",
-    "compare": "compare",
-    "extract": "extract",
-    "find": "question",
-    "summarize": "summary",
-    "summary": "summary",
-}
-_PRINCIPAL_SCOPE_PATTERNS = (
-    "my files",
-    "my uploads",
-    "my documents",
-    "all my files",
-    "all my uploads",
-    "across my documents",
-    "across my files",
-)
-_MOTET_SCOPE_PATTERNS = (
-    "workspace documents",
-    "workspace files",
-    "team documents",
-    "team files",
-    "all motet artifacts",
-    "all workspace artifacts",
-)
-
-
-def _infer_artifact_rag_intent(text: str) -> Dict[str, Any]:
-    """Infer conservative artifact RAG intent signals for context policy."""
-
-    text_lower = (text or "").lower()
-    terms = set(_TEXT_TOKEN_RE.findall(text_lower))
-    has_artifact_reference = bool(terms.intersection(_ARTIFACT_REFERENCE_TERMS))
-    action = "question" if "?" in text_lower else "none"
-    for marker, marker_action in _ARTIFACT_ACTION_TERMS.items():
-        if marker in terms:
-            action = marker_action
-            break
-
-    suggested_scope = "conversation"
-    if any(pattern in text_lower for pattern in _MOTET_SCOPE_PATTERNS):
-        suggested_scope = "motet"
-    elif any(pattern in text_lower for pattern in _PRINCIPAL_SCOPE_PATTERNS):
-        suggested_scope = "principal"
-
-    needs_rag = has_artifact_reference or action in {"summary", "compare", "extract"}
-    confidence = 0.8 if has_artifact_reference else 0.45 if needs_rag else 0.2
-    return {
-        "needs_rag": needs_rag,
-        "artifact_intent": has_artifact_reference,
-        "artifact_action": action,
-        "suggested_scope": suggested_scope,
-        "confidence": confidence,
-        "source": "heuristic",
-    }
-
-
 def _should_analyze_conversation(
     messages: List[Any],
     pending_action: Optional[Dict[str, Any]] = None,
@@ -292,18 +215,24 @@ def _should_analyze_conversation(
 # fallback-rate reviewable, and are the labeled-data substrate for a learned
 # router later. 30 days retention is enough for trend review without a cleanup
 # job.
-_ROUTING_DECISION_KEY_PREFIX = "routing:analysis_decisions"
 _ROUTING_DECISION_TTL_SECONDS = 30 * 24 * 3600
 
 
+def routing_decision_key(tenant_id: Optional[str], date_key: str) -> str:
+    """One tenant's counters for one UTC day: ``{tenant}:routing:analysis_decisions:{YYYY-MM-DD}``."""
+    from motet.core.distributed.tenant_keys import tenant_or_platform_key
+
+    return tenant_or_platform_key(tenant_id, f"routing:analysis_decisions:{date_key}")
+
+
 def _record_routing_decision(
-    decision: Dict[str, Any], word_count: int, message_count: int
+    decision: Dict[str, Any], word_count: int, message_count: int, *, tenant_id: Optional[str]
 ) -> None:
     """
     Record one analysis-routing decision: a structured log plus daily counters.
 
-    Counters live in a Redis hash per UTC day
-    (``routing:analysis_decisions:{YYYY-MM-DD}``) with one field per
+    Counters live in a Redis hash per tenant and UTC day
+    (``{tenant}:routing:analysis_decisions:{YYYY-MM-DD}``) with one field per
     ``{mode}:{reason}`` pair and a ``total`` field, surfaced by the debug API
     (``GET /api/v1/debug/routing/stats``). Recording is strictly best-effort:
     routing itself must never fail because metrics could not be written.
@@ -326,7 +255,7 @@ def _record_routing_decision(
 
         redis = get_sync_redis_client("routing_metrics")
         date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        key = f"{_ROUTING_DECISION_KEY_PREFIX}:{date_key}"
+        key = routing_decision_key(tenant_id, date_key)
         pipe = redis.pipeline()
         pipe.hincrby(key, f"{mode}:{reason}", 1)
         pipe.hincrby(key, "total", 1)
@@ -367,16 +296,15 @@ def _pending_action_status(pending_action: Optional[Dict[str, Any]]) -> Optional
 
 
 def _lightweight_intent_detection(messages: List[Any]) -> Dict[str, Any]:
-    """Local intent labelling and RAG signals, without LLM calls.
+    """Local intent labelling, without LLM calls.
 
     ADR-0138 removed the ``strategy_hint`` this used to compute. Choosing a
     reasoning strategy by matching "analyze" or "brainstorm" against the first
     user sentence is the same bet as the LLM hint it fed, just free: it commits
     before any tool result exists. The agent loop decides for itself.
 
-    The ``intent`` label is kept for observability — it is what
-    ``conversation_routing_decision`` reports — and the RAG signals are kept
-    because ``RagContextProvider`` consumes them.
+    The ``intent`` label is kept for observability: it is what
+    ``conversation_routing_decision`` reports.
     """
     if not messages:
         return {}
@@ -432,7 +360,6 @@ def _lightweight_intent_detection(messages: List[Any]) -> Dict[str, Any]:
             "resolved_references": {},
             "fallback_reason": "lightweight_analysis",
         },
-        "rag": _infer_artifact_rag_intent(query),
         "reasoning": "Lightweight analysis completed",
         "metadata": {
             "analyzer_type": "lightweight",
@@ -490,6 +417,7 @@ def conversation_analysis(
         needs_analysis,
         word_count=len(user_text.split()),
         message_count=len(data.messages),
+        tenant_id=getattr(motet, "tenant_id", None),
     )
     if needs_analysis["lightweight"]:
         lightweight = _lightweight_intent_detection(data.messages)
@@ -533,7 +461,6 @@ def conversation_analysis(
                 "resolved_references": {},
                 "fallback_reason": "analysis_skipped",
             },
-            "rag": _infer_artifact_rag_intent(user_text),
             "reasoning": "Analysis skipped for simple query",
             "metadata": {
                 "analyzer_type": "none",
@@ -678,7 +605,6 @@ def _aggregate_analysis_results(
             result[dimension_name] = dimension_result
 
     # Add metadata and reasoning
-    result["rag"] = _infer_artifact_rag_intent(user_text)
     result["reasoning"] = "Parallel analysis completed"
     result["metadata"] = {
         "analyzer_type": "parallel_llm",

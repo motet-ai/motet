@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-10-25
 
 Description:
     Centralizes envelope encryption "context" labels used across Redis-backed storage
@@ -50,9 +50,13 @@ class EncryptionContext(str, Enum):
     MEMORY = "memory"
     TOOL_ARTIFACT = "tool_artifact"
     ENCRYPTED_PAYLOAD_STORE = "encrypted_payload_store"
-
-    # Vault-adjacent caches
-    VAULT_CACHE = "vault_cache"
+    BUNDLE_STATE = "bundle_state"
+    ARTIFACT_CHUNK = "artifact_chunk"
+    TURN_CHECKPOINT = "turn_checkpoint"
+    WORKFLOW_CHECKPOINT = "workflow_checkpoint"
+    CMD_JOURNAL = "cmd_journal"
+    # The activity record's sealed part (and every other producer of the public and sealed type)
+    ACTIVITY_RECORD = "activity_record"
 
 
 __all__ = ["EncryptionContext"]

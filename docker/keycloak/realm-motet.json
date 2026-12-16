@@ -1,7 +1,12 @@
 {
   "realm": "motet",
   "displayName": "Motet",
+  "loginTheme": "motet",
   "enabled": true,
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 36000,
+  "revokeRefreshToken": false,
   "sslRequired": "NONE",
   "registrationAllowed": false,
   "rememberMe": true,
@@ -66,6 +71,15 @@
           ]
         },
         {
+          "name": "operator",
+          "attributes": {
+            "tenantSlug": [
+              "operator"
+            ]
+          },
+          "path": "/orgs/operator"
+        },
+        {
           "name": "globex",
           "attributes": {
             "tenantSlug": [
@@ -95,18 +109,6 @@
           ]
         }
       ]
-    },
-    {
-      "name": "motet-global",
-      "attributes": {
-        "tenantSlug": [
-          "motet-global"
-        ],
-        "tenantScope": [
-          "global"
-        ]
-      },
-      "path": "/motet-global"
     }
   ],
   "roles": {
@@ -120,51 +122,10 @@
       }
     ]
   },
-  "users": [
-    {
-      "username": "motet-admin",
-      "email": "root@motet.localhost",
-      "emailVerified": true,
-      "enabled": true,
-      "firstName": "Motet",
-      "lastName": "Admin",
-      "credentials": [
-        {
-          "type": "password",
-          "value": "RootPassword1!",
-          "temporary": false
-        }
-      ],
-      "groups": [
-        "/motet-global"
-      ],
-      "realmRoles": [
-        "motet-admin"
-      ]
-    },
-    {
-      "username": "acme-user",
-      "email": "demo@acme.localhost",
-      "emailVerified": true,
-      "enabled": true,
-      "firstName": "Acme",
-      "lastName": "User",
-      "credentials": [
-        {
-          "type": "password",
-          "value": "AcmeUser1!",
-          "temporary": false
-        }
-      ],
-      "groups": [
-        "/orgs/acme/prod"
-      ]
-    }
-  ],
   "clientScopes": [
     {
       "name": "organization",
-      "description": "Primary organization metadata (id/slug/attributes)",
+      "description": "Every organization the person belongs to (aliases)",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "true",
@@ -178,14 +139,14 @@
           "consentRequired": false,
           "config": {
             "claim.name": "organization",
-            "jsonType.label": "JSON",
+            "jsonType.label": "String",
             "multivalued": "true",
             "id.token.claim": "true",
             "access.token.claim": "true",
             "userinfo.token.claim": "true",
             "introspection.token.claim": "true",
-            "addOrganizationAttributes": "true",
-            "addOrganizationId": "true"
+            "addOrganizationAttributes": "false",
+            "addOrganizationId": "false"
           }
         }
       ]
@@ -234,7 +195,7 @@
           "protocolMapper": "oidc-script-mapper",
           "consentRequired": false,
           "config": {
-            "script": "var LinkedHashSet = Java.type(\"java.util.LinkedHashSet\");\nvar paths = new LinkedHashSet();\nuser.getGroupsStream().forEach(function(group) {\n  var path = group.getPath();\n  if (path != null && path.startsWith(\"/orgs/\")) {\n    var segments = path.split(\"/\");\n    var acc = \"\";\n    for (var i = 1; i < segments.length; i++) {\n      if (!segments[i]) {\n        continue;\n      }\n      acc = acc + \"/\" + segments[i];\n      paths.add(acc);\n    }\n  }\n});\nexports = Java.from(paths.toArray());",
+            "script": "var LinkedHashSet = Java.type(\"java.util.LinkedHashSet\");\nvar paths = new LinkedHashSet();\nuser.getGroupsStream().forEach(function(group) {\n  var path = group.getPath();\n  if (path != null && path.startsWith(\"/orgs/\") && path.split(\"/\")[3] !== \"roles\") {\n    var segments = path.split(\"/\");\n    var acc = \"\";\n    for (var i = 1; i < segments.length; i++) {\n      if (!segments[i]) {\n        continue;\n      }\n      acc = acc + \"/\" + segments[i];\n      paths.add(acc);\n    }\n  }\n});\nexports = Java.from(paths.toArray());",
             "id.token.claim": "true",
             "access.token.claim": "true",
             "userinfo.token.claim": "true",
@@ -373,7 +334,7 @@
       "attributes": {
         "pkce.code.challenge.method": "S256",
         "post.logout.redirect.uris": "+",
-        "oauth2.device.authorization.grant.enabled": "false"
+        "oauth2.device.authorization.grant.enabled": "true"
       },
       "redirectUris": [
         "http://localhost:8000/*",
@@ -395,8 +356,23 @@
         "address",
         "phone",
         "offline_access"
+      ],
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
       ]
     }
   ]
 }
-

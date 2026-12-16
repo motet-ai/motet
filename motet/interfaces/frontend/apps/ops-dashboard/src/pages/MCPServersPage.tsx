@@ -5,28 +5,47 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-11-17
  *
  * Description:
- *     Per-service MCP health (weather, playwright, google_workspace, …).
- *     Instance Managers remains the sibling process view; this page is one
- *     row per configured service_id including configured-but-down.
+ *     One row per MCP server an organization installed or disabled
+ *     (weather, playwright, google_workspace, …): running, not started (a
+ *     server's seat starts on its first call) or disabled.
  *
- *     Data source: GET /api/v1/mcp/servers (JWT required; same contract as
- *     /api/v1/workers/managers/status). Actions enqueue Redis control
- *     commands (restart / disable / enable) and require admin.
+ *     Data source: GET /api/v1/mcp/servers (JWT required). Restart (end
+ *     the server's running seats; its next call starts a new one), Disable
+ *     and Enable POST to /api/v1/mcp/servers/{id}/{action}?tenant_id=… for
+ *     the row's organization and need the platform role; the Organization
+ *     and Seats columns, the seat list and those actions show to the
+ *     platform role only (``platformOnly``): for anyone else the API sends
+ *     a server's state, tools and a short last error, without the seats
+ *     behind it.
+ *
+ *     An organization's admin also sees the servers the organization added
+ *     itself, above the health table (``mcp/TenantServersCard``): Add MCP
+ *     server, Review and Review changes, Replace key, Remove; and the
+ *     gallery of servers it may install from their publishers
+ *     (``mcp/GalleryCard``): Install, Review update, Remove. A platform
+ *     admin picks an organization to see its servers.
  */
 import { Typography, Card, Table, Tag, Alert, Statistic, Tooltip, Badge, Space, Descriptions, Collapse, Empty, Button, Popconfirm } from "antd";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ApiOutlined, CheckCircleOutlined, CloseCircleOutlined, SyncOutlined, PauseCircleOutlined } from "@ant-design/icons";
-import { Link } from "react-router-dom";
+import { ApiOutlined, CheckCircleOutlined, PauseCircleOutlined } from "@ant-design/icons";
 import { getAuthHeaders } from "../api/http";
+import { scopedUrl } from "../api/scope";
+import { mcpStateWord } from "../api/vocabulary";
+import type { Scope } from "../hooks/useScope";
+import type { Authority } from "@motet/ui-common";
+import { forReader } from "../components/controlRules";
+import { GalleryCard } from "./mcp/GalleryCard";
+import { TenantServersCard } from "./mcp/TenantServersCard";
+import type { ServerHealth } from "../api/tenantServerRules";
 
 const { Title, Text } = Typography;
 
 interface MCPServerEntry {
   service_id: string;
-  manager_id: string;
+  tenant_id: string;
   status: string;
   healthy: boolean;
   transport: string;
@@ -36,13 +55,11 @@ interface MCPServerEntry {
   auth_type: string;
   instance_count: number;
   instance_ids: string[];
-  pids: number[];
-  restart_count_window: number;
-  restart_budget_remaining: number;
   last_error?: string | null;
+  failed_instances?: number;
+  needs_sign_in?: number;
   last_ready_at?: number | null;
   last_removed_at?: number | null;
-  last_restarted_at?: number | null;
   tool_names: string[];
   tool_count: number;
   updated_at: number;
@@ -56,8 +73,8 @@ interface MCPServersResponse {
 }
 
 
-async function fetchServers(): Promise<MCPServerEntry[]> {
-  const response = await fetch("/api/v1/mcp/servers", { headers: getAuthHeaders() });
+async function fetchServers(scope: Scope): Promise<MCPServerEntry[]> {
+  const response = await fetch(scopedUrl("/api/v1/mcp/servers", scope), { headers: getAuthHeaders() });
   if (!response.ok) {
     throw new Error(`Failed to fetch MCP servers: ${response.status}`);
   }
@@ -68,13 +85,11 @@ async function fetchServers(): Promise<MCPServerEntry[]> {
   return data.servers || [];
 }
 
-async function postAction(serviceId: string, action: "restart" | "disable" | "enable"): Promise<void> {
-  const response = await fetch(`/api/v1/mcp/servers/${encodeURIComponent(serviceId)}/${action}`, {
-    method: "POST",
-    headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-    body: "{}",
-  });
-  if (!response.ok && response.status !== 202) {
+async function postAction(tenantId: string, serviceId: string, action: "restart" | "disable" | "enable"): Promise<void> {
+  // The row's own organization: the action names it, and none is assumed.
+  const url = `/api/v1/mcp/servers/${encodeURIComponent(serviceId)}/${action}?tenant_id=${encodeURIComponent(tenantId)}`;
+  const response = await fetch(url, { method: "POST", headers: getAuthHeaders() });
+  if (!response.ok) {
     const text = await response.text();
     throw new Error(text || `Action failed: ${response.status}`);
   }
@@ -85,31 +100,21 @@ function formatTime(ts?: number | null): string {
   return new Date(ts * 1000).toLocaleString();
 }
 
+const BADGE_STATUS: Record<string, "success" | "processing" | "error" | "warning" | "default"> = {
+  running: "success",
+  failed: "error",
+};
+
 function statusBadge(status: string) {
-  switch (status) {
-    case "running":
-      return <Badge status="success" text={status} />;
-    case "starting":
-      return <Badge status="processing" text={status} />;
-    case "failed":
-      return <Badge status="error" text={status} />;
-    case "disabled":
-      return <Badge status="default" text={status} />;
-    case "auth_required":
-      return <Badge status="warning" text={status} />;
-    default:
-      return <Badge status="default" text={status || "unknown"} />;
-  }
+  return <Badge status={BADGE_STATUS[status] ?? "default"} text={mcpStateWord(status)} />;
 }
 
 function statusIcon(status: string) {
   switch (status) {
     case "running":
       return <CheckCircleOutlined style={{ color: "#52c41a" }} />;
-    case "starting":
-      return <SyncOutlined spin />;
     case "failed":
-      return <CloseCircleOutlined style={{ color: "#ff4d4f" }} />;
+      return <ApiOutlined style={{ color: "#ff4d4f" }} />;
     case "disabled":
       return <PauseCircleOutlined style={{ color: "#999" }} />;
     default:
@@ -117,13 +122,13 @@ function statusIcon(status: string) {
   }
 }
 
-function ExpandedRow({ record }: { record: MCPServerEntry }) {
+function ExpandedRow({ record, platformAdmin }: { record: MCPServerEntry; platformAdmin: boolean }) {
   return (
     <Collapse
       size="small"
       ghost
       defaultActiveKey={["meta", "instances"]}
-      items={[
+      items={forReader([
         {
           key: "meta",
           label: "Isolation & auth",
@@ -134,7 +139,7 @@ function ExpandedRow({ record }: { record: MCPServerEntry }) {
               <Descriptions.Item label="state_model">{record.state_model || "—"}</Descriptions.Item>
               <Descriptions.Item label="auth">{record.auth_type}</Descriptions.Item>
               <Descriptions.Item label="last ready">{formatTime(record.last_ready_at)}</Descriptions.Item>
-              <Descriptions.Item label="last restart">{formatTime(record.last_restarted_at)}</Descriptions.Item>
+              <Descriptions.Item label="last removed">{formatTime(record.last_removed_at)}</Descriptions.Item>
               <Descriptions.Item label="last error" span={2}>
                 {record.last_error || "—"}
               </Descriptions.Item>
@@ -142,8 +147,10 @@ function ExpandedRow({ record }: { record: MCPServerEntry }) {
           ),
         },
         {
+          // The seats behind a server are the operator's; the API sends none to anyone else.
           key: "instances",
-          label: `Instances (${record.instance_ids.length})`,
+          platformOnly: true,
+          label: `Running seats (${record.instance_ids.length})`,
           children: record.instance_ids.length ? (
             <Space wrap>
               {record.instance_ids.map((id) => (
@@ -151,7 +158,7 @@ function ExpandedRow({ record }: { record: MCPServerEntry }) {
               ))}
             </Space>
           ) : (
-            <Text type="secondary">No live instances</Text>
+            <Text type="secondary">No running seat: one starts on the server's next call</Text>
           ),
         },
         {
@@ -164,31 +171,43 @@ function ExpandedRow({ record }: { record: MCPServerEntry }) {
               ))}
             </Space>
           ) : (
-            <Text type="secondary">None captured at discovery</Text>
+            <Text type="secondary">The installed version stores no tools</Text>
           ),
         },
-      ]}
+      ], { platformAdmin })}
     />
   );
 }
 
-export function MCPServersPage() {
+interface MCPServersPageProps {
+  scope: Scope;
+  authority: Authority;
+}
+
+export function MCPServersPage({ scope, authority }: MCPServersPageProps) {
   const queryClient = useQueryClient();
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ["mcp-servers"],
-    queryFn: fetchServers,
+    queryKey: ["mcp-servers", scope.tenantId, scope.projectId],
+    queryFn: () => fetchServers(scope),
     refetchInterval: 2000,
   });
   const servers = data || [];
 
   const action = useMutation({
-    mutationFn: ({ serviceId, op }: { serviceId: string; op: "restart" | "disable" | "enable" }) =>
-      postAction(serviceId, op),
+    mutationFn: ({ tenantId, serviceId, op }: { tenantId: string; serviceId: string; op: "restart" | "disable" | "enable" }) =>
+      postAction(tenantId, serviceId, op),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["mcp-servers"] }),
   });
 
+  const healthById: Record<string, ServerHealth> = Object.fromEntries(
+    servers.filter((s) => !scope.tenantId || s.tenant_id === scope.tenantId).map((s) => [s.service_id, {
+      status: s.status, last_error: s.last_error, disabled: s.disabled,
+      failed_instances: s.failed_instances, needs_sign_in: s.needs_sign_in,
+    }]));
   const running = servers.filter((s) => s.status === "running").length;
-  const failed = servers.filter((s) => s.status === "failed").length;
+  const notStarted = servers.filter((s) => s.status === "not_started").length;
+  // Every organization's servers are listed: say whose each one is.
+  const everyOrganization = authority.platformAdmin && !scope.tenantId;
   const disabled = servers.filter((s) => s.disabled || s.status === "disabled").length;
 
   const columns = [
@@ -199,6 +218,14 @@ export function MCPServersPage() {
       sorter: (a: MCPServerEntry, b: MCPServerEntry) => a.service_id.localeCompare(b.service_id),
       render: (id: string) => <Text code style={{ fontSize: 12 }}>{id}</Text>,
     },
+    ...(everyOrganization ? [{
+      title: "Organization",
+      dataIndex: "tenant_id",
+      key: "tenant_id",
+      width: 160,
+      sorter: (a: MCPServerEntry, b: MCPServerEntry) => (a.tenant_id || "").localeCompare(b.tenant_id || ""),
+      render: (tenantId?: string) => tenantId || "—",
+    }] : []),
     {
       title: "Status",
       dataIndex: "status",
@@ -206,9 +233,9 @@ export function MCPServersPage() {
       width: 140,
       filters: [
         { text: "Running", value: "running" },
-        { text: "Failed", value: "failed" },
-        { text: "Disabled", value: "disabled" },
         { text: "Not started", value: "not_started" },
+        { text: "Failed to start", value: "failed" },
+        { text: "Disabled", value: "disabled" },
       ],
       onFilter: (value: unknown, record: MCPServerEntry) => record.status === value,
       render: (status: string) => (
@@ -223,28 +250,30 @@ export function MCPServersPage() {
       render: (t: string) => <Tag>{t}</Tag>,
     },
     {
-      title: "Instances",
+      title: "Last error",
+      key: "last_error",
+      ellipsis: true,
+      render: (_: unknown, record: MCPServerEntry) =>
+        record.last_error ? (
+          <Tooltip title={record.last_error}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {record.last_error}
+            </Text>
+          </Tooltip>
+        ) : (
+          "—"
+        ),
+    },
+    {
+      title: "Seats",
       key: "instances",
+      platformOnly: true,
       width: 90,
       align: "center" as const,
       render: (_: unknown, record: MCPServerEntry) => (
-        <Tag color={record.healthy ? "success" : record.instance_count ? "warning" : "default"}>
+        <Tag color={record.instance_count ? "success" : "default"}>
           {record.instance_count}
         </Tag>
-      ),
-    },
-    {
-      title: "Restarts",
-      key: "restarts",
-      width: 110,
-      align: "center" as const,
-      render: (_: unknown, record: MCPServerEntry) => (
-        <Tooltip title={`${record.restart_budget_remaining} remaining in window`}>
-          <Text style={{ fontSize: 12 }}>
-            {record.restart_count_window}
-            <Text type="secondary"> / {record.restart_count_window + record.restart_budget_remaining}</Text>
-          </Text>
-        </Tooltip>
       ),
     },
     {
@@ -255,38 +284,29 @@ export function MCPServersPage() {
       align: "center" as const,
     },
     {
-      title: "Manager",
-      dataIndex: "manager_id",
-      key: "manager_id",
-      render: (id: string) => (
-        <Link to="/instance-managers">
-          <Text code style={{ fontSize: 11 }}>{id}</Text>
-        </Link>
-      ),
-    },
-    {
       title: "Actions",
       key: "actions",
+      platformOnly: true,
       width: 220,
       render: (_: unknown, record: MCPServerEntry) => (
         <Space size={4}>
           <Popconfirm
             title={`Restart ${record.service_id}?`}
-            onConfirm={() => action.mutate({ serviceId: record.service_id, op: "restart" })}
+            onConfirm={() => action.mutate({ tenantId: record.tenant_id, serviceId: record.service_id, op: "restart" })}
           >
             <Button size="small" disabled={record.disabled}>Restart</Button>
           </Popconfirm>
           {record.disabled ? (
             <Button
               size="small"
-              onClick={() => action.mutate({ serviceId: record.service_id, op: "enable" })}
+              onClick={() => action.mutate({ tenantId: record.tenant_id, serviceId: record.service_id, op: "enable" })}
             >
               Enable
             </Button>
           ) : (
             <Popconfirm
               title={`Disable ${record.service_id}?`}
-              onConfirm={() => action.mutate({ serviceId: record.service_id, op: "disable" })}
+              onConfirm={() => action.mutate({ tenantId: record.tenant_id, serviceId: record.service_id, op: "disable" })}
             >
               <Button size="small">Disable</Button>
             </Popconfirm>
@@ -304,15 +324,26 @@ export function MCPServersPage() {
           MCP Servers
         </Title>
         <Text type="secondary">
-          Per-service health for the sibling MCP manager. A failed Playwright
-          row does not mean weather is down.
+          The MCP servers agents can use here. Each runs in a seat of its
+          own, started on its first call and released when idle.
         </Text>
       </div>
+
+      {authority.tenantAdmin && (scope.tenantId || !authority.platformAdmin) && (
+        <>
+          <TenantServersCard tenantId={scope.tenantId} health={healthById} />
+          <GalleryCard tenantId={scope.tenantId} health={healthById} />
+        </>
+      )}
+      {authority.platformAdmin && !scope.tenantId && (
+        <Alert type="info" showIcon style={{ marginBottom: 16 }}
+          title="Pick an organization to see the MCP servers it added itself" />
+      )}
 
       <Card size="small" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 16 }}>
           <Statistic title={<Text type="secondary" style={{ fontSize: 11 }}>Running</Text>} value={running} suffix={<Text type="secondary">/ {servers.length}</Text>} styles={{ content: { fontSize: 18, color: "#52c41a" } }} />
-          <Statistic title={<Text type="secondary" style={{ fontSize: 11 }}>Failed</Text>} value={failed} styles={{ content: { fontSize: 18, color: failed ? "#ff4d4f" : undefined } }} />
+          <Statistic title={<Text type="secondary" style={{ fontSize: 11 }}>Not started</Text>} value={notStarted} styles={{ content: { fontSize: 18 } }} />
           <Statistic title={<Text type="secondary" style={{ fontSize: 11 }}>Disabled</Text>} value={disabled} styles={{ content: { fontSize: 18 } }} />
         </div>
       </Card>
@@ -342,24 +373,23 @@ export function MCPServersPage() {
           <Empty
             description={
               <Space orientation="vertical" size={4}>
-                <Text>No MCP services reporting status.</Text>
+                <Text>No MCP server is installed.</Text>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  The sibling <Text code>mcp-manager</Text> publishes per-service
-                  records to <Text code>imf:manager_status:*:mcp:services</Text>.
+                  An installed server is listed at once, as not started: its seat starts on its first call.
                 </Text>
               </Space>
             }
           />
         ) : (
           <Table
-            rowKey={(r) => `${r.manager_id}:${r.service_id}`}
+            rowKey={(r) => `${r.tenant_id}:${r.service_id}`}
             dataSource={servers}
-            columns={columns}
+            columns={forReader(columns, authority)}
             loading={isLoading}
             size="small"
             pagination={{ pageSize: 25, hideOnSinglePage: true, showSizeChanger: false }}
             expandable={{
-              expandedRowRender: (record) => <ExpandedRow record={record} />,
+              expandedRowRender: (record) => <ExpandedRow record={record} platformAdmin={authority.platformAdmin} />,
             }}
           />
         )}

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-28
 
 Description:
     Unit tests for ADR-0113 generated-media surfacing. Validates the turn-level
@@ -38,12 +38,13 @@ from typing import Any, Dict, List, Optional
 
 from motet.core.orchestration.turn.complete import (
     _collect_generated_media,
-    _media_type_for_content_type,
     _validate_and_enrich_media,
 )
 from motet.core.reasoning.react.agentic_loop import _merge_tool_result_media
 from motet.core.reasoning.react.loop_results import build_loop_result
 from motet.core.commands.builtin.tool import _extract_result_media
+from motet.core.tools.observation_media import latest_media
+from motet.core.types import MediaPart
 
 
 # ---------------------------------------------------------------------------
@@ -87,16 +88,16 @@ def _tool_result_entry(artifact_id: str, status: str = "success") -> Dict[str, A
 
 
 # ---------------------------------------------------------------------------
-# _media_type_for_content_type
+# MediaPart.media_type_for
 # ---------------------------------------------------------------------------
 
 
 def test_media_type_mapping():
-    assert _media_type_for_content_type("image/png") == "image"
-    assert _media_type_for_content_type("AUDIO/mpeg") == "audio"
-    assert _media_type_for_content_type("video/mp4") == "video"
-    assert _media_type_for_content_type("application/pdf") == "file"
-    assert _media_type_for_content_type("") == "file"
+    assert MediaPart.media_type_for("image/png") == "image"
+    assert MediaPart.media_type_for("AUDIO/mpeg") == "audio"
+    assert MediaPart.media_type_for("video/mp4") == "video"
+    assert MediaPart.media_type_for("application/pdf") == "file"
+    assert MediaPart.media_type_for("") == "file"
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +141,38 @@ def test_collect_dedupes_across_sources():
     text = "![x](artifact:dup)"
     out = _collect_generated_media(payload, text)
     assert [p["artifact_id"] for p in out] == ["dup"]
+
+
+def _deck(artifact_id: str, filename: str = "deck.pptx") -> Dict[str, Any]:
+    return {"type": "media", "media_type": "file", "mime_type": "application/zip", "artifact_id": artifact_id,
+            "filename": filename}
+
+
+def _deck_entry(artifact_id: str, filename: str = "deck.pptx") -> Dict[str, Any]:
+    return {"tool_call_id": f"call_{artifact_id}", "tool_name": "core.skill_shell", "status": "success",
+            "result": {"status": "success", "media": [_deck(artifact_id, filename)]}}
+
+
+def test_latest_media_keeps_each_files_last_version_where_it_was_last_written():
+    parts = [_deck("v1"), _image_part("img"), _deck("v2"), _deck("other", "notes.pdf"), _image_part("img")]
+    assert [p["artifact_id"] for p in latest_media(parts)] == ["v2", "other", "img"]
+    assert latest_media([{"filename": "x"}, "junk"]) == []  # a part needs an artifact
+
+
+def test_a_rebuilt_output_reaches_the_reply_once_as_its_latest_version():
+    acc: List[Dict[str, Any]] = []
+    _merge_tool_result_media(acc, [_deck_entry("v1")])
+    _merge_tool_result_media(acc, [_deck_entry("v2"), _deck_entry("sub", "charts/deck.pptx")])
+    assert [p["artifact_id"] for p in acc] == ["v2", "sub"]  # a same-named file in another folder stays
+
+
+def test_collect_keeps_the_latest_version_and_an_earlier_source_wins_its_filename():
+    # The loop accumulator already holds the latest; an older tool result does not bring v1 back.
+    out = _collect_generated_media({"media": [_deck("v2")], "tool_results": [_deck_entry("v1"), _deck_entry("v2")]})
+    assert [p["artifact_id"] for p in out] == ["v2"]
+    # A fast path with only tool results keeps their latest version.
+    out = _collect_generated_media({"tool_results": [_deck_entry("v1"), _deck_entry("v2")]})
+    assert [p["artifact_id"] for p in out] == ["v2"]
 
 
 def test_collect_empty_for_non_dict_payload():

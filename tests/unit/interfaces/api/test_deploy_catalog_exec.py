@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 ADR-0100: pin that the Deploy API surfaces the bundle ``exec`` catalog block.
 
@@ -79,7 +79,7 @@ def override_principal_dependency() -> Iterator[None]:
         id="test-user",
         roles=["admin", "ops", "user"],
         tenant_id="test-tenant",
-        motet_id="test-motet",
+        project_id="test-project",
     )
     yield
     app.dependency_overrides.pop(get_current_principal, None)
@@ -98,19 +98,19 @@ def _patch_redis_helpers():
             return_value=fake_redis,
         ),
         patch(
-            "motet.core.bundles.deploy._list_all_bundles",
+            "motet.core.bundles.bundle_registry_ops._list_all_bundles",
             return_value=list(BUNDLES),
         ),
         patch(
-            "motet.core.bundles.deploy._get_catalog",
+            "motet.core.bundles.bundle_catalog._get_catalog",
             return_value=dict(CATALOG),
         ),
         patch(
-            "motet.core.bundles.deploy._get_worker_state",
+            "motet.core.bundles.bundle_catalog._get_worker_state",
             return_value={},
         ),
         patch(
-            "motet.core.bundles.deploy._get_registry_entry",
+            "motet.core.bundles.bundle_registry_ops._get_registry_entry",
             return_value=dict(BUNDLES[0]),
         ),
     ]
@@ -155,15 +155,15 @@ def test_list_bundles_exec_defaults_to_empty_dict_when_unpinned() -> None:
             return_value=object(),
         ),
         patch(
-            "motet.core.bundles.deploy._list_all_bundles",
+            "motet.core.bundles.bundle_registry_ops._list_all_bundles",
             return_value=list(BUNDLES),
         ),
         patch(
-            "motet.core.bundles.deploy._get_catalog",
+            "motet.core.bundles.bundle_catalog._get_catalog",
             return_value=catalog_no_exec,
         ),
         patch(
-            "motet.core.bundles.deploy._get_worker_state",
+            "motet.core.bundles.bundle_catalog._get_worker_state",
             return_value={},
         ),
     ):
@@ -185,15 +185,15 @@ def test_get_deploy_status_includes_exec_block() -> None:
             return_value=object(),
         ),
         patch(
-            "motet.core.bundles.deploy._get_registry_entry",
+            "motet.core.bundles.bundle_registry_ops._get_registry_entry",
             return_value=dict(BUNDLES[0]),
         ),
         patch(
-            "motet.core.bundles.deploy._get_catalog",
+            "motet.core.bundles.bundle_catalog._get_catalog",
             return_value=dict(CATALOG),
         ),
         patch(
-            "motet.core.bundles.deploy._get_worker_state",
+            "motet.core.bundles.bundle_catalog._get_worker_state",
             return_value={},
         ),
     ):

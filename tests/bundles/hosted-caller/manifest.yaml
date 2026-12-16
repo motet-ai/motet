@@ -1,0 +1,13 @@
+format_version: "1"
+type: tools
+namespace: "hosted-caller"
+name: "hosted-caller"
+version: "1.0.0"
+description: "Hosted bundle test: a command that lists and calls another bundle's commands and tools from its own bundle worker."
+# Its commands call hosted-demo's command and tool as the user: a user's grant travels there.
+depends_on:
+  - hosted-demo
+load_order:
+  - commands
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

@@ -1,29 +1,30 @@
 # background-thinker
 
-Autonomous background thinking bundle demonstrating scheduled commands, recurring reflection, memory-persisted insights, and schedule lifecycle management.
+Autonomous background thinking bundle demonstrating scheduled commands, recurring reflection, insights kept in the bundle's own state (`motet.state`), and schedule lifecycle management.
 
 ## How to use
 
 ### 1. Deploy
 
-With the local stack running (`motet-cli local up`) and auth configured:
+With the local stack running (`motet local up`) and auth configured:
 
 ```bash
-motet-cli bundle lint motet-sdk/examples/bundles/background-thinker
-motet-cli deploy dir-deploy motet-sdk/examples/bundles/background-thinker
+motet bundle lint motet-sdk/examples/bundles/background-thinker
+motet deploy dir-deploy motet-sdk/examples/bundles/background-thinker-tools   # its commands and tools
+motet deploy dir-deploy motet-sdk/examples/bundles/background-thinker         # its agents and workflows
 ```
 
 Confirm the bundle is loaded:
 
 ```bash
-motet-cli deploy list
-motet-cli workflows list   # should include background-thinker.background_reflection
-motet-cli tools list       # should include background-thinker.recall_insights
+motet deploy list
+motet workflows list   # should include background-thinker.background_reflection
+motet tools list       # should include background-thinker.recall_insights
 ```
 
 ### 2. Chat demo (recommended)
 
-Open **http://localhost:5173/chat-explorer/** (or `/chat-explorer/` via the API), authenticate, then try these prompts.
+Open **http://localhost:5173/chat/** (or `/chat/` via the API), authenticate, then try these prompts.
 
 **A. Reflect once and summarize (fastest smoke test)**
 
@@ -57,7 +58,7 @@ Shorter natural-language prompts also work once the bundle is deployed, for exam
 ### 3. CLI — run the reflection workflow
 
 ```bash
-motet-cli command run core.workflow_execution --timeout 300 --data '{
+motet command run core.workflow_execution --timeout 300 --data '{
   "workflow_id": "background-thinker.background_reflection",
   "workflow_name": "Background Reflection",
   "context": {
@@ -72,24 +73,30 @@ motet-cli command run core.workflow_execution --timeout 300 --data '{
 
 ```bash
 # One reflection cycle
-motet-cli command run background-thinker.reflect --timeout 120 --data '{
+motet command run background-thinker.reflect --timeout 120 --data '{
   "topic": "edge computing tradeoffs",
   "provider": "openai",
   "model_name": "gpt-4o-mini"
 }'
 
 # Recall insights via tool
-motet-cli command run core.tool_execution --timeout 60 --data '{
+motet command run core.tool_execution --timeout 60 --data '{
   "tool_name": "background-thinker.recall_insights",
   "parameters": {"topic": "edge computing tradeoffs", "limit": 5}
 }'
 
-# Start a recurring schedule (then cancel when done testing)
-motet-cli command run background-thinker.start_thinking --timeout 60 --data '{
+# Start a recurring schedule
+motet command run background-thinker.start_thinking --timeout 60 --data '{
   "topic": "distributed consensus",
   "mode": "recurring",
   "interval_seconds": 3600,
   "max_reflections": 3
+}'
+
+# Cancel it when you are done testing
+motet command run background-thinker.stop_thinking --timeout 60 --data '{
+  "topic": "distributed consensus",
+  "action": "cancel"
 }'
 ```
 
@@ -109,40 +116,41 @@ motet-cli command run background-thinker.start_thinking --timeout 60 --data '{
 | **Scheduled commands** (`motet.schedules.create`) | `start_thinking` — creates recurring or delayed schedules |
 | **Recurring schedules** (interval + cron) | `start_thinking` — both `interval_seconds` and `cron_expression` modes |
 | **Delayed one-shot schedules** | `start_thinking` — `mode="delayed"` with `delay_seconds` |
-| **Schedule lifecycle** (cancel/suspend/resume) | `stop_thinking` — discovers schedules by topic and manages them |
-| **Memory as a knowledge loop** (`motet.memory`) | `reflect` — reads prior insights, writes new ones each cycle |
+| **Schedule lifecycle** (`motet.schedules.cancel` / `suspend` / `resume`) | `stop_thinking`, `stop_thinking_tool` — find the schedule by topic and change it |
+| **Bundle state as a knowledge loop** (`motet.state`) | `reflect` — reads prior insights, appends a new one each cycle |
 | **LLM-powered reasoning** (`motet.models.infer`) | `reflect`, `check_insights` — autonomous thinking and synthesis |
 | **Schedule creation from tools** (`ctx.schedules.create`) | `start_thinking_tool` — creates schedules from `get_motet_context()` |
-| **Memory recall from tools** (`ctx.memory` / principal scope) | `recall_insights` — retrieves insights across conversations |
+| **State reads from tools** (`ctx.state`, `user` scope) | `recall_insights` — retrieves insights across conversations |
 | **Workflow orchestration** | `background_reflection.yaml` — reflect-then-summarize pipeline |
-| **Built-in tool composition** (`motet.tools.execute`) | `stop_thinking`, `stop_thinking_tool` — call `core.manage_schedule` for lifecycle ops |
-| **Memory-based schedule discovery** | `stop_thinking` — looks up schedule IDs stored in memory by topic |
+| **State-based schedule discovery** | `stop_thinking` — looks up the schedule ID kept for a topic |
 
 ## How it works
 
 The bundle implements a "background subconscious" — an agent that keeps thinking about a topic between conversations, building progressively deeper understanding over time.
 
-```
-start_thinking
-     │
-     ▼
-  [schedule created]
-     │
-     ▼ (every N minutes / cron tick)
-  reflect ◄──── principal/tagged recall (prior insights)
-     │
-     ├── motet.models.infer (generate new insight)
-     │
-     └── motet.memory.store (principal-scoped insight)
-             │
-             ▼ (on demand)
-      check_insights ──── motet.models.infer (synthesize all insights)
-             │
-             ▼
-      recall_insights ──── raw memory retrieval for LLM consumption
+```mermaid
+graph TD
+    ST["start_thinking"] --> SC["schedule created<br/>schedule:topic-slug kept"]
+    SC -->|"every N minutes / cron tick"| R["reflect"]
+    R -->|"motet.state.get insights:topic-slug"| P["prior insights"]
+    P --> I["motet.models.infer<br/>new insight"]
+    I -->|"motet.state.set (append, user scope)"| S[("insights:topic-slug")]
+    S -->|"on demand"| C["check_insights<br/>motet.models.infer synthesis"]
+    S -->|"on demand"| RI["recall_insights<br/>raw insights for the LLM"]
 ```
 
-Each reflection cycle reads what the thinker previously concluded, then uses the LLM to go deeper — identifying contradictions, forming hypotheses, or exploring new angles. Insights are stored **principal-scoped** so they can be recalled in later chat sessions.
+Each reflection cycle reads what the thinker previously concluded, then uses the LLM to go deeper — identifying contradictions, forming hypotheses, or exploring new angles. Insights are stored in the **`user`** state scope (one person in one project) so they can be recalled in later chat sessions.
+
+### State layout
+
+Everything lives in the `user` scope of `motet.state`, so each person sees only their own thinking:
+
+| Key | Value |
+|---|---|
+| `insights:<topic-slug>` | `{topic, insights: [{iteration, content, created_at}], updated_at}` — the newest 20 insights, each cut to 8,000 characters |
+| `schedule:<topic-slug>` | `{topic, schedule_id, mode, created_at}` — written by `start_thinking` / `start_thinking_tool` |
+
+`<topic-slug>` is the topic lowercased, with each run of other characters turned into `-` (`"Edge computing tradeoffs"` → `edge-computing-tradeoffs`). The helpers live in `commands/_insights.py`.
 
 ## Commands
 
@@ -173,15 +181,17 @@ background-thinker.start_thinking(
 )
 ```
 
-Stores schedule metadata in principal-scoped memory so `stop_thinking` can find schedules by topic.
+Keeps the schedule ID under `schedule:<topic-slug>` (user scope) so `stop_thinking` can find the schedule by topic. The result's `state_key` names that key.
 
 ### reflect
 
 The core scheduled command. Each time the schedule fires:
 
-1. **Recalls** up to 5 prior insights from principal-scoped memory
+1. **Reads** the topic's insights from `insights:<topic-slug>` and gives the newest 5 to the prompt
 2. **Generates** a new, deeper insight via `motet.models.infer()` with a reflection prompt
-3. **Stores** the new insight via `motet.memory.store(..., scope_type="principal")` with iteration tracking
+3. **Appends** the new insight, with its iteration number, to the same key via `motet.state.set(..., scope="user")`
+
+The result carries `state_key` (the key the insight went to) and `store_status` (`stored`, or `error: ...`).
 
 The reflection prompt specifically instructs the LLM to build on prior thinking rather than repeat it — identifying patterns, contradictions, gaps, and non-obvious connections.
 
@@ -195,17 +205,17 @@ Set `summarize=False` to get raw insights without LLM synthesis.
 
 Manages schedule lifecycle by topic or schedule ID:
 
-- **Cancel** — permanently remove the schedule
+- **Cancel** — stop the schedule for good (it never fires again)
 - **Suspend** — pause (can be resumed later)
 - **Resume** — reactivate a suspended schedule
 
-When given a topic instead of a schedule ID, looks up the schedule metadata stored by `start_thinking` (principal-scoped) and calls the `core.manage_schedule` built-in tool, which enforces tenant/principal ownership.
+When given a topic instead of a schedule ID, reads the schedule ID kept by `start_thinking` and changes the schedule through `motet.schedules`, which acts only on the schedules this bundle created. A change the runtime refuses fails the command and keeps the topic's record; a successful cancel drops it.
 
 ## Tools
 
 ### recall_insights
 
-LLM-callable tool for retrieving background insights during conversation. Prefers principal-scoped recall (same scope `reflect` writes), then tagged hybrid recall. Returns raw memory items (content, iteration, timestamps) without LLM synthesis. Use when the user asks "what have you been thinking about X?"
+LLM-callable tool for retrieving background insights during conversation. Reads the topic's own key first (`recall_path: "exact"`), then every topic whose words cover the query (`recall_path: "topic_match"`). Returns the stored insights (content, iteration, topic, timestamp, `state_key`), newest first, without LLM synthesis. Use when the user asks "what have you been thinking about X?"
 
 ### start_thinking_tool
 
@@ -213,7 +223,7 @@ LLM-callable tool for creating a recurring thinking schedule directly from conve
 
 ### stop_thinking_tool
 
-LLM-callable counterpart for cancelling, suspending, or resuming a schedule from conversation. Resolves the `schedule_id` from principal-scoped memory by topic, then delegates to `core.manage_schedule`. Needed because chat agents can only call tools, not commands.
+LLM-callable counterpart for cancelling, suspending, or resuming a schedule from conversation. Resolves the `schedule_id` kept for the topic, then changes it through `get_motet_context().schedules`. Needed because chat agents can only call tools, not commands.
 
 ## Workflow
 
@@ -253,7 +263,7 @@ This is the only example bundle that demonstrates:
 
 - **`motet.schedules.create()`** — creating schedules from commands and tools
 - **Recurring and delayed schedule types** — cron, interval, and one-shot patterns
-- **Schedule lifecycle management** — cancel, suspend, resume
-- **Memory-based schedule discovery** — storing/retrieving schedule metadata by topic
+- **Schedule lifecycle management** — `motet.schedules.cancel()`, `suspend()`, `resume()`
+- **State-based schedule discovery** — keeping and reading a schedule ID by topic
 - **Persistent knowledge loops** — write → schedule tick → read → think → write
 - **Autonomous agent behavior** — proactive work without user prompting

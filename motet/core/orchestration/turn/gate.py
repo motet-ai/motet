@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-14
 
 Description:
     Always-on local turn gate and the forced-mode resolve that sits in front
@@ -47,6 +47,9 @@ Notes:
     - Forced caller modes (``no_tools``, ``agentic``) are resolved here, not
       inside ``turn_gate``. A forced mode still wins over the gate.
     - Small and local models must not see a tool list on "hello".
+    - ``after_auth_stop`` (the previous turn stopped for authorization) keeps
+      the loop for a trivial reply: "done" after an Allow asks for the tool
+      to be called again.
 """
 
 from __future__ import annotations
@@ -79,9 +82,9 @@ def _skip_simple_enabled(skip_simple: Optional[bool]) -> bool:
     if skip_simple is not None:
         return bool(skip_simple)
     try:
-        from motet.core.config import Config
+        from motet.core.config import get_config
 
-        return bool(Config().turn_gate_skip_simple)
+        return bool(get_config().turn_gate_skip_simple)
     except Exception as exc:
         logger.warning(
             "turn_gate_config_load_failed",
@@ -98,16 +101,19 @@ def turn_gate(
     message: Any = None,
     pending_action: Optional[Dict[str, Any]] = None,
     skip_simple: Optional[bool] = None,
+    after_auth_stop: bool = False,
 ) -> TurnModeDecision:
     """Decide ``no_tools`` vs ``auto``. Always on, not a hook.
 
     Returns ``mode="no_tools"`` with ``no_tools_reason="trivial"`` for an
     allowlisted greeting or ack with no pending proposal, unless
-    ``turn_gate_skip_simple`` is off.
+    ``turn_gate_skip_simple`` is off. ``after_auth_stop`` (the previous turn
+    stopped for authorization) keeps the loop: "done" after an Allow is a
+    request to call the tool again.
     """
     if not _skip_simple_enabled(skip_simple):
         return TurnModeDecision()
-    if message is None:
+    if message is None or after_auth_stop:
         return TurnModeDecision()
     if not is_trivial_message(message) or pending_action_blocks_direct(
         pending_action
@@ -134,6 +140,7 @@ def resolve_turn_mode(
     message: Any = None,
     pending_action: Optional[Dict[str, Any]] = None,
     skip_simple: Optional[bool] = None,
+    after_auth_stop: bool = False,
 ) -> TurnModeDecision:
     """Resolve the forced mode, then the turn gate. One function, no hop.
 
@@ -148,4 +155,5 @@ def resolve_turn_mode(
         message=message,
         pending_action=pending_action,
         skip_simple=skip_simple,
+        after_auth_stop=after_auth_stop,
     )

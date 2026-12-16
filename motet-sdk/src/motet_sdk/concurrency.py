@@ -4,16 +4,19 @@ Motet SDK - Concurrency primitives (pool-agnostic).
 Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
-When your bundle runs inside the Motet runtime, this module is replaced by the
-runtime primitives (same names on asyncio, threads, and fork). Locks stay
-threading; WorkerLocal is contextvars.
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-14
 
-For async work from sync command code (e.g. httpx.AsyncClient, Playwright), use
-run_async_safe(coro). Use run_blocking_io only for sync libraries with no async
-client. Do not hold WorkerLock across motet.do, worker_sleep, or run_async_safe.
+Description:
+    A bundle's commands and tools run on its bundle process's thread pool, so
+    these are stdlib primitives: locks are threading, WorkerLocal is
+    contextvars. The same module serves tests, LocalRuntime and the bundle
+    process on a seat.
 
-When the SDK is used standalone (e.g. tests, type checking), this module provides
-the same stdlib fallbacks so imports and basic usage work without the runtime.
+    For async work from sync command code (e.g. httpx.AsyncClient,
+    Playwright), use run_async_safe(coro). Use run_blocking_io only for sync
+    libraries with no async client. Do not hold WorkerLock across motet.do,
+    worker_sleep, or run_async_safe.
 
 Usage:
     from motet_sdk.concurrency import (
@@ -34,8 +37,8 @@ Dependencies:
     - threading, contextvars, time, concurrent.futures, asyncio (stdlib only)
 
 Notes:
-    - In the runtime: motet.core.workers.concurrency_primitives is injected;
-      run_async_safe comes from motet.core.utils.async_helpers.
+    - Core code uses motet.core.workers.concurrency_primitives, which has
+      the same names.
     - High-Concurrency Worker Support.
 """
 

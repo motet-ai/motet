@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-12-06
 
 Description:
     Command describe tool for the Motet distributed framework.
@@ -20,6 +20,7 @@ Dependencies:
     - Tool registry and runtime stack
     - Command type registry
     - Command data registry
+    - motet.core.tools.command_examples: the example payload for a command's data model
 
 Usage:
     from motet.core.tools.builtin.command_describe import run
@@ -46,7 +47,8 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 
-from ..registry import ToolRegistry, get_runtime_stack
+from ..command_examples import example_command_data
+from ..registry import ToolRegistry
 from ..protocol import ok, err
 
 
@@ -56,104 +58,6 @@ class CommandDescribeParams(BaseModel):
     include_schema: bool = Field(default=True, description="Include full JSON schema for command data class")
     include_metadata: bool = Field(default=True, description="Include command metadata (capabilities, timeout, etc.)")
     include_example: bool = Field(default=True, description="Include example command_data structure")
-
-
-def _extract_example_data(data_class: Any) -> Dict[str, Any]:
-    """Extract example data structure from Pydantic model with concrete examples."""
-    if not data_class:
-        return {}
-    
-    try:
-        # Get model fields
-        if hasattr(data_class, 'model_fields'):
-            fields = data_class.model_fields
-        elif hasattr(data_class, '__fields__'):
-            fields = data_class.__fields__
-        else:
-            return {}
-        
-        example = {}
-        for field_name, field_info in fields.items():
-            # Skip PydanticUndefined
-            try:
-                from pydantic import PydanticUndefined
-                if hasattr(field_info, 'default') and field_info.default is PydanticUndefined:
-                    # No default - infer from type
-                    pass
-                elif hasattr(field_info, 'default') and field_info.default is not ...:
-                    if callable(field_info.default):
-                        example[field_name] = None
-                    else:
-                        example[field_name] = field_info.default
-                    continue
-            except (ImportError, AttributeError):
-                if hasattr(field_info, 'default') and field_info.default is not ...:
-                    if callable(field_info.default):
-                        example[field_name] = None
-                    else:
-                        example[field_name] = field_info.default
-                    continue
-            
-            # Check for default_factory
-            if hasattr(field_info, 'default_factory') and field_info.default_factory:
-                if field_info.default_factory == list:
-                    # Special handling for messages field
-                    if 'message' in field_name.lower():
-                        example[field_name] = [{"role": "user", "content": "example message"}]
-                    else:
-                        example[field_name] = []
-                elif field_info.default_factory == dict:
-                    example[field_name] = {}
-                else:
-                    try:
-                        example[field_name] = field_info.default_factory()
-                    except Exception:
-                        example[field_name] = None
-                continue
-            
-            # Infer type from annotation
-            annotation = getattr(field_info, 'annotation', None) if hasattr(field_info, 'annotation') else None
-            if annotation:
-                # Handle List types
-                if hasattr(annotation, '__origin__'):
-                    origin = annotation.__origin__
-                    if origin is list:
-                        args = getattr(annotation, '__args__', ())
-                        if 'message' in field_name.lower():
-                            example[field_name] = [{"role": "user", "content": "example message"}]
-                        else:
-                            example[field_name] = []
-                    elif origin is dict:
-                        example[field_name] = {}
-                    elif origin is str:
-                        example[field_name] = "string_value"
-                    elif origin is int:
-                        example[field_name] = 0
-                    elif origin is bool:
-                        example[field_name] = False
-                    else:
-                        example[field_name] = None
-                elif annotation == str:
-                    example[field_name] = "string_value"
-                elif annotation == int:
-                    example[field_name] = 0
-                elif annotation == bool:
-                    example[field_name] = False
-                elif annotation == list:
-                    if 'message' in field_name.lower():
-                        example[field_name] = [{"role": "user", "content": "example message"}]
-                    else:
-                        example[field_name] = []
-                elif annotation == dict:
-                    example[field_name] = {}
-                else:
-                    example[field_name] = None
-            else:
-                example[field_name] = None
-        
-        return example
-    except Exception:
-        return {}
 
 
 def _extract_field_info(data_class: Any) -> Dict[str, Dict[str, Any]]:
@@ -314,7 +218,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
     try:
         # Import here to avoid circular dependencies at module level
         from motet.core.commands.command_type_registry import (
-            command_type_registry, CommandImplementationType
+            command_type_registry
         )
         from motet.core.commands.command_data_registry import command_data_registry
         
@@ -389,25 +293,19 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             
             # Include example if requested
             if parsed.include_example:
-                example = _extract_example_data(data_class)
-                if example:
-                    # Clean up example - remove None values and PydanticUndefined
-                    cleaned_example = {}
-                    for key, value in example.items():
-                        if value is not None and value != "PydanticUndefined" and not (isinstance(value, str) and "PydanticUndefined" in value):
-                            cleaned_example[key] = value
-                    
-                    if cleaned_example:
-                        command_info["example_data"] = cleaned_example
-                        command_info["example_usage"] = {
-                            "command_type": command_type,
-                            "command_data": cleaned_example
-                        }
-                        command_info["complete_example"] = {
-                            "command_type": command_type,
-                            "command_data": cleaned_example,
-                            "note": "This is a complete example. Use 'command_describe' with include_schema=true for full JSON schema with all validation rules."
-                        }
+                example = example_command_data(data_class)
+                cleaned_example = {key: value for key, value in example.items() if value is not None}
+                if cleaned_example:
+                    command_info["example_data"] = cleaned_example
+                    command_info["example_usage"] = {
+                        "command_type": command_type,
+                        "command_data": cleaned_example
+                    }
+                    command_info["complete_example"] = {
+                        "command_type": command_type,
+                        "command_data": cleaned_example,
+                        "note": "This is a complete example. Use 'command_describe' with include_schema=true for full JSON schema with all validation rules."
+                    }
             
             # Add helpful summary for LLMs
             if fields_info:
@@ -426,32 +324,23 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         return err(f"failed to describe command: {str(exc)}")
 
 
-def _parse(line: str, trig: str) -> Dict[str, Any]:
-    """Parse natural language input into structured parameters."""
-    rest = line[len(trig):].strip()
-    if not rest:
-        return {}
-    
-    if rest.startswith("command_type="):
-        return {"command_type": rest.split("=", 1)[1].strip()}
-    
-    # Treat as command_type directly
-    return {"command_type": rest}
-
-
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name="core.command_describe",
-        description="Describe a single command type including full schema, metadata, and example usage. Use this to understand how to construct command_data for scheduling or execution. Similar to tool_describe but for distributed commands.",
+        description=(
+            "Describe a single command type including full schema, metadata, and example usage. "
+            "Use this to understand how to construct command_data for scheduling or execution. "
+            "Returns the command's data schema, description and an example. Do not use it for "
+            "tools; core.tool_describe covers tools, and core.commands_list finds command types."
+        ),
         func=run,
         tool_schema=CommandDescribeParams,
         triggers=["command:", "command_describe:", "describe_command:"],
-        parse_params=_parse,
         category="system",
-        contextualize_observation=False,  # Don't truncate - user wants full command details
         default_timeout_seconds=3.0,
         suggested_max_calls=1,
         cost_class="low",
+        presentation={"activity": "Looking up a command"},
     )
 
 

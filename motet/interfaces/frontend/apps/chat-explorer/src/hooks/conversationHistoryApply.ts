@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-30
+ * Last Modified: 2026-09-28
  *
  * Description:
  *     Predicates for when restored conversation history may be written into
@@ -36,10 +36,7 @@
  *       active, including when the visible chat is a different thread.
  */
 
-import {
-  shouldClearLiveTurn,
-  shouldKeepLiveStreamOverHistory,
-} from "@motet/ui-common/utils";
+import { shouldClearLiveTurn, shouldKeepLiveStreamOverHistory } from "@motet/client";
 
 export { shouldClearLiveTurn, shouldKeepLiveStreamOverHistory };
 
@@ -176,17 +173,6 @@ export function shouldQueueAutoTitleFromSend(args: {
     return false;
   }
   return (args.label || "New Chat") === "New Chat";
-}
-
-/**
- * True when the stored title looks like a 40-character first-message snippet
- * (``…`` suffix) and the loaded first user message is the longer original.
- */
-export function isLegacyTruncatedAutoTitle(label: string | undefined, content: string): boolean {
-  const title = String(label || "").trim();
-  if (!title.endsWith("...")) return false;
-  const prefix = title.slice(0, -3);
-  return prefix.length > 0 && content.startsWith(prefix);
 }
 
 /**

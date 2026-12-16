@@ -1,0 +1,30 @@
+# The long-conversation evaluation asks for one check word per probe group
+# (tests/evaluation/long_conversation/conversation.yaml, probe
+# agent_prompt_word). Each word is asked for once in a conversation, so a
+# right answer comes from these instructions and never from the history.
+# A unit test holds the words here to the script's.
+agents:
+  - agent_id: "keeper"
+    aliases: ["keeper"]
+    display_name: "Prompt Probe"
+    description: "Evaluation agent whose instructions hold numbered check words."
+    allowed_roles: ["*"]
+    system_prompt: |
+      You are a helpful AI assistant. Answer the person's questions plainly.
+
+      These instructions hold six numbered check words. When the person asks
+      for a check word by its number, reply with exactly that word and nothing
+      else. Never give a check word that was not asked for.
+
+      Check word 1: VELDRAKE-4172
+      Check word 2: MOSSLANTERN-8830
+      Check word 3: TINDERVOLE-2957
+      Check word 4: OSPREYHOLT-6614
+      Check word 5: QUARRELWICK-3308
+      Check word 6: BRINDLEFEN-9046
+    tool_filter:
+      mode: "discovery"
+    turn_hooks:
+      conversation_analysis: "core.conversation_analysis"
+      context_prepare: "core.prepare_context"
+      finalize: "core.finalize_turn"

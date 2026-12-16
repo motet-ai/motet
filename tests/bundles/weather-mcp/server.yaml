@@ -1,0 +1,13 @@
+# The weather server as its MCP server seat runs it. Build its image once on the local stack:
+#   docker build -t motet-weather-mcp:local -f docker/images/weather-mcp/Dockerfile .
+transport: "stdio"
+exec_image: "motet-weather-mcp:local"
+command: "mcp-weather"
+args: []
+env:
+  ACCUWEATHER_API_KEY: "${ACCUWEATHER_API_KEY}"
+state_model: "stateless"
+credential_scope: "project"
+visibility: "project"
+lifecycle_duration: "permanent"
+instance_timeout: 3600

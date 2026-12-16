@@ -5,38 +5,61 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-12-12
 
 Description:
         Token buffer, Redis stream emit, and command-specific stream
     lifecycle methods mixed into MotetContext.
 
 Dependencies:
-    - Portal-aware redis on MotetContext for XADD / EXPIRE
+    - Portal-aware redis on MotetContext for XADD, with its EXPIRE in the
+      same pipeline when the stream's TTL is due
     - encode_encrypted_message_data: command-stream encryption
     - WorkerLock: pool-agnostic token-buffer lock
 
 Usage:
-    from motet.core.commands.motet_context import MotetContext, get_motet_context
+    from motet.core.commands.context import MotetContext, get_motet_context
     from motet.core.commands.decorator import MotetContext, get_motet_context
 
 Notes:
     - Must not import decorator at module level (avoids circular imports).
     - Builtin command imports stay lazy inside Motet*Helper methods.
-    - Package split of the former single-file MotetContext runtime.
+    - No event leaves a stream without a TTL. A context's first event on
+      a stream, and one more than ``_ttl_refresh_seconds`` after it last
+      set that stream's TTL, is an XADD with an EXPIRE in the same round
+      trip: the TTL ``ensure_stream`` recorded for that key, else
+      ``TASK_RESPONSE_STREAM_TTL_SECONDS``. Events in between are one
+      ``XADD NOMKSTREAM``, which never creates a stream; when it finds the
+      stream gone (expired or deleted) the event is written again with its
+      EXPIRE. A stream expires its TTL after its last event, less at most
+      the refresh interval (a minute for the default hour).
+    - A stream named by the caller is put under the command's tenant
+      (``_stream_key_for``), so a seat's write passes the Valkey gateway.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import time
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+
+from motet_sdk.streams import TOOL_OUTPUT_STREAMS, ToolOutputBudget
 
 import structlog
 
 from motet.core.commands.utils import require_context_field
+from motet.core.distributed.tenant_keys import TASK_RESPONSE_STREAM_TTL_SECONDS
 from motet.core.security.encrypted_stream_codec import encode_encrypted_message_data
 from motet.core.security.encryption_contexts import EncryptionContext
+from motet.core.utils.env import env_float, env_int
+from motet.log_safety import content_shape
+
+if TYPE_CHECKING:
+    from motet.core.commands.decorator import MotetContext
 
 logger = structlog.get_logger(__name__)
+
+# The longest a context's events go without refreshing their stream's TTL.
+TTL_REFRESH_MAX_SECONDS = 60
 
 def _resolve_stream_agent_id_plaintext(motet: "MotetContext") -> Optional[str]:
     """
@@ -67,13 +90,18 @@ def _resolve_stream_agent_id_plaintext(motet: "MotetContext") -> Optional[str]:
 
 
 def _resolve_stream_parent_agent_id_plaintext(motet: "MotetContext") -> Optional[str]:
-    """Immediate parent agent_id for nested loops, when metadata carries one."""
+    """Immediate parent agent_id for nested loops, when metadata carries one.
+
+    A spawned sub-agent's ``parent_agent_id`` comes first; otherwise the agent
+    whose command started this turn (``calling_agent_id``, set by a nested
+    ``agent_turn``).
+    """
     from motet.core.agents import resolve_agent_id
 
     meta = motet.metadata if hasattr(motet, "metadata") else {}
     if not isinstance(meta, dict):
         return None
-    raw = meta.get("parent_agent_id")
+    raw = meta.get("parent_agent_id") or meta.get("calling_agent_id")
     if not raw or not str(raw).strip():
         return None
     parent = str(raw).strip()
@@ -83,8 +111,30 @@ def _resolve_stream_parent_agent_id_plaintext(motet: "MotetContext") -> Optional
         return parent
 
 
+def _ttl_refresh_seconds(ttl_seconds: int) -> int:
+    """How long after a context set a stream's TTL its events go without an EXPIRE: a quarter of the TTL, a minute at most."""
+    return min(TTL_REFRESH_MAX_SECONDS, int(ttl_seconds) // 4)
+
+
 class MotetStreamingMixin:
     """Redis stream emit, token buffer, and command-specific stream lifecycle."""
+
+    _tool_output_budget: ToolOutputBudget  # set by MotetContext.__init__: motet.tool_output's caps for this command
+    _stream_ttls: Dict[str, int]  # set by MotetContext.__init__: TTLs ensure_stream chose, by stream key
+    _stream_ttl_set: Dict[str, Tuple[float, int]]  # set by MotetContext.__init__: when this context last set each TTL
+
+    def _stream_key_for(self, stream_key: Optional[str]) -> str:
+        """The stream a write goes to: the command's own (``motet.stream_key``), or a named one under the tenant.
+
+        A seat writes only its tenant's keys through the Valkey gateway, so a
+        caller's key (a bundle's per-event ``stream_key`` included) is put
+        under the tenant (``task_stream_key``; one already under it is kept).
+        """
+        if stream_key is None:
+            return self.stream_key
+        from motet.core.distributed.tenant_keys import task_stream_key
+
+        return task_stream_key(self.tenant_id, stream_key)
 
     def _redis_expire(self, stream_key: str, ttl_seconds: int) -> Any:
         """EXPIRE stream key; ``self.redis`` is portal-aware."""
@@ -93,15 +143,42 @@ class MotetStreamingMixin:
     def _redis_xadd(
         self, stream_key: str, fields: Dict[str, Any], *, maxlen: int = 10000
     ) -> Any:
-        """XADD stream event; ``self.redis`` is portal-aware."""
-        return self.redis.xadd(stream_key, fields, maxlen=maxlen)
+        """XADD a stream event; the stream always has a TTL afterwards.
 
-    def ensure_stream(self, ttl_seconds: int = 3600, stream_key: Optional[str] = None) -> None:
+        An EXPIRE alone misses a key that does not exist yet, and an XADD
+        creates a key with no TTL, so a write that may create the stream, or
+        whose TTL is due for a refresh, carries both in one round trip.
+        Between refreshes the event is one ``XADD NOMKSTREAM``: it adds to a
+        stream that exists (which has a TTL, since nothing creates one
+        without) and returns nothing when the stream is gone, in which case
+        the event is written again with its EXPIRE.
+        ``self.redis`` is portal-aware; its pipeline is one round trip.
         """
-        Ensure stream exists with proper TTL (uses motet.stream_key by default).
+        ttl_seconds = self._stream_ttls.get(stream_key, TASK_RESPONSE_STREAM_TTL_SECONDS)
+        last_set = self._stream_ttl_set.get(stream_key)
+        if last_set is not None and last_set[1] == ttl_seconds:
+            age = time.time() - last_set[0]
+            if 0 <= age < _ttl_refresh_seconds(ttl_seconds):
+                entry_id = self.redis.xadd(stream_key, fields, maxlen=maxlen, nomkstream=True)
+                if entry_id is not None:
+                    return entry_id
+        pipe = self.redis.pipeline()
+        pipe.xadd(stream_key, fields, maxlen=maxlen)
+        pipe.expire(stream_key, ttl_seconds)
+        entry_id = pipe.execute()[0]
+        self._stream_ttl_set[stream_key] = (time.time(), ttl_seconds)
+        return entry_id
+
+    def ensure_stream(
+        self, ttl_seconds: int = TASK_RESPONSE_STREAM_TTL_SECONDS, stream_key: Optional[str] = None
+    ) -> None:
+        """
+        Set the stream's TTL (uses motet.stream_key by default).
         
-        Sets TTL on the stream without deleting it. Safe to call multiple times.
-        This is different from reset_stream() which deletes command-specific streams.
+        Records ``ttl_seconds`` for the key, so every later event XADD from
+        this context sets that TTL, and sets it now on the stream if it
+        exists. Events set the default TTL without this call; call it to
+        choose another TTL. Safe to call multiple times.
         
         Args:
             ttl_seconds: Time-to-live for stream in seconds (default: 1 hour)
@@ -121,12 +198,13 @@ class MotetStreamingMixin:
             return
         
         # Use motet.stream_key as single source of truth if not explicitly provided
-        if stream_key is None:
-            stream_key = self.stream_key
+        stream_key = self._stream_key_for(stream_key)
+        self._stream_ttls[stream_key] = int(ttl_seconds)
         
         try:
             # Set TTL without deleting (stream may already exist with events)
-            self._redis_expire(stream_key, ttl_seconds)
+            if self._redis_expire(stream_key, ttl_seconds):
+                self._stream_ttl_set[stream_key] = (time.time(), int(ttl_seconds))
         except Exception as e:
             logger.warning("stream_ttl_failed",
                           stream_key=stream_key,
@@ -148,10 +226,8 @@ class MotetStreamingMixin:
 
     def _token_buffer_config(self) -> tuple[int, float]:
         """Return (max_chars, flush_interval_seconds)."""
-        import os
-
-        max_chars = int(os.getenv("MOTET_STREAM_TOKEN_MAX_CHARS", "1024") or "1024")
-        flush_ms = float(os.getenv("MOTET_STREAM_TOKEN_FLUSH_MS", "50") or "50")
+        max_chars = env_int("MOTET_STREAM_TOKEN_MAX_CHARS", 1024)
+        flush_ms = env_float("MOTET_STREAM_TOKEN_FLUSH_MS", 50.0)
         flush_interval_s = max(0.0, flush_ms / 1000.0)
         # Safety caps (allow small values for testing/tuning; defaults are sane for prod)
         if max_chars < 1:
@@ -166,8 +242,7 @@ class MotetStreamingMixin:
         """Force-flush any buffered tokens as a single `token` stream event."""
         if not self.redis:
             return
-        if stream_key is None:
-            stream_key = self.stream_key
+        stream_key = self._stream_key_for(stream_key)
 
         with self._token_buffer_lock:
             if not self._token_buffer_parts:
@@ -189,10 +264,8 @@ class MotetStreamingMixin:
         if not self.redis:
             return
 
-        import time
 
-        if stream_key is None:
-            stream_key = self.stream_key
+        stream_key = self._stream_key_for(stream_key)
 
         # ADR-0056: Do not store sensitive stream bodies (tokens/content) in plaintext.
         # Keep minimal routing/ops metadata plaintext; encrypt event-specific fields into `_envelope`.
@@ -212,15 +285,15 @@ class MotetStreamingMixin:
             )
             raise
         try:
-            motet_id = require_context_field(
+            project_id = require_context_field(
                 self,
-                field_name="motet_id",
+                field_name="project_id",
                 operation="command stream encryption",
                 error_template="{field} is required for {operation}",
             )
         except ValueError:
             logger.error(
-                "stream_event_missing_motet_id",
+                "stream_event_missing_project_id",
                 task_id=self.task_id,
                 command_id=self.command_id,
                 event_type=event_type,
@@ -232,9 +305,9 @@ class MotetStreamingMixin:
             "timestamp": time.time(),
             "command_id": self.command_id,
             "task_id": self.task_id,
-            # Include tenant_id and motet_id in plaintext for AAD reconstruction during decryption
+            # Include tenant_id and project_id in plaintext for AAD reconstruction during decryption
             "tenant_id": tenant_id,
-            "motet_id": motet_id,
+            "project_id": project_id,
         }
         stream_agent_id = _resolve_stream_agent_id_plaintext(self)
         if stream_agent_id:
@@ -253,14 +326,14 @@ class MotetStreamingMixin:
             task_id=self.task_id,
             command_id=self.command_id,
             tenant_id=tenant_id,
-            motet_id=motet_id,
+            project_id=project_id,
         )
 
         try:
             encrypted_fields = encode_encrypted_message_data(
                 message_data=payload,
                 tenant_id=tenant_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 context=EncryptionContext.COMMAND_STREAM.value,
                 include_plaintext=plaintext_fields,
                 aad=aad,
@@ -307,8 +380,7 @@ class MotetStreamingMixin:
             return
         
         # Use motet.stream_key as single source of truth if not explicitly provided
-        if stream_key is None:
-            stream_key = self.stream_key
+        stream_key = self._stream_key_for(stream_key)
         
         # Route token events through the buffering path even if called via stream_event().
         if event_type == "token":
@@ -322,6 +394,14 @@ class MotetStreamingMixin:
 
         self._stream_event_raw(event_type, stream_key=stream_key, **fields)
     
+    def tool_output(self, text: str, stream: str = "stdout") -> None:
+        """A running tool's live output on its call's card (``tool_output`` frames); nowhere outside a tool call."""
+        from motet.core.tools.tool_output import send_live_output
+
+        if stream not in TOOL_OUTPUT_STREAMS:
+            raise ValueError(f"stream must be one of {', '.join(TOOL_OUTPUT_STREAMS)}, not {stream!r}")
+        send_live_output(self._tool_output_budget, stream, str(text))
+
     def stream_token(self, token: str, stream_key: Optional[str] = None) -> None:
         """
         Stream a token (convenience for LLM responses).
@@ -338,13 +418,11 @@ class MotetStreamingMixin:
         # Journal replay: tokens for this segment streamed in an earlier slice.
         if getattr(self, "replaying", False):
             return
-        if stream_key is None:
-            stream_key = self.stream_key
+        stream_key = self._stream_key_for(stream_key)
 
         if not token:
             return
 
-        import time
 
         max_chars, flush_interval_s = self._token_buffer_config()
         now = time.monotonic()
@@ -354,7 +432,7 @@ class MotetStreamingMixin:
             logger.warning(
                 "large_token_emitted",
                 length=len(token),
-                preview=token[:100],
+                token=content_shape(token),
                 stream_key=stream_key
             )
 
@@ -379,89 +457,3 @@ class MotetStreamingMixin:
         
         # Emit outside the lock.
         self._stream_event_raw("token", stream_key=stream_key, data=chunk)
-    
-    def reset_stream(self) -> None:
-        """
-        Reset (delete) the Redis stream for this command (only if streaming enabled).
-        
-        WARNING: This deletes the stream and all existing events. Only use for
-        command-specific streams, not unified task streams.
-        
-        Raises:
-            ValueError: If called on a command configured with unified task stream.
-        
-        Call this at the start of streaming commands to clear any existing data.
-        
-        Example:
-            motet.reset_stream()  # Deletes command-specific stream
-        """
-        if self._command and hasattr(self._command, '_stream_enabled') and self._command._stream_enabled:
-            # Safety check: prevent deletion of unified task streams
-            stream_key = self.stream_key
-            from motet.core.distributed.tenant_keys import is_unified_task_response_stream
-
-            if is_unified_task_response_stream(stream_key):
-                raise ValueError(
-                    f"Cannot reset unified task stream '{stream_key}'. "
-                    f"This would delete events from other commands. "
-                    f"Use ensure_stream() for TTL management instead."
-                )
-            
-            if hasattr(self._command, '_reset_stream'):
-                self._command._reset_stream(self.redis)
-    
-    def finalize_stream(self, ttl_seconds: int = 3600) -> None:
-        """
-        Finalize the Redis stream for this command (only if streaming enabled).
-        
-        NOTE: For unified task streams, use ensure_stream() instead, which is
-        safe to call multiple times and doesn't interfere with other commands.
-        
-        Raises:
-            ValueError: If called on a command configured with unified task stream.
-        
-        Args:
-            ttl_seconds: Time-to-live for stream in seconds (default: 1 hour)
-            
-        Example:
-            motet.finalize_stream(ttl_seconds=3600)  # 1 hour TTL (command-specific only)
-        """
-        if self._command and hasattr(self._command, '_stream_enabled') and self._command._stream_enabled:
-            # Safety check: prevent finalization of unified task streams
-            stream_key = self.stream_key
-            from motet.core.distributed.tenant_keys import is_unified_task_response_stream
-
-            if is_unified_task_response_stream(stream_key):
-                raise ValueError(
-                    f"Cannot finalize unified task stream '{stream_key}'. "
-                    f"Use ensure_stream(ttl_seconds={ttl_seconds}) instead, "
-                    f"which is safe for unified task streams."
-                )
-            
-            if hasattr(self._command, '_finalize_stream'):
-                self._command._finalize_stream(self.redis, ttl_seconds)
-    
-    def forward_stream_events(
-        self, 
-        source_stream_key: str, 
-        event_mapping: Optional[Dict[str, str]] = None
-    ) -> None:
-        """
-        Forward events from another stream to this command's stream (only if streaming enabled).
-        
-        Useful for composing commands that delegate to other streaming commands.
-        This is a blocking operation that reads until the source stream ends.
-        
-        Args:
-            source_stream_key: The stream key to read events from
-            event_mapping: Optional mapping of source event types to target event types
-                         Example: {"token": "sub_token", "end": None} (None = don't forward)
-            
-        Example:
-            # Forward model stream events to turn stream
-            model_stream_key = f"model_stream:{motet.task_id}:response"
-            motet.forward_stream_events(model_stream_key, event_mapping={"end": None})
-        """
-        if self._command and hasattr(self._command, '_stream_enabled') and self._command._stream_enabled:
-            if hasattr(self._command, '_forward_stream_events'):
-                self._command._forward_stream_events(self.redis, source_stream_key, event_mapping)

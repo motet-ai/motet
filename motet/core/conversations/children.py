@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-11-02
 
 Description:
     The lifecycle for a child conversation created by a fan-out: mint an
@@ -87,6 +87,8 @@ Notes:
 
 from __future__ import annotations
 
+from motet.core.conversations.lineage import SPAWN_CHILD_KIND
+from motet.core.distributed.tenant_keys import normalize_tenant_id
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 
@@ -200,13 +202,15 @@ def _fields_from_metadata(md: Dict[str, Any]) -> Dict[str, Any]:
     """thinking / tool summaries / cost from one stored transcript row."""
     from motet.core.conversations.transcript_storage import (
         coerce_cost_usd,
+        coerce_model_calls,
         coerce_tool_summaries,
+        display_thinking_fields,
     )
 
-    fields: Dict[str, Any] = {}
-    thinking = str(md.get("thinking_text") or "").strip()
-    if thinking:
-        fields["thinking_text"] = thinking
+    fields: Dict[str, Any] = display_thinking_fields(md.get("thinking_text"), md.get("thinking_ms"))
+    model_calls = coerce_model_calls(md.get("model_calls"))
+    if model_calls:
+        fields["model_calls"] = model_calls
     if "tool_summaries" in md:
         summaries = coerce_tool_summaries(md.get("tool_summaries"))
         if summaries:
@@ -217,12 +221,21 @@ def _fields_from_metadata(md: Dict[str, Any]) -> Dict[str, Any]:
     return fields
 
 
+def _thinking_of(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """A display dict's thinking text and its time, which travel together."""
+    from motet.core.conversations.transcript_storage import display_thinking_fields
+
+    return display_thinking_fields(fields.get("thinking_text"), fields.get("thinking_ms"))
+
+
 def _merge_display_fields(target: Dict[str, Any], incoming: Dict[str, Any]) -> None:
     """Keep the first filled thinking / summaries / cost (newest row wins)."""
     if incoming.get("thinking_text") and not target.get("thinking_text"):
-        target["thinking_text"] = incoming["thinking_text"]
+        target.update(_thinking_of(incoming))
     if incoming.get("tool_summaries") and not target.get("tool_summaries"):
         target["tool_summaries"] = incoming["tool_summaries"]
+    if incoming.get("model_calls") and not target.get("model_calls"):
+        target["model_calls"] = incoming["model_calls"]
     if incoming.get("cost_usd") is not None and target.get("cost_usd") is None:
         target["cost_usd"] = incoming["cost_usd"]
 
@@ -289,7 +302,7 @@ def _assistant_display_fields(motet: Any, child_cid: str) -> Dict[str, Any]:
             fields,
             {
                 key: item[key]
-                for key in ("thinking_text", "tool_summaries", "cost_usd")
+                for key in ("thinking_text", "thinking_ms", "model_calls", "tool_summaries", "cost_usd")
                 if key in item
             },
         )
@@ -322,10 +335,12 @@ def hydrate_spawn_children(motet: Any, cards: Any) -> List[Dict[str, Any]]:
             motet, str(row.get("child_conversation_id") or "")
         )
         merged = dict(row)
-        if need_thinking and display.get("thinking_text"):
-            merged["thinking_text"] = display["thinking_text"]
+        if need_thinking:
+            merged.update(_thinking_of(display))
         if need_summaries and display.get("tool_summaries"):
             merged["tool_summaries"] = display["tool_summaries"]
+        if not row.get("model_calls") and display.get("model_calls"):
+            merged["model_calls"] = display["model_calls"]
         if need_cost and display.get("cost_usd") is not None:
             merged["cost_usd"] = display["cost_usd"]
         out.append(merged)
@@ -358,6 +373,8 @@ def child_pointer(
     preview: str,
     cost_usd: Any,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[Any] = None,
+    model_calls: Optional[Any] = None,
     tool_summaries: Optional[Any] = None,
     turn_agent_id: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -368,8 +385,10 @@ def child_pointer(
     """
     from motet.core.conversations.transcript_storage import (
         coerce_cost_usd,
+        coerce_model_calls,
         coerce_tool_summaries,
         conversation_title_from_text,
+        display_thinking_fields,
     )
 
     pointer: Dict[str, Any] = {
@@ -386,9 +405,10 @@ def child_pointer(
     cost = coerce_cost_usd(cost_usd)
     if cost is not None:
         pointer["cost_usd"] = cost
-    thinking = (thinking_text or "").strip()
-    if thinking:
-        pointer["thinking_text"] = thinking
+    pointer.update(display_thinking_fields(thinking_text, thinking_ms))
+    calls = coerce_model_calls(model_calls)
+    if calls:
+        pointer["model_calls"] = calls
     summaries = coerce_tool_summaries(tool_summaries)
     if summaries:
         pointer["tool_summaries"] = summaries
@@ -406,10 +426,10 @@ def register_child_conversation(
     spawn_contract: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Claim and register a child so GET history and the list can open it."""
-    motet_id = str(getattr(motet, "motet_id", None) or "").strip()
-    tenant_id = str(getattr(motet, "tenant_id", None) or "").strip()
+    project_id = str(getattr(motet, "project_id", None) or "").strip()
+    tenant_id = normalize_tenant_id(getattr(motet, "tenant_id", None))
     principal_id = str(getattr(motet, "principal_id", None) or "").strip()
-    if not (motet_id and tenant_id and principal_id):
+    if not (project_id and tenant_id and principal_id):
         return False
     from motet.core.conversations.ownership import authorize_conversation_access_sync
     from motet.core.conversations.registry import register_or_touch_conversation_sync
@@ -417,14 +437,14 @@ def register_child_conversation(
 
     try:
         authorize_conversation_access_sync(
-            motet_id=motet_id,
+            project_id=project_id,
             tenant_id=tenant_id,
             principal_id=principal_id,
             conversation_id=child_cid,
             bind_if_unclaimed=True,
         )
         register_or_touch_conversation_sync(
-            motet_id,
+            project_id,
             tenant_id,
             principal_id,
             child_cid,
@@ -495,7 +515,7 @@ def create_child_conversation(
     registry_agent_id: str,
     pointer_agent_id: str,
     surface_id: Optional[str] = None,
-    kind: str = "spawn",
+    kind: str = SPAWN_CHILD_KIND,
     turn_agent_id: Optional[str] = None,
     spawn_contract: Optional[Dict[str, Any]] = None,
     once_id: Optional[str] = None,
@@ -534,14 +554,14 @@ def create_child_conversation(
     root_hint = str(meta.get("root_conversation_id") or "").strip() or None
     iso = mint_isolated_conversation(
         parent_cid,
-        tenant_id=str(getattr(motet, "tenant_id", None) or "").strip() or None,
+        tenant_id=normalize_tenant_id(getattr(motet, "tenant_id", None)) or None,
         kind=kind,
         root_conversation_id=root_hint,
     )
     from motet.core.agents import CORE_SUBAGENT_ID
 
     resolved_turn = (turn_agent_id or "").strip() or (
-        CORE_SUBAGENT_ID if kind == "spawn" else ""
+        CORE_SUBAGENT_ID if kind == SPAWN_CHILD_KIND else ""
     )
     register_child_conversation(
         motet,
@@ -585,6 +605,8 @@ def complete_child_conversation(
     surface_id: Optional[str] = None,
     brief_written: bool = False,
     thinking_text: Optional[str] = None,
+    thinking_ms: Optional[Any] = None,
+    model_calls: Optional[Any] = None,
     tool_summaries: Optional[Any] = None,
     cost_usd: Optional[Any] = None,
     include_tool_invocations: bool = True,
@@ -616,6 +638,8 @@ def complete_child_conversation(
             root_turn=not brief_written,
             include_tool_invocations=include_tool_invocations,
             thinking_text=(thinking_text or "").strip() or None,
+            thinking_ms=thinking_ms,
+            model_calls=model_calls,
             tool_summaries=tool_summaries or None,
             cost_usd=cost_usd,
         )
@@ -634,6 +658,8 @@ def complete_child_conversation(
             preview=text,
             cost_usd=cost_usd,
             thinking_text=thinking_text,
+            thinking_ms=thinking_ms,
+            model_calls=model_calls,
             tool_summaries=tool_summaries,
             turn_agent_id=resolved_turn,
         )

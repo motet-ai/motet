@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for deterministic ADR-0110 strategy selection, including
@@ -71,7 +71,7 @@ def _context(
         payload_info=ArtifactPayloadInfo(content_type=content_type, bytes=10),
         tenant_id="tenant",
         principal_id="principal",
-        motet_id="motet",
+        project_id="motet",
         hints=hints or ArtifactPrepHints(),
     )
 

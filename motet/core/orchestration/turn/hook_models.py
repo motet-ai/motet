@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-23
 
 Description:
     Declared data and result models for turn hooks. Single-command slots
-    (conversation_analysis, memory_reset, context_prepare, finalize) and
+    (conversation_analysis, context_prepare, finalize) and
     list slots (context_inject, after_finalize) resolve through the command
     registry. These models are the payloads the registry validates at
     resolve: a mismatch is a configuration bug, not a silent empty dict.
@@ -81,10 +81,6 @@ class ConversationAnalysisResult(BaseModel):
         default=None,
         description="Context-dependency classification when that dimension ran.",
     )
-    rag: Optional[Dict[str, Any]] = Field(
-        default=None,
-        description="Local artifact-RAG intent signal when the command inferred one.",
-    )
     analysis_mode: Optional[str] = Field(
         default=None,
         description="How analysis ran (for example full, lightweight, or skipped).",
@@ -135,10 +131,6 @@ class TurnContextHookResult(BaseModel):
     context_patch: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Keys merged into effective_context with setdefault (does not overwrite).",
-    )
-    context: Optional[Dict[str, Any]] = Field(
-        default=None,
-        description="Accepted alias for context_patch.",
     )
 
 
@@ -217,7 +209,6 @@ def _from_nested_analysis(analysis_data: Dict[str, Any]) -> ConversationAnalysis
     complexity_data = analysis_data.get("complexity")
     context_data = analysis_data.get("context")
     tone_data = analysis_data.get("tone")
-    rag_data = analysis_data.get("rag")
     metadata = analysis_data.get("metadata")
 
     if not isinstance(intent_data, dict):
@@ -228,8 +219,6 @@ def _from_nested_analysis(analysis_data: Dict[str, Any]) -> ConversationAnalysis
         context_data = {}
     if not isinstance(tone_data, dict):
         tone_data = {}
-    if not isinstance(rag_data, dict):
-        rag_data = {}
     if not isinstance(metadata, dict):
         metadata = {}
 
@@ -242,7 +231,6 @@ def _from_nested_analysis(analysis_data: Dict[str, Any]) -> ConversationAnalysis
             "complexity",
             "context",
             "tone",
-            "rag",
             "metadata",
             "reasoning",
         }
@@ -253,7 +241,6 @@ def _from_nested_analysis(analysis_data: Dict[str, Any]) -> ConversationAnalysis
         "tone": tone_data or None,
         "complexity": complexity_data or None,
         "context": context_data or None,
-        "rag": rag_data or None,
         "analysis_mode": metadata.get("analysis_mode") or analysis_data.get("analysis_mode"),
         "tool_requirements": complexity_data.get("tool_requirements")
         or analysis_data.get("tool_requirements"),

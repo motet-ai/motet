@@ -5,24 +5,32 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-11-30
 
 Description:
     REST API endpoints for cost tracking, budget management, and usage analytics.
 
-    Implements (Distributed Cost Tracking Architecture) with:
-    - Cost summary endpoints (daily, monthly)
+    Spend is read from the cost record (one row per priced model call,
+    reaching it within about 30 seconds); budget usage comes from the
+    counters seats keep in Valkey. Endpoints:
+    - Cost summary endpoints (daily, by principal, per conversation)
+    - Usage summary with seat time and held workspace storage beside
+      tokens; seat time per day and role, and the storage parked
+      workspaces held per day (``/seats``), from the seat usage and
+      workspace storage records, with seat time and peak memory per
+      package
     - Budget configuration management
-    - Usage event streaming (includes cache read + creation tokens)
+    - Priced calls, newest first, paged with ``before`` (includes cache read + creation tokens)
     - Cost analytics
-    - True cross-tenant aggregation via the all-tenants sentinel,
-    replacing the older convention where an unset tenant meant motet-global
+    - True cross-tenant aggregation via the all-tenants sentinel
+      (``__all__``). ``platform`` is the platform's own tenant, not a fleet total.
 
 Dependencies:
     - fastapi: API framework
     - motet.core.cost: Cost tracking services
     - motet.core.tenancy: Tenant catalog used to expand the all-tenants sentinel
     - motet.interfaces.api.shared.auth: Authentication and cross-tenant scope
+    - motet.interfaces.api.shared.principals: principal names and emails from the directory
 
 Usage:
     # Get daily cost summary
@@ -34,24 +42,40 @@ Usage:
     # Set budget limits
     PUT /api/v1/cost/budget
 
+    # Seat-hours and GiB-hours per day and role, last 7 days
+    GET /api/v1/cost/seats?days=7
+
 Notes:
     - All endpoints require authentication
     - Costs are scoped to tenant from JWT
     - An explicit tenant_id other than the caller's own is 403 unless
-      can_access_all_tenants (issue #143)
-    - Budget limits can only be set by admins
-    - The all-tenants sentinel only widens results for callers with global
-      scope; everyone else collapses to their own tenant
+      the caller is a platform admin (issue #143)
+    - Budget limits are set by ``tenant-admin`` of the tenant (a platform
+      admin for any): the organization's daily and monthly limits and one
+      daily and one monthly limit for each person (people and
+      service-account tokens alike). A field left out of the PUT keeps its
+      value; 0 clears a limit
+    - The all-tenants sentinel only widens results for a platform admin;
+      everyone else collapses to their own tenant
+    - Days and months are UTC (00:00 to 24:00 UTC), the same days the
+      budget limits are enforced on; event timestamps are UTC
+    - Budget status is the worse of the daily and monthly status, and
+      ``no_limit`` when the tenant has set neither limit
+    - Responses that name principals by id carry ``principals``: the name
+      and email the principal directory holds for each
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 import structlog
 
-from ..shared.auth import can_access_all_tenants, get_current_principal, require_tenant_access
+from ..shared.auth import get_authenticated_principal, is_platform_admin, require_tenant_access, require_tenant_admin
+from ..shared.records_changed import publishes
+from ..shared.models import PrincipalLabel
+from ..shared.principals import resolve_principals
 from ....core.tenancy import ALL_TENANTS
 from ....core.types import Principal
 
@@ -62,8 +86,8 @@ router = APIRouter(prefix="/api/v1/cost", tags=["cost"])
 _TENANT_ID_DESCRIPTION = (
     "Tenant ID to query (defaults to the authenticated user's tenant). "
     f"Pass '{ALL_TENANTS}' to aggregate across every tenant in the catalog; "
-    "callers without global scope fall back to their own tenant. Pass "
-    "'motet-global' for the platform tenant only."
+    "callers other than a platform admin fall back to their own tenant. Pass "
+    "'platform' for the platform's own tenant only."
 )
 
 
@@ -73,7 +97,7 @@ def _resolve_cost_tenants(
     """Resolve the tenant ids a cost query should cover.
 
     The ALL_TENANTS sentinel expands to the whole catalog, but only for callers
-    with global scope; everyone else silently collapses to their own tenant so
+    who are platform admins; everyone else silently collapses to their own tenant so
     the sentinel can never widen access.
 
     Args:
@@ -83,14 +107,14 @@ def _resolve_cost_tenants(
     Returns:
         Tuple of (tenant ids to query, whether the result is an aggregate)
     """
-    fallback = principal.tenant_id or "default"
+    fallback = require_tenant_access(principal, None)
     if tenant_id != ALL_TENANTS:
         # Issue #143: an explicit tenant other than the caller's own is a
         # cross-tenant read. Reject with 403 rather than silently substituting
         # so misconfigured clients fail loudly.
         authorized = require_tenant_access(principal, tenant_id, fallback=fallback)
         return [authorized], False
-    if not can_access_all_tenants(principal):
+    if not is_platform_admin(principal):
         return [fallback], False
 
     try:
@@ -126,10 +150,9 @@ class DailyCostSummary(BaseModel):
     """Daily cost summary response."""
     
     tenant_id: str = Field(..., description="Tenant identifier")
-    date: str = Field(..., description="Date (YYYY-MM-DD)")
+    date: str = Field(..., description="UTC day (YYYY-MM-DD): calls from 00:00 to 24:00 UTC")
     total_cost_usd: float = Field(..., description="Total cost in USD")
     model_costs_usd: float = Field(0.0, description="Model inference costs in USD")
-    infrastructure_costs_usd: float = Field(0.0, description="Infrastructure costs in USD")
     total_requests: int = Field(0, description="Total number of requests")
     total_prompt_tokens: int = Field(0, description="Total prompt/input tokens")
     total_output_tokens: int = Field(0, description="Total output/completion tokens")
@@ -146,7 +169,7 @@ class DailyCostSummary(BaseModel):
             "Tenants summed into this response when tenant_id is the all-tenants "
             "sentinel; null for a single-tenant query"
         ),
-        json_schema_extra={"example": ["acme", "demo", "motet-global"]},
+        json_schema_extra={"example": ["acme", "demo", "platform"]},
     )
 
 
@@ -154,11 +177,15 @@ class DailyCostSummaryByPrincipal(BaseModel):
     """Daily cost summary broken down by principal (user who called the model)."""
     
     tenant_id: str = Field(..., description="Tenant identifier")
-    date: str = Field(..., description="Date (YYYY-MM-DD)")
+    date: str = Field(..., description="UTC day (YYYY-MM-DD): calls from 00:00 to 24:00 UTC")
     by_principal: Dict[str, float] = Field(
         ...,
         description="Principal ID (or 'anonymous') to cost in USD for the day",
         json_schema_extra={"example": {"user-123": 0.05, "anonymous": 0.02}},
+    )
+    principals: Dict[str, PrincipalLabel] = Field(
+        default_factory=dict,
+        description="Name and email of each principal in by_principal that the directory knows, by principal id",
     )
     aggregated_tenant_ids: Optional[List[str]] = Field(
         None,
@@ -166,7 +193,7 @@ class DailyCostSummaryByPrincipal(BaseModel):
             "Tenants summed into this response when tenant_id is the all-tenants "
             "sentinel; null for a single-tenant query"
         ),
-        json_schema_extra={"example": ["acme", "demo", "motet-global"]},
+        json_schema_extra={"example": ["acme", "demo", "platform"]},
     )
 
 
@@ -189,6 +216,22 @@ class BudgetConfig(BaseModel):
         description="Percentage of limit to trigger warning (0-100)",
         json_schema_extra={"example": 80.0},
     )
+    person_daily_limit_usd: Optional[float] = Field(
+        None,
+        description=(
+            "Each person's daily spending limit in USD in this organization, for people and service-account "
+            "tokens alike (null = none). A person who reaches it is refused model calls until 00:00 UTC."
+        ),
+        json_schema_extra={"example": 5.0},
+    )
+    person_monthly_limit_usd: Optional[float] = Field(
+        None,
+        description=(
+            "Each person's monthly spending limit in USD in this organization (null = none). A person who "
+            "reaches it is refused model calls until the 1st of the next month, 00:00 UTC."
+        ),
+        json_schema_extra={"example": 50.0},
+    )
 
 
 class BudgetConfigUpdate(BaseModel):
@@ -209,21 +252,68 @@ class BudgetConfigUpdate(BaseModel):
         description="Percentage of limit to trigger warning (0-100)",
         json_schema_extra={"example": 80.0},
     )
+    person_daily_limit_usd: Optional[float] = Field(
+        None,
+        description="Each person's daily spending limit in USD (omit to keep, 0 = none)",
+        json_schema_extra={"example": 5.0},
+    )
+    person_monthly_limit_usd: Optional[float] = Field(
+        None,
+        description="Each person's monthly spending limit in USD (omit to keep, 0 = none)",
+        json_schema_extra={"example": 50.0},
+    )
+
+
+_STATUS_RANK = ("ok", "warning", "critical", "exceeded")
+
+
+def budget_status(limits: Dict[str, Any], daily_cost: float, monthly_cost: float) -> str:
+    """The worse of the daily and monthly status; ``no_limit`` when neither limit is set."""
+    threshold = float(limits.get("alert_threshold_pct") or 80.0)
+    statuses = []
+    for spent, limit in ((daily_cost, limits.get("daily_limit_usd")), (monthly_cost, limits.get("monthly_limit_usd"))):
+        if not limit or float(limit) <= 0:
+            continue
+        pct = float(spent or 0) / float(limit) * 100
+        statuses.append("exceeded" if pct >= 100 else "critical" if pct >= 95 else "warning" if pct >= threshold
+                        else "ok")
+    if not statuses:
+        return "no_limit"
+    return max(statuses, key=_STATUS_RANK.index)
+
+
+def _maybe_float(value: Any) -> Optional[float]:
+    """A number from the record, or None when it has none (an unpriced call)."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class UsageSummary(BaseModel):
     """Usage summary with budget status."""
     
     tenant_id: str = Field(..., description="Tenant identifier")
-    date: str = Field(..., description="Date (YYYY-MM-DD)")
-    daily: Dict[str, Any] = Field(..., description="Daily usage stats")
-    monthly: Dict[str, Any] = Field(..., description="Monthly usage stats")
+    date: str = Field(..., description="UTC day (YYYY-MM-DD); the month is that day's UTC month up to its end")
+    daily: Dict[str, Any] = Field(
+        ...,
+        description="Daily usage stats: cost_usd, requests, tokens; split by whose key paid (cost_tenant_usd, "
+                    "cost_platform_usd, cost_principal_usd, requests_tenant, requests_platform, requests_principal); "
+                    "billed_usd; unpriced_requests (calls with no price, not in cost_usd); seat time; "
+                    "workspace_gib_days (parked workspaces' held storage, GiB-days)",
+        json_schema_extra={"example": {"cost_usd": 1.25, "requests": 40, "cost_tenant_usd": 1.0,
+                                       "cost_platform_usd": 0.25, "billed_usd": 0.25, "unpriced_requests": 2}},
+    )
+    monthly: Dict[str, Any] = Field(..., description="Monthly usage stats, the same fields as daily")
     limits: Dict[str, Any] = Field(..., description="Budget limits")
     budget_status: str = Field(
         "ok",
         description=(
-            "Budget status: ok, warning, critical, exceeded, or not_applicable "
-            "for aggregate queries (budgets are configured per tenant)"
+            "Budget status against the daily and monthly limits, the worse of the two: ok, warning (at the alert "
+            "threshold), critical (95%), exceeded; no_limit when neither limit is set; not_applicable for aggregate "
+            "queries (budgets are configured per tenant). Days and months are UTC, as the limits are enforced."
         ),
     )
     aggregated_tenant_ids: Optional[List[str]] = Field(
@@ -232,21 +322,114 @@ class UsageSummary(BaseModel):
             "Tenants summed into this response when tenant_id is the all-tenants "
             "sentinel; null for a single-tenant query"
         ),
-        json_schema_extra={"example": ["acme", "demo", "motet-global"]},
+        json_schema_extra={"example": ["acme", "demo", "platform"]},
+    )
+
+
+class SeatUsageDay(BaseModel):
+    """One tenant's seat time on one UTC day for one seat role."""
+
+    date: str = Field(..., description="UTC day (YYYY-MM-DD)", json_schema_extra={"example": "2026-10-07"})
+    tenant_id: str = Field(..., description="Tenant the seats served", json_schema_extra={"example": "acme"})
+    role: str = Field(..., description="Seat role (worker, manager, mcp_server, workspace, bundle)",
+                      json_schema_extra={"example": "worker"})
+    seat_hours: float = Field(..., description="Hours seats of this role ran for the tenant that day",
+                              json_schema_extra={"example": 3.25})
+    seat_gib_hours: float = Field(..., description="Committed memory over that time, in GiB-hours (each seat's "
+                                  "size class times its hours)", json_schema_extra={"example": 6.5})
+    seat_wakes: int = Field(..., description="Runs that began that day (starts and claims)",
+                            json_schema_extra={"example": 12})
+    seat_cold_wakes: int = Field(..., description="Of those, wakes from a golden rather than the tenant's own version",
+                                 json_schema_extra={"example": 1})
+
+
+class SeatUsagePackage(BaseModel):
+    """One package's seat time over the window, and what its runs used."""
+
+    tenant_id: str = Field(..., description="Tenant the seats served", json_schema_extra={"example": "acme"})
+    role: str = Field(..., description="Seat role (bundle, mcp_server, workspace)", json_schema_extra={"example": "bundle"})
+    package: str = Field(..., description="The package: a bundle id, or an MCP server's service id",
+                         json_schema_extra={"example": "acme-crm"})
+    size_class: str = Field(..., description="Size class of the package's latest run", json_schema_extra={"example": "medium"})
+    seat_hours: float = Field(..., description="Hours the package's seats ran in the window", json_schema_extra={"example": 4.5})
+    seat_gib_hours: float = Field(..., description="Committed memory over that time, in GiB-hours",
+                                  json_schema_extra={"example": 4.5})
+    runs: int = Field(..., description="Runs of the package's seats in the window", json_schema_extra={"example": 9})
+    measured_runs: int = Field(..., description="Of those, runs that reported their peak memory (they quiesced)",
+                               json_schema_extra={"example": 7})
+    peak_mib: Optional[int] = Field(
+        None, description="The largest peak memory any measured run reported, in MiB; null when none was measured",
+        json_schema_extra={"example": 610})
+    oom_kills: int = Field(..., description="Out-of-memory kills its runs reported", json_schema_extra={"example": 0})
+    peak_percent: Optional[int] = Field(
+        None, description="The peak against what the seat's code may use (a bundle seat's process limit, the class "
+                          "otherwise), in percent; null when none was measured", json_schema_extra={"example": 92})
+    suggestion: Optional[Dict[str, Any]] = Field(
+        None, description="When its seats need a larger class: reason (out_of_memory or near_limit), raise_to (the "
+                          "next class, empty at the largest), percent and oom_kills; null when they fit",
+        json_schema_extra={"example": {"reason": "near_limit", "raise_to": "large", "percent": 92, "oom_kills": 0}})
+
+
+class WorkspaceStorageDay(BaseModel):
+    """One tenant's held workspace storage on one UTC day."""
+
+    date: str = Field(..., description="UTC day (YYYY-MM-DD)", json_schema_extra={"example": "2026-10-07"})
+    tenant_id: str = Field(..., description="Tenant whose parked workspaces held it", json_schema_extra={"example": "acme"})
+    gib_days: float = Field(..., description="Storage its parked workspaces' volumes held that day, in GiB-days",
+                            json_schema_extra={"example": 2.75})
+
+
+class SeatUsageResponse(BaseModel):
+    """Seat time per day and role from the seat usage record."""
+
+    tenant_id: str = Field(..., description="Tenant queried, or the all-tenants sentinel",
+                           json_schema_extra={"example": "acme"})
+    start: str = Field(..., description="First UTC day (YYYY-MM-DD)", json_schema_extra={"example": "2026-10-01"})
+    days: int = Field(..., description="Number of days covered", json_schema_extra={"example": 7})
+    rows: List[SeatUsageDay] = Field(default_factory=list, description="Seat time per day, tenant and role, oldest first")
+    storage: List[WorkspaceStorageDay] = Field(
+        default_factory=list, description="Parked workspaces' held storage per day and tenant, oldest first")
+    packages: List[SeatUsagePackage] = Field(
+        default_factory=list,
+        description="Seat time and peak memory per tenant, role and package over the window, most GiB-hours first")
+    totals: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Sums over every row: seat_hours, seat_gib_hours, seat_wakes, seat_cold_wakes, workspace_gib_days",
+        json_schema_extra={"example": {"seat_hours": 21.5, "seat_gib_hours": 40.0, "seat_wakes": 80, "seat_cold_wakes": 3}},
+    )
+    aggregated_tenant_ids: Optional[List[str]] = Field(
+        None,
+        description="Tenants included when tenant_id is the all-tenants sentinel; null for a single-tenant query",
+        json_schema_extra={"example": ["acme", "platform"]},
     )
 
 
 class CostEvent(BaseModel):
-    """Cost event from Redis stream."""
+    """One model call from the cost record."""
     
-    event_id: str = Field(..., description="Redis stream event ID")
+    event_id: str = Field(..., description="The call's event id")
     timestamp: str = Field(..., description="Event timestamp (ISO8601)")
     provider: str = Field(..., description="LLM provider")
     model: str = Field(..., description="Model name")
-    cost_usd: float = Field(..., description="Cost in USD")
-    cache_savings_usd: float = Field(
+    cost_usd: Optional[float] = Field(
+        None,
+        description="Cost in USD; null when the model has no price (unknown, not free)",
+        json_schema_extra={"example": 0.0042},
+    )
+    key_source: str = Field(
+        "platform",
+        description="Whose provider key paid: 'tenant' (the organization's own), 'principal' or 'platform'",
+        json_schema_extra={"example": "tenant"},
+    )
+    billed_usd: Optional[float] = Field(
+        None,
+        description="What to bill the organization for the call: 0 on its own key; on the platform's key the cost "
+                    "plus the markup, less any allowance; null when the cost is unknown",
+        json_schema_extra={"example": 0.0},
+    )
+    cache_savings_usd: Optional[float] = Field(
         0,
-        description="USD saved vs full price due to prompt-cache hits (full_cost - cost)",
+        description="USD saved vs full price due to prompt-cache hits (full_cost - cost); null when unpriced",
         json_schema_extra={"example": 0.0012},
     )
     prompt_tokens: int = Field(0, description="Prompt tokens")
@@ -264,7 +447,7 @@ class CostEvent(BaseModel):
     tenant_id: Optional[str] = Field(
         None,
         description="Tenant that incurred this model-usage cost",
-        json_schema_extra={"example": "motet-global"},
+        json_schema_extra={"example": "platform"},
     )
     task_id: Optional[str] = Field(None, description="Task ID")
     command_id: Optional[str] = Field(
@@ -312,13 +495,17 @@ class CostEventsResponse(BaseModel):
     events: List[CostEvent] = Field(..., description="List of cost events")
     count: int = Field(..., description="Number of events returned")
     has_more: bool = Field(False, description="Whether more events are available")
+    principals: Dict[str, PrincipalLabel] = Field(
+        default_factory=dict,
+        description="Name and email of each principal on these events that the directory knows, by principal id",
+    )
     aggregated_tenant_ids: Optional[List[str]] = Field(
         None,
         description=(
             "Tenants merged into this response when tenant_id is the all-tenants "
             "sentinel; null for a single-tenant query"
         ),
-        json_schema_extra={"example": ["acme", "demo", "motet-global"]},
+        json_schema_extra={"example": ["acme", "demo", "platform"]},
     )
 
 
@@ -341,15 +528,15 @@ class CostEventsResponse(BaseModel):
 async def get_cost_summary(
     date: Optional[str] = Query(
         None,
-        description="Date in YYYY-MM-DD format (defaults to today)",
+        description="UTC day in YYYY-MM-DD format (defaults to today in UTC)",
         json_schema_extra={"example": "2026-01-28"},
     ),
     tenant_id: Optional[str] = Query(
         None,
         description=_TENANT_ID_DESCRIPTION,
-        json_schema_extra={"example": "motet-global"},
+        json_schema_extra={"example": "platform"},
     ),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> DailyCostSummary:
     """
     Get daily cost summary for the authenticated tenant.
@@ -360,7 +547,7 @@ async def get_cost_summary(
     - Cache savings
     - Request counts
     
-    Use tenant_id to query one tenant ('motet-global' is the platform tenant), or
+    Use tenant_id to query one tenant ('platform' is the platform's own tenant), or
     the all-tenants sentinel to sum every tenant the caller may see.
     """
     # Resolve before try so exception logging always has a tenant (e.g. import failure).
@@ -383,7 +570,6 @@ async def get_cost_summary(
             date=summaries[0].get("date", default_date) if summaries else default_date,
             total_cost_usd=_total("total_cost_usd", 0.0),
             model_costs_usd=_total("model_costs_usd", 0.0),
-            infrastructure_costs_usd=0.0,  # TODO: Infrastructure cost tracking
             total_requests=_total("total_requests"),
             total_prompt_tokens=_total("total_prompt_tokens"),
             total_output_tokens=_total("total_output_tokens"),
@@ -418,20 +604,20 @@ async def get_cost_summary(
 async def get_cost_summary_by_principal(
     date: Optional[str] = Query(
         None,
-        description="Date in YYYY-MM-DD format (defaults to today)",
+        description="UTC day in YYYY-MM-DD format (defaults to today in UTC)",
         json_schema_extra={"example": "2026-02-03"},
     ),
     tenant_id: Optional[str] = Query(
         None,
         description=_TENANT_ID_DESCRIPTION,
-        json_schema_extra={"example": "motet-global"},
+        json_schema_extra={"example": "platform"},
     ),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> DailyCostSummaryByPrincipal:
     """
     Get daily cost summary per principal (who invoked the model command).
     
-    Use tenant_id to query one tenant ('motet-global' is the platform tenant), or
+    Use tenant_id to query one tenant ('platform' is the platform's own tenant), or
     the all-tenants sentinel to sum every tenant the caller may see. A principal
     active in several tenants is summed into a single row.
     """
@@ -454,6 +640,7 @@ async def get_cost_summary_by_principal(
             tenant_id=effective_tenant_id,
             date=resolved_date,
             by_principal=by_principal,
+            principals=await resolve_principals(tenant_ids, by_principal),
             aggregated_tenant_ids=tenant_ids if aggregated else None,
         )
 
@@ -473,7 +660,12 @@ async def get_cost_summary_by_principal(
     "/usage",
     response_model=UsageSummary,
     summary="Get usage summary with budget status",
-    description="Returns usage summary including budget status and limits.",
+    description=(
+        "Returns a day's spend, requests, tokens, seat time (seat_hours, seat_gib_hours, seat_wakes, "
+        "seat_cold_wakes) and held workspace storage (workspace_gib_days) and its month's up to the end of that "
+        "day, from the cost, seat usage and workspace storage records "
+        "(calls and runs reach them within about 30 seconds), with the tenant's budget limits and status."
+    ),
     responses={
         200: {"description": "Usage summary returned successfully"},
         401: {"description": "Not authenticated"},
@@ -484,14 +676,14 @@ async def get_cost_summary_by_principal(
 async def get_usage_summary(
     date: Optional[str] = Query(
         None,
-        description="Date in YYYY-MM-DD format (defaults to today)",
+        description="UTC day in YYYY-MM-DD format (defaults to today in UTC)",
     ),
     tenant_id: Optional[str] = Query(
         None,
         description=_TENANT_ID_DESCRIPTION,
-        json_schema_extra={"example": "motet-global"},
+        json_schema_extra={"example": "platform"},
     ),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> UsageSummary:
     """
     Get usage summary with budget status for the authenticated tenant.
@@ -508,9 +700,9 @@ async def get_usage_summary(
     tenant_ids, aggregated = _resolve_cost_tenants(tenant_id, principal)
     effective_tenant_id = _aggregate_label(tenant_ids, aggregated)
     try:
-        from ....core.cost import get_budget_enforcer
-        
-        enforcer = get_budget_enforcer()
+        from ....core.cost import get_budget_enforcer, get_cost_tracking_service
+
+        service = get_cost_tracking_service()
         default_date = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         if aggregated:
@@ -518,7 +710,7 @@ async def get_usage_summary(
             monthly_totals: Dict[str, Any] = {}
             resolved_date = default_date
             for tid in tenant_ids:
-                summary = enforcer.get_usage_summary(tid, date_key=date)
+                summary = service.get_usage_summary(tid, date_key=default_date)
                 resolved_date = summary.get("date", default_date)
                 for source, totals in (
                     (summary.get("daily") or {}, daily_totals),
@@ -538,32 +730,18 @@ async def get_usage_summary(
                 aggregated_tenant_ids=tenant_ids,
             )
 
-        summary = enforcer.get_usage_summary(effective_tenant_id, date_key=date)
-        
-        # Determine budget status
+        summary = service.get_usage_summary(effective_tenant_id, date_key=default_date)
+        limits = get_budget_enforcer().get_limits(effective_tenant_id)
+
         daily = summary.get("daily", {})
-        limits = summary.get("limits", {})
-        daily_cost = daily.get("cost_usd", 0)
-        daily_limit = limits.get("daily_limit_usd")
-        alert_threshold = limits.get("alert_threshold_pct", 80.0)
-        
-        budget_status = "ok"
-        if daily_limit and daily_limit > 0:
-            usage_pct = (daily_cost / daily_limit) * 100
-            if usage_pct >= 100:
-                budget_status = "exceeded"
-            elif usage_pct >= 95:
-                budget_status = "critical"
-            elif usage_pct >= alert_threshold:
-                budget_status = "warning"
-        
+        monthly = summary.get("monthly", {})
         return UsageSummary(
             tenant_id=effective_tenant_id,
             date=summary.get("date", default_date),
             daily=daily,
-            monthly=summary.get("monthly", {}),
+            monthly=monthly,
             limits=limits,
-            budget_status=budget_status,
+            budget_status=budget_status(limits, daily.get("cost_usd", 0), monthly.get("cost_usd", 0)),
         )
         
     except Exception as e:
@@ -573,6 +751,105 @@ async def get_usage_summary(
             tenant_id=effective_tenant_id,
         )
         raise HTTPException(status_code=500, detail=f"Failed to get usage summary: {str(e)}")
+
+
+def _with_suggestion(row: Dict[str, Any]) -> Dict[str, Any]:
+    """A package row with its peak against its limit and whether it needs a larger class (``size_suggestion``)."""
+    from ....core.bundles.seat_settings import size_suggestion
+    from ....core.distributed.seats.roles import SIZE_CLASSES, bundle_process_memory_mib
+
+    size = SIZE_CLASSES.get(row.get("size_class") or "")
+    limit = (bundle_process_memory_mib(row["size_class"]) if row.get("role") == "bundle" else size.mem_mib) if size else 0
+    peak = row.get("peak_mib")
+    return {**row, "peak_percent": round(100 * peak / limit) if peak and limit else None,
+            "suggestion": size_suggestion(row.get("role") or "", row.get("size_class") or "", peak,
+                                          int(row.get("oom_kills") or 0))}
+
+
+@router.get(
+    "/seats",
+    response_model=SeatUsageResponse,
+    summary="Get seat time per day and role",
+    description=(
+        "Returns seat-hours, committed GiB-hours, wakes and cold wakes per UTC day, tenant and seat role from the "
+        "seat usage record (runs reach it within about 30 seconds; a running seat counts up to now), and the "
+        "storage parked workspaces' volumes held per day and tenant in GiB-days (metered every 5 minutes), and seat "
+        "time per package with the largest peak memory and the out-of-memory kills its runs reported."
+    ),
+    responses={
+        200: {"description": "Seat usage returned successfully"},
+        400: {"description": "Invalid start date"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Not authorized to read another tenant's usage"},
+        500: {"description": "Internal server error"},
+    },
+)
+async def get_seat_usage(
+    start: Optional[str] = Query(
+        None,
+        description="First UTC day, YYYY-MM-DD (defaults to the last ``days`` days, today included)",
+        json_schema_extra={"example": "2026-10-01"},
+    ),
+    days: int = Query(7, description="Number of days", ge=1, le=92),
+    tenant_id: Optional[str] = Query(
+        None,
+        description=_TENANT_ID_DESCRIPTION,
+        json_schema_extra={"example": "platform"},
+    ),
+    principal: Principal = Depends(get_authenticated_principal),
+) -> SeatUsageResponse:
+    """
+    Get seat time per day and role for the authenticated tenant.
+
+    Each run counts for the part of it inside each day. Wakes are runs that
+    began that day; cold wakes restored a golden instead of the tenant's own
+    version. Seats not yet claimed by a tenant count under ``platform``.
+    ``storage`` is what the tenant's parked workspaces held per day;
+    ``packages`` is seat time per package with what its runs used.
+    """
+    tenant_ids, aggregated = _resolve_cost_tenants(tenant_id, principal)
+    effective_tenant_id = _aggregate_label(tenant_ids, aggregated)
+    if start:
+        try:
+            first = datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="start must be YYYY-MM-DD")
+    else:
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        first = today - timedelta(days=days - 1)
+    start_key = first.strftime("%Y-%m-%d")
+    try:
+        from ....core.cost import get_cost_tracking_service
+
+        service = get_cost_tracking_service()
+        rows: List[Dict[str, Any]] = []
+        storage: List[Dict[str, Any]] = []
+        packages: List[Dict[str, Any]] = []
+        for tid in tenant_ids:
+            rows.extend(service.get_seat_usage(tid, start_key, days))
+            storage.extend(service.get_workspace_storage(tid, start_key, days))
+            packages.extend(service.get_seat_packages(tid, start_key, days))
+        packages.sort(key=lambda r: (-r["seat_gib_hours"], r["tenant_id"], r["role"], r["package"]))
+        rows.sort(key=lambda r: (r["date"], r["tenant_id"], r["role"]))
+        storage.sort(key=lambda r: (r["date"], r["tenant_id"]))
+        totals: Dict[str, float] = {}
+        for row in rows:
+            for name in ("seat_hours", "seat_gib_hours", "seat_wakes", "seat_cold_wakes"):
+                totals[name] = round(totals.get(name, 0) + row[name], 4)
+        totals["workspace_gib_days"] = round(sum(row["gib_days"] for row in storage), 4)
+        return SeatUsageResponse(
+            tenant_id=effective_tenant_id,
+            start=start_key,
+            days=days,
+            rows=[SeatUsageDay(**row) for row in rows],
+            storage=[WorkspaceStorageDay(**row) for row in storage],
+            packages=[SeatUsagePackage(**_with_suggestion(row)) for row in packages],
+            totals=totals,
+            aggregated_tenant_ids=tenant_ids if aggregated else None,
+        )
+    except Exception as e:
+        logger.error("seat_usage_endpoint_failed", error=str(e), tenant_id=effective_tenant_id)
+        raise HTTPException(status_code=500, detail=f"Failed to get seat usage: {str(e)}")
 
 
 @router.get(
@@ -587,7 +864,7 @@ async def get_usage_summary(
     },
 )
 async def get_budget_config(
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> BudgetConfig:
     """
     Get budget configuration for the authenticated tenant.
@@ -595,18 +872,11 @@ async def get_budget_config(
     try:
         from ....core.cost import get_budget_enforcer
         
-        tenant_id = principal.tenant_id or "default"
+        tenant_id = require_tenant_access(principal, None)
         
-        enforcer = get_budget_enforcer()
-        summary = enforcer.get_usage_summary(tenant_id)
-        limits = summary.get("limits", {})
-        
-        return BudgetConfig(
-            tenant_id=tenant_id,
-            daily_limit_usd=limits.get("daily_limit_usd"),
-            monthly_limit_usd=limits.get("monthly_limit_usd"),
-            alert_threshold_pct=limits.get("alert_threshold_pct", 80.0),
-        )
+        limits = get_budget_enforcer().get_limits(tenant_id)
+
+        return BudgetConfig(tenant_id=tenant_id, **limits)
         
     except Exception as e:
         logger.error(
@@ -618,84 +888,42 @@ async def get_budget_config(
 
 
 @router.put(
-    "/budget",
+    "/budget", dependencies=[Depends(publishes("budget", get_authenticated_principal))],
     response_model=BudgetConfig,
     summary="Update budget configuration",
-    description="Update budget configuration for the tenant. Requires admin role.",
+    description="Update budget configuration for the caller's tenant. Needs tenant-admin of the tenant.",
     responses={
         200: {"description": "Budget configuration updated successfully"},
         401: {"description": "Not authenticated"},
-        403: {"description": "Not authorized (admin role required)"},
+        403: {"description": "Not the tenant's admin"},
         500: {"description": "Internal server error"},
     },
 )
 async def update_budget_config(
     config: BudgetConfigUpdate,
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> BudgetConfig:
     """
     Update budget configuration for the authenticated tenant.
-    
-    Requires admin role.
+
+    Needs ``tenant-admin`` of the tenant.
     """
-    # Check for admin role
-    if "admin" not in principal.roles and "budget_admin" not in principal.roles:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin role required to update budget configuration",
-        )
-    
+    tenant_id = require_tenant_admin(principal, None)
     try:
         from ....core.cost import get_budget_enforcer
         
-        tenant_id = principal.tenant_id or "default"
-        
         enforcer = get_budget_enforcer()
         
-        # Get current config
-        current_summary = enforcer.get_usage_summary(tenant_id)
-        current_limits = current_summary.get("limits", {})
-        
-        # Apply updates
-        daily_limit = (
-            config.daily_limit_usd
-            if config.daily_limit_usd is not None
-            else current_limits.get("daily_limit_usd")
-        )
-        monthly_limit = (
-            config.monthly_limit_usd
-            if config.monthly_limit_usd is not None
-            else current_limits.get("monthly_limit_usd")
-        )
-        alert_threshold = (
-            config.alert_threshold_pct
-            if config.alert_threshold_pct is not None
-            else current_limits.get("alert_threshold_pct", 80.0)
-        )
-        
-        # Save config
-        enforcer.set_budget_config(
-            tenant_id=tenant_id,
-            daily_limit_usd=daily_limit,
-            monthly_limit_usd=monthly_limit,
-            alert_threshold_pct=alert_threshold,
-        )
-        
-        logger.info(
-            "budget_config_updated",
-            tenant_id=tenant_id,
-            daily_limit_usd=daily_limit,
-            monthly_limit_usd=monthly_limit,
-            alert_threshold_pct=alert_threshold,
-            updated_by=principal.id,
-        )
-        
-        return BudgetConfig(
-            tenant_id=tenant_id,
-            daily_limit_usd=daily_limit,
-            monthly_limit_usd=monthly_limit,
-            alert_threshold_pct=alert_threshold,
-        )
+        # A field left out keeps its current value; 0 clears a limit.
+        limits = enforcer.get_limits(tenant_id)
+        limits.update(config.model_dump(exclude_none=True))
+        if limits.get("alert_threshold_pct") is None:
+            limits["alert_threshold_pct"] = 80.0
+
+        enforcer.set_budget_config(tenant_id=tenant_id, **limits)
+        logger.info("budget_config_updated", tenant_id=tenant_id, updated_by=principal.id, **limits)
+
+        return BudgetConfig(tenant_id=tenant_id, **enforcer.get_limits(tenant_id))
         
     except Exception as e:
         logger.error(
@@ -710,7 +938,7 @@ async def update_budget_config(
     "/events",
     response_model=CostEventsResponse,
     summary="Get cost events",
-    description="Returns recent cost events from the Redis stream.",
+    description="Returns recent priced model calls from the cost record, newest first.",
     responses={
         200: {"description": "Cost events returned successfully"},
         401: {"description": "Not authenticated"},
@@ -720,19 +948,24 @@ async def update_budget_config(
 )
 async def get_cost_events(
     count: int = Query(100, description="Maximum number of events to return", ge=1, le=1000),
-    start_id: str = Query("+", description="Redis stream ID to start from ('+' for latest)"),
+    before: Optional[datetime] = Query(
+        None,
+        description="Only calls older than this time (ISO 8601): the last event's timestamp from the previous page",
+        json_schema_extra={"example": "2026-10-03T12:00:00+00:00"},
+    ),
     tenant_id: Optional[str] = Query(
         None,
         description=_TENANT_ID_DESCRIPTION,
-        json_schema_extra={"example": "motet-global"},
+        json_schema_extra={"example": "platform"},
     ),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> CostEventsResponse:
     """
     Get recent cost events for the authenticated tenant.
-    
-    Returns events from the Redis cost stream with pagination support. An
-    all-tenants query merges each tenant's stream and returns the newest events
+
+    Returns priced model calls from the cost record, newest first; page with
+    ``before``. Calls reach the record within about 30 seconds. An
+    all-tenants query merges each tenant's calls and returns the newest
     across all of them.
     """
     tenant_ids, aggregated = _resolve_cost_tenants(tenant_id, principal)
@@ -741,20 +974,14 @@ async def get_cost_events(
         from ....core.cost import get_cost_tracking_service
         
         service = get_cost_tracking_service()
-        raw_events: List[tuple] = []
+        raw_events: List[Dict[str, Any]] = []
         for tid in tenant_ids:
-            raw_events.extend(
-                service.get_cost_events(
-                    tenant_id=tid,
-                    count=count + 1,  # Get one extra to check for more
-                    start_id=start_id,
-                )
-            )
+            raw_events.extend(service.get_cost_events(tenant_id=tid, count=count + 1, before=before))
 
         if aggregated:
-            # Streams are per tenant, so a merged view needs an explicit sort;
+            # Reads are per tenant, so a merged view needs an explicit sort;
             # timestamps are ISO8601 and therefore lexicographically ordered.
-            raw_events.sort(key=lambda item: item[1].get("timestamp", ""), reverse=True)
+            raw_events.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
         
         # Check if there are more events
         has_more = len(raw_events) > count
@@ -762,14 +989,16 @@ async def get_cost_events(
             raw_events = raw_events[:count]
         
         events = []
-        for event_id, data in raw_events:
+        for data in raw_events:
             events.append(CostEvent(
-                event_id=event_id,
+                event_id=str(data.get("event_id") or ""),
                 timestamp=data.get("timestamp", ""),
                 provider=data.get("provider", "unknown"),
                 model=data.get("model", "unknown"),
-                cost_usd=float(data.get("cost_usd", 0)),
-                cache_savings_usd=float(data.get("cache_savings_usd", 0)),
+                cost_usd=_maybe_float(data.get("cost_usd")),
+                key_source=str(data.get("key_source") or "platform"),
+                billed_usd=_maybe_float(data.get("billed_usd")),
+                cache_savings_usd=_maybe_float(data.get("cache_savings_usd")),
                 prompt_tokens=int(data.get("prompt_tokens", 0)),
                 output_tokens=int(data.get("output_tokens", 0)),
                 reasoning_tokens=int(data.get("reasoning_tokens", 0)),
@@ -786,6 +1015,7 @@ async def get_cost_events(
             events=events,
             count=len(events),
             has_more=has_more,
+            principals=await resolve_principals(tenant_ids, (event.principal_id for event in events)),
             aggregated_tenant_ids=tenant_ids if aggregated else None,
         )
         
@@ -821,9 +1051,9 @@ async def get_conversation_cost(
     tenant_id: Optional[str] = Query(
         None,
         description=_TENANT_ID_DESCRIPTION,
-        json_schema_extra={"example": "motet-global"},
+        json_schema_extra={"example": "platform"},
     ),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> ConversationCostResponse:
     """Return the priced conversation rollup for Chat Explorer and ops clients."""
     tenant_ids, aggregated = _resolve_cost_tenants(tenant_id, principal)
@@ -845,7 +1075,8 @@ async def get_conversation_cost(
             include_children=include_children,
         )
         event_count = int(summary.get("event_count") or 0)
-        priced = coerce_cost_usd(summary.get("cost_usd")) if event_count > 0 else None
+        priced_count = int(summary.get("priced_event_count") or 0)
+        priced = coerce_cost_usd(summary.get("cost_usd")) if priced_count > 0 else None
         return ConversationCostResponse(
             conversation_id=cid,
             event_count=event_count,

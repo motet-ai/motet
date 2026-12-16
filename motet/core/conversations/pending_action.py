@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-26
 
 Description:
     Pending-action confirmation state. When an assistant turn asks the user
@@ -27,10 +27,8 @@ Description:
     complete staged parameters.
 
 Dependencies:
-    - motet.core.memory (via motet context): recall_conversation for
-      transcript rows carrying the marker
-    - motet.core.conversations.transcript_codec: serialization format the
-      raw-item reads here must match ("_type"/"message" discriminators)
+    - motet.core.conversations.transcript_replay.RootTurnTail: the newest
+      root assistant message's metadata, which carries the marker
 
 Usage:
     from motet.core.conversations.pending_action import (
@@ -45,7 +43,8 @@ Usage:
     # Reader (agent_turn, before conversation_analysis) — one-shot helper
     # that loads the marker, classifies the reply, computes the deferral
     # carry-forward, and builds the analysis routing hint:
-    pending = evaluate_pending_action(motet, conversation_id, user_text)
+    tail = load_root_turn_tail(motet, conversation_id)  # read once per turn
+    pending = evaluate_pending_action(tail, user_text)
     if pending.marker:
         ...  # inject context, pin tools on confirm, pass pending.carry on
 
@@ -53,9 +52,9 @@ Notes:
     - Freshness window and carry-forward cap are configurable via
       MOTET_PENDING_ACTION_FRESHNESS_SECONDS (default 1800) and
       MOTET_PENDING_ACTION_MAX_CARRY_FORWARD (default 2).
-    - All reads are best-effort: any failure returns "nothing pending" so
-      routing degrades to normal (no-marker) behavior instead of failing
-      the turn.
+    - The read is best-effort: a failed ``load_root_turn_tail`` returns the
+      empty tail, so nothing is pending and routing degrades to normal
+      (no-marker) behavior instead of failing the turn.
     - The marker is the single source of truth for pendingness: detection
       happens once at write time (build_heuristic_marker), so readers never
       re-apply text heuristics to old messages.
@@ -65,13 +64,15 @@ Notes:
 
 from __future__ import annotations
 
-import os
+from motet.core.utils.env import env_int
 import re
 import time
 from typing import Any, Dict, List, NamedTuple, Optional
 from uuid import uuid4
 
 import structlog
+
+from motet.core.conversations.transcript_replay import RootTurnTail
 
 logger = structlog.get_logger(__name__)
 
@@ -146,31 +147,14 @@ def pending_action_block_reason(
     return "ack_to_pending_action"
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            "pending_action_config_invalid",
-            operation="_env_int",
-            env_var=name,
-            raw_value=raw,
-            fallback=default,
-        )
-        return default
-
-
 def pending_action_freshness_seconds() -> int:
     """Freshness window: markers older than this never auto-route as fresh."""
-    return _env_int("MOTET_PENDING_ACTION_FRESHNESS_SECONDS", _DEFAULT_FRESHNESS_SECONDS)
+    return env_int("MOTET_PENDING_ACTION_FRESHNESS_SECONDS", _DEFAULT_FRESHNESS_SECONDS)
 
 
 def pending_action_max_carry_forward() -> int:
     """Carry-forward cap: past this, a deferred proposal must be re-asked."""
-    return _env_int("MOTET_PENDING_ACTION_MAX_CARRY_FORWARD", _DEFAULT_MAX_CARRY_FORWARD)
+    return env_int("MOTET_PENDING_ACTION_MAX_CARRY_FORWARD", _DEFAULT_MAX_CARRY_FORWARD)
 
 
 def ends_with_question(text: Optional[str]) -> bool:
@@ -268,7 +252,7 @@ class PendingActionLookup(NamedTuple):
     status: Optional[str]
 
 
-def load_pending_action(motet: Any, conversation_id: Optional[str]) -> PendingActionLookup:
+def load_pending_action(tail: RootTurnTail) -> PendingActionLookup:
     """
     Read the pending-action marker from the latest root assistant message.
 
@@ -278,77 +262,14 @@ def load_pending_action(motet: Any, conversation_id: Optional[str]) -> PendingAc
     carrying row's timestamp against the configured window; stale markers are
     still returned (status "stale") because they disable the trivial skip
     even though they never auto-confirm.
-
-    Best-effort: any failure returns an empty lookup so routing treats the
-    turn as having nothing pending rather than failing it.
     """
-    empty = PendingActionLookup(None, None)
-    try:
-        if not conversation_id:
-            return empty
-        memory = getattr(motet, "memory", None)
-        if memory is None or not hasattr(memory, "recall_conversation"):
-            return empty
-
-        memories = memory.recall_conversation(
-            conversation_id=conversation_id,
-            types=["conversation_transcript"],
-            limit=25,
-        )
-        if not memories:
-            return empty
-
-        def _sequence_key(m: Any) -> int:
-            md = getattr(m, "metadata", {}) or {}
-            try:
-                return int(md.get("sequence") or 0)
-            except (TypeError, ValueError):
-                return 0
-
-        for m in sorted(memories, key=_sequence_key, reverse=True):
-            md = getattr(m, "metadata", {}) or {}
-            if not isinstance(md, dict):
-                continue
-            if md.get("root_turn") is False:
-                # Sub-agent row — the marker is a root-turn concept.
-                continue
-            items = md.get("items")
-            if not isinstance(items, list) or not items:
-                continue
-            assistant: Optional[Dict[str, Any]] = None
-            for raw in reversed(items):
-                # Discriminator format from transcript_codec.serialize_transcript_item.
-                if (
-                    isinstance(raw, dict)
-                    and raw.get("_type") == "message"
-                    and raw.get("role") == "assistant"
-                ):
-                    assistant = raw
-                    break
-            if assistant is None:
-                continue
-
-            marker = (assistant.get("metadata") or {}).get(PENDING_ACTION_METADATA_KEY)
-            if not isinstance(marker, dict):
-                # Latest root assistant message carries no marker: nothing
-                # pending (any older marker is positionally consumed).
-                return empty
-
-            ts = md.get("timestamp")
-            fresh = isinstance(ts, (int, float)) and (
-                time.time() - float(ts) <= pending_action_freshness_seconds()
-            )
-            return PendingActionLookup(dict(marker), "fresh" if fresh else "stale")
-        return empty
-    except Exception as exc:
-        logger.warning(
-            "pending_action_load_failed",
-            operation="load_pending_action",
-            conversation_id=conversation_id,
-            error=str(exc),
-            error_type=type(exc).__name__,
-        )
-        return empty
+    marker = tail.assistant_metadata.get(PENDING_ACTION_METADATA_KEY)
+    if not isinstance(marker, dict):
+        # Latest root assistant message carries no marker: nothing
+        # pending (any older marker is positionally consumed).
+        return PendingActionLookup(None, None)
+    fresh = tail.timestamp is not None and time.time() - tail.timestamp <= pending_action_freshness_seconds()
+    return PendingActionLookup(dict(marker), "fresh" if fresh else "stale")
 
 
 class PendingActionTurnState(NamedTuple):
@@ -367,9 +288,7 @@ class PendingActionTurnState(NamedTuple):
     routing_hint: Dict[str, Any]
 
 
-def evaluate_pending_action(
-    motet: Any, conversation_id: Optional[str], user_text: str
-) -> PendingActionTurnState:
+def evaluate_pending_action(tail: RootTurnTail, user_text: str) -> PendingActionTurnState:
     """
     One-shot pending-action evaluation for the start of a turn.
 
@@ -377,10 +296,10 @@ def evaluate_pending_action(
     user's reply against it, computes the deferral carry-forward
     (fresh + "other" replies only — confirm/decline consume the proposal and
     stale proposals must be re-asked, never carried), and builds the routing
-    hint for conversation_analysis. Best-effort like the underlying read:
-    failures yield an empty state and routing falls open.
+    hint for conversation_analysis. An empty tail (no turn, or a failed
+    read) yields an empty state and routing falls open.
     """
-    lookup = load_pending_action(motet, conversation_id)
+    lookup = load_pending_action(tail)
     if lookup.marker is None or lookup.status is None:
         return PendingActionTurnState(None, None, None, None, {"status": "none"})
 
@@ -390,7 +309,6 @@ def evaluate_pending_action(
         carry = build_carry_forward_marker(lookup.marker)
     logger.info(
         "pending_action_stale" if lookup.status == "stale" else "pending_action_consumed",
-        conversation_id=conversation_id,
         marker_id=lookup.marker.get("marker_id"),
         source=lookup.marker.get("source"),
         reply=reply,

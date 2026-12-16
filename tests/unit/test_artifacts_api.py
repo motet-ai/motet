@@ -5,16 +5,34 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-31
+Last Modified: 2026-10-26
 
 Description:
     HTTP-level tests for artifacts API routes (uploads, listing, contains
     filter, semantic search, and preparation-aware indexing status/reindex)
-    using TestClient and mocked store/config.
+    using TestClient and mocked store/config. Opening an artifact goes
+    through the access check: the owner and a colleague with a shared file
+    read it at project scope (the colleague's read is recorded as file
+    activity, the owner's is not), a colleague's private file is 404, and the
+    platform admin's scope override no longer opens another person's
+    private file (403, naming a case or a reason, or the setting when the
+    organization is off).
 
 Dependencies:
     - pytest, fastapi.testclient
     - motet.interfaces.http.create_app
+    - tests.fixtures.memory_redis.MemoryRedis: backs the sync Redis client
+      (reindex task state, tenant-domain lookups)
+
+Usage:
+    pytest tests/unit/test_artifacts_api.py -q
+
+Notes:
+    - art_client builds the full app but does not enter its lifespan: the
+      startup/shutdown hooks start the event observers, which open async
+      Redis connections these route tests do not need.
+    - Every sync Redis client in a test is one MemoryRedis, so reindex state
+      written by the background job is read back by the wait path.
 """
 
 import pytest
@@ -24,6 +42,7 @@ from unittest.mock import MagicMock, patch
 from motet.core.commands.command_data_classes import PrepareArtifactIndexData
 
 from motet.core.artifacts import ArtifactKind, ArtifactMetadata
+from tests.fixtures.memory_redis import MemoryRedis
 
 
 def _artifact_meta(
@@ -70,21 +89,30 @@ def _patch_chunk_repo_error(error: Exception):
 MOCK_PRINCIPAL_HEADERS = {
     "X-Principal-Id": "test-principal",
     "X-Tenant-Id": "test-tenant",
-    "X-Motet-Id": "test-motet"
+    "X-Project-Id": "test-project"
 }
 
 MOCK_ADMIN_HEADERS = {
     **MOCK_PRINCIPAL_HEADERS,
+    "X-Tenant-Id": "operator",
     "X-Roles": "motet-admin",
 }
 
 @pytest.fixture
-def art_client(monkeypatch):
+def art_client(monkeypatch, memory_records):
     monkeypatch.setenv("MOTET_ALLOW_INSECURE_PRINCIPAL_HEADERS", "true")
+    for tenant in ("test-tenant", "operator"):
+        memory_records["tenant"].seed(tenant, "test-project")
+    redis = MemoryRedis()
+    monkeypatch.setattr(
+        "motet.core.distributed.redis_manager.get_sync_redis_client",
+        lambda *_a, **_k: redis,
+    )
     from motet.interfaces.http import create_app
     app = create_app()
-    with TestClient(app) as c:
-        yield c
+    # No ``with``: the lifespan's event observers would
+    # connect to Redis; the routes under test need neither.
+    yield TestClient(app)
 
 @pytest.fixture
 def mock_store():
@@ -154,32 +182,19 @@ def test_list_artifacts(art_client, mock_store):
     mock_store.list.assert_called_once()
     assert mock_store.list.call_args.kwargs["tenant_id"] == "test-tenant"
     assert mock_store.list.call_args.kwargs["principal_id"] == "test-principal"
-    assert mock_store.list.call_args.kwargs["motet_id"] == "test-motet"
+    assert mock_store.list.call_args.kwargs["project_id"] == "test-project"
 
-def test_list_artifacts_admin_scope_override(art_client, mock_store):
+def test_the_list_is_the_callers_own_even_for_a_platform_admin_naming_a_scope(art_client, mock_store):
     mock_store.list.return_value = []
 
     response = art_client.get(
         "/api/v1/artifacts",
         headers=MOCK_ADMIN_HEADERS,
-        params={"tenant_id": "selected-tenant", "motet_id": "selected-motet"}
+        params={"tenant_id": "selected-tenant", "project_id": "selected-project"},
     )
 
     assert response.status_code == 200
-    mock_store.list.assert_called_once()
-    assert mock_store.list.call_args.kwargs["tenant_id"] == "selected-tenant"
-    assert mock_store.list.call_args.kwargs["principal_id"] is None
-    assert mock_store.list.call_args.kwargs["motet_id"] == "selected-motet"
-
-def test_list_artifacts_scope_override_requires_admin(art_client, mock_store):
-    response = art_client.get(
-        "/api/v1/artifacts",
-        headers=MOCK_PRINCIPAL_HEADERS,
-        params={"tenant_id": "selected-tenant"}
-    )
-
-    assert response.status_code == 403
-    mock_store.list.assert_not_called()
+    assert mock_store.list.call_args.kwargs["principal_id"] == "test-principal"  # never every principal's
 
 
 def test_delete_all_artifacts(art_client, mock_store):
@@ -205,48 +220,25 @@ def test_delete_all_artifacts(art_client, mock_store):
         artifact_id="art-1",
         tenant_id="test-tenant",
         principal_id="test-principal",
-        motet_id="test-motet",
+        project_id="test-project",
     )
     mock_store.delete.assert_any_call(
         artifact_id="art-2",
         tenant_id="test-tenant",
         principal_id="test-principal",
-        motet_id="test-motet",
+        project_id="test-project",
     )
 
 
-def test_delete_all_artifacts_admin_scope_override(art_client, mock_store):
-    mock_store.list.side_effect = [
-        [_artifact_meta(id_="art-1", kind=ArtifactKind.USER_UPLOAD)],
-        [],
-    ]
+def test_delete_all_deletes_only_the_callers_own(art_client, mock_store):
+    mock_store.list.side_effect = [[_artifact_meta(id_="art-1", kind=ArtifactKind.USER_UPLOAD)], []]
     mock_store.delete.return_value = True
 
-    response = art_client.delete(
-        "/api/v1/artifacts",
-        headers=MOCK_ADMIN_HEADERS,
-        params={"tenant_id": "selected-tenant", "motet_id": "selected-motet"},
-    )
+    response = art_client.delete("/api/v1/artifacts", headers=MOCK_ADMIN_HEADERS,
+                                 params={"tenant_id": "selected-tenant", "project_id": "selected-project"})
 
     assert response.status_code == 200
-    mock_store.delete.assert_called_once_with(
-        artifact_id="art-1",
-        tenant_id="selected-tenant",
-        principal_id=None,
-        motet_id="selected-motet",
-    )
-
-
-def test_delete_all_artifacts_scope_override_requires_admin(art_client, mock_store):
-    response = art_client.delete(
-        "/api/v1/artifacts",
-        headers=MOCK_PRINCIPAL_HEADERS,
-        params={"tenant_id": "selected-tenant"},
-    )
-
-    assert response.status_code == 403
-    mock_store.list.assert_not_called()
-    mock_store.delete.assert_not_called()
+    assert mock_store.delete.call_args.kwargs["principal_id"] == "test-principal"
 
 
 def test_list_artifacts_filters_by_source_artifact_id_and_kind(art_client, mock_store):
@@ -311,33 +303,258 @@ def test_list_artifacts_drops_mismatched_source_rows(art_client, mock_store):
     assert [item["id"] for item in data["items"]] == ["poster-1"]
 
 
-def test_artifact_metadata_admin_scope_override(art_client, mock_store):
-    from motet.core.artifacts import ArtifactMetadata
-
-    mock_store.get_metadata.return_value = ArtifactMetadata(
-        id="art-1",
-        kind=ArtifactKind.USER_UPLOAD,
-        content_type="text/plain",
-        bytes=100,
-        checksum_sha256="abc",
-        created_at=1234567890.0,
-        tenant_id="selected-tenant",
-        principal_id="service-account:memo-local-dev",
-        motet_id="selected-motet",
+def _file(owner: str, *, shared: bool = False, tenant_id: str = "test-tenant") -> ArtifactMetadata:
+    metadata = {"filename": "notes.txt"}
+    if shared:
+        metadata["project_share"] = {"by": owner, "at": 1.0}
+    return ArtifactMetadata(
+        id="art-1", kind=ArtifactKind.USER_UPLOAD, content_type="text/plain", bytes=100, checksum_sha256="abc",
+        created_at=1234567890.0, tenant_id=tenant_id, principal_id=owner, project_id="test-project",
+        metadata=metadata,
     )
+
+
+def test_a_file_is_opened_at_project_scope_by_its_owner(art_client, mock_store, monkeypatch):
+    rows = _recorded(monkeypatch)
+    mock_store.get_metadata.return_value = _file("test-principal")
+
+    response = art_client.get("/api/v1/artifacts/art-1/metadata", headers=MOCK_PRINCIPAL_HEADERS)
+
+    assert response.status_code == 200
+    assert mock_store.get_metadata.call_args.kwargs["principal_id"] is None
+    assert mock_store.get_metadata.call_args.kwargs["project_id"] == "test-project"
+    assert rows == []  # the owner's own reads are not recorded
+
+
+def _recorded(monkeypatch) -> list:
+    rows: list = []
+    monkeypatch.setattr("motet.core.audit.events.record_api_action",
+                        lambda envelope, strict=False: rows.append({**envelope, "strict": strict}))
+    return rows
+
+
+def test_a_colleague_opens_a_shared_file_and_not_a_private_one(art_client, mock_store, monkeypatch):
+    rows = _recorded(monkeypatch)
+    mock_store.get_metadata.return_value = _file("someone-else", shared=True)
+    mock_store.get.return_value = b"hello"
+    assert art_client.get("/api/v1/artifacts/art-1/download", headers=MOCK_PRINCIPAL_HEADERS).status_code == 200
+    (row,) = rows  # file activity: who downloaded whose shared file
+    assert (row["command_type"], row["principal_id"], row["subject_id"], row["access_basis"], row["item_ref"]) == (
+        "api.file_download", "test-principal", "someone-else", "project_share", "file:art-1")
+    assert row["strict"] is True
+
+    mock_store.get_metadata.return_value = _file("someone-else")
+    assert art_client.get("/api/v1/artifacts/art-1/download", headers=MOCK_PRINCIPAL_HEADERS).status_code == 404
+    assert art_client.get("/api/v1/artifacts/art-1/preview", headers=MOCK_PRINCIPAL_HEADERS).status_code == 404
+
+
+def test_the_admin_scope_override_does_not_open_another_persons_private_file(art_client, mock_store):
+    mock_store.get_metadata.return_value = _file("service-account:memo-local-dev", tenant_id="test-tenant")
 
     response = art_client.get(
         "/api/v1/artifacts/art-1/metadata",
         headers=MOCK_ADMIN_HEADERS,
-        params={"tenant_id": "selected-tenant", "motet_id": "selected-motet"}
+        params={"tenant_id": "test-tenant", "project_id": "test-project"},
     )
 
-    assert response.status_code == 200
-    assert response.json()["principal_id"] == "service-account:memo-local-dev"
-    mock_store.get_metadata.assert_called_once()
-    assert mock_store.get_metadata.call_args.kwargs["tenant_id"] == "selected-tenant"
-    assert mock_store.get_metadata.call_args.kwargs["principal_id"] is None
-    assert mock_store.get_metadata.call_args.kwargs["motet_id"] == "selected-motet"
+    assert response.status_code == 403
+    assert "reason" in response.json()["detail"]
+    token = art_client.post("/api/v1/artifacts/art-1/playback-token", headers=MOCK_ADMIN_HEADERS,
+                            params={"tenant_id": "test-tenant", "project_id": "test-project"})
+    assert token.status_code == 403
+
+
+def test_an_organization_set_to_off_names_the_setting(art_client, mock_store, memory_records):
+    row = memory_records["tenant"].get_tenant("test-tenant")
+    memory_records["tenant"].update_tenant({**row, "admin_data_access": "off"})
+    mock_store.get_metadata.return_value = _file("someone-else")
+
+    response = art_client.get("/api/v1/artifacts/art-1/download", headers=MOCK_ADMIN_HEADERS,
+                              params={"tenant_id": "test-tenant", "project_id": "test-project"})
+
+    assert response.status_code == 403
+    assert "off" in response.json()["detail"]
+
+
+TENANT_ADMIN_HEADERS = {**MOCK_PRINCIPAL_HEADERS, "X-Roles": "tenant-admin"}
+
+
+def _set_admin_access(memory_records, value: str) -> None:
+    row = memory_records["tenant"].get_tenant("test-tenant")
+    memory_records["tenant"].update_tenant({**row, "admin_data_access": value})
+
+
+def _by_kind(mock_store, uploads=(), tools=(), images=()) -> None:
+    """The fake store's list answers per kind, as the real one does."""
+    lists = {ArtifactKind.USER_UPLOAD: list(uploads), ArtifactKind.TOOL_ARTIFACT: list(tools),
+             ArtifactKind.GENERATED_IMAGE: list(images)}
+    mock_store.list.side_effect = lambda **kw: lists.get(kw.get("kind"), [])
+
+
+def test_an_admin_lists_every_upload_by_name_and_owner_and_a_member_cannot(art_client, mock_store):
+    mine, private, shared = _file("test-principal"), _file("ada"), _file("grace", shared=True)
+    private = private.model_copy(update={"id": "art-2", "metadata": {"filename": "contract.pdf", "artifact_tags": ["x"]}})
+    shared = shared.model_copy(update={"id": "art-3"})
+    _by_kind(mock_store, uploads=[mine, private, shared])
+
+    body = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS).json()
+
+    assert body["mode"] == "files" and body["admin_data_access"] == "with_reason"
+    rows = {f["artifact_id"]: f for f in body["files"]}
+    assert rows["art-2"]["file"] == "contract.pdf" and rows["art-2"]["owner_id"] == "ada" and not rows["art-2"]["shared"]
+    assert rows["art-1"]["owned"] and rows["art-3"]["shared"]
+    assert "artifact_tags" not in str(body) and "conversation" not in str(body["files"])
+    assert mock_store.list.call_args.kwargs["principal_id"] is None
+    named = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS, params={"q": "contr"}).json()
+    assert [f["artifact_id"] for f in named["files"]] == ["art-2"]
+    assert art_client.get("/api/v1/artifacts/people-files", headers=MOCK_PRINCIPAL_HEADERS).status_code == 403
+
+
+def test_tool_results_and_generated_images_are_listed_by_source_without_their_prompt(art_client, mock_store):
+    tool = _file("ada").model_copy(update={"id": "tool-1", "kind": ArtifactKind.TOOL_ARTIFACT, "created_at": 1234567999.0,
+                                           "metadata": {"tool_name": "core.skill_shell", "path": "/w/out.csv",
+                                                        "conversation_id": "c-1"}})
+    image = _file("grace").model_copy(update={"id": "img-1", "kind": ArtifactKind.GENERATED_IMAGE,
+                                              "metadata": {"filename": "generated_0.png", "source": "image_generation",
+                                                           "prompt": "a secret prompt"}})
+    _by_kind(mock_store, uploads=[_file("test-principal")], tools=[tool], images=[image])
+
+    body = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS).json()
+
+    rows = {f["artifact_id"]: f for f in body["files"]}
+    assert (rows["tool-1"]["source"], rows["tool-1"]["tool_name"], rows["tool-1"]["file"]) == (
+        "tool_result", "core.skill_shell", "core.skill_shell result")
+    assert (rows["img-1"]["source"], rows["img-1"]["tool_name"], rows["img-1"]["file"]) == (
+        "generated_image", None, "generated_0.png")
+    assert rows["art-1"]["source"] == "upload" and body["files"][0]["artifact_id"] == "tool-1"  # newest first
+    assert "secret prompt" not in str(body) and "c-1" not in str(body) and "/w/out.csv" not in str(body)
+    images_only = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS,
+                                 params={"source": "generated_image"}).json()
+    assert [f["artifact_id"] for f in images_only["files"]] == ["img-1"]
+
+
+def test_a_screenshot_is_listed_as_a_screenshot_with_its_tool(art_client, mock_store):
+    shot = _file("ada").model_copy(update={"id": "shot-1", "kind": ArtifactKind.TOOL_ARTIFACT,
+                                           "content_type": "image/png",
+                                           "metadata": {"tool_name": "core.http_get_browser",
+                                                        "source": "http_get_browser.screenshot"}})
+    _by_kind(mock_store, uploads=[_file("test-principal")], tools=[shot])
+
+    body = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS,
+                          params={"source": "screenshot"}).json()
+
+    assert [(f["artifact_id"], f["source"], f["tool_name"]) for f in body["files"]] == [
+        ("shot-1", "screenshot", "core.http_get_browser")]
+
+
+def test_a_tool_output_made_from_a_shared_file_is_its_makers_not_the_files(art_client, mock_store):
+    shared_upload = _file("ada", shared=True)
+    output = _file("grace").model_copy(update={"id": "out-1", "kind": ArtifactKind.TOOL_ARTIFACT,
+                                               "source_artifact_id": "art-1", "metadata": {"tool_name": "x"}})
+    mock_store.get_metadata.side_effect = lambda artifact_id, **kw: {"art-1": shared_upload, "out-1": output}[artifact_id]
+
+    # A colleague (test-principal) reads Ada's shared upload but not Grace's private output made from it.
+    assert art_client.get("/api/v1/artifacts/art-1/metadata", headers=MOCK_PRINCIPAL_HEADERS).status_code == 200
+    assert art_client.get("/api/v1/artifacts/out-1/metadata", headers=MOCK_PRINCIPAL_HEADERS).status_code == 404
+
+
+def test_under_off_the_admin_listing_is_per_person_totals(art_client, mock_store, memory_records):
+    _set_admin_access(memory_records, "off")
+    _by_kind(mock_store, uploads=[_file("ada"), _file("ada", shared=True), _file("grace")])
+
+    body = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS).json()
+
+    assert body["mode"] == "totals" and body["files"] == []
+    assert {t["owner_id"]: (t["files"], t["shared"]) for t in body["totals"]} == {"ada": (2, 1), "grace": (1, 0)}
+
+
+def test_an_admin_opens_a_private_file_with_a_reason_or_inside_a_case(art_client, mock_store, memory_records,
+                                                                       monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from motet.core.privacy.grants import Grant, GrantKind
+
+    rows = _recorded(monkeypatch)
+    mock_store.get_metadata.return_value = _file("ada")
+    refused = art_client.post("/api/v1/artifacts/art-1/open", headers=TENANT_ADMIN_HEADERS, json={})
+    assert refused.status_code == 403 and "reason" in refused.json()["detail"] and rows == []
+
+    opened = art_client.post("/api/v1/artifacts/art-1/open", headers=TENANT_ADMIN_HEADERS,
+                             json={"reason": "HR ticket 88: contract hand-over"})
+    assert opened.status_code == 200, opened.text
+    body = opened.json()
+    assert body["basis"] == "reason" and body["content_url"].startswith("/api/v1/artifacts/art-1/stream?token=")
+    (row,) = rows
+    assert (row["command_type"], row["subject_id"], row["access_basis"]) == ("api.file_view", "ada", "reason")
+
+    now = datetime.now(timezone.utc)
+    memory_records["access_grants"].create(Grant(
+        grant_id="case-1", tenant_id="test-tenant", kind=GrantKind.CASE_ACCESS, holder_id="test-principal",
+        granted_by="test-principal", starts_at=now - timedelta(minutes=1), ends_at=now + timedelta(days=1),
+        case_id="case-1", reason="Departure review", people=("ada",)))
+    in_case = art_client.post("/api/v1/artifacts/art-1/open", headers=TENANT_ADMIN_HEADERS, json={}).json()
+    assert in_case["basis"] == "case" and rows[-1]["grant_id"] == "case-1"
+    mock_store.get.return_value = b"hello"
+    stream = art_client.get(in_case["content_url"])  # the link works without the admin's headers
+    assert stream.status_code == 200 and stream.content == b"hello"
+
+
+def test_an_admin_deletes_another_persons_file_with_a_reason(art_client, mock_store, monkeypatch):
+    rows = _recorded(monkeypatch)
+    mock_store.get_metadata.return_value = _file("ada")
+    mock_store.delete.return_value = True
+
+    assert art_client.post("/api/v1/artifacts/art-1/admin-delete", headers=TENANT_ADMIN_HEADERS,
+                           json={}).status_code == 403
+    mock_store.delete.assert_not_called()
+    deleted = art_client.post("/api/v1/artifacts/art-1/admin-delete", headers=TENANT_ADMIN_HEADERS,
+                              json={"reason": "Asked by legal, ticket 12"})
+    assert deleted.status_code == 200
+    assert mock_store.delete.call_args.kwargs["principal_id"] is None
+    assert rows[-1]["command_type"] == "api.file_delete" and rows[-1]["access_basis"] == "reason"
+    assert art_client.post("/api/v1/artifacts/art-1/admin-delete", headers=MOCK_PRINCIPAL_HEADERS,
+                           json={"reason": "not mine to delete"}).status_code == 404
+
+
+def test_a_shared_file_is_read_by_colleagues_but_never_deleted_by_them(art_client, mock_store, monkeypatch):
+    rows = _recorded(monkeypatch)
+    mock_store.get_metadata.return_value = _file("ada", shared=True)
+    mock_store.delete.return_value = True
+
+    assert art_client.post("/api/v1/artifacts/art-1/admin-delete", headers=MOCK_PRINCIPAL_HEADERS,
+                           json={}).status_code == 404  # a member: sharing gives no standing to delete
+    assert art_client.post("/api/v1/artifacts/art-1/admin-delete", headers=TENANT_ADMIN_HEADERS,
+                           json={}).status_code == 403  # an admin: a case or a reason, as for a private file
+    mock_store.delete.assert_not_called()
+    assert rows == []
+
+
+def test_a_tenant_admin_stops_sharing_in_the_manage_scope(art_client, mock_store, monkeypatch):
+    seen = {}
+
+    def _share(store, artifact_id, **kwargs):
+        seen.update(kwargs)
+        return _file("ada")
+
+    monkeypatch.setattr("motet.core.artifacts.project_files.share", _share)
+    response = art_client.post("/api/v1/artifacts/art-1/share", headers=TENANT_ADMIN_HEADERS,
+                               params={"tenant_id": "test-tenant", "project_id": "test-project"}, json={"shared": False})
+    assert response.status_code == 200, response.text
+    assert (seen["tenant_id"], seen["project_id"], seen["is_admin"]) == ("test-tenant", "test-project", True)
+    assert art_client.post("/api/v1/artifacts/art-1/share", headers=TENANT_ADMIN_HEADERS,
+                           params={"tenant_id": "globex"}, json={"shared": False}).status_code == 403
+
+
+def test_the_admin_listing_names_its_project_and_searches_past_the_newest_thousand(art_client, mock_store):
+    older = _file("ada").model_copy(update={"id": "art-old", "metadata": {"filename": "old-contract.pdf"}})
+    _by_kind(mock_store, uploads=[_file("grace")] * 1200 + [older])
+
+    body = art_client.get("/api/v1/artifacts/people-files", headers=TENANT_ADMIN_HEADERS,
+                          params={"q": "old-contract"}).json()
+
+    assert (body["tenant_id"], body["project_id"]) == ("test-tenant", "test-project")
+    assert [f["artifact_id"] for f in body["files"]] == ["art-old"]
+    assert mock_store.list.call_args.kwargs["limit"] > 1200
 
 
 def test_update_artifact_metadata_merges_artifact_tags(art_client, mock_store):
@@ -374,7 +591,7 @@ def test_update_artifact_metadata_merges_artifact_tags(art_client, mock_store):
     mock_store.get_metadata.assert_called_once()
     assert mock_store.get_metadata.call_args.kwargs["tenant_id"] == "test-tenant"
     assert mock_store.get_metadata.call_args.kwargs["principal_id"] == "test-principal"
-    assert mock_store.get_metadata.call_args.kwargs["motet_id"] == "test-motet"
+    assert mock_store.get_metadata.call_args.kwargs["project_id"] == "test-project"
     mock_store.update_metadata.assert_called_once()
     assert mock_store.update_metadata.call_args.args[0] == "art-1"
     assert mock_store.update_metadata.call_args.args[1] == {
@@ -431,6 +648,7 @@ def test_download_artifact(art_client, mock_store):
         bytes=5,
         checksum_sha256="abc",
         created_at=1234567890.0,
+        principal_id="test-principal",
         metadata={"filename": "test.txt"}
     )
     mock_store.get.return_value = b"hello"
@@ -454,6 +672,7 @@ def test_download_artifact_range_returns_206(art_client, mock_store):
         bytes=10,
         checksum_sha256="abc",
         created_at=1234567890.0,
+        principal_id="test-principal",
         metadata={"filename": "clip.mp4"},
     )
     mock_store.get_range.return_value = b"2345"
@@ -479,6 +698,7 @@ def _video_meta(artifact_id: str = "art-1") -> ArtifactMetadata:
         checksum_sha256="abc",
         created_at=1234567890.0,
         tenant_id="test-tenant",
+        principal_id="test-principal",
         metadata={"filename": "clip.mp4"},
     )
 
@@ -675,40 +895,6 @@ def test_indexing_status_chooses_newest_derived_text_deterministically(art_clien
     item = response.json()["items"][0]
     assert item["derived_sets"] == []
     assert item["summary"] == "ready_not_indexed"
-
-
-def test_indexing_status_prefers_explicit_derived_text_metadata(art_client, mock_store):
-    src = _artifact_meta(
-        id_="src-1",
-        kind=ArtifactKind.USER_UPLOAD,
-        metadata={"derived_artifact_ids": {"derived_text": "der-preferred"}},
-    )
-    preferred = _artifact_meta(
-        id_="der-preferred",
-        kind=ArtifactKind.DERIVED_TEXT,
-        source_artifact_id="src-1",
-        created_at=100.0,
-    )
-    newer = _artifact_meta(
-        id_="der-newer",
-        kind=ArtifactKind.DERIVED_TEXT,
-        source_artifact_id="src-1",
-        created_at=200.0,
-    )
-    mock_store.get_metadata.return_value = src
-    mock_store.list.return_value = [newer, preferred]
-
-    with _patch_artifact_rag_config(True), _patch_chunk_repo_count(1):
-        response = art_client.get(
-            "/api/v1/artifacts/indexing-status",
-            headers=MOCK_PRINCIPAL_HEADERS,
-            params={"artifact_id": "src-1"},
-        )
-
-    assert response.status_code == 200
-    item = response.json()["items"][0]
-    assert item["derived_sets"][0]["derived_artifact_ids"] == ["der-preferred"]
-    assert item["summary"] == "indexed"
 
 
 def test_indexing_status_reports_index_unavailable_on_chunk_count_error(art_client, mock_store):
@@ -1220,7 +1406,7 @@ def test_search_artifacts_semantic(art_client, mock_store):
     assert hit["filename"] == "refunds.pdf"
 
 
-def test_search_artifacts_admin_scope_uses_motet(art_client, mock_store):
+def test_search_artifacts_admin_scope_uses_project(art_client, mock_store):
     mock_store.get_metadata.return_value = None
 
     with _patch_artifact_rag_config(True), patch("motet.core.workers.global_invoker") as mock_invoker:
@@ -1234,11 +1420,11 @@ def test_search_artifacts_admin_scope_uses_motet(art_client, mock_store):
         response = art_client.get(
             "/api/v1/artifacts/search",
             headers=MOCK_ADMIN_HEADERS,
-            params={"q": "policy", "tenant_id": "selected-tenant", "motet_id": "selected-motet"},
+            params={"q": "policy", "tenant_id": "selected-tenant", "project_id": "selected-project"},
         )
 
     assert response.status_code == 200
-    assert response.json()["scope"] == "motet"
+    assert response.json()["scope"] == "project"
     mock_invoker.execute_command.assert_called_once()
 
 

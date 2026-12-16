@@ -1,15 +1,19 @@
 """
 Motet - CLI Authentication Tests
 
-Copyright (c) 2024-2025 Motet Contributors
-Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for CLI authentication helper (_auth.py).
-    Tests JWT, service account, and header-based authentication.
+    Tests JWT, service account, and header-based authentication, and the
+    credential store keyed by API URL: two stacks side by side, logout of
+    one, URL normalization, and the running command's --api-url. Header
+    auth requires MOTET_TENANT_ID; without a token or a tenant the helper
+    raises a ClickException instead of guessing a tenant.
 
 Dependencies:
     - pytest: Testing framework
@@ -20,22 +24,30 @@ Usage:
     pytest tests/unit/cli/test_auth.py -v
 
 Notes:
-    - Part of ADR-0055 Week 2-3: CLI JWT Support
+    - clean_env clears the token, principal, tenant, project and API key
+      variables for each test.
 """
 
 import os
 import json
 import pytest
 from pathlib import Path
-from unittest.mock import patch, mock_open
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
-from motet.cli._auth import (
-    get_api_headers,
-    store_credentials,
+import click
+
+from motet_sdk.cli._auth import (
     clear_credentials,
+    forget_service_account_token,
+    get_api_headers,
+    get_credentials_path,
     get_stored_token,
-    get_credentials_path
+    jwt_expired,
+    jwt_expiry,
+    stack_key,
+    store_credentials,
+    stored_stacks,
 )
 
 
@@ -53,9 +65,9 @@ def clean_env():
     """Clean environment variables before and after test."""
     # Save original values
     original = {}
-    for key in ['MOTET_JWT_TOKEN', 'MOTET_SERVICE_ACCOUNT_TOKEN', 
-                'MOTET_PRINCIPAL_ID', 'MOTET_TENANT_ID', 
-                'MOTET_API_KEY', 'MOTET_API_KEY', 'MOTET_PRINCIPAL_ID', 'MOTET_TENANT_ID']:
+    for key in ['MOTET_JWT_TOKEN', 'MOTET_SERVICE_ACCOUNT_TOKEN',
+                'MOTET_PRINCIPAL_ID', 'MOTET_TENANT_ID', 'MOTET_PROJECT_ID',
+                'MOTET_API_KEY']:
         original[key] = os.environ.get(key)
         if key in os.environ:
             del os.environ[key]
@@ -106,35 +118,37 @@ def test_get_api_headers_jwt_priority_over_service_account(clean_env):
     assert 'sa-token' not in headers['Authorization']
 
 
+LOCAL = "http://localhost:8000"
+REMOTE = "https://dev-ovh.example.test"
+
+
+def _write_stacks(creds_path: Path, stacks: dict) -> None:
+    creds_path.parent.mkdir(parents=True, exist_ok=True)
+    creds_path.write_text(json.dumps({"stacks": stacks}))
+    creds_path.chmod(0o600)
+
+
 @pytest.mark.unit
 def test_get_api_headers_stored_credentials(temp_credentials_dir, clean_env):
-    """Test that stored credentials are used when env vars are not set."""
+    """The sign-in stored for the API URL is used when env vars are not set."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    with open(creds_path, 'w') as f:
-        json.dump({"jwt_token": "stored-jwt-token"}, f)
-    creds_path.chmod(0o600)
-    
+    _write_stacks(creds_path, {LOCAL: {"jwt_token": "stored-jwt-token"}})
+
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        headers = get_api_headers()
-    
+        headers = get_api_headers(LOCAL)
+
     assert headers['Authorization'] == 'Bearer stored-jwt-token'
 
 
 @pytest.mark.unit
 def test_get_api_headers_stored_service_account(temp_credentials_dir, clean_env):
-    """Test that stored service account token is used."""
+    """A stored service account token is used for its API URL."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    with open(creds_path, 'w') as f:
-        json.dump({"service_account_token": "stored-sa-token"}, f)
-    creds_path.chmod(0o600)
-    
+    _write_stacks(creds_path, {LOCAL: {"service_account_token": "stored-sa-token"}})
+
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        headers = get_api_headers()
-    
+        headers = get_api_headers(LOCAL)
+
     assert headers['Authorization'] == 'Bearer stored-sa-token'
 
 
@@ -154,217 +168,190 @@ def test_get_api_headers_fallback_to_headers(temp_credentials_dir, clean_env):
 
 
 @pytest.mark.unit
-def test_get_api_headers_default_headers(temp_credentials_dir, clean_env):
-    """Test default header values when nothing is set."""
+def test_get_api_headers_without_token_or_tenant_fails(temp_credentials_dir, clean_env):
+    """No token and no MOTET_TENANT_ID: the helper refuses instead of guessing a tenant."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        headers = get_api_headers()
+        with pytest.raises(click.ClickException, match="MOTET_TENANT_ID"):
+            get_api_headers()
 
+
+@pytest.mark.unit
+def test_get_api_headers_project_id_only_when_set(temp_credentials_dir, clean_env):
+    """X-Project-Id is sent only when MOTET_PROJECT_ID is set; the principal defaults to cli-user."""
+    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
+    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
+        os.environ['MOTET_TENANT_ID'] = 'acme'
+        headers = get_api_headers()
+        assert headers['X-Tenant-Id'] == 'acme'
         assert headers['X-Principal-Id'] == 'cli-user'
-        assert headers['X-Tenant-Id'] == 'default'
-        assert 'Authorization' not in headers
+        assert 'X-Project-Id' not in headers
+
+        os.environ['MOTET_PROJECT_ID'] = 'research'
+        assert get_api_headers()['X-Project-Id'] == 'research'
+
+
+@pytest.mark.unit
+def test_get_api_headers_names_the_project_with_a_token(clean_env):
+    """MOTET_PROJECT_ID selects the project for a JWT or service-account request too."""
+    os.environ['MOTET_JWT_TOKEN'] = 'test-jwt-token'
+    assert 'X-Project-Id' not in get_api_headers()
+    os.environ['MOTET_PROJECT_ID'] = 'research'
+    headers = get_api_headers()
+    assert headers['Authorization'] == 'Bearer test-jwt-token' and headers['X-Project-Id'] == 'research'
 
 
 @pytest.mark.unit
 def test_get_api_headers_api_key(clean_env):
     """Test that API key is included in headers."""
     os.environ['MOTET_API_KEY'] = 'test-api-key'
-    
+    os.environ['MOTET_JWT_TOKEN'] = 'test-jwt-token'
+
     headers = get_api_headers()
-    
+
     assert headers['X-API-Key'] == 'test-api-key'
 
 
 @pytest.mark.unit
-def test_get_api_headers_imf_api_key_fallback(clean_env):
-    """Test that MOTET_API_KEY is used as fallback."""
-    os.environ['MOTET_API_KEY'] = 'motet-api-key'
-    
-    headers = get_api_headers()
-    
-    assert headers['X-API-Key'] == 'motet-api-key'
-
-
-@pytest.mark.unit
-def test_get_api_headers_imf_principal_tenant_fallback(temp_credentials_dir, clean_env):
-    """Test that MOTET_* env vars are used as fallback."""
-    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        os.environ['MOTET_PRINCIPAL_ID'] = 'imf-principal'
-        os.environ['MOTET_TENANT_ID'] = 'imf-tenant'
-
-        headers = get_api_headers()
-
-        assert headers['X-Principal-Id'] == 'imf-principal'
-        assert headers['X-Tenant-Id'] == 'imf-tenant'
-
-
-@pytest.mark.unit
 def test_store_credentials_jwt(temp_credentials_dir):
-    """Test storing JWT token in credentials file."""
+    """A JWT is stored under its API URL, in a 0600 file."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    
+
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        store_credentials(jwt_token="test-jwt-token")
-    
-    assert creds_path.exists()
-    assert creds_path.stat().st_mode & 0o777 == 0o600  # Check permissions
-    
-    with open(creds_path) as f:
-        creds = json.load(f)
-    
-    assert creds['jwt_token'] == 'test-jwt-token'
+        key = store_credentials(jwt_token="test-jwt-token", api_url=LOCAL + "/")
+
+    assert key == LOCAL
+    assert creds_path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(creds_path.read_text()) == {"stacks": {LOCAL: {"jwt_token": "test-jwt-token"}}}
 
 
 @pytest.mark.unit
-def test_store_credentials_service_account(temp_credentials_dir):
-    """Test storing service account token in credentials file."""
+def test_store_credentials_service_account_keeps_the_jwt(temp_credentials_dir):
+    """Storing a service account token keeps that URL's JWT."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    
+    _write_stacks(creds_path, {LOCAL: {"jwt_token": "existing-jwt"}})
+
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        store_credentials(sa_token="sa_test_token")
-    
-    assert creds_path.exists()
-    
-    with open(creds_path) as f:
-        creds = json.load(f)
-    
-    assert creds['service_account_token'] == 'sa_test_token'
+        store_credentials(sa_token="new-sa-token", api_url=LOCAL)
+
+    assert json.loads(creds_path.read_text())["stacks"][LOCAL] == {
+        "jwt_token": "existing-jwt", "service_account_token": "new-sa-token"}
 
 
 @pytest.mark.unit
-def test_store_credentials_both(temp_credentials_dir):
-    """Test storing both JWT and service account token."""
+def test_two_stacks_side_by_side(temp_credentials_dir, clean_env):
+    """Signing in to one stack keeps the other; each URL gets its own token; logout clears one."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        store_credentials(jwt_token="jwt-token", sa_token="sa-token")
-    
-    with open(creds_path) as f:
-        creds = json.load(f)
-    
-    assert creds['jwt_token'] == 'jwt-token'
-    assert creds['service_account_token'] == 'sa-token'
+        store_credentials(jwt_token="local-jwt", api_url=LOCAL)
+        store_credentials(jwt_token="remote-jwt", api_url="HTTPS://Dev-OVH.example.test:443/")
+
+        assert stored_stacks() == [LOCAL, REMOTE]
+        assert get_api_headers(LOCAL)["Authorization"] == "Bearer local-jwt"
+        assert get_api_headers(REMOTE)["Authorization"] == "Bearer remote-jwt"
+        assert get_stored_token("http://LOCALHOST:8000") == "local-jwt"
+
+        assert clear_credentials(REMOTE) is True
+        assert clear_credentials(REMOTE) is False
+        assert get_stored_token(REMOTE) is None
+        assert get_stored_token(LOCAL) == "local-jwt"
 
 
 @pytest.mark.unit
-def test_store_credentials_preserves_existing(temp_credentials_dir):
-    """Test that storing new credentials preserves existing ones."""
+def test_get_api_headers_uses_the_running_commands_api_url(temp_credentials_dir, clean_env):
+    """Without an argument the URL is the click command's --api-url."""
+    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
+    _write_stacks(creds_path, {LOCAL: {"jwt_token": "local-jwt"}, REMOTE: {"jwt_token": "remote-jwt"}})
+
+    @click.command()
+    @click.option("--api-url", default=LOCAL)
+    def show(api_url: str) -> None:
+        click.echo(get_api_headers()["Authorization"])
+
+    from click.testing import CliRunner
+
+    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
+        assert CliRunner().invoke(show, []).output.strip() == "Bearer local-jwt"
+        assert CliRunner().invoke(show, ["--api-url", REMOTE + "/"]).output.strip() == "Bearer remote-jwt"
+
+
+@pytest.mark.unit
+def test_a_single_token_file_holds_no_sign_in(temp_credentials_dir, clean_env):
+    """A file without ``stacks`` is read as empty; the next store writes the layout."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
     creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    # Store initial credentials
-    with open(creds_path, 'w') as f:
-        json.dump({"jwt_token": "existing-jwt"}, f)
-    
-    # Store new service account token
+    creds_path.write_text(json.dumps({"jwt_token": "old-single-token"}))
+
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        store_credentials(sa_token="new-sa-token")
-    
-    with open(creds_path) as f:
-        creds = json.load(f)
-    
-    assert creds['jwt_token'] == 'existing-jwt'
-    assert creds['service_account_token'] == 'new-sa-token'
+        assert get_stored_token(LOCAL) is None
+        with pytest.raises(click.ClickException, match=f"Not signed in to {LOCAL}"):
+            get_api_headers(LOCAL)
+        store_credentials(jwt_token="new", api_url=LOCAL)
+
+    assert json.loads(creds_path.read_text()) == {"stacks": {LOCAL: {"jwt_token": "new"}}}
 
 
 @pytest.mark.unit
-def test_clear_credentials(temp_credentials_dir):
-    """Test clearing stored credentials."""
-    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    creds_path.touch()
-    
-    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        clear_credentials()
-    
-    assert not creds_path.exists()
+@pytest.mark.parametrize(
+    ("raw", "key"),
+    [
+        ("http://localhost:8000", "http://localhost:8000"),
+        ("http://localhost:8000/", "http://localhost:8000"),
+        ("HTTP://LocalHost:8000", "http://localhost:8000"),
+        ("https://dev-ovh.example.test:443/", "https://dev-ovh.example.test"),
+        ("http://motet.example.test:80", "http://motet.example.test"),
+        ("https://motet.example.test:8443", "https://motet.example.test:8443"),
+        ("https://motet.example.test/motet/?x=1#y", "https://motet.example.test/motet"),
+        ("localhost:8000", "http://localhost:8000"),
+        ("http://[::1]:8000", "http://[::1]:8000"),
+    ],
+)
+def test_stack_key_normalizes_scheme_host_and_port(raw, key):
+    assert stack_key(raw) == key
 
 
 @pytest.mark.unit
-def test_clear_credentials_nonexistent(temp_credentials_dir):
-    """Test clearing credentials when file doesn't exist."""
+def test_forget_service_account_token_only_for_that_stack(temp_credentials_dir):
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    
+    _write_stacks(creds_path, {LOCAL: {"service_account_token": "sa"}, REMOTE: {"service_account_token": "sa"}})
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        # Should not raise an exception
-        clear_credentials()
-    
-    assert not creds_path.exists()
-
-
-@pytest.mark.unit
-def test_get_stored_token_jwt(temp_credentials_dir):
-    """Test retrieving stored JWT token."""
-    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    with open(creds_path, 'w') as f:
-        json.dump({"jwt_token": "stored-jwt"}, f)
-    
-    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        token = get_stored_token()
-    
-    assert token == 'stored-jwt'
-
-
-@pytest.mark.unit
-def test_get_stored_token_service_account(temp_credentials_dir):
-    """Test retrieving stored service account token."""
-    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    with open(creds_path, 'w') as f:
-        json.dump({"service_account_token": "stored-sa"}, f)
-    
-    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        token = get_stored_token()
-    
-    assert token == 'stored-sa'
+        assert forget_service_account_token("other", LOCAL) is False
+        assert forget_service_account_token("sa", LOCAL) is True
+        assert stored_stacks() == [REMOTE]
 
 
 @pytest.mark.unit
 def test_get_stored_token_prefers_jwt(temp_credentials_dir):
-    """Test that JWT token is preferred over service account token."""
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    with open(creds_path, 'w') as f:
-        json.dump({
-            "jwt_token": "jwt-token",
-            "service_account_token": "sa-token"
-        }, f)
-    
+    _write_stacks(creds_path, {LOCAL: {"jwt_token": "jwt-token", "service_account_token": "sa-token"}})
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        token = get_stored_token()
-    
-    assert token == 'jwt-token'
+        assert get_stored_token(LOCAL) == 'jwt-token'
 
 
 @pytest.mark.unit
-def test_get_stored_token_nonexistent(temp_credentials_dir):
-    """Test retrieving token when credentials file doesn't exist."""
+def test_get_stored_token_nonexistent_or_corrupted(temp_credentials_dir):
     creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    
     with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        token = get_stored_token()
-    
-    assert token is None
+        assert get_stored_token(LOCAL) is None
+        creds_path.parent.mkdir(parents=True, exist_ok=True)
+        creds_path.write_text("invalid json{")
+        assert get_stored_token(LOCAL) is None
+        assert clear_credentials(LOCAL) is False
 
 
 @pytest.mark.unit
-def test_get_stored_token_corrupted_file(temp_credentials_dir):
-    """Test handling of corrupted credentials file."""
-    creds_path = Path(temp_credentials_dir) / ".motet" / "credentials.json"
-    creds_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    with open(creds_path, 'w') as f:
-        f.write("invalid json{")
-    
-    with patch('motet_sdk.cli._auth.get_credentials_path', return_value=creds_path):
-        token = get_stored_token()
-    
-    assert token is None
+def test_jwt_expiry_reads_exp_without_verifying():
+    import base64
+    import time as _time
+
+    def tok(claims):
+        body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"e30.{body}.sig"
+
+    assert jwt_expired(tok({"exp": _time.time() - 5}))
+    assert not jwt_expired(tok({"exp": _time.time() + 3600}))
+    assert jwt_expiry("not-a-jwt") is None
+    assert not jwt_expired("not-a-jwt")
 
 
 @pytest.mark.unit

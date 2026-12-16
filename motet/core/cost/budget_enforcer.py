@@ -5,23 +5,27 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-03
+Last Modified: 2026-12-07
 
 Description:
-    Budget enforcement for tenant-level cost control.
+    Budget enforcement for an organization's model spend.
 
     Implements budget enforcement with:
-    - Pre-execution budget checking (block/throttle/warn)
-    - Post-execution usage recording
-    - Daily and monthly budget limits
-    - Redis-based real-time tracking
+    - Pre-execution budget checking (block/throttle/warn), naming the limit
+    - Post-execution usage recording, in total and per principal
+    - The organization's daily and monthly limits, and a daily and a monthly
+      limit for each principal (a person or a service-account token)
+    - A daily and a monthly limit for each of the organization's identity
+      providers: what all the people that provider signed in spend together
+    - Usage counters in Valkey, one pipeline per priced call
 
     Uses canonical LLMUsage for cost estimation.
 
 Dependencies:
     - motet.core.types: Canonical LLMUsage type
     - motet.core.cost.cost_calculator: CostCalculator for cost estimation
-    - motet.core.distributed.redis_manager: Redis storage
+    - motet.core.distributed.redis_manager: the Valkey client for counters and limits
+    - motet.core.cost.budget_record: the limits' record and every budget key name
 
 Usage:
     from motet.core.cost.budget_enforcer import (
@@ -32,10 +36,10 @@ Usage:
     
     # Check if request should proceed
     enforcer = get_budget_enforcer()
-    action = enforcer.check_budget("tenant-123")
-    
-    if action == EnforcementAction.BLOCK:
-        raise BudgetExceededError("Daily limit exceeded")
+    decision = enforcer.check_budget("tenant-123", principal_id="user:alice")
+
+    if decision.action == EnforcementAction.BLOCK:
+        message = budget_refusal_message(decision.limit_type, decision.limit_usd)
     
     # After successful request, record usage
     enforcer.record_usage(
@@ -46,9 +50,23 @@ Usage:
     )
 
 Notes:
-    - Budget configs are stored in Redis with configurable limits
-    - Daily/monthly limits are enforced independently
-    - Alert thresholds trigger warnings before blocking
+    - Budget limits are a catalog record (``budget_record``) the API writes
+      and the platform projects to ``{tenant}:budget:config:{tenant}``,
+      which this reads; the usage counters are Valkey, incremented on each
+      call and rebuilt from the cost record after Valkey loses them. They
+      exist for enforcement only (today and this month); usage reports
+      read the cost record (``CostTrackingService.get_usage_summary``)
+    - Every limit set is checked; the decision is the worst (block, then
+      throttle at 95%, then warn at the alert threshold) and names its limit
+    - A principal's spend is the ``by_principal`` counter, keyed
+      ``principal_field`` (no colons); a call with no principal meets only
+      the organization's limits
+    - A provider's spend is the ``by_provider`` counter, keyed by the
+      provider id its people's principal ids carry; its limits are fields
+      of the projected config (``provider_limit_field``). A block on one
+      stops that provider's people only
+    - ``budget_refusal_message`` is the text a person sees, and
+      ``BUDGET_REFUSAL_RE`` finds it in a failure's text
     - Redis reads/writes on the inference path go through the portal-aware
       client facade (get_portal_redis_client): async client on a command
       portal, sync client off-portal
@@ -56,6 +74,8 @@ Notes:
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Optional, cast
@@ -67,7 +87,13 @@ from ..distributed.redis_manager import (
     get_portal_redis_client,
     get_sync_redis_client,
 )
-from ..distributed.tenant_keys import hgetall_first, tenant_key, write_key
+from ..distributed.tenant_keys import hgetall_or_empty
+from ..utils.redis_decode import redis_text
+from .budget_record import (
+    DAILY_TTL_SECONDS, MONTHLY_TTL_SECONDS, config_key, counter_keys, get_budget_record, project_budget,
+    provider_limit_field,
+)
+from ..security.provider_principals import provider_id_of
 from .cost_calculator import get_cost_calculator
 
 logger = structlog.get_logger(__name__)
@@ -82,8 +108,8 @@ class EnforcementAction(str, Enum):
 
 
 class BudgetExceededError(Exception):
-    """Raised when a request would exceed budget limits."""
-    
+    """Raised when a model call would pass a budget limit; the message is the one the person sees."""
+
     def __init__(
         self,
         message: str,
@@ -97,6 +123,65 @@ class BudgetExceededError(Exception):
         self.current_usage = current_usage
         self.limit = limit
         self.limit_type = limit_type
+
+
+# Each limit a budget can set, with the record field that holds it. ``person_*``
+# limits cap each principal (a person or a service-account token) on its own.
+LIMIT_FIELDS: tuple = (
+    ("daily", "daily_limit_usd"),
+    ("monthly", "monthly_limit_usd"),
+    ("person_daily", "person_daily_limit_usd"),
+    ("person_monthly", "person_monthly_limit_usd"),
+)
+# An identity provider's own limits cap what all its people spend together.
+PROVIDER_PERIODS: tuple = ("daily", "monthly")
+
+
+def limits_for(principal_id: Optional[str]) -> tuple:
+    """Every (limit type, config field) a call by ``principal_id`` is checked against."""
+    provider_id = provider_id_of(principal_id)
+    if not provider_id:
+        return LIMIT_FIELDS
+    return LIMIT_FIELDS + tuple(
+        (f"provider_{period}", provider_limit_field(period, provider_id)) for period in PROVIDER_PERIODS)
+
+
+_ACTION_RANK = (EnforcementAction.ALLOW, EnforcementAction.WARN, EnforcementAction.THROTTLE, EnforcementAction.BLOCK)
+
+
+@dataclass(frozen=True)
+class BudgetDecision:
+    """What a budget check decided, and the limit that decided it (``None`` when allowed)."""
+
+    action: EnforcementAction
+    limit_type: Optional[str] = None
+    limit_usd: float = 0.0
+    spent_usd: float = 0.0
+
+
+def budget_refusal_message(limit_type: str, limit_usd: float) -> str:
+    """What a person sees when ``limit_type`` refuses their model call."""
+    period = "monthly" if limit_type.endswith("monthly") else "daily"
+    resets = "on the 1st at 00:00 UTC" if period == "monthly" else "at 00:00 UTC"
+    if limit_type.startswith("person_"):
+        reached = f"You've reached your {period} spending limit in this organization"
+    elif limit_type.startswith("provider_"):
+        reached = f"This application has reached its {period} spending limit"
+    else:
+        reached = f"This organization has reached its {period} spending limit"
+    return f"{reached} (${limit_usd:,.2f}). It resets {resets}; an admin can raise it."
+
+
+# Finds a refusal message in a failure's text (it crosses workers as text).
+BUDGET_REFUSAL_RE = re.compile(
+    r"(?:You've reached your|This (?:organization|application) has reached its) (?:daily|monthly) spending limit"
+    r"[^.]*\(\$[\d,]+\.\d{2}\)\. It resets [^;]+; an admin can raise it\."
+)
+
+
+def principal_field(principal_id: Optional[str]) -> str:
+    """The hash field a principal's spend is counted under (no colons)."""
+    return (principal_id or "anonymous").replace(":", "_") or "anonymous"
 
 
 class BudgetEnforcer:
@@ -133,30 +218,27 @@ class BudgetEnforcer:
         estimated_usage: Optional[LLMUsage] = None,
         provider: str = "openai",
         model: str = "gpt-4o-mini",
-    ) -> EnforcementAction:
+        principal_id: Optional[str] = None,
+    ) -> BudgetDecision:
         """
-        Check if request should proceed based on budget.
-        
-        Args:
-            tenant_id: Tenant identifier
-            estimated_usage: Optional estimated canonical usage for pre-check
-            provider: Provider for cost estimation
-            model: Model for cost estimation
-            
-        Returns:
-            EnforcementAction indicating whether to allow, warn, throttle, or block
+        Check a model call against the tenant's budget limits.
+
+        Every limit set is checked: the organization's daily and monthly
+        totals and, for a call made for ``principal_id``, that principal's
+        daily and monthly spend and, when an identity provider signed them
+        in, that provider's. Today's spend plus the call's estimate at
+        100% of a limit blocks, at 95% throttles, at the alert threshold
+        warns; the decision is the worst of them, naming its limit. A call
+        with no principal is checked against the organization's limits only.
+        A store that cannot be read allows the call and raises an alarm.
         """
         try:
-            budget_config = self._get_budget_config(tenant_id)
+            limit_fields = limits_for(principal_id)
+            budget_config = self._get_budget_config(tenant_id, limit_fields)
             if not budget_config:
-                # No budget limits configured - allow
-                return EnforcementAction.ALLOW
-            
-            current_usage = self._get_current_usage(tenant_id)
-            current_daily = current_usage.get("daily_cost_usd", 0.0)
-            current_monthly = current_usage.get("monthly_cost_usd", 0.0)
-            
-            # Estimate additional cost if usage provided
+                return BudgetDecision(EnforcementAction.ALLOW)
+
+            spent = self.current_usage(tenant_id, principal_id=principal_id)
             estimated_cost = 0.0
             if estimated_usage:
                 # Pre-call estimate: suppress cost_calculated so the log stream
@@ -168,70 +250,36 @@ class BudgetEnforcer:
                     tenant_id=tenant_id,
                     log_event=False,
                 )
-            
-            # Check daily limit
-            daily_limit = budget_config.get("daily_limit_usd")
-            if daily_limit:
-                total_projected = current_daily + estimated_cost
-                
-                if total_projected >= daily_limit:
-                    logger.warning(
-                        "budget_daily_limit_exceeded",
-                        tenant_id=tenant_id,
-                        current_daily=current_daily,
-                        projected=total_projected,
-                        limit=daily_limit,
-                    )
-                    return EnforcementAction.BLOCK
-                
-                # Check throttle threshold (95%)
-                if (total_projected / daily_limit * 100) >= 95:
-                    logger.warning(
-                        "budget_daily_throttle_threshold",
-                        tenant_id=tenant_id,
-                        current_daily=current_daily,
-                        limit=daily_limit,
-                        usage_pct=total_projected / daily_limit * 100,
-                    )
-                    return EnforcementAction.THROTTLE
-                
-                # Check alert threshold (default 80%)
-                alert_threshold = budget_config.get("alert_threshold_pct", 80.0)
-                if (total_projected / daily_limit * 100) >= alert_threshold:
-                    logger.warning(
-                        "budget_daily_alert_threshold",
-                        tenant_id=tenant_id,
-                        current_daily=current_daily,
-                        limit=daily_limit,
-                        usage_pct=total_projected / daily_limit * 100,
-                    )
-                    return EnforcementAction.WARN
-            
-            # Check monthly limit
-            monthly_limit = budget_config.get("monthly_limit_usd")
-            if monthly_limit:
-                if current_monthly >= monthly_limit:
-                    logger.warning(
-                        "budget_monthly_limit_exceeded",
-                        tenant_id=tenant_id,
-                        current_monthly=current_monthly,
-                        limit=monthly_limit,
-                    )
-                    return EnforcementAction.BLOCK
-            
-            return EnforcementAction.ALLOW
-            
+            alert_threshold = float(budget_config.get("alert_threshold_pct", 80.0))
+
+            worst = BudgetDecision(EnforcementAction.ALLOW)
+            for limit_type, field_name in limit_fields:
+                limit = budget_config.get(field_name)
+                current = spent.get(f"{limit_type}_cost_usd")
+                if not limit or current is None:
+                    continue
+                pct = (current + estimated_cost) / limit * 100
+                action = (EnforcementAction.BLOCK if pct >= 100 else EnforcementAction.THROTTLE if pct >= 95
+                          else EnforcementAction.WARN if pct >= alert_threshold else EnforcementAction.ALLOW)
+                if _ACTION_RANK.index(action) > _ACTION_RANK.index(worst.action):
+                    worst = BudgetDecision(action, limit_type, float(limit), current)
+            if worst.action is not EnforcementAction.ALLOW:
+                logger.warning(
+                    f"budget_{worst.limit_type}_{worst.action.value}",
+                    tenant_id=tenant_id,
+                    principal_id=principal_id if (worst.limit_type or "").startswith("person_") else None,
+                    spent_usd=worst.spent_usd,
+                    estimated_usd=estimated_cost,
+                    limit=worst.limit_usd,
+                )
+            return worst
+
         except Exception as e:
-            # Log but don't block on budget check failures
-            logger.error(
-                "budget_check_failed",
-                tenant_id=tenant_id,
-                error=str(e),
-                error_type=type(e).__name__,
-                exc_info=True,
-            )
-            # Default to allow on error (fail-open for budget checks)
-            return EnforcementAction.ALLOW
+            # The call goes through unmetered (fail-open): an alarm, so the open guard is seen.
+            from motet.core.distributed.alarms import BUDGET_CHECK_FAILED_OPEN, raise_alarm
+
+            raise_alarm(BUDGET_CHECK_FAILED_OPEN, tenant_id, error=str(e), error_type=type(e).__name__)
+            return BudgetDecision(EnforcementAction.ALLOW)
     
     def record_usage(
         self,
@@ -242,6 +290,7 @@ class BudgetEnforcer:
         task_id: Optional[str] = None,
         command_id: Optional[str] = None,
         principal_id: Optional[str] = None,
+        cost_usd: Optional[float] = None,
     ) -> float:
         """
         Record usage against tenant budget using canonical LLMUsage.
@@ -257,37 +306,29 @@ class BudgetEnforcer:
             task_id: Optional task ID for correlation
             command_id: Optional command ID for correlation
             principal_id: Optional principal (user) who invoked the model command
+            cost_usd: The call's recorded cost, when the caller priced it (a
+                tenant's own price, say); else the catalog price, 0 when none
             
         Returns:
             Cost in USD that was recorded
         """
         try:
-            # Recomputation for budget attribution; CostTrackingService already
-            # logged cost_calculated for this call.
-            cost_usd = self.cost_calculator.calculate_cost_canonical(
-                provider=provider,
-                model=model,
-                usage=usage,
-                tenant_id=tenant_id,
-                log_event=False,
-            )
-            
-            now = datetime.now(timezone.utc)
-            date_key = now.strftime("%Y-%m-%d")
-            month_key = now.strftime("%Y-%m")
+            if cost_usd is None:
+                # Recomputation for budget attribution; CostTrackingService already
+                # logged cost_calculated for this call.
+                cost_usd = self.cost_calculator.calculate_cost_canonical(
+                    provider=provider,
+                    model=model,
+                    usage=usage,
+                    tenant_id=tenant_id,
+                    log_event=False,
+                )
             
             redis = self._portal_client()
-            # Sanitize principal_id for Redis hash field (no colons)
-            principal_field = (principal_id or "anonymous").replace(":", "_") or "anonymous"
-            
-            daily_key = write_key(redis, tenant_id, f"budget:usage:daily:{tenant_id}:{date_key}")
-            daily_by_principal_key = write_key(
-                redis, tenant_id, f"budget:usage:daily:{tenant_id}:{date_key}:by_principal"
-            )
-            monthly_key = write_key(redis, tenant_id, f"budget:usage:monthly:{tenant_id}:{month_key}")
-            monthly_by_principal_key = write_key(
-                redis, tenant_id, f"budget:usage:monthly:{tenant_id}:{month_key}:by_principal"
-            )
+            principal = principal_field(principal_id)
+            keys = counter_keys(tenant_id, datetime.now(timezone.utc))
+            daily_key, daily_by_principal_key = keys["daily"], keys["daily_by_principal"]
+            monthly_key, monthly_by_principal_key = keys["monthly"], keys["monthly_by_principal"]
 
             # One pipeline, portal-aware so the post-inference rollup never
             # blocks the Taskiq loop.
@@ -297,21 +338,28 @@ class BudgetEnforcer:
             pipe.hincrbyfloat(daily_key, "cost_usd", cost_usd)
             pipe.hincrby(daily_key, "requests", 1)
             pipe.hincrby(daily_key, "tokens", usage.total_tokens or 0)
-            pipe.expire(daily_key, 86400 * 7)  # Keep 7 days
+            pipe.expire(daily_key, DAILY_TTL_SECONDS)
 
             # Per-principal daily usage (cost by principal who called the model)
-            pipe.hincrbyfloat(daily_by_principal_key, principal_field, cost_usd)
-            pipe.expire(daily_by_principal_key, 86400 * 7)
+            pipe.hincrbyfloat(daily_by_principal_key, principal, cost_usd)
+            pipe.expire(daily_by_principal_key, DAILY_TTL_SECONDS)
 
             # Update monthly usage (tenant-level)
             pipe.hincrbyfloat(monthly_key, "cost_usd", cost_usd)
             pipe.hincrby(monthly_key, "requests", 1)
             pipe.hincrby(monthly_key, "tokens", usage.total_tokens or 0)
-            pipe.expire(monthly_key, 86400 * 90)  # Keep 90 days
+            pipe.expire(monthly_key, MONTHLY_TTL_SECONDS)
 
             # Per-principal monthly usage
-            pipe.hincrbyfloat(monthly_by_principal_key, principal_field, cost_usd)
-            pipe.expire(monthly_by_principal_key, 86400 * 90)
+            pipe.hincrbyfloat(monthly_by_principal_key, principal, cost_usd)
+            pipe.expire(monthly_by_principal_key, MONTHLY_TTL_SECONDS)
+
+            # What the person's identity provider's people spend together
+            provider_id = provider_id_of(principal_id)
+            if provider_id:
+                for period, ttl in (("daily", DAILY_TTL_SECONDS), ("monthly", MONTHLY_TTL_SECONDS)):
+                    pipe.hincrbyfloat(keys[f"{period}_by_provider"], provider_id, cost_usd)
+                    pipe.expire(keys[f"{period}_by_provider"], ttl)
 
             pipe.execute()
             
@@ -341,113 +389,57 @@ class BudgetEnforcer:
             )
             return 0.0
     
-    def get_usage_summary(
-        self,
-        tenant_id: str,
-        date_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """
-        Get usage summary for a tenant.
-        
-        Args:
-            tenant_id: Tenant identifier
-            date_key: Optional date key (YYYY-MM-DD), defaults to today
-            
-        Returns:
-            Usage summary dict with daily and monthly stats
-        """
-        try:
-            if not date_key:
-                date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            
-            month_key = date_key[:7]  # YYYY-MM
-            
-            redis = self._portal_client()
+    def get_limits(self, tenant_id: str) -> Dict[str, Any]:
+        """The tenant's budget limits (None when unset) and alert threshold, from the projected config."""
+        config = self._get_budget_config(tenant_id) or {}
+        limits: Dict[str, Any] = {field_name: config.get(field_name) for _, field_name in LIMIT_FIELDS}
+        limits["alert_threshold_pct"] = config.get("alert_threshold_pct", 80.0)
+        return limits
 
-            # Get daily usage
-            daily_key = f"budget:usage:daily:{tenant_id}:{date_key}"
-            daily_data = cast(
-                Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, daily_key))
-            )
-            
-            # Get monthly usage
-            monthly_key = f"budget:usage:monthly:{tenant_id}:{month_key}"
-            monthly_data = cast(
-                Dict[str, str], hgetall_first(redis, tenant_key(tenant_id, monthly_key))
-            )
-            
-            # Get budget config
-            budget_config = self._get_budget_config(tenant_id)
-            
-            return {
-                "tenant_id": tenant_id,
-                "date": date_key,
-                "daily": {
-                    "cost_usd": float(daily_data.get("cost_usd", 0) or 0),
-                    "requests": int(daily_data.get("requests", 0) or 0),
-                    "tokens": int(daily_data.get("tokens", 0) or 0),
-                },
-                "monthly": {
-                    "cost_usd": float(monthly_data.get("cost_usd", 0) or 0),
-                    "requests": int(monthly_data.get("requests", 0) or 0),
-                    "tokens": int(monthly_data.get("tokens", 0) or 0),
-                },
-                "limits": {
-                    "daily_limit_usd": budget_config.get("daily_limit_usd") if budget_config else None,
-                    "monthly_limit_usd": budget_config.get("monthly_limit_usd") if budget_config else None,
-                    "alert_threshold_pct": budget_config.get("alert_threshold_pct", 80.0) if budget_config else 80.0,
-                },
-            }
-            
-        except Exception as e:
-            logger.error(
-                "budget_usage_summary_failed",
-                tenant_id=tenant_id,
-                error=str(e),
-                exc_info=True,
-            )
-            return {
-                "tenant_id": tenant_id,
-                "error": str(e),
-            }
-    
     def set_budget_config(
         self,
         tenant_id: str,
         daily_limit_usd: Optional[float] = None,
         monthly_limit_usd: Optional[float] = None,
         alert_threshold_pct: float = 80.0,
+        person_daily_limit_usd: Optional[float] = None,
+        person_monthly_limit_usd: Optional[float] = None,
     ) -> None:
         """
         Set budget configuration for a tenant.
         
         Args:
             tenant_id: Tenant identifier
-            daily_limit_usd: Daily spending limit in USD (None = unlimited)
-            monthly_limit_usd: Monthly spending limit in USD (None = unlimited)
+            daily_limit_usd: Daily spending limit in USD (None or 0 = unlimited)
+            monthly_limit_usd: Monthly spending limit in USD (None or 0 = unlimited)
             alert_threshold_pct: Percentage of limit to trigger warning (default 80%)
+            person_daily_limit_usd: Each principal's daily limit in USD (None or 0 = none)
+            person_monthly_limit_usd: Each principal's monthly limit in USD (None or 0 = none)
         """
         try:
-            redis = get_sync_redis_client(self.client_id)
-            key = write_key(redis, tenant_id, f"budget:config:{tenant_id}")
-            
+            limits = {
+                "daily_limit_usd": daily_limit_usd,
+                "monthly_limit_usd": monthly_limit_usd,
+                "person_daily_limit_usd": person_daily_limit_usd,
+                "person_monthly_limit_usd": person_monthly_limit_usd,
+            }
             config = {
-                "daily_limit_usd": str(daily_limit_usd) if daily_limit_usd else "",
-                "monthly_limit_usd": str(monthly_limit_usd) if monthly_limit_usd else "",
+                **{field_name: str(value) if value else "" for field_name, value in limits.items()},
                 "alert_threshold_pct": str(alert_threshold_pct),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            
-            redis.hset(key, mapping=config)
-            
+            record = get_budget_record()
+            record.put(tenant_id, config)
+            # Seats read the projection; the platform's reconcile repairs a failed one.
+            project_budget(get_sync_redis_client(self.client_id), record, tenant_id)
+
             logger.info(
                 "budget_config_set",
                 tenant_id=tenant_id,
-                daily_limit_usd=daily_limit_usd,
-                monthly_limit_usd=monthly_limit_usd,
+                **limits,
                 alert_threshold_pct=alert_threshold_pct,
             )
-            
+
         except Exception as e:
             logger.error(
                 "budget_config_set_failed",
@@ -456,66 +448,66 @@ class BudgetEnforcer:
                 exc_info=True,
             )
             raise
-    
-    def _get_budget_config(self, tenant_id: str) -> Optional[Dict[str, Any]]:
-        """Get budget configuration for a tenant."""
+
+    def _get_budget_config(self, tenant_id: str, limit_fields: tuple = LIMIT_FIELDS) -> Optional[Dict[str, Any]]:
+        """The tenant's projected limits: each of ``limit_fields`` that is set, and the alert threshold."""
         try:
-            key = f"budget:config:{tenant_id}"
-            data = cast(
-                Dict[str, str],
-                hgetall_first(self._portal_client(), tenant_key(tenant_id, key)),
-            )
+            data = cast(Dict[str, str], hgetall_or_empty(self._portal_client(), config_key(tenant_id)))
             
             if not data:
                 return None
             
             # Parse config values
-            config: Dict[str, Any] = {}
-            if data.get("daily_limit_usd"):
-                config["daily_limit_usd"] = float(data["daily_limit_usd"])
-            if data.get("monthly_limit_usd"):
-                config["monthly_limit_usd"] = float(data["monthly_limit_usd"])
+            config: Dict[str, Any] = {
+                field_name: float(data[field_name]) for _, field_name in limit_fields if data.get(field_name)
+            }
             config["alert_threshold_pct"] = float(data.get("alert_threshold_pct", 80.0))
             
             return config
             
         except Exception as e:
-            logger.error(
-                "budget_config_get_failed",
-                tenant_id=tenant_id,
-                error=str(e),
-            )
-            return None
+            # A store failure is not "no budget": the caller decides (check_budget raises its fail-open alarm).
+            logger.error("budget_config_get_failed", tenant_id=tenant_id, error=str(e), error_type=type(e).__name__)
+            raise
     
-    def _get_current_usage(self, tenant_id: str) -> Dict[str, float]:
-        """Get current usage for a tenant."""
-        try:
-            now = datetime.now(timezone.utc)
-            date_key = now.strftime("%Y-%m-%d")
-            month_key = now.strftime("%Y-%m")
-            
-            redis = self._portal_client()
+    def current_usage(self, tenant_id: str, principal_id: Optional[str] = None) -> Dict[str, float]:
+        """Today's and this month's spend from the enforcement counters (not the record).
 
-            # Get daily and monthly usage
-            daily_key = f"budget:usage:daily:{tenant_id}:{date_key}"
-            monthly_key = f"budget:usage:monthly:{tenant_id}:{month_key}"
-            daily_data = hgetall_first(redis, tenant_key(tenant_id, daily_key))
-            monthly_data = hgetall_first(redis, tenant_key(tenant_id, monthly_key))
-            daily_cost = daily_data.get("cost_usd") if daily_data else None
-            monthly_cost = monthly_data.get("cost_usd") if monthly_data else None
-            
-            return {
-                "daily_cost_usd": float(daily_cost or 0),
-                "monthly_cost_usd": float(monthly_cost or 0),
+        With ``principal_id``, also that principal's (``person_daily_cost_usd``,
+        ``person_monthly_cost_usd``) and, when an identity provider signed
+        them in, that provider's (``provider_daily_cost_usd``,
+        ``provider_monthly_cost_usd``).
+        """
+        try:
+            redis = self._portal_client()
+            keys = counter_keys(tenant_id, datetime.now(timezone.utc))
+            daily_data = hgetall_or_empty(redis, keys["daily"])
+            monthly_data = hgetall_or_empty(redis, keys["monthly"])
+            usage = {
+                "daily_cost_usd": float((daily_data or {}).get("cost_usd") or 0),
+                "monthly_cost_usd": float((monthly_data or {}).get("cost_usd") or 0),
             }
+            if principal_id:
+                field_name = principal_field(principal_id)
+                pipe = redis.pipeline(transaction=False)
+                pipe.hget(keys["daily_by_principal"], field_name)
+                pipe.hget(keys["monthly_by_principal"], field_name)
+                daily_own, monthly_own = pipe.execute()
+                usage["person_daily_cost_usd"] = float(redis_text(daily_own) if daily_own is not None else 0)
+                usage["person_monthly_cost_usd"] = float(redis_text(monthly_own) if monthly_own is not None else 0)
+                provider_id = provider_id_of(principal_id)
+                if provider_id:
+                    pipe = redis.pipeline(transaction=False)
+                    for period in PROVIDER_PERIODS:
+                        pipe.hget(keys[f"{period}_by_provider"], provider_id)
+                    for period, held in zip(PROVIDER_PERIODS, pipe.execute()):
+                        usage[f"provider_{period}_cost_usd"] = float(redis_text(held) if held is not None else 0)
+            return usage
             
         except Exception as e:
-            logger.error(
-                "budget_current_usage_failed",
-                tenant_id=tenant_id,
-                error=str(e),
-            )
-            return {"daily_cost_usd": 0.0, "monthly_cost_usd": 0.0}
+            # A store failure is not zero spend: the caller decides (check_budget raises its fail-open alarm).
+            logger.error("budget_current_usage_failed", tenant_id=tenant_id, error=str(e), error_type=type(e).__name__)
+            raise
 
 
 # =============================================================================
@@ -544,3 +536,16 @@ __all__ = [
     "BudgetEnforcer",
     "get_budget_enforcer",
 ]
+
+
+# --- snapshot hygiene (ADR-0154 obligation 4) ---
+from motet.core.distributed.snapshot_state import register_snapshot_unsafe  # noqa: E402
+
+
+def _drop_for_snapshot() -> bool:
+    global _budget_enforcer_instance
+    enforcer, _budget_enforcer_instance = _budget_enforcer_instance, None
+    return enforcer is not None
+
+
+register_snapshot_unsafe("budget_enforcer", _drop_for_snapshot)

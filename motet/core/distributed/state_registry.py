@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-12
 
 Description:
     State Registry for the Motet distributed framework.
@@ -15,7 +15,9 @@ Dependencies:
     - Base interfaces and implementations
 
 Usage:
-    from motet.core.distributed.state_registry import StateRegistry
+    from motet.core.distributed.state_registry import get_state_registry
+
+    registry = get_state_registry()   # EphemeralStateRegistry, or None before init
 
 Notes:
     - Provides core functionality
@@ -26,11 +28,9 @@ Notes:
 from __future__ import annotations
 
 import json
-import time
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Set, Awaitable
-from uuid import uuid4
+from typing import Any, Callable, Dict, List, Optional, Awaitable
 from pydantic import BaseModel, Field
 
 from .redis_manager import get_sync_redis_client
@@ -92,14 +92,6 @@ class WorkerState(BaseModel):
         """Get age of this state in seconds."""
         return (datetime.utcnow() - self.created_at).total_seconds()
     
-    @property
-    def time_until_expiry_seconds(self) -> Optional[float]:
-        """Get time until expiry in seconds."""
-        if not self.expires_at:
-            return None
-        delta = self.expires_at - datetime.utcnow()
-        return max(0, delta.total_seconds())
-    
     def touch(self):
         """Update last used timestamp."""
         self.last_used_at = datetime.utcnow()
@@ -129,10 +121,6 @@ class WarmStateTypeRegistry:
     def get_state_type(self, name: str) -> Optional[StateTypeDefinition]:
         """Get state type definition by name."""
         return self.state_types.get(name)
-    
-    def list_state_types(self) -> List[StateTypeDefinition]:
-        """List all registered state types."""
-        return list(self.state_types.values())
     
     def _register_builtin_types(self):
         """Register built-in state types."""
@@ -301,69 +289,6 @@ class EphemeralStateRegistry:
             worker_states = worker_states[:limit]
         
         return worker_states
-    
-    def get_worker_states(self, worker_id: str) -> List[WorkerState]:
-        """Get all states for a specific worker."""
-        states = []
-        
-        for state_type in self.state_type_registry.state_types.keys():
-            worker_state = self.get_worker_state(worker_id, state_type)
-            if worker_state:
-                states.append(worker_state)
-        
-        return states
-    
-    def cleanup_expired_states(self) -> int:
-        """Clean up expired worker states. Returns number of states cleaned up."""
-        cleaned_count = 0
-        
-        # Check all state types
-        for state_type in self.state_type_registry.state_types.keys():
-            index_key = self._make_index_key(state_type)
-            worker_refs = self.redis.smembers(index_key)
-            
-            for worker_ref in worker_refs:
-                try:
-                    worker_id, worker_pid = worker_ref.decode().split(":", 1)
-                    worker_state = self.get_worker_state(worker_id, state_type)
-                    
-                    if not worker_state or worker_state.is_expired:
-                        self.remove_worker_state(worker_id, state_type)
-                        cleaned_count += 1
-                        
-                except (ValueError, AttributeError):
-                    # Invalid worker reference, remove from index
-                    self.redis.srem(index_key, worker_ref)
-                    cleaned_count += 1
-        
-        return cleaned_count
-    
-    def get_registry_stats(self) -> Dict[str, Any]:
-        """Get statistics about the state registry."""
-        stats = {
-            "total_workers": 0,
-            "total_states": 0,
-            "state_types": {},
-            "registry_health": "healthy"
-        }
-        
-        worker_ids = set()
-        
-        for state_type in self.state_type_registry.state_types.keys():
-            workers_with_state = self.find_workers_with_state(state_type)
-            
-            stats["state_types"][state_type] = {
-                "active_workers": len(workers_with_state),
-                "total_usage": sum(ws.usage_count for ws in workers_with_state),
-                "avg_age_seconds": sum(ws.age_seconds for ws in workers_with_state) / len(workers_with_state) if workers_with_state else 0
-            }
-            
-            stats["total_states"] += len(workers_with_state)
-            worker_ids.update(ws.worker_id for ws in workers_with_state)
-        
-        stats["total_workers"] = len(worker_ids)
-        
-        return stats
 
 
 # Global state registry instance (will be initialized with Redis client)

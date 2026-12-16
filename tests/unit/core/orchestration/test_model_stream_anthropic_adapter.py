@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for verifying that `model_stream` uses the Anthropic adapter path
@@ -62,7 +62,7 @@ class _FakeMotet:
     command_id: str = "cmd-test"
     tenant_id: str = "tenant-test"
     principal_id: str = "principal-test"
-    motet_id: str = "default"
+    project_id: str = "default"
 
     def stream_token(self, _token: str, stream_key: Optional[str] = None) -> None:
         return None
@@ -117,6 +117,9 @@ def test_model_stream_uses_anthropic_adapter_without_network_calls() -> None:
     ), patch(
         "motet.core.commands.builtin.model._select_adapter_and_effective_model_settings",
         return_value=(selection, effective_model_settings, None, None),
+    ), patch(
+        "motet.core.commands.builtin.model._resolve_provider_key",
+        return_value=None,
     ), patch(
         "motet.core.models.adapters.adapter_registry.build",
         return_value=_FakeAnthropicAdapter(),

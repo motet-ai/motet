@@ -4,8 +4,10 @@ Unit tests for plan-mode bundle plan_store helpers (#173B).
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -15,7 +17,7 @@ PLAN_STORE_PATH = (
     / "motet-sdk"
     / "examples"
     / "bundles"
-    / "plan-mode"
+    / "plan-mode-tools"
     / "tools"
     / "_plan_store.py"
 )
@@ -305,3 +307,75 @@ def test_save_plan_with_artifact_survives_missing_store(store):
     assert saved.latest_artifact_id == ""
     assert store.load_plan(ctx) is not None
     assert key.endswith("conv-snap-4")
+
+
+def _load_plan_tools():
+    """Load the plan-mode tools as a package, so their ``from ._plan_store`` imports resolve."""
+    name = "plan_mode_tools_under_test"
+    tools_dir = PLAN_STORE_PATH.parent
+    spec = importlib.util.spec_from_file_location(
+        name, tools_dir / "__init__.py", submodule_search_locations=[str(tools_dir)]
+    )
+    assert spec and spec.loader
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules[name] = pkg
+    spec.loader.exec_module(pkg)
+    return importlib.import_module(f"{name}.update_todo"), importlib.import_module(f"{name}._plan_store")
+
+
+def test_parallel_update_todo_calls_keep_every_change():
+    """dev-ovh 2026-12-14: a model marked three todos done in one step and two
+    reported the plan's earlier state. Each call loaded, changed and saved the
+    whole plan, so the last save dropped the others' changes. plan_lock now
+    runs them one after another."""
+    import threading
+
+    from motet_sdk.command import bound_context
+    from motet_sdk.testing import MemoryState
+
+    update_todo_mod, plan_store = _load_plan_tools()
+
+    class SlowState(MemoryState):
+        """MemoryState whose plan reads are slow, so unlocked calls interleave; claims are atomic."""
+
+        def __init__(self) -> None:
+            super().__init__(lambda: {"conversation_id": "conv-race"})
+            self._guard = threading.Lock()
+
+        def get(self, key, scope="project"):
+            value = super().get(key, scope)
+            if key == "plan":
+                time.sleep(0.05)
+            return value
+
+        def set(self, key, value, ttl_seconds=None, scope="project", if_absent=False):
+            with self._guard:
+                return super().set(key, value, ttl_seconds=ttl_seconds, scope=scope, if_absent=if_absent)
+
+    class Ctx:
+        conversation_id = "conv-race"
+        state = SlowState()
+
+    ctx = Ctx()
+    plan = plan_store.PlanDocument(
+        todos=[plan_store.PlanTodo(id=f"t{i}", title=f"step {i}") for i in (1, 2, 3)],
+        approval_status="approved",
+    )
+    plan_store.save_plan(ctx, plan)
+
+    results = {}
+
+    def mark_done(todo_id: str) -> None:
+        with bound_context(ctx):
+            results[todo_id] = update_todo_mod.update_todo({"todo_id": todo_id, "status": "completed"})
+
+    threads = [threading.Thread(target=mark_done, args=(f"t{i}",)) for i in (1, 2, 3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert all(r["status"] == "updated" for r in results.values()), results
+    stored = plan_store.load_plan(ctx)
+    assert {t.id: t.status for t in stored.todos} == {"t1": "completed", "t2": "completed", "t3": "completed"}
+    assert ctx.state.get("plan:lock", scope="conversation") is None

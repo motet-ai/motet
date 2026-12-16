@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-29
+Last Modified: 2026-11-02
 
 Description:
     One model call with an empty tool list. Used when the turn gate marks a
@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Optional
 
 from motet.core.commands.builtin.model import model_stream
 from motet.core.commands.command_data_classes import ModelStreamData
+from motet.core.conversations.transcript_storage import display_thinking_fields
 from motet.core.reasoning.react.agent_data import (
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_PROVIDER,
@@ -125,7 +126,7 @@ def answer_without_tools(
     }
     if "cost_usd" in usage_fields:
         payload["cost_usd"] = usage_fields["cost_usd"]
-    thinking = result.get("reasoning_content")
-    if isinstance(thinking, str) and thinking.strip():
-        payload["thinking_text"] = thinking.strip()
+    payload.update(display_thinking_fields(result.get("reasoning_content"), result.get("thinking_ms")))
+    if isinstance(result.get("model_call"), dict):
+        payload["model_calls"] = [result["model_call"]]
     return payload

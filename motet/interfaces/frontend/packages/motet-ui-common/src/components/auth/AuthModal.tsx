@@ -2,10 +2,10 @@
  * Motet - Motet UI Common - Auth Modal
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Modal dialog for viewing and editing authentication credentials.
@@ -19,6 +19,7 @@
 import React, { useMemo, useState } from "react";
 import { Alert, Button, Form, Input, Modal, Select, Space, Typography } from "antd";
 import type { AuthState } from "../../types";
+import { clearSsoTokens, readSsoTokens } from "../../hooks/ssoTokenStorage";
 
 /**
  * Props for the AuthModal component.
@@ -32,15 +33,25 @@ export interface AuthModalProps {
   auth: AuthState;
   /** Callback to update authentication state */
   setAuth: React.Dispatch<React.SetStateAction<AuthState>>;
+  /** Per-app SSO token prefix (Chat Explorer / Manage). */
+  tokenStoragePrefix: string;
 }
 
 /**
  * Modal dialog for manual authentication credential entry.
  */
-export function AuthModal({ open, onCancel, auth, setAuth }: AuthModalProps) {
+export function AuthModal({ open, onCancel, auth, setAuth, tokenStoragePrefix }: AuthModalProps) {
   const [showJwtDebug, setShowJwtDebug] = useState<boolean>(false);
 
-  const idToken = useMemo(() => localStorage.getItem("motet_id_token") || "", [auth.jwt]);
+  const idToken = useMemo(
+    () => readSsoTokens(tokenStoragePrefix).id,
+    [auth.jwt, tokenStoragePrefix],
+  );
+
+  const clearJwt = () => {
+    setAuth((a) => ({ ...a, jwt: "" }));
+    clearSsoTokens(tokenStoragePrefix);
+  };
 
   const decodeJwt = (token: string) => {
     if (!token) {
@@ -77,12 +88,7 @@ export function AuthModal({ open, onCancel, auth, setAuth }: AuthModalProps) {
           description="You are logged in via Keycloak. The JWT token is stored securely."
           showIcon
           closable
-          onClose={() => {
-            setAuth((a) => ({ ...a, jwt: "" }));
-            localStorage.removeItem("motet_jwt_token");
-            localStorage.removeItem("motet_access_token");
-            localStorage.removeItem("motet_id_token");
-          }}
+          onClose={clearJwt}
           style={{ marginBottom: 16 }}
         />
       )}
@@ -150,12 +156,7 @@ export function AuthModal({ open, onCancel, auth, setAuth }: AuthModalProps) {
                   <Button
                     type="link"
                     size="small"
-                    onClick={() => {
-                      setAuth((a) => ({ ...a, jwt: "" }));
-                      localStorage.removeItem("motet_jwt_token");
-                      localStorage.removeItem("motet_access_token");
-                      localStorage.removeItem("motet_id_token");
-                    }}
+                    onClick={clearJwt}
                   >
                     Clear
                   </Button>

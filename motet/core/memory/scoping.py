@@ -5,18 +5,18 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
-    Memory scoping strategy pattern for Phase 2 implementation.
+    Memory scoping strategies, one per MemoryScopeType.
     Provides intelligent memory scoping based on access patterns and retention policies.
 
     Scoping strategies determine:
     - Which scope type to assign to a memory (GLOBAL, PRINCIPAL, CONVERSATION, etc.)
     - How to generate scope IDs for memory isolation
-    - Retention policies (TTL, cleanup rules, promotion criteria)
+    - Retention policies (TTL and cleanup rules)
 
-    Motet/tenant/principal isolation is handled automatically via MemoryItem fields,
+    Project/tenant/principal isolation is handled automatically via MemoryItem fields,
     not by scope types. Scope types define access patterns and retention, not boundaries.
 
 Dependencies:
@@ -48,18 +48,18 @@ Notes:
     - All strategies are stateless and thread-safe
     - Strategies use MotetContext for scope determination
     - Retention policies are advisory; enforcement happens in MemoryManager
-    - Scope types are orthogonal to motet/tenant isolation
+    - Scope types are orthogonal to project/tenant isolation
     - See Phase 2 for detailed scoping architecture
 """
 
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 from ..types import MemoryScopeType
 
 
 class MemoryScopingStrategy(ABC):
     """
-    Abstract base class for memory scoping strategies (ADR-0027 Phase 2).
+    Abstract base class for memory scoping strategies.
     
     Scoping strategies determine how memories are scoped based on their context,
     content, and intended use. Each strategy defines:
@@ -116,16 +116,16 @@ class MemoryScopingStrategy(ABC):
             Dict containing:
             - ttl_seconds: Optional[int] - Time-to-live in seconds (None = permanent)
             - cleanup_trigger: Optional[str] - When to clean up ("conversation_end", "task_complete", etc.)
-            - auto_promote: bool - Whether to auto-promote to higher scope
+            - auto_promote: bool - Always False; no scope promotes automatically
             - replication_factor: Optional[int] - How many workers should replicate
-            - requires_validation: bool - Whether validation is needed for promotion
+            - requires_validation: bool - Always False; no scope validates writes
         """
         pass
 
 
 class GlobalScopedStrategy(MemoryScopingStrategy):
     """
-    Strategy for tenant-wide shared knowledge (within current motet).
+    Strategy for tenant-wide shared knowledge (within the current project).
     
     Use for:
     - Company policies and procedures
@@ -134,7 +134,7 @@ class GlobalScopedStrategy(MemoryScopingStrategy):
     - Common reference data
     
     Retention: Permanent unless explicitly deleted
-    Access: All users/conversations in tenant+motet
+    Access: All users/conversations in tenant+project
     """
     
     def determine_scope(
@@ -191,7 +191,7 @@ class ConversationScopedStrategy(MemoryScopingStrategy):
         return {
             "ttl_seconds": 86400,  # 24 hours
             "cleanup_trigger": "conversation_end",
-            "auto_promote": True,  # Can be promoted to PRINCIPAL if important
+            "auto_promote": False,
             "replication_factor": 1,  # Single worker (use affinity routing)
             "requires_validation": False
         }
@@ -275,16 +275,14 @@ class PrincipalScopedStrategy(MemoryScopingStrategy):
 
 class CollectiveScopedStrategy(MemoryScopingStrategy):
     """
-    Strategy for cross-worker validated insights.
+    Strategy for durable learnings shared across the tenant.
     
     Use for:
-    - Best practices discovered through consensus
-    - Common patterns validated by multiple workers
-    - Shared learnings promoted from individual memories
+    - Best practices the system should reuse across conversations
     - System-wide optimizations
     
-    Retention: Permanent unless consensus changes (no TTL)
-    Access: All workers, requires validation
+    Retention: Permanent (no TTL)
+    Access: The whole tenant; written directly, never validated or promoted into
     """
     
     def determine_scope(
@@ -301,13 +299,11 @@ class CollectiveScopedStrategy(MemoryScopingStrategy):
     
     def get_retention_policy(self) -> Dict[str, Any]:
         return {
-            "ttl_seconds": None,  # Permanent unless consensus changes
+            "ttl_seconds": None,  # Permanent
             "cleanup_trigger": None,
-            "auto_promote": False,  # Already at highest level
+            "auto_promote": False,
             "replication_factor": 3,  # Replicate across multiple workers
-            "requires_validation": True,  # Requires cross-worker consensus
-            "min_validation_count": 3,  # At least 3 workers must agree
-            "consensus_threshold": 0.67  # 67% agreement required
+            "requires_validation": False
         }
 
 
@@ -321,8 +317,8 @@ class BackgroundThinkingScopedStrategy(MemoryScopingStrategy):
     - Autonomous analysis results
     - Scheduled consolidation outputs
     
-    Retention: 7 days, can be promoted to COLLECTIVE if validated
-    Access: Available for review and promotion
+    Retention: 7 days
+    Access: Available for review
     """
     
     def determine_scope(
@@ -346,10 +342,9 @@ class BackgroundThinkingScopedStrategy(MemoryScopingStrategy):
         return {
             "ttl_seconds": 604800,  # 7 days
             "cleanup_trigger": None,
-            "auto_promote": True,  # Can be promoted to COLLECTIVE
+            "auto_promote": False,
             "replication_factor": 2,
-            "requires_validation": True,  # Validate before promotion
-            "min_validation_count": 2  # 2 workers should validate
+            "requires_validation": False
         }
 
 

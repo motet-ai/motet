@@ -5,13 +5,13 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-25
+ * Last Modified: 2026-12-10
  *
  * Description:
- *     Renders developer onboarding markdown from the API with a grouped
- *     left-rail nav (search, then Start, Concepts, Build, Runtime, State,
- *     Operate, Surfaces, Guides) and a main content area. Search hits open
- *     in a collapsible right pane so titles and snippets are readable.
+ *     Renders the documentation's Markdown from the API with a left-rail
+ *     nav (search, then the sections the API lists) and a main content
+ *     area. Search hits open in a collapsible right pane so titles and
+ *     snippets are readable; a hit opens its page at the matching heading.
  *     A new query (or Enter) reopens a collapsed results pane. Supports
  *     Mermaid diagrams.
  *
@@ -20,6 +20,8 @@
  *     - @tanstack/react-query for doc list/content fetching
  *     - MarkdownWithMermaid for markdown + Mermaid rendering
  *     - ThemeContext for dark-mode-aware Mermaid/docs rendering
+ *     - ../api/docsRules for heading ids, link targets, screenshots and
+ *       repository links
  *
  * Usage:
  *     <Route path="/developer-docs/:docId" element={<DeveloperDocsPage />} />
@@ -30,7 +32,7 @@
  *     invisible/near-invisible color against the transparent sider.
  *     Start is open by default; navigating to a page opens its section
  *     without closing sections the reader already expanded.
- *     Documentation home is ``00-landing-page``. The rail search box sits
+ *     Documentation home is ``home``. The rail search box sits
  *     above the "Documentation" heading (product version beside the label),
  *     which navigates home. ``README``
  *     aliases to home so in-doc "Documentation Home" links do not fall
@@ -38,15 +40,31 @@
  *     Navigation keeps the previous page visible (placeholderData), prefetches
  *     on hover, and intercepts in-doc ``.md`` links so the URL does not hop
  *     through a spinner state.
+ *     Every heading gets the id the docs site gives it, so an address or a
+ *     link with ``#section`` opens at that heading (again once the page's
+ *     diagrams have drawn, unless the reader has moved); a page opened
+ *     without one starts at the top. Screenshots load from the API, a link
+ *     to a file or folder of the repository opens it in the public
+ *     repository at this release's tag, and a link to another site opens
+ *     in a new tab.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { Layout, Spin, Alert, Typography, theme, Collapse, ConfigProvider, Input, Button, Tooltip } from "antd";
 import { MenuFoldOutlined, MenuUnfoldOutlined } from "@ant-design/icons";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MarkdownWithMermaid } from "../components/MarkdownWithMermaid";
 import { useTheme } from "../context/ThemeContext";
+import {
+  DOCS_HOME_ID,
+  docLinkTarget,
+  headingIds,
+  headingSlug,
+  leavesManage,
+  normalizeDocId,
+  withDocAssets,
+} from "../api/docsRules";
 
 const { Sider, Content } = Layout;
 const { Title } = Typography;
@@ -110,42 +128,42 @@ async function fetchDocSearch(query: string): Promise<SearchResult> {
   return r.json();
 }
 
-const DOCS_HOME_ID = "00-landing-page";
 const DOC_STALE_MS = 5 * 60 * 1000;
-const DOC_ID_PATTERN = /^\d{2}[a-z]?-[a-z0-9-]+$/;
+// A heading opened by its #section sits this far below the top of the window.
+const HEADING_SCROLL_MARGIN = 16;
+// Diagrams draw after the text and push a section down: it is brought back at these delays.
+const SECTION_SETTLE_MS = [50, 300, 1200];
 
-/** Normalize doc id from URL: strip trailing .md so links like "09-mcp-integration.md" work. */
-function normalizeDocId(docId: string | undefined): string | undefined {
-  if (!docId) return undefined;
-  const stripped = docId.endsWith(".md") ? docId.slice(0, -3) : docId;
-  if (stripped.toLowerCase() === "readme") return DOCS_HOME_ID;
-  return stripped;
+/** The #section of an address as a heading id ("" when there is none). */
+function sectionFromHash(hash: string): string {
+  const raw = hash.replace(/^#/, "");
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
-function docIdFromHref(href: string | null, currentUrl: string): string | undefined {
-  if (!href || href.startsWith("#") || href.startsWith("mailto:")) return undefined;
-  let pathname: string;
-  try {
-    pathname = new URL(href, currentUrl).pathname;
-  } catch {
-    return undefined;
+/** Scroll the page back to its top, whichever element does the scrolling. */
+function scrollToTop(from: HTMLElement | null): void {
+  for (let node = from; node; node = node.parentElement) {
+    if (node.scrollTop > 0) node.scrollTop = 0;
   }
-  const last = pathname.split("/").pop();
-  const id = normalizeDocId(last);
-  if (!id) return undefined;
-  if (id === DOCS_HOME_ID || DOC_ID_PATTERN.test(id)) return id;
-  return undefined;
+  window.scrollTo({ top: 0 });
 }
 
 export function DeveloperDocsPage() {
   const { docId: paramDocId } = useParams<{ docId?: string }>();
   const normalizedParamId = normalizeDocId(paramDocId);
   const navigate = useNavigate();
+  const location = useLocation();
+  const sectionId = sectionFromHash(location.hash);
   const queryClient = useQueryClient();
   const darkMode = useTheme();
   const { token } = theme.useToken();
   const initialRedirectDone = useRef(false);
   const contentPaneRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const [openSections, setOpenSections] = useState<string[]>(["start"]);
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -219,9 +237,9 @@ export function DeveloperDocsPage() {
   // Redirect to canonical URL without .md when user lands with .md (e.g. from in-doc links)
   useEffect(() => {
     if (paramDocId?.endsWith(".md") && normalizedParamId && list.some((d) => d.id === normalizedParamId)) {
-      navigate(`/developer-docs/${normalizedParamId}`, { replace: true });
+      navigate(`/developer-docs/${normalizedParamId}${location.hash}`, { replace: true });
     }
-  }, [paramDocId, normalizedParamId, list, navigate]);
+  }, [paramDocId, normalizedParamId, list, navigate, location.hash]);
 
   // Single redirect to first doc when URL has no doc or invalid doc (ref prevents navigation loop)
   useEffect(() => {
@@ -253,20 +271,75 @@ export function DeveloperDocsPage() {
     }
   }, [openSections, sections, prefetchDoc]);
 
+  // Screenshots and repository links point where this reader can follow them.
+  const shown = useMemo(
+    () => (content ? withDocAssets(content, listData?.version) : content),
+    [content, listData?.version],
+  );
+
+  // Headings get the docs site's ids, and links to other sites open in a new tab. The Markdown
+  // and its diagrams draw after this component does, so an observer keeps both in place.
+  const hasBody = Boolean(shown);
   useEffect(() => {
-    if (isPlaceholderData || !content) return;
-    contentPaneRef.current?.scrollTo({ top: 0 });
-  }, [currentId, isPlaceholderData, content]);
+    const body = bodyRef.current;
+    if (!body) return;
+    const decorate = () => {
+      const headings = Array.from(body.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"));
+      const ids = headingIds(headings.map((heading) => heading.textContent ?? ""));
+      headings.forEach((heading, index) => {
+        if (heading.id !== ids[index]) heading.id = ids[index];
+        heading.style.scrollMarginTop = `${HEADING_SCROLL_MARGIN}px`;
+      });
+      body.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((anchor) => {
+        if (anchor.target === "_blank" || !leavesManage(anchor.getAttribute("href"), window.location.href)) return;
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+      });
+    };
+    decorate();
+    const observer = new MutationObserver(decorate);
+    observer.observe(body, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
+  }, [hasBody]);
+
+  // A page opens at its #section when the address names one, else at its top. The section is
+  // looked for again as the page settles (its text, then its diagrams), until the reader moves.
+  useEffect(() => {
+    if (isPlaceholderData || !shown) return;
+    let moved = false;
+    const goToSection = (): boolean => {
+      if (moved || !sectionId) return false;
+      const section = document.getElementById(sectionId);
+      if (!section || !bodyRef.current?.contains(section)) return false;
+      section.scrollIntoView({ block: "start" });
+      return true;
+    };
+    if (!goToSection()) scrollToTop(contentPaneRef.current);
+    if (!sectionId) return;
+    const stop = () => {
+      moved = true;
+    };
+    const timers = SECTION_SETTLE_MS.map((delay) => window.setTimeout(goToSection, delay));
+    const gestures = ["wheel", "touchstart", "keydown", "mousedown"] as const;
+    gestures.forEach((name) => window.addEventListener(name, stop, { passive: true }));
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      gestures.forEach((name) => window.removeEventListener(name, stop));
+    };
+  }, [currentId, isPlaceholderData, shown, sectionId]);
 
   const onContentClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const anchor = (event.target as HTMLElement).closest("a");
     if (!anchor || anchor.target === "_blank" || anchor.hasAttribute("download")) return;
-    const id = docIdFromHref(anchor.getAttribute("href") || anchor.href, window.location.href);
-    if (!id || !list.some((item) => item.id === id)) return;
+    const target = docLinkTarget(anchor.getAttribute("href") || anchor.href, window.location.href);
+    if (!target || !list.some((item) => item.id === target.id)) return;
     event.preventDefault();
-    prefetchDoc(id);
-    navigate(`/developer-docs/${id}`);
+    prefetchDoc(target.id);
+    navigate(`/developer-docs/${target.id}${target.hash}`);
   };
+  const openHit = (hit: SearchHit) =>
+    navigate(`/developer-docs/${hit.id}${hit.heading ? `#${headingSlug(hit.heading)}` : ""}`);
 
   if (listError) {
     return (
@@ -448,8 +521,8 @@ export function DeveloperDocsPage() {
             <Spin />
           </div>
         ) : content ? (
-          <div style={{ maxWidth: 800 }}>
-            <MarkdownWithMermaid content={content} darkMode={darkMode} />
+          <div ref={bodyRef} style={{ maxWidth: 800 }}>
+            <MarkdownWithMermaid content={shown ?? content} darkMode={darkMode} />
           </div>
         ) : (
           <Typography.Text type="secondary">Select a document from the sidebar.</Typography.Text>
@@ -541,11 +614,11 @@ export function DeveloperDocsPage() {
                       }}
                       onMouseEnter={() => prefetchDoc(hit.id)}
                       onFocus={() => prefetchDoc(hit.id)}
-                      onClick={() => navigate(`/developer-docs/${hit.id}`)}
+                      onClick={() => openHit(hit)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
-                          navigate(`/developer-docs/${hit.id}`);
+                          openHit(hit);
                         }
                       }}
                     >

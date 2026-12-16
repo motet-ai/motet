@@ -9,15 +9,13 @@ def test_get_principal_context_requires_principal():
         get_principal_context(None)
 
 
-def test_get_principal_context_defaults_missing_tenant_on_principal():
-    principal = Principal(id="u1", tenant_id=None, motet_id="m1", roles=[], claims={})
-    motet_id, tenant_id, principal_id = get_principal_context(principal)
-    assert motet_id == "m1"
-    assert tenant_id == "default"
-    assert principal_id == "u1"
+def test_get_principal_context_requires_tenant_on_principal():
+    principal = Principal(id="u1", tenant_id=None, project_id="m1", roles=[], claims={})
+    with pytest.raises(ValueError, match="tenant_id is required"):
+        get_principal_context(principal)
 
 
 def test_get_principal_context_rejects_empty_principal_id():
-    principal = Principal(id="", tenant_id="t1", motet_id="m1", roles=[], claims={})
+    principal = Principal(id="", tenant_id="t1", project_id="m1", roles=[], claims={})
     with pytest.raises(ValueError, match="principal.id is required"):
         get_principal_context(principal)

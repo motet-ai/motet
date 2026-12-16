@@ -1,0 +1,8 @@
+format_version: "1"
+type: app
+namespace: "prompt-probe"
+name: "prompt-probe"
+version: "0.1.0"
+description: "The long-conversation evaluation's agent: its instructions hold check words no model can guess, so a turn that answers one was sent the agent's own instructions."
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

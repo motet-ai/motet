@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-11-04
 
 Description:
     Distributed commands for artifact derivation.
@@ -19,7 +19,10 @@ Description:
 Dependencies:
     - motet.core.commands.decorator / motet: @motet.command and MotetContext access
     - motet.core.commands.command_data_classes: DeriveUploadTextData, DeriveUploadImageData
-    - motet.core.uploads.derivation_service: derivation logic (extract + store derived artifacts)
+    - motet.core.media.derivation_service: derivation logic (extract + store derived artifacts)
+    - motet.core.utils.async_helpers.run_blocking_io: the PDF text-layer pass, page renders and PNG encodes on a
+      thread, off the worker loop
+    - motet.core.workers.concurrency_primitives.WorkerLock: one PDFium call at a time per process
     - structlog: Structured logging
 
 Usage:
@@ -36,7 +39,7 @@ Usage:
         conversation_id="",
         tenant_id="tenant_123",
         principal_id="principal_123",
-        motet_id="default",
+        project_id="default",
         data=data,
     )
     result = asyncio.to_thread(global_invoker.execute_command, cmd)
@@ -48,22 +51,29 @@ Usage:
         conversation_id="",
         tenant_id="tenant_123",
         principal_id="principal_123",
-        motet_id="default",
+        project_id="default",
         data=image_data,
     )
     result = asyncio.to_thread(global_invoker.execute_command, image_cmd)
 
 Notes:
     - Derivation runs as a distributed command for reuse and consistent routing/observability.
+    - The PDF text-layer pass is pure-Python CPU work (pdfminer layout). It runs on a thread through
+      ``run_blocking_io`` so other commands on the worker loop keep running while a long PDF is read.
+    - ``derive_pdf_page_images`` opens, renders and closes the document on that thread under ``_PDFIUM_LOCK``
+      (PDFium is not thread-safe, so two commands on one seat never call it at once) and encodes each PNG there.
+      Artifact store calls stay on the command's own thread.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import structlog
 
 from motet import motet
 from motet.core.commands.decorator import get_motet_context
-from motet.core.commands.capabilities import WorkerCapability
+from motet.core.utils.async_helpers import run_blocking_io
+from motet.core.workers.concurrency_primitives import WorkerLock
+from motet.core.utils.env import env_int
 from motet.core.commands.command_data_classes import (
     DeriveUploadTextData,
     DeriveUploadImageData,
@@ -91,16 +101,14 @@ def _dispatch_artifact_rag_index(
     source_artifact_id: str,
     derived_artifact_id: str | None,
 ) -> None:
-    """Dispatch artifact preparation/indexing after successful derived text creation."""
+    """Dispatch artifact preparation/indexing after successful derived text creation.
 
-    from motet.core.commands.builtin.rag import rag_index_should_use_source_payload
+    The child gets both ids; ``core.prepare_artifact_index`` chooses between
+    the source bytes and the derived text, and falls back to the derived text
+    when the source yields no chunks.
+    """
 
-    index_source_artifact = (
-        rag_index_should_use_source_payload(motet, source_artifact_id=source_artifact_id, derived_artifact_id=derived_artifact_id)
-        if derived_artifact_id
-        else False
-    )
-    if not derived_artifact_id and not index_source_artifact:
+    if not derived_artifact_id:
         return
     cfg = getattr(getattr(motet, "stack", None), "config", None)
     if cfg is None or not bool(getattr(cfg, "artifact_rag_enabled", False)):
@@ -116,10 +124,10 @@ def _dispatch_artifact_rag_index(
             conversation_id=motet.conversation_id or "",
             tenant_id=motet.tenant_id,
             principal_id=motet.principal_id,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             data=PrepareArtifactIndexData(
                 source_artifact_id=source_artifact_id,
-                derived_artifact_id=None if index_source_artifact else derived_artifact_id,
+                derived_artifact_id=derived_artifact_id,
                 force_reindex=True,
             ),
         )
@@ -129,7 +137,6 @@ def _dispatch_artifact_rag_index(
             **motet.log_fields(
                 source_artifact_id=source_artifact_id,
                 derived_artifact_id=derived_artifact_id,
-                index_source_artifact=index_source_artifact,
                 child_command_id=child.command_id,
                 task_ids=task_ids,
             ),
@@ -191,7 +198,7 @@ def _dispatch_artifact_rag_source_index(
         conversation_id=motet.conversation_id or "",
         tenant_id=motet.tenant_id,
         principal_id=motet.principal_id,
-        motet_id=motet.motet_id,
+        project_id=motet.project_id,
         data=data,
     )
     task_ids = motet.dispatch([child])
@@ -219,10 +226,15 @@ def _video_transcription_will_own_rag_index(motet: Any) -> bool:
     return backend != "none"
 
 
+# A scanned PDF's OCR runs inside this command: its budget allows a few hundred pages.
+DERIVE_UPLOAD_TEXT_TIMEOUT_SECONDS = 1800
+# What each page sent to OCR adds to the OCR map's deadline.
+PDF_OCR_SECONDS_PER_PAGE = 4
+
+
 @motet.command(
     description="Extract text from an uploaded file artifact and store it as a derived text artifact for RAG and reading.",
-    timeout_seconds=300,
-    required_capabilities=[WorkerCapability.FILE_OPERATIONS],
+    timeout_seconds=DERIVE_UPLOAD_TEXT_TIMEOUT_SECONDS,
 )
 def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
     """
@@ -245,7 +257,7 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
         source_artifact_id=data.source_artifact_id,
         tenant_id=motet.tenant_id,
         principal_id=motet.principal_id,
-        motet_id=motet.motet_id,
+        project_id=motet.project_id,
         task_id=motet.task_id,
         command_id=motet.command_id,
     )
@@ -253,7 +265,7 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
     try:
         # Special-case PDFs: orchestrate via commands for page images + vision OCR (commands-only refactor)
         from motet.core.artifacts import ArtifactKind
-        from motet.core.media.text_extraction import extract_pdf_text_layers, combine_text_layer_and_ocr
+        from motet.core.media.text_extraction import combine_text_layer_and_ocr, pdf_text_layers_and_ocr_pages
         from motet.core.media.utils import normalize_to_bytes
         from motet.core.media.exceptions import SourceArtifactNotFoundError, ArtifactPayloadMissingError
 
@@ -293,20 +305,30 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
             except Exception:
                 pass  # metadata extraction best-effort; continue with defaults
 
-            # 1) Extract text layers (fast, local)
-            total_pages, text_layers = extract_pdf_text_layers(source_bytes)
+            # 1) Extract text layers (local CPU work, on a thread so the worker loop keeps ticking), and pick the
+            #    pages a vision model must read: a sparse layer or large images. A text PDF needs none; a scanned
+            #    one needs every page.
+            total_pages, text_layers, ocr_pages = run_blocking_io(pdf_text_layers_and_ocr_pages, source_bytes)
 
-            # 2) Derive per-page images (stored as artifacts for reuse/display)
-            page_images_result = motet.do(
-                derive_pdf_page_images,
-                data=DerivePdfPageImagesData(source_artifact_id=data.source_artifact_id),
+            # 2) Render those pages to images (stored as artifacts for reuse)
+            page_images: List[Dict[str, Any]] = []
+            dpi = None
+            if ocr_pages:
+                page_images_result = motet.do(
+                    derive_pdf_page_images,
+                    data=DerivePdfPageImagesData(source_artifact_id=data.source_artifact_id, pages=ocr_pages),
+                )
+                page_images = page_images_result.get("pages", [])
+                dpi = page_images_result.get("dpi", 300)
+                if page_images_result.get("total_pages"):
+                    total_pages = int(page_images_result["total_pages"])
+            logger.info(
+                "pdf_ocr_pages_selected",
+                **motet.log_fields(source_artifact_id=data.source_artifact_id, total_pages=total_pages,
+                                   ocr_pages=len(ocr_pages)),
             )
-            page_images = page_images_result.get("pages", [])
-            dpi = page_images_result.get("dpi", 300)
-            if page_images_result.get("total_pages"):
-                total_pages = int(page_images_result["total_pages"])
 
-            # 3) OCR all pages in parallel (MapCommand via motet.apply)
+            # 3) OCR those pages in parallel (MapCommand via motet.apply)
             ocr_inputs = [
                 {
                     "image_artifact_id": p["artifact_id"],
@@ -325,11 +347,14 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
             # to fail the whole batch. Make the timeout configurable and use a safer default.
             import os
 
-            try:
-                ocr_timeout_seconds = int(os.getenv("MOTET_PDF_OCR_TIMEOUT_SECONDS", "180"))
-            except Exception:
-                ocr_timeout_seconds = 180
-            ocr_timeout_seconds = max(30, min(ocr_timeout_seconds, 1800))
+            ocr_timeout_seconds = max(30, min(env_int("MOTET_PDF_OCR_TIMEOUT_SECONDS", 180), 1800))
+            # The map's own deadline covers every page, not one: the pages queue behind the workers' slots and the
+            # provider's rate, so a fixed per-page deadline failed every PDF past a few dozen scanned pages. It
+            # stays inside this command's budget.
+            map_timeout_seconds = min(
+                ocr_timeout_seconds + PDF_OCR_SECONDS_PER_PAGE * len(ocr_inputs),
+                DERIVE_UPLOAD_TEXT_TIMEOUT_SECONDS - 120,
+            )
 
             try:
                 ocr_batch_size_env = os.getenv("MOTET_PDF_OCR_BATCH_SIZE", "").strip()
@@ -343,7 +368,7 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
                 motet.apply(
                     ocr_image_page,
                     inputs=ocr_inputs,
-                    timeout_seconds=ocr_timeout_seconds,
+                    timeout_seconds=map_timeout_seconds,
                     batch_size=ocr_batch_size,
                 )
                 if ocr_inputs
@@ -379,11 +404,13 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
                 source_artifact_id=data.source_artifact_id,
                 metadata={
                     "source_filename": source_meta.metadata.get("filename"),
-                    "derivation_method": "pdf_vision_ocr_v1",
+                    "derivation_method": "pdf_vision_ocr_v1" if ocr_inputs else "pdf_text_layer",
                     "page_images": len(page_images),
                     "ocr_pages": len([t for t in ocr_by_page.values() if t.strip()]),
+                    "ocr_pages_requested": len(ocr_inputs),
                     "dpi": dpi,
-                    "ocr_model": f"{(model_provider or 'openai')}:{(model_name or 'gpt-4.1-mini')}",
+                    "ocr_model": (f"{(model_provider or 'openai')}:{(model_name or 'gpt-4.1-mini')}"
+                                  if ocr_inputs else None),
                 },
                 ttl_seconds=(source_meta.expires_at - source_meta.created_at) if source_meta.expires_at else None,
             )
@@ -401,7 +428,7 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
                 source_artifact_id=data.source_artifact_id,
                 tenant_id=motet.tenant_id,
                 principal_id=motet.principal_id or None,
-                motet_id=motet.motet_id,
+                project_id=motet.project_id,
             )
             # Ensure source_artifact_id is in result for frontend event tracking
             # This is critical for skipped/error cases where result might not have it
@@ -461,7 +488,6 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
 @motet.command(
     description="Derive image variants (thumb, base, detail) from an uploaded image and store them as derived artifacts.",
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.FILE_OPERATIONS],
 )
 def derive_upload_image(data: DeriveUploadImageData) -> Dict[str, Any]:
     """
@@ -493,7 +519,7 @@ def derive_upload_image(data: DeriveUploadImageData) -> Dict[str, Any]:
         force_regenerate=data.force_regenerate,
         tenant_id=motet.tenant_id,
         principal_id=motet.principal_id,
-        motet_id=motet.motet_id,
+        project_id=motet.project_id,
         task_id=motet.task_id,
         command_id=motet.command_id,
     )
@@ -503,7 +529,7 @@ def derive_upload_image(data: DeriveUploadImageData) -> Dict[str, Any]:
             source_artifact_id=data.source_artifact_id,
             tenant_id=motet.tenant_id,
             principal_id=motet.principal_id or None,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             derivation_names=data.derivation_names,
             force_regenerate=data.force_regenerate,
         )
@@ -546,7 +572,6 @@ def derive_upload_image(data: DeriveUploadImageData) -> Dict[str, Any]:
 @motet.command(
     description="Extract poster and keyframe images from an uploaded video for visual preview and inspection.",
     timeout_seconds=600,
-    required_capabilities=[WorkerCapability.MEDIA_PROCESSING],
 )
 def derive_video_visuals(data: DeriveVideoVisualsData) -> Dict[str, Any]:
     """
@@ -573,7 +598,7 @@ def derive_video_visuals(data: DeriveVideoVisualsData) -> Dict[str, Any]:
         force_regenerate=data.force_regenerate,
         tenant_id=motet.tenant_id,
         principal_id=motet.principal_id,
-        motet_id=motet.motet_id,
+        project_id=motet.project_id,
         task_id=motet.task_id,
         command_id=motet.command_id,
     )
@@ -583,7 +608,7 @@ def derive_video_visuals(data: DeriveVideoVisualsData) -> Dict[str, Any]:
             source_artifact_id=data.source_artifact_id,
             tenant_id=motet.tenant_id,
             principal_id=motet.principal_id or None,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             keyframe_strategy=strategy,
             max_keyframes=data.max_keyframes,
             force_regenerate=data.force_regenerate,
@@ -635,7 +660,6 @@ def derive_video_visuals(data: DeriveVideoVisualsData) -> Dict[str, Any]:
 @motet.command(
     description="Transcribe an uploaded video into a text transcript artifact for search and summarization.",
     timeout_seconds=900,
-    required_capabilities=[WorkerCapability.MEDIA_PROCESSING],
 )
 def derive_video_transcript(data: DeriveVideoTranscriptData) -> Dict[str, Any]:
     """
@@ -655,7 +679,7 @@ def derive_video_transcript(data: DeriveVideoTranscriptData) -> Dict[str, Any]:
         force_regenerate=data.force_regenerate,
         tenant_id=motet.tenant_id,
         principal_id=motet.principal_id,
-        motet_id=motet.motet_id,
+        project_id=motet.project_id,
         task_id=motet.task_id,
         command_id=motet.command_id,
     )
@@ -665,7 +689,7 @@ def derive_video_transcript(data: DeriveVideoTranscriptData) -> Dict[str, Any]:
             source_artifact_id=data.source_artifact_id,
             tenant_id=motet.tenant_id,
             principal_id=motet.principal_id or None,
-            motet_id=motet.motet_id,
+            project_id=motet.project_id,
             force_regenerate=data.force_regenerate,
         )
 
@@ -732,7 +756,6 @@ def derive_video_transcript(data: DeriveVideoTranscriptData) -> Dict[str, Any]:
 @motet.command(
     description="Extract embedded images from DOCX/PPTX uploads and store them as derived artifacts.",
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.FILE_OPERATIONS],
 )
 def derive_office_embedded_images(data: DeriveOfficeEmbeddedImagesData) -> Dict[str, Any]:
     """
@@ -842,7 +865,7 @@ def derive_office_embedded_images(data: DeriveOfficeEmbeddedImagesData) -> Dict[
                     conversation_id=motet.conversation_id or "",
                     tenant_id=motet.tenant_id,
                     principal_id=motet.principal_id,
-                    motet_id=motet.motet_id,
+                    project_id=motet.project_id,
                     data=DeriveUploadImageData(
                         source_artifact_id=image_artifact_id,
                         derivation_names=derivation_names,
@@ -859,7 +882,7 @@ def derive_office_embedded_images(data: DeriveOfficeEmbeddedImagesData) -> Dict[
                     conversation_id=motet.conversation_id or "",
                     tenant_id=motet.tenant_id,
                     principal_id=motet.principal_id,
-                    motet_id=motet.motet_id,
+                    project_id=motet.project_id,
                     data=OCREmbeddedImageData(
                         source_artifact_id=data.source_artifact_id,
                         image_artifact_id=image_artifact_id,
@@ -933,7 +956,6 @@ def derive_office_embedded_images(data: DeriveOfficeEmbeddedImagesData) -> Dict[
 @motet.command(
     description="OCR one embedded office image, store DERIVED_OCR text, and queue artifact RAG indexing.",
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.MODEL_INFERENCE],
 )
 def ocr_embedded_image(data: OCREmbeddedImageData) -> Dict[str, Any]:
     """
@@ -1074,10 +1096,61 @@ def ocr_embedded_image(data: OCREmbeddedImageData) -> Dict[str, Any]:
     }
 
 
+# PDFium is not thread-safe: every call into it, on any document, holds this lock. Only the threads
+# ``run_blocking_io`` starts take it, so the worker loop never waits on it.
+_PDFIUM_LOCK = WorkerLock()
+
+
+def _open_pdfium(pdfium: Any, source_bytes: bytes) -> Tuple[Any, int]:
+    """The PDFium document and its page count."""
+    with _PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(source_bytes)
+        return pdf, len(pdf)
+
+
+def _close_pdfium(pdf: Any) -> None:
+    with _PDFIUM_LOCK:
+        pdf.close()
+
+
+def _render_page_png(pdf: Any, page_num: int, scale: float) -> Tuple[bytes, Any, Any, float, float]:
+    """One page as PNG bytes: ``(png, width, height, render_seconds, encode_seconds)``."""
+    import io
+    import time
+
+    started = time.perf_counter()
+    with _PDFIUM_LOCK:
+        page = pdf[page_num - 1]
+        bitmap = page.render(scale=scale)  # type: ignore[arg-type]
+        page.close()
+    rendered = time.perf_counter()
+    try:
+        # The image can share the bitmap's buffer, so the bitmap stays open until the PNG is written.
+        img = bitmap.to_pil()
+        buffer = io.BytesIO()
+        # PNG optimize=True can be very CPU-expensive and dominates runtime for many PDFs.
+        # For OCR, lossless is important, but maximum compression is not; keep it fast.
+        img.save(buffer, format="PNG", optimize=False, compress_level=3)
+        width, height = getattr(img, "size", (None, None))
+    finally:
+        # Closed here under the lock, not by a finalizer on whichever thread collects it.
+        with _PDFIUM_LOCK:
+            bitmap.close()
+    return buffer.getvalue(), width, height, rendered - started, time.perf_counter() - rendered
+
+
+def _pdf_page_count(source_bytes: bytes) -> int:
+    import io
+
+    import pdfplumber
+
+    with pdfplumber.open(io.BytesIO(source_bytes)) as pdf:
+        return len(pdf.pages)
+
+
 @motet.command(
     description="Convert a PDF into per-page PNG images stored as derived artifacts for viewing and OCR.",
     timeout_seconds=300,
-    required_capabilities=[WorkerCapability.FILE_OPERATIONS],
 )
 def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
     """
@@ -1087,8 +1160,6 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
     - Page images can be shown in UI (preview/debug)
     - OCR can be re-run without re-rasterizing the PDF
     """
-    import io
-
     motet = get_motet_context()
     from motet.core.artifacts import ArtifactKind
     from motet.core.media.utils import normalize_to_bytes
@@ -1118,9 +1189,7 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
     # Determine total pages (for completeness checks)
     total_pages = 0
     try:
-        import pdfplumber
-        with pdfplumber.open(io.BytesIO(source_bytes)) as pdf:
-            total_pages = len(pdf.pages)
+        total_pages = run_blocking_io(_pdf_page_count, source_bytes)
     except Exception as e:  # pragma: no cover
         logger.warning("pdf_page_count_failed", error=str(e))
 
@@ -1139,7 +1208,9 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
     except Exception as e:
         logger.warning("page_image_list_failed", error=str(e), exc_info=True)
 
-    if (not data.force_regenerate) and total_pages and len(existing_by_page) >= total_pages:
+    wanted = sorted({int(p) for p in (data.pages or []) if 1 <= int(p) <= (total_pages or int(p))}) or None
+    covered = set(existing_by_page) >= set(wanted) if wanted else (total_pages and len(existing_by_page) >= total_pages)
+    if (not data.force_regenerate) and covered:
         pages = [
             {
                 "page_num": pn,
@@ -1148,7 +1219,7 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
                 "bytes": meta.bytes,
             }
             for pn, meta in sorted(existing_by_page.items())
-            if pn <= total_pages
+            if pn <= total_pages and (wanted is None or pn in wanted)
         ]
         logger.info(
             "derive_pdf_page_images_reused_existing",
@@ -1173,7 +1244,6 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
         )
         renderer = "pdfium"
 
-    t_render_start = time.perf_counter()
     try:
         import pypdfium2 as pdfium  # type: ignore[import-not-found]
     except ImportError as e:
@@ -1181,84 +1251,76 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
             f"pypdfium2 is required for PDF page image rendering (install with: pip install pypdfium2): {e}"
         ) from e
 
-    # PDFium uses 72 DPI as the base user space resolution.
+    # PDFium uses 72 DPI as the base user space resolution. Pages render one at a time and are stored before the
+    # next renders, so memory holds one page image, not the whole document's.
     scale = float(int(data.dpi)) / 72.0
-    pdf = pdfium.PdfDocument(source_bytes)
-    try:
-        images = []
-        for i in range(len(pdf)):
-            page = pdf[i]
-            bitmap = page.render(scale=scale)  # type: ignore[arg-type]
-            images.append(bitmap.to_pil())
-    finally:
-        try:
-            pdf.close()
-        except Exception:
-            pass  # best-effort resource cleanup
-
-    t_render_end = time.perf_counter()
-    if not total_pages:
-        total_pages = len(images)
-
     pages = []
     encode_seconds = 0.0
     store_seconds = 0.0
-    for page_num, img in enumerate(images, 1):
-        if (not data.force_regenerate) and (page_num in existing_by_page):
-            meta = existing_by_page[page_num]
+    render_seconds = 0.0
+    pdf, pdf_pages = run_blocking_io(_open_pdfium, pdfium, source_bytes)
+    try:
+        if not total_pages:
+            total_pages = pdf_pages
+        for page_num in (wanted or range(1, pdf_pages + 1)):
+            if page_num > pdf_pages:
+                continue
+            if (not data.force_regenerate) and (page_num in existing_by_page):
+                meta = existing_by_page[page_num]
+                pages.append(
+                    {
+                        "page_num": page_num,
+                        "artifact_id": meta.id,
+                        "content_type": meta.content_type,
+                        "bytes": meta.bytes,
+                    }
+                )
+                continue
+
+            img_bytes, width, height, page_render_s, page_encode_s = run_blocking_io(
+                _render_page_png, pdf, page_num, scale)
+            render_seconds += page_render_s
+            encode_seconds += page_encode_s
+
+            t_store_start = time.perf_counter()
+            derived_id = motet.artifact_store.put(
+                payload=img_bytes,
+                content_type="image/png",
+                kind=ArtifactKind.DERIVED_PAGE_IMAGE,
+                source_artifact_id=data.source_artifact_id,
+                metadata={
+                    "page_num": page_num,
+                    "dpi": int(data.dpi),
+                    "width": width,
+                    "height": height,
+                    "source_filename": source_meta.metadata.get("filename"),
+                },
+                ttl_seconds=None,  # Keep for reuse/display
+            )
+            store_seconds += time.perf_counter() - t_store_start
             pages.append(
                 {
                     "page_num": page_num,
-                    "artifact_id": meta.id,
-                    "content_type": meta.content_type,
-                    "bytes": meta.bytes,
+                    "artifact_id": derived_id,
+                    "content_type": "image/png",
+                    "bytes": len(img_bytes),
+                    "width": width,
+                    "height": height,
                 }
             )
-            continue
+    finally:
+        try:
+            run_blocking_io(_close_pdfium, pdf)
+        except Exception:
+            pass  # best-effort resource cleanup
 
-        t_encode_start = time.perf_counter()
-        img_bytes_io = io.BytesIO()
-        # PNG optimize=True can be very CPU-expensive and dominates runtime for many PDFs.
-        # For OCR, lossless is important, but maximum compression is not; keep it fast.
-        img.save(img_bytes_io, format="PNG", optimize=False, compress_level=3)
-        img_bytes = img_bytes_io.getvalue()
-        encode_seconds += time.perf_counter() - t_encode_start
-        width, height = getattr(img, "size", (None, None))
-
-        t_store_start = time.perf_counter()
-        derived_id = motet.artifact_store.put(
-            payload=img_bytes,
-            content_type="image/png",
-            kind=ArtifactKind.DERIVED_PAGE_IMAGE,
-            source_artifact_id=data.source_artifact_id,
-            metadata={
-                "page_num": page_num,
-                "dpi": int(data.dpi),
-                "width": width,
-                "height": height,
-                "source_filename": source_meta.metadata.get("filename"),
-            },
-            ttl_seconds=None,  # Keep for reuse/display
-        )
-        store_seconds += time.perf_counter() - t_store_start
-        pages.append(
-            {
-                "page_num": page_num,
-                "artifact_id": derived_id,
-                "content_type": "image/png",
-                "bytes": len(img_bytes),
-                "width": width,
-                "height": height,
-            }
-        )
-
-    # Single-threaded render loop (no WorkerExecutor used here)
+    # One page at a time on a run_blocking_io thread (no WorkerExecutor used here)
     thread_count = 1
     timing = {
         "renderer": renderer,
         "dpi": int(data.dpi),
         "thread_count": thread_count,
-        "render_seconds": (t_render_end - t_render_start),
+        "render_seconds": render_seconds,
         "encode_seconds": encode_seconds,
         "store_seconds": store_seconds,
         "total_seconds": (time.perf_counter() - t0),
@@ -1287,7 +1349,6 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
 @motet.command(
     description="OCR an image page with a vision model and store extracted text for search and citation.",
     timeout_seconds=60,
-    required_capabilities=[WorkerCapability.MODEL_INFERENCE],
 )
 def ocr_image_page(data: OCRImagePageData) -> Dict[str, Any]:
     """
@@ -1389,13 +1450,7 @@ def ocr_image_page(data: OCRImagePageData) -> Dict[str, Any]:
         t_start = time.perf_counter()
         # Model calls frequently exceed 60s under load for high-detail vision OCR.
         # Override the default model_inference timeout to avoid flakey "Task timed out after 60s".
-        import os
-
-        try:
-            model_timeout_seconds = int(os.getenv("MOTET_OCR_MODEL_TIMEOUT_SECONDS", "180"))
-        except Exception:
-            model_timeout_seconds = 180
-        model_timeout_seconds = max(30, min(model_timeout_seconds, 1800))
+        model_timeout_seconds = max(30, min(env_int("MOTET_OCR_MODEL_TIMEOUT_SECONDS", 180), 1800))
 
         result = motet.do(
             model_inference,
@@ -1410,7 +1465,7 @@ def ocr_image_page(data: OCRImagePageData) -> Dict[str, Any]:
                 request_context=RequestContext(
                     tenant_id=motet.tenant_id,
                     principal_id=motet.principal_id,
-                    motet_id=motet.motet_id,
+                    project_id=motet.project_id,
                     model_profile_name=(getattr(data, "model_profile_name", None) or None),
                     enable_multimodal=True,  # Ensure images are rendered even if model registry is unavailable
                     max_images=1,

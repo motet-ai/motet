@@ -1,19 +1,35 @@
 """
-Contract tests for ToolDiscoveryService after NFC removal (issue #112 / ADR-0074).
+Motet - Tool Discovery Service Tests
 
-Locks the post-cleanup surface before production deletion:
-- native_function_calling module and NativeFunctionCallingService are gone
-- ToolDiscoveryService.discover_tools is embedding-only via FunctionDiscoveryVectorStore
-- NFC plumbing (prepare_tools_and_workflows, last-call getters) is absent
-- tool_discovery command serializes ToolCandidate lists without NFC
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-11
+
+Description:
+    Contract tests for ToolDiscoveryService and the tool_discovery command:
+    discover_tools ranks candidates from FunctionDiscoveryVectorStore, yields
+    nothing without a store, and the command serializes ToolCandidate lists
+    into its response.
+
+Dependencies:
+    - pytest: test framework
+    - unittest.mock: the vector store, registry and MotetContext stand-ins
+    - motet.core.tools.distributed_discovery: ToolDiscoveryService and ToolCandidate
+
+Usage:
+    pytest tests/unit/tools/test_tool_discovery_service.py -q
+
+Notes:
+    - Discovery is embedding-only: candidates come from the vector store's
+      search_functions results.
 """
 
 from __future__ import annotations
 
-import importlib
-import sys
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,43 +39,6 @@ from motet.core.tools.distributed_discovery import (
     ToolDiscoveryContext,
     ToolDiscoveryService,
 )
-
-
-NFC_MODULE = "motet.core.tools.native_function_calling"
-REMOVED_SERVICE_METHODS = (
-    "prepare_tools_and_workflows",
-    "get_last_tool_calls",
-    "get_last_llm_response",
-    "get_last_tool_schemas",
-    "get_last_usage",
-    "get_last_reasoning_content",
-    "get_last_reasoning_blocks",
-    "_discover_with_native_calling",
-)
-
-
-def test_native_function_calling_module_not_importable() -> None:
-    """ADR-0074 cleanup: native_function_calling must not be importable."""
-    sys.modules.pop(NFC_MODULE, None)
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(NFC_MODULE)
-
-
-def test_native_function_calling_service_not_importable() -> None:
-    """NativeFunctionCallingService symbol must not resolve."""
-    sys.modules.pop(NFC_MODULE, None)
-    with pytest.raises((ImportError, ModuleNotFoundError)):
-        from motet.core.tools.native_function_calling import (  # noqa: F401
-            NativeFunctionCallingService,
-        )
-
-
-def test_tool_discovery_service_has_no_nfc_plumbing() -> None:
-    """NFC-only entry points and last-call getters must be removed from the service."""
-    for method_name in REMOVED_SERVICE_METHODS:
-        assert not hasattr(ToolDiscoveryService, method_name), (
-            f"ToolDiscoveryService still exposes NFC plumbing: {method_name}"
-        )
 
 
 def test_discover_tools_returns_tool_candidates_from_vector_store() -> None:
@@ -114,7 +93,7 @@ def test_discover_tools_returns_tool_candidates_from_vector_store() -> None:
 
 
 def test_discover_tools_returns_empty_when_store_missing() -> None:
-    """Without a vector store, discover_tools yields no candidates (no NFC fallback)."""
+    """Without a vector store, discover_tools yields no candidates."""
     service = ToolDiscoveryService(
         tool_registry=MagicMock(),
         function_discovery_store=None,
@@ -127,13 +106,8 @@ def test_discover_tools_returns_empty_when_store_missing() -> None:
     assert candidates == []
 
 
-def test_tool_discovery_command_serializes_candidates_without_nfc() -> None:
-    """
-    tool_discovery command path uses discover_tools + candidate serialization only.
-
-    Mocks motet context and the embedding store; asserts NFC is never imported and
-    the response shape matches the command contract (candidates list).
-    """
+def test_tool_discovery_command_serializes_candidates() -> None:
+    """tool_discovery runs discover_tools and returns the candidates in its response."""
     from motet.core.commands.command_data_classes import ToolDiscoveryData
     from motet.core.commands.builtin.tool import tool_discovery
 
@@ -161,10 +135,6 @@ def test_tool_discovery_command_serializes_candidates_without_nfc() -> None:
         max_tools=3,
     )
 
-    # Ensure NFC is not pulled in during the command path
-    sys.modules.pop(NFC_MODULE, None)
-    before_modules = set(sys.modules.keys())
-
     with patch(
         "motet.core.commands.builtin.tool.get_motet_context",
         return_value=mock_motet,
@@ -177,7 +147,6 @@ def test_tool_discovery_command_serializes_candidates_without_nfc() -> None:
         )
         envelope: Dict[str, Any] = cmd._do_execute({})
 
-    assert NFC_MODULE not in sys.modules or NFC_MODULE in before_modules
     assert envelope.get("status") == "success", envelope
     result = envelope.get("data") or {}
     assert "candidates" in result

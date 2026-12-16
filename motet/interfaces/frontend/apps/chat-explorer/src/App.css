@@ -20,8 +20,104 @@ body {
   padding: 16px;
 }
 
+/* Right rail: the open view beside an icon strip on the window's edge. The
+   rail fills the height below the 56px header; each view scrolls inside. */
 .rail-right-sider {
+  height: calc(100vh - 56px);
+  max-height: calc(100vh - 56px);
+  overflow: hidden;
+}
+
+.rail-right-sider .ant-layout-sider-children {
+  height: 100%;
+}
+
+.rail-right {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  color: var(--ant-color-text);
+}
+
+.rail-right [hidden] {
+  display: none !important;
+}
+
+.rail-right-views,
+.rail-right-view,
+.rail-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rail-view-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  padding: 8px 8px 8px 16px;
+  border-bottom: 1px solid var(--ant-color-border-secondary, rgba(127, 127, 127, 0.28));
+}
+
+/* A view's title, and the chat's title in its header row, which matches it. */
+.rail-view-title.ant-typography,
+.conversation-header-name.ant-typography {
+  font-size: 15px;
+}
+
+.rail-view-title.ant-typography {
+  min-width: 0;
+}
+
+.rail-view-extra {
+  flex-shrink: 0;
+}
+
+.rail-view-body {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
+  padding: 12px 16px 16px;
+}
+
+.rail-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rail-strip {
+  width: 48px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 0;
+}
+
+.rail-right-views:not([hidden]) + .rail-strip {
+  border-left: 1px solid var(--ant-color-border-secondary, rgba(127, 127, 127, 0.28));
+}
+
+.rail-strip .rail-strip-button.ant-btn {
+  width: 36px;
+  height: 36px;
+}
+
+.rail-strip-icon {
+  display: inline-flex;
+  font-size: 18px;
+}
+
+.rail-strip .rail-strip-active.ant-btn,
+.rail-strip .rail-strip-active.ant-btn:hover {
+  color: var(--ant-color-primary, #1677ff);
+  background: var(--ant-color-primary-bg, rgba(22, 119, 255, 0.12));
 }
 
 .rail-right-sider .reasoning-panel-body {
@@ -50,12 +146,20 @@ body {
 }
 
 /* Conversation list stays inside the remaining viewport (below the 56px header)
-   and scrolls inside the card. Conversations already uses overflow-y: auto;
+   and scrolls inside the rail. Conversations already uses overflow-y: auto;
    it only needs a bounded height. */
+/* --rail-pad-x is the open list's side padding, which its header row's line
+   reaches past. */
 .rail-left-sider {
+  --rail-pad-x: 12px;
+  padding: 0 var(--rail-pad-x) 12px;
   height: calc(100vh - 56px);
   max-height: calc(100vh - 56px);
   overflow: hidden;
+}
+
+.rail-left-sider.ant-layout-sider-collapsed {
+  padding: 0;
 }
 
 .rail-left-sider .ant-layout-sider-children {
@@ -75,7 +179,8 @@ body {
   background: inherit;
 }
 
-.conversation-list-card {
+/* The list sits on the rail itself; it (or the message results) fills what is left and scrolls. */
+.conversation-list {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -83,68 +188,481 @@ body {
   overflow: hidden;
 }
 
-.conversation-list-card .ant-card-head {
+/* The rail's one header row: collapse, search, new chat, the ⋯ menu. */
+/* The list's header row matches the chat's and the right rail's: 48px tall, over a
+   line across the rail's full width, so one line runs across all three columns. */
+.conversation-rail-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 48px;
+  margin: 0 calc(-1 * var(--rail-pad-x)) 8px;
+  padding: 0 var(--rail-pad-x);
+  border-bottom: 1px solid var(--ant-color-border-secondary, rgba(127, 127, 127, 0.28));
   flex-shrink: 0;
 }
 
-.conversation-list-card .ant-card-body {
+.conversation-rail-header .ant-input-affix-wrapper {
   flex: 1;
-  min-height: 0;
+  min-width: 0;
+}
+
+/* "Chats from": which channel's (surface's) chats the list shows. */
+.conversation-surface-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.conversation-surface-row .ant-select {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Organization and project at the left of the header. */
+.scope-switcher.ant-btn,
+.scope-switcher-static {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 320px;
+  font-weight: 500;
+}
+
+.scope-switcher-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
   overflow: hidden;
 }
 
-.conversation-list-card .ant-conversations {
-  height: 100%;
-  max-height: 100%;
-}
-
-/* Inactive titles stay muted until hover. The selected conversation stays full contrast. */
-.conversation-list-card .ant-conversations-item:not(.ant-conversations-item-active) .ant-conversations-label {
-  color: var(--ant-color-text-tertiary) !important;
-  transition: color 0.15s ease;
-}
-
-.conversation-list-card .ant-conversations-item:not(.ant-conversations-item-active):hover .ant-conversations-label {
-  color: var(--ant-color-text) !important;
-}
-
-.conversation-list-card .ant-conversations-item-active .ant-conversations-label {
-  color: var(--ant-color-text) !important;
-}
-
-.conversation-list-card .conversation-in-flight-icon {
-  font-size: 12px;
-  color: var(--ant-color-primary);
-}
-
-.conversation-list-card .conversation-title-text {
-  display: block;
+.scope-switcher-org,
+.scope-switcher-project {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.scope-switcher-sep {
+  color: var(--ant-color-text-tertiary);
+}
+
+.scope-switcher-project {
+  color: var(--ant-color-text-secondary);
+}
+
+.scope-switcher-caret {
+  font-size: 10px;
+  color: var(--ant-color-text-tertiary);
+}
+
+/* Keeps menu labels aligned whether or not a row has the check mark. */
+.scope-switcher-no-icon {
+  display: inline-block;
+  width: 14px;
+}
+
+.conversation-list .ant-conversations {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0;
+}
+
+/* Sits right under the matching titles, not at the card's foot. */
+.conversation-search-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 2px 12px 8px;
+  font-size: 12px;
+}
+
+.conversation-search-footer .ant-btn-link {
+  padding-inline: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conversation-search-results {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.conversation-search-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--ant-color-border-secondary, rgba(127, 127, 127, 0.28));
+  font-size: 12px;
+}
+
+.conversation-search-head .ant-typography {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.conversation-search-empty.ant-typography {
+  display: block;
+  padding: 12px;
+  font-size: 12px;
+}
+
+.conversation-search-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+}
+
+.conversation-search-result {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.conversation-search-result:hover,
+.conversation-search-result:focus-visible {
+  background: var(--ant-color-fill-tertiary, rgba(127, 127, 127, 0.12));
+  outline: none;
+}
+
+.conversation-search-result-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  font-size: 14px;
+}
+
+.conversation-search-result-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-search-result-date.ant-typography {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.conversation-search-passage {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* Inactive titles stay muted until hover. The selected conversation stays full contrast. */
+.conversation-list .ant-conversations-item:not(.ant-conversations-item-active) .ant-conversations-label {
+  color: var(--ant-color-text-tertiary) !important;
+  transition: color 0.15s ease;
+}
+
+.conversation-list .ant-conversations-item:not(.ant-conversations-item-active):hover .ant-conversations-label {
+  color: var(--ant-color-text) !important;
+}
+
+/* Row action button: hidden until the row is hovered, active, or focused. It
+   sits over the row's right end, so a title has the whole row until then and
+   makes room for it only while it shows. */
+.conversation-list .ant-conversations-item {
+  position: relative;
+}
+
+.conversation-list .ant-conversations-item > div:last-child {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.conversation-list .ant-conversations-item:hover .ant-conversations-label,
+.conversation-list .ant-conversations-item:focus-within .ant-conversations-label,
+.conversation-list .ant-conversations-item-active .ant-conversations-label {
+  padding-right: 24px;
+}
+
+.conversation-list .conversation-menu-button {
+  opacity: 0;
+}
+
+.conversation-list .ant-conversations-item:focus-within .conversation-menu-button {
+  opacity: 0.6;
+}
+
+.conversation-list .ant-conversations-item:hover .conversation-menu-button,
+.conversation-list .ant-conversations-item-active .conversation-menu-button {
+  opacity: 0.6;
+}
+
+.conversation-list .conversation-menu-button:hover,
+.conversation-list .conversation-menu-button:focus-visible {
+  opacity: 1;
+}
+
+.conversation-list .ant-conversations-item-active .ant-conversations-label {
+  color: var(--ant-color-text) !important;
+}
+
+/* Sub-agent chats: indented under their parent, 16px a level past the row's
+   own 8px (--depth is set on the row), a little quieter; the parent's chevron
+   shows or hides them. */
+.conversation-list .ant-conversations-item.conversation-child {
+  padding-inline-start: calc(8px + var(--depth, 1) * 16px);
+}
+
+.conversation-list .conversation-child .ant-conversations-label {
+  font-size: 13px;
+}
+
+.conversation-list .conversation-children-toggle.ant-btn {
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  margin-inline-start: -4px;
+  color: var(--ant-color-text-tertiary);
+}
+
+.conversation-list .conversation-children-toggle .anticon {
+  font-size: 10px;
+}
+
+.conversation-list .conversation-in-flight-icon {
+  font-size: 12px;
+  color: var(--ant-color-primary);
+}
+
+.conversation-list .conversation-title-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.conversation-list .conversation-title-text {
+  display: block;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The middle column has no frame: the rails' edges bound it. It fills the height
+   below the 56px header, and the chat's header row, thread and composer use its
+   full width. --content-pad-x is its side padding, which the header row's line
+   reaches past. */
 .content {
-  padding: 16px 20px;
+  --content-pad-x: 20px;
+  padding: 0 var(--content-pad-x) 16px;
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 56px);
+  height: calc(100dvh - 56px);
+  min-width: 0;
+}
+
+.conversation-pane {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+
+/* A narrow chat column (both rails open on a small window, or a phone): the memory
+   toggle keeps its icon and accessible name and drops "Not remembered", so the title
+   keeps its room. */
+@container (max-width: 560px) {
+  .conversation-memory-label {
+    display: none;
+  }
+}
+
+/* The header row is the right rail's header height (48px), so its title and its line sit
+   level with the rail's; the line runs the middle column's full width. The chat's title
+   is styled like a rail view's title and shortens with "…". */
+.conversation-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  margin: 0 calc(-1 * var(--content-pad-x)) 8px;
+  padding: 0 var(--content-pad-x);
+  border-bottom: 1px solid var(--ant-color-border-secondary, rgba(127, 127, 127, 0.28));
+  flex-shrink: 0;
+}
+
+.conversation-header-title {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.conversation-header-title > .ant-typography {
+  min-width: 0;
+  margin: 0;
+}
+
+/* The turn's status keeps its width; a long title gives way (it ends in "…"). */
+.conversation-header-title > .ant-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .chat-container {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 180px);
-  min-height: 400px;
+}
+
+/* A narrow window (useNarrowViewport): the thread takes the width, an open
+   side panel lies over it with a backdrop, and the composer stays in view. */
+.app-narrow .content {
+  --content-pad-x: 8px;
+  padding-bottom: 8px;
+}
+
+.app-narrow .rail {
+  padding: 8px 4px;
+}
+
+/* A closed side panel takes no width on a phone: no icon strip on either edge. The
+   conversation header row's buttons open them (each stays mounted, so it keeps its state). */
+.app-narrow .rail-left-sider.ant-layout-sider-collapsed,
+.app-narrow .rail-right-sider.ant-layout-sider-collapsed {
+  display: none;
+}
+
+.conversation-header-rail-button.ant-btn {
+  flex-shrink: 0;
+  margin: 0 -4px;
+}
+
+.app-narrow .rail-left-sider:not(.ant-layout-sider-collapsed) {
+  --rail-pad-x: 4px;
+  padding: 0 var(--rail-pad-x) 8px;
+}
+
+.app-narrow .rail-left-sider:not(.ant-layout-sider-collapsed),
+.app-narrow .rail-right-sider:not(.ant-layout-sider-collapsed) {
+  position: fixed !important;
+  top: 56px;
+  bottom: 0;
+  z-index: 30;
+  max-width: min(360px, calc(100vw - 40px)) !important;
+  min-width: 0 !important;
+  width: min(360px, calc(100vw - 40px)) !important;
+  height: auto;
+  max-height: none;
+  box-shadow: 0 0 24px rgba(0, 0, 0, 0.35);
+}
+
+.app-narrow .rail-left-sider:not(.ant-layout-sider-collapsed) {
+  left: 0;
+}
+
+.app-narrow .rail-right-sider:not(.ant-layout-sider-collapsed) {
+  right: 0;
+  max-width: min(468px, calc(100vw - 40px)) !important;
+  width: min(468px, calc(100vw - 40px)) !important;
+}
+
+.rail-mask {
+  position: fixed;
+  top: 56px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 29;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.app-narrow .app-header .scope-switcher {
+  max-width: 30vw;
+}
+
+/* A phone has room for one name: the project when there is a choice of one, else the organization. */
+.app-narrow .scope-switcher-label:has(.scope-switcher-project) .scope-switcher-org,
+.app-narrow .scope-switcher-sep {
+  display: none;
+}
+
+/* Room for a short agent name at the phone's 16px field text, beside the scope switcher's 30vw. */
+.app-narrow .app-header .header-agent-select {
+  max-width: 36vw;
 }
 
 /* Single scroll area: let Bubble.List's internal scroll-box own scrolling.
-   overflow: hidden so we don't get double scrollbars; list gets full height. */
+   overflow: hidden so we don't get double scrollbars; list gets full height.
+   No border or padding of its own: the Conversation card frames it. */
 .chat-thread {
   flex: 1;
   overflow: hidden;
-  padding: 12px;
-  border-radius: 8px;
   min-height: 0; /* flex child can shrink; required for height to resolve */
   display: flex;
   flex-direction: column;
+  position: relative; /* anchors the earlier-messages notice */
+}
+
+/* Earlier messages: a small notice over the top of the thread while the page before loads, or to retry it. */
+.chat-thread-older {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary, rgba(0, 0, 0, 0.65));
+  background: var(--ant-color-bg-elevated, #fff);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.chat-thread-older-retry {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--ant-color-primary, #1677ff);
+  cursor: pointer;
 }
 
 /* Force list to fill thread height so ant-bubble-list-scroll-box gets a proper height
@@ -155,11 +673,16 @@ body {
   height: 100%;
 }
 
-/* Scroll box inside Bubble.List: take full width (list is row flex, so child would otherwise be content-width and left-aligned). */
+/* Scroll box inside Bubble.List: take full width (list is row flex, so child would otherwise be content-width and left-aligned).
+   Replies, tables and diagrams stop 12px short of the right edge: with overlay scrollbars (macOS) that is the
+   scrollbar's lane, so it never sits on a reply; with classic scrollbars scrollbar-gutter reserves the
+   scrollbar's own width too, so content does not shift when a chat starts to scroll. */
 .chat-thread .ant-bubble-list-scroll-box {
   min-height: 0;
   width: 100%;
   min-width: 0;
+  scrollbar-gutter: stable;
+  padding-inline-end: 12px;
 }
 
 /* Allow bubbles (especially assistant/diagram content) to expand with available chat width. */
@@ -169,6 +692,21 @@ body {
 .chat-thread .ant-bubble-content-wrapper,
 .chat-thread .ant-bubble-content-wrap {
   max-width: 100% !important;
+}
+
+/* Agent replies are plain text (borderless) across 90% of the column, a 10%
+   hold-back on the far side; the person's own bubbles keep antd's 15%. The
+   first selector matches antd's own rule, scoped to the thread. The reply
+   area keeps that width even when its text is short, so it does not widen as
+   a reply streams in, and a diagram, table or opened thinking under a short
+   answer sizes to it. */
+.chat-thread .ant-bubble-list .ant-bubble-start:not(.ant-bubble-divider):not(.ant-bubble-system) {
+  padding-inline-end: 10%;
+}
+
+.chat-thread .ant-bubble-start .ant-bubble-body {
+  flex: 1;
+  min-width: 0;
 }
 
 .input-area {
@@ -186,9 +724,16 @@ body {
   margin-left: auto;
 }
 
+/* The model select is as wide as the chosen model's name (Auto at its narrowest); its list
+   sizes to the options, never past the window. */
 .input-model-select {
-  width: 336px;
+  width: auto;
+  min-width: 120px;
   max-width: 100%;
+}
+
+.input-model-popup {
+  max-width: calc(100vw - 16px);
 }
 
 .model-option-label {
@@ -204,8 +749,15 @@ body {
   flex-shrink: 0;
 }
 
-.input-reasoning-select {
-  width: 148px;
+.input-thinking-select {
+  width: auto;
+  min-width: 96px;
+}
+
+.input-thinking-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 /* Closed select value — muted until hover or click/open. */
@@ -231,43 +783,45 @@ body {
   min-width: 0;
 }
 
+/* The agent select is as wide as the chosen agent's name, within the window's share below. */
 .app-header .header-agent-select {
-  width: 220px;
+  width: auto;
+  min-width: 110px;
   max-width: 28vw;
 }
 
-.app-header .header-surface-select {
-  width: 200px;
-  max-width: 24vw;
+/* Between a tablet and a wide window the header keeps every control: the button labels give way
+   to their icons (each keeps its tooltip and aria-label) and the selects narrow, so the account
+   menu stays on screen. */
+@media (max-width: 1279px) {
+  .app-header .header-label {
+    display: none;
+  }
+
+  .app-header .header-agent-select {
+    max-width: 20vw;
+  }
+
+  .app-header .scope-switcher {
+    max-width: 24vw;
+  }
 }
 
-.input-thinking-label {
-  color: var(--ant-color-text-tertiary) !important;
-  transition: color 0.15s ease;
+@media (max-width: 1023px) {
+  .app-header .header-logo {
+    display: none;
+  }
 }
 
-.input-thinking-control:hover .input-thinking-label {
-  color: var(--ant-color-text) !important;
-}
-
-.retrieval-popover-content {
-  width: 340px;
-}
-
-.retrieval-chip.ant-tag {
-  margin-inline-end: 0;
-  cursor: pointer;
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--ant-color-text-tertiary);
-  background: transparent;
-  transition: color 0.15s ease;
-}
-
-.retrieval-chip.ant-tag:hover,
-.retrieval-chip-active.ant-tag {
-  color: var(--ant-color-text);
+/* iOS Safari zooms the page in on a text field whose text is under 16px and does not zoom
+   back out. At phone width every field (the composer, the selects' search, modals) uses
+   16px, so a tap never zooms; pinch-zoom still works. */
+@media (max-width: 767px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
 }
 
 .mermaid-block {
@@ -278,24 +832,22 @@ body {
   width: 100%;
 }
 
-/* Make Mermaid output responsive so it expands with available width (e.g., when siders collapse). */
+/* A diagram is drawn at its real width (MermaidBlock sets it) and shrinks only to fit
+   the column; it is never stretched past its real size. */
 .mermaid-block-render svg,
 .mermaid-block-render img,
 .mermaid-block-render canvas {
-  width: 100% !important;
   max-width: 100% !important;
   height: auto !important;
 }
 
-/* Ensure Mermaid diagrams have white background in dark mode for visibility */
-.mermaid-block-render svg {
-  background-color: transparent;
-}
-
-/* When parent has white background (dark mode), ensure SVG is visible */
-.mermaid-block-render[style*="background-color: rgb(255, 255, 255)"] svg,
-.mermaid-block-render[style*="background-color:#ffffff"] svg {
-  background-color: #ffffff !important;
+/* A diagram kept on a white panel in dark mode (its source sets colours of its own):
+   the whole box is white, not only the diagram, so one narrower than the column does
+   not sit on a dark band. */
+.mermaid-block-render.mermaid-white-panel .ant-mermaid,
+.mermaid-block-render.mermaid-white-panel .ant-mermaid-graph,
+.mermaid-block-render.mermaid-white-panel svg {
+  background: #ffffff;
 }
 
 /* One assistant turn: sub-agents nest inside the main agent's bubble. */
@@ -377,15 +929,56 @@ body {
   color: inherit;
 }
 
-.assistant-turn-speaker-title {
-  display: flex;
+/* The top of an agent's part of a turn (TurnHeader): badge, name and the
+   thinking control on one row; open thinking text spans the full width
+   below. The thinking block's wrappers step aside (display: contents) so
+   its title and text land in the header's grid. */
+.assistant-turn-header {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 600;
+  column-gap: 8px;
+  row-gap: 6px;
+  margin-bottom: 8px;
 }
 
-.assistant-turn-speaker .assistant-turn-thinking {
+.assistant-turn-header-name {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.assistant-turn-header .assistant-turn-thinking,
+.assistant-turn-header .ant-think {
+  display: contents;
+}
+
+.assistant-turn-header .ant-think-status-wrapper {
+  grid-column: 3;
+  justify-self: start;
+  min-width: 0;
+}
+
+.assistant-turn-header .ant-think-content {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-top: 0;
+}
+
+/* Open thinking sits nearer its title than the answer below it. */
+.assistant-turn-header:has(.ant-think-content:not(.ant-think-content-hidden)) {
+  margin-bottom: 16px;
+}
+
+/* A thinking trace is smaller than the answer and keeps its paragraphs
+   (a turn's model calls are joined by a blank line). */
+.assistant-turn-thinking .ant-think-content {
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-line;
+}
+
+.assistant-turn-speaker .assistant-turn-header {
   margin-bottom: 0;
 }
 
@@ -401,4 +994,203 @@ body {
 
 .assistant-turn-primary {
   min-width: 0;
+}
+
+/* A word in a rail step line that shows more on hover (a model call's model). */
+.step-line-hint {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+/* Footer on a reply the user stopped. */
+.assistant-turn-stopped {
+  margin-top: 8px;
+  font-size: 12px;
+  font-style: italic;
+  opacity: 0.65;
+}
+
+/* Memory panel (drawer). */
+.memory-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.memory-add {
+  margin-bottom: 12px;
+}
+
+.memory-add-label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+
+.panel-notice {
+  min-height: 22px;
+  margin-bottom: 8px;
+}
+
+/* Who can see the person's data (Files and Memory panels). */
+.panel-privacy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 12px;
+}
+
+.panel-privacy-icon {
+  opacity: 0.6;
+  margin-right: 2px;
+}
+
+.files-origin {
+  opacity: 0.6;
+  margin-right: 6px;
+}
+
+.panel-privacy-tag {
+  margin-inline-end: 0;
+  cursor: help;
+}
+
+.memory-toolbar {
+  margin: 4px 0 8px;
+}
+
+.memory-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.panel-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.panel-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ant-color-border-secondary, rgba(127, 127, 127, 0.28));
+  background: var(--ant-color-fill-quaternary, rgba(127, 127, 127, 0.04));
+}
+
+.memory-fact-unconfirmed {
+  border-style: dashed;
+  border-color: var(--ant-color-warning-border, rgba(250, 173, 20, 0.6));
+}
+
+.memory-fact-replaced {
+  opacity: 0.6;
+}
+
+.memory-fact-replaced .panel-row-text span {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.panel-row-text {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.memory-pin {
+  color: var(--ant-color-primary, #1677ff);
+  flex-shrink: 0;
+}
+
+.panel-row-meta {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.panel-row-meta .ant-typography {
+  font-size: 12px;
+}
+
+.panel-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+}
+
+.panel-row-actions {
+  margin-top: 6px;
+  margin-left: -7px;
+}
+
+.memory-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.memory-history {
+  margin-top: 20px;
+}
+
+.memory-empty {
+  max-width: 320px;
+  margin: 0 auto;
+}
+
+.memory-quote {
+  font-style: italic;
+  margin-bottom: 8px;
+}
+
+.memory-confirm-list {
+  margin: 0 0 8px;
+  padding-left: 18px;
+}
+
+/* "Don't remember this chat" marker in the conversation list. */
+.conversation-list .conversation-memory-off-icon {
+  margin-left: 6px;
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+/* The chat header's memory toggle: the Memory panel's bulb, quiet while the chat is
+   remembered; a slashed bulb in the warning color, with "Not remembered" where there
+   is room, while it is not. */
+.conversation-memory-toggle.ant-btn {
+  flex-shrink: 0;
+  margin: 0 -4px;
+  color: var(--ant-color-text-tertiary);
+  font-size: 13px;
+}
+
+.conversation-memory-toggle.conversation-memory-off.ant-btn,
+.conversation-memory-toggle.conversation-memory-off.ant-btn:hover {
+  color: var(--ant-color-warning);
+}
+
+/* Titled sections of a rail view (Workspace, Automations). */
+.panel-section + .panel-section {
+  margin-top: 20px;
+}
+
+.panel-section-title.ant-typography {
+  display: block;
+  margin-bottom: 8px;
 }

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-08
+Last Modified: 2026-10-01
 
 Description:
     Unit coverage for the shared allocate-once string cache used by
@@ -29,10 +29,10 @@ from motet.core.commands.once import (
     store_once_text,
 )
 from motet.core.commands.suspend_policy import (
-    env_flag_enabled,
     journal_active,
     suspend_waits_if,
 )
+from motet.core.utils.env import env_flag
 
 
 class _MemRedis:
@@ -114,9 +114,9 @@ def test_load_store_round_trip() -> None:
 
 def test_shared_suspend_policy(monkeypatch) -> None:
     monkeypatch.delenv("MOTET_TURN_SUSPEND_WAITS", raising=False)
-    assert env_flag_enabled("MOTET_TURN_SUSPEND_WAITS") is False
+    assert env_flag("MOTET_TURN_SUSPEND_WAITS") is False
     monkeypatch.setenv("MOTET_TURN_SUSPEND_WAITS", "1")
-    assert env_flag_enabled("MOTET_TURN_SUSPEND_WAITS") is True
+    assert env_flag("MOTET_TURN_SUSPEND_WAITS") is True
 
     class _Ctx:
         pass

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-12-14
 
 Description:
     Unit tests for await_sdk / iter_sdk_stream / sdk_stream_scope. Official
@@ -21,6 +21,8 @@ Dependencies:
 from __future__ import annotations
 
 import asyncio
+
+import pytest
 from typing import Any, AsyncIterator, List
 
 from motet.core.models.adapters.async_sdk import (
@@ -230,6 +232,64 @@ def test_build_async_openai_caches_on_portal(monkeypatch: Any) -> None:
     reset_sdk_client_cache()
 
 
+def _fake_openai(monkeypatch: Any) -> List[Any]:
+    import sys
+    import types
+
+    built: List[Any] = []
+
+    class _Fake:
+        def __init__(self, **kwargs: Any) -> None:
+            built.append(kwargs.get("api_key"))
+
+    mod = types.ModuleType("openai")
+    mod.AsyncOpenAI = _Fake  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", mod)
+    reset_sdk_client_cache()
+    return built
+
+
+def test_the_client_cache_is_bounded_least_recently_used_first(monkeypatch: Any) -> None:
+    from motet.core.models.adapters import async_sdk
+
+    built = _fake_openai(monkeypatch)
+    monkeypatch.setattr(async_sdk, "CLIENT_CACHE_SIZE", 2)
+
+    def _cmd() -> None:
+        build_async_openai(api_key="a")
+        build_async_openai(api_key="b")
+        build_async_openai(api_key="a")  # a is now the most recent
+        build_async_openai(api_key="c")  # b goes
+        build_async_openai(api_key="a")
+        build_async_openai(api_key="b")  # built again
+
+    asyncio.run(run_sync_command_with_portal(_cmd))
+    assert built == ["a", "b", "c", "b"]
+    reset_sdk_client_cache()
+
+
+def test_a_changed_tenant_key_drops_its_clients(monkeypatch: Any) -> None:
+    from motet.core.models.adapters.async_sdk import note_key_owner
+    from motet.core.security.vault_cache_observer import VaultCacheObserver
+
+    built = _fake_openai(monkeypatch)
+    monkeypatch.setattr("motet.core.security.vault_client.get_vault_client",
+                        lambda: type("V", (), {"evict_credential": staticmethod(lambda k: 0)})())
+
+    def _cmd() -> None:
+        note_key_owner("sk-acme", "acme:openai")
+        build_async_openai(api_key="sk-acme")
+        build_async_openai(api_key="sk-globex")
+        event = type("E", (), {"data": {"credential_id": "provider:openai", "tenant_id": "acme"}})()
+        VaultCacheObserver().on_event(event)
+        build_async_openai(api_key="sk-acme")    # rebuilt
+        build_async_openai(api_key="sk-globex")  # another tenant's: still cached
+
+    asyncio.run(run_sync_command_with_portal(_cmd))
+    assert built == ["sk-acme", "sk-globex", "sk-acme"]
+    reset_sdk_client_cache()
+
+
 def test_await_sdk_overlaps_other_task_on_portal() -> None:
     started: List[str] = []
 
@@ -253,3 +313,72 @@ def test_await_sdk_overlaps_other_task_on_portal() -> None:
 
     assert asyncio.run(_main()) == "done"
     assert started == ["sdk", "other"]
+
+
+def test_sdk_clients_carry_the_timeout_and_retry_policy(monkeypatch) -> None:
+    """The SDK defaults (600 s, 2 retries) are replaced by Config's model_request_timeout_seconds and model_sdk_max_retries."""
+    # The provider SDKs are the worker image's; the Docker test image does not carry them.
+    openai = pytest.importorskip("openai", reason="the openai SDK is installed in worker images only")
+    anthropic = pytest.importorskip("anthropic", reason="the anthropic SDK is installed in worker images only")
+    from motet.core.models.adapters import async_sdk
+
+    built = []
+
+    class _Client:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", _Client)
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", _Client)
+    monkeypatch.setattr(async_sdk, "sdk_client_policy", lambda: {"timeout": 45.0, "max_retries": 1})
+    async_sdk._openai_clients.clear()
+    async_sdk._anthropic_clients.clear()
+
+    async_sdk.build_async_openai(api_key="k-policy-test", base_url="http://x")
+    async_sdk.build_async_anthropic(api_key="k-policy-test", default_headers={"a": "b"})
+    assert [(k["timeout"], k["max_retries"]) for k in built] == [(45.0, 1), (45.0, 1)]
+    assert built[0]["base_url"] == "http://x" and built[1]["default_headers"] == {"a": "b"}
+    async_sdk._openai_clients.clear()
+    async_sdk._anthropic_clients.clear()
+
+
+def test_sdk_client_policy_reads_config(monkeypatch) -> None:
+    from motet.core.models.adapters import async_sdk
+
+    monkeypatch.setenv("MOTET_MODEL_REQUEST_TIMEOUT_SECONDS", "77")
+    monkeypatch.setenv("MOTET_MODEL_SDK_MAX_RETRIES", "0")
+    assert async_sdk.sdk_client_policy() == {"timeout": 77.0, "max_retries": 0}
+
+
+def test_a_client_built_on_another_loop_is_built_again(monkeypatch: Any) -> None:
+    """A seat restored from a snapshot runs commands on a new loop; a client from the old one fails ("Event loop is closed")."""
+    built = _fake_openai(monkeypatch)
+
+    def _cmd() -> Any:
+        return build_async_openai(api_key="k")
+
+    first = asyncio.run(run_sync_command_with_portal(_cmd))   # the loop before the snapshot, closed by asyncio.run
+    second = asyncio.run(run_sync_command_with_portal(_cmd))  # the wake's loop
+
+    async def _twice() -> bool:
+        return await run_sync_command_with_portal(_cmd) is await run_sync_command_with_portal(_cmd)
+
+    assert first is not second and built == ["k", "k"]
+    assert asyncio.run(_twice()) is True and built == ["k", "k", "k"]  # one loop still shares one client
+    reset_sdk_client_cache()
+
+
+def test_a_snapshot_drops_the_cached_clients(monkeypatch: Any) -> None:
+    from motet.core.distributed import snapshot_state
+    from motet.core.models.adapters import async_sdk
+
+    built = _fake_openai(monkeypatch)
+
+    async def _build_then_snapshot() -> tuple:
+        await run_sync_command_with_portal(lambda: build_async_openai(api_key="k"))
+        return async_sdk._drop_for_snapshot(), async_sdk._drop_for_snapshot()
+
+    assert "sdk_clients" in snapshot_state.registered()
+    assert asyncio.run(_build_then_snapshot()) == (True, False)
+    assert not any(async_sdk._families()) and built == ["k"]
+    reset_sdk_client_cache()

@@ -1,7 +1,11 @@
 format_version: "1"
+type: app
+namespace: "openai-gateway"
 name: "openai-gateway"
 version: "0.1.0"
 description: >
   OpenAI-compatible gateway cookbook: Motet as a multi-provider drop-in
   for OpenAI clients (passthrough facade). No agents or tools — operator
   recipe only; see README.
+# What the code may reach through MotetContext: nothing beyond its own parts.
+permissions: {}

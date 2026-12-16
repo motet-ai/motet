@@ -18,7 +18,7 @@ def test_select_adapter_name_mock_with_openai_leftover_model() -> None:
         model_settings={},
     )
     assert selection.adapter_name == "mock"
-    assert selection.source == "env_default"
+    assert selection.source == "provider_default"
 
 
 def test_select_adapter_name_mock_small_uses_model_spec() -> None:

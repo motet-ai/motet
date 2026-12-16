@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-19
+Last Modified: 2026-10-10
 
 Description:
     Unit tests for the distributed derivation command that stores embedded
@@ -107,7 +107,7 @@ class _MotetStub:
     conversation_id = "conv-1"
     tenant_id = "tenant-1"
     principal_id = "principal-1"
-    motet_id = "motet-1"
+    project_id = "motet-1"
 
     def __init__(self) -> None:
         self.artifact_store = _ArtifactStoreStub()
@@ -193,7 +193,7 @@ class _CreateArtifactMotetStub:
     task_id = "task-1"
     tenant_id = "tenant-1"
     principal_id = "principal-1"
-    motet_id = "motet-1"
+    project_id = "motet-1"
 
     def __init__(self) -> None:
         self.dispatched: list[Any] = []
@@ -245,7 +245,7 @@ class _OCRArtifactStoreStub:
             created_at=0.0,
             tenant_id="tenant-1",
             principal_id="principal-1",
-            motet_id="motet-1",
+            project_id="motet-1",
         )
         self.image_meta = SimpleNamespace(
             id="embedded-1",
@@ -263,7 +263,7 @@ class _OCRArtifactStoreStub:
             created_at=0.0,
             tenant_id="tenant-1",
             principal_id="principal-1",
-            motet_id="motet-1",
+            project_id="motet-1",
         )
 
     def get_metadata(self, artifact_id: str) -> Any:
@@ -289,7 +289,7 @@ class _OCREmbeddedImageMotetStub:
     conversation_id = "conv-1"
     tenant_id = "tenant-1"
     principal_id = "principal-1"
-    motet_id = "motet-1"
+    project_id = "motet-1"
 
     def __init__(self) -> None:
         self.artifact_store = _OCRArtifactStoreStub()

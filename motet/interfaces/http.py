@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-28
+Last Modified: 2026-12-11
 
 Description:
     FastAPI-based HTTP interface for the Motet distributed framework.
@@ -28,8 +28,40 @@ Notes:
     - Supports both REST API and WebSocket communication
     - Includes web-based UI for system monitoring
     - Integrates with distributed orchestration system
+    - Each request is its principal's tenant's work
+      (``tenant_valkey_sleep.waking``). A platform admin's change (any
+      method but GET, HEAD and OPTIONS) is also the work of the tenant it
+      names, in a tenant route's path (``/api/v1/tenants/{tenant_id}/...``)
+      or the ``tenant_id`` query parameter (``request_named_tenant``). Only
+      those tenants' sleeping Valkeys wake; reads of another tenant, health
+      checks and scrapes wake none
+    - Cross-origin answers come from ``ProviderOriginCors``
+      (``api/shared/provider_origins.py``), outside the stack's own CORS: it
+      answers the origins the organizations' enabled identity providers
+      list, without credentials, and leaves every other origin to the
+      stack's CORS settings
+    - The request middleware reads the principal only to label the log
+      context and wake the tenant (``labels_only=True``); each route's own
+      dependency authorizes it
+    - Registers the public error handlers (``api/shared/errors.py``): API
+      failures answer with a status, ``detail``, ``code`` and retry hint
     - Provides comprehensive health and metrics endpoints
-    - ``GET /health`` is liveness only (cheap Redis PING + component presence).
+    - ``GET /health`` is liveness only (cheap Redis PING + component presence),
+      plus a ``platform`` status line: the freshest platform member
+      heartbeat's age, ``ok`` / ``degraded`` / ``stale`` / ``down``, how
+      many members are live and how many report platform commands missing
+      (with the commands). A stale or missing heartbeat logs
+      ``platform_heartbeat_stale``; a member missing platform commands logs
+      ``platform_commands_missing``. ``/metrics`` carries
+      ``motet_platform_heartbeat_age_seconds``,
+      ``motet_platform_members_live`` and
+      ``motet_platform_members_missing_commands`` for alarms, and each
+      platform member's last audit ingest pass
+      (``motet_audit_ingest_pass_ms``,
+      ``motet_audit_ingest_last_pass_age_seconds``), and the fleet's model
+      and tool call totals from the command audit record
+      (``motet_model_calls_total``, ``motet_tool_calls_total`` and their
+      errors and duration histograms).
       Docker probes this path; a Valkey FT.SEARCH here blocks the asyncio loop
       and stalls Chat Explorer SSE. Use ``GET /health/vector`` for index probes.
     - ``GET /api/v1/version`` reports Motet product versions (API, workers,
@@ -51,33 +83,61 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime
-from typing import AsyncGenerator, List, Optional, Any
-import os
+from typing import Any, Optional
 import httpx
 
-from fastapi import FastAPI, HTTPException, Header, Body, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.websockets import WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, Response, FileResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import JSONResponse, HTMLResponse, Response, FileResponse
 from pathlib import Path
-from pydantic import BaseModel
 
 from .._version import get_version
-from ..core import MotetStack, Message, Config
-from ..core.constants import DEFAULT_REDIS_URL
-from ..core.models import list_models, model_supports
+from ..core.config import Config, get_config, own_config
+from ..core.stack import MotetStack
 from ..core.observability.logging import setup_logging
 from ..core.observability import trace_store as tracing
 import structlog
-from ..core.tools import registry as tools
-from ..core.workers import global_bus
-import redis
-import json
+from motet.core.utils.env import env_flag
 
 logger = structlog.get_logger(__name__)
+
+
+# Segments under ``/api/v1/tenants/`` that are not a tenant id (the collection's own routes).
+_TENANT_COLLECTION_ROUTES = frozenset({"domains", "ensure-defaults"})
+
+
+def request_path_tenant(path: str) -> str:
+    """The tenant a tenant route acts on (``/api/v1/tenants/{tenant_id}/...``), or "" for any other path."""
+    prefix = "/api/v1/tenants/"
+    if not path.startswith(prefix):
+        return ""
+    tenant = path[len(prefix):].split("/", 1)[0].strip().lower()
+    return "" if not tenant or tenant in _TENANT_COLLECTION_ROUTES else tenant
+
+
+def request_named_tenant(method: str, path: str, query_tenant: Optional[str], principal: Any) -> str:
+    """The other tenant a platform admin's change acts on, or "": the request is that tenant's work too.
+
+    A request is its principal's tenant's work and wakes no other tenant's
+    Valkey. A platform admin changing something in another tenant names it
+    in a tenant route's path or in the ``tenant_id`` query parameter; that
+    tenant must be reachable for the change and for its audit row, so the
+    request wakes it. A read wakes no one (a sleeping tenant's reads answer
+    from its stored records), and nobody but a platform admin can act in
+    another tenant, so nobody else's request widens what wakes.
+    """
+    from motet.core.distributed.tenant_keys import is_platform_tenant_id, normalize_tenant_id
+    from motet.core.security.platform_roles import is_platform_admin_roles
+
+    from .api.shared.platform_actions import ALL_TENANTS, SAFE_METHODS
+
+    if principal is None or method.upper() in SAFE_METHODS:
+        return ""
+    if not is_platform_admin_roles(getattr(principal, "roles", None) or [], getattr(principal, "tenant_id", None)):
+        return ""
+    tenant = request_path_tenant(path) or normalize_tenant_id(query_tenant)
+    return "" if not tenant or tenant == ALL_TENANTS or is_platform_tenant_id(tenant) else tenant
 
 
 def _request_is_secure(request: Request) -> bool:
@@ -137,6 +197,9 @@ from contextlib import asynccontextmanager
 async def _lifespan(app: FastAPI):
     """Startup and shutdown lifecycle for the FastAPI app."""
     # --- startup ---
+    from ..core.utils.env import enforce_stack_policy
+
+    enforce_stack_policy("api")  # a production stack never runs in debug mode
     # Register core command types in this process. Workers do the same at init
     # (worker_initialization.py); without it the API's local registry is empty on
     # a cold start and /commands endpoints 404 on core types the workers can run.
@@ -154,16 +217,21 @@ async def _lifespan(app: FastAPI):
     await start_event_observers()
     logger.info("EventObserverManager started")
 
-    from ..core.security.vault_cache_observer import register_vault_cache_observer
-    register_vault_cache_observer()
-    logger.info("Vault Cache Observer registered")
+    # User grants: the API creates the signing key (a tenant can turn grants
+    # on while the platform default is off); the platform worker only loads
+    # it. A failure is loud but not fatal: commands then run without grants
+    # and the checks count them.
+    try:
+        from ..core.security.user_grant_dispatch import user_grant_mode
+        from ..core.security.user_grant_keys import grant_key_ring
 
-    from ..core.security.oauth_token_refresher import start_token_refresher
-    await start_token_refresher()
-    logger.info("OAuth Token Refresher started")
+        ring = await asyncio.to_thread(grant_key_ring, create=True)
+        logger.info("user_grant_signing_key_ready", kid=ring.kid, default_mode=user_grant_mode())
+    except Exception as e:
+        logger.error("user_grant_signing_key_unavailable", error=str(e), exc_info=True)
 
     try:
-        cfg = Config()
+        cfg = get_config()
         if bool(getattr(cfg, "seed_model_profiles_on_startup", False)):
             from ..core.models.profile_seeding import seed_model_profiles_if_configured
             result = await seed_model_profiles_if_configured(cfg)
@@ -178,10 +246,6 @@ async def _lifespan(app: FastAPI):
     from ..core.workers import stop_event_observers
     await stop_event_observers()
     logger.info("EventObserverManager stopped")
-
-    from ..core.security.oauth_token_refresher import stop_token_refresher
-    await stop_token_refresher()
-    logger.info("OAuth Token Refresher stopped")
 
 
 # Swagger UI / ReDoc are light-theme UIs. Without an opaque page background they
@@ -199,7 +263,7 @@ _API_DOCS_LIGHT_SCHEME_HEAD = """
 
 def _with_light_api_docs_scheme(response: HTMLResponse) -> HTMLResponse:
     """Inject light color-scheme + opaque white background into docs HTML."""
-    html = response.body.decode("utf-8")
+    html = bytes(response.body).decode("utf-8")
     if "</head>" in html:
         html = html.replace("</head>", f"{_API_DOCS_LIGHT_SCHEME_HEAD}</head>", 1)
     else:
@@ -237,6 +301,14 @@ def create_app() -> FastAPI:
             {
                 "name": "vault",
                 "description": "Secure credential storage and management",
+            },
+            {
+                "name": "bundles",
+                "description": "A bundle's secrets and credential space in a tenant",
+            },
+            {
+                "name": "providers",
+                "description": "An organization's model provider keys and provider policy",
             },
             {
                 "name": "debug",
@@ -288,7 +360,11 @@ def create_app() -> FastAPI:
             },
             {
                 "name": "oauth",
-                "description": "OAuth authentication flows for MCP servers and integrations",
+                "description": "The sign-in flow for MCP servers and integrations",
+            },
+            {
+                "name": "lockbox",
+                "description": "A person's lockbox: the accounts and tokens agents use for them",
             },
             {
                 "name": "artifacts",
@@ -304,7 +380,6 @@ def create_app() -> FastAPI:
             },
         ]
     )
-    templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 
     from fastapi.openapi.docs import (
         get_redoc_html,
@@ -312,17 +387,21 @@ def create_app() -> FastAPI:
         get_swagger_ui_oauth2_redirect_html,
     )
 
+    # FastAPI's defaults: this app leaves both set, so neither is ever None here.
+    openapi_url = app.openapi_url or "/openapi.json"
+    oauth2_redirect_url = app.swagger_ui_oauth2_redirect_url or "/docs/oauth2-redirect"
+
     @app.get("/docs", include_in_schema=False)
     async def swagger_ui_html() -> HTMLResponse:
         return _with_light_api_docs_scheme(
             get_swagger_ui_html(
-                openapi_url=app.openapi_url,
+                openapi_url=openapi_url,
                 title=f"{app.title} - Swagger UI",
-                oauth2_redirect_url=app.swagger_ui_oauth2_redirect_url,
+                oauth2_redirect_url=oauth2_redirect_url,
             )
         )
 
-    @app.get(app.swagger_ui_oauth2_redirect_url, include_in_schema=False)
+    @app.get(oauth2_redirect_url, include_in_schema=False)
     async def swagger_ui_redirect() -> HTMLResponse:
         return get_swagger_ui_oauth2_redirect_html()
 
@@ -330,7 +409,7 @@ def create_app() -> FastAPI:
     async def redoc_html() -> HTMLResponse:
         return _with_light_api_docs_scheme(
             get_redoc_html(
-                openapi_url=app.openapi_url,
+                openapi_url=openapi_url,
                 title=f"{app.title} - ReDoc",
             )
         )
@@ -340,7 +419,7 @@ def create_app() -> FastAPI:
     # Use SPA fallback (serve index.html for non-file paths) so client-side routes work on refresh.
     # Set explicit media types for assets so JS/CSS/fonts load correctly (e.g. on EC2).
     _static_root = Path("/app/static")
-    _chat_explorer = _static_root / "chat-explorer"
+    _chat_explorer = _static_root / "chat"
     _manage = _static_root / "manage"
 
     def _media_type_for(path: Path) -> str | None:
@@ -373,15 +452,15 @@ def create_app() -> FastAPI:
                 return FileResponse(safe, media_type=mt) if mt else FileResponse(safe)
             return FileResponse(_chat_explorer / "index.html", media_type="text/html")
 
-        @app.get("/chat-explorer", include_in_schema=False)
+        @app.get("/chat", include_in_schema=False)
         def chat_explorer_index():
             return _serve_chat_explorer_spa("")
 
-        @app.get("/chat-explorer/", include_in_schema=False)
+        @app.get("/chat/", include_in_schema=False)
         def chat_explorer_index_slash():
             return _serve_chat_explorer_spa("")
 
-        @app.get("/chat-explorer/{full_path:path}", include_in_schema=False)
+        @app.get("/chat/{full_path:path}", include_in_schema=False)
         def chat_explorer_spa(full_path: str):
             return _serve_chat_explorer_spa(full_path)
     if _manage.is_dir():
@@ -412,9 +491,8 @@ def create_app() -> FastAPI:
 
     # Rate limiting structures (memory or redis)
     from collections import defaultdict, deque
-    import time
-    request_log = defaultdict(deque)
-    cfg = Config()
+    defaultdict(deque)
+    cfg = own_config()
 
     _cors_origins = [o.strip() for o in (cfg.cors_allowed_origins or "").split(",") if o.strip()]
     _cors_methods = [m.strip() for m in cfg.cors_allowed_methods.split(",") if m.strip()]
@@ -427,55 +505,47 @@ def create_app() -> FastAPI:
             allow_methods=_cors_methods,
             allow_headers=_cors_headers,
         )
-    from ..core.security.auth import validate_insecure_principal_header_policy
+    from .api.shared.provider_origins import ProviderOriginCors
+
+    # An application signed in through an organization's identity provider calls from its own origin.
+    app.add_middleware(ProviderOriginCors, static_origins=_cors_origins, allow_methods=_cors_methods,
+                       allow_headers=_cors_headers)
+    from .api.shared.platform_actions import PlatformActionAudit
+
+    # A platform admin's successful write in another tenant goes on that tenant's audit record.
+    app.add_middleware(PlatformActionAudit)
+    from ..core.security.auth import client_ip as _client_ip, validate_insecure_principal_header_policy
 
     validate_insecure_principal_header_policy(cfg)
     # Optional OpenTelemetry setup
     try:
         from ..core.observability import setup_tracing as _setup_tracing
         _setup_tracing(cfg.otel_enabled, cfg.otel_exporter, cfg.otel_otlp_endpoint)
-    except Exception:
-        pass  # optional tracing; proceed without if unavailable
+    except Exception as exc:
+        # Tracing is optional: the API runs without it.
+        logger.warning("api_tracing_setup_failed", error=str(exc), error_type=type(exc).__name__)
     stack = MotetStack(cfg)
     # Provide runtime stack to tools for store access
     try:
         from ..core.tools import registry as _tools_registry
         _tools_registry.set_runtime_stack(stack)
-    except Exception:
-        pass  # optional tools registry setup; proceed without
+    except Exception as exc:
+        logger.warning("api_tools_runtime_stack_failed", error=str(exc), error_type=type(exc).__name__)
     # expose for background jobs/tests
     try:
         app.state.stack = stack
-    except Exception:
-        pass  # optional app state; proceed without
-    # Optional: MCP tool discovery (uses MotetMCPClient for Option 3.5 architecture)
-    # Note: MCP tools are now auto-discovered by MCPInstanceManager in worker processes.
-    # This section is kept for backward compatibility but is typically not needed.
-    try:
-        if getattr(cfg, "mcp_enabled", False):
-            print("MCP enabled - tools are managed by MCPInstanceManager in workers")
-    except Exception:
-        pass  # optional MCP config print; non-critical
-    # In-memory session manager (server-side history window)
-    try:
-        from .sessions import SessionManager
-        app.state.sessions = SessionManager(window_messages=int(getattr(cfg, "conversation_context_window", 10)))
-    except Exception:
-        app.state.sessions = None
-
+    except Exception as exc:
+        logger.warning("api_app_state_stack_failed", error=str(exc), error_type=type(exc).__name__)
     # Initialize state management systems for API process
     try:
         # Initialize state registry using unified Redis manager
         from ..core.distributed.state_registry import initialize_state_registry
         initialize_state_registry()
-        
-        # Initialize state-aware router
-        from ..core.distributed.state_aware_routing import initialize_state_aware_router
-        initialize_state_aware_router()
-        
-        print("✅ State management systems initialized in API process")
+
+        print("✅ State registry initialized in API process")
     except Exception as e:
         print(f"⚠️  State management initialization failed: {e}")
+        logger.warning("api_state_registry_init_failed", error=str(e), error_type=type(e).__name__)
         # Continue without state management - execution tracking still works
 
     log = structlog.get_logger()
@@ -484,21 +554,21 @@ def create_app() -> FastAPI:
     # Dev-only Vite proxy for Ant Design X prototype HMR (optional)
     # Enable with MOTET_DEV_VITE_PROXY=true (defaults to http://localhost:5173)
     import os as _os  # ensure local binding for env checks
-    if _os.getenv("MOTET_DEV_VITE_PROXY", "").lower() in {"1", "true", "yes"}:
+    if env_flag("MOTET_DEV_VITE_PROXY"):
         VITE_TARGET = _os.getenv("MOTET_DEV_VITE_TARGET", "http://localhost:5173")
-        VITE_PATHS = ["/chat-explorer", "/@vite", "/src", "/node_modules"]
+        VITE_PATHS = ["/chat", "/@vite", "/src", "/node_modules"]
         
         # Admin Dashboard Vite Dev Server (optional, port 5174)
         ADMIN_VITE_TARGET = _os.getenv("MOTET_DEV_ADMIN_VITE_TARGET", "http://localhost:5174")
 
         async def proxy_http_base(request: Request):
-            """Proxy handler for base paths (e.g., /chat-explorer)."""
-            # Map /chat-explorer to Vite's /chat-explorer/
+            """Proxy handler for base paths (e.g., /chat)."""
+            # Map /chat to Vite's /chat/
             path = request.url.path
-            if path == "/chat-explorer" or path == "/chat-explorer/":
-                vite_path = "/chat-explorer/"
-            elif path.startswith("/chat-explorer/"):
-                # Keep the full path for Vite (it knows about /chat-explorer/ base)
+            if path == "/chat" or path == "/chat/":
+                vite_path = "/chat/"
+            elif path.startswith("/chat/"):
+                # Keep the full path for Vite (it knows about /chat/ base)
                 vite_path = path
             else:
                 vite_path = path
@@ -531,10 +601,10 @@ def create_app() -> FastAPI:
                 )
 
         async def proxy_http(request: Request, full_path: str):
-            """Proxy handler for subpaths (e.g., /chat-explorer/...)."""
-            # Keep the full path for Vite (it knows about /chat-explorer/ base)
+            """Proxy handler for subpaths (e.g., /chat/...)."""
+            # Keep the full path for Vite (it knows about /chat/ base)
             path = request.url.path
-            if path.startswith("/chat-explorer/"):
+            if path.startswith("/chat/"):
                 vite_path = path
             else:
                 vite_path = path
@@ -568,11 +638,11 @@ def create_app() -> FastAPI:
 
         try:
             import websockets
-        except Exception:
+        except ImportError:
             websockets = None  # type: ignore
 
         async def proxy_ws_base(websocket: WebSocket):
-            """WebSocket proxy for base paths (e.g., /chat-explorer)."""
+            """WebSocket proxy for base paths (e.g., /chat)."""
             await proxy_ws(websocket, "")
 
         async def proxy_ws(websocket: WebSocket, full_path: str = ""):
@@ -583,10 +653,10 @@ def create_app() -> FastAPI:
             qs = websocket.url.query
             
             # Map paths similar to HTTP proxy - keep full path for Vite
-            if path == "/chat-explorer" or path.startswith("/chat-explorer/"):
-                # Keep the full path for Vite (it knows about /chat-explorer/ base)
-                if path == "/chat-explorer":
-                    vite_path = "/chat-explorer/"
+            if path == "/chat" or path.startswith("/chat/"):
+                # Keep the full path for Vite (it knows about /chat/ base)
+                if path == "/chat":
+                    vite_path = "/chat/"
                 else:
                     vite_path = path
             elif path.startswith("/@vite") or path.startswith("/src") or path.startswith("/node_modules"):
@@ -615,11 +685,14 @@ def create_app() -> FastAPI:
                                 await target_ws.send(msg)
                         except (WebSocketDisconnect, Exception) as e:
                             if not isinstance(e, WebSocketDisconnect):
-                                log.debug("WebSocket client->target error", path=path, error=str(e))
+                                log.warning("vite_ws_client_to_target_failed", path=path, error=str(e),
+                                            error_type=type(e).__name__)
                             try:
                                 await target_ws.close()
-                            except Exception:
-                                pass  # best-effort close; target may be gone
+                            except Exception as close_err:
+                                # Best-effort close; the target may be gone.
+                                log.warning("vite_ws_target_close_failed", path=path, error=str(close_err),
+                                            error_type=type(close_err).__name__)
 
                     async def _target_to_client():
                         try:
@@ -631,19 +704,24 @@ def create_app() -> FastAPI:
                                     await websocket.send_text(msg)
                         except (WebSocketDisconnect, Exception) as e:
                             if not isinstance(e, WebSocketDisconnect):
-                                log.debug("WebSocket target->client error", path=path, error=str(e))
+                                log.warning("vite_ws_target_to_client_failed", path=path, error=str(e),
+                                            error_type=type(e).__name__)
                             try:
                                 await websocket.close()
-                            except Exception:
-                                pass  # best-effort close; client may be gone
+                            except Exception as close_err:
+                                # Best-effort close; the client may be gone.
+                                log.warning("vite_ws_client_close_failed", path=path, error=str(close_err),
+                                            error_type=type(close_err).__name__)
 
                     await asyncio.gather(_client_to_target(), _target_to_client(), return_exceptions=True)
             except Exception as e:
                 log.warning("WebSocket proxy connection failed", path=path, target=target, error=str(e))
                 try:
                     await websocket.close(code=1011)
-                except Exception:
-                    pass  # best-effort close on proxy error
+                except Exception as close_err:
+                    # Best-effort close on a proxy error.
+                    log.warning("vite_ws_close_failed", path=path, error=str(close_err),
+                                error_type=type(close_err).__name__)
 
         for prefix in VITE_PATHS:
             # Match base path exactly
@@ -662,8 +740,8 @@ def create_app() -> FastAPI:
             )
             # WebSocket routes for subpaths
             app.add_api_websocket_route(f"{prefix}/{{full_path:path}}", proxy_ws)
-            # Also handle base path for WebSocket (e.g., /chat-explorer)
-            if prefix == "/chat-explorer":
+            # Also handle base path for WebSocket (e.g., /chat)
+            if prefix == "/chat":
                 app.add_api_websocket_route(prefix, proxy_ws_base)
 
         # Motet management app (ops-dashboard) proxy routes (ADR-0066); served at /manage
@@ -751,34 +829,9 @@ def create_app() -> FastAPI:
             include_in_schema=False,
         )
 
-    @app.get("/ops", include_in_schema=False)
-    @app.get("/ops/{full_path:path}", include_in_schema=False)
-    async def ops_retired(full_path: str = ""):
-        """Legacy Jinja /ops dashboard is retired; send bookmarks to /manage."""
-        target = "/manage/" + full_path if full_path else "/manage"
-        return RedirectResponse(url=target, status_code=308)
-
     @app.get("/", include_in_schema=False)
     async def root():
         return JSONResponse({"name": "Motet API", "version": app.version})
-
-    @app.get("/favicon.ico", include_in_schema=False)
-    async def favicon():
-        # Proxy favicon requests to Vite if proxy is enabled
-        if _os.getenv("MOTET_DEV_VITE_PROXY", "").lower() in {"1", "true", "yes"}:
-            try:
-                VITE_TARGET = _os.getenv("MOTET_DEV_VITE_TARGET", "http://localhost:5173")
-                async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
-                    resp = await client.get(f"{VITE_TARGET}/chat-explorer/favicon.ico")
-                    if resp.status_code == 200:
-                        return Response(
-                            content=await resp.aread(),
-                            status_code=resp.status_code,
-                            media_type=resp.headers.get("content-type", "image/x-icon"),
-                        )
-            except Exception:
-                pass  # optional favicon from Vite; 404 fallback is fine
-        return Response(status_code=404)
 
     # API v1 endpoints (ADR-0053). Load each router individually so one failure doesn't drop all.
     _API_V1_PACKAGE = "motet.interfaces.api.v1"
@@ -787,8 +840,11 @@ def create_app() -> FastAPI:
         "tools", "memories", "conversations", "models", "chat",
         "service_accounts", "events", "identity", "oauth", "auth",
         "artifacts", "cost", "developer_docs", "deploy", "agents", "devices",
-        "image_stacks", "workspace_containers", "skills", "tenants", "surfaces",
-        "tasks", "mcp", "version",
+        "image_stacks", "workspaces", "previews", "skills", "tenants", "surfaces", "bundles", "providers",
+        "tasks", "mcp", "version", "seats", "audit", "grants", "logs",
+        "handlers", "webhooks", "cases", "privacy", "support", "tool_policy", "approvals",
+        "action_record", "checks", "health", "people", "lockbox", "lockbox_organization", "services",
+        "identity_providers",
     ]
     import importlib
     _registered = []
@@ -846,16 +902,9 @@ def create_app() -> FastAPI:
                 exc_info=True,
             )
 
-    from ..core.security import require_api_key as _sec_require_api_key
-    from ..core.security import require_jwt_if_configured as _sec_require_jwt
-    from ..core.security import extract_principal as _sec_extract_principal
-    def _require_api_key(header_value: Optional[str]) -> None:
-        _sec_require_api_key(cfg, header_value)
+    from ..core.security.auth import extract_principal as _sec_extract_principal
 
-    def _require_jwt_if_configured(request: Request) -> None:
-        _sec_require_jwt(cfg, request)
-
-    from ..core.security import RateLimiter as _RateLimiter
+    from ..core.security.ratelimit import RateLimiter as _RateLimiter
     _rl = _RateLimiter(
         backend=cfg.rate_limit_backend,
         redis_url=cfg.redis_url,
@@ -864,6 +913,10 @@ def create_app() -> FastAPI:
     )
     def _rate_limit(client_id: str) -> None:
         _rl.check(client_id)
+
+    # Public error contract: code, user-safe message, retry hint.
+    from .api.shared.errors import register_error_handlers
+    register_error_handlers(app)
 
     # request/trace id middleware & basic metrics
     import uuid
@@ -877,33 +930,22 @@ def create_app() -> FastAPI:
     AUTH_LATENCY = Histogram("motet_auth_latency_seconds", "Authentication latency", ["auth_type"], registry=REGISTRY)
     try:
         set_registry(REGISTRY)
-        
-        # Initialize distributed metrics collector
-        from ..core.observability.distributed_metrics import initialize_distributed_metrics
-        import redis.asyncio as redis
-        import os
-        
-        redis_url = os.getenv('MOTET_REDIS_URL', DEFAULT_REDIS_URL)
-        redis_client = redis.from_url(redis_url)
-        initialize_distributed_metrics(redis_client)
-        
     except Exception as exc:
-        try:
-            log.warning("metrics_registry_set_failed", error=str(exc))
-        except Exception:
-            pass  # logging fallback; must not crash startup
+        log.warning("metrics_registry_set_failed", error=str(exc), error_type=type(exc).__name__)
+
+    _NOT_TENANT_WORK = ("/metrics", "/health", "/healthz", "/api/v1/health")
 
     @app.middleware("http")
     async def add_trace_and_metrics(request: Request, call_next):
         trace_id = request.headers.get("X-Trace-Id") or uuid.uuid4().hex
         request.state.trace_id = trace_id
         try:
-            import structlog
             from structlog.contextvars import bind_contextvars
 
             bind_contextvars(trace_id=trace_id)
-        except Exception:
-            pass  # optional trace context; proceed without
+        except Exception as exc:
+            # Trace context is optional; once per request, so no traceback.
+            log.warning("request_trace_context_bind_failed", error=str(exc), error_type=type(exc).__name__)
         # start trace if enabled
         try:
             # Attach identity if present
@@ -912,7 +954,7 @@ def create_app() -> FastAPI:
             auth_status = "failure"
             auth_start = time.time()
             try:
-                principal = _sec_extract_principal(cfg, request)
+                principal = _sec_extract_principal(cfg, request, labels_only=True)
                 if principal:
                     auth_status = "success"
                     # Determine auth type
@@ -925,7 +967,8 @@ def create_app() -> FastAPI:
                         auth_type = "header"
                 else:
                     auth_type = "none"
-            except Exception as e:
+            except Exception as exc:
+                log.warning("request_principal_extract_failed", path=str(request.url.path), error=str(exc), error_type=type(exc).__name__)
                 auth_type = "error"
                 auth_status = "failure"
                 principal = None
@@ -935,41 +978,39 @@ def create_app() -> FastAPI:
                 AUTH_ATTEMPTS.labels(auth_type=auth_type, status=auth_status).inc()
                 if auth_type != "none":
                     AUTH_LATENCY.labels(auth_type=auth_type).observe(auth_duration)
-            except Exception:
-                pass  # metrics optional; must not break request
+            except Exception as exc:
+                # Metrics are optional; they must not break the request.
+                log.warning("request_auth_metrics_failed", error=str(exc), error_type=type(exc).__name__)
             try:
                 request.state.principal = principal
                 request.state.tenant_id = getattr(principal, "tenant_id", None) if principal else None
-                request.state.motet_id = getattr(principal, "motet_id", None) if principal else None
-            except Exception:
-                pass  # state assignment optional; proceed with defaults
+            except Exception as exc:
+                log.warning("request_state_principal_failed", error=str(exc), error_type=type(exc).__name__)
             try:
                 from structlog.contextvars import bind_contextvars as _bind
+                # No project here: the request's project is chosen and checked
+                # after authentication (shared.projects.with_request_project
+                # binds it), and a tenant or platform route has none.
                 _bind(
                     principal_id=(getattr(principal, "id", None) if principal else None),
                     tenant_id=getattr(request.state, "tenant_id", None),
-                    motet_id=getattr(request.state, "motet_id", None)
                 )
-            except Exception:
-                pass  # trace context optional; proceed without
+            except Exception as exc:
+                log.warning("request_identity_context_bind_failed", error=str(exc), error_type=type(exc).__name__)
             tracing.start_trace(trace_id, {
                 "path": str(request.url.path),
                 "method": request.method,
                 "tenant_id": getattr(request.state, "tenant_id", None),
                 "principal_id": getattr(principal, "id", None) if principal else None,
-                "motet_id": getattr(request.state, "motet_id", None)
             })
         except Exception as exc:
-            try:
-                log.warning("trace_start_failed", error=str(exc))
-            except Exception:
-                pass  # logging fallback; must not break middleware
+            log.warning("trace_start_failed", error=str(exc), error_type=type(exc).__name__)
         # Global rate limiting (per-principal or per-IP)
         # Skip static assets, health checks, and dev proxy paths
         _rl_path = request.url.path
         _skip_rl = (
             _rl_path == "/health"
-            or _rl_path.startswith("/chat-explorer/")
+            or _rl_path.startswith("/chat/")
             or _rl_path.startswith("/manage/")
             or _rl_path.startswith("/@vite")
             or _rl_path.startswith("/src/")
@@ -980,32 +1021,45 @@ def create_app() -> FastAPI:
         if not _skip_rl:
             try:
                 _principal = getattr(request.state, "principal", None)
-                client_id = (getattr(_principal, "id", None) if _principal else None) or (request.client.host if request.client else "unknown")
+                client_id = (getattr(_principal, "id", None) if _principal else None) or _client_ip(request)
                 _rate_limit(client_id)
+                # Tenant-aggregate budget (requests_per_minute on the tenant
+                # compute-domain record): a tenant with many principals is
+                # capped as a tenant, not only per principal.
+                _tenant_id = getattr(_principal, "tenant_id", None) if _principal else None
+                if _tenant_id:
+                    _rl.check_tenant(_tenant_id)
             except HTTPException:
                 raise
-            except Exception:
-                pass  # rate limiter failure must not block requests
+            except Exception as exc:
+                # A rate limiter failure must not block the request.
+                log.warning("request_rate_limit_check_failed", path=_rl_path, error=str(exc), error_type=type(exc).__name__)
         start = time.time()
-        response = await call_next(request)
+        if request.url.path.startswith(_NOT_TENANT_WORK):
+            response = await call_next(request)
+        else:
+            from motet.core.distributed.tenant_valkey_sleep import waking
+
+            # A request is its principal's tenant's work: that tenant's sleeping Valkey wakes when the request
+            # reaches it, and no other tenant's does (the app runs in a copy of this context), but the tenant a
+            # platform admin's change names. Scrapes, health checks and unauthenticated requests are no tenant's
+            # work and wake nothing.
+            named = request_named_tenant(request.method, request.url.path, request.query_params.get("tenant_id"),
+                                         getattr(request.state, "principal", None))
+            with waking(getattr(request.state, "tenant_id", None), named):
+                response = await call_next(request)
         duration = time.time() - start
         try:
             REQ_COUNTER.labels(request.method, request.url.path, str(response.status_code)).inc()
             LATENCY.labels(request.method, request.url.path).observe(duration)
         except Exception as exc:
-            try:
-                log.warning("metrics_record_failed", error=str(exc))
-            except Exception:
-                pass  # logging fallback; must not break response
+            log.warning("metrics_record_failed", error=str(exc), error_type=type(exc).__name__)
         _apply_security_headers(request, response, cfg)
         response.headers["X-Trace-Id"] = trace_id
         try:
             tracing.end_trace(trace_id, {"status": response.status_code, "duration": duration})
         except Exception as exc:
-            try:
-                log.warning("trace_end_failed", error=str(exc))
-            except Exception:
-                pass  # logging fallback; must not break response
+            log.warning("trace_end_failed", error=str(exc), error_type=type(exc).__name__)
         return response
 
 
@@ -1021,7 +1075,9 @@ def create_app() -> FastAPI:
             from motet.core.distributed.redis_manager import get_redis_client
 
             redis_ok = bool(await get_redis_client().ping())
-        except Exception:
+        except Exception as exc:
+            # Docker polls this every few seconds: no traceback.
+            log.warning("health_redis_ping_failed", error=str(exc), error_type=type(exc).__name__)
             redis_ok = False
         return JSONResponse(
             {
@@ -1032,8 +1088,34 @@ def create_app() -> FastAPI:
                     "vector": bool(getattr(stack, "vector", None)),
                     "orchestrator": bool(getattr(stack, "orchestrator", None)),
                 },
+                # The platform members' heartbeats: wakes, releases and
+                # schedule fires stop while every member is stale or down.
+                "platform": await _platform_status_line() if redis_ok else {"status": "unknown"},
             }
         )
+
+    async def _platform_status_line() -> dict:
+        import asyncio as _asyncio
+
+        from motet.core.workers.platform_member import STALE_HEARTBEAT_S, platform_status
+
+        try:
+            status = await _asyncio.to_thread(platform_status)
+        except Exception as exc:
+            log.warning("health_platform_status_failed", error=str(exc), error_type=type(exc).__name__)
+            return {"status": "unknown", "error": str(exc)}
+        if status.get("status") in ("stale", "down"):
+            log.error("platform_heartbeat_stale", status=status.get("status"),
+                      heartbeat_age_seconds=status.get("heartbeat_age_seconds"), threshold_seconds=STALE_HEARTBEAT_S,
+                      members_live=status.get("members_live"))
+        if status.get("members_missing_commands"):
+            log.error("platform_commands_missing", members_missing_commands=status.get("members_missing_commands"),
+                      missing_commands=status.get("missing_commands"),
+                      members=[{key: m.get(key) for key in ("worker_id", "boot_id", "registry_size", "missing_commands")}
+                               for m in status.get("members") or [] if m.get("commands_ok") is False])
+        return {key: status.get(key) for key in (
+            "status", "heartbeat_age_seconds", "members_live", "members_missing_commands", "missing_commands",
+        )}
 
 
     @app.get("/metrics", include_in_schema=False)
@@ -1043,28 +1125,75 @@ def create_app() -> FastAPI:
             await _get_principal(request)
         from fastapi import Response
         
-        # Get local metrics from HTTP server
-        local_metrics = generate_latest(REGISTRY).decode('utf-8')
-        
-        # Get distributed metrics from workers
-        try:
-            from ..core.observability.distributed_metrics import get_distributed_metrics_collector, format_prometheus_metrics
-            
-            collector = get_distributed_metrics_collector()
-            if collector:
-                worker_metrics_samples = await collector.get_all_metrics()
-                worker_metrics = format_prometheus_metrics(worker_metrics_samples)
-                
-                # Combine local and worker metrics
-                combined_metrics = local_metrics + worker_metrics
-            else:
-                combined_metrics = local_metrics
-                
-        except Exception as e:
-            # If distributed metrics fail, just return local metrics
-            combined_metrics = local_metrics
-        
+        # This process's own registry; the fleet's figures follow, from the platform Valkey.
+        combined_metrics = generate_latest(REGISTRY).decode('utf-8')
+        combined_metrics += await _platform_metrics()
+        combined_metrics += await _alarm_metrics()
+        combined_metrics += await _ingest_metrics()
         return Response(content=combined_metrics.encode('utf-8'), media_type=CONTENT_TYPE_LATEST)
+
+    async def _ingest_metrics() -> str:
+        """The audit ingest's last pass per platform member, and the fleet's model and tool call totals."""
+        import asyncio as _asyncio
+
+        from motet.core.audit import totals
+        from motet.core.audit.ingest import ingest_metrics_lines
+        from motet.core.distributed.redis_manager import get_sync_redis_client
+
+        def _lines() -> str:
+            client = get_sync_redis_client("audit_metrics")
+            return ingest_metrics_lines(client) + totals.metrics_lines(client)
+
+        try:
+            return await _asyncio.to_thread(_lines)
+        except Exception as exc:
+            logger.warning("ingest_metrics_unavailable", error=str(exc), error_type=type(exc).__name__)
+            return ""
+
+    async def _alarm_metrics() -> str:
+        """The alarm counters (``motet_alarm_total{alarm,label}``): conditions that lost data or stood a guard down."""
+        import asyncio as _asyncio
+
+        from motet.core.distributed.alarms import metrics_lines, read_alarms
+
+        try:
+            return metrics_lines(await _asyncio.to_thread(read_alarms))
+        except Exception as exc:
+            logger.warning("alarm_metrics_unavailable", error=str(exc), error_type=type(exc).__name__)
+            return ""
+
+    async def _platform_metrics() -> str:
+        """The platform members' freshest heartbeat age, live count, members missing commands and lane load, for alarms."""
+        import asyncio as _asyncio
+
+        from motet.core.workers.platform_member import platform_status
+
+        try:
+            status = await _asyncio.to_thread(platform_status)
+        except Exception as exc:
+            logger.warning("platform_metrics_unavailable", error=str(exc), error_type=type(exc).__name__)
+            return ""
+        age = status.get("heartbeat_age_seconds")
+        lines = [
+            "# HELP motet_platform_heartbeat_age_seconds Seconds since the freshest platform member heartbeat (-1: none).",
+            "# TYPE motet_platform_heartbeat_age_seconds gauge",
+            f"motet_platform_heartbeat_age_seconds {-1 if age is None else age}",
+            "# HELP motet_platform_members_live Platform members whose heartbeat is fresh.",
+            "# TYPE motet_platform_members_live gauge",
+            f"motet_platform_members_live {int(status.get('members_live') or 0)}",
+            "# HELP motet_platform_members_missing_commands Live platform members missing a platform command.",
+            "# TYPE motet_platform_members_missing_commands gauge",
+            f"motet_platform_members_missing_commands {int(status.get('members_missing_commands') or 0)}",
+        ]
+        members = status.get("members") or []
+        if members:
+            lines += ["# HELP motet_platform_lane_inflight Commands running in a platform lane, per member.",
+                      "# TYPE motet_platform_lane_inflight gauge"]
+            for member in members:
+                for lane, row in (member.get("lanes") or {}).items():
+                    lines.append(f'motet_platform_lane_inflight{{lane="{lane}",worker_id="{member.get("worker_id", "")}"}} '
+                                 f'{int(row.get("inflight") or 0)}')
+        return "\n".join(lines) + "\n"
 
     @app.get("/health/vector", include_in_schema=False)
     async def health_vector():
@@ -1078,12 +1207,13 @@ def create_app() -> FastAPI:
         try:
             healthy = True
             await asyncio.wait_for(
-                asyncio.to_thread(vec.list_by_tag, "_health_probe_", 1),
+                asyncio.to_thread(vec.ping),
                 timeout=2.0,
             )
             if hasattr(vec, "_index_name"):
                 details["index"] = vec._index_name  # type: ignore[attr-defined]
         except Exception as exc:
+            logger.warning("health_vector_ping_failed", error=str(exc), error_type=type(exc).__name__)
             return JSONResponse({"enabled": True, "healthy": False, "error": str(exc)})
         latency = (_t.time() - start)
         return JSONResponse({"enabled": True, "healthy": healthy, "backend": backend, "latency_ms": int(latency * 1000), **details})

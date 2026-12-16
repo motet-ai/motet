@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-16
 
 Description:
     Routing filter trace for the Motet distributed framework.
@@ -24,7 +24,7 @@ Notes:
 
 
 from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -57,16 +57,16 @@ class FilterTrace:
     Example:
         trace = FilterTrace(initial_count=5)
         trace.add_step("ReadinessFilter", 5, 4, "1 worker not ready")
-        trace.add_step("CapabilityFilter", 4, 0, "Required: http_operations")
+        trace.add_step("ComponentFilter", 4, 0, "Serves: core.media")
         
         print(trace.to_string())
         # Output:
         # 🔍 Filter Trace (started with 5 workers):
         #   ├─ ReadinessFilter: 5 → 4 (filtered 1)
         #      └─ 1 worker not ready
-        #   ├─ CapabilityFilter: 4 → 0 (filtered 4)
+        #   ├─ ComponentFilter: 4 → 0 (filtered 4)
         #      └─ Required: http_operations
-        #   ❌ Killer Filter: CapabilityFilter
+        #   ❌ Killer Filter: ComponentFilter
     """
     
     def __init__(self, initial_count: int):
@@ -92,7 +92,7 @@ class FilterTrace:
             filter_name: Name of the filter
             workers_before: Worker count before filter
             workers_after: Worker count after filter
-            reason: Optional reason for filtering (e.g., "Required capabilities: {set}")
+            reason: Optional reason for filtering (e.g., "Serves: core.media")
             filtered_workers: Optional list of worker IDs that were filtered out
         """
         step = FilterStep(
@@ -214,17 +214,3 @@ class FilterTrace:
             f"final={self.get_final_count()}, "
             f"steps={len(self.steps)})"
         )
-
-
-def create_filter_trace(initial_count: int) -> FilterTrace:
-    """
-    Factory function to create a filter trace.
-    
-    Args:
-        initial_count: Number of workers at start of filtering
-        
-    Returns:
-        New FilterTrace instance
-    """
-    return FilterTrace(initial_count)
-

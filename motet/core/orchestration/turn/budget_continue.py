@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-06
 
 Description:
     Shared constants and helpers for GitHub issue #188: explicit Continue after
@@ -51,7 +51,8 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from motet.core.constants import AGENT_MAX_ITERATIONS
+from typing import Any, List, Optional, Sequence
 
 import structlog
 
@@ -178,7 +179,7 @@ def try_build_budget_continue_loop_data(
 
     checkpoint = find_latest_checkpoint_for_conversation(
         tenant_id=getattr(motet, "tenant_id", None),
-        motet_id=getattr(motet, "motet_id", None) or "default",
+        project_id=getattr(motet, "project_id", None) or "default",
         conversation_id=conversation_id,
         kind=CheckpointKind.BUDGET_CONTINUE,
     )
@@ -196,7 +197,7 @@ def try_build_budget_continue_loop_data(
         resource_id=checkpoint.checkpoint_id,
     )
 
-    fresh_max_iterations = max(int(max_iterations or checkpoint.max_iterations or 20), 1)
+    fresh_max_iterations = max(int(max_iterations or checkpoint.max_iterations or AGENT_MAX_ITERATIONS), 1)
     fresh_max_model_calls = _resolve_fresh_max_model_calls(
         configured=max_model_calls,
         max_iterations=fresh_max_iterations,

@@ -4,15 +4,17 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Lists all registered command types (core + bundle) from GET /api/v1/commands.
+ * Lists registered command types (core + bundle) from GET /api/v1/commands
+ * using the header tenant/project selector.
  * Shows discovery ``description`` when the API includes it (CommandRegistration).
  */
 import { useMemo, useState } from "react";
 import { Typography, Card, Table, Alert, Tag, Input } from "antd";
 import { ThunderboltOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { namespaceFromQualifiedName } from "@motet/ui-common";
+import { namespaceFromQualifiedName } from "@motet/client";
 import { getAuthHeaders } from "../api/http";
+import { scopedUrl } from "../api/scope";
 import type { Scope } from "../hooks/useScope";
 
 const { Title, Text } = Typography;
@@ -31,9 +33,9 @@ interface CommandInfo {
 }
 
 
-async function fetchCommands(): Promise<CommandInfo[]> {
+async function fetchCommands(scope: Scope): Promise<CommandInfo[]> {
   const headers = getAuthHeaders();
-  const response = await fetch("/api/v1/commands", { headers });
+  const response = await fetch(scopedUrl("/api/v1/commands", scope), { headers });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   }
@@ -69,8 +71,8 @@ export function CommandsPage({ scope }: CommandsPageProps) {
   const [search, setSearch] = useState("");
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["commands", scope.tenantId, scope.motetId],
-    queryFn: fetchCommands,
+    queryKey: ["commands", scope.tenantId, scope.projectId],
+    queryFn: () => fetchCommands(scope),
     refetchInterval: 3000,
   });
 

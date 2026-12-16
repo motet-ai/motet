@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-05-07
+Last Modified: 2026-10-21
 
 Description:
     Unit tests for ADR-0110 source-vs-derived routing. The routing helper uses
@@ -54,7 +54,7 @@ def source_ctx() -> ArtifactPrepContext:
         payload_info=ArtifactPayloadInfo(content_type="application/octet-stream", bytes=1),
         tenant_id="t1",
         principal_id="p1",
-        motet_id="m1",
+        project_id="m1",
     )
 
 
@@ -66,7 +66,7 @@ def derived_ctx() -> ArtifactPrepContext:
         payload_info=ArtifactPayloadInfo(content_type="text/plain", bytes=1),
         tenant_id="t1",
         principal_id="p1",
-        motet_id="m1",
+        project_id="m1",
     )
 
 
@@ -174,3 +174,28 @@ def test_no_source_prep_when_source_selection_raises(
         is False
     )
     mock_selector.select.assert_called_once_with(source_ctx)
+
+
+def test_office_document_source_never_beats_derived_text(
+    text_manifest: ArtifactPrepManifest,
+    source_ctx: ArtifactPrepContext,
+    derived_ctx: ArtifactPrepContext,
+) -> None:
+    office_strategy = Mock(spec=ArtifactPrepStrategy)
+    office_strategy.manifest = ArtifactPrepManifest(strategy_id="office_document", strategy_version="1.1.0")
+    mock_selector = Mock()
+    mock_selector.select = Mock(
+        return_value=ArtifactPrepSelection(
+            strategy=office_strategy,
+            plan=ArtifactPrepPlan(strategy_id="office_document", strategy_version="1.1.0"),
+        )
+    )
+
+    assert (
+        should_prepare_source_instead_of_derived(
+            mock_selector,
+            source_context=source_ctx,
+            derived_context=derived_ctx,
+        )
+        is False
+    )

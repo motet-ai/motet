@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-11-15
 
 Description:
     Authenticated read of Motet product versions across the running stack.
     Reports the API process version, each registered worker's stamped
-    version, configured sibling services (embedding-server, mcp-manager),
+    version, the configured sibling service (embedding-server),
     and a skew flag when any reported version is missing or disagrees
-    with the API. Used by operators and ``motet-cli version`` to catch
+    with the API. Used by operators and ``motet version`` to catch
     mixed-version deploys.
 
 Dependencies:
@@ -20,7 +20,7 @@ Dependencies:
     - httpx: Short-timeout probes of sibling health endpoints
     - pydantic: Response models
     - motet._version: Product version of this API process
-    - motet.core.config: Sibling discovery (embedding / MCP manager endpoints)
+    - motet.core.config: Sibling discovery (the embedding endpoint)
     - motet.core.distributed.worker_readiness: Per-worker stamped versions
     - interfaces.api.shared.auth: Principal authentication
 
@@ -30,8 +30,7 @@ Usage:
 Notes:
     - Requires authentication (JWT, service account, or API key).
     - ``GET /health`` stays a cheap liveness probe and does not include versions.
-    - Workers without ``motet_version`` (not yet restarted onto this build)
-      count as skew.
+    - A worker whose registration has no ``motet_version`` counts as skew.
     - A configured sibling that is unreachable or missing ``motet_version``
       also counts as skew. Unconfigured siblings are omitted.
 """
@@ -49,14 +48,13 @@ from pydantic import BaseModel, Field
 
 from ...._version import get_version
 from ....core.types import Principal
-from ..shared.auth import get_current_principal
+from ..shared.auth import get_authenticated_principal
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/version", tags=["version"])
 
 SIBLING_PROBE_TIMEOUT_SECONDS = 2.0
-MCP_MANAGER_HEALTH_PORT = 9091
 
 
 class WorkerVersionEntry(BaseModel):
@@ -80,11 +78,11 @@ class WorkerVersionEntry(BaseModel):
 
 
 class SiblingVersionEntry(BaseModel):
-    """One configured Motet sibling process (embedding-server or mcp-manager)."""
+    """One configured Motet sibling process (embedding-server)."""
 
     id: str = Field(
         ...,
-        description="Sibling id (embedding-server or mcp-manager)",
+        description="Sibling id (embedding-server)",
         json_schema_extra={"example": "embedding-server"},
     )
     motet_version: Optional[str] = Field(
@@ -114,7 +112,7 @@ class StackVersionResponse(BaseModel):
     siblings: List[SiblingVersionEntry] = Field(
         default_factory=list,
         description=(
-            "Configured Motet siblings (embedding-server, mcp-manager) probed "
+            "Configured Motet siblings (embedding-server) probed "
             "via their health endpoints"
         ),
     )
@@ -160,38 +158,21 @@ def sibling_health_url(sibling_id: str, endpoint: Optional[str]) -> Optional[str
         if path.endswith("/healthz"):
             return raw.rstrip("/")
         return raw.rstrip("/") + "/healthz"
-    if sibling_id == "mcp-manager":
-        if "://" not in raw:
-            host_part = raw.rsplit("]", 1)[-1]
-            if ":" in host_part:
-                raw = f"http://{raw}"
-            else:
-                raw = f"http://{raw}:{MCP_MANAGER_HEALTH_PORT}"
-        parsed = urlparse(raw)
-        path = (parsed.path or "").rstrip("/")
-        if path.endswith("/health"):
-            return raw.rstrip("/")
-        return raw.rstrip("/") + "/health"
     return None
 
 
 def configured_sibling_targets(cfg: Any = None) -> List[Tuple[str, str]]:
     """Return ``(sibling_id, health_url)`` for siblings the API is configured to use."""
     if cfg is None:
-        from ....core.config import Config
+        from ....core.config import get_config
 
-        cfg = Config()
+        cfg = get_config()
     targets: List[Tuple[str, str]] = []
     embedding = sibling_health_url(
         "embedding-server", getattr(cfg, "embedding_endpoint", None)
     )
     if embedding:
         targets.append(("embedding-server", embedding))
-    manager = sibling_health_url(
-        "mcp-manager", getattr(cfg, "mcp_manager_endpoint", None)
-    )
-    if manager:
-        targets.append(("mcp-manager", manager))
     return targets
 
 
@@ -278,8 +259,8 @@ async def probe_configured_siblings(
     summary="Inspect Motet versions across the running stack",
     description=(
         "Returns the Motet product version of this API process, each registered "
-        "worker's stamped version, configured sibling versions (embedding-server "
-        "and mcp-manager), and ``skew=true`` when any worker or configured "
+        "worker's stamped version, the configured sibling's version (embedding-server), "
+        "and ``skew=true`` when any worker or configured "
         "sibling is unreachable, missing a version, or disagrees with the API."
     ),
     response_description="API, worker, and sibling versions plus a skew flag",
@@ -303,11 +284,6 @@ async def probe_configured_siblings(
                                 "motet_version": "0.1.0",
                                 "reachable": True,
                             },
-                            {
-                                "id": "mcp-manager",
-                                "motet_version": "0.1.0",
-                                "reachable": True,
-                            },
                         ],
                         "skew": False,
                     }
@@ -319,7 +295,7 @@ async def probe_configured_siblings(
     },
 )
 async def get_stack_version(
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_authenticated_principal),
 ) -> StackVersionResponse:
     """Return API, worker, and sibling Motet versions, plus a skew flag."""
     try:

@@ -3,13 +3,23 @@
  *
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+ *
+ * Author: Matt Chisholm <matt@motet.dev>
+ * Last Modified: 2026-10-30
+ *
+ * Description:
+ *     Lists registered tools from GET /api/v1/tools for the header's
+ *     tenant/project selector: id, namespace, the bundle that registers it
+ *     (the ``bundle_id`` the API gives; empty when it gives none), whether
+ *     it has a schema, and its description.
  */
 import { useMemo, useState } from "react";
 import { Typography, Card, Table, Alert, Tag, Input, Space } from "antd";
 import { ToolOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { namespaceFromQualifiedName } from "@motet/ui-common";
+import { namespaceFromQualifiedName } from "@motet/client";
 import { getAuthHeaders } from "../api/http";
+import { scopedUrl } from "../api/scope";
 import type { Scope } from "../hooks/useScope";
 
 const { Title, Text } = Typography;
@@ -24,19 +34,21 @@ interface ToolInfo {
   description?: string;
   hasSchema: boolean;
   namespace: string;
+  /** The bundle that registers the tool, when the API names one. */
+  bundleId?: string;
 }
 
 
-async function fetchTools(): Promise<ToolInfo[]> {
+async function fetchTools(scope: Scope): Promise<ToolInfo[]> {
   const headers = getAuthHeaders();
-  const response = await fetch("/api/v1/tools", { headers });
+  const response = await fetch(scopedUrl("/api/v1/tools", scope), { headers });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   }
 
   const data = (await response.json()) as Record<
     string,
-    { description?: string; schema?: Record<string, unknown> | null }
+    { description?: string; schema?: Record<string, unknown> | null; bundle_id?: string | null }
   >;
 
   return Object.entries(data).map(([name, details]) => {
@@ -47,6 +59,7 @@ async function fetchTools(): Promise<ToolInfo[]> {
       description: details?.description,
       hasSchema: Boolean(details?.schema),
       namespace,
+      bundleId: details?.bundle_id ? String(details.bundle_id) : undefined,
     };
   });
 }
@@ -55,8 +68,8 @@ export function ToolsPage({ scope }: ToolsPageProps) {
   const [search, setSearch] = useState("");
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["tools", scope.tenantId, scope.motetId],
-    queryFn: fetchTools,
+    queryKey: ["tools", scope.tenantId, scope.projectId],
+    queryFn: () => fetchTools(scope),
     refetchInterval: 3000,
   });
 
@@ -67,7 +80,7 @@ export function ToolsPage({ scope }: ToolsPageProps) {
       return tools;
     }
     return tools.filter((tool) => {
-      const haystack = `${tool.name} ${tool.namespace} ${tool.description ?? ""}`.toLowerCase();
+      const haystack = `${tool.name} ${tool.namespace} ${tool.bundleId ?? ""} ${tool.description ?? ""}`.toLowerCase();
       return haystack.includes(normalizedSearch);
     });
   }, [tools, normalizedSearch]);
@@ -109,7 +122,7 @@ export function ToolsPage({ scope }: ToolsPageProps) {
           allowClear
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search by tool id, namespace, or description"
+          placeholder="Search by tool id, namespace, bundle, or description"
           style={{ maxWidth: 520, marginBottom: 12 }}
         />
         <Table
@@ -131,6 +144,13 @@ export function ToolsPage({ scope }: ToolsPageProps) {
               key: "namespace",
               width: 140,
               render: (namespace: string) => <Tag>{namespace}</Tag>,
+            },
+            {
+              title: "Bundle",
+              dataIndex: "bundleId",
+              key: "bundleId",
+              width: 160,
+              render: (bundleId: string | undefined) => (bundleId ? <Tag color="blue">{bundleId}</Tag> : null),
             },
             {
               title: "Schema",

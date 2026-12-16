@@ -1,15 +1,33 @@
 """
-Tests for Redis-based command data storage and retrieval.
+Motet - Redis Command Data Manager Tests
 
-This module tests the RedisCommandDataManager class as described in ADR-0014,
-including TTL management, MsgPack serialization, and error handling.
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-12-02
+
+Description:
+    Unit tests for RedisCommandDataManager, which stores command payloads
+    and results in Redis outside the task message: key layout, TTLs derived
+    from the command timeout, MsgPack serialization, and error handling.
+
+Dependencies:
+    - pytest: test framework
+    - msgpack: payload encoding the manager writes
+    - unittest.mock: the Redis client stand-in
+
+Usage:
+    pytest tests/distributed/test_redis_command_data_manager.py -q
+
+Notes:
+    - Every test uses a MagicMock Redis client; no Redis is needed.
 """
 
 import pytest
-import json
 import msgpack
-from unittest.mock import AsyncMock, MagicMock, patch
-from datetime import datetime, timedelta
+from unittest.mock import MagicMock
+from datetime import datetime
 
 from motet.core.distributed.redis_command_data_manager import RedisCommandDataManager
 
@@ -62,29 +80,6 @@ class TestRedisCommandDataManager:
         ttl = manager.calculate_redis_ttl(3600)  # 1 hour
         assert ttl == 7200  # 2x timeout = 2 hours
     
-    def test_get_debug_ttl_normal_mode(self, manager):
-        """Test debug TTL in normal mode."""
-        manager._debug_mode = False
-        base_ttl = 300
-        
-        ttl = manager._get_debug_ttl(base_ttl, "agent_turn")
-        assert ttl == base_ttl  # No extension in normal mode
-    
-    def test_get_debug_ttl_debug_mode(self, manager):
-        """Test debug TTL in debug mode (implementation uses core.* command_type keys)."""
-        manager._debug_mode = True
-        base_ttl = 300
-        ttl = manager._get_debug_ttl(base_ttl, "core.agent_turn")
-        assert ttl == base_ttl + 3600  # +1 hour for turn commands
-        ttl = manager._get_debug_ttl(base_ttl, "core.model_inference")
-        assert ttl == base_ttl + 1800  # +30 min for model inference
-        ttl = manager._get_debug_ttl(base_ttl, "core.tool_execution")
-        assert ttl == base_ttl + 900  # +15 min for tool execution
-        ttl = manager._get_debug_ttl(base_ttl, "core.workflow_execution")
-        assert ttl == base_ttl + 7200  # +2 hours for workflow execution
-        ttl = manager._get_debug_ttl(base_ttl, "unknown")
-        assert ttl == base_ttl + 1800  # Default +30 minutes
-
     def test_resolve_cmd_meta_key_finds_tenant_prefixed_hash(self, manager, mock_redis):
         """Completion updates must find {tenant}:cmd:meta:{id} without tenant_id."""
         prefixed = "motet-global:cmd:meta:cmd-1"
@@ -94,7 +89,21 @@ class TestRedisCommandDataManager:
             return payload if key == prefixed else {}
 
         mock_redis.hgetall.side_effect = hgetall
-        mock_redis.scan_iter.return_value = iter([prefixed])
+        mock_redis.smembers.return_value = {b"motet-global"}  # the tenant index: each tenant's key in turn
+
+        class _Pipe:
+            """Each tenant's key read in one round trip."""
+
+            def __init__(self) -> None:
+                self.keys = []
+
+            def hgetall(self, key):
+                self.keys.append(key)
+
+            def execute(self):
+                return [hgetall(k) for k in self.keys]
+
+        mock_redis.pipeline.side_effect = lambda transaction=True: _Pipe()
 
         key, existing = manager._resolve_cmd_meta_key("cmd-1")
         assert key == prefixed
@@ -126,7 +135,7 @@ class TestRedisCommandDataManager:
         )
         
         # Verify key format
-        assert result_key == f"cmd:data:{command_id}"
+        assert result_key == f"platform:cmd:data:{command_id}"  # no tenant: the platform tenant's
         
         # Verify Redis setex was called
         manager.redis.setex.assert_called_once()
@@ -145,27 +154,7 @@ class TestRedisCommandDataManager:
         assert deserialized["data"] == data
         assert deserialized["metadata"]["command_type"] == command_type
         assert deserialized["metadata"]["command_id"] == command_id
-        assert deserialized["metadata"]["debug_mode"] is False
-        assert deserialized["metadata"]["original_ttl"] == 300
-    
-    def test_store_command_data_debug_mode(self, manager):
-        """Test command data storage in debug mode (implementation uses core.agent_turn)."""
-        manager._debug_mode = True
-        command_id = "test-command-123"
-        data = {"test": "data"}
-        result_key = manager.store_command_data(
-            command_id, data, command_timeout_seconds=120, command_type="core.agent_turn"
-        )
-        
-        # Verify TTL includes debug extension (implementation uses core.agent_turn key)
-        call_args = manager.redis.setex.call_args
-        ttl = call_args[0][1]
-        assert ttl == 300 + 3600  # Base TTL (300) + debug extension for core.agent_turn
-        
-        # Verify debug mode in metadata
-        serialized_data = call_args[0][2]
-        deserialized = msgpack.unpackb(serialized_data, raw=False)
-        assert deserialized["metadata"]["debug_mode"] is True
+        assert deserialized["metadata"]["ttl_seconds"] == 300
     
     def test_store_command_data_redis_error(self, manager):
         """Test command data storage with Redis error."""
@@ -197,13 +186,13 @@ class TestRedisCommandDataManager:
         # Mock Redis get
         manager.redis.get = MagicMock(return_value=serialized_data)
         
-        result = manager.retrieve_command_data(key)
+        result = manager.retrieve_command_data(key, tenant_id=None, project_id=None)
         
         # Verify data retrieval
         assert result == original_data
         
         # Verify Redis get was called
-        manager.redis.get.assert_called_once_with(key)
+        manager.redis.get.assert_called_once_with(f"platform:{key}")  # no tenant: the platform tenant's
     
     def test_retrieve_command_data_not_found(self, manager):
         """Test command data retrieval when data not found."""
@@ -213,17 +202,17 @@ class TestRedisCommandDataManager:
         manager.redis.get = MagicMock(return_value=None)
         
         with pytest.raises(ValueError, match="Command data not found or expired"):
-            manager.retrieve_command_data(key)
+            manager.retrieve_command_data(key, tenant_id=None, project_id=None)
     
     def test_retrieve_command_data_redis_error(self, manager):
-        """Test command data retrieval with Redis error."""
+        """A Redis error is an outage: it propagates as itself, never as "not found"."""
         key = "cmd:data:test-command-123"
         
         # Mock Redis error
-        manager.redis.get = MagicMock(side_effect=Exception("Redis connection failed"))
+        manager.redis.get = MagicMock(side_effect=ConnectionError("Redis connection failed"))
         
-        with pytest.raises(ValueError, match="Command data not found or expired"):
-            manager.retrieve_command_data(key)
+        with pytest.raises(ConnectionError, match="Redis connection failed"):
+            manager.retrieve_command_data(key, tenant_id=None, project_id=None)
     
     def test_store_command_result_success(self, manager):
         """Test successful command result storage."""
@@ -235,7 +224,7 @@ class TestRedisCommandDataManager:
         )
         
         # Verify key format
-        assert result_key == f"cmd:result:{command_id}"
+        assert result_key == f"platform:cmd:result:{command_id}"
         
         # Verify Redis setex was called
         manager.redis.setex.assert_called_once()
@@ -263,7 +252,7 @@ class TestRedisCommandDataManager:
         }
 
         result_key = manager.store_command_wait_outcome(
-            command_id, envelope, tenant_id="acme", motet_id="default"
+            command_id, envelope, tenant_id="acme", project_id="default"
         )
 
         assert result_key == f"acme:cmd:outcome:{command_id}"
@@ -283,37 +272,6 @@ class TestRedisCommandDataManager:
             use_bin_type=True,
         )
 
-    def test_retrieve_command_wait_outcome_hydrates_redis_result_key(self, manager):
-        """Wait retrieve follows cmd:result pointers so join/do see ADR-0029."""
-        command_id = "cmd-hydrate"
-        tenant_id = "acme"
-        result_key = f"{tenant_id}:cmd:result:{command_id}"
-        outcome_key = f"{tenant_id}:cmd:outcome:{command_id}"
-        domain = {
-            "status": "success",
-            "data": {"tool_name": "core.tools_search", "hits": 10},
-            "metadata": {},
-        }
-        envelope = {
-            "status": "completed",
-            "command_id": command_id,
-            "command_type": "core.tool_execution",
-            "result": {"_redis_result_key": result_key},
-        }
-        packed = {
-            outcome_key: self._pack_stored_payload(envelope, command_id),
-            result_key: self._pack_stored_payload(domain, command_id),
-        }
-        manager.redis.get = MagicMock(side_effect=lambda key: packed.get(key))
-
-        loaded = manager.retrieve_command_wait_outcome(
-            command_id, tenant_id=tenant_id, motet_id="default"
-        )
-
-        assert loaded["status"] == "completed"
-        assert loaded["result"] == domain
-        assert loaded["result_retrieved_from_redis"] is True
-
     def test_retrieve_command_wait_outcome_inline_result_unchanged(self, manager):
         command_id = "cmd-inline"
         envelope = {
@@ -325,30 +283,11 @@ class TestRedisCommandDataManager:
             return_value=self._pack_stored_payload(envelope, command_id)
         )
 
-        loaded = manager.retrieve_command_wait_outcome(command_id)
+        loaded = manager.retrieve_command_wait_outcome(command_id, tenant_id=None, project_id=None)
 
         assert loaded == envelope
         manager.redis.get.assert_called_once()
 
-    def test_retrieve_command_wait_outcome_missing_result_key_fails(self, manager):
-        command_id = "cmd-missing-body"
-        result_key = f"cmd:result:{command_id}"
-        envelope = {
-            "status": "completed",
-            "command_id": command_id,
-            "result": {"_redis_result_key": result_key},
-        }
-        manager.redis.get = MagicMock(
-            side_effect=lambda key: (
-                self._pack_stored_payload(envelope, command_id)
-                if key.endswith(f"cmd:outcome:{command_id}")
-                else None
-            )
-        )
-
-        with pytest.raises(ValueError, match="missing command result"):
-            manager.retrieve_command_wait_outcome(command_id)
-    
     def test_retrieve_command_result_success(self, manager):
         """Test successful command result retrieval."""
         key = "cmd:result:test-command-123"
@@ -368,13 +307,13 @@ class TestRedisCommandDataManager:
         # Mock Redis get
         manager.redis.get = MagicMock(return_value=serialized_data)
         
-        result = manager.retrieve_command_result(key)
+        result = manager.retrieve_command_result(key, tenant_id=None, project_id=None)
         
         # Verify result retrieval
         assert result == original_result
         
         # Verify Redis get was called
-        manager.redis.get.assert_called_once_with(key)
+        manager.redis.get.assert_called_once_with(f"platform:{key}")  # no tenant: the platform tenant's
     
     def test_retrieve_command_result_not_found(self, manager):
         """Test command result retrieval when result not found."""
@@ -384,106 +323,8 @@ class TestRedisCommandDataManager:
         manager.redis.get = MagicMock(return_value=None)
         
         with pytest.raises(ValueError, match="Command result not found or expired"):
-            manager.retrieve_command_result(key)
+            manager.retrieve_command_result(key, tenant_id=None, project_id=None)
     
-    def test_cleanup_expired_data_success(self, manager):
-        """Test successful cleanup of expired data."""
-        # Mock scan_iter to return keys
-        mock_keys = ["cmd:data:expired1", "cmd:data:expired2", "cmd:result:expired3"]
-        
-        manager.redis.scan_iter = MagicMock(return_value=iter(mock_keys))
-        manager.redis.exists = MagicMock(return_value=True)
-        manager.redis.ttl = MagicMock(return_value=30)  # Less than 60 seconds
-        manager.redis.delete = MagicMock(return_value=3)
-        
-        deleted_count = manager.cleanup_expired_data()
-        
-        # Verify cleanup
-        assert deleted_count == 3
-        manager.redis.delete.assert_called_once_with(*mock_keys)
-    
-    def test_cleanup_expired_data_no_expired(self, manager):
-        """Test cleanup when no data is expired."""
-        # Mock scan_iter to return keys
-        mock_keys = ["cmd:data:active1", "cmd:data:active2"]
-        
-        manager.redis.scan_iter = MagicMock(return_value=iter(mock_keys))
-        manager.redis.exists = MagicMock(return_value=True)
-        manager.redis.ttl = MagicMock(return_value=300)  # More than 60 seconds
-        manager.redis.delete = MagicMock()
-        
-        deleted_count = manager.cleanup_expired_data()
-        
-        # Verify no cleanup
-        assert deleted_count == 0
-        manager.redis.delete.assert_not_called()
-    
-    def test_cleanup_expired_data_redis_error(self, manager):
-        """Test cleanup with Redis error."""
-        # Mock Redis error
-        manager.redis.scan_iter = MagicMock(side_effect=Exception("Redis connection failed"))
-        
-        deleted_count = manager.cleanup_expired_data()
-        
-        # Should return 0 on error
-        assert deleted_count == 0
-    
-    def test_get_storage_stats_success(self, manager):
-        """Test successful storage statistics retrieval."""
-        # Mock command data keys
-        mock_data_keys = ["cmd:data:cmd1", "cmd:data:cmd2"]
-        mock_result_keys = ["cmd:result:cmd1"]
-        
-        # Mock storage data
-        storage_data = {
-            "data": {"test": "data"},
-            "metadata": {
-                "command_type": "reasoning",
-                "stored_at": datetime.utcnow().isoformat()
-            }
-        }
-        serialized_data = msgpack.packb(storage_data, use_bin_type=True)
-        
-        def mock_scan_iter(match):
-            if match == "cmd:data:*":
-                return iter(mock_data_keys)
-            elif match == "cmd:result:*":
-                return iter(mock_result_keys)
-            return iter([])
-        
-        manager.redis.scan_iter = MagicMock(side_effect=mock_scan_iter)
-        manager.redis.exists = MagicMock(return_value=True)
-        manager.redis.get = MagicMock(return_value=serialized_data)
-        
-        stats = manager.get_storage_stats()
-        
-        # Verify statistics
-        assert stats["total_command_data_keys"] == 2
-        assert stats["total_command_result_keys"] == 1
-        assert stats["total_storage_bytes"] > 0
-        assert "oldest_data_age_seconds" in stats
-        assert "newest_data_age_seconds" in stats
-    
-    def test_get_storage_stats_redis_error(self, manager):
-        """Test storage statistics with Redis error."""
-        # Mock Redis error
-        manager.redis.scan_iter = MagicMock(side_effect=Exception("Redis connection failed"))
-        
-        stats = manager.get_storage_stats()
-        
-        # Should return empty dict on error
-        assert stats == {}
-    
-    def test_set_debug_mode(self, manager):
-        """Test debug mode setting."""
-        # Test enabling debug mode
-        manager.set_debug_mode(True)
-        assert manager._debug_mode is True
-        
-        # Test disabling debug mode
-        manager.set_debug_mode(False)
-        assert manager._debug_mode is False
-
 
 class TestRedisCommandDataManagerIntegration:
     """Integration tests for RedisCommandDataManager."""
@@ -496,7 +337,7 @@ class TestRedisCommandDataManagerIntegration:
         command_id = "test-command-123"
         command_data = {
             "messages": [{"role": "user", "content": "Test message"}],
-            "strategy": "chain_of_thought",
+            "context": {"mode": "auto"},
             "conversation_history": [{"role": "assistant", "content": "Previous response"}]
         }
         command_result = {"status": "success", "response": "Test response"}
@@ -505,13 +346,13 @@ class TestRedisCommandDataManagerIntegration:
         data_key = manager.store_command_data(
             command_id, command_data, command_timeout_seconds=120, command_type="agent_turn"
         )
-        assert data_key == f"cmd:data:{command_id}"
+        assert data_key == f"platform:cmd:data:{command_id}"
         
         # Store command result
         result_key = manager.store_command_result(
             command_id, command_result, command_timeout_seconds=120
         )
-        assert result_key == f"cmd:result:{command_id}"
+        assert result_key == f"platform:cmd:result:{command_id}"
         
         # Mock retrieval
         storage_data = {
@@ -529,11 +370,11 @@ class TestRedisCommandDataManagerIntegration:
         ]
         
         # Retrieve command data
-        retrieved_data = manager.retrieve_command_data(data_key)
+        retrieved_data = manager.retrieve_command_data(data_key, tenant_id=None, project_id=None)
         assert retrieved_data == command_data
         
         # Retrieve command result
-        retrieved_result = manager.retrieve_command_result(result_key)
+        retrieved_result = manager.retrieve_command_result(result_key, tenant_id=None, project_id=None)
         assert retrieved_result == command_result
     
     def test_large_data_handling(self):
@@ -551,7 +392,7 @@ class TestRedisCommandDataManagerIntegration:
         command_id = "large-command-123"
         
         # Store large data
-        data_key = manager.store_command_data(
+        manager.store_command_data(
             command_id, large_data, command_timeout_seconds=300, command_type="model_inference"
         )
         

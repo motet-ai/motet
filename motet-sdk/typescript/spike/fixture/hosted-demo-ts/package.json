@@ -1,0 +1,7 @@
+{
+  "name": "hosted-demo-ts",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@motet/sdk": "file:../.." }
+}

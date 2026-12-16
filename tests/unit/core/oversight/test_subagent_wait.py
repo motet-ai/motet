@@ -1,0 +1,149 @@
+"""
+Motet - Sub-agent approval wait tests
+
+Copyright (c) 2024-2026 Motet Contributors
+Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
+
+Author: Matt Chisholm <matt@motet.dev>
+Last Modified: 2026-10-25
+
+Description:
+    A parent turn waiting on its sub-agents' approvals:
+
+    - the fan-in so far and each sub-agent's result are sealed (no answer
+      text in Valkey);
+    - whichever finishes first (the parent suspending, or a decided
+      sub-agent), exactly one side resumes the parent, once, and only after
+      every waiting sub-agent finished;
+    - the parent's resume rebuilds the spawn call's result from the kept
+      results, in task order, and appends it to the history;
+    - a decision on a sub-agent's request resumes the sub-agent (as the
+      person, in its own conversation, held to its parent agent's rules).
+
+Dependencies:
+    - motet.core.orchestration.turn.subagent_wait; motet.core.oversight.approvals
+    - tests.fixtures (MemoryRedis, KeyService, memory records)
+
+Usage:
+    pytest tests/unit/core/oversight/test_subagent_wait.py -q
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any, List
+
+import pytest
+
+from motet.core.orchestration.turn import subagent_wait
+from motet.core.security.encrypted_payload_store import SyncEncryptedPayloadStore
+from tests.fixtures.memory_redis import MemoryRedis
+from tests.fixtures.sealed_command_store import KeyService
+
+PARENT = SimpleNamespace(tenant_id="acme", project_id="default", principal_id="ada", conversation_id="parent-c",
+                         task_id="t1")
+
+
+def _child(cid: str) -> SimpleNamespace:
+    return SimpleNamespace(tenant_id="acme", project_id="default", principal_id="ada", conversation_id=cid)
+
+
+@pytest.fixture
+def redis(monkeypatch: pytest.MonkeyPatch) -> MemoryRedis:
+    client = MemoryRedis()
+    sealer = SyncEncryptedPayloadStore(service_name="sealed_record", redis_client=client, encryption_service=KeyService())
+    monkeypatch.setattr("motet.core.privacy.sealed_record._store", lambda: sealer)
+    monkeypatch.setattr(subagent_wait, "_redis", lambda: client)
+    return client
+
+
+def test_the_fan_in_and_results_are_sealed(redis: MemoryRedis) -> None:
+    wait_id = subagent_wait.store_wait(PARENT, state={"results": [{"final_response": "Prices are 12 EUR"}, None],
+                                                      "waiting": [{"index": 1, "child_conversation_id": "c2"}]})
+    subagent_wait.record_child_result(_child("c2"), "c2", {"final_response": "Issue #7 opened",
+                                                           "conversation_history": ["dropped"]})
+    dump = json.dumps({k: str(v) for k, v in redis._data.items()})
+    assert "12 EUR" not in dump and "Issue #7" not in dump
+    assert subagent_wait.load_wait(PARENT, wait_id)["results"][0]["final_response"] == "Prices are 12 EUR"
+    assert subagent_wait.child_results(PARENT, ["c2"]) == {"c2": {"final_response": "Issue #7 opened"}}
+
+
+def test_the_parent_suspends_first_then_the_last_sub_agent_resumes_it(redis: MemoryRedis) -> None:
+    assert subagent_wait.link_children(PARENT, wait_id="w1", parent_checkpoint_id="cp", child_cids=["c1", "c2"]) is False
+    assert subagent_wait.record_child_result(_child("c1"), "c1", {"final_response": "a"}) is None  # c2 still waits
+    link = subagent_wait.record_child_result(_child("c2"), "c2", {"final_response": "b"})
+    assert link is not None and link["parent_checkpoint_id"] == "cp" and link["conversation_id"] == "parent-c"
+    assert subagent_wait.record_child_result(_child("c2"), "c2", {"final_response": "b"}) is None  # never twice
+
+
+def test_a_sub_agent_finishing_first_leaves_the_resume_to_the_parent(redis: MemoryRedis) -> None:
+    assert subagent_wait.record_child_result(_child("c1"), "c1", {"final_response": "a"}) is None  # no link yet
+    assert subagent_wait.link_children(PARENT, wait_id="w2", parent_checkpoint_id="cp", child_cids=["c1"]) is True
+
+
+def test_the_resume_rebuilds_the_spawn_result_in_task_order(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.checkpoints import CheckpointKind, TurnCheckpoint
+    from motet.core.orchestration.turn.runtime import resume
+
+    monkeypatch.setattr("motet.core.reasoning.reasoning_events.emit_reasoning_event", lambda *a, **k: None)
+    wait_id = subagent_wait.store_wait(PARENT, state={
+        "tasks": [{"instruction": "Find prices", "tools": []}, {"instruction": "Open an issue", "tools": []}],
+        "results": [{"final_response": "Prices are 12 EUR", "stop_reason": "stop"}, {"suspended": True}],
+        "child_cids": ["c1", "c2"], "brief_written": [], "parent_agent_id": "core.default", "undeclared": 0,
+        "waiting": [{"index": 1, "child_conversation_id": "c2", "approval_id": "a1", "tool_names": ["x"]}],
+    })
+    subagent_wait.record_child_result(_child("c2"), "c2", {"final_response": "Issue #7 opened", "stop_reason": "stop"})
+    checkpoint = TurnCheckpoint(checkpoint_kind=CheckpointKind.APPROVAL, tenant_id="acme", principal_id="ada",
+                                project_id="default", spawn_wait_id=wait_id, spawn_tool_call_id="call_spawn")
+    loop_data = SimpleNamespace(conversation_history=[], spawn_children=[], stream_key=None)
+    motet = SimpleNamespace(**vars(PARENT), artifact_store=None, stream_event=lambda *a, **k: None)
+    (obs,) = resume._finish_spawn_wait(motet, loop_data, checkpoint)
+    assert obs["tool_call_id"] == "call_spawn" and obs["name"] == "core.spawn_agents"
+    assert obs["content"].index("Prices are 12 EUR") < obs["content"].index("Issue #7 opened")
+    assert loop_data.conversation_history[-1].content == obs["content"]
+
+
+def test_a_decision_on_a_sub_agents_request_resumes_the_sub_agent(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.oversight import approvals
+
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_portal_redis_client", lambda *_a, **_k: redis)
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_sync_redis_client", lambda *_a, **_k: redis)
+    monkeypatch.setattr("motet.core.audit.events.record_api_action", lambda envelope, strict=False: None)
+    monkeypatch.setattr("motet.core.workers.core_events.publish_core_event", lambda *a, **k: None)
+    child = SimpleNamespace(tenant_id="acme", principal_id="ada", project_id="default", conversation_id="c2",
+                            task_id="t1")
+    calls = [{"tool_call_id": "call_1", "tool_name": "mcp.github.create_issue", "parameters": {"title": "x"}}]
+    approval = approvals.request_approval(child, checkpoint_id="child-cp", calls=calls, gated_ids={"call_1"},
+                                          agent_id="core.default", waits=approvals.Waits.SUBAGENT,
+                                          root_conversation_id="parent-c")
+    entry = redis.xrange(approvals.stream_key("acme"))[0]
+    fields = {k.decode() if isinstance(k, bytes) else k: v.decode() if isinstance(v, bytes) else v
+              for k, v in entry[1].items()}
+    approvals.write_requests(None, [approvals.row_from_request_event(entry[0], fields)])
+    mine = approvals.get_approval_record().list("acme", principal_id="ada", conversation_id="parent-c")
+    assert [a.approval_id for a in mine] == [approval.approval_id]  # the person sees it in the parent's chat
+    started: List[Any] = []
+    approvals.decide("acme", approval.approval_id, approvals.Decision.APPROVE, actor="lead", redis=redis,
+                     start=started.append)
+    (command,) = started
+    assert command.get_command_type() == "core.resume_subagent"
+    assert command.distributed_context.conversation_id == "c2" and command.data.checkpoint_id == "child-cp"
+    assert command.distributed_context.metadata.get("parent_agent_id") == "core.default"
+
+
+def test_the_parents_resume_is_a_root_command_even_inside_the_sub_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: List[Any] = []
+    running = SimpleNamespace(task_id="child-task", conversation_id="c2", tenant_id="acme", principal_id="ada",
+                              project_id="default", command_id="resume-subagent-cmd", trace_id="tr",
+                              cancel_scopes=["child-task"])
+    monkeypatch.setattr("motet.core.commands.decorator.get_motet_context", lambda: running)
+    monkeypatch.setattr("motet.core.workers.invoker_context.get_current_command_id", lambda: "resume-subagent-cmd")
+    monkeypatch.setattr("motet.core.distributed.task_control.register_live_task", lambda *a, **k: None)
+    monkeypatch.setattr("motet.core.workers.command_invoker.new_global_invoker.start", started.append)
+    task_id = subagent_wait.resume_parent({"wait_id": "w", "parent_checkpoint_id": "cp", "conversation_id": "parent-c",
+                                           "tenant_id": "acme", "project_id": "default", "principal_id": "ada"})
+    (command,) = started
+    ctx = command.distributed_context
+    assert ctx.parent_command_id is None and ctx.task_id == task_id != "child-task"
+    assert ctx.conversation_id == "parent-c" and "child-task" not in (ctx.cancel_scopes or [])

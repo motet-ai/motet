@@ -4,18 +4,42 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-08-24
+ * Last Modified: 2026-12-08
+ *
+ * Description:
+ *     Credentials, in four tabs: Your lockbox, Organization accounts, Tool
+ *     and skill secrets, and All stored credentials. Above them, the people
+ *     whose lockbox entry needs reconnecting (ReconnectCard) and the
+ *     credential store's counts. "Your lockbox" is the admin's own entries (GET
+ *     /api/v1/lockbox/entries: every service in the organization that
+ *     takes a person's own account or token, the organization's remote
+ *     MCP servers included), drawn by the shared LockboxEntries: who each
+ *     entry acts as, how it was made, Connect (a sign-in in a popup, or a
+ *     token field), Replace, Refresh, Disconnect, and what uses it. It is
+ *     the same list Chat Explorer's Lockbox shows; no value reaches the
+ *     page. "Organization accounts" is the organization's own tokens, for
+ *     its admin (``OrganizationLockbox``): who each acts as, the servers
+ *     that use it and the service principals it is shared with. "Tool and
+ *     skill secrets" is each installed bundle's own space, read only here
+ *     with Remove. "All stored credentials" is every row in the credential
+ *     store the admin may read, with Add Credential.
  */
 import { useState } from "react";
-import { Typography, Card, Table, Tag, Button, Space, Alert, Statistic, Tabs, Form, Input, Select, Popconfirm, Descriptions, Modal, theme } from "antd";
+import { Typography, Card, Table, Tag, Button, Space, Alert, Statistic, Tabs, Form, Input, Select, Popconfirm, Descriptions, Modal, Tooltip, theme } from "antd";
 import { message } from "../antdApp";
-import { LockOutlined, KeyOutlined, ApiOutlined, PlusOutlined, DeleteOutlined, EyeOutlined, EyeInvisibleOutlined, CheckCircleOutlined, CloseCircleOutlined, SyncOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, BankOutlined, InfoCircleOutlined, LockOutlined, KeyOutlined, PlusOutlined, DeleteOutlined, EyeOutlined, EyeInvisibleOutlined, SafetyOutlined } from "@ant-design/icons";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { getAuthHeaders } from "../api/http";
 import { scopedUrl } from "../api/scope";
+import { removeBundleCredential } from "../api/bundleSecrets";
+import { LOCKBOX_ABOUT, LOCKBOX_INTRO, listLockbox } from "@motet/client";
+import { InfoTip, LockboxEntries } from "@motet/ui-common/components";
 import type { Scope } from "../hooks/useScope";
+import { ReconnectCard } from "../components/ReconnectCard";
+import { OrganizationLockbox } from "./OrganizationLockbox";
+import { CREDENTIALS_TABS, TOOL_SECRETS_INTRO, TOOL_SECRETS_MORE } from "../api/organizationLockbox";
 
-const { Title, Text } = Typography;
+const { Title, Text, Paragraph } = Typography;
 
 interface VaultPageProps {
   scope: Scope;
@@ -38,14 +62,6 @@ interface Credential {
   metadata?: Record<string, any>;
 }
 
-interface OAuthServer {
-  server_id: string;
-  status: string;
-  authenticated: boolean;
-  expires_at?: string;
-  scopes?: string[];
-  error?: string;
-}
 
 
 async function parseApiError(response: Response): Promise<string> {
@@ -73,7 +89,28 @@ async function fetchVaultStats(scope: Scope): Promise<VaultStats | null> {
   throw new Error(typeof data?.error === "string" ? data.error : "Vault stats failed");
 }
 
-async function fetchCredentials(scope: Scope): Promise<Credential[]> {
+/** One row of a bundle's credential space: metadata only, written by the bundle or set on it. */
+interface BundleSpaceRow {
+  credential_id: string;
+  name: string;
+  scope: "tenant" | "user";
+  principal_id: string | null;
+  tenant_id: string;
+  set_at: string | null;
+  set_by: string | null;
+}
+
+interface BundleSpace {
+  bundle_id: string;
+  credentials: BundleSpaceRow[];
+}
+
+interface VaultListing {
+  credentials: Credential[];
+  bundleSpaces: BundleSpace[];
+}
+
+async function fetchCredentials(scope: Scope): Promise<VaultListing> {
   const response = await fetch(scopedUrl("/api/v1/vault/credentials", scope), {
     headers: getAuthHeaders(),
   });
@@ -82,48 +119,9 @@ async function fetchCredentials(scope: Scope): Promise<Credential[]> {
   }
   const data = await response.json();
   if (data.status === "success") {
-    return data.credentials || data.data?.credentials || [];
+    return { credentials: data.credentials || [], bundleSpaces: data.bundle_spaces || [] };
   }
   throw new Error(typeof data?.error === "string" ? data.error : "Vault credentials failed");
-}
-
-async function fetchOAuthServers(): Promise<OAuthServer[]> {
-  const headers = getAuthHeaders();
-  
-  // Known OAuth server IDs - in production, these would come from config
-  const serverIds = ["github", "google", "slack", "microsoft"];
-  const servers: OAuthServer[] = [];
-  
-  for (const serverId of serverIds) {
-    try {
-      const response = await fetch(`/api/v1/oauth/${serverId}/status`, { headers });
-      if (response.ok) {
-        const data = await response.json();
-        servers.push({
-          server_id: serverId,
-          status: data.status || "unknown",
-          authenticated: data.authenticated || false,
-          expires_at: data.expires_at,
-          scopes: data.scopes,
-        });
-      } else {
-        servers.push({
-          server_id: serverId,
-          status: "not_configured",
-          authenticated: false,
-        });
-      }
-    } catch {
-      servers.push({
-        server_id: serverId,
-        status: "error",
-        authenticated: false,
-        error: "Failed to fetch status",
-      });
-    }
-  }
-  
-  return servers;
 }
 
 async function deleteCredential(credentialId: string): Promise<boolean> {
@@ -147,7 +145,6 @@ async function addCredential(data: {
   credential_data_json: string;
   description?: string;
   scope?: string;
-  security_level?: string;
 }): Promise<{ success: boolean; error?: string }> {
   try {
     const trimmed = (data.credential_data_json ?? "").trim();
@@ -170,7 +167,6 @@ async function addCredential(data: {
       credential_data: credentialData,
       credential_type: credentialType,
       scope: data.scope ?? "principal",
-      security_level: data.security_level ?? "confidential",
       description: data.description ?? "",
     };
     const response = await fetch("/api/v1/vault/credentials", {
@@ -191,48 +187,6 @@ async function addCredential(data: {
   }
 }
 
-async function initiateOAuth(serverId: string): Promise<{ auth_url?: string; error?: string }> {
-  const headers = getAuthHeaders();
-  
-  try {
-    const response = await fetch(`/api/v1/oauth/${serverId}/initiate`, {
-      method: "POST",
-      headers,
-    });
-    return await response.json();
-  } catch (e) {
-    return { error: String(e) };
-  }
-}
-
-async function refreshOAuthToken(serverId: string): Promise<boolean> {
-  const headers = getAuthHeaders();
-  
-  try {
-    const response = await fetch(`/api/v1/oauth/${serverId}/refresh`, {
-      method: "POST",
-      headers,
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function revokeOAuthToken(serverId: string): Promise<boolean> {
-  const headers = getAuthHeaders();
-  
-  try {
-    const response = await fetch(`/api/v1/oauth/${serverId}/revoke`, {
-      method: "DELETE",
-      headers,
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
 export function VaultPage({ scope }: VaultPageProps) {
   const { token: themeToken } = theme.useToken();
   const [showAddModal, setShowAddModal] = useState(false);
@@ -240,7 +194,7 @@ export function VaultPage({ scope }: VaultPageProps) {
   const [form] = Form.useForm();
   
   const { data: stats, isError: statsIsError, error: statsError, refetch: refetchStats, dataUpdatedAt } = useQuery({
-    queryKey: ["vault-stats", scope.tenantId, scope.motetId],
+    queryKey: ["vault-stats", scope.tenantId, scope.projectId],
     // Identity auto-fills scope after login; keep the first payload on screen.
     queryFn: () => fetchVaultStats(scope),
     placeholderData: keepPreviousData,
@@ -249,16 +203,16 @@ export function VaultPage({ scope }: VaultPageProps) {
   });
 
   const { data: credentials, isPending: credentialsPending, isError: credentialsIsError, error: credentialsError, refetch: refetchCredentials } = useQuery({
-    queryKey: ["vault-credentials", scope.tenantId, scope.motetId],
+    queryKey: ["vault-credentials", scope.tenantId, scope.projectId],
     queryFn: () => fetchCredentials(scope),
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
     retry: 1,
   });
 
-  const { data: oauthServers, isPending: oauthPending, refetch: refetchOAuth } = useQuery({
-    queryKey: ["oauth-servers"],
-    queryFn: fetchOAuthServers,
+  const { data: lockbox, isPending: lockboxPending, error: lockboxError, refetch: refetchLockbox } = useQuery({
+    queryKey: ["lockbox-entries"],
+    queryFn: () => listLockbox({ headers: getAuthHeaders() }),
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
   });
@@ -274,8 +228,8 @@ export function VaultPage({ scope }: VaultPageProps) {
     });
   };
 
-  const credentialList = credentials || [];
-  const oauthList = oauthServers || [];
+  const credentialList = credentials?.credentials || [];
+  const bundleSpaces = credentials?.bundleSpaces || [];
 
   const handleDelete = async (credentialId: string) => {
     const success = await deleteCredential(credentialId);
@@ -288,6 +242,71 @@ export function VaultPage({ scope }: VaultPageProps) {
     }
   };
 
+  const handleRemoveBundleRow = async (bundleId: string, row: BundleSpaceRow) => {
+    try {
+      const answer = await removeBundleCredential(bundleId, row.tenant_id || scope.tenantId, row.credential_id);
+      if (answer.removed) {
+        message.success(`Removed ${row.name} from ${bundleId}'s space`);
+      } else {
+        message.warning("Nothing was removed");
+      }
+      refetchCredentials();
+      refetchStats();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const bundleSpaceColumns = (bundleId: string) => [
+    {
+      title: "Name",
+      dataIndex: "name",
+      key: "name",
+      render: (name: string) => <Text code>{name}</Text>,
+    },
+    {
+      title: "Scope",
+      key: "scope",
+      render: (_: unknown, row: BundleSpaceRow) =>
+        row.scope === "user" ? (
+          <Space size={4}>
+            <Tag color="purple">user</Tag>
+            <Text type="secondary" style={{ fontSize: 12 }}>{row.principal_id}</Text>
+          </Space>
+        ) : (
+          <Tag color="blue">organization</Tag>
+        ),
+    },
+    {
+      title: "Set",
+      key: "set_at",
+      width: 220,
+      render: (_: unknown, row: BundleSpaceRow) => (
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {row.set_at ? new Date(`${row.set_at}${row.set_at.endsWith("Z") ? "" : "Z"}`).toLocaleString() : "—"}
+          {row.set_by ? ` · ${row.set_by}` : ""}
+        </Text>
+      ),
+    },
+    {
+      title: "Actions",
+      key: "actions",
+      width: 100,
+      render: (_: unknown, row: BundleSpaceRow) => (
+        <Popconfirm
+          title="Remove from the bundle's space"
+          description={`The bundle's code will no longer find ${row.name}${row.scope === "user" ? ` for ${row.principal_id}` : ""}.`}
+          onConfirm={() => handleRemoveBundleRow(bundleId, row)}
+          okText="Remove"
+          cancelText="Cancel"
+          okButtonProps={{ danger: true }}
+        >
+          <Button size="small" danger icon={<DeleteOutlined />} />
+        </Popconfirm>
+      ),
+    },
+  ];
+
   const handleAddCredential = async (values: Record<string, unknown>) => {
     setAddingCredential(true);
     try {
@@ -297,7 +316,6 @@ export function VaultPage({ scope }: VaultPageProps) {
         credential_data_json: String(values.credential_data_json ?? ""),
         description: values.description != null ? String(values.description) : undefined,
         scope: values.scope != null ? String(values.scope) : undefined,
-        security_level: values.security_level != null ? String(values.security_level) : undefined,
       });
       if (result.success) {
         message.success("Credential added");
@@ -310,36 +328,6 @@ export function VaultPage({ scope }: VaultPageProps) {
       }
     } finally {
       setAddingCredential(false);
-    }
-  };
-
-  const handleOAuthConnect = async (serverId: string) => {
-    const result = await initiateOAuth(serverId);
-    if (result.auth_url) {
-      window.open(result.auth_url, "_blank", "width=600,height=700");
-      message.info("OAuth window opened. Complete authentication there.");
-    } else {
-      message.error(result.error || "Failed to initiate OAuth");
-    }
-  };
-
-  const handleOAuthRefresh = async (serverId: string) => {
-    const success = await refreshOAuthToken(serverId);
-    if (success) {
-      message.success("Token refreshed");
-      refetchOAuth();
-    } else {
-      message.error("Failed to refresh token");
-    }
-  };
-
-  const handleOAuthRevoke = async (serverId: string) => {
-    const success = await revokeOAuthToken(serverId);
-    if (success) {
-      message.success("Token revoked");
-      refetchOAuth();
-    } else {
-      message.error("Failed to revoke token");
     }
   };
 
@@ -395,79 +383,6 @@ export function VaultPage({ scope }: VaultPageProps) {
     },
   ];
 
-  const oauthColumns = [
-    {
-      title: "Server",
-      dataIndex: "server_id",
-      key: "server_id",
-      render: (id: string) => <Text strong style={{ textTransform: "capitalize" }}>{id}</Text>,
-    },
-    {
-      title: "Status",
-      key: "status",
-      render: (_: any, record: OAuthServer) => {
-        if (record.authenticated) {
-          return <Tag color="success" icon={<CheckCircleOutlined />}>Connected</Tag>;
-        }
-        if (record.status === "not_configured") {
-          return <Tag color="default">Not Configured</Tag>;
-        }
-        if (record.status === "error") {
-          return <Tag color="error" icon={<CloseCircleOutlined />}>Error</Tag>;
-        }
-        return <Tag color="warning">Not Connected</Tag>;
-      },
-    },
-    {
-      title: "Expires",
-      dataIndex: "expires_at",
-      key: "expires_at",
-      render: (ts: string) => ts ? new Date(ts).toLocaleString() : "—",
-    },
-    {
-      title: "Scopes",
-      dataIndex: "scopes",
-      key: "scopes",
-      render: (scopes: string[]) => scopes?.length ? (
-        <Space wrap size={4}>
-          {scopes.slice(0, 3).map(s => <Tag key={s} style={{ fontSize: 10 }}>{s}</Tag>)}
-          {scopes.length > 3 && <Tag>+{scopes.length - 3}</Tag>}
-        </Space>
-      ) : "—",
-    },
-    {
-      title: "Actions",
-      key: "actions",
-      width: 200,
-      render: (_: any, record: OAuthServer) => (
-        <Space size={4}>
-          {!record.authenticated && record.status !== "not_configured" && (
-            <Button size="small" type="primary" onClick={() => handleOAuthConnect(record.server_id)}>
-              Connect
-            </Button>
-          )}
-          {record.authenticated && (
-            <>
-              <Button size="small" icon={<SyncOutlined />} onClick={() => handleOAuthRefresh(record.server_id)}>
-                Refresh
-              </Button>
-              <Popconfirm
-                title="Revoke OAuth Token"
-                description="This will disconnect this OAuth integration."
-                onConfirm={() => handleOAuthRevoke(record.server_id)}
-                okText="Revoke"
-                cancelText="Cancel"
-                okButtonProps={{ danger: true }}
-              >
-                <Button size="small" danger>Revoke</Button>
-              </Popconfirm>
-            </>
-          )}
-        </Space>
-      ),
-    },
-  ];
-
   const credentialTypes = [
     { value: "api_key", label: "API Key" },
     { value: "oauth_token", label: "OAuth Token" },
@@ -480,28 +395,80 @@ export function VaultPage({ scope }: VaultPageProps) {
 
   const scopeOptions = [
     { value: "principal", label: "Principal (only me)" },
-    { value: "tenant", label: "Tenant (my org)" },
-    { value: "motet", label: "Motet" },
+    { value: "tenant", label: "Organization (everyone in it)" },
+    { value: "project", label: "Project" },
     { value: "global", label: "Global (e.g. OAuth client credentials)" },
-  ];
-
-  const securityLevelOptions = [
-    { value: "public", label: "Public" },
-    { value: "internal", label: "Internal" },
-    { value: "confidential", label: "Confidential" },
-    { value: "secret", label: "Secret" },
-    { value: "top_secret", label: "Top Secret" },
   ];
 
   const tabItems = [
     {
-      key: "credentials",
-      label: (
-        <span>
-          <KeyOutlined />
-          Credentials
-        </span>
+      key: "lockbox",
+      icon: <SafetyOutlined />,
+      label: CREDENTIALS_TABS.lockbox,
+      children: (
+        <>
+          <Paragraph type="secondary" style={{ marginBottom: 16 }}>
+            {LOCKBOX_INTRO} These are yours; each person has their own, here or in Chat Explorer's Lockbox.{" "}
+            <InfoTip text={LOCKBOX_ABOUT} />
+          </Paragraph>
+          {lockboxError && (
+            <Alert type="error" showIcon style={{ marginBottom: 16 }} title="Could not load your lockbox"
+              description={lockboxError instanceof Error ? lockboxError.message : String(lockboxError)} />
+          )}
+          {lockboxPending ? (
+            <Text type="secondary">Loading…</Text>
+          ) : lockbox && lockbox.entries.length === 0 ? (
+            <Text type="secondary">Nothing in this organization takes an account or a token of yours.</Text>
+          ) : (
+            <LockboxEntries entries={lockbox?.entries ?? []} projectId={lockbox?.project_id ?? ""}
+              getHeaders={getAuthHeaders} onChanged={() => refetchLockbox()} showRefresh
+              organizationServers={lockbox?.organization_servers ?? []} />
+          )}
+        </>
       ),
+    },
+    {
+      key: "organization-lockbox",
+      icon: <BankOutlined />,
+      label: CREDENTIALS_TABS.organization,
+      children: <OrganizationLockbox scope={scope} />,
+    },
+    {
+      key: "bundle-spaces",
+      icon: <AppstoreOutlined />,
+      label: CREDENTIALS_TABS.tools,
+      children: (
+        <>
+          <Paragraph type="secondary" style={{ marginBottom: 16 }}>
+            {TOOL_SECRETS_INTRO}{" "}
+            <Tooltip title={TOOL_SECRETS_MORE}>
+              <InfoCircleOutlined aria-label="About tool and skill secrets" />
+            </Tooltip>
+          </Paragraph>
+          {bundleSpaces.length === 0 ? (
+            <Text type="secondary">No tool or skill keeps secrets in this organization.</Text>
+          ) : (
+            <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
+              {bundleSpaces.map((space) => (
+                <Card key={space.bundle_id} size="small" title={<Text code>{space.bundle_id}</Text>}>
+                  <Table
+                    dataSource={space.credentials}
+                    columns={bundleSpaceColumns(space.bundle_id)}
+                    rowKey="credential_id"
+                    pagination={space.credentials.length > 10 ? { pageSize: 10 } : false}
+                    size="small"
+                  />
+                </Card>
+              ))}
+            </Space>
+          )}
+        </>
+      ),
+    },
+    {
+      key: "credentials",
+      icon: <KeyOutlined />,
+      label: CREDENTIALS_TABS.stored,
       children: (
         <>
           <div style={{ marginBottom: 16, display: "flex", justifyContent: "flex-end" }}>
@@ -521,35 +488,6 @@ export function VaultPage({ scope }: VaultPageProps) {
         </>
       ),
     },
-    {
-      key: "oauth",
-      label: (
-        <span>
-          <ApiOutlined />
-          OAuth Connections
-        </span>
-      ),
-      children: (
-        <>
-          <Alert
-            title="OAuth Integration"
-            description="Manage OAuth authentication for MCP servers. The OAuth Proxy Service handles authentication flows and stores tokens securely in the vault."
-            type="info"
-            showIcon
-            style={{ marginBottom: 16 }}
-          />
-          <Table
-            dataSource={oauthList}
-            columns={oauthColumns}
-            rowKey="server_id"
-            loading={oauthPending}
-            pagination={false}
-            size="small"
-            locale={{ emptyText: "No OAuth servers configured" }}
-          />
-        </>
-      ),
-    },
   ];
 
   return (
@@ -558,9 +496,9 @@ export function VaultPage({ scope }: VaultPageProps) {
         <div>
           <Title level={2}>
             <LockOutlined style={{ marginRight: 12 }} />
-            Vault
+            Credentials
           </Title>
-          <Text type="secondary">Manage credentials and OAuth connections</Text>
+          <Text type="secondary">Your organization's credentials and the services people have connected</Text>
         </div>
         {dataUpdatedAt && (
           <Text type="secondary" style={{ fontSize: 11 }}>
@@ -569,12 +507,14 @@ export function VaultPage({ scope }: VaultPageProps) {
         )}
       </div>
 
+      <ReconnectCard scope={scope} />
+
       {(credentialsIsError || statsIsError) && (
         <Alert
           type="error"
           showIcon
           style={{ marginBottom: 16 }}
-          title="Vault unavailable"
+          title="Credentials unavailable"
           description={
             (credentialsError instanceof Error && credentialsError.message) ||
             (statsError instanceof Error && statsError.message) ||
@@ -607,7 +547,7 @@ export function VaultPage({ scope }: VaultPageProps) {
         </Card>
         <Card size="small">
           <Statistic
-            title="Vault Status"
+            title="Credential store"
             value={stats?.vault_status === "healthy" ? "Healthy" : stats?.vault_status === "unhealthy" ? "Unhealthy" : stats?.vault_status || "Unknown"}
             styles={{ content: { color: stats?.vault_status === "healthy" ? themeToken.colorSuccess : stats?.vault_status === "unhealthy" ? themeToken.colorError : undefined } }}
           />
@@ -625,7 +565,7 @@ export function VaultPage({ scope }: VaultPageProps) {
         onCancel={() => setShowAddModal(false)}
         footer={null}
       >
-        <Form form={form} layout="vertical" onFinish={handleAddCredential} initialValues={{ scope: "principal", security_level: "confidential" }}>
+        <Form form={form} layout="vertical" onFinish={handleAddCredential} initialValues={{ scope: "principal" }}>
           <Form.Item
             name="credential_id"
             label="Credential ID"
@@ -646,12 +586,6 @@ export function VaultPage({ scope }: VaultPageProps) {
             label="Scope"
           >
             <Select options={scopeOptions} placeholder="Who can access this credential" />
-          </Form.Item>
-          <Form.Item
-            name="security_level"
-            label="Security level"
-          >
-            <Select options={securityLevelOptions} placeholder="Classification level" />
           </Form.Item>
           <Form.Item
             name="credential_data_json"

@@ -5,16 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-13
+Last Modified: 2026-10-12
 
 Description:
     Opt-in live harness for the capability-disclosure design note: offer only
-    core__tools_search + core__tool_call against a fake Motet catalog and score
+    core__tools_search + core__tool_call against a fake project catalog and score
     whether each model closes search → tool_call on capability-needing prompts.
 
     Safety / spend control (same gate as the live adapter matrix):
       export MOTET_LIVE_ADAPTER_MATRIX=1
-      export OPENAI_API_KEY=...   # (and/or other provider keys)
+      export MOTET_OPENAI_API_KEY=...   # (and/or other provider keys)
 
     Optional case filter:
       export MOTET_LIVE_ADAPTER_CASES=openai:gpt-5.5,anthropic:claude-sonnet-4.5
@@ -25,7 +25,7 @@ Dependencies:
     - motet.core.models.adapters / types
 
 Usage:
-    MOTET_LIVE_ADAPTER_MATRIX=1 OPENAI_API_KEY=... \\
+    MOTET_LIVE_ADAPTER_MATRIX=1 MOTET_OPENAI_API_KEY=... \\
       pytest tests/integration/test_live_meta_tool_disclosure_poc.py -v -s
 
 Notes:

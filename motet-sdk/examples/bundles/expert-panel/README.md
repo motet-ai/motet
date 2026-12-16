@@ -1,31 +1,32 @@
 # Expert Panel Bundle
 
-Multi-agent expert panel that analyzes topics from opposing perspectives, then synthesizes a balanced assessment. Demonstrates agent-scoped memory, cross-agent recall, and workflow-driven parallel execution using `core.agent_turn`.
+Multi-agent expert panel that analyzes topics from opposing perspectives, then synthesizes a balanced assessment. Demonstrates workflow-driven parallel execution using `core.agent_turn`, a command step that keeps each finished panel in the bundle's own state (`motet.state`), and recall of past panels across conversations.
 
 ## What It Does
 
 Given a topic (e.g., "remote work", "AI regulation"), three specialist agents each take a full turn analyzing it:
 
-| Agent | Role | Memory Behavior |
-|-------|------|-----------------|
-| `expert-panel.optimist` | Finds opportunities, benefits, and positive potential | Response stored automatically via `finalize_turn` with agent identity |
-| `expert-panel.skeptic` | Identifies risks, challenges, and failure modes | Response stored automatically via `finalize_turn` with agent identity |
-| `expert-panel.synthesizer` | Produces a balanced, actionable assessment | Recalls prior panels via `recall_discussion` tool, response stored with agent identity |
+| Agent | Role |
+|-------|------|
+| `expert-panel.optimist` | Finds opportunities, benefits, and positive potential |
+| `expert-panel.skeptic` | Identifies risks, challenges, and failure modes |
+| `expert-panel.synthesizer` | Produces a balanced, actionable assessment; recalls prior panels via the `recall_discussion` tool |
 
-The workflow runs the optimist and skeptic as **parallel agent turns**, then feeds both responses into the synthesizer agent. A full run takes roughly a minute. Each `core.agent_turn` pins `openai` / `o3-mini` and `enable_thinking: true` on `context` so the panel uses a thinking-capable model even when the chat turn is on something else. Pass `provider` and `model_name` to change the pin.
+The workflow runs the optimist and skeptic as **parallel agent turns**, then feeds both responses into the synthesizer agent. A last step, `expert-panel.record_discussion`, keeps all three responses for later recall and passes the synthesis through as the workflow's result. A full run takes roughly a minute. Each `core.agent_turn` pins `openai` / `gpt-5.4-mini` and `enable_thinking: true` in each step's `overrides` so the panel uses a thinking-capable model even when the chat turn is on something else. Pass `provider` and `model_name` to change the pin.
 
 ## Quick Start
 
 ```bash
-motet-cli deploy dir-deploy motet-sdk/examples/bundles/expert-panel
-motet-cli workflows list   # should include expert-panel.discuss
-motet-cli agents list      # should include the three expert-panel.* agents
+motet deploy dir-deploy motet-sdk/examples/bundles/expert-panel-tools   # its commands and tools
+motet deploy dir-deploy motet-sdk/examples/bundles/expert-panel         # its agents and workflows
+motet workflows list   # should include expert-panel.discuss
+motet agents list      # should include the three expert-panel.* agents
 ```
 
 Run the panel directly, without going through an agent:
 
 ```bash
-motet-cli command run core.tool_execution --timeout 300 --data '{
+motet command run core.tool_execution --timeout 300 --data '{
   "tool_name": "core.tool_call",
   "parameters": {
     "tool_name": "workflow_expert-panel.discuss",
@@ -40,7 +41,7 @@ as not found.
 
 ### Chat demo
 
-Open **http://localhost:5173/chat-explorer/** (or `/chat-explorer/` via the API), authenticate, then send:
+Open **http://localhost:5173/chat/** (or `/chat/` via the API), authenticate, then send:
 
 > Call core.tool_call with tool_name "workflow_expert-panel.discuss" and parameters {"topic": "four-day work week"}. Then present the synthesizer assessment.
 
@@ -51,7 +52,7 @@ A named tool or workflow also pins the turn to the tool-calling path: analytical
 wording alone ("assess", "evaluate") hints chain-of-thought reasoning, which answers
 from its own data gathering and never dispatches.
 
-If you use `motet-cli chat` rather than the browser demo, pass `--stream`: a panel
+If you use `motet chat` rather than the browser demo, pass `--stream`: a panel
 run outlasts the CLI's 60s non-streaming read timeout.
 
 What comes back is the synthesizer's markdown verbatim, with no agent commentary
@@ -71,30 +72,35 @@ Then, in the same conversation:
 Each workflow step invokes `core.agent_turn`, which gives every agent the full lifecycle:
 
 1. **System prompt** applied from `agents.yaml` (persona, instructions)
-2. **`memory_reset`** clears working memory for a clean turn
-3. **`prepare_context`** recalls relevant memories when the turn has a user query; each panel step puts the topic (and the two analyses, for the synthesizer) on a user message so analysis and recall have text to work with
-4. **LLM inference** with tool access (the synthesizer can use `recall_discussion`)
-5. **`finalize_turn`** stores the response in memory, scoped to the agent's identity
+2. **Turn hooks** (`prepare_context`) prepare the turn; each panel step puts the topic (and the two analyses, for the synthesizer) on a user message so the turn has text to work with
+3. **LLM inference** with tool access (the synthesizer can use `recall_discussion`)
+4. **`finalize_turn`** completes the turn
 
-`finalize_turn` tags each stored response `agent:<agent_id>` and records `agent_id`
-in its metadata, so each agent's memories are identifiable and cross-agent queries
-work naturally. That tag is the contract `recall_discussion` reads — a recall tool
-that invents its own tag scheme finds nothing, however healthy the run looked.
+The panel's record is the bundle's own: `record_discussion` writes it to `motet.state`
+in the `user` scope (one person in one project), and `recall_discussion` reads that
+same state. Neither depends on what the agent turns store elsewhere.
+
+### State layout
+
+| Key | Value |
+|---|---|
+| `panel:<topic-slug>` | `{topic, discussions: [{held_at, conversation_id, contributions: {optimist, skeptic, synthesizer}}]}` — the topic's latest 3 panels, each contribution cut to 20,000 characters |
+
+`<topic-slug>` is the topic lowercased with each run of other characters turned into
+`-` (`"Four-day work week"` → `four-day-work-week`). Running a panel again on the same
+topic adds to the list. The helpers live in `commands/_panels.py`.
 
 ## Bundle Structure
 
-```
-expert-panel/
-├── manifest.yaml              # Bundle metadata and load order
-├── agents/
-│   └── agents.yaml            # 3 agents: optimist, skeptic, synthesizer
-├── tools/
-│   └── recall_discussion.py   # Recall past panel discussions by topic
-└── workflows/
-    └── discuss.yaml           # Parallel agent turns → synthesis
-```
+- `manifest.yaml` — bundle metadata and load order
+- `agents/agents.yaml` — the 3 agents: optimist, skeptic, synthesizer
+- `commands/_panels.py` — the panel store in `motet.state` (keys, topic matching)
+- `commands/record_discussion.py` — workflow step: keep the panel, pass the synthesis through
+- `tools/recall_discussion.py` — recall past panel discussions by topic
+- `workflows/discuss.yaml` — parallel agent turns → synthesis → record
 
-No custom commands are needed -- the workflow calls `core.agent_turn` directly with each agent's ID.
+The panel steps call `core.agent_turn` directly with each agent's ID; the only bundle
+command is the final `record_discussion` step.
 
 ## Workflow
 
@@ -104,39 +110,21 @@ graph LR
     T --> S["core.agent_turn<br/>skeptic"]
     O --> SY["core.agent_turn<br/>synthesizer"]
     S --> SY
-    SY --> R["Balanced Assessment"]
+    SY --> RD["expert-panel.record_discussion<br/>panel kept in motet.state"]
+    RD --> R["Balanced Assessment"]
 ```
 
-`analyze_optimist` and `analyze_skeptic` run in **parallel** (no dependencies on each other). `synthesize` waits for both to complete, receiving their `final_response` outputs in its user message.
+`analyze_optimist` and `analyze_skeptic` run in **parallel** (no dependencies on each other). `synthesize` waits for both to complete, receiving their `final_response` outputs in its user message. `record` waits for `synthesize`, stores the three responses, and returns the synthesizer's `final_response` as the workflow's output.
 
-## Memory System Features Demonstrated
+## Features Demonstrated
 
-- **Agent-scoped memory**: Each agent's response is stored with its `agent_id` via `finalize_turn`, providing automatic identity isolation
-- **Cross-agent recall**: The synthesizer's `prepare_context` hook can recall memories across agents via `prefer` scope mode
-- **Tool-based recall**: The synthesizer explicitly uses `recall_discussion` to search past panel discussions by topic
+- **Parallel agent turns**: two full `core.agent_turn` steps run side by side, then feed a third
+- **Bundle state from a workflow step**: `record_discussion` keeps each panel in `motet.state` (`user` scope) without changing the workflow's output
+- **Tool-based recall**: the synthesizer explicitly uses `recall_discussion` to look up past panels by topic
 - **Cross-conversation recall**: `recall_discussion` finds panels held in earlier conversations, so repeated runs build on prior assessments
-- **LTM vector search**: `finalize_turn` stores responses that are indexed for semantic recall
-- **Topic filtering via memory manager**: `recall_discussion` passes `query` and `min_relevance=0.8` so core keyword coverage (head-biased) drops unrelated panels; the tool only derives perspective from agent identity
+- **Topic matching in the bundle**: `recall_discussion` reads the topic's own key first, then topics whose slug covers at least 80% of the query's words, so unrelated panels stay out
 
 ## Usage
-
-### Exploring Memories with the CLI
-
-After running the panel, explore what each agent stored:
-
-```bash
-# What did the optimist find?
-motet-cli memories retrieve --q "remote work" --tag agent:expert-panel.optimist --top-k 5
-
-# What did the skeptic find?
-motet-cli memories retrieve --q "remote work" --tag agent:expert-panel.skeptic --top-k 5
-
-# What was the synthesis?
-motet-cli memories retrieve --q "remote work" --tag agent:expert-panel.synthesizer --top-k 3
-
-# Cross-agent: see all memories about this topic
-motet-cli memories retrieve --q "remote work" --top-k 10
-```
 
 ### Recalling Past Discussions
 
@@ -154,29 +142,23 @@ The `recall_discussion` tool lets agents query past panel discussions:
 `synthesis`, `moderator`, and `critic` are accepted as aliases. Directly:
 
 ```bash
-motet-cli command run core.tool_execution --timeout 90 --data '{
+motet command run core.tool_execution --timeout 90 --data '{
   "tool_name": "expert-panel.recall_discussion",
   "parameters": {"topic": "remote work", "limit": 6}
 }'
 ```
 
-Results come back context-processed, so keys are namespaced
+Each result has `content`, `perspective`, `topic`, `created_at`, `conversation_id`
+and `state_key`; `recall_path` says how the topic was found (`exact`, `topic_match`
+or `none`). Results come back context-processed, so keys are namespaced
 (`recall_discussion.result_count`) rather than flat.
-
-## Configuration
-
-The panel works best with `prefer` agent scope mode (the default), which lets the synthesizer read across all agents' memories while each analyst primarily sees their own:
-
-```bash
-export MOTET_MEMORY_AGENT_SCOPE_MODE=prefer  # default; recommended
-export MOTET_ENABLE_VECTOR_MEMORY=true        # required for LTM
-```
 
 ## Testing
 
-The bundle's only Python surface is the recall tool, and it is exactly where a
-bundle can look healthy while returning nothing. `tests/unit/bundles/test_expert_panel_bundle.py`
-pins it to what `finalize_turn` stores, with no memory backend or LLM involved:
+The bundle's Python surface is the record step and the recall tool, and recall is
+exactly where a bundle can look healthy while returning nothing.
+`tests/unit/bundles/test_expert_panel_bundle.py` runs `record_discussion` and
+`recall_discussion` against the SDK's in-memory state, with no stack or LLM involved:
 
 ```bash
 pytest tests/unit/bundles/test_expert_panel_bundle.py -q
@@ -191,12 +173,9 @@ answerable without help. Naming the workflow also keeps intent detection from
 hinting a chain-of-thought strategy, which cannot dispatch.
 
 **`recall_discussion` returns 0 results.** Run a panel first — it recalls what
-`finalize_turn` stored, so there is nothing to find before the first run.
-Then check the tags are present:
-
-```bash
-motet-cli memories retrieve --q "<topic>" --tag agent:expert-panel.optimist --top-k 3
-```
+`record_discussion` stored, so there is nothing to find before the first run. Check
+that the workflow's `record` step returned `store_status: stored` and a `state_key`.
+Panels are per user, so ask as the same user, and use words from the original topic.
 
 **A bundle tool outranks its own workflow in discovery.** Agents reach uncatalogued
 capabilities through `core.tools_search`, which ranks tools and workflows together.
@@ -205,7 +184,7 @@ for "run a panel on X", so the agent searched for a way to recall a discussion t
 had never been held. Keep recall-tool keywords past-tense; check with:
 
 ```bash
-motet-cli command run core.tool_execution --timeout 60 --data '{
+motet command run core.tool_execution --timeout 60 --data '{
   "tool_name": "core.tools_search",
   "parameters": {"query": "run an expert panel discussion on a topic", "limit": 3}
 }'

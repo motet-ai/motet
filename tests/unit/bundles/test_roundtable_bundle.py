@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-12-14
 
 Description:
 Unit tests for the roundtable bundle, which demonstrates runtime speaker
@@ -221,8 +221,8 @@ def test_roster_excludes_the_facilitator(roster_mod):
     agents = Mock()
     agents.list = Mock(
         return_value=[
-            {"agent_id": "roundtable.facilitator", "description": "Chairs"},
-            {"agent_id": "roundtable.researcher", "description": "Evidence"},
+            {"qualified_id": "roundtable.facilitator", "agent_id": "facilitator", "description": "Chairs"},
+            {"qualified_id": "roundtable.researcher", "agent_id": "researcher", "description": "Evidence"},
         ]
     )
     roster_mod.get_motet_context = lambda: MockMotetContext(agents=agents)
@@ -233,17 +233,21 @@ def test_roster_excludes_the_facilitator(roster_mod):
     assert result["count"] == 1
 
 
-def test_roster_can_scope_to_one_bundle(roster_mod):
-    """Panels may seat outside agents, so filtering has to be available."""
+def test_roster_lists_only_agents_invite_can_reach(roster_mod):
+    """dev-ovh 2026-12-14: roster offered expert-panel.skeptic, and invite was
+    refused ("bundle 'expert-panel' is not in its manifest's depends_on").
+    Only this bundle's agents and the platform's are invitable."""
     agents = Mock()
     agents.list = Mock(
         return_value=[
-            {"agent_id": "roundtable.researcher", "description": "Evidence"},
-            {"agent_id": "expert-panel.skeptic", "description": "Risks"},
+            {"qualified_id": "roundtable.researcher", "agent_id": "researcher", "description": "Evidence"},
+            {"qualified_id": "core.default", "agent_id": "default", "description": "General"},
+            {"qualified_id": "expert-panel.skeptic", "agent_id": "skeptic", "description": "Risks"},
+            {"qualified_id": "celebs.arnold", "agent_id": "arnold", "description": "Persona"},
         ]
     )
     roster_mod.get_motet_context = lambda: MockMotetContext(agents=agents)
 
-    assert roster_mod.roster({})["count"] == 2
+    assert [a["agent_id"] for a in roster_mod.roster({})["agents"]] == ["core.default", "roundtable.researcher"]
     scoped = roster_mod.roster({"bundle": "roundtable"})
     assert [a["agent_id"] for a in scoped["agents"]] == ["roundtable.researcher"]

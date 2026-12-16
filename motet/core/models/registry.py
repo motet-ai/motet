@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-10-05
 
 Description:
     Model registry for managing model specifications and providing access to
@@ -34,7 +34,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import List, Optional
 from .specs import ModelSpec, MODEL_REGISTRY
 
 
@@ -45,17 +45,6 @@ class ModelRegistry:
     Manages spec lookup and capability checks.
     """
     
-    def register_spec(self, provider: str, name: str, spec: ModelSpec) -> None:
-        """
-        Register a model specification.
-        
-        Args:
-            provider: Model provider name
-            name: Model identifier
-            spec: Model specification to register
-        """
-        MODEL_REGISTRY.setdefault(provider, {})[name] = spec
-
     def list(self, provider: Optional[str] = None) -> List[ModelSpec]:
         """
         List available models.

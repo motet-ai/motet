@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-10-08
 
 Description:
     The commands that ship with Motet: memory, model inference, tool execution,
@@ -35,7 +35,7 @@ Notes:
       cheapest command as expensive as the most expensive one, which is the
       trap the old `orchestration/commands/__init__.py` fell into.
     - Registration is explicit. `@motet.command` registers on import, and
-      the imports live in `DistributedCommand._ensure_commands_registered()`.
+      the modules are listed in `motet.core.commands.command_modules.COMMAND_MODULES`.
       A new module here that is not added to that list is an unregistered
       command: workers reject it with "Unknown command type" at runtime, and no
       unit test will catch it.

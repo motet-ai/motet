@@ -1,0 +1,3 @@
+# The spike's stand-in for the opt-in the design note proposes; nothing reads it yet.
+worker_runtime: node26
+worker_lockfile_path: package-lock.json

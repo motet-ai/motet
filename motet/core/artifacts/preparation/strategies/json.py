@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
     Implements deterministic JSON/API/tool-output preparation for.
@@ -182,7 +182,7 @@ class JsonPreparationStrategy:
                     coordinates=JsonCoord(pointer=pointer or "", object_kind=_object_kind(pointer, value, source_kind)),
                     tenant_id=context.tenant_id,
                     principal_id=context.principal_id,
-                    motet_id=context.motet_id,
+                    project_id=context.project_id,
                     role=context.role,
                     conversation_id=context.conversation_id,
                     content_type=context.payload_info.content_type,

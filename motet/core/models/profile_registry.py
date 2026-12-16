@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-05
 
 Description:
     In-memory registry for bundle-contributed model profiles. Used by
@@ -32,11 +32,11 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import structlog
 
-from ..registry import ScopedRegistry, ScopeFilter, RegistryEntry, scope_from_qualified_name
+from ..registry import ScopedRegistry, scope_from_qualified_name
 
 logger = structlog.get_logger(__name__)
 
@@ -46,8 +46,8 @@ _global_registry: "ModelProfileRegistry | None" = None
 class ModelProfileRegistry(ScopedRegistry[Dict[str, Any]]):
     """
     In-memory registry of bundle-contributed model profile config.
-    Keys are namespaced (bundle_id.profile_name). Used by core.reload_bundle
-    and core.unload_bundle for config/models.yaml merge/unmerge.
+    Keys are namespaced (bundle_id.profile_name). The bundle sync merges a
+    bundle's config/models.yaml on load and unmerges it on unload.
     """
 
     def __init__(self) -> None:
@@ -70,20 +70,6 @@ class ModelProfileRegistry(ScopedRegistry[Dict[str, Any]]):
     def get_all_profile_names(self) -> List[str]:
         """Return all registered profile names (for unload by prefix)."""
         return list(self.list_items().keys())
-
-    def get_profile(self, profile_name: str) -> Dict[str, Any] | None:
-        """Get profile data by name, or None if not registered."""
-        return self.get(profile_name)
-
-    # Unified API convenience wrappers for callers preferring explicit names.
-    def list_visible_profiles(self, scope_filter: ScopeFilter) -> Dict[str, Dict[str, Any]]:
-        return self.list_visible(scope_filter)
-
-    def list_profile_entries(self) -> List[RegistryEntry[Dict[str, Any]]]:
-        return self.list_entries()
-
-    def get_profile_entry(self, profile_name: str) -> Optional[RegistryEntry[Dict[str, Any]]]:
-        return self.get_entry(profile_name)
 
 
 def get_model_profile_registry() -> ModelProfileRegistry:

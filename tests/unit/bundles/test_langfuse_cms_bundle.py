@@ -5,18 +5,22 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-05
+Last Modified: 2026-12-13
 
 Description:
 Unit tests for Langfuse Cloud credential resolution, prompt text extraction,
 the context_inject live-fetch command, and the wrapper command's fallback /
-infer / fail-soft generation push path. No network calls — httpx and vault
-are mocked.
+infer / fail-soft generation push path. Credentials are the bundle's
+secrets (``{"value": ...}`` per name), falling back to LANGFUSE_* when one is
+not set. No network calls — httpx and vault
+are mocked. One test runs the tools in a local bundle process
+(``LocalRuntime``), which imports them as a seat does.
 
 Dependencies:
 - pytest
 - motet_sdk.testing.MockMotetContext
 - _langfuse_cms_test_loader
+- motet_sdk.local_runtime.LocalRuntime: the bundle process, in this process
 
 Usage:
   pytest tests/unit/bundles/test_langfuse_cms_bundle.py -q
@@ -24,6 +28,8 @@ Usage:
 
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -35,6 +41,11 @@ from _langfuse_cms_test_loader import (
     load_helper_module,
     load_tool_module,
 )
+
+
+def _secrets(**values):
+    """The bundle's secrets as motet.vault.get_credential returns them: ``{"value": ...}`` per name."""
+    return lambda name, **kw: {"value": values[name]} if name in values else None
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +71,11 @@ def record_mod():
 @pytest.fixture(scope="module")
 def prompts_mod():
     return load_tool_module("langfuse_prompts")
+
+
+@pytest.fixture(scope="module")
+def generations_mod():
+    return load_tool_module("langfuse_generations")
 
 
 def _unwrap(fn):
@@ -108,17 +124,38 @@ def test_credentials_from_mapping_ok(lf):
 
 def test_resolve_credentials_from_vault(lf):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://cloud.langfuse.com"))
     motet = MockMotetContext(vault=vault, distributed_context=Mock())
     creds = lf.resolve_credentials(motet, require_host=True)
     assert creds["public_key"] == "pk"
     vault.get_credential.assert_called()
+
+
+def test_a_secret_the_admin_has_not_set_falls_back_to_env(lf, monkeypatch):
+    from motet_sdk import BundleSecretMissing
+
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-env")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-env")
+    monkeypatch.setenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+    vault = Mock()
+    vault.get_credential = Mock(side_effect=BundleSecretMissing("langfuse-cms", "public_key"))
+    motet = MockMotetContext(vault=vault, distributed_context=Mock())
+    assert lf.resolve_credentials(motet, require_host=True)["public_key"] == "pk-env"
+    assert [c.args[0] for c in vault.get_credential.call_args_list] == ["public_key", "secret_key", "host"]
+
+
+def test_the_manifest_declares_the_keys_as_required_secrets():
+    from pathlib import Path
+
+    from motet_sdk.bundle_credentials import parse_secrets
+    import yaml
+
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[3] / "motet-sdk" / "examples" / "bundles"
+                               / "langfuse-cms-tools" / "manifest.yaml").read_text())
+    secrets, problems = parse_secrets(manifest)
+    assert problems == []
+    assert [(s.name, s.required) for s in secrets] == [("public_key", True), ("secret_key", True), ("host", True)]
+    assert "credentials" not in (manifest.get("permissions") or {})
 
 
 def test_resolve_credentials_env(lf, monkeypatch):
@@ -151,13 +188,7 @@ def test_record_turn_skips_without_credentials(record_mod, monkeypatch):
 
 def test_record_turn_pushes_generation(record_mod):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://us.cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://us.cloud.langfuse.com"))
     motet = MockMotetContext(vault=vault, distributed_context=Mock())
     with patch.object(
         record_mod.lf,
@@ -190,13 +221,7 @@ def test_record_turn_omits_prompt_link_on_fallback(record_mod):
     """A fallback turn did not run the Cloud prompt, so claiming a version would
     attribute the generation to a prompt it never used."""
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://us.cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://us.cloud.langfuse.com"))
     motet = MockMotetContext(vault=vault, distributed_context=Mock())
     with patch.object(
         record_mod.lf,
@@ -241,13 +266,7 @@ def test_inject_falls_back_without_credentials(inject_mod, monkeypatch):
 
 def test_inject_uses_langfuse_prompt(inject_mod):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://cloud.langfuse.com"))
     motet = MockMotetContext(vault=vault, distributed_context=Mock())
 
     with patch.object(
@@ -273,13 +292,7 @@ def test_inject_uses_langfuse_prompt(inject_mod):
 
 def test_inject_respects_context_overrides(inject_mod):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://cloud.langfuse.com"))
     motet = MockMotetContext(vault=vault, distributed_context=Mock())
 
     with patch.object(
@@ -348,13 +361,7 @@ def test_wrapper_falls_back_without_credentials(turn_mod, monkeypatch):
 
 def test_wrapper_uses_langfuse_prompt_and_records(turn_mod):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://cloud.langfuse.com"))
     models = Mock()
     models.infer = Mock(
         return_value={
@@ -405,13 +412,7 @@ def test_wrapper_uses_langfuse_prompt_and_records(turn_mod):
 
 def test_wrapper_generation_push_fail_soft(turn_mod):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://cloud.langfuse.com"))
     models = Mock()
     models.infer = Mock(return_value={"content": "ok"})
     motet = MockMotetContext(
@@ -560,13 +561,7 @@ def test_record_generation_links_session_and_prompt_version(lf, captured_otlp):
 
 def test_get_prompt_tool_ok(prompts_mod, lf):
     vault = Mock()
-    vault.get_credential = Mock(
-        return_value={
-            "public_key": "pk",
-            "secret_key": "sk",
-            "host": "https://cloud.langfuse.com",
-        }
-    )
+    vault.get_credential = Mock(side_effect=_secrets(public_key="pk", secret_key="sk", host="https://cloud.langfuse.com"))
     motet = MockMotetContext(vault=vault, distributed_context=Mock())
 
     with patch(
@@ -598,3 +593,45 @@ def test_get_prompt_tool_ok(prompts_mod, lf):
 
     assert result["ok"] is True
     assert result["prompt_text"] == "Hello"
+
+
+def test_a_tool_without_credentials_is_an_error_result_the_runtime_reads_as_failed(prompts_mod, generations_mod, lf):
+    """dev-ovh 2026-10-27: list_prompts answered success with ok=false, so the call counted as a success."""
+    from motet.core.commands.builtin.tool import _error_result_text
+
+    def _no_credentials(*_a, **_k):
+        raise lf.LangfuseConfigError("No Langfuse credentials found")
+
+    motet = MockMotetContext(vault=Mock(), distributed_context=Mock())
+    with patch("motet_sdk.get_motet_context", return_value=motet), \
+            patch.object(prompts_mod, "_lf", return_value=lf), patch.object(generations_mod, "_lf", return_value=lf), \
+            patch.object(lf, "resolve_credentials", side_effect=_no_credentials):
+        results = [prompts_mod.list_prompts({}), prompts_mod.get_prompt({}),
+                   prompts_mod.update_prompt({"prompt": "x"}),
+                   generations_mod.record_generation({"model": "m", "output": "o"})]
+    for result in results:
+        assert result["status"] == "error" and result["error_type"] == "LangfuseConfigError"
+        assert result["error"] == "LangfuseConfigError: No Langfuse credentials found"
+        assert _error_result_text(result)  # core.tool_execution records the call as failed
+
+
+def test_the_tools_find_their_helpers_in_the_bundle_process(tmp_path: Path, monkeypatch) -> None:
+    """dev-ovh 2026-12-13: every tool raised ModuleNotFoundError for ``bundle.langfuse-cms``.
+
+    The bundle process imports this bundle as ``bundle.langfuse-cms-tools``; a
+    tool that named the helper module by an absolute path never found it.
+    """
+    from motet_sdk.local_runtime import LocalRuntime
+
+    from _langfuse_cms_test_loader import BUNDLE_ROOT
+
+    for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    bundle = tmp_path / "langfuse-cms-tools"
+    shutil.copytree(BUNDLE_ROOT, bundle)
+    with LocalRuntime(bundle, launcher="in-process", fresh=True, vault={}) as rt:
+        for tool, data in (("list_prompts", {}), ("record_generation", {"model": "m", "output": "o"})):
+            result = rt.call(f"langfuse-cms.{tool}", data)
+            assert result.error is None, result.error
+            assert result.data["status"] == "error", result.data
+            assert result.data["error_type"] == "LangfuseConfigError", result.data

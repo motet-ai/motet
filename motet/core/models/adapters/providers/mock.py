@@ -5,16 +5,20 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-07
 
 Description:
     Mock adapter for testing that implements the adapter interface without provider objects.
     Provides deterministic echo-style responses and simple memory-aware behavior.
-    Capability flags are derived from ModelSpec when present.
+    Capability flags are derived from ModelSpec when present. ``generate_images`` returns
+    1x1 PNGs for a prompt alone or with source images, naming the operation (``generate`` or
+    ``edit``) in ``raw_provider_metadata``. A request for the ``mock-script`` model is played
+    from its ``bench-script:`` line instead (``mock_script``): tool calls and waits of a stated shape.
 
 Dependencies:
     - re: Pattern matching for mock responses
     - motet.core.types: Canonical protocol models
+    - .mock_script: the ``mock-script`` model's scripted turns
 
 Usage:
 adapter = MockAdapter(provider="mock", adapter_name="mock")
@@ -32,7 +36,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, cast
 
 from ....types import (
-    ErrorEvent,
     GeneratedImage,
     ImageGenerationRequest,
     ImageGenerationResponse,
@@ -46,10 +49,13 @@ from ....types import (
     TextDeltaEvent,
     TextPart,
     ThinkingEvent,
+    ToolCallCompleteEvent,
     UsageEvent,
 )
 from ..base import CapabilityDescriptor
 from ...registry import get_model_spec
+from ..tool_call_codec import inbound_tool_call_request
+from .mock_script import SCRIPT_MODEL, parse_script, scripted_stream
 from ...specs import (
     CAP_IMAGE_GENERATION,
     CAP_JSON_MODE,
@@ -142,8 +148,39 @@ class MockAdapter:
             provider_metadata={"adapter": "mock"},
         )
 
+    def _complete_scripted(self, request: LLMRequest) -> LLMResponse:
+        """A ``mock-script`` call without streaming: the same events, gathered into one response."""
+        text: List[str] = []
+        items: List[Any] = []
+        usage: Optional[LLMUsage] = None
+        stop = StopReason.NATURAL_STOP
+        for event in scripted_stream(request, parse_script(request.messages)):
+            if isinstance(event, TextDeltaEvent):
+                text.append(event.text)
+            elif isinstance(event, ToolCallCompleteEvent):
+                items.append(inbound_tool_call_request(
+                    call_id=event.call_id, tool_name=event.tool_name, arguments_json=event.arguments_json,
+                    tool_call_index=len(items),
+                ))
+            elif isinstance(event, UsageEvent):
+                usage = event.usage
+            elif isinstance(event, StopEvent):
+                stop = event.reason
+        output_text = "".join(text).strip()
+        if output_text:
+            items.insert(0, TextPart(text=output_text))
+        return LLMResponse(
+            output_text=output_text or None,
+            output_items=cast(List[OutputItem], items),
+            stop_reason=stop,
+            usage=usage,
+            raw_provider_metadata={"adapter": "mock", "model": SCRIPT_MODEL},
+        )
+
     def complete(self, request: LLMRequest) -> LLMResponse:
         settings = request.model_settings or {}
+        if settings.get("model_name") == SCRIPT_MODEL:
+            return self._complete_scripted(request)
         enable_thinking = bool(settings.get("enable_thinking", False))
         output_text = _mock_response(request.messages)
         output_items = [TextPart(text=output_text)] if output_text else []
@@ -163,6 +200,9 @@ class MockAdapter:
 
     def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
         settings = request.model_settings or {}
+        if settings.get("model_name") == SCRIPT_MODEL:
+            yield from scripted_stream(request, parse_script(request.messages))
+            return
         enable_thinking = bool(settings.get("enable_thinking", False))
 
         # Emit mock thinking if enabled (for testing ThinkingEvent handling)
@@ -185,7 +225,7 @@ class MockAdapter:
         yield StopEvent(reason=StopReason.NATURAL_STOP)
 
     def generate_images(self, request: ImageGenerationRequest) -> ImageGenerationResponse:
-        """ADR-0113: deterministic mock image generation (returns 1x1 PNGs)."""
+        """ADR-0113: deterministic mock image generation and editing (returns 1x1 PNGs)."""
         n = max(1, int(request.n or 1))
         images = [
             GeneratedImage(
@@ -198,7 +238,7 @@ class MockAdapter:
         return ImageGenerationResponse(
             images=images,
             model=(request.model_settings or {}).get("model_name") or "mock-image",
-            raw_provider_metadata={"adapter": "mock"},
+            raw_provider_metadata={"adapter": "mock", "operation": "edit" if request.input_images else "generate"},
         )
 
 

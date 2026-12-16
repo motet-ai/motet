@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-11
 
 Description:
     Server-Sent Event plumbing for the OpenAI-compatible facade.
@@ -33,7 +33,9 @@ Usage:
 Notes:
     - Frames are ``data: {json}`` lines terminated by ``data: [DONE]``
     - Keepalives are SSE comments, which clients ignore but proxies count as traffic
-    - Decrypt failures skip the frame rather than terminating the stream
+    - A frame that does not decrypt raises ``RecordUnreadable`` out of
+      ``consume_task_events`` (the request fails with ``record_unreadable``);
+      it is never skipped. A KEK that could not be fetched raises as itself.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ from typing import Any, AsyncGenerator, Dict, Optional
 import structlog
 
 from .errors import error_payload
+from motet.core.utils.redis_decode import stream_field_text
 
 logger = structlog.get_logger(__name__)
 
@@ -128,18 +131,6 @@ async def with_keepalive(
         pump_task.cancel()
 
 
-def _field_str(fields: Any, key: str) -> str:
-    """Read a Redis stream field as text regardless of byte/str decoding."""
-    if not isinstance(fields, dict):
-        return ""
-    value = fields.get(key)
-    if value is None:
-        value = fields.get(key.encode() if isinstance(key, str) else key)
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return str(value) if value is not None else ""
-
-
 async def consume_task_events(
     task_id: str,
     command_task: "asyncio.Task[Any]",
@@ -186,34 +177,26 @@ async def consume_task_events(
         for _stream_name, entries in streams:
             for message_id, fields in entries:
                 last_id = message_id
-                event = _field_str(fields, "event")
-                envelope = _field_str(fields, "_envelope")
+                event = stream_field_text(fields, "event")
+                envelope = stream_field_text(fields, "_envelope")
 
                 payload: Dict[str, Any] = {}
                 if envelope:
-                    try:
-                        from ....core.security.envelope_decode_helpers import (
-                            decode_command_stream_envelope,
-                        )
+                    from ....core.security.envelope_decode_helpers import (
+                        decode_command_stream_envelope,
+                    )
 
-                        payload = decode_command_stream_envelope(
-                            envelope_json=envelope,
-                            stream_key=stream_key,
-                            event=event,
-                            task_id=task_id,
-                            command_id=_field_str(fields, "command_id"),
-                            tenant_id=_field_str(fields, "tenant_id"),
-                            motet_id=_field_str(fields, "motet_id") or "default",
-                        )
-                    except Exception as exc:
-                        logger.error(
-                            "openai_compat_stream_decrypt_failed",
-                            task_id=task_id,
-                            event=event,
-                            error=str(exc),
-                            exc_info=True,
-                        )
-                        continue
+                    # A frame that does not open raises RecordUnreadable (never
+                    # skipped: a lost ``end`` would leave the client waiting).
+                    payload = decode_command_stream_envelope(
+                        envelope_json=envelope,
+                        stream_key=stream_key,
+                        event=event,
+                        task_id=task_id,
+                        command_id=stream_field_text(fields, "command_id"),
+                        tenant_id=stream_field_text(fields, "tenant_id"),
+                        project_id=stream_field_text(fields, "project_id") or "default",
+                    )
 
                 yield {"event": event, "payload": payload}
 

@@ -5,15 +5,20 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-09
+Last Modified: 2026-10-30
 
 Description:
     Unit tests for bundle_reload.py covering:
-    - _load_bundle_workflows: YAML workflow loading and namespacing (ADR-0071)
-    - _unregister_bundle_workflows: cleanup on unload
-    - _load_bundle: full load order including commands, tools, and workflows sections
-    - _extract_bundle_catalog: catalog extraction including workflow entries (deploy.py)
-    - bad-lint bundle: syntax error produces no command registrations
+    - _load_bundle_workflows: YAML workflow loading and namespacing
+    - _unregister_bundle_workflows / _unregister_bundle_agents: cleanup on unload
+    - _load_bundle in declarative mode (every worker but the bundle's own seat):
+      config, agents, skills and workflows load from the tree; a bundle that
+      ships commands/ or tools/ registers command and tool proxies from its
+      catalog's ``hosted_descriptors`` and never imports its modules; a bundle
+      without code registers no proxies and reads no catalog
+    - _extract_bundle_catalog: AST catalog extraction (bundle_catalog.py),
+      safe on a syntax error
+    - _prune_stale_bundle_registrations and the sync's missing-package error
 
     Uses committed bundle sources from tests/bundles/ and motet-sdk/examples/bundles/.
     All tests are pure unit tests — no Docker, Redis, or network required.
@@ -22,30 +27,35 @@ Dependencies:
     - pytest: test framework
     - pathlib: bundle directory paths
     - motet.core.bundles.bundle_reload: system under test
-    - motet.core.bundles.deploy: _extract_bundle_catalog
+    - motet.core.bundles.bundle_catalog: _extract_bundle_catalog, _get_catalog (patched)
+    - motet.core.bundles.hosted_proxies: is_hosted_proxy
 
 Usage:
     pytest tests/unit/test_bundle_loading.py -v
 
 Notes:
-    - Bundle sources live in tests/bundles/{calculator,bad-lint,sdk-demo,agent-configured}
-      and motet-sdk/examples/bundles/{hello-world,celebs}; minimal skill bundles are built in-memory.
-    - Each test that calls _load_bundle() copies the source into a fresh temp dir
-      to avoid polluting sys.modules and actual plugin directories.
+    - Bundle sources live in tests/bundles/{calculator,bad-lint,agent-configured}
+      and motet-sdk/examples/bundles/hello-world; minimal skill bundles are built in-memory.
+    - Each test that calls _load_bundle() copies the source into a fresh temp dir.
+    - ``catalog_descriptors`` patches ``bundle_catalog._get_catalog`` so a
+      declarative load of a bundle with code reads the descriptors a test
+      sets, at the version it loads.
     - The isolate_registries fixture snapshots and restores registries around
-      every test to prevent state bleed between tests, and also restores the
-      motet_sdk runtime bridge (issue #116) for all tests in this module — not
-      only TestMotetSdkBridge.
+      every test to prevent state bleed between tests. It registers the core
+      commands before the snapshot so a builtin module first imported inside a
+      test is not dropped from the registry by the restore, and stops any
+      bundle process a seat-mode load started. Other bundle test modules
+      import this fixture for the same isolation.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import tempfile
-from types import SimpleNamespace
 from pathlib import Path
-from typing import Any, Callable, Dict, cast
+from typing import Any, Dict, List, Optional, cast
 
 import pytest
 
@@ -59,9 +69,9 @@ SDK_EXAMPLES_BUNDLES_DIR = REPO_ROOT / "motet-sdk" / "examples" / "bundles"
 
 HELLO_WORLD_DIR = SDK_EXAMPLES_BUNDLES_DIR / "hello-world"
 CALCULATOR_DIR = BUNDLES_DIR / "calculator"
+CALCULATOR_TOOLS_DIR = BUNDLES_DIR / "calculator-tools"
 AGENT_CONFIGURED_DIR = BUNDLES_DIR / "agent-configured"
 BAD_LINT_DIR = BUNDLES_DIR / "bad-lint"
-SDK_DEMO_DIR = BUNDLES_DIR / "sdk-demo"
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +93,7 @@ def _make_temp_bundle_dir(bundle_id: str, bundle_src: Path) -> Path:
 
 
 def _cleanup_sys_modules(bundle_id: str) -> None:
-    """Remove bundle.{bundle_id}.* entries from sys.modules after a _load_bundle call."""
+    """Remove any bundle.{bundle_id}.* entries from sys.modules."""
     prefix = f"bundle.{bundle_id}."
     stale = [k for k in list(sys.modules) if k.startswith(prefix)]
     for k in stale:
@@ -116,6 +126,8 @@ def _make_minimal_bundle_with_skill(bundle_id: str) -> Path:
         "\n".join(
             [
                 'format_version: "1"',
+                "type: skills",
+                f'namespace: "{bundle_id}"',
                 f'name: "{bundle_id}"',
                 'version: "0.0.1"',
                 'description: "unit test bundle with one skill"',
@@ -196,22 +208,35 @@ def _write_agents_config(bundle_dir: Path, *, agent_id: str = "assistant") -> No
 def isolate_registries():
     """
     Snapshot and restore command_type_registry, tool_registry, WorkflowRegistry,
-    AgentConfigRegistry, SkillRegistry, and motet_sdk bridge modules before/after
-    each test so tests don't bleed (including issue #116 bridge inject).
+    AgentConfigRegistry and SkillRegistry before/after each test so tests
+    don't bleed.
+
+    The core commands are registered before the snapshot. A test that imports a
+    builtin command module for the first time in the process would otherwise
+    register its commands after the snapshot, the restore would drop them, and
+    the cached module would never register them again — a later test in the
+    same process then finds ``core.tool_execution`` missing.
     """
-    from motet.core.bundles.bundle_reload import (
-        restore_motet_sdk_runtime_bridge,
-        snapshot_motet_sdk_runtime_bridge,
-    )
     from motet.core.commands.command_type_registry import (
         command_type_registry,
     )
+    from motet.core.commands.distributed import DistributedCommand
     from motet.core.workflow import WorkflowRegistry
     from motet.core.tools import registry as tool_registry
     from motet.core.agents import get_agent_registry
     from motet.core.skills import get_skill_registry
 
-    sdk_bridge_snapshot = snapshot_motet_sdk_runtime_bridge()
+    DistributedCommand._ensure_commands_registered()
+    # A seat-mode load starts a real bundle process: a plain one, on a short
+    # socket path of its own (an AF_UNIX path is at most 108 bytes).
+    process_socket_dir = tempfile.mkdtemp(prefix="mbp-", dir=tempfile.gettempdir())
+    process_env = {
+        "MOTET_BUNDLE_PROCESS_LAUNCHER": "plain",
+        "MOTET_BUNDLE_PROCESS_SOCKET_DIR": process_socket_dir,
+        "MOTET_BUNDLE_PROCESS_PYTHONPATH": str(Path(__import__("motet_sdk").__file__).resolve().parents[1]),
+    }
+    previous_env = {k: os.environ.get(k) for k in process_env}
+    os.environ.update(process_env)
 
     _ctr = cast(Any, command_type_registry)
     # CommandTypeRegistry is a ScopedRegistry (#61): snapshot _entries (+ domain maps).
@@ -271,7 +296,69 @@ def isolate_registries():
             skill_registry._by_id.clear()
             skill_registry._by_id.update(orig_skill_by_id)
 
-        restore_motet_sdk_runtime_bridge(sdk_bridge_snapshot)
+        # A seat-mode load started a bundle process: stop it with the registrations.
+        from motet.core.bundles.process.manager import reset_for_tests as _stop_bundle_processes
+
+        _stop_bundle_processes()
+        for key, value in previous_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(process_socket_dir, ignore_errors=True)
+
+
+class _CatalogDescriptors:
+    """The catalog a patched ``_get_catalog`` returns, and every bundle it was asked for."""
+
+    def __init__(self) -> None:
+        self.by_bundle: Dict[str, Dict[str, Any]] = {}
+        self.reads: List[str] = []
+
+    def set(self, bundle_id: str, version: str, descriptors: List[Dict[str, Any]]) -> None:
+        self.by_bundle[bundle_id] = {"bundle_version": version, "hosted_descriptors": descriptors}
+
+    def get(self, _redis: Any, bundle_id: str, owner: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        self.reads.append(bundle_id)
+        return self.by_bundle.get(bundle_id)
+
+
+@pytest.fixture
+def catalog_descriptors(monkeypatch: pytest.MonkeyPatch) -> _CatalogDescriptors:
+    """Serve the catalog a declarative load reads from this object instead of Valkey."""
+    from motet.core.bundles import bundle_catalog
+    from motet.core.distributed import redis_manager
+
+    catalogs = _CatalogDescriptors()
+    monkeypatch.setattr(bundle_catalog, "_get_catalog", catalogs.get)
+    monkeypatch.setattr(redis_manager, "get_sync_redis_client", lambda *_a, **_k: object())
+    return catalogs
+
+
+VERSION = "v-test"
+
+CALCULATOR_DESCRIPTORS: List[Dict[str, Any]] = [
+    {
+        "kind": "command",
+        "name": "calculator.calculate",
+        "description": "Perform a simple arithmetic operation.",
+        "schema": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}},
+        "timeout_seconds": 30,
+    },
+    {
+        "kind": "tool",
+        "name": "calculator.math_tool",
+        "description": "Arithmetic on two numbers.",
+        "schema": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}},
+    },
+]
+
+HELLO_WORLD_DESCRIPTORS: List[Dict[str, Any]] = [
+    {"kind": "command", "name": "hello-world.hello_world", "description": "Return a greeting.",
+     "schema": {"type": "object", "properties": {"name": {"type": "string"}}}},
+    {"kind": "tool", "name": "hello-world.hello_world_tool", "description": "Greet someone.",
+     "schema": {"type": "object", "properties": {"name": {"type": "string"}}}},
+]
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +375,7 @@ class TestLoadBundleWorkflows:
         from motet.core.workflow import WorkflowRegistry
 
         workflows_dir = CALCULATOR_DIR / "workflows"
-        registered = _load_bundle_workflows("calculator", workflows_dir)
+        registered = _load_bundle_workflows("calculator", workflows_dir, "calculator")
 
         assert "calculator.multi_step_calc" in registered
         wf = WorkflowRegistry.get("calculator.multi_step_calc")
@@ -302,7 +389,7 @@ class TestLoadBundleWorkflows:
         )
         from motet.core.workflow import WorkflowRegistry
 
-        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows")
+        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows", "calculator")
         wf = WorkflowRegistry.get("calculator.multi_step_calc")
         assert wf is not None
         assert "add_step" in wf.steps
@@ -315,7 +402,7 @@ class TestLoadBundleWorkflows:
         )
         from motet.core.workflow import WorkflowRegistry
 
-        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows")
+        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows", "calculator")
         wf = WorkflowRegistry.get("calculator.multi_step_calc")
         assert wf is not None
         multiply = wf.steps["multiply_step"]
@@ -329,7 +416,7 @@ class TestLoadBundleWorkflows:
 
         # hello-world has no workflows/ directory
         workflows_dir = HELLO_WORLD_DIR / "workflows"
-        registered = _load_bundle_workflows("hello-world", workflows_dir)
+        registered = _load_bundle_workflows("hello-world", workflows_dir, "hello-world")
         assert registered == []
 
     def test_workflow_id_namespaced_not_bare(self):
@@ -339,7 +426,7 @@ class TestLoadBundleWorkflows:
         )
         from motet.core.workflow import WorkflowRegistry
 
-        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows")
+        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows", "calculator")
 
         assert WorkflowRegistry.get("multi_step_calc") is None
         assert WorkflowRegistry.get("calculator.multi_step_calc") is not None
@@ -351,7 +438,7 @@ class TestLoadBundleWorkflows:
         )
 
         result = _load_bundle_workflows(
-            "nonexistent", Path("/tmp/__does_not_exist__/workflows")
+            "nonexistent", Path("/tmp/__does_not_exist__/workflows"), "nonexistent"
         )
         assert result == []
 
@@ -370,7 +457,7 @@ class TestUnregisterBundleWorkflows:
         )
         from motet.core.workflow import WorkflowRegistry
 
-        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows")
+        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows", "calculator")
         assert WorkflowRegistry.get("calculator.multi_step_calc") is not None
 
         _unregister_bundle_workflows("calculator")
@@ -400,7 +487,7 @@ class TestUnregisterBundleWorkflows:
         )
         WorkflowRegistry.register(dummy)
 
-        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows")
+        _load_bundle_workflows("calculator", CALCULATOR_DIR / "workflows", "calculator")
         _unregister_bundle_workflows("calculator")
 
         # The other bundle's workflow must survive
@@ -422,6 +509,7 @@ class TestUnregisterBundleAgents:
                 description="test",
                 system_prompt="test",
                 bundle_id="hello-world",
+                namespace="hello-world",
             )
         )
         assert registry.get("hello-world.assistant") is not None
@@ -439,175 +527,183 @@ class TestUnregisterBundleAgents:
 
 
 class TestLoadBundle:
-    def test_calculator_result_includes_workflow_key(self):
-        """_load_bundle returns a 'workflows' key in result for the calculator bundle."""
+    def test_calculator_result_includes_workflow_key(self, catalog_descriptors: _CatalogDescriptors) -> None:
+        """_load_bundle returns a 'workflows' key in result for the calculator app bundle."""
         from motet.core.bundles.bundle_reload import _load_bundle
 
         bundle_dir = _make_temp_bundle_dir("calculator", CALCULATOR_DIR)
         try:
-            result = _load_bundle("calculator", bundle_dir, None)
+            result = _load_bundle("calculator", bundle_dir, None, bundle_version=VERSION)
             assert "workflows" in result
             assert "calculator.multi_step_calc" in result["workflows"]
         finally:
-            _cleanup_sys_modules("calculator")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_hello_world_workflows_empty(self):
+    def test_hello_world_workflows_empty(self, catalog_descriptors: _CatalogDescriptors) -> None:
         """_load_bundle on hello-world bundle returns empty workflows list."""
         from motet.core.bundles.bundle_reload import _load_bundle
 
+        catalog_descriptors.set("hello-world", VERSION, HELLO_WORLD_DESCRIPTORS)
         bundle_dir = _make_temp_bundle_dir("hello-world", HELLO_WORLD_DIR)
         try:
-            result = _load_bundle("hello-world", bundle_dir, None)
-            assert result.get("workflows", []) == []
+            result = _load_bundle("hello-world", bundle_dir, None, bundle_version=VERSION)
+            assert result["workflows"] == []
         finally:
-            _cleanup_sys_modules("hello-world")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_hello_world_command_registered(self):
-        """_load_bundle registers hello-world.hello_world command."""
+    def test_hello_world_command_and_tool_register_as_proxies(
+        self, catalog_descriptors: _CatalogDescriptors
+    ) -> None:
+        """hello-world's command and tool register from the catalog descriptors, as proxies."""
         from motet.core.bundles.bundle_reload import _load_bundle
-        from motet.core.commands.command_type_registry import (
-            command_type_registry,
-        )
-
-        bundle_dir = _make_temp_bundle_dir("hello-world", HELLO_WORLD_DIR)
-        try:
-            result = _load_bundle("hello-world", bundle_dir, None)
-            assert "hello-world.hello_world" in result.get("commands", [])
-            assert command_type_registry.is_registered("hello-world.hello_world")
-        finally:
-            _cleanup_sys_modules("hello-world")
-            shutil.rmtree(bundle_dir.parent, ignore_errors=True)
-
-    def test_hello_world_tool_registered(self):
-        """_load_bundle registers hello-world.hello_world_tool tool."""
-        from motet.core.bundles.bundle_reload import _load_bundle
+        from motet.core.bundles.hosted_proxies import is_hosted_proxy
+        from motet.core.commands.command_type_registry import command_type_registry
         from motet.core.tools import registry as tool_registry
 
+        catalog_descriptors.set("hello-world", VERSION, HELLO_WORLD_DESCRIPTORS)
         bundle_dir = _make_temp_bundle_dir("hello-world", HELLO_WORLD_DIR)
         try:
-            _load_bundle("hello-world", bundle_dir, None)
+            result = _load_bundle("hello-world", bundle_dir, None, bundle_version=VERSION)
+            assert result["commands"] == ["hello-world.hello_world"]
+            assert result["tools"] == ["hello-world.hello_world_tool"]
+            assert is_hosted_proxy(command_type_registry.get("hello-world.hello_world").implementation)
             assert "hello-world.hello_world_tool" in tool_registry.get_all_tool_names()
+            assert catalog_descriptors.reads == ["hello-world"]
         finally:
-            _cleanup_sys_modules("hello-world")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_calculator_command_registered(self):
-        """_load_bundle registers calculator.calculate command."""
+    def test_calculator_command_and_tool_register_as_proxies(
+        self, catalog_descriptors: _CatalogDescriptors
+    ) -> None:
+        """calculator.calculate and calculator.math_tool register from the catalog descriptors."""
         from motet.core.bundles.bundle_reload import _load_bundle
-        from motet.core.commands.command_type_registry import (
-            command_type_registry,
-        )
+        from motet.core.commands.command_type_registry import command_type_registry
+        from motet.core.tools import registry as tool_registry
 
-        bundle_dir = _make_temp_bundle_dir("calculator", CALCULATOR_DIR)
+        catalog_descriptors.set("calculator-tools", VERSION, CALCULATOR_DESCRIPTORS)
+        bundle_dir = _make_temp_bundle_dir("calculator-tools", CALCULATOR_TOOLS_DIR)
         try:
-            result = _load_bundle("calculator", bundle_dir, None)
-            assert "calculator.calculate" in result.get("commands", [])
+            result = _load_bundle("calculator-tools", bundle_dir, None, bundle_version=VERSION)
+            assert result["commands"] == ["calculator.calculate"]
             assert command_type_registry.is_registered("calculator.calculate")
+            assert "calculator.math_tool" in tool_registry.get_all_tool_names()
         finally:
-            _cleanup_sys_modules("calculator")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_sdk_demo_bundle_registers_echo_command(self):
-        """Bundle that uses 'from motet_sdk import ...' registers sdk-demo.echo (ADR-0080 bridge)."""
-        from motet.core.bundles.bundle_reload import _load_bundle
-        from motet.core.commands.command_type_registry import (
-            command_type_registry,
-        )
-
-        bundle_dir = _make_temp_bundle_dir("sdk-demo", SDK_DEMO_DIR)
-        try:
-            result = _load_bundle("sdk-demo", bundle_dir, None)
-            assert "sdk-demo.echo" in result.get("commands", [])
-            assert command_type_registry.is_registered("sdk-demo.echo")
-        finally:
-            _cleanup_sys_modules("sdk-demo")
-            shutil.rmtree(bundle_dir.parent, ignore_errors=True)
-
-    def test_calculator_tool_registered(self):
-        """_load_bundle registers calculator.math_tool tool."""
+    def test_calculator_tool_reported_on_redeploy(self, catalog_descriptors: _CatalogDescriptors) -> None:
+        """A second load of the same version still reports the unchanged tool in loaded['tools']."""
         from motet.core.bundles.bundle_reload import _load_bundle
         from motet.core.tools import registry as tool_registry
 
-        bundle_dir = _make_temp_bundle_dir("calculator", CALCULATOR_DIR)
+        catalog_descriptors.set("calculator-tools", VERSION, CALCULATOR_DESCRIPTORS)
+        bundle_dir = _make_temp_bundle_dir("calculator-tools", CALCULATOR_TOOLS_DIR)
         try:
-            _load_bundle("calculator", bundle_dir, None)
+            first = _load_bundle("calculator-tools", bundle_dir, None, bundle_version=VERSION)
+            assert "calculator.math_tool" in first["tools"]
+
+            second = _load_bundle("calculator-tools", bundle_dir, None, bundle_version=VERSION)
+            assert "calculator.math_tool" in second["tools"]
             assert "calculator.math_tool" in tool_registry.get_all_tool_names()
         finally:
-            _cleanup_sys_modules("calculator")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_calculator_tool_reported_on_redeploy(self):
-        """
-        Redeploy should still report unchanged tools in loaded['tools'].
-
-        Regression coverage for ADR-0089 tool decorator path where previously
-        only newly-added tools were reported, causing downstream prune/index
-        steps to miss unchanged bundle tools.
-        """
-        from motet.core.bundles.bundle_reload import _load_bundle
-        from motet.core.tools import registry as tool_registry
-
-        bundle_dir = _make_temp_bundle_dir("calculator", CALCULATOR_DIR)
-        try:
-            first = _load_bundle("calculator", bundle_dir, None)
-            assert "calculator.math_tool" in first.get("tools", [])
-            assert "calculator.math_tool" in tool_registry.get_all_tool_names()
-
-            # Simulate redeploy with unchanged code
-            second = _load_bundle("calculator", bundle_dir, None)
-            assert "calculator.math_tool" in second.get("tools", [])
-            assert "calculator.math_tool" in tool_registry.get_all_tool_names()
-        finally:
-            _cleanup_sys_modules("calculator")
-            shutil.rmtree(bundle_dir.parent, ignore_errors=True)
-
-    def test_calculator_workflow_in_registry_after_load(self):
-        """After _load_bundle, calculator.multi_step_calc is in WorkflowRegistry."""
+    def test_calculator_workflow_in_registry_after_load(self, catalog_descriptors: _CatalogDescriptors) -> None:
+        """After _load_bundle of the calculator app bundle, calculator.multi_step_calc is in WorkflowRegistry."""
         from motet.core.bundles.bundle_reload import _load_bundle
         from motet.core.workflow import WorkflowRegistry
 
         bundle_dir = _make_temp_bundle_dir("calculator", CALCULATOR_DIR)
         try:
-            _load_bundle("calculator", bundle_dir, None)
+            _load_bundle("calculator", bundle_dir, None, bundle_version=VERSION)
             assert WorkflowRegistry.get("calculator.multi_step_calc") is not None
         finally:
-            _cleanup_sys_modules("calculator")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_result_has_all_expected_keys(self):
-        """_load_bundle result always contains commands/tools/workflows/agents keys."""
+    def test_result_has_all_expected_keys(self, catalog_descriptors: _CatalogDescriptors) -> None:
+        """_load_bundle result always contains commands/tools/workflows/agents/skills keys."""
         from motet.core.bundles.bundle_reload import _load_bundle
 
-        bundle_dir = _make_temp_bundle_dir("calculator", CALCULATOR_DIR)
+        catalog_descriptors.set("calculator-tools", VERSION, CALCULATOR_DESCRIPTORS)
+        bundle_dir = _make_temp_bundle_dir("calculator-tools", CALCULATOR_TOOLS_DIR)
         try:
-            result = _load_bundle("calculator", bundle_dir, None)
-            for key in ("commands", "tools", "workflows", "agents", "skills"):
-                assert key in result, f"Missing key in result: {key}"
+            result = _load_bundle("calculator-tools", bundle_dir, None, bundle_version=VERSION)
+            assert set(result) == {"commands", "tools", "workflows", "agents", "skills", "models"}
         finally:
-            _cleanup_sys_modules("calculator")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_load_bundle_registers_agents_from_config(self):
-        """agents/agents.yaml entries are registered in AgentConfigRegistry under bundle namespace."""
+    def test_a_bundle_with_code_never_imports_its_modules(
+        self, catalog_descriptors: _CatalogDescriptors, tmp_path: Path
+    ) -> None:
+        """A command module that raises on import loads anyway: proxies come from the descriptors."""
+        from motet.core.bundles.bundle_reload import _load_bundle
+        from motet.core.bundles.hosted_proxies import is_hosted_proxy
+        from motet.core.commands.command_type_registry import command_type_registry
+        from motet.core.tools import registry as tool_registry
+
+        bundle_id = "no-import-demo"
+        bundle_dir = tmp_path / bundle_id
+        (bundle_dir / "commands").mkdir(parents=True)
+        (bundle_dir / "tools").mkdir()
+        (bundle_dir / "manifest.yaml").write_text(
+            f'format_version: "1"\ntype: tools\nnamespace: "{bundle_id}"\nname: "{bundle_id}"\nversion: "0.0.1"\ndescription: "never imported"\n',
+            encoding="utf-8",
+        )
+        (bundle_dir / "commands" / "boom.py").write_text(
+            'raise RuntimeError("a worker imported bundle code")\n', encoding="utf-8"
+        )
+        (bundle_dir / "tools" / "boom_tool.py").write_text(
+            'raise RuntimeError("a worker imported bundle code")\n', encoding="utf-8"
+        )
+        catalog_descriptors.set(bundle_id, VERSION, [
+            {"kind": "command", "name": f"{bundle_id}.boom", "schema": {"type": "object"}},
+            {"kind": "tool", "name": f"{bundle_id}.boom_tool", "schema": {"type": "object"}},
+        ])
+
+        result = _load_bundle(bundle_id, bundle_dir, None, bundle_version=VERSION)
+
+        assert result["commands"] == [f"{bundle_id}.boom"]
+        assert result["tools"] == [f"{bundle_id}.boom_tool"]
+        assert is_hosted_proxy(command_type_registry.get(f"{bundle_id}.boom").implementation)
+        assert f"{bundle_id}.boom_tool" in tool_registry.get_all_tool_names()
+        assert [k for k in sys.modules if k.startswith(f"bundle.{bundle_id}")] == []
+
+    def test_a_bundle_with_code_and_no_descriptors_for_its_version_fails_the_load(
+        self, catalog_descriptors: _CatalogDescriptors
+    ) -> None:
+        """The catalog's descriptors are for another version: the load raises, naming the bundle."""
+        from motet.core.bundles.bundle_reload import _load_bundle
+
+        catalog_descriptors.set("calculator-tools", "an-older-version", CALCULATOR_DESCRIPTORS)
+        bundle_dir = _make_temp_bundle_dir("calculator-tools", CALCULATOR_TOOLS_DIR)
+        try:
+            with pytest.raises(RuntimeError, match="hosted bundle 'calculator-tools'.*no descriptors"):
+                _load_bundle("calculator-tools", bundle_dir, None, bundle_version=VERSION)
+        finally:
+            shutil.rmtree(bundle_dir.parent, ignore_errors=True)
+
+    def test_a_bundle_without_code_registers_no_proxies_and_reads_no_catalog(
+        self, catalog_descriptors: _CatalogDescriptors
+    ) -> None:
+        """agents/agents.yaml entries register under the bundle namespace; nothing reads the catalog."""
         from motet.core.agents import get_agent_registry
         from motet.core.bundles.bundle_reload import _load_bundle
 
         bundle_dir = _make_temp_bundle_dir("agent-configured", AGENT_CONFIGURED_DIR)
         try:
-            result = _load_bundle("agent-configured", bundle_dir, None)
+            result = _load_bundle("agent-configured", bundle_dir, None, bundle_version=VERSION)
 
-            assert "agent-configured.support" in result.get("agents", [])
+            assert result["commands"] == []
+            assert result["tools"] == []
+            assert catalog_descriptors.reads == []
+            assert "agent-configured.support" in result["agents"]
             cfg = get_agent_registry().get("agent-configured.support")
             assert cfg is not None
             assert cfg.bundle_id == "agent-configured"
         finally:
-            _cleanup_sys_modules("agent-configured")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_load_bundle_registers_skills_and_agent_skill_ids(self):
-        """ADR-0073: skills/ + agents.yaml skill_ids load into registries with bundle_version."""
+    def test_load_bundle_registers_skills_and_agent_skill_ids(self) -> None:
+        """skills/ + agents.yaml skill_ids load into registries with bundle_version."""
         from motet.core.agents import get_agent_registry
         from motet.core.bundles.bundle_reload import _load_bundle
         from motet.core.skills import get_skill_registry
@@ -616,7 +712,7 @@ class TestLoadBundle:
         bundle_dir = _make_minimal_bundle_with_skill(bundle_id)
         try:
             result = _load_bundle(bundle_id, bundle_dir, None, bundle_version="vers-sha")
-            assert f"{bundle_id}.greet" in result.get("skills", [])
+            assert f"{bundle_id}.greet" in result["skills"]
 
             rec = get_skill_registry().get(f"{bundle_id}.greet")
             assert rec is not None
@@ -638,70 +734,67 @@ class TestLoadBundle:
 class TestExtractBundleCatalog:
     def test_hello_world_catalog_has_command(self):
         """hello-world catalog contains hello-world.hello_world command."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("hello-world", _bundle_files(HELLO_WORLD_DIR))
         assert "hello-world.hello_world" in catalog["commands"]
 
     def test_hello_world_catalog_has_tool(self):
         """hello-world catalog contains hello-world.hello_world_tool."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("hello-world", _bundle_files(HELLO_WORLD_DIR))
         assert "hello-world.hello_world_tool" in catalog["tools"]
 
     def test_hello_world_catalog_has_no_workflows(self):
         """hello-world catalog has an empty workflows list (no workflows/ dir)."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("hello-world", _bundle_files(HELLO_WORLD_DIR))
         assert catalog.get("workflows", []) == []
 
     def test_calculator_catalog_has_command(self):
         """calculator catalog contains calculator.calculate command."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
-        catalog = _extract_bundle_catalog("calculator", _bundle_files(CALCULATOR_DIR))
+        catalog = _extract_bundle_catalog("calculator-tools", _bundle_files(CALCULATOR_TOOLS_DIR))
         assert "calculator.calculate" in catalog["commands"]
 
     def test_calculator_catalog_has_tool(self):
         """calculator catalog contains calculator.math_tool."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
-        catalog = _extract_bundle_catalog("calculator", _bundle_files(CALCULATOR_DIR))
+        catalog = _extract_bundle_catalog("calculator-tools", _bundle_files(CALCULATOR_TOOLS_DIR))
         assert "calculator.math_tool" in catalog["tools"]
 
     def test_calculator_catalog_has_workflow(self):
         """calculator catalog contains calculator.multi_step_calc workflow."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("calculator", _bundle_files(CALCULATOR_DIR))
         assert "calculator.multi_step_calc" in catalog.get("workflows", [])
 
     def test_bad_lint_catalog_has_no_commands(self):
         """bad-lint catalog: syntax error in commands/*.py produces no command entries."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("bad-lint", _bundle_files(BAD_LINT_DIR))
         assert catalog["commands"] == []
 
     def test_catalog_bundle_id_field(self):
         """Catalog always carries the correct bundle_id field."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("hello-world", _bundle_files(HELLO_WORLD_DIR))
         assert catalog["bundle_id"] == "hello-world"
 
     def test_catalog_has_all_required_keys(self):
         """Catalog always has commands, tools, workflows, agents, mcp_servers, model_ids, bundle_id."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         catalog = _extract_bundle_catalog("hello-world", _bundle_files(HELLO_WORLD_DIR))
         for key in (
             "commands",
-            "command_capabilities",
-            "command_descriptions",
-            "command_schemas",
             "tools",
             "workflows",
             "agents",
@@ -711,93 +804,28 @@ class TestExtractBundleCatalog:
             "skills",
         ):
             assert key in catalog, f"Missing key: {key}"
-        assert catalog["command_schemas"] == {}
 
-    def test_hello_world_catalog_has_command_description(self):
-        """hello-world command description comes from the function docstring."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+    def test_catalog_reads_only_motet_decorators(self):
+        """@motet.command and @motet.tool name commands and tools; a bare @tool or registry.register does not."""
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
-        catalog = _extract_bundle_catalog("hello-world", _bundle_files(HELLO_WORLD_DIR))
-        descs = catalog.get("command_descriptions") or {}
-        assert "hello-world.hello_world" in descs
-        assert "greeting" in descs["hello-world.hello_world"].lower()
-
-    def test_catalog_extracts_command_capabilities(self):
-        """@motet.command(required_capabilities=...) is stored under command_capabilities."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
-
-        bundle_dir = _make_temp_bundle_dir("cap-demo", HELLO_WORLD_DIR)
-        try:
-            cmd = bundle_dir / "commands" / "edge_cmd.py"
-            cmd.write_text(
-                "from motet import motet\n"
-                "from motet.core.commands.capabilities import WorkerCapability\n"
-                "from motet.core.orchestration.motet_context import MotetContext\n"
-                "from pydantic import BaseModel\n"
-                "\n"
-                "class D(BaseModel):\n"
-                "    x: str = 'ok'\n"
-                "\n"
-                "@motet.command(\n"
-                "    timeout_seconds=60,\n"
-                "    required_capabilities=[\n"
-                "        WorkerCapability.TOOL_EXECUTION,\n"
-                "        WorkerCapability.EDGE_EXECUTION,\n"
-                "        WorkerCapability.EDGE_FILE_READ,\n"
-                "    ],\n"
-                ")\n"
-                "def edge_cmd(data: D, motet: MotetContext):\n"
-                "    return {'ok': True}\n",
-                encoding="utf-8",
-            )
-            catalog = _extract_bundle_catalog("cap-demo", _bundle_files(bundle_dir))
-            assert "cap-demo.edge_cmd" in catalog["commands"]
-            assert catalog["command_capabilities"]["cap-demo.edge_cmd"] == [
-                "tool_execution",
-                "edge_execution",
-                "edge_file_read",
-            ]
-        finally:
-            import shutil
-
-            shutil.rmtree(bundle_dir, ignore_errors=True)
-
-    def test_catalog_prefers_explicit_decorator_description(self):
-        """Explicit description= on @motet.command wins over the docstring."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
-
-        bundle_dir = _make_temp_bundle_dir("desc-demo", HELLO_WORLD_DIR)
-        try:
-            cmd = bundle_dir / "commands" / "named_desc.py"
-            cmd.write_text(
-                "from motet import motet\n"
-                "from pydantic import BaseModel\n"
-                "\n"
-                "class D(BaseModel):\n"
-                "    x: str = 'ok'\n"
-                "\n"
-                "@motet.command(\n"
-                "    timeout_seconds=30,\n"
-                "    description='Search-friendly explicit command description.',\n"
-                ")\n"
-                "def named_desc(data: D, motet):\n"
-                "    '''Docstring that should be ignored when description= is set.'''\n"
-                "    return {'ok': True}\n",
-                encoding="utf-8",
-            )
-            catalog = _extract_bundle_catalog("desc-demo", _bundle_files(bundle_dir))
-            assert (
-                catalog["command_descriptions"]["desc-demo.named_desc"]
-                == "Search-friendly explicit command description."
-            )
-        finally:
-            import shutil
-
-            shutil.rmtree(bundle_dir, ignore_errors=True)
+        files = {
+            "manifest.yaml": b"format_version: '1'\ntype: tools\nnamespace: deco\nname: deco\nversion: '1.0.0'\n",
+            "commands/run.py": (b"from motet_sdk import motet\n\n@motet.command(timeout_seconds=5)\n"
+                                b"def run(data, motet):\n    return {}\n\n@command\ndef bare(data, motet):\n"
+                                b"    return {}\n"),
+            "tools/look.py": (b"from motet_sdk import motet\n\n@motet.tool(description='Look.', name='peek')\n"
+                              b"def look(params):\n    return {}\n\n@tool\ndef other(params):\n    return {}\n\n"
+                              b"registry.register('deco.registered', look)\n"),
+        }
+        catalog = _extract_bundle_catalog("deco", files)
+        assert catalog["commands"] == ["deco.run"]
+        assert catalog["tools"] == ["deco.peek"]
+        assert catalog["type"] == "tools"
 
     def test_catalog_honors_motet_tool_name_override(self):
-        """ADR-0089: @motet.tool(name='x') appears as bundle_id.x in catalog (not function name)."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        """@motet.tool(name='x') appears as bundle_id.x in catalog (not function name)."""
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         bundle_dir = _make_temp_bundle_dir("hello-world", HELLO_WORLD_DIR)
         try:
@@ -820,24 +848,22 @@ class TestExtractBundleCatalog:
             assert "hello-world.custom_tool_name" in catalog["tools"]
             assert "hello-world.internal_function_name" not in catalog["tools"]
         finally:
-            _cleanup_sys_modules("hello-world")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
     def test_catalog_includes_agents_from_config(self):
         """Catalog includes namespaced agent IDs extracted from agents/agents.yaml."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         bundle_dir = _make_temp_bundle_dir("agent-configured", AGENT_CONFIGURED_DIR)
         try:
             catalog = _extract_bundle_catalog("agent-configured", _bundle_files(bundle_dir))
             assert "agent-configured.support" in catalog.get("agents", [])
         finally:
-            _cleanup_sys_modules("agent-configured")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
     def test_agent_config_validation_fails_for_invalid_agents_yaml(self):
         """Strict agent extraction raises on invalid agents/agents.yaml shape."""
-        from motet.core.bundles.deploy import _extract_bundle_agent_ids
+        from motet.core.bundles.bundle_manifest import _extract_bundle_agent_ids
 
         bundle_dir = _make_temp_bundle_dir("hello-world", HELLO_WORLD_DIR)
         try:
@@ -846,7 +872,6 @@ class TestExtractBundleCatalog:
             with pytest.raises(ValueError, match="Invalid bundle agent config"):
                 _extract_bundle_agent_ids("hello-world", _bundle_files(bundle_dir), strict=True)
         finally:
-            _cleanup_sys_modules("hello-world")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
 
@@ -856,219 +881,28 @@ class TestExtractBundleCatalog:
 
 
 class TestBadLintBundle:
-    def test_bad_lint_commands_syntax_error_raises(self):
-        """bad-lint commands/ has a syntax error — _load_bundle_commands raises RuntimeError."""
-        from motet.core.bundles.bundle_reload import (
-            _load_bundle_commands,
-        )
-        from motet.core.commands.command_type_registry import (
-            command_type_registry,
-        )
-
-        with pytest.raises(RuntimeError, match="Failed to import command file"):
-            _load_bundle_commands("bad-lint", BAD_LINT_DIR / "commands", None)
-
-        # Even though it raised, no command should have been registered
-        assert not command_type_registry.is_registered("bad-lint.broken")
-
-    def test_bad_lint_full_load_raises_runtime_error(self):
-        """_load_bundle on bad-lint propagates RuntimeError from the syntax error."""
+    def test_bad_lint_declarative_load_never_parses_the_code(
+        self, catalog_descriptors: _CatalogDescriptors
+    ) -> None:
+        """A syntax error in commands/ does not fail a declarative load: the module is never imported."""
         from motet.core.bundles.bundle_reload import _load_bundle
 
+        catalog_descriptors.set("bad-lint", VERSION, [])
         bundle_dir = _make_temp_bundle_dir("bad-lint", BAD_LINT_DIR)
         try:
-            with pytest.raises(RuntimeError, match="Failed to import command file"):
-                _load_bundle("bad-lint", bundle_dir, None)
+            result = _load_bundle("bad-lint", bundle_dir, None, bundle_version=VERSION)
+            assert result["commands"] == []
+            assert catalog_descriptors.reads == ["bad-lint"]
         finally:
-            _cleanup_sys_modules("bad-lint")
             shutil.rmtree(bundle_dir.parent, ignore_errors=True)
 
-    def test_bad_lint_catalog_extraction_is_safe(self):
+    def test_bad_lint_catalog_extraction_is_safe(self) -> None:
         """_extract_bundle_catalog (AST-based, no execution) handles syntax error safely."""
-        from motet.core.bundles.deploy import _extract_bundle_catalog
+        from motet.core.bundles.bundle_catalog import _extract_bundle_catalog
 
         # Catalog extraction uses AST.parse which catches SyntaxError — no RuntimeError
         catalog = _extract_bundle_catalog("bad-lint", _bundle_files(BAD_LINT_DIR))
         assert catalog["commands"] == []
-
-
-class TestMotetSdkBridge:
-    def test_bridge_registers_motet_namespace_submodule(self):
-        """ADR-0089: runtime bridge must expose motet_sdk.motet_namespace.motet."""
-        from motet.core.bundles.bundle_reload import (
-            motet_sdk_runtime_bridge,
-        )
-        from motet.core.commands.motet_namespace import motet as runtime_motet
-
-        with motet_sdk_runtime_bridge():
-            assert "motet_sdk.motet_namespace" in sys.modules
-            assert getattr(sys.modules["motet_sdk.motet_namespace"], "motet", None) is runtime_motet
-            assert getattr(sys.modules["motet_sdk"], "motet", None) is runtime_motet
-
-    def test_bridge_exposes_base_command_data_from_motet_sdk(self):
-        """ADR-0080: bundle imports `from motet_sdk import BaseCommandData` must work."""
-        from motet.core.bundles.bundle_reload import (
-            motet_sdk_runtime_bridge,
-        )
-
-        with motet_sdk_runtime_bridge():
-            import motet_sdk  # type: ignore[import]
-            from motet_sdk import BaseCommandData  # type: ignore[import]
-            from motet_sdk.models import BaseCommandData as ModelsBaseCommandData  # type: ignore[import]
-
-            assert hasattr(motet_sdk, "BaseCommandData")
-            assert BaseCommandData is getattr(motet_sdk, "BaseCommandData")
-            assert ModelsBaseCommandData is BaseCommandData
-
-
-# ---------------------------------------------------------------------------
-# Tests: _refresh_search_index incremental bundle sync
-# ---------------------------------------------------------------------------
-
-
-class TestRefreshSearchIndexIncremental:
-    def test_prefers_bundle_incremental_sync(self, monkeypatch):
-        """When bundle context is provided, _refresh_search_index uses bundle-scoped sync first."""
-        from motet.core.bundles import bundle_reload
-
-        class FakeStore:
-            def __init__(self):
-                self.sync_called = False
-                self.full_called = False
-                self.sync_args = {}
-
-            def sync_bundle_entries(self, **kwargs):
-                self.sync_called = True
-                self.sync_args = kwargs
-                return {"removed": 1, "added": 3}
-
-            def index_tools_and_workflows(self, *args, **kwargs):
-                self.full_called = True
-
-        class FakeMotet:
-            def __init__(self, store):
-                self.function_discovery_store = store
-                self.tools = object()
-
-        store = FakeStore()
-        monkeypatch.setattr(
-            bundle_reload,
-            "get_motet_context",
-            lambda: FakeMotet(store),
-        )
-
-        loaded = {
-            "commands": ["calculator.calculate"],
-            "tools": ["calculator.math_tool"],
-            "workflows": ["calculator.multi_step_calc"],
-        }
-        bundle_reload._refresh_search_index(bundle_id="calculator", loaded=loaded)
-
-        assert store.sync_called is True
-        assert store.full_called is False
-        assert store.sync_args["bundle_id"] == "calculator"
-        assert store.sync_args["tool_names"] == ["calculator.math_tool"]
-        assert store.sync_args["workflow_ids"] == ["calculator.multi_step_calc"]
-        assert store.sync_args["command_types"] == ["calculator.calculate"]
-
-    def test_falls_back_to_full_reindex_when_incremental_fails(self, monkeypatch):
-        """Incremental failures fall back to the existing full reindex path."""
-        from motet.core.bundles import bundle_reload
-
-        class FakeStore:
-            def __init__(self):
-                self.full_called = False
-                self.force_reindex = None
-                self.include_commands = None
-
-            def sync_bundle_entries(self, **kwargs):
-                raise RuntimeError("incremental failed")
-
-            def index_tools_and_workflows(self, *args, **kwargs):
-                self.full_called = True
-                self.force_reindex = kwargs.get("force_reindex")
-                self.include_commands = kwargs.get("include_commands")
-
-        class FakeMotet:
-            def __init__(self, store):
-                self.function_discovery_store = store
-                self.tools = object()
-
-        store = FakeStore()
-        monkeypatch.setattr(
-            bundle_reload,
-            "get_motet_context",
-            lambda: FakeMotet(store),
-        )
-
-        loaded = {
-            "commands": ["calculator.calculate"],
-            "tools": ["calculator.math_tool"],
-            "workflows": ["calculator.multi_step_calc"],
-        }
-        bundle_reload._refresh_search_index(bundle_id="calculator", loaded=loaded)
-
-        assert store.full_called is True
-        assert store.force_reindex is True
-        assert store.include_commands is True
-
-    def test_full_reindex_fallback_takes_the_writer_lock(self, monkeypatch):
-        """
-        The fallback rebuild is destructive, so it must be serialized (#156).
-
-        It drops the shared index and repopulates it from this worker's
-        registry; landing that on top of another worker's rebuild is how whole
-        tool families got evicted.
-        """
-        from motet.core.bundles import bundle_reload
-
-        class FakeStore:
-            def __init__(self):
-                self.kwargs = None
-                self.lock_acquired = False
-
-            def sync_bundle_entries(self, **kwargs):
-                raise RuntimeError("incremental failed")
-
-            def ensure_shared_index(self, *args, **kwargs):
-                # Exercise the injected factory, then record success last:
-                # _refresh_search_index swallows exceptions, so anything set
-                # before a failure would still look like a pass.
-                lock = kwargs["lock_factory"]()
-                lock.release_sync()
-                self.lock_acquired = True
-                self.kwargs = kwargs
-                return "rebuilt"
-
-        class FakeMotet:
-            def __init__(self, store):
-                self.function_discovery_store = store
-                self.tools = object()
-
-        store = FakeStore()
-        acquired = {"n": 0}
-
-        def _fake_acquire(client_id, lock_key, ttl_seconds=90):
-            acquired["n"] += 1
-            assert lock_key == "motet:function_discovery:index_writer"
-            return SimpleNamespace(release_sync=lambda: None)
-
-        monkeypatch.setattr(bundle_reload, "get_motet_context", lambda: FakeMotet(store))
-        monkeypatch.setattr(
-            "motet.core.distributed.redis_manager.acquire_distributed_lock_sync",
-            _fake_acquire,
-        )
-
-        bundle_reload._refresh_search_index(
-            bundle_id="calculator",
-            loaded={"commands": [], "tools": [], "workflows": []},
-        )
-
-        assert store.lock_acquired is True
-        assert acquired["n"] == 1
-        assert store.kwargs is not None
-        assert store.kwargs["force_reindex"] is True
-        assert store.kwargs["include_commands"] is True
 
 
 class TestPruneStaleBundleRegistrations:
@@ -1106,17 +940,21 @@ class TestPruneStaleBundleRegistrations:
         )
 
         # Register stale + current tool
+        from motet.core.bundles.hosted_proxies import bundle_scope
+
         tool_registry.register(
             name="calculator.old_tool",
             func=lambda _params: {},
             description="old tool",
-            schema=None,
+            tool_schema=None,
+            scope=bundle_scope("calculator", "calculator.old_tool"),
         )
         tool_registry.register(
             name="calculator.new_tool",
             func=lambda _params: {},
             description="new tool",
-            schema=None,
+            tool_schema=None,
+            scope=bundle_scope("calculator", "calculator.new_tool"),
         )
 
         # Register stale + current workflow
@@ -1132,6 +970,11 @@ class TestPruneStaleBundleRegistrations:
         )
         WorkflowRegistry.register(stale_wf)
         WorkflowRegistry.register(current_wf)
+        # Workflows carry no bundle of their own: the loader records whose they are.
+        from motet.core.bundles import bundle_reload
+
+        bundle_reload._owners["workflows"].update({"calculator.old_workflow": "calculator",
+                                                   "calculator.new_workflow": "calculator"})
 
         # Register stale + current agent
         agent_registry = get_agent_registry()
@@ -1142,6 +985,7 @@ class TestPruneStaleBundleRegistrations:
                 description="old",
                 system_prompt="old",
                 bundle_id="calculator",
+                namespace="calculator",
             )
         )
         agent_registry.register_agent(
@@ -1151,6 +995,7 @@ class TestPruneStaleBundleRegistrations:
                 description="new",
                 system_prompt="new",
                 bundle_id="calculator",
+                namespace="calculator",
             )
         )
 
@@ -1177,174 +1022,19 @@ class TestPruneStaleBundleRegistrations:
         assert agent_registry.get("calculator.old_agent") is None
 
 
-class TestBundleReloadErrors:
-    def test_reload_bundle_missing_artifact_raises_structured_command_error(
+class TestBundleSyncErrors:
+    def test_a_missing_package_fails_the_load_and_the_sync_reports_it(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Missing artifact path raises CommandExecutionError with required ADR-0052 fields."""
+        """A package the registry cannot produce is a failed load, named in the report."""
         from motet.core.bundles import bundle_reload
-        from motet.core.bundles.bundle_reload import ReloadBundleData
-        from motet.core.commands.response_models import CommandExecutionError
-        from motet.core.bundles import deploy as deploy_mod
-
-        class _FakeMotet:
-            def __init__(self) -> None:
-                self.redis = object()
-                self.command_id = "cmd-reload-test"
+        from motet.core.bundles import registry_views
+        from tests.fixtures.memory_redis import MemoryRedis
 
         monkeypatch.setattr(bundle_reload, "PLUGIN_ROOT", tmp_path)
-        monkeypatch.setattr(bundle_reload, "get_motet_context", lambda: _FakeMotet())
-        monkeypatch.setattr(deploy_mod, "_fetch_artifact", lambda *_args, **_kwargs: None)
-
-        _reload_inner = cast(
-            Callable[[ReloadBundleData], Any],
-            getattr(bundle_reload.reload_bundle, "__wrapped__"),
-        )
-        with pytest.raises(CommandExecutionError) as exc_info:
-            _reload_inner(
-                ReloadBundleData(
-                    bundle_id="calculator",
-                    bundle_version="deadbeef",
-                    targeting=None,
-                    target_worker_id=None,
-                )
-            )
-
-        exc = exc_info.value
-        assert exc.error_type == "ArtifactNotFound"
-        assert exc.command_type == "core.reload_bundle"
-        assert exc.command_id == "cmd-reload-test"
-        assert exc.recoverable is False
-
-
-# ---------------------------------------------------------------------------
-# Tests: shared underscore module freshness across reloads (#169)
-# ---------------------------------------------------------------------------
-
-
-def _write_helper_bundle(
-    bundle_dir: Path,
-    subpackage: str,
-    *,
-    marker: str,
-    pass_extra: bool,
-) -> None:
-    """Write a bundle whose module in ``subpackage`` calls a shared ``_shared`` helper.
-
-    ``marker`` identifies the helper revision. When ``pass_extra`` is set, both the
-    helper signature and the call site use a second keyword — so loading a fresh
-    caller against a stale helper raises ``TypeError``, which is exactly how #169
-    presented in production.
-    """
-    (bundle_dir).mkdir(parents=True, exist_ok=True)
-    (bundle_dir / "manifest.yaml").write_text(
-        'format_version: "1"\nname: "helper-demo"\nversion: "0.0.1"\n'
-        'description: "shared helper reload fixture"\n',
-        encoding="utf-8",
-    )
-
-    sub = bundle_dir / subpackage
-    sub.mkdir(parents=True, exist_ok=True)
-
-    extra_param = ", b=None" if pass_extra else ""
-    extra_body = ', "b": b' if pass_extra else ""
-    (sub / "_shared.py").write_text(
-        f'MARKER = "{marker}"\n\n\ndef describe(*, a{extra_param}):\n'
-        f'    return {{"a": a, "marker": MARKER{extra_body}}}\n',
-        encoding="utf-8",
-    )
-
-    call_kwargs = "a=1, b=2" if pass_extra else "a=1"
-    (sub / "entry.py").write_text(
-        "from . import _shared as h\n\n\ndef run():\n"
-        f"    return h.describe({call_kwargs})\n",
-        encoding="utf-8",
-    )
-
-
-def _loaded_entry(bundle_id: str, subpackage: str) -> Any:
-    return sys.modules[f"bundle.{bundle_id}.{subpackage}.entry"]
-
-
-class TestSharedHelperReloadFreshness:
-    """A redeploy must execute fresh code for ``_``-prefixed shared modules.
-
-    Regression guard for #169: a reload loaded new command modules while the
-    worker kept the previous helper, surfacing as a ``TypeError`` about an
-    argument the new caller passed and the stale helper did not accept.
-    """
-
-    @pytest.mark.parametrize("subpackage", ["commands", "tools", "routing"])
-    def test_shared_helper_refreshes_on_reload(self, subpackage: str, tmp_path: Path) -> None:
-        from motet.core.bundles.bundle_reload import _load_bundle
-
-        bundle_id = "helper-demo"
-        bundle_dir = tmp_path / bundle_id
-        try:
-            _write_helper_bundle(bundle_dir, subpackage, marker="v1", pass_extra=False)
-            _load_bundle(bundle_id, bundle_dir, None)
-            assert _loaded_entry(bundle_id, subpackage).run() == {"a": 1, "marker": "v1"}
-
-            # Edit the shared helper's signature and the call site, then reload.
-            _write_helper_bundle(bundle_dir, subpackage, marker="v2", pass_extra=True)
-            _load_bundle(bundle_id, bundle_dir, None)
-
-            # Stale helper here raises TypeError on the new keyword.
-            assert _loaded_entry(bundle_id, subpackage).run() == {
-                "a": 1,
-                "b": 2,
-                "marker": "v2",
-            }
-        finally:
-            _cleanup_sys_modules(bundle_id)
-
-    def test_reload_from_a_different_directory_uses_the_new_tree(self, tmp_path: Path) -> None:
-        """``__path__`` is authoritative, not append-only.
-
-        Two directories for one bundle id used to leave both on ``__path__``, so
-        relative imports resolved against the older tree while module files
-        loaded by absolute path from the newer one.
-        """
-        from motet.core.bundles.bundle_reload import _load_bundle
-
-        bundle_id = "helper-demo"
-        first = tmp_path / "first" / bundle_id
-        second = tmp_path / "second" / bundle_id
-        try:
-            _write_helper_bundle(first, "commands", marker="old", pass_extra=False)
-            _load_bundle(bundle_id, first, None)
-            assert _loaded_entry(bundle_id, "commands").run()["marker"] == "old"
-
-            _write_helper_bundle(second, "commands", marker="new", pass_extra=True)
-            _load_bundle(bundle_id, second, None)
-
-            pkg = sys.modules[f"bundle.{bundle_id}.commands"]
-            assert list(pkg.__path__) == [str(second / "commands")]
-            assert _loaded_entry(bundle_id, "commands").run()["marker"] == "new"
-        finally:
-            _cleanup_sys_modules(bundle_id)
-
-    def test_purge_clears_every_subpackage_but_keeps_the_shared_root(self) -> None:
-        from motet.core.bundles.bundle_reload import _purge_bundle_modules
-
-        bundle_id = "purge-demo"
-        keys = [
-            f"bundle.{bundle_id}",
-            f"bundle.{bundle_id}.commands",
-            f"bundle.{bundle_id}.commands._shared",
-            f"bundle.{bundle_id}.tools._shared",
-            f"bundle.{bundle_id}.routing._shared",
-        ]
-        survivors = ["bundle", "bundle.other-demo.commands._shared"]
-        for key in keys + survivors:
-            sys.modules.setdefault(key, SimpleNamespace())  # type: ignore[arg-type]
-
-        try:
-            _purge_bundle_modules(bundle_id)
-            assert [k for k in keys if k in sys.modules] == []
-            for key in survivors:
-                assert key in sys.modules
-        finally:
-            for key in keys + survivors:
-                if key != "bundle":
-                    sys.modules.pop(key, None)
+        monkeypatch.setattr(registry_views, "fetch_bytes", lambda *_args, **_kwargs: None)
+        entry = {"bundle_id": "calculator", "bundle_version": "deadbeef", "owner": "acme", "publisher": "platform",
+                 "mode": "artifact"}
+        with pytest.raises(RuntimeError, match="package not found for bundle 'calculator'"):
+            bundle_reload._bring_up(MemoryRedis(), "calculator", entry)
+        assert not (tmp_path / "calculator").exists()

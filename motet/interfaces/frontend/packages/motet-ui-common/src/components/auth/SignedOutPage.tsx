@@ -2,14 +2,17 @@
  * Motet - Motet UI Common - Signed-Out Page
  *
  * Copyright (c) 2024-2026 Motet Contributors
- * Licensed under the Apache License, Version 2.0. See LICENSE.
+ * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-12-13
  *
  * Description:
  *     Full-page signed-out landing used when the user is not authenticated.
  *     The app shell is not rendered, so session data is not left on screen.
+ *     Variants: ``welcome`` (first visit), ``signed_out`` (after Logout) and
+ *     ``expired`` (the session ended and could not be refreshed; shown when
+ *     the automatic sign-in redirect did not happen).
  *
  * Dependencies:
  *     - Ant Design: Button, Card, Space, Typography, theme
@@ -21,7 +24,7 @@
  *     if (!isAuthenticated) {
  *       return (
  *         <SignedOutPage
- *           variant={signedOut ? "signed_out" : "welcome"}
+ *           variant={sessionExpired ? "expired" : signedOut ? "signed_out" : "welcome"}
  *           onSsoLogin={handleSsoLogin}
  *           onOpenAuthModal={() => setShowAuthModal(true)}
  *         />
@@ -39,14 +42,14 @@ import { KeyOutlined, LoginOutlined, MoonOutlined, SunOutlined } from "@ant-desi
 const { Title, Paragraph, Text } = Typography;
 const { useToken } = theme;
 
-export type SignedOutVariant = "welcome" | "signed_out";
+export type SignedOutVariant = "welcome" | "signed_out" | "expired" | "idle";
 
 export interface SignedOutPageProps {
   /** Open the SSO login popup */
   onSsoLogin: () => void;
   /** Open the manual API key / JWT modal */
   onOpenAuthModal: () => void;
-  /** welcome = first visit; signed_out = after Logout */
+  /** welcome = first visit; signed_out = after Logout; expired = the session ended; idle = signed out after a time without activity */
   variant?: SignedOutVariant;
   /** App name shown in the description (e.g. Administration, Chat Explorer) */
   productLabel?: string;
@@ -60,6 +63,18 @@ export interface SignedOutPageProps {
 
 function copyFor(variant: SignedOutVariant, productLabel?: string): { title: string; description: string } {
   const product = productLabel || "Motet";
+  if (variant === "expired") {
+    return {
+      title: "Your session has expired",
+      description: `Sign in again to keep using ${product}.`,
+    };
+  }
+  if (variant === "idle") {
+    return {
+      title: "You were signed out",
+      description: `Nobody used ${product} for a while, so it signed you out. Sign in again to continue.`,
+    };
+  }
   if (variant === "signed_out") {
     return {
       title: "You've been signed out",

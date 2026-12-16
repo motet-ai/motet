@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-10
 
 Description:
     Reconstructs schema-correct tool transcripts for model context from persisted
@@ -119,7 +119,7 @@ def reconstruct_tool_transcripts(
 
     Args:
         tool_invocation_memories: iterable of (timestamp_float, MemoryItem-like) tuples
-        motet: MotetContext (for fallback tenant/principal/motet and logging context)
+        motet: MotetContext (for fallback tenant/principal/project and logging context)
         provider_name: model provider identifier (e.g., "openai", "anthropic")
         supported_schema_versions: optional allowlist of supported ToolInvocation schema versions
 
@@ -167,14 +167,14 @@ def reconstruct_tool_transcripts(
         first = invocations[0] if invocations else None
         tenant = (first.tenant_id if first else None) or getattr(motet, "tenant_id", None)
         principal = (first.principal_id if first else None) or getattr(motet, "principal_id", None)
-        motet_id = (first.motet_id if first else None) or getattr(motet, "motet_id", None)
+        project_id = (first.project_id if first else None) or getattr(motet, "project_id", None)
 
         def artifact_getter(artifact_id: str) -> Any:
             payload = artifact_store.get(
                 artifact_id,
                 tenant_id=tenant,
                 principal_id=principal,
-                motet_id=motet_id,
+                project_id=project_id,
             )
             if payload is None:
                 logger.info(
@@ -182,7 +182,7 @@ def reconstruct_tool_transcripts(
                     artifact_id=artifact_id,
                     tenant_id=tenant,
                     principal_id=principal,
-                    motet_id=motet_id,
+                    project_id=project_id,
                     conversation_id=getattr(motet, "conversation_id", None),
                 )
             return payload

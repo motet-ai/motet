@@ -5,29 +5,31 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-08-26
+ * Last Modified: 2026-12-08
  *
  * Description:
  *     Re-exports auth hook from @motet/ui-common with Chat Explorer defaults
- *     (storage keys + SSO redirect URI /chat-explorer).
+ *     (storage keys, SSO token prefix, and redirect URI /chat).
  *
  * Dependencies:
  *     - @motet/ui-common: useAuth, buildHeaders
- *     - ./../utils/storageMigration: Chat Explorer storage key helpers
+ *     - ./../utils/storageKeys: Chat Explorer storage key helpers
  *
  * Usage:
  *     const { auth, setAuth, handleSsoLogin } = useAuth();
  *
  * Notes:
- *     Call migrateDemoChatXStorage() once at app boot before this hook runs
- *     so demo_chat_x_* keys are copied to chat_explorer_*. Logout also
- *     clears the last-API-key slot so the restore effect cannot sign the
+ *     Logout also clears the last-API-key slot so the restore effect cannot sign the
  *     user back in.
  */
-import { useAuth as useAuthBase, buildHeaders as baseBuildHeaders, buildAuthHeaders as baseBuildAuthHeaders } from "@motet/ui-common";
-import type { UseAuthOptions } from "@motet/ui-common";
+import {
+  useAuth as useAuthBase,
+  buildHeaders as baseBuildHeaders,
+  buildAuthHeaders as baseBuildAuthHeaders,
+  SSO_TOKEN_PREFIX,
+} from "@motet/ui-common";
 import { useCallback, useEffect } from "react";
-import { storageKey } from "../utils/storageMigration";
+import { storageKey } from "../utils/storageKeys";
 
 const AUTH_KEY = storageKey("auth");
 const LAST_API_KEY = storageKey("last_api_key");
@@ -62,11 +64,11 @@ export function buildAuthHeaders(auth: any) {
 /**
  * useAuth hook with Chat Explorer defaults.
  */
-export function useAuth(options?: UseAuthOptions) {
+export function useAuth() {
   const authState = useAuthBase({
     storageKey: AUTH_KEY,
-    ssoRedirectUri: "/chat-explorer",
-    ...options
+    tokenStoragePrefix: SSO_TOKEN_PREFIX,
+    ssoRedirectUri: "/chat",
   });
 
   // App-local API key fallback persistence for refresh reliability.

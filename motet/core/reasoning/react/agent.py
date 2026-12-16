@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-04
+Last Modified: 2026-11-11
 
 Description:
     Builds LoopContext + AgenticLoopData from AgentData and runs the loop via
@@ -25,7 +25,7 @@ Dependencies:
     - LoopStateSnapshot: Shared loop-state codec (issue #147)
     - turn.runtime.start: in-process loop owner
     - AgentData: Command input model
-    - WorkerCapability, EventPriority: Distributed config
+    - EventPriority: Distributed config
 
 Usage:
     from motet.core.reasoning.react.agent import run_agent, AgentData
@@ -50,7 +50,6 @@ from typing import Any, Dict
 
 from motet import motet
 from motet.core.commands.decorator import get_motet_context
-from motet.core.commands.capabilities import WorkerCapability
 from ...workers.observers import EventPriority
 from ..loop_context import build_loop_context, resolve_conversation_history
 from .agent_data import AgentData
@@ -67,9 +66,9 @@ def _resolve_spend_rails(data: AgentData) -> tuple[float, int, int]:
     coding turn is not cut off at the spawn-child 60s rail. Explicit 0 on
     cost or tokens also turns that rail off.
     """
-    from motet.core.config import Config
+    from motet.core.config import get_config
 
-    cfg = Config()
+    cfg = get_config()
     if data.max_cost_usd is None:
         cost = float(getattr(cfg, "agent_max_cost_usd", 0.0) or 0.0)
     else:
@@ -176,8 +175,6 @@ def run_agent(motet_ctx: Any, data: AgentData) -> Dict[str, Any]:
     from motet.core.orchestration.turn.runtime import start
 
     _stamp_stream_agent_identity(motet_ctx, data)
-    if data.use_task_stream:
-        motet_ctx.ensure_stream(ttl_seconds=3600)
     result = start(motet_ctx, build_agent_loop_data(motet_ctx, data))
     return dict(result.payload) if result.payload else {
         "final_response": result.final_response,
@@ -189,7 +186,6 @@ def run_agent(motet_ctx: Any, data: AgentData) -> Dict[str, Any]:
     description="Run a configured agent end-to-end: build loop context and invoke the agentic tool-calling loop for the current turn.",
     timeout_seconds=300,
     priority=EventPriority.HIGH,
-    required_capabilities=[WorkerCapability.REASONING, WorkerCapability.TOOL_EXECUTION],
     streaming_enabled=True,
     # Same journal as agent_turn so spawn children can suspend model/tool waits.
     resumable=True,

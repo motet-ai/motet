@@ -6,7 +6,7 @@ as described in ADR-0014, including type safety and command-specific functionali
 """
 
 import pytest
-from typing import List, Dict, Any
+from typing import List, Dict
 
 # Helper: compare message-like list (Message objects or dicts) to expected list of dicts with role/content
 def _messages_eq(actual, expected_dict_list: List[Dict[str, str]]) -> bool:
@@ -48,7 +48,7 @@ from motet.core.commands.command_data_classes import (
     EmbeddingData,
     get_command_data_class,
     create_command_data,
-    COMMAND_DATA_CLASSES
+    get_all_command_data_classes,
 )
 
 
@@ -409,17 +409,18 @@ class TestCommandDataClassRegistry:
             "core.embedding_generation": EmbeddingData,
         }
         
+        registered = get_all_command_data_classes()
         # Check that all expected classes are present (registry uses core.* keys)
         for command_type, expected_class in expected_classes.items():
-            assert command_type in COMMAND_DATA_CLASSES
-            assert COMMAND_DATA_CLASSES[command_type] == expected_class
+            assert command_type in registered
+            assert registered[command_type] == expected_class
         
         # core.conversation_analysis may be registered by decorator (conversation_analysis.data_classes)
-        assert "core.conversation_analysis" in COMMAND_DATA_CLASSES
-        assert COMMAND_DATA_CLASSES["core.conversation_analysis"].__name__ == "ConversationAnalysisData"
+        assert "core.conversation_analysis" in registered
+        assert registered["core.conversation_analysis"].__name__ == "ConversationAnalysisData"
         
         # Check that we have additional classes beyond the original 7
-        assert len(COMMAND_DATA_CLASSES) >= 7
+        assert len(registered) >= 7
     
     def test_get_command_data_class_valid(self):
         """Test getting valid command data classes (bare name resolves to core.*)."""

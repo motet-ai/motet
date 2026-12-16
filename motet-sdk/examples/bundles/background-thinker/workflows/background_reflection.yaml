@@ -5,7 +5,7 @@
 # all accumulated insights into a summary.
 #
 # Pipeline:
-#   1. reflect       — read prior thinking, generate new insight, store in memory
+#   1. reflect       — read prior thinking, generate new insight, store it in bundle state
 #   2. check_insights — synthesize all insights into a structured summary
 
 workflow_id: background_reflection
@@ -18,8 +18,8 @@ description: >
 
   RESULT: When this workflow completes, the check_insights step produces a
   summary field containing a structured synthesis of all insights.  Present
-  it directly to the user.  Insights are stored principal-scoped for later
-  recall via background-thinker.recall_insights.
+  it directly to the user.  Insights are kept per user in the bundle's
+  state for later recall via background-thinker.recall_insights.
 
 input_parameters:
   topic:

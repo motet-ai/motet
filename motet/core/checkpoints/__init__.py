@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-10-12
 
 Description:
     Durable state for the lifecycle of a single agent turn, independent of the
@@ -47,8 +47,10 @@ Notes:
     - Nothing in this package imports `reasoning` or `orchestration`; keep it
       that way so both layers can depend on it without a cycle.
     - Checkpoint reads are non-consuming so resume retries stay idempotent.
-    - Redis storage is nested v1 (`schema_version` + identity/loop_state/handback);
-      the in-process model stays flat; load accepts nested v1 and flat v0 blobs (#157).
+    - Redis storage is nested v1 (`schema_version` + identity/loop_state/handback,
+      with an explicit `checkpoint_kind`); the in-process model stays flat. Load
+      reads only that shape: a missing checkpoint is None, a stored blob in any
+      other shape raises RecordUnreadable.
     - Mixed turns (issue #159, execute-at-resume): suspend hands the whole
       turn back; at resume the client covers only externally-owned ids and
       Motet executes its own handed-back calls itself.

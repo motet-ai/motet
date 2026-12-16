@@ -1,5 +1,5 @@
 import os
-from motet import tracing
+from motet.core.observability import trace_store as tracing
 
 
 def test_replay_plan_parity(tmp_path):

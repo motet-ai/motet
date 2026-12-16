@@ -7,16 +7,15 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./api": "./src/api/index.ts",
     "./hooks": "./src/hooks/index.ts",
     "./components": "./src/components/index.ts",
+    "./components/lockbox": "./src/components/lockbox/index.ts",
     "./types": "./src/types/index.ts",
     "./utils": "./src/utils/index.ts"
   },
   "scripts": {
-    "lint": "eslint --ext .ts,.tsx src",
     "typecheck": "tsc --noEmit",
-    "test": "npx --yes tsx --test src/hooks/conversationAuth.test.ts src/hooks/requestContextStorage.test.ts src/utils/assistantTurn.test.ts src/utils/liveTurns.test.ts src/utils/formatting.test.ts src/components/auth/signedOutSession.test.ts src/api/chat.test.ts"
+    "test": "npx --yes tsx --test src/hooks/conversationAuth.test.ts src/hooks/conversationCacheStorage.test.ts src/hooks/ssoTokenStorage.test.ts src/hooks/authSession.test.ts src/hooks/tabOrganization.test.ts src/hooks/requestContextStorage.test.ts src/hooks/projectSelection.test.ts src/components/auth/signedOutSession.test.ts src/components/auth/identityDisplay.test.ts src/components/markdown/mermaidSizing.test.ts src/components/lockbox/helpText.test.ts src/components/lockbox/LockboxEntries.test.tsx src/utils/recordsFeed.test.ts src/utils/idleWatch.test.ts"
   },
   "peerDependencies": {
     "react": "^18.0.0",

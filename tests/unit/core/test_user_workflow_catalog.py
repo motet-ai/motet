@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-20
+Last Modified: 2026-12-12
 
 Description:
     Unit tests for Redis-backed ``user.*`` workflow durability (ADR-0129):
     persist → list/fetch → hydrate into WorkflowRegistry → delete, plus
     orphan-id hydrate skip, apply_user_workflow_sync, and tenant isolation
-    (issue #234). Fan-out is mocked.
+    (issue #234). A tenant whose Valkey sleeps (``ASLEEP``) is left out of
+    the hydrate beside an awake one; any other read error still fails it.
+    Fan-out is mocked.
 
 Dependencies:
     - pytest
@@ -117,6 +119,8 @@ def _sample_workflow(workflow_id: str = "user.acme.catalog_brief") -> Workflow:
 @pytest.fixture()
 def fake_redis(monkeypatch: pytest.MonkeyPatch) -> _FakeRedis:
     redis = _FakeRedis()
+    # The provisioned tenants: a fleet worker loads each one's workflows in turn.
+    redis.sets["motet:tenant:index"] = {"acme", "beta", "gamma", "t1"}
     monkeypatch.setattr(
         "motet.core.distributed.redis_manager.get_sync_redis_client",
         lambda _client_id: redis,
@@ -199,7 +203,7 @@ def test_fan_out_mocked_does_not_require_workers(
     fake_redis: _FakeRedis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        "motet.core.bundles.deploy._resolve_live_targeted_workers",
+        "motet.core.bundles.bundle_converge._resolve_live_targeted_workers",
         lambda *_a, **_k: [],
     )
     result = catalog.fan_out_user_workflow_sync(
@@ -239,7 +243,6 @@ steps:
     result = run_workflow_builder(
         mode="register",
         yaml_text=yaml_text,
-        scope_slug="acme",
         tool_registry=reg,
         persist=True,
         fan_out=False,
@@ -288,29 +291,28 @@ def test_invoke_and_export_are_tenant_scoped(fake_redis: _FakeRedis) -> None:
     catalog.persist_user_workflow(wf_b)
     catalog.load_user_workflows_into_registry()
 
-    resolved = catalog.assert_user_workflow_invokable("user.acme.export_a", "acme")
+    ada = catalog.WorkflowCaller(tenant_id="acme", project_id="default", principal_id="principal-a")
+    in_beta = catalog.WorkflowCaller(tenant_id="beta", project_id="default", principal_id="principal-a")
+    pb = catalog.WorkflowCaller(tenant_id="beta", project_id="default", principal_id="pb")
+    resolved = catalog.assert_user_workflow_invokable("user.acme.export_a", ada)
     assert resolved.workflow_id == "user.acme.export_a"
     with pytest.raises(ValueError, match="not visible"):
-        catalog.assert_user_workflow_invokable("user.acme.export_a", "beta")
+        catalog.assert_user_workflow_invokable("user.acme.export_a", in_beta)
     with pytest.raises(ValueError, match="requires tenant_id"):
-        catalog.assert_user_workflow_invokable("user.acme.export_a", "")
+        catalog.assert_user_workflow_invokable("user.acme.export_a", catalog.WorkflowCaller())
 
     from motet.core.workflow import WorkflowRegistry
 
-    names_acme = {
-        s.name for s in WorkflowRegistry.export_canonical_schemas(tenant_id="acme")
-    }
-    names_beta = {
-        s.name for s in WorkflowRegistry.export_canonical_schemas(tenant_id="beta")
-    }
+    names_acme = {s.name for s in WorkflowRegistry.export_canonical_schemas(caller=ada)}
+    names_beta = {s.name for s in WorkflowRegistry.export_canonical_schemas(caller=pb)}
     assert "workflow_user.acme.export_a" in names_acme
     assert "workflow_user.beta.export_b" not in names_acme
     assert "workflow_user.beta.export_b" in names_beta
     assert "workflow_user.acme.export_a" not in names_beta
     hidden = {s.name for s in WorkflowRegistry.export_canonical_schemas()}
     assert "workflow_user.acme.export_a" not in hidden
-    assert catalog.user_workflow_visible_to_tenant(wf_a, "acme") is True
-    assert catalog.user_workflow_visible_to_tenant(wf_a, "beta") is False
+    assert catalog.user_workflow_visible(wf_a, ada) is True
+    assert catalog.user_workflow_visible(wf_a, in_beta) is False
 
 
 def test_fetch_and_list_require_tenant(fake_redis: _FakeRedis) -> None:
@@ -330,32 +332,28 @@ def test_list_visible_and_resolve_hide_other_tenants(fake_redis: _FakeRedis) -> 
     catalog.persist_user_workflow(wf_b)
     catalog.load_user_workflows_into_registry()
 
-    ids_acme = {w.workflow_id for w in catalog.list_visible_workflows("acme")}
-    ids_beta = {w.workflow_id for w in catalog.list_visible_workflows("beta")}
+    pa = catalog.WorkflowCaller(tenant_id="acme", project_id="default", principal_id="pa")
+    pb = catalog.WorkflowCaller(tenant_id="beta", project_id="default", principal_id="pb")
+    ids_acme = {w.workflow_id for w in catalog.list_visible_workflows(pa)}
+    ids_beta = {w.workflow_id for w in catalog.list_visible_workflows(pb)}
     assert "user.acme.shared_name" in ids_acme
     assert "user.acme.shared_name" in ids_beta
-    names_acme = {
-        w.name for w in catalog.list_visible_workflows("acme") if catalog.is_user_workflow_id(w.workflow_id)
-    }
-    names_beta = {
-        w.name for w in catalog.list_visible_workflows("beta") if catalog.is_user_workflow_id(w.workflow_id)
-    }
+    names_acme = {w.name for w in catalog.list_visible_workflows(pa) if catalog.is_user_workflow_id(w.workflow_id)}
+    names_beta = {w.name for w in catalog.list_visible_workflows(pb) if catalog.is_user_workflow_id(w.workflow_id)}
     assert names_acme == {"Catalog brief"}
     assert names_beta == {"Beta brief"}
     assert not any(
         catalog.is_user_workflow_id(w.workflow_id)
-        for w in catalog.list_visible_workflows("")
+        for w in catalog.list_visible_workflows(catalog.WorkflowCaller())
     )
 
-    resolved_acme = catalog.resolve_visible_workflow("user.acme.shared_name", "acme")
-    resolved_beta = catalog.resolve_visible_workflow("user.acme.shared_name", "beta")
-    assert resolved_acme is not None and resolved_acme.name == "Catalog brief"
-    assert resolved_beta is not None and resolved_beta.name == "Beta brief"
-    assert catalog.resolve_visible_workflow("user.acme.shared_name", "gamma") is None
-    assert catalog.resolve_visible_workflow(
-        "user.acme.shared_name", "gamma", allow_catalog=False
-    ) is None
-    empty_caller = catalog.resolve_visible_workflow("user.acme.shared_name", "")
+    found_acme = catalog.find_user_workflow("user.acme.shared_name", "acme")
+    found_beta = catalog.find_user_workflow("user.acme.shared_name", "beta")
+    assert found_acme is not None and found_acme.name == "Catalog brief"
+    assert found_beta is not None and found_beta.name == "Beta brief"
+    assert catalog.find_user_workflow("user.acme.shared_name", "gamma") is None
+    assert catalog.find_user_workflow("user.acme.shared_name", "gamma", allow_catalog=False) is None
+    empty_caller = catalog.find_user_workflow("user.acme.shared_name", "")
     assert empty_caller is not None
     assert empty_caller.workflow_id == "user.acme.shared_name"
 
@@ -365,7 +363,87 @@ def test_discovery_doc_id_is_tenant_qualified() -> None:
         catalog.user_workflow_discovery_doc_id("acme", "user.alice.weekly_brief")
         == "workflow:acme:user.alice.weekly_brief"
     )
-    assert (
-        catalog.leftover_user_workflow_discovery_doc_id("user.alice.weekly_brief")
-        == "workflow:user.alice.weekly_brief"
-    )
+
+
+def _sleeping(fake_redis: _FakeRedis, tenant_id: str, error: str) -> None:
+    """``tenant_id``'s catalog index read answers ``error``, as its gateway does."""
+    from redis.exceptions import ResponseError
+
+    real = fake_redis.smembers
+    asleep_key = catalog.user_workflow_ids_key(tenant_id)
+
+    def smembers(key: str) -> Set[str]:
+        if key == asleep_key:
+            raise ResponseError(error)
+        return real(key)
+
+    fake_redis.smembers = smembers  # type: ignore[method-assign]
+
+
+def test_hydrate_leaves_out_a_sleeping_tenant_and_loads_the_rest(fake_redis: _FakeRedis) -> None:
+    from structlog.testing import capture_logs
+
+    catalog.persist_user_workflow(_sample_workflow("user.acme.asleep_brief"))
+    awake = _sample_workflow("user.beta.awake_brief")
+    awake.metadata = {"tenant_id": "beta", "authored_by_principal_id": "pb"}
+    catalog.persist_user_workflow(awake)
+    for wid in ("user.acme.asleep_brief", "user.beta.awake_brief"):
+        WorkflowRegistry.unregister(wid)
+    _sleeping(fake_redis, "acme", "ASLEEP tenant 'acme''s Valkey is asleep")
+
+    with capture_logs() as logs:
+        loaded = catalog.load_user_workflows_into_registry()
+
+    assert loaded == 1
+    assert WorkflowRegistry.get("user.beta.awake_brief") is not None
+    assert WorkflowRegistry.get("user.acme.asleep_brief") is None
+    skipped = [e for e in logs if e["event"] == "tenant_pass_skipped_asleep"]
+    assert skipped == [{"event": "tenant_pass_skipped_asleep", "log_level": "info",
+                        "what": "user_workflow_catalog", "tenant_id": "acme"}]
+
+
+def test_hydrate_still_fails_on_any_other_read_error(fake_redis: _FakeRedis) -> None:
+    from redis.exceptions import ResponseError
+
+    awake = _sample_workflow("user.beta.awake_brief")
+    awake.metadata = {"tenant_id": "beta", "authored_by_principal_id": "pb"}
+    catalog.persist_user_workflow(awake)
+    _sleeping(fake_redis, "acme", "NOPERM this user has no permissions")
+
+    with pytest.raises(ResponseError, match="NOPERM"):
+        catalog.load_user_workflows_into_registry()
+
+
+def test_a_sleeping_tenants_definition_read_is_none_at_info(fake_redis: _FakeRedis,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    from redis.exceptions import ResponseError
+    from structlog.testing import capture_logs
+
+    def asleep(*_a: object, **_k: object) -> None:
+        raise ResponseError("ASLEEP tenant 'acme''s Valkey is asleep")
+
+    monkeypatch.setattr("motet.core.distributed.redis_manager.retrieve_structured_data_sync", asleep)
+    with capture_logs() as logs:
+        assert catalog.fetch_user_workflow_dict("user.acme.x", tenant_id="acme") is None
+    assert [(e["event"], e["log_level"]) for e in logs] == [("user_workflow_fetch_asleep", "info")]
+
+
+def test_fan_out_asks_every_live_worker_at_once(fake_redis: _FakeRedis, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outside a command each worker is asked in its own thread: no worker waits for another to answer, so a
+    slow seat costs the caller one timeout, not one per seat."""
+    import threading
+
+    from motet.core.workers import global_invoker
+
+    workers = ["core_a", "core_b", "core_c"]
+    monkeypatch.setattr("motet.core.bundles.bundle_converge._resolve_live_targeted_workers", lambda *_a, **_k: workers)
+    monkeypatch.setattr("motet.core.distributed.worker_tenancy.product_tenants", lambda ws: {w: "acme" for w in ws})
+    all_asked = threading.Barrier(len(workers), timeout=5)
+
+    def execute(cmd):
+        all_asked.wait()   # raises BrokenBarrierError when the workers are asked one after another
+        return {"status": "completed", "worker": cmd.distributed_context.target_worker_id}
+
+    monkeypatch.setattr(global_invoker, "execute_command", execute)
+    result = catalog.fan_out_user_workflow_sync(op="register", workflow_id="user.acme.catalog_brief", tenant_id="acme")
+    assert sorted(result["acked"]) == workers and result["failed"] == []

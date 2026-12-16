@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-11-14
 
 Description:
     Typed turn-outcome classifier and suspended-handback models for the
@@ -38,15 +38,18 @@ Notes:
     - HandedBackToolCall is the typed form of checkpoint/wire handback entries;
       Redis checkpoints still store plain dicts (model_dump on write).
     - should_finalize is False for suspended and auth_required; True for
-      complete. Loop results do not carry stop_reason="escalation".
+      complete.
+    - auth_required stamps the turn's authorization-stop marker
+      (``conversations.auth_stop``) on the command metadata before history is
+      stored, so the next turn calls the tool again.
     - auth_required additionally sets history_only_finalize: it has no resume
       handle, so its history must be written now or never. Suspended does not,
       because its resume writes the single transcript for the logical turn.
     - Gate responses carry stop_reason as well as the typed suspended/outcome
       keys: the OpenAI facade branches on it to decide handback vs. text, so
       dropping it silently turns a re-suspension into an empty completion.
-    - _suspended_turn_response remains as a thin wrapper for test/import
-      compatibility and delegates here.
+    - agent_turn's _suspended_turn_response classifies a loop result and
+      calls apply_turn_outcome_gate for the outcomes that do not finalize.
 """
 
 from __future__ import annotations
@@ -247,6 +250,10 @@ def _emit_suspended_response(
     }
     if usage is not None:
         suspend_fields["usage"] = usage
+    approval = payload.get("approval")
+    if isinstance(approval, dict):
+        # A call waits for an approver: the client shows the person it went to approval.
+        suspend_fields["approval"] = approval
     logger.info(
         "agent_turn_suspended",
         agent_id=qualified_id,
@@ -264,12 +271,12 @@ def _emit_suspended_response(
         "result": payload,
         "analysis_metadata": analysis_metadata,
         "context_info": prepared_context_info,
-        "artifact_rag_citations": prepared_context_info.get("artifact_rag_citations", []),
         "usage": usage,
         "suspended": True,
         "stop_reason": "suspended",
         "checkpoint_id": checkpoint_id,
         "handed_back_tool_calls": handed_back,
+        "approval": approval if isinstance(approval, dict) else None,
         "outcome": outcome.kind.value,
     }
 
@@ -288,11 +295,21 @@ def _emit_auth_required_response(
     Auth-required terminal without a completed-turn finalize (issue #147).
 
     The loop already streamed ``auth_required`` for the UI; this gate suppresses
-    the memory update and emits a turn-level terminal that preserves auth fields.
+    the memory update and emits a turn-level terminal with the same fields
+    (``auth_handler.auth_card_fields``: the state, the entry and its kind, the
+    consumer and the endpoints), which the turn's result carries too.
     Conversation history is still written so the exchange survives the round trip
     the user makes to the authorization endpoint.
     """
+    from motet.core.commands.builtin.auth_handler import auth_card_fields
+    from motet.core.conversations.auth_stop import stamp_auth_stop
+
     content = str(payload.get("final_response") or "")
+    # Everything the thread's card reads, as the loop's auth_required frame carried it: one list of fields.
+    card = auth_card_fields(payload)
+    # The stored exchange carries the stop, so the next turn calls the tool again
+    # instead of repeating this refusal (the person acts on the card outside the conversation).
+    stamp_auth_stop(motet.metadata, card)
     if outcome.history_only_finalize and persist_history is not None:
         try:
             persist_history(content)
@@ -310,17 +327,16 @@ def _emit_auth_required_response(
         "content": content,
         "stop_reason": "auth_required",
         "auth_required": True,
-        "service_id": payload.get("service_id"),
-        "display_name": payload.get("display_name"),
-        "authorization_endpoint": payload.get("authorization_endpoint"),
-        "required_scopes": payload.get("required_scopes") or [],
+        **card,
     }
     if usage is not None:
         auth_fields["usage"] = usage
     logger.info(
         "agent_turn_auth_required",
         agent_id=qualified_id,
-        service_id=payload.get("service_id"),
+        service_id=card["service_id"],
+        state=card["state"],
+        kind=card["kind"],
     )
     # Nested turns stay non-terminal; root emits end so chat UIs settle.
     if parent_command_id:
@@ -334,14 +350,10 @@ def _emit_auth_required_response(
         "result": payload,
         "analysis_metadata": analysis_metadata,
         "context_info": prepared_context_info,
-        "artifact_rag_citations": prepared_context_info.get("artifact_rag_citations", []),
         "usage": usage,
         "auth_required": True,
         "stop_reason": "auth_required",
-        "service_id": payload.get("service_id"),
-        "display_name": payload.get("display_name"),
-        "authorization_endpoint": payload.get("authorization_endpoint"),
-        "required_scopes": payload.get("required_scopes") or [],
+        **card,
         "outcome": TurnOutcomeKind.AUTH_REQUIRED.value,
     }
 

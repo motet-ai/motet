@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-18
+Last Modified: 2026-11-04
 
 Description:
     Service logic for deriving artifacts (text extraction, image resizing) from source uploads.
@@ -15,16 +15,23 @@ Dependencies:
     - motet.core.artifacts: Storage
     - .extraction: Text extraction logic
     - .image_processing: Image processing logic
+    - motet.core.utils.async_helpers.run_blocking_io: extraction and resizing on a thread, off the worker loop
 
 Usage:
     result = derive_text_artifact("source-id", "tenant-id")
     result = derive_image_artifacts("source-id", "tenant-id", derivation_names=["thumb", "base"])
+
+Notes:
+    - Text extraction (DOCX, XLSX, PPTX, ODT, RTF) and image resizing are CPU work. They run through
+      ``run_blocking_io``, so a large file does not hold the worker loop; artifact store calls stay on the
+      caller's thread.
 """
 
 import structlog
 from typing import Dict, Any, Optional, List
 
 from ..artifacts import get_artifact_store, ArtifactKind
+from ..utils.async_helpers import run_blocking_io
 from .text_extraction import extract_text_from_bytes
 from .image_processing import (
     is_image_content_type,
@@ -40,7 +47,7 @@ def derive_text_artifact(
     source_artifact_id: str,
     tenant_id: str,
     principal_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Derive text from a source artifact and store as a new artifact.
@@ -50,7 +57,7 @@ def derive_text_artifact(
         source_artifact_id: ID of source artifact
         tenant_id: Tenant ID for access control
         principal_id: Principal ID for access control (optional)
-        motet_id: Motet ID for access control (optional)
+        project_id: Project ID for access control (optional)
     """
     store = get_artifact_store()
     
@@ -59,7 +66,7 @@ def derive_text_artifact(
         source_artifact_id, 
         tenant_id=tenant_id, 
         principal_id=principal_id, 
-        motet_id=motet_id
+        project_id=project_id
     )
     if not source_meta:
         raise DerivationError(f"Source artifact {source_artifact_id} not found")
@@ -68,7 +75,7 @@ def derive_text_artifact(
         source_artifact_id, 
         tenant_id=tenant_id, 
         principal_id=principal_id, 
-        motet_id=motet_id
+        project_id=project_id
     )
     if not source_bytes:
         raise DerivationError("Source artifact payload missing")
@@ -82,7 +89,7 @@ def derive_text_artifact(
         
     # 2. Extract text (utilities-only; PDF OCR is orchestrated by commands in derive_upload_text)
     try:
-        extracted_text = extract_text_from_bytes(source_bytes, source_meta.content_type)
+        extracted_text = run_blocking_io(extract_text_from_bytes, source_bytes, source_meta.content_type)
     except Exception as e:
         raise DerivationError(f"Extraction failed: {e}")
         
@@ -106,7 +113,7 @@ def derive_text_artifact(
         },
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
         ttl_seconds=(
             int(source_meta.expires_at - source_meta.created_at)
             if source_meta.expires_at
@@ -131,7 +138,7 @@ def derive_image_artifacts(
     source_artifact_id: str,
     tenant_id: str,
     principal_id: Optional[str] = None,
-    motet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
     derivation_names: Optional[List[str]] = None,
     force_regenerate: bool = False,
 ) -> Dict[str, Any]:
@@ -143,7 +150,7 @@ def derive_image_artifacts(
         source_artifact_id: ID of source image artifact
         tenant_id: Tenant ID for access control
         principal_id: Principal ID for access control (optional)
-        motet_id: Motet ID for access control (optional)
+        project_id: Project ID for access control (optional)
         derivation_names: List of derivation names to generate (default: ["thumb", "base"])
         force_regenerate: If True, regenerate even if derivation already exists
         
@@ -172,7 +179,7 @@ def derive_image_artifacts(
         source_artifact_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     if not source_meta:
         raise DerivationError(f"Source artifact {source_artifact_id} not found")
@@ -185,7 +192,7 @@ def derive_image_artifacts(
         source_artifact_id,
         tenant_id=tenant_id,
         principal_id=principal_id,
-        motet_id=motet_id,
+        project_id=project_id,
     )
     if not source_bytes:
         raise DerivationError("Source artifact payload missing")
@@ -218,7 +225,7 @@ def derive_image_artifacts(
                 limit=1,
                 tenant_id=tenant_id,
                 principal_id=principal_id,
-                motet_id=motet_id,
+                project_id=project_id,
             )
             if existing:
                 existing_derivations[name] = existing[0]
@@ -238,7 +245,8 @@ def derive_image_artifacts(
     
     if generate_thumb or generate_base or generate_detail:
         try:
-            image_derivations = generate_image_derivations(
+            image_derivations = run_blocking_io(
+                generate_image_derivations,
                 image_bytes=source_bytes,
                 content_type=source_meta.content_type,
                 generate_thumb=generate_thumb,
@@ -288,7 +296,7 @@ def derive_image_artifacts(
                 },
                 tenant_id=tenant_id,
                 principal_id=principal_id,
-                motet_id=motet_id,
+                project_id=project_id,
                 ttl_seconds=(
                     int(source_meta.expires_at - source_meta.created_at)
                     if source_meta.expires_at

@@ -5,382 +5,197 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-02
+Last Modified: 2026-11-08
 
 Description:
-    REST API for registering and managing edge worker devices: issue device tokens,
-    provision WireGuard peer configuration, list devices, revoke access, and
-    deregister edge workers from readiness after a local stop.
+    A person registers, lists and revokes their own devices: the machines
+    whose files, commands and clipboard their agents can reach through the
+    device runtime (``motet device``). They keep their own command rules
+    for each device (``/{device_id}/rules``): a command pattern
+    (``git push *``) and ``allow``, ``ask`` or ``deny``. Inside the
+    device's sandbox a command no rule matches runs without asking, so
+    ``ask`` and ``deny`` add prompts and refusals and ``allow`` saves the
+    prompt a device without a sandbox would show. The organization's
+    rules still come first: a person's ``allow`` never lifts an
+    organization's ``ask`` or ``deny``.
 
-    registration response includes WireGuard tunnel config and cloud
-    Valkey URL so edge workers can connect directly via tunnel.
+        GET    /api/v1/devices/{device_id}/rules             the device's rules
+        POST   /api/v1/devices/{device_id}/rules             add one
+        DELETE /api/v1/devices/{device_id}/rules/{rule_id}   remove one
 
-    (Phase D): registration accepts an optional explicit worker_id so
-    remote app-builder instances can register as edge_app_builder_<app>;
-    malformed ids return 400, ids already claimed by an active device return 409.
+    Registration takes the device's static public key (X25519, made on the
+    device) and returns, once, the device token the device presents to the
+    device relay, with what the device needs to open its link: the relay's
+    public address (``MOTET_DEVICE_RELAY_PUBLIC_ADDRESS``), the PEM of the
+    CA its TLS is verified with when the stack has its own
+    (``MOTET_DEVICE_RELAY_CA_FILE``), and the organization's device broker
+    public key, which the device holds its Noise session to.
 
 Dependencies:
-    - fastapi: Router and HTTP exceptions
-    - motet.core.edge.device_registry: EdgeDeviceRegistry
-    - motet.core.distributed.worker_readiness: WorkerReadinessService (edge deregister)
-    - motet.core.config: configuration (Valkey URL, WireGuard endpoint)
+    - fastapi: router and HTTP errors
+    - motet.core.devices.registry: DeviceRegistry
+    - motet.core.devices.keys: the organization's broker public key
+    - motet.interfaces.api.v1.vault: the API's vault service (the broker key row)
+    - motet_sdk.link.noise: public keys as base64 text, checked
 
 Usage:
     from motet.interfaces.api.v1.devices import router
 
 Notes:
-    - Device tokens are secrets; returned once at registration
-    - WireGuard private key is generated server-side and returned once
-    - POST /workers/{worker_id}/deregister is device-scoped (device token or
-      owning principal); it does not replace admin worker terminate
+    - A device belongs to the person who registered it, in their
+      organization; only they revoke it or see its rules. The
+      organization's admin lists every live device in it
+      (``GET /api/v1/devices/organization``): owner, name, dates,
+      connected now, sandboxed, how many rules; never a key or a rule.
+    - A stack without ``MOTET_DEVICE_RELAY_PUBLIC_ADDRESS`` refuses
+      registration (503): a device could not connect.
 """
 
 from __future__ import annotations
 
-import ipaddress
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlsplit
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
 import structlog
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, Field
 
-from ..shared.auth import get_current_principal
-from ....core.config import Config
-from ....core.edge.device_registry import (
-    COMMAND_SCOPE_PRINCIPAL,
-    COMMAND_SCOPE_TENANT,
-    DeviceRecord,
-    EdgeDeviceRegistry,
-    validate_worker_id,
-)
+from ..shared.auth import get_authenticated_principal
+from ..shared.models import PrincipalLabel
+from ..shared.principals import resolve_principals
+from ..shared.scope import ManageAppScope, get_manage_app_scope, organization_admin
+from ....core.devices.registry import DeviceRecord, DeviceRegistry, DeviceRule
 from ....core.types import Principal
+from motet_sdk.link.noise import decode_public_key, encode_public_key
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/devices", tags=["devices"])
 
-
-def _derive_vault_resolve_url(request: Request, cfg: Config) -> str:
-    """Derive the vault resolve URL for local workers (ADR-0095)."""
-    configured = getattr(cfg, "vault_resolve_url", None)
-    if configured:
-        return str(configured).rstrip("/")
-    base = str(request.base_url).rstrip("/")
-    return f"{base}/api/v1/vault/resolve"
-
-
-def _bearer_token(request: Request) -> str:
-    """Extract Bearer token from Authorization header, if present."""
-    auth_header = request.headers.get("authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        return auth_header[7:].strip()
-    return ""
-
-
-async def _get_device_or_user_principal(request: Request) -> Principal:
-    """Authenticate with an edge device token (ld_...) or a normal principal.
-
-    Device tokens are preferred when the Bearer value starts with ``ld_`` so
-    ``motet-cli device stop`` can deregister readiness without ``motet-admin``.
-    """
-    token = _bearer_token(request)
-    if token.startswith("ld_"):
-        session = EdgeDeviceRegistry().verify_token(token)
-        if not session:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or revoked device token",
-            )
-        return Principal(
-            id=session.principal_id,
-            tenant_id=session.tenant_id,
-            roles=["device"],
-            claims={
-                "auth_type": "edge_device_token",
-                "device_id": session.device_id,
-                "worker_id": session.worker_id,
-            },
-        )
-    return await get_current_principal(request)
-
-
-def _normalize_edge_worker_id(worker_id: str) -> str:
-    """Normalize path worker id to canonical ``edge_*`` form."""
-    wid = (worker_id or "").strip()
-    # Leftover hostname prefix sometimes appeared as cloud_edge_*.
-    if wid.startswith("cloud_edge_"):
-        wid = wid[len("cloud_") :]
-    try:
-        return validate_worker_id(wid)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        ) from e
-
-
-def _principal_owns_edge_worker(principal: Principal, worker_id: str) -> bool:
-    """True if principal may remove this edge worker from readiness."""
-    claims = principal.claims or {}
-    if claims.get("auth_type") == "edge_device_token":
-        return str(claims.get("worker_id") or "") == worker_id
-
-    roles = principal.roles or []
-    if "motet-admin" in roles:
-        return True
-
-    reg = EdgeDeviceRegistry()
-    for device in reg.list_devices(principal.id, tenant_id=principal.tenant_id):
-        if device.revoked:
-            continue
-        if device.worker_id == worker_id:
-            return True
-
-    # Readiness ownership covers the case where the device was already revoked
-    # but the edge worker entry is still present after a local stop.
-    from ....core.distributed.worker_readiness import WorkerReadinessService
-
-    info = WorkerReadinessService().get_worker_info(worker_id)
-    if info is not None and info.owner_principal_id == principal.id:
-        return True
-    return False
-
-
-def _derive_valkey_url(cfg: Config) -> Optional[str]:
-    """Return the tunnel-reachable Valkey URL for local workers.
-
-    MOTET_WIREGUARD_VALKEY_URL takes precedence — it should be the IP/host
-    reachable through the WireGuard tunnel (e.g. redis://172.28.0.10:6379/0
-    for local dev, or redis://10.0.1.50:6379/0 for a VPC endpoint in prod).
-    Falls back to the API's own redis_url if unset.
-    """
-    return cfg.wireguard_valkey_url or cfg.redis_url
-
-
-def _generate_wireguard_keypair() -> tuple[str, str]:
-    """Generate a WireGuard keypair (private_key, public_key) using subprocess.
-
-    Falls back to Python cryptography if wg is not available.
-    """
-    import subprocess
-
-    try:
-        privkey_proc = subprocess.run(
-            ["wg", "genkey"], capture_output=True, text=True, check=True
-        )
-        private_key = privkey_proc.stdout.strip()
-        pubkey_proc = subprocess.run(
-            ["wg", "pubkey"],
-            input=private_key,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        public_key = pubkey_proc.stdout.strip()
-        return private_key, public_key
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        import base64
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            NoEncryption,
-            PrivateFormat,
-            PublicFormat,
-        )
-
-        key = X25519PrivateKey.generate()
-        raw_private = key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-        raw_public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        return base64.b64encode(raw_private).decode(), base64.b64encode(raw_public).decode()
-
-
-def _allocate_peer_ip(subnet_cidr: str) -> str:
-    """Allocate next available peer IP from the WireGuard subnet.
-
-    Skips .0 (network) and .1 (server). In production this should be
-    backed by a Redis counter for atomicity; here we use a simple INCR.
-    """
-    from ....core.distributed.redis_manager import get_sync_redis_client
-
-    network = ipaddress.IPv4Network(subnet_cidr, strict=False)
-    r = get_sync_redis_client("device_registry")
-    counter_key = "edge_device:wg_peer_ip_counter"
-    next_offset = int(r.incr(counter_key))  # type: ignore[arg-type]
-    # .0 = network, .1 = server, peers start at .2
-    host_offset = next_offset + 1
-    hosts = list(network.hosts())
-    if host_offset >= len(hosts):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="WireGuard peer IP pool exhausted",
-        )
-    return str(hosts[host_offset])
-
-
-def _resolve_wg_server_public_key(cfg: Config) -> str:
-    """Return the WireGuard server public key, falling back to a mounted file.
-
-    Production: set MOTET_WIREGUARD_SERVER_PUBLIC_KEY directly.
-    Local dev: the linuxserver/wireguard container auto-generates the keypair
-    into its config volume.  Mount that volume into the API container and point
-    MOTET_WIREGUARD_SERVER_PUBLICKEY_FILE at the key file (default:
-    /config/wg_server/server/publickey-server).
-    """
-    from_env = cfg.wireguard_server_public_key or ""
-    if from_env.strip():
-        return from_env.strip()
-
-    key_file = cfg.wireguard_server_publickey_file or ""
-    if not key_file.strip():
-        return ""
-
-    from pathlib import Path
-
-    p = Path(key_file.strip())
-    if not p.is_file():
-        logger.warning(
-            "wireguard_publickey_file_not_found",
-            path=str(p),
-            hint="WireGuard server may not have started yet",
-        )
-        return ""
-    try:
-        return p.read_text(encoding="utf-8").strip()
-    except Exception as exc:
-        logger.warning("wireguard_publickey_file_read_error", path=str(p), error=str(exc))
-        return ""
+ENV_RELAY_PUBLIC_ADDRESS = "MOTET_DEVICE_RELAY_PUBLIC_ADDRESS"
+ENV_RELAY_CA_FILE = "MOTET_DEVICE_RELAY_CA_FILE"
 
 
 class DeviceRegistrationRequest(BaseModel):
-    """Request to register a local device."""
+    """A device to register for the signed-in person."""
 
     device_name: str = Field(
-        default="local-device",
-        description="Human-readable device label",
+        default="device",
+        min_length=1,
+        max_length=120,
+        description="The device's name, as the person will see it in their device list",
         json_schema_extra={"example": "matt-macbook"},
     )
-    command_scope: str = Field(
-        default=COMMAND_SCOPE_PRINCIPAL,
-        description=(
-            "Which commands this device accepts. "
-            "'principal' (default) — only from the registering user. "
-            "'tenant' — from any user in the same tenant."
-        ),
-        json_schema_extra={"example": "principal"},
-    )
-    worker_id: Optional[str] = Field(
-        default=None,
-        description=(
-            "Optional explicit worker id. Must match "
-            "^edge_[a-z0-9][a-z0-9_.-]{0,58}$ and be unclaimed. Used by remote "
-            "app-builder instances so the id matches the multi-app instancing "
-            "scheme. Default derives edge_<uuid8> from the device id."
-        ),
-        json_schema_extra={"example": "edge_app_builder_myapp"},
-    )
-
-
-class DeviceCredentials(BaseModel):
-    """Credentials for authenticating the local worker."""
-
-    device_token: str = Field(
+    public_key: str = Field(
         ...,
-        description="Secret device token (save securely; shown once)",
-        json_schema_extra={"example": "ld_..."},
-    )
-
-
-class DeviceWorkerDeregisterResponse(BaseModel):
-    """Result of removing an edge worker from cloud readiness."""
-
-    worker_id: str = Field(
-        ...,
-        description="Canonical edge worker id that was targeted",
-        json_schema_extra={"example": "edge_ab12cd34"},
-    )
-    removed: bool = Field(
-        ...,
-        description="True if a readiness entry existed and was deleted",
-        json_schema_extra={"example": True},
-    )
-
-
-class WireGuardConfig(BaseModel):
-    """WireGuard tunnel configuration for local worker."""
-
-    server_public_key: str = Field(..., description="WireGuard server public key")
-    server_endpoint: str = Field(
-        ...,
-        description="WireGuard server UDP endpoint (host:port)",
-        json_schema_extra={"example": "wg.motet.example.com:51820"},
-    )
-    client_private_key: str = Field(
-        ...,
-        description="Generated WireGuard private key for this device (shown once)",
-    )
-    client_address: str = Field(
-        ...,
-        description="Assigned tunnel IP for this device (CIDR)",
-        json_schema_extra={"example": "10.0.100.2/32"},
-    )
-    allowed_ips: str = Field(
-        default="10.0.0.0/16",
-        description="VPC CIDR routed through tunnel",
-    )
-    dns: Optional[str] = Field(
-        default=None,
-        description="Optional DNS server inside VPC",
+        description="The device's static X25519 public key, base64 (32 bytes); the device keeps the private key",
+        json_schema_extra={"example": "q0z8wCqH3fV0mG2Yb5vH1n8oW0d4b2k3r9y7x6t5s4c="},
     )
 
 
 class DeviceRegistrationResponse(BaseModel):
-    """Response after registering a device."""
+    """A registered device and what it needs to open its link (the token is shown once)."""
 
-    device_id: str = Field(..., description="Stable device identifier", json_schema_extra={"example": "uuid"})
-    worker_id: str = Field(
-        ...,
-        description="Logical Taskiq worker id for this device",
-        json_schema_extra={"example": "edge_5a0aaf4d"},
-    )
-    principal_id: str = Field(..., description="Principal (user) id that owns this device")
-    tenant_id: str = Field(..., description="Tenant id for this device")
-    command_scope: str = Field(
-        default=COMMAND_SCOPE_PRINCIPAL,
-        description="Command acceptance scope: 'principal' or 'tenant'",
-    )
-    valkey_url: Optional[str] = Field(
-        None,
-        description="Cloud Valkey URL reachable through WireGuard tunnel",
-        json_schema_extra={"example": "redis://10.0.1.50:6379/0"},
-    )
-    vault_resolve_url: Optional[str] = Field(
-        None,
-        description="HTTPS endpoint for vault credential resolution",
-        json_schema_extra={"example": "https://api.motet.dev/api/v1/vault/resolve"},
-    )
-    wireguard: Optional[WireGuardConfig] = Field(
-        None,
-        description="WireGuard tunnel config; None if WireGuard not configured",
-    )
-    credentials: DeviceCredentials = Field(..., description="Device authentication credentials")
+    device_id: str = Field(..., description="The device's id", json_schema_extra={"example": "3f1c2a9e-..."})
+    device_token: str = Field(..., description="The device's secret token for the device relay; shown once",
+                              json_schema_extra={"example": "ld_..."})
+    principal_id: str = Field(..., description="The person the device belongs to")
+    tenant_id: str = Field(..., description="The organization the device belongs to")
+    relay_address: str = Field(..., description="The device relay's public host:port (TLS)",
+                               json_schema_extra={"example": "devices.motet.dev:6393"})
+    relay_ca_pem: Optional[str] = Field(
+        None, description="PEM of the CA the relay's certificate is verified with, when the stack has its own CA")
+    broker_public_key: str = Field(
+        ..., description="The organization's device broker public key (X25519, base64) the device opens its link to")
 
 
 class DeviceInfo(BaseModel):
-    """Device metadata (non-secret)."""
+    """One of the person's devices (no secret)."""
 
-    device_id: str = Field(..., description="Device id")
-    worker_id: str = Field(..., description="Worker id")
-    device_name: str = Field(..., description="Device label")
-    tenant_id: str = Field(..., description="Tenant id")
-    command_scope: str = Field(default=COMMAND_SCOPE_PRINCIPAL, description="Command acceptance scope")
-    created_at: str = Field(..., description="Registration time (ISO 8601)")
-    revoked: bool = Field(..., description="Whether the device has been revoked")
+    device_id: str = Field(..., description="The device's id")
+    device_name: str = Field(..., description="The device's name")
+    tenant_id: str = Field(..., description="The organization the device belongs to")
+    created_at: str = Field(..., description="When it was registered (ISO 8601)")
     last_connected_at: Optional[str] = Field(
-        default=None,
-        description="Last successful connection time (ISO 8601), if known",
-        json_schema_extra={"example": "2026-03-26T20:11:00Z"},
+        default=None, description="When it last connected to a relay (ISO 8601), if it has",
+        json_schema_extra={"example": "2026-10-17T20:11:00Z"},
     )
+
+
+class OrganizationDevice(BaseModel):
+    """One of the organization's devices, as its admin sees it: metadata only, never a key or a rule."""
+
+    device_id: str = Field(..., description="The device's id")
+    device_name: str = Field(..., description="The device's name", json_schema_extra={"example": "ada-laptop"})
+    principal_id: str = Field(..., description="The person who registered it", json_schema_extra={"example": "ada"})
+    created_at: str = Field(..., description="When it was registered (ISO 8601)")
+    last_connected_at: Optional[str] = Field(default=None, description="When it last connected to a relay (ISO 8601)")
+    connected: bool = Field(..., description="A relay holds its link now")
+    sandboxed: Optional[bool] = Field(
+        default=None, description="Whether it runs commands in its sandbox, as it said when it last linked; null "
+                                  "when it has not linked yet")
+    runs_outside_sandbox: bool = Field(
+        default=False, description="Its owner lets it run a command outside its sandbox when they approve it")
+    rule_count: int = Field(0, description="How many command rules its owner keeps for it")
+
+
+class OrganizationDevices(BaseModel):
+    """The organization's live devices and the owners' names."""
+
+    tenant_id: str = Field(..., description="The organization", json_schema_extra={"example": "acme"})
+    devices: List[OrganizationDevice] = Field(default_factory=list, description="By owner, then name")
+    principals: Dict[str, PrincipalLabel] = Field(default_factory=dict, description="Names for the owners")
+
+
+class DeviceRuleView(BaseModel):
+    """One of the person's command rules for a device."""
+
+    rule_id: str = Field(..., description="The rule's id")
+    pattern: str = Field(..., description="Command pattern: words, a last * for any further words",
+                         json_schema_extra={"example": "git push *"})
+    effect: str = Field(..., description="allow, ask or deny", json_schema_extra={"example": "ask"})
+    created_at: str = Field("", description="When it was added (ISO 8601)")
+
+
+class DeviceRuleCreate(BaseModel):
+    """A command rule to add to one of the person's devices."""
+
+    pattern: str = Field(..., min_length=1, max_length=200,
+                         description="Command pattern: words compared one by one, * within a word, a last * for any "
+                                     "further words", json_schema_extra={"example": "git push *"})
+    effect: Literal["allow", "ask", "deny"] = Field(..., description="allow (no prompt), ask (you decide each time) "
+                                                                      "or deny (never runs)",
+                                                     json_schema_extra={"example": "ask"})
+
+
+def _rule_view(rule: DeviceRule) -> DeviceRuleView:
+    return DeviceRuleView(rule_id=rule.rule_id, pattern=rule.pattern, effect=rule.effect.value,
+                          created_at=rule.created_at)
+
+
+def _info(record: DeviceRecord) -> DeviceInfo:
+    return DeviceInfo(device_id=record.device_id, device_name=record.device_name, tenant_id=record.tenant_id,
+                      created_at=record.created_at, last_connected_at=record.last_connected_at)
+
+
+def _relay_ca_pem() -> Optional[str]:
+    path = (os.getenv(ENV_RELAY_CA_FILE) or "").strip()
+    if not path:
+        return None
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.error("device_relay_ca_unreadable", path=path, error=str(exc))
+        raise HTTPException(status_code=503, detail="The device relay's CA certificate is not readable") from exc
+
+
+def _person(principal: Principal) -> tuple:
+    """(tenant, principal id) of a signed-in person; 400 without an organization."""
+    tenant_id = str(principal.tenant_id or "").strip()
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="This sign-in carries no organization")
+    return tenant_id, principal.id
 
 
 @router.post(
@@ -388,189 +203,165 @@ class DeviceInfo(BaseModel):
     response_model=DeviceRegistrationResponse,
     status_code=status.HTTP_201_CREATED,
     responses={
-        201: {"description": "Device registered"},
-        400: {"description": "Missing tenant or invalid request (e.g. malformed worker_id)"},
-        401: {"description": "Unauthorized"},
-        409: {"description": "Requested worker_id is already claimed by an active device"},
+        201: {"description": "Device registered; the token is in the response, once"},
+        400: {"description": "No organization on the sign-in, or the public key is not a base64 X25519 key"},
+        401: {"description": "Not signed in"},
+        503: {"description": "This stack has no device relay for devices to reach"},
     },
 )
-async def register_device(
-    body: DeviceRegistrationRequest,
-    request: Request,
-    principal: Principal = Depends(get_current_principal),
-) -> DeviceRegistrationResponse:
-    """Register a new local device for the current user.
-
-    when the server has WireGuard configured, the response includes
-    tunnel configuration (keypair, assigned IP, server endpoint) and the cloud
-    Valkey URL.
-    """
-    cfg = Config()
-    tenant_id = principal.tenant_id
-    if not tenant_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Tenant ID is required to register a device",
-        )
-    if body.command_scope not in {COMMAND_SCOPE_PRINCIPAL, COMMAND_SCOPE_TENANT}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid command_scope: {body.command_scope!r}. Must be 'principal' or 'tenant'.",
-        )
-
-    wg_config: Optional[WireGuardConfig] = None
-    wg_server_pubkey = _resolve_wg_server_public_key(cfg)
-    wg_server_endpoint = cfg.wireguard_server_endpoint or ""
-    wg_peer_subnet = cfg.wireguard_peer_subnet
-    wg_allowed_ips = cfg.wireguard_allowed_ips
-
-    wg_public_key: Optional[str] = None
-    wg_peer_ip: Optional[str] = None
-
-    if wg_server_pubkey and wg_server_endpoint:
-        client_private_key, client_public_key = _generate_wireguard_keypair()
-        peer_ip = _allocate_peer_ip(wg_peer_subnet)
-        wg_public_key = client_public_key
-        wg_peer_ip = peer_ip
-        wg_config = WireGuardConfig(
-            server_public_key=wg_server_pubkey,
-            server_endpoint=wg_server_endpoint,
-            client_private_key=client_private_key,
-            client_address=f"{peer_ip}/32",
-            allowed_ips=wg_allowed_ips,
-        )
-
-    reg = EdgeDeviceRegistry()
+async def register_device(body: DeviceRegistrationRequest,
+                          principal: Principal = Depends(get_authenticated_principal)) -> DeviceRegistrationResponse:
+    """Register a device for the signed-in person; returns its token once and what it needs to connect."""
+    tenant_id, principal_id = _person(principal)
+    relay_address = (os.getenv(ENV_RELAY_PUBLIC_ADDRESS) or "").strip()
+    if not relay_address:
+        raise HTTPException(status_code=503, detail=f"This stack has no device relay ({ENV_RELAY_PUBLIC_ADDRESS} is not set)")
     try:
-        device_id, worker_id, token = reg.register_device(
-            principal_id=principal.id,
-            tenant_id=tenant_id,
-            device_name=body.device_name,
-            command_scope=body.command_scope,
-            worker_id=body.worker_id,
-            wg_public_key=wg_public_key,
-            wg_peer_ip=wg_peer_ip,
-            wg_endpoint=wg_server_endpoint or None,
-        )
+        decode_public_key(body.public_key)
     except ValueError as exc:
-        # Explicit worker_id problems (ADR-0123 Phase D): malformed → 400,
-        # already claimed → 409.
-        conflict = "already in use" in str(exc)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT if conflict else status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from ....core.devices.keys import broker_public_key
+    from .vault import get_vault_service
 
-    valkey_url = _derive_valkey_url(cfg) if wg_config else None
-    vault_resolve_url = _derive_vault_resolve_url(request, cfg) if wg_config else None
-
-    logger.info(
-        "device_registered",
-        principal_id=principal.id,
-        device_id=device_id,
-        wireguard=wg_config is not None,
-    )
+    broker_key = broker_public_key(get_vault_service(), tenant_id)
+    record, token = DeviceRegistry().register(principal_id=principal_id, tenant_id=tenant_id,
+                                              device_name=body.device_name, public_key=body.public_key)
     return DeviceRegistrationResponse(
-        device_id=device_id,
-        worker_id=worker_id,
-        principal_id=principal.id,
-        tenant_id=tenant_id,
-        command_scope=body.command_scope,
-        valkey_url=valkey_url,
-        vault_resolve_url=vault_resolve_url,
-        wireguard=wg_config,
-        credentials=DeviceCredentials(device_token=token),
+        device_id=record.device_id, device_token=token, principal_id=principal_id, tenant_id=tenant_id,
+        relay_address=relay_address, relay_ca_pem=_relay_ca_pem(),
+        broker_public_key=encode_public_key(broker_key),
     )
 
 
 @router.get(
     "",
     response_model=List[DeviceInfo],
-    responses={200: {"description": "List of devices"}, 401: {"description": "Unauthorized"}},
+    responses={200: {"description": "The signed-in person's devices"}, 401: {"description": "Not signed in"}},
 )
-async def list_devices(principal: Principal = Depends(get_current_principal)) -> List[DeviceInfo]:
-    """List registered devices for the current principal (non-revoked index)."""
-    reg = EdgeDeviceRegistry()
-    rows: List[DeviceRecord] = reg.list_devices(principal.id, tenant_id=principal.tenant_id)
-    return [
-        DeviceInfo(
-            device_id=r.device_id,
-            worker_id=r.worker_id,
-            device_name=r.device_name,
-            tenant_id=r.tenant_id,
-            command_scope=r.command_scope,
-            created_at=r.created_at,
-            revoked=r.revoked,
-            last_connected_at=r.last_connected_at,
-        )
-        for r in rows
-        if not r.revoked
-    ]
+async def list_devices(principal: Principal = Depends(get_authenticated_principal)) -> List[DeviceInfo]:
+    """List the signed-in person's registered devices."""
+    tenant_id, principal_id = _person(principal)
+    return [_info(record) for record in DeviceRegistry().list_devices(tenant_id, principal_id)]
+
+
+@router.get(
+    "/organization",
+    response_model=OrganizationDevices,
+    summary="List the organization's devices",
+    description=(
+        "Every live device registered in the organization, for its admin: the owner, name, when it registered "
+        "and last connected, whether it is connected now, whether it runs commands in its sandbox (and whether "
+        "its owner lets it run one outside), and how many rules its owner keeps. Never a key, token or rule. A "
+        "platform admin names an organization with tenant_id."
+    ),
+    responses={200: {"description": "The organization's devices"}, 400: {"description": "No organization chosen"},
+               401: {"description": "Not signed in"}, 403: {"description": "Not an admin of the organization"}},
+)
+async def list_organization_devices(
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
+) -> OrganizationDevices:
+    """List every live device in the organization (its admin, or a platform admin naming it)."""
+    import asyncio
+
+    tenant_id, _platform_admin = organization_admin(principal, scope)
+    devices = await asyncio.to_thread(_organization_devices, tenant_id)
+    names = await resolve_principals([tenant_id], [d.principal_id for d in devices])
+    return OrganizationDevices(tenant_id=tenant_id, devices=devices, principals=names)
+
+
+def _organization_devices(tenant_id: str) -> List[OrganizationDevice]:
+    from ....core.devices.presence import described, online_in_tenant
+    from ....core.devices.shell_policy import DeviceShell
+
+    registry = DeviceRegistry()
+    records = registry.list_organization_devices(tenant_id)
+    ids = [r.device_id for r in records]
+    online = {d for ids_ in online_in_tenant(tenant_id).values() for d in ids_}
+    offers = described(tenant_id, ids)
+    counts = registry.rule_counts(tenant_id, ids)
+    rows: List[OrganizationDevice] = []
+    for record in records:
+        offer = offers.get(record.device_id)
+        shell = DeviceShell.from_described(record.device_id, offer.shell) if offer else None
+        rows.append(OrganizationDevice(
+            device_id=record.device_id, device_name=record.device_name, principal_id=record.principal_id,
+            created_at=record.created_at, last_connected_at=record.last_connected_at,
+            connected=record.device_id in online,
+            sandboxed=shell.sandboxed if shell else None,
+            runs_outside_sandbox=shell.escalation if shell else False,
+            rule_count=counts.get(record.device_id, 0),
+        ))
+    return rows
 
 
 @router.delete(
     "/{device_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     response_class=Response,
-    responses={204: {"description": "Device revoked"}, 401: {"description": "Unauthorized"}},
+    responses={204: {"description": "Device revoked"}, 401: {"description": "Not signed in"},
+               404: {"description": "No such device of the signed-in person"}},
 )
-async def revoke_device(device_id: str, principal: Principal = Depends(get_current_principal)) -> Response:
-    """Revoke a device: invalidates its token and removes it from the active index."""
-    reg = EdgeDeviceRegistry()
-    ok = reg.revoke_device(principal.id, device_id, tenant_id=principal.tenant_id)
-    if not ok:
+async def revoke_device(device_id: str, principal: Principal = Depends(get_authenticated_principal)) -> Response:
+    """Revoke one of the signed-in person's devices: its token stops working and its link is refused."""
+    tenant_id, principal_id = _person(principal)
+    if not DeviceRegistry().revoke(tenant_id, principal_id, device_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post(
-    "/workers/{worker_id}/deregister",
-    response_model=DeviceWorkerDeregisterResponse,
-    responses={
-        200: {"description": "Edge worker readiness entry removed (or already absent)"},
-        400: {"description": "Not a valid edge worker id"},
-        401: {"description": "Unauthorized"},
-        403: {"description": "Not the device owner / device token mismatch"},
-    },
-)
-async def deregister_edge_worker(
-    worker_id: str,
-    principal: Principal = Depends(_get_device_or_user_principal),
-) -> DeviceWorkerDeregisterResponse:
-    """Remove an edge worker from cloud readiness after a local device stop.
+_RULE_ERRORS: Dict[int | str, Dict[str, Any]] = {401: {"description": "Not signed in"},
+                                                 404: {"description": "No such device of the signed-in person"}}
 
-    Unlike ``POST /api/v1/workers/{id}/terminate`` (admin lifecycle kill), this
-    endpoint only clears readiness/health registry state for ``edge_*`` workers.
-    Auth: device token for that worker, owning principal, or ``motet-admin``.
-    Idempotent when the worker is already absent.
-    """
-    from ....core.distributed.worker_readiness import WorkerReadinessService
 
-    canonical_id = _normalize_edge_worker_id(worker_id)
-    if not _principal_owns_edge_worker(principal, canonical_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to deregister this edge worker",
-        )
+@router.get("/{device_id}/rules", response_model=List[DeviceRuleView], summary="List a device's command rules",
+            responses={200: {"description": "The device's rules, oldest first"}, **_RULE_ERRORS})
+async def list_device_rules(device_id: str,
+                            principal: Principal = Depends(get_authenticated_principal)) -> List[DeviceRuleView]:
+    """The signed-in person's command rules for one of their devices."""
+    tenant_id, principal_id = _person(principal)
+    try:
+        return [_rule_view(r) for r in DeviceRegistry().rules(tenant_id, principal_id, device_id)]
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
-    readiness = WorkerReadinessService()
-    existed = readiness.get_worker_info(canonical_id) is not None
-    if existed:
-        readiness.remove_worker(canonical_id)
-        logger.info(
-            "edge_worker_deregistered",
-            worker_id=canonical_id,
-            principal_id=principal.id,
-            auth_type=(principal.claims or {}).get("auth_type", "principal"),
-        )
-    else:
-        logger.info(
-            "edge_worker_deregister_noop",
-            worker_id=canonical_id,
-            principal_id=principal.id,
-        )
 
-    return DeviceWorkerDeregisterResponse(worker_id=canonical_id, removed=existed)
+@router.post("/{device_id}/rules", response_model=DeviceRuleView, status_code=status.HTTP_201_CREATED,
+             summary="Add a command rule to a device",
+             responses={201: {"description": "The rule (the existing one when it is there already)"},
+                        422: {"description": "Not a command pattern, or the device has the most rules it keeps"},
+                        **_RULE_ERRORS})
+async def add_device_rule(device_id: str, body: DeviceRuleCreate,
+                          principal: Principal = Depends(get_authenticated_principal)) -> DeviceRuleView:
+    """Add a command rule to one of the signed-in person's devices."""
+    from motet_sdk.shell_rules import Effect
+
+    tenant_id, principal_id = _person(principal)
+    try:
+        rule = DeviceRegistry().add_rule(tenant_id, principal_id, device_id, pattern=body.pattern,
+                                         effect=Effect(body.effect))
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return _rule_view(rule)
+
+
+@router.delete("/{device_id}/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response,
+               summary="Remove a command rule from a device",
+               responses={204: {"description": "Rule removed"}, 404: {"description": "No such device or rule"},
+                          401: {"description": "Not signed in"}})
+async def remove_device_rule(device_id: str, rule_id: str,
+                             principal: Principal = Depends(get_authenticated_principal)) -> Response:
+    """Remove one of the signed-in person's command rules for a device."""
+    tenant_id, principal_id = _person(principal)
+    try:
+        removed = DeviceRegistry().remove_rule(tenant_id, principal_id, device_id, rule_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such rule")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 __all__ = ["router"]

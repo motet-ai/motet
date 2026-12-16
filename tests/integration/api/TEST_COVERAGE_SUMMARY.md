@@ -60,10 +60,9 @@ This document summarizes the test coverage improvements made to the API endpoint
    - ✅ List registered workflows (`GET /api/v1/workflows`)
    - ⬜ Validate / register / unregister (`POST .../validate`, `POST .../register`, `DELETE .../{id}`) — covered in unit tests for builder; API integration TBD
 
-6. **`test_oauth_api.py`** - Comprehensive tests for OAuth API (4 endpoints)
+6. **`test_oauth_api.py`** - Comprehensive tests for OAuth API (3 endpoints)
    - ✅ OAuth flow initiation (`POST /api/v1/oauth/{provider}/initiate`)
    - ✅ OAuth callback handling (`GET /api/v1/oauth/{provider}/callback`)
-   - ✅ OAuth status checking (`GET /api/v1/oauth/{provider}/status`)
    - ✅ Token refresh (`POST /api/v1/oauth/{provider}/refresh`)
    - ✅ Authentication requirements
    - ✅ Multiple provider types
@@ -84,7 +83,7 @@ This document summarizes the test coverage improvements made to the API endpoint
    - ✅ Service account creation (`POST /api/v1/service-accounts`)
    - ✅ Service account listing (`GET /api/v1/service-accounts`)
    - ✅ Service account revocation (`DELETE /api/v1/service-accounts/{token_id}`)
-   - ✅ Filtering by tenant and motet
+   - ✅ Filtering by tenant and project
    - ✅ Authentication requirements
 
 10. **`test_auth_api.py`** - Comprehensive tests for Auth API (4 endpoints)
@@ -113,16 +112,11 @@ This document summarizes the test coverage improvements made to the API endpoint
    - ✅ Planner mode
    - ✅ Authentication requirements
 
-14. **`test_memories_api.py`** - Comprehensive tests for Memories API (12 endpoints)
-   - ✅ List recent memories (`GET /api/v1/memories`)
-   - ✅ Store memory (`POST /api/v1/memories/store`)
-   - ✅ Find memories by tags (`POST /api/v1/memories/find`)
-   - ✅ Tag memories (`POST /api/v1/memories/tag`)
-   - ✅ Inspect memory system (`GET /api/v1/memories/inspect`)
-   - ✅ Clear memories (`POST /api/v1/memories/clear`)
-   - ✅ Semantic search (`GET /api/v1/memories/search`)
+14. **`test_memories_api.py`** - The memories API's fact routes
+   - ✅ Remember, list, edit (supersede) and forget a fact with the cascade (`/api/v1/memories/facts`)
+   - ✅ Admin summary and a person's metadata without text (`/facts/summary`, `/facts/people/{id}`)
    - ✅ Authentication requirements
-   - ✅ Filtering support
+   - ✅ No route over raw memory rows
 
 ### Enhanced Test Files
 
@@ -149,14 +143,15 @@ This document summarizes the test coverage improvements made to the API endpoint
 | workers | 5 | 5 | ✅ Complete |
 | workflows | 3 | 3 | ✅ Complete |
 | service_accounts | 3 | 3 | ✅ Complete |
-| oauth | 4 | 4 | ✅ Complete |
+| oauth | 3 | 3 | ✅ Complete |
+| lockbox | 5 | 5 | ✅ Who may call (401 without auth, 403 for a service account); a person's behaviour is unit-tested |
 | identity | 2 | 2 | ✅ Complete |
 | events | 2 | 2 | ✅ Complete |
 | evaluation | 1 | 1 | ✅ Complete |
 | chat | 1 | 1 | ✅ Complete |
 | auth | 4 | 4 | ✅ Complete |
 | models | 1 | 1 | ✅ Complete |
-| memories | 11 | 11 | ✅ Complete |
+| memories | 15 | 7 | ⚠️ Audited View, export and project facts covered by unit tests |
 | conversations | 3 | 3 | ✅ Complete |
 | tools | 4 | Partial | ⚠️ Needs enhancement |
 | debug | 15+ | 0 | ⚠️ Pending |
@@ -184,8 +179,8 @@ def test_service_account_token():
     token = sa_manager.create_service_account(
         name="test-api-name",
         tenant_id="test-tenant",
-        motet_id="production",
-        roles=["admin", "user"],
+        project_id="production",
+        roles=["tenant-admin", "user"],
         created_by="test@example.com",
         expires_days=1
     )
@@ -250,7 +245,6 @@ def with_env(vars: dict[str, str]):
 4. **OAuth API** (`test_oauth_api.py`) - ✅ Complete
    - OAuth flow initiation
    - OAuth callback handling
-   - OAuth status checking
    - Token refresh
 
 5. **Identity API** (`test_identity_api.py`) - ✅ Complete

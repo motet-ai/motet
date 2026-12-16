@@ -1,0 +1,54 @@
+{
+  "name": "@motet/react",
+  "version": "0.5.0",
+  "description": "React hooks for putting Motet's agents in your own app: a provider, a chat hook and live-turn state, with no UI library.",
+  "license": "Apache-2.0",
+  "private": true,
+  "author": "Motet Contributors",
+  "homepage": "https://motet.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/motet-ai/motet.git",
+    "directory": "motet/interfaces/frontend/packages/motet-react"
+  },
+  "bugs": {
+    "url": "https://github.com/motet-ai/motet/issues"
+  },
+  "keywords": [
+    "motet",
+    "agent",
+    "chat",
+    "react",
+    "hooks"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "npx --yes tsx --test \"src/**/*.test.tsx\"",
+    "pack": "npm run pack --prefix ../motet-client && node ../../scripts/pack-package.mjs"
+  },
+  "dependencies": {
+    "@motet/client": "0.5.0"
+  },
+  "peerDependencies": {
+    "react": "^18.0.0 || ^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.5",
+    "react": "^18.0.0",
+    "react-dom": "^18.0.0",
+    "typescript": "^5.6.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
