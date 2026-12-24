@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-04
+Last Modified: 2026-12-17
 
 Description:
     The periodic and per-write work that goes one tenant at a time: the
@@ -147,3 +147,122 @@ def test_a_tenantless_meta_lookup_reads_every_tenant_one_pipeline_per_valkey(red
     assert key == "globex:cmd:meta:c1" and row
     # The platform's key in one pipeline, the tenants' (one shared Valkey here) in another: none spans planes.
     assert pipelines == [False, False]
+
+
+class _SleepsMidScan:
+    """``client`` with one tenant's Valkey falling asleep after a pass listed the tenants."""
+
+    def __init__(self, client: MemoryRedis, tenant_id: str) -> None:
+        self._client, self._tenant = client, tenant_id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def _check(self, key: str) -> None:
+        import redis as redis_lib
+
+        if key.startswith(f"{self._tenant}:"):
+            raise redis_lib.ResponseError(f"ASLEEP tenant {self._tenant!r}'s Valkey is asleep")
+
+    def scan_iter(self, match: str = "*", **kwargs: Any) -> Any:
+        self._check(match)
+        return self._client.scan_iter(match=match, **kwargs)
+
+    def smembers(self, key: str) -> Any:
+        self._check(key)
+        return self._client.smembers(key)
+
+
+def test_a_tenant_that_falls_asleep_under_a_scan_is_passed_over_unless_the_scan_is_its_own(
+        redis: MemoryRedis) -> None:
+    import redis as redis_lib
+
+    from motet.core.distributed.plane_router import covering
+    from motet.core.distributed.tenant_valkey_sleep import waking
+    from motet.core.tenancy.tenant_projection import scan_each_tenant
+
+    redis.set(f"{TENANT}:mem:a", "1")
+    redis.set("globex:mem:b", "1")
+    sleepy = _SleepsMidScan(redis, TENANT)
+    assert list(scan_each_tenant(sleepy, "mem:*")) == ["globex:mem:b"]
+    with pytest.raises(redis_lib.ResponseError):
+        list(scan_each_tenant(sleepy, "mem:*", tenant_ids=[TENANT]))
+    with covering(TENANT), pytest.raises(redis_lib.ResponseError):
+        list(scan_each_tenant(sleepy, "mem:*"))
+    with waking(TENANT), pytest.raises(redis_lib.ResponseError):
+        list(scan_each_tenant(sleepy, "mem:*"))
+    with covering("globex"):  # work for one tenant asks no other
+        assert list(scan_each_tenant(sleepy, "mem:*")) == ["globex:mem:b"]
+
+
+def test_the_locator_reconcile_passes_over_a_tenant_that_falls_asleep(redis: MemoryRedis) -> None:
+    from motet.core.devices.registry import DeviceRegistry, reconcile_device_locators
+
+    for number, tenant in enumerate((TENANT, "globex")):
+        DeviceRegistry(client=redis).register(principal_id="alice", tenant_id=tenant, device_name="laptop",
+                                              public_key=base64.b64encode(bytes([number + 1]) * 32).decode())
+    locators = list(redis.scan_iter(match="motet:device_registry:token:*"))
+    redis.delete(*locators)
+    assert reconcile_device_locators(_SleepsMidScan(redis, TENANT))["written"] == 1
+    assert [redis.get(k) for k in redis.scan_iter(match="motet:device_registry:token:*")] == ["globex"]
+
+
+def test_orphan_locators_are_read_one_valkey_at_a_time_and_a_sleepers_stand(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two organizations' rows are on two Valkeys: one pipeline for both is refused, and an unread row is no orphan."""
+    import redis as redis_lib
+
+    from motet.core.devices.registry import _drop_orphan_locators
+    from motet.core.distributed import plane_router
+
+    monkeypatch.setenv("MOTET_TENANT_VALKEY_SLEEP", "1")
+    monkeypatch.setattr("motet.core.distributed.tenant_valkey_sleep.asleep_not_woken", frozenset)
+    monkeypatch.setattr(plane_router, "tenant_valkey_url", lambda tenant: f"redis://{tenant}/0")
+    monkeypatch.setattr(plane_router, "plane_url", lambda plane, **_k: f"redis://{plane.tenant_id or 'platform'}/0")
+    platform = MemoryRedis()
+    prefix = "motet:device_registry:token:"
+    for hashed, tenant in (("h1", TENANT), ("h2", "globex"), ("h3", "globex")):
+        platform.set(f"{prefix}{hashed}", tenant)
+    globex = MemoryRedis()
+    globex.set("globex:device_registry:token:h2", "d2")
+
+    class _AsleepPipe:
+        def exists(self, key: str) -> "_AsleepPipe":
+            self.queued = getattr(self, "queued", 0) + 1
+            return self
+
+        def execute(self, raise_on_error: bool = True) -> list:
+            return [redis_lib.ResponseError(f"ASLEEP tenant {TENANT!r}'s Valkey is asleep")] * self.queued
+
+    class _Client:
+        get = platform.get
+
+        def delete(self, *keys: str) -> int:
+            return platform.delete(*keys)
+
+        def pipeline(self, transaction: bool = True) -> Any:
+            return _Pipe()
+
+    class _Pipe:
+        def __init__(self) -> None:
+            self.urls: set = set()
+            self.pipe: Any = None
+
+        def _on(self, key: str) -> Any:
+            owner = key.split(":", 1)[0]
+            self.urls.add(owner)
+            assert len(self.urls) == 1, f"one pipeline for {sorted(self.urls)}"
+            if self.pipe is None:
+                self.pipe = _AsleepPipe() if owner == TENANT else (globex if owner == "globex" else platform).pipeline()
+            return self.pipe
+
+        def get(self, key: str) -> None:
+            self._on(key).get(key)
+
+        def exists(self, key: str) -> None:
+            self._on(key).exists(key)
+
+        def execute(self, raise_on_error: bool = True) -> Any:
+            return self.pipe.execute() if self.pipe is not None else []
+
+    assert _drop_orphan_locators(_Client(), [f"{prefix}h1", f"{prefix}h2", f"{prefix}h3"], prefix) == 1
+    assert sorted(platform.scan_iter(match=f"{prefix}*")) == [f"{prefix}h1", f"{prefix}h2"]

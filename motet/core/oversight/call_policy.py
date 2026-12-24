@@ -81,6 +81,7 @@ class CallPolicy(Protocol):
 #: Each tool with a call policy, and where the policy lives (``module:attribute``).
 POLICIES: Dict[str, str] = {
     device_tool_name("device_shell"): "motet.core.devices.shell_policy:CALL_POLICY",
+    "core.ask_agent": "motet.core.orchestration.turn.asks:CALL_POLICY",
 }
 
 

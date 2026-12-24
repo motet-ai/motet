@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-21
 
 Description:
     ``ensure_operator_domain`` gives ``operator``, the staff's organization,
@@ -13,6 +13,8 @@ Description:
     grants and a Valkey kept awake, leaves an existing domain as it is and
     sets its grant mode back to ``enforce`` and its Valkey back to kept
     awake when something changed them, and wakes a sleeping Valkey first.
+    Run as a module it prints one ``OPERATOR_DOMAIN_REPORT`` line, the
+    report ``finish-deploy`` reads, and exits 1 when the domain cannot be made.
 
 Dependencies:
     - motet.core.tenancy.operator: ensure_operator_domain
@@ -174,3 +176,26 @@ def test_the_platforms_boot_mints_the_discovery_identitys_key(monkeypatch: pytes
                         lambda: SimpleNamespace(get_tenant_key=lambda tid: asked.append(tid)))
     tenant_domains.ensure_shared_kek_tenants_logged()
     assert asked == ["discovery-tenant"]
+
+
+def test_the_module_prints_one_report_line_finish_deploy_reads(monkeypatch: pytest.MonkeyPatch,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    monkeypatch.setattr(operator, "ensure_operator_domain", lambda: "created")
+    assert operator.main([]) == 0
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    assert line.startswith(f"{operator.REPORT_MARKER} ")
+    assert json.loads(line.split(" ", 1)[1]) == {"ok": True, "done": "created"}
+
+    monkeypatch.setattr(operator, "ensure_operator_domain", lambda: None)
+    assert operator.main([]) == 0
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1].split(" ", 1)[1]) == {"ok": True, "done": ""}
+
+    def _fails() -> None:
+        raise RuntimeError("snapshot 'valkey.small' is not on this host's shelf")
+
+    monkeypatch.setattr(operator, "ensure_operator_domain", _fails)
+    assert operator.main([]) == 1
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1].split(" ", 1)[1])
+    assert report == {"ok": False, "error": "RuntimeError: snapshot 'valkey.small' is not on this host's shelf"}

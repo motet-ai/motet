@@ -60,7 +60,6 @@ def _good_context(*, tool_count: int = 188) -> Dict[str, Any]:
         "implements": ["runtime", "core", "mcp"],
         "tool_count": tool_count,
         "tool_registry": registry,
-        "local_inference_client": None,
     }
 
 

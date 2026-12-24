@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-10-09
+ * Last Modified: 2026-12-21
  *
  * Description:
  *     Pure helpers behind the Retry action on a failed chat turn. Retry
@@ -39,6 +39,8 @@ import {
   type ChatMessage,
 } from "@motet/client";
 
+import { threadRows } from "./threadRows";
+
 type Row = { id?: string; message?: ChatMessage; status?: string } | ChatMessage;
 
 function rowMessage(row: unknown): ChatMessage | undefined {
@@ -68,6 +70,8 @@ export function lastTurnFailed(rows: readonly unknown[]): boolean {
  */
 export function planTurnRetry(rows: readonly unknown[]): TurnRetryPlan | null {
   if (!lastTurnFailed(rows)) return null;
+  // A message that joined the failed turn is a row of its own here, and the last one is sent again.
+  rows = threadRows(rows).map((row) => row.info);
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const msg = rowMessage(rows[i]);
     if (msg?.role !== "user") continue;

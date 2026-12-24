@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-14
+Last Modified: 2026-12-23
 
 Description:
     Orchestration-owned resume entry for suspended agent turns (GitHub issue #147).
@@ -59,9 +59,10 @@ import structlog
 from pydantic import Field
 
 from motet import motet
-from motet.core.workers.observers import EventPriority
 from motet.core.commands.base_command_data import BaseCommandData
+from motet.core.commands.open_to import OpenTo
 from motet.core.conversations.auth_stop import auth_stop_transcript_metadata
+from motet.core.conversations.transcript_replay import text_before_tools_metadata
 from motet.core.skills.turn_skills import active_skills_transcript_metadata
 
 if TYPE_CHECKING:
@@ -119,14 +120,60 @@ def get_motet_context() -> Any:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Resume a suspended agent turn after elicitation, approval, or handback, then finalize and complete the turn under orchestration.",
     timeout_seconds=600,
-    priority=EventPriority.HIGH,
     streaming_enabled=True,
+    # Only the wait for a newer turn in the conversation suspends (``_enter``); the body then runs in one slice.
+    resumable=True,
 )
 def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
     """
-    Resume a suspended agent turn with orchestration-owned finalize/complete.
+    Resume a suspended agent turn, once no newer turn runs in its conversation.
+    """
+    from motet.core.orchestration.turn import asks
+
+    motet = get_motet_context()
+    inbox = _enter(motet, data)
+    try:
+        response = _resume_agent_turn(motet, data)
+    except Exception:
+        inbox.abandon(stored=False)
+        asks.settle(motet, {"_error": True, "message": "The turn there did not finish."}, resumed=True)
+        raise
+    asks.settle(motet, response, resumed=True)
+    return response
+
+
+def _enter(motet: Any, data: ResumeAgentTurnData) -> Any:
+    """Claim the suspended turn's conversation; a loop no agent turn owns (a client's own) holds none."""
+    from motet.core.checkpoints import find_checkpoint_id_by_tool_call
+    from motet.core.checkpoints.redis_store import assert_checkpoint_principal, bind_resume_conversation
+    from motet.core.orchestration.turn import asks
+    from motet.core.orchestration.turn.turn_inbox import RESUME_WAIT_SECONDS, TurnInbox, enter_conversation
+
+    checkpoint_id = str(data.checkpoint_id or "").strip()
+    if not checkpoint_id and data.tool_call_id:
+        checkpoint_id = str(find_checkpoint_id_by_tool_call(
+            tenant_id=getattr(motet, "tenant_id", None), project_id=getattr(motet, "project_id", None) or "default",
+            tool_call_id=str(data.tool_call_id).strip()) or "")
+    checkpoint = _load_resume_checkpoint(motet, data, {"resumed_from_checkpoint": checkpoint_id})
+    inbox = TurnInbox()
+    if checkpoint is not None and checkpoint.agent_id:
+        assert_checkpoint_principal(checkpoint.principal_id, getattr(motet, "principal_id", None),
+                                    resource_label="resume_agent_turn", resource_id=checkpoint_id)
+        # A client that answers without naming the conversation still continues the suspended turn's.
+        bind_resume_conversation(motet, checkpoint.conversation_id, log_context={"checkpoint_id": checkpoint_id})
+        asks.resume_with(motet, checkpoint.ask_context)
+        inbox = enter_conversation(motet, agent_id=str(checkpoint.agent_id), suspension_id=checkpoint_id,
+                                   wait_seconds=RESUME_WAIT_SECONDS)
+    motet._continuation_journal = None  # nothing below is replayed
+    return inbox
+
+
+def _resume_agent_turn(motet: Any, data: ResumeAgentTurnData) -> Dict[str, Any]:
+    """
+    Resume with orchestration-owned finalize/complete.
 
     1. Re-enter the loop via Turn Runtime ``resume_turn``.
     2. Branch on ``TurnResult.kind``; classify ``.payload`` with ``TurnOutcome``.
@@ -153,8 +200,8 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
         extract_turn_cost,
     )
     from motet.core.orchestration.turn.outcome import apply_turn_outcome_gate, classify_loop_outcome
+    from motet.core.orchestration.turn.turn_inbox import hold_reason, turn_inbox
 
-    motet = get_motet_context()
     parent_command_id = getattr(
         getattr(motet, "distributed_context", None), "parent_command_id", None
     )
@@ -193,9 +240,9 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
         _finalize_resume(
             motet,
             qualified_id=qualified_id,
-            history=_resume_history(
+            history=turn_inbox(motet).with_taken(_resume_history(
                 data, checkpoint, motet_owned_tool_observations=motet_owned_tool_observations
-            ),
+            )),
             final_response=assistant_response,
             parent_command_id=parent_command_id,
             update_memory=False,
@@ -236,9 +283,9 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
         _finalize_resume(
             motet,
             qualified_id=qualified_id,
-            history=_resume_history(
+            history=turn_inbox(motet).with_taken(_resume_history(
                 data, checkpoint, motet_owned_tool_observations=motet_owned_tool_observations
-            ),
+            )),
             final_response=final_response,
             parent_command_id=parent_command_id,
             update_memory=True,
@@ -251,6 +298,7 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
             spawn_children=extract_spawn_children(loop_result),
         )
 
+    next_task_id = turn_inbox(motet).settle(held=hold_reason(loop_result.get("stop_reason")))
     response = complete_agent_turn(
         motet,
         loop_result,
@@ -259,6 +307,7 @@ def resume_agent_turn(data: ResumeAgentTurnData) -> Dict[str, Any]:
         parent_command_id,
         prepared_context_info,
         analysis_metadata,
+        next_task_id=next_task_id,
     )
     for key in ("resumed_from_checkpoint", "usage_this_request", "conversation_id"):
         if key in loop_result:
@@ -454,6 +503,7 @@ def _finalize_resume(
                 root_turn=finalize_root_turn,
                 root_agent_id=finalize_root_agent_id,
                 assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
+                                    **text_before_tools_metadata(motet.metadata),
                                     **(auth_stop_transcript_metadata(motet.metadata) if not update_memory else {})},
                 thinking_text=thinking_text,
                 thinking_ms=thinking_ms,

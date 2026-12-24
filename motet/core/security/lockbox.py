@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     A lockbox holds entries: credentials that agents and tools use for a
@@ -231,6 +231,9 @@ Notes:
     - ``check`` on a sign-in whose template has a check (GitHub's) runs
       it on the access token, refreshed first when due: 401 marks the
       sign-in (``check_failed``), 200 changes nothing.
+    - ``reach`` is what an agent is told about an app's sign-in: its
+      ``installations`` and the app's install link. A worker seat asks the
+      API for it (``HttpVaultClient.entry_reach``).
     - ``installations`` says where an app's sign-in reaches (its
       template's ``sign_in.app``): the accounts the app is installed on
       that the sign-in can use, asked of the provider with the sign-in's
@@ -1809,6 +1812,41 @@ class Lockbox:
         return await list_installations(template, str(fresh.row.get("access_token") or ""),
                                         transport=self._transport)
 
+    async def reach(self, entry: str, tenant_id: Optional[str], project_id: Optional[str],
+                    principal_id: Optional[str]) -> Optional[SignInReach]:
+        """Where the person's app sign-in reaches and where to install the app, for an agent that acts with it.
+
+        None when there is nothing to say: a service whose sign-in is not an
+        app's (decided here, with nothing asked), a token entry, no usable
+        sign-in, or a provider that gave no answer. A worker seat asks the
+        API, which holds the sign-in (``HttpVaultClient.entry_reach``); what
+        the API cannot answer raises ``VaultUnavailable``.
+        """
+        entry = _entry_id(entry)
+        if person_refusal(tenant_id, principal_id):
+            return None
+        template = _template(entry, tenant_id)
+        app = template.sign_in.app if template is not None and template.sign_in is not None else None
+        if app is None or template is None:
+            return None
+        if self._on_seat():
+            tenant, principal = _owner(tenant_id, principal_id)
+            answer = await asyncio.to_thread(self.vault.entry_reach, entry,
+                                             self._context(tenant, principal, in_project(project_id)))
+            if not answer.get("known"):
+                return None
+            return SignInReach(
+                title=str(answer.get("title") or template.title), install_url=str(answer.get("install_url") or ""),
+                installations=tuple(Installation(account=str(item.get("account") or ""),
+                                                 repositories=str(item.get("repositories") or ""))
+                                    for item in answer.get("installations") or [] if isinstance(item, dict)))
+        found = await self.installations(entry, tenant_id, project_id, principal_id)
+        if found is None:
+            return None
+        client = await asyncio.to_thread(self.oauth.platform_client, entry) or {}
+        return SignInReach(title=template.title, installations=tuple(found),
+                           install_url=app.install_link(str(client.get("slug") or "")))
+
 
 #: The most installations one answer is read for.
 MAX_INSTALLATIONS = 100
@@ -1824,6 +1862,16 @@ class Installation:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class SignInReach:
+    """Where an app's sign-in reaches (``installations``, empty when nowhere) and where a person installs the app
+    (``install_url``, "" when the platform's client names no app)."""
+
+    title: str
+    installations: Tuple[Installation, ...] = ()
+    install_url: str = ""
 
 
 def _dotted(value: Any, path: str) -> Any:

@@ -100,6 +100,7 @@ This separation ensures:
 
 ### Observability
 - `GET /metrics` - Prometheus metrics endpoint
+- `GET /` - Sends a browser to Chat Explorer (`/chat`) where the app is served; answers every other client with the API's name and version
 - `GET /api/v1/debug/traces.json` - Stored trace listing (debug mode, admin)
 - `GET /api/v1/debug/traces/{id}.json` - Stored trace events (debug mode, admin)
 - `GET /health` - Liveness (Redis PING and component presence). Docker uses this path.

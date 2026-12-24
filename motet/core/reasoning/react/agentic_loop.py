@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-23
 
 Description:
     One in-process ReAct iteration (model → tools → observation). Not a queued worker
@@ -45,7 +45,9 @@ Notes:
     - After each real model fold the loop emits ``usage`` with the running
       token envelope and top-level ``cost_usd`` when priced.
     - Each iteration's schemas drop the tools the tenant's tool policy
-      denies, and hold ``core.activate_skill``, ``core.skill_shell`` and
+      denies for the command's oversight agent (the agent whose turn the
+      loop is part of; ``data.agent_id`` and ``data.parent_agent_id`` are
+      labels and choose no rule), and hold ``core.activate_skill``, ``core.skill_shell`` and
       the skill file tools to the turn's skill list (``motet.core.skills.turn_skills``).
     - Before each model call the prompt is fitted under the turn's prompt
       limit (``loop_prompt_fit``: older tool outputs cleared, then past turns
@@ -59,6 +61,7 @@ import time
 from typing import Dict, Any, List, Optional
 
 from motet.core.commands.decorator import get_motet_context
+from motet.core.oversight.oversight_agent import oversight_agent_id
 from motet.core.skills.turn_skills import offered_skill_tools
 from motet.core.tools.observation_media import latest_media
 from motet.core.tools.presentation import tool_activity_label
@@ -69,6 +72,7 @@ from .loop_discovery import (
     build_context_query,
     ensure_tool_filter_required_tools,
     merge_sticky_tool_schemas,
+    with_ask_tool,
 )
 from .loop_execution import (
     ToolCallBuildResult,
@@ -299,6 +303,7 @@ def _try_finalize_writeup(
             data=ModelStreamData(
                 messages=history,
                 stream_key=data.stream_key,
+                new_paragraph=data.text_shown,
                 tools=[],
                 model_settings={
                     "provider": data.model_provider or DEFAULT_MODEL_PROVIDER,
@@ -478,6 +483,28 @@ def _merge_tool_result_media(
             parts.extend(result["media"])
     if parts:
         accumulator[:] = latest_media([*accumulator, *parts])
+
+
+def record_step_results(
+    data: AgenticLoopData,
+    motet: Any,
+    tool_results: List[Dict[str, Any]],
+    tool_calls: List[Dict[str, Any]],
+    media: List[Dict[str, Any]],
+) -> None:
+    """What the turn keeps of a step's calls once they ran: their media, their display rows and the skills loaded.
+
+    The loop calls it after each step, and a resume after the calls it runs itself (those that waited).
+    """
+    _merge_tool_result_media(media, tool_results)
+    extend_tool_summaries(
+        data.tool_summaries,
+        tool_results,
+        step=data.current_iteration,
+        tool_calls=tool_calls,
+        label_for=lambda name: tool_activity_label(getattr(motet, "tools", None), name),
+    )
+    record_activated_skills(tool_results, motet)
 
 
 def _append_assistant_message(
@@ -684,14 +711,8 @@ def _without_denied_tools(motet: Any, data: AgenticLoopData, tool_schemas: Optio
         return tool_schemas
     denied = set(denied_tools(rules, [tool_schema_name(t) for t in tool_schemas],
                               project_id=getattr(motet, "project_id", None),
-                              agent_id=_policy_agent_id(motet, data)))
+                              agent_id=oversight_agent_id(motet)))
     return [t for t in tool_schemas if tool_schema_name(t) not in denied] if denied else tool_schemas
-
-
-def _policy_agent_id(motet: Any, data: AgenticLoopData) -> Optional[str]:
-    """The agent the tool policy names for this loop: a sub-agent is held to its parent's rules."""
-    parent = str(data.parent_agent_id or "").strip()
-    return parent or data.agent_id or _metadata_agent_id(motet)
 
 
 def _can_wait_for_approval(motet: Any, data: AgenticLoopData) -> bool:
@@ -714,13 +735,14 @@ def _approval_gate(motet: Any, data: AgenticLoopData, calls: List[Dict[str, Any]
     from motet.core.distributed.task_control import fire_of
     from motet.core.oversight.approvals import approved_for_task
     from motet.core.oversight.call_gate import CallContext, gate_calls
+    from motet.core.orchestration.turn.asks import mentions_of
 
     tenant_id = getattr(motet, "tenant_id", None)
     task_id = getattr(motet, "task_id", None)
     ctx = CallContext(tenant_id=tenant_id, principal_id=getattr(motet, "principal_id", None),
                       conversation_id=getattr(motet, "conversation_id", None),
-                      project_id=getattr(motet, "project_id", None), agent_id=_policy_agent_id(motet, data),
-                      person_can_wait=fire_of(motet) is None)
+                      project_id=getattr(motet, "project_id", None), agent_id=oversight_agent_id(motet),
+                      person_can_wait=fire_of(motet) is None, mentioned=tuple(mentions_of(motet, data.mentions)))
     return gate_calls(calls, ctx, approved=lambda tool, params: approved_for_task(tenant_id, task_id, tool, params))
 
 
@@ -1035,10 +1057,12 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
     # Accumulated usage tracking (ADR-0064 R9: canonical usage envelope)
     accumulated_usage = empty_usage_accumulator()
     accumulated_usage.update(data.usage_accumulator or {})
+    data.usage_accumulator = accumulated_usage  # a loop that goes on after its reply counts from here
 
     # ADR-0113: media (e.g. generated images) accumulated across recursive iterations.
     # Seeded from the caller so earlier iterations' media survive to the terminal return.
     accumulated_media: List[Dict[str, Any]] = list(data.media_accumulator or [])
+    data.media_accumulator = accumulated_media
 
     # Motet-tool iteration index (unchanged across client handback suspend/resume).
     current_iteration = data.current_iteration
@@ -1257,6 +1281,10 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             tool_names=[tool_schema_name(t) for t in (data.tools or [])],
         )
     # else: tools was explicitly provided ([] or [schemas]), use as-is
+    from motet.core.orchestration.turn.asks import mentions_of
+
+    if data.tools and mentions_of(motet, data.mentions):
+        data.tools = with_ask_tool(data.tools, motet, data.tool_filter_metadata)
     data.tools = _without_denied_tools(motet, data, data.tools)
     data.tools = offered_skill_tools(data.tools, getattr(motet, "metadata", None))
     timings["embedding_ms"] = (time.perf_counter() - t0_embedding) * 1000
@@ -1348,6 +1376,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
                     data=ModelStreamData(
                         messages=data.conversation_history,
                         stream_key=data.stream_key,
+                        new_paragraph=data.text_shown,
                         tools=sorted_tools,
                         model_settings={
                             "provider": data.model_provider or DEFAULT_MODEL_PROVIDER,
@@ -1385,6 +1414,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         reasoning_content = stream_data.get("reasoning_content")
         reasoning_blocks = stream_data.get("reasoning_blocks")
         _record_model_call(data, stream_data)
+        data.text_shown = data.text_shown or bool(str(content or "").strip())
 
         # Count real model inferences only (prefilled first action is not a model call).
         if not prefilled:
@@ -1486,6 +1516,9 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             media=accumulated_media,
         )
     
+    if str(content or "").strip():
+        data.text_before_tools.append(str(content).strip())
+
     # Step 3: Build the unique tool calls to run this iteration.
     filter_result = build_unique_tool_calls(tool_calls, data, motet, current_iteration)
 
@@ -1525,18 +1558,8 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         data, motet,
         current_iteration, iterations_used, accumulated_usage, timings,
     )
-    # ADR-0113: fold any artifact-backed media produced this iteration into the
-    # accumulator so it survives to the terminal (text-only) return and recursion.
-    _merge_tool_result_media(accumulated_media, exec_result.tool_results)
-    extend_tool_summaries(
-        data.tool_summaries,
-        exec_result.tool_results,
-        step=current_iteration,
-        tool_calls=filter_result.unique_tool_calls,
-        label_for=lambda name: tool_activity_label(getattr(motet, "tools", None), name),
-    )
     # Before any early return, so a checkpoint keeps what this batch activated.
-    record_activated_skills(exec_result.tool_results, motet)
+    record_step_results(data, motet, exec_result.tool_results, filter_result.unique_tool_calls, accumulated_media)
 
     if exec_result.auth_response is not None:
         if accumulated_media:
@@ -1631,6 +1654,7 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
         ).to_loop_data(
             conversation_history=data.conversation_history,
             stream_key=data.stream_key,
+            text_shown=data.text_shown,
         )
     )
 

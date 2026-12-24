@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-21
 
 Description:
     What the deployer, the workers and the API read from the bundle
@@ -547,7 +547,7 @@ def fetch_bytes(redis_client: Any, bundle_id: str, bundle_version: str, owner: O
     Looking through the registries, one whose owner sleeps (and whose work
     this is not) is passed over, never woken; a named ``owner`` is read.
     """
-    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_tenant
 
     if owner:
         return registry.fetch_package_bytes(redis_client, registry.normalize_owner(owner), bundle_id, bundle_version)
@@ -558,7 +558,7 @@ def fetch_bytes(redis_client: Any, bundle_id: str, bundle_version: str, owner: O
         try:
             data = registry.fetch_package_bytes(redis_client, candidate, bundle_id, bundle_version)
         except Exception as exc:
-            if skipped_asleep(exc, what="bundle_package_bytes", tenant_id=candidate):
+            if skipped_tenant(exc, what="bundle_package_bytes", tenant_id=candidate):
                 continue
             raise
         if data is not None:
@@ -575,14 +575,14 @@ def fleet_entry(
     one, else the first tenant's; ``tenant_ids`` are the owners on that
     version and ``other_versions`` the owners on another.
     """
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
 
     held = []
     for owner in awake_only(owners_of(redis_client, bundle_id, tenant_ids)):
         try:
             install = registry.get_install(redis_client, owner, bundle_id)
         except Exception as exc:
-            if skipped_asleep(exc, what="bundle_fleet_entry", tenant_id=owner):
+            if skipped_tenant(exc, what="bundle_fleet_entry", tenant_id=owner):
                 continue
             raise
         if install is not None:
@@ -650,7 +650,7 @@ def _worker_state(redis_client: Any, bundle_id: str, owners: Iterable[str]) -> D
     A sweep: an owner whose Valkey sleeps runs no worker, so it is skipped
     and never woken, whatever work asks (a publish's report).
     """
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep, sweeping
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant, sweeping
 
     state: Dict[str, Any] = {}
     workers = live_workers()
@@ -659,7 +659,7 @@ def _worker_state(redis_client: Any, bundle_id: str, owners: Iterable[str]) -> D
             try:
                 held_reports = reports(redis_client, owner, workers)
             except Exception as exc:
-                if skipped_asleep(exc, what="bundle_worker_state", tenant_id=owner):
+                if skipped_tenant(exc, what="bundle_worker_state", tenant_id=owner):
                     continue
                 raise
             for worker_id, report in held_reports.items():

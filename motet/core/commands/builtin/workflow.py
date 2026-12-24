@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-20
 
 Description:
     Distributed workflow execution command system for the Motet distributed framework.
@@ -16,9 +16,12 @@ Description:
     Issue #149: ``workflow_execution`` may return a suspended envelope when the
     graph pauses for handback/elicitation/confirmation/oauth; ``resume_workflow``
     claims the run (resume_epoch) then continues from the WorkflowCheckpoint.
-    ``workflow_runs_list`` enumerates paused runs for operators / HTTP.
-    ``workflow_run_control`` requests operator pause/cancel (cooperative for
+    ``workflow_runs_list`` enumerates the caller's own paused runs and
+    ``workflow_run_control`` pauses or cancels one of them (cooperative for
     running runs; immediate cancel when already paused).
+    ``workflow_runs_list_all`` and ``workflow_run_control_any`` do the same
+    for every person's runs in the project; they are internal, sent by the
+    workflows API for the organization's admin.
 
 Dependencies:
     - uuid: Unique identifier generation
@@ -74,6 +77,7 @@ from motet.core.commands.command_data_classes import (
     WorkflowRunControlData,
     WorkflowRunsListData,  # re-exported for API / callers
 )
+from motet.core.commands.open_to import OpenTo
 from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 
@@ -90,6 +94,7 @@ logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Start and run a workflow by id with inputs: multi-step command graph execution with parallelism and templating.",
     # Parent workflow can run for a long time (e.g. app-builder implement_cycle
     # with foreach agent_turn chunks). The default worker time limit is overridden
@@ -132,18 +137,18 @@ def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
     try:
         # Convert WorkflowExecutionData to Workflow object using helper method
         from motet.core.workflow import Workflow, WorkflowExecutor, WorkflowRegistry
-        
-        # Get original workflow definition from registry to preserve input_parameters
-        # This also allows us to get step count for logging if workflow_steps is None
-        original_workflow = WorkflowRegistry.get(data.workflow_id)
         from motet.core.workflow.user_catalog import (
             assert_user_workflow_invokable,
             caller_of,
             is_user_workflow_id,
         )
 
+        # The original definition keeps input_parameters, and gives the step count for logging when
+        # workflow_steps is None: a saved workflow from the tenant's catalog, only when the caller may run it.
         if is_user_workflow_id(str(data.workflow_id or "")):
             original_workflow = assert_user_workflow_invokable(data.workflow_id, caller_of(motet))
+        else:
+            original_workflow = WorkflowRegistry.get(data.workflow_id)
 
         # Determine step count for logging (use provided steps or lookup from registry)
         step_count = len(data.workflow_steps) if data.workflow_steps else (
@@ -233,6 +238,7 @@ def workflow_execution(data: WorkflowExecutionData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Resume a paused workflow from its checkpoint after elicitation, approval, or operator continue.",
     # Resume may run remaining Motet steps for a long time.
     timeout_seconds=7200,
@@ -306,9 +312,13 @@ def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
     )
     # A resume is a new root command. A run a schedule fired stays that schedule's: the commands this resume
     # dispatches inherit the fire's scope, and the run's checkpoint keeps it when it is written again.
+    # The run's steps are held to the same agent's oversight settings as before the pause.
     from motet.core.distributed.task_control import carry_schedule_fire
+    from motet.core.oversight.oversight_agent import carry_oversight_agent
 
-    carry_schedule_fire(getattr(getattr(motet, "_command", None), "distributed_context", None), peek.fired_by)
+    resumed_context = getattr(getattr(motet, "_command", None), "distributed_context", None)
+    carry_schedule_fire(resumed_context, peek.fired_by)
+    carry_oversight_agent(resumed_context, peek.oversight_agent_id)
 
     expected_epoch = data.resume_epoch
     checkpoint: Optional[Any]
@@ -364,12 +374,8 @@ def resume_workflow(data: ResumeWorkflowData) -> Dict[str, Any]:
     return result
 
 
-@motet.command(
-    description="List checkpointed workflow runs for the current tenant (paused runs by default) for ops and resume.",
-    timeout_seconds=30,
-)
-def workflow_runs_list(data: WorkflowRunsListData) -> Dict[str, Any]:
-    """List checkpointed workflow runs for the current tenant (paused by default)."""
+def _paused_runs(data: WorkflowRunsListData, *, everyone: bool) -> Dict[str, Any]:
+    """The project's paused runs: the caller's own, or with ``everyone`` every person's."""
     motet = get_motet_context()
     from motet.core.workflow.checkpoint import list_paused_workflow_runs
 
@@ -378,21 +384,21 @@ def workflow_runs_list(data: WorkflowRunsListData) -> Dict[str, Any]:
         raise ValueError(
             f"workflow_runs_list: status '{status}' is not supported; use 'paused'"
         )
+    owner = str(getattr(motet, "principal_id", None) or "").strip()
+    if not everyone and not owner:
+        raise PermissionError("workflow_runs_list: the caller's own runs need a caller")
     runs = list_paused_workflow_runs(
         tenant_id=getattr(motet, "tenant_id", None),
         project_id=getattr(motet, "project_id", None) or "default",
         limit=int(data.limit or 50),
         offset=int(data.offset or 0),
+        principal_id=None if everyone else owner,
     )
     return {"runs": runs, "count": len(runs), "status": status}
 
 
-@motet.command(
-    description="Pause or cancel a checkpointed workflow run (operator control).",
-    timeout_seconds=30,
-)
-def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
-    """Pause or cancel a checkpointed workflow run (operator control)."""
+def _control_run(data: WorkflowRunControlData, *, command: str, any_owner: bool) -> Dict[str, Any]:
+    """Pause or cancel a run of the caller's project: the caller's own, or with ``any_owner`` any person's."""
     motet = get_motet_context()
     from motet.core.checkpoints.redis_store import assert_checkpoint_principal
     from motet.core.workflow.checkpoint import (
@@ -402,8 +408,7 @@ def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
 
     workflow_run_id = (data.workflow_run_id or "").strip()
     if not workflow_run_id:
-        raise ValueError("workflow_run_control: workflow_run_id is required")
-
+        raise ValueError(f"{command}: workflow_run_id is required")
     tenant_id = getattr(motet, "tenant_id", None)
     project_id = getattr(motet, "project_id", None) or "default"
     peek = load_workflow_checkpoint(
@@ -413,14 +418,15 @@ def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
     )
     if peek is None:
         raise ValueError(
-            f"workflow_run_control: run '{workflow_run_id}' not found or expired"
+            f"{command}: run '{workflow_run_id}' not found or expired"
         )
-    assert_checkpoint_principal(
-        peek.principal_id,
-        getattr(motet, "principal_id", None),
-        resource_label="workflow_run_control",
-        resource_id=workflow_run_id,
-    )
+    if not any_owner:
+        assert_checkpoint_principal(
+            peek.principal_id,
+            getattr(motet, "principal_id", None),
+            resource_label=command,
+            resource_id=workflow_run_id,
+        )
     return request_workflow_run_control(
         tenant_id=tenant_id,
         project_id=project_id,
@@ -432,6 +438,53 @@ def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
+    description="List the caller's own paused workflow runs in the current project, newest first, for resume.",
+    timeout_seconds=30,
+)
+def workflow_runs_list(data: WorkflowRunsListData) -> Dict[str, Any]:
+    """The caller's own paused workflow runs in the current project."""
+    return _paused_runs(data, everyone=False)
+
+
+@motet.command(
+    description="List every person's paused workflow runs in the current project, for the organization's admin.",
+    timeout_seconds=30,
+)
+def workflow_runs_list_all(data: WorkflowRunsListData) -> Dict[str, Any]:
+    """Every person's paused workflow runs in the current project.
+
+    Internal: the workflows API sends it once it has checked that the caller
+    is the organization's admin.
+    """
+    return _paused_runs(data, everyone=True)
+
+
+@motet.command(
+    open_to=OpenTo.AUTHORS,
+    description="Pause or cancel one of the caller's own checkpointed workflow runs.",
+    timeout_seconds=30,
+)
+def workflow_run_control(data: WorkflowRunControlData) -> Dict[str, Any]:
+    """Pause or cancel one of the caller's own checkpointed workflow runs."""
+    return _control_run(data, command="workflow_run_control", any_owner=False)
+
+
+@motet.command(
+    description="Pause or cancel any person's checkpointed workflow run in the current project, for the organization's admin.",
+    timeout_seconds=30,
+)
+def workflow_run_control_any(data: WorkflowRunControlData) -> Dict[str, Any]:
+    """Pause or cancel any person's checkpointed workflow run in the current project.
+
+    Internal: the workflows API sends it once it has checked that the caller
+    is the organization's admin. The run records the admin as who asked.
+    """
+    return _control_run(data, command="workflow_run_control_any", any_owner=True)
+
+
+@motet.command(
+    open_to=OpenTo.MEMBERS,
     description="List workflows visible in the current runtime (built-in and bundle), for discovery and selection.",
     timeout_seconds=30,
 )
@@ -468,7 +521,7 @@ def workflow_list(data: WorkflowListData) -> Dict[str, Any]:
                         "command_type": step.command_type,
                         "command_data": step.command_data if hasattr(step, "command_data") else {},
                         "dependencies": step.dependencies or [],
-                        "execution_context": step.execution_context or {},
+                        "execution_context": step.run_options(),
                     }
                     for sid, step in (wf.steps or {}).items()
                 }
@@ -545,8 +598,10 @@ __all__ = [
     "workflow_list",
     "WorkflowListData",
     "workflow_runs_list",
+    "workflow_runs_list_all",
     "WorkflowRunsListData",
     "workflow_run_control",
+    "workflow_run_control_any",
     "WorkflowRunControlData",
     "workflow_execution",
     "WorkflowExecutionData",

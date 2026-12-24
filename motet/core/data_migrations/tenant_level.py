@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-18
 
 Description:
     A stack's migration generation names what it has applied: the ids of
@@ -40,6 +40,9 @@ Notes:
     - A tenant woken with a stamp equal to the stack's has nothing pending:
       the wake reads no record. So any run that records a pending row writes
       a new generation (a rerun is salted).
+    - ``clear_stamp`` deletes a tenant's stamp, so its next wake reads its
+      pending rows: an emergency key rotation records the re-key step that
+      way.
 """
 
 from __future__ import annotations
@@ -81,6 +84,12 @@ def stamp(redis: Any, tenant_ids: Iterable[str], gen: str) -> int:
     return len(keys)
 
 
+def clear_stamp(redis: Any, tenant_id: str) -> None:
+    """Delete the tenant's stamp: its next wake reads its pending rows from the record (an emergency key rotation
+    clears it before recording its re-key step)."""
+    redis.delete(tenant_level_key(tenant_id))
+
+
 def read_stack_generation(redis: Any) -> Optional[str]:
     """The stack's generation, or None before a run over every tenant has written one."""
     value = redis.get(STACK_KEY)
@@ -94,5 +103,5 @@ def write_stack_generation(redis: Any, gen: str) -> None:
     redis.set(STACK_KEY, gen)
 
 
-__all__ = ["STACK_KEY", "generation", "read_stack_generation", "stamp", "tenant_level_key",
+__all__ = ["STACK_KEY", "clear_stamp", "generation", "read_stack_generation", "stamp", "tenant_level_key",
            "write_stack_generation"]

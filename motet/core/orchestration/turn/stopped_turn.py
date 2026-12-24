@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-21
 
 Description:
     Keeps the exchange of a turn the person stopped. Stop cancels the
@@ -192,6 +192,20 @@ class StopSave:
         return True
 
 
+def end_stopped_stream(motet: Any, *, next_task_id: Optional[str] = None) -> None:
+    """Write a stopped root turn's ``end``: a client that follows the task's stream reads there that it is over."""
+    if getattr(getattr(motet, "distributed_context", None), "parent_command_id", None):
+        return
+    try:
+        if not turn_was_stopped(motet):
+            return
+        _end_replay(motet)
+        motet.stream_event("end", content="", stop_reason="cancelled", next_task_id=next_task_id)
+    except Exception as exc:
+        logger.error("stopped_turn_end_not_written", task_id=getattr(motet, "task_id", None), error=str(exc),
+                     error_type=type(exc).__name__, exc_info=True)
+
+
 def store_stopped_exchange(
     motet: Any,
     *,
@@ -230,6 +244,7 @@ __all__ = [
     "RESUMES_AFTER_STOP",
     "STOPPED_METADATA_KEY",
     "StopSave",
+    "end_stopped_stream",
     "resumes_after_stop",
     "store_stopped_exchange",
     "streamed_reply",

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-01
+Last Modified: 2026-12-22
 
 Description:
     Implements long-term memory recall for the context preparation pipeline.
@@ -61,6 +61,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from motet.core.types import is_from_agent
+
 from .types import ContextPipelineState
 
 
@@ -68,7 +70,7 @@ from .types import ContextPipelineState
 def _user_recall_query(messages: list[Any]) -> str:
     """Latest user text, stripped. Empty when there is no user message."""
     last_user = next(
-        (msg for msg in reversed(messages) if getattr(msg, "role", None) == "user"),
+        (msg for msg in reversed(messages) if getattr(msg, "role", None) == "user" and not is_from_agent(msg)),
         None,
     )
     if last_user is None:

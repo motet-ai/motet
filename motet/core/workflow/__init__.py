@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-12
+Last Modified: 2026-12-16
 
 Description:
     Unified workflow management system.
@@ -92,7 +92,7 @@ Notes:
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Set
@@ -128,6 +128,14 @@ class WorkflowStatus(str, Enum):
     PAUSED = "paused"
 
 
+class StepExecutionContext(BaseModel):
+    """What a step sets on its command's run: its time limit. Motet decides the rest (worker, identity, scopes)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timeout_seconds: Optional[int] = Field(default=None, ge=1, description="The command's time limit, in seconds.")
+
+
 class WorkflowStep(BaseModel):
     """
     A workflow step is a command execution with execution control.
@@ -144,7 +152,7 @@ class WorkflowStep(BaseModel):
     dependencies: List[str] = Field(default_factory=list)
     
     # Execution Context
-    execution_context: Optional[Dict[str, Any]] = Field(default=None)
+    execution_context: Optional[StepExecutionContext] = Field(default=None)
 
     # Step ownership / suspension (issue #149). Ownership is who executes a tool;
     # suspend reasons (confirmation, elicitation, oauth) are orthogonal.
@@ -239,6 +247,10 @@ class WorkflowStep(BaseModel):
             return "motet"
         return str(v).strip().lower()
 
+    def run_options(self) -> Dict[str, Any]:
+        """The options its command runs with: what ``execution_context`` sets."""
+        return self.execution_context.model_dump(exclude_none=True) if self.execution_context else {}
+
     def is_tool_shaped(self) -> bool:
         """True when this step may legally declare ownership=handback."""
         cmd = (self.command_type or "").strip()
@@ -254,7 +266,7 @@ class WorkflowStep(BaseModel):
             "name": self.name,
             "command_type": self.command_type,
             "command_data": self.command_data,
-            "execution_context": self.execution_context,
+            "execution_context": self.run_options() or None,
             "ownership": self.ownership,
             "step_type": self.step_type,
             "requires_confirmation": self.requires_confirmation,
@@ -716,7 +728,7 @@ class Workflow(BaseModel):
                 "command_type": step.command_type,
                 "command_data": step.command_data,
                 "dependencies": step.dependencies,
-                "execution_context": step.execution_context,
+                "execution_context": step.run_options() or None,
                 "ownership": step.ownership,
                 "step_type": step.step_type,
                 "requires_confirmation": step.requires_confirmation,
@@ -925,9 +937,8 @@ class Workflow(BaseModel):
 # ============================================================================
 
 from .utils import (
-    get_command_by_name,
+    step_command,
     validate_workflow,
-    validate_execution_context,
     substitute_parameters,
 )
 from .builder import (
@@ -958,15 +969,15 @@ from .checkpoint import (
 __all__ = [
     "WorkflowStepStatus",
     "WorkflowStatus",
+    "StepExecutionContext",
     "WorkflowStep",
     "Workflow",
     "workflow_discovery_keywords",
     # Unified Workflow Architecture
     "WorkflowExecutor",
     "WorkflowRegistry",
-    "get_command_by_name",
+    "step_command",
     "validate_workflow",
-    "validate_execution_context",
     "substitute_parameters",
     "run_workflow_builder",
     "BuilderResult",

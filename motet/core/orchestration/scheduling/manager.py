@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-17
 
 Description:
     Comprehensive scheduled command manager for the Motet distributed framework.
@@ -142,16 +142,10 @@ class ScheduledCommandManager:
                 created_by=command.distributed_context.principal_id,
                 made_by=made_by.strip(),
                 counted=counted,
-                # Worker targeting (ADR-0025 enhancement)
-                target_worker_id=command.distributed_context.target_worker_id,
-                preferred_worker_ids=command.distributed_context.preferred_worker_ids.copy(),
-                worker_affinity=command.distributed_context.worker_affinity,
-                avoid_worker_ids=command.distributed_context.avoid_worker_ids.copy() if hasattr(command.distributed_context, 'avoid_worker_ids') else [],
                 # Additional scheduling parameters
                 interval_seconds=command.distributed_context.interval_seconds,
                 max_retries=getattr(command.data, 'max_retries', 3) if hasattr(command.data, 'max_retries') else 3,
                 timeout_seconds=getattr(command.data, 'timeout_seconds', 300) if hasattr(command.data, 'timeout_seconds') else 300,
-                priority=getattr(command.data, 'priority', 5) if hasattr(command.data, 'priority') else 5,
                 metadata={
                     "original_command_data": command_data_dict,  # Now properly serialized as dict
                     "distributed_context": command.distributed_context.model_dump(mode='json', exclude={'user_grant'})  # Serialize datetime objects to ISO strings

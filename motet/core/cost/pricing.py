@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-11
+Last Modified: 2026-12-23
 
 Description:
     Pricing configuration for LLM models. Pricing is stored in ModelSpec.pricing
@@ -26,7 +26,7 @@ Usage:
     from motet.core.cost.pricing import ModelPricing, get_model_pricing
     
     # Get pricing for a model (from ModelSpec.pricing)
-    pricing = get_model_pricing("openai", "gpt-4o-mini")
+    pricing = get_model_pricing("openai", "gpt-6-luna")
     if pricing:
         input_cost = (tokens / 1000) * float(pricing.input_per_1k)
 

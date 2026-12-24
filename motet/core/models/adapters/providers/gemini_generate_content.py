@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-04
+Last Modified: 2026-12-24
 
 Description:
     Native Gemini adapter targeting the **generateContent** / **streamGenerateContent** API
@@ -22,6 +22,9 @@ Notes:
       that MUST be replayed with the call on later turns (400 otherwise). Captured as
       base64url on `ToolCallRequest.thought_signature` / `ToolCallCompleteEvent`, persisted
       in the canonical tool_call dict, and re-attached to the Part on replay.
+    - Gemini 3 and later get a ``thinking_level``: the model's lowest with thinking
+      off (they cannot turn it off), else the canonical effort capped at ``high``.
+      Thinking tokens count against ``max_output_tokens``.
     - The turn's per-turn system text (``cache_volatile``: memory facts, Files, notes) is
       rendered at the start of the turn's user message, not in ``system_instruction``, so the
       prefix before the history is the same every turn and the implicit cache reaches it.
@@ -55,6 +58,7 @@ from ....types import (
     ToolCallCompleteEvent,
     ToolCallRequest,
     UsageEvent,
+    normalize_reasoning_effort,
 )
 from ..provider_errors import provider_error_event
 from ..prompt_caching import move_turn_notes_into_user_message
@@ -75,6 +79,31 @@ from ..tool_call_codec import inbound_tool_call_request, tool_calls_from_message
 logger = structlog.get_logger(__name__)
 
 _GEMINI_FC_ID_RE = re.compile(r"^gemini_fc_(\d+)$")
+
+# Models that accept the ``minimal`` thinking level; the others start at ``low``.
+_MINIMAL_THINKING_MODELS = frozenset(
+    {
+        "gemini-helium",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+    }
+)
+
+
+def _thinking_level(settings: Dict[str, Any], model_name: str) -> Optional[str]:
+    """``thinking_level`` for this request, or None for models that take no level."""
+    spec = get_model_spec("gemini", model_name)
+    if not spec or CAP_REASONING not in spec.capabilities or model_name.startswith("gemini-2"):
+        return None
+    lowest = "minimal" if model_name in _MINIMAL_THINKING_MODELS else "low"
+    if not settings.get("enable_thinking"):
+        return lowest
+    effort = normalize_reasoning_effort(settings.get("reasoning_effort"), default="medium")
+    if effort in ("none", "minimal"):
+        return lowest
+    return effort if effort in ("low", "medium") else "high"
 
 
 def _as_dict(obj: Any) -> Dict[str, Any]:
@@ -444,6 +473,7 @@ def _build_config(
     sys_instruction: Optional[str],
     gemini_tools: Optional[List[Any]],
     output_contract: Any,
+    model_name: str = "",
 ) -> Any:
     from google.genai import types
 
@@ -463,6 +493,9 @@ def _build_config(
     }
     if max_out is not None:
         cfg_kwargs["max_output_tokens"] = max_out
+    level = _thinking_level(settings, model_name)
+    if level:
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel(level.upper()))
     if sys_instruction:
         cfg_kwargs["system_instruction"] = sys_instruction
 
@@ -540,6 +573,7 @@ class GeminiGenerateContentAdapter:
             sys_instruction=sys_text,
             gemini_tools=gemini_tools,
             output_contract=request.output_contract,
+            model_name=model_name,
         )
 
         client = build_gemini_client(api_key=self._api_key())
@@ -593,6 +627,7 @@ class GeminiGenerateContentAdapter:
                 sys_instruction=sys_text,
                 gemini_tools=gemini_tools,
                 output_contract=request.output_contract,
+                model_name=model_name,
             )
 
             client = build_gemini_client(api_key=self._api_key())

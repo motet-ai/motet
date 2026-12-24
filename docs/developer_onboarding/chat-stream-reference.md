@@ -21,7 +21,7 @@ Every frame that comes from the turn's task stream carries its entry id as an `i
 
 Route each frame to a pane by `agent_id`. A client that ignores both fields still works; it interleaves every agent into one transcript.
 
-`task_id` is on `task_created` (the first frame), `end`, `suspended`, `error`, `agent_turn_start`, `agent_turn_complete` and `reasoning_step`, and nowhere else. A frame has no `timestamp` or sequence number, and no tenant, command or other internal id.
+`task_id` is on `task_created` (the first frame), `steered`, `end`, `suspended`, `error`, `agent_turn_start`, `agent_turn_complete` and `reasoning_step`, and nowhere else. A frame has no `timestamp` or sequence number, and no tenant, command or other internal id.
 
 ## Failures inside a turn
 
@@ -65,7 +65,7 @@ The first frame of every turn: the task the turn runs as. Keep it: `POST /api/v1
 
 ### `token`
 
-A chunk of the reply. Tokens are batched, so one frame may carry several words. Append `t` to build the text.
+A chunk of the reply. Tokens are batched, so one frame may carry several words. Append `t` to build the text. When an agent writes, uses a tool and writes again, the later part's first chunk starts with a blank line.
 
 | Field | Type | Present | Meaning |
 |---|---|---|---|
@@ -127,6 +127,7 @@ The loop's running totals after each model call. The counters are totals for the
 | `label` | string | when the tool has one | The step in plain words, such as `Searching your files`, at most 80 characters. Show it in place of `tool_name`; without it, show the tool name. Every core tool has one; a workflow reads `Running the <title> workflow` from its name; an MCP tool has its server's own title; a bundle tool has the label it declares (`presentation={"activity": ...}` on `@motet.tool`) |
 | `workflow_id` | string | when a workflow step runs the call | The workflow whose step this call is |
 | `workflow_step_id` | string | when a workflow step runs the call | The step (its `workflow_step` frames' `step_id`). The step's own row already says what ran, so a client can leave this call out of the step list |
+| `background` | boolean | when the agent does not wait for the call | `true`: the agent goes on while the call runs. Its `tool_execution_completed` or `tool_execution_failed` frame can come many steps later, after reply text. A turn that ends without one never read the call's result |
 | `agent_id` | string | when known | |
 | `parent_agent_id` | string | nested loops | |
 
@@ -317,6 +318,7 @@ A nested agent's turn finished (a workflow step's agent, for example). The root 
 
 | Field | Type | Present | Meaning |
 |---|---|---|---|
+| `next_task_id` | string | another turn starts | The turn that runs next in the conversation: a queued message's, or one that waited for this turn. Follow it at `GET /api/v1/tasks/{next_task_id}/events` |
 | `agent_id` | string | always | |
 | `parent_agent_id` | string | nested loops | |
 | `final_response` | string | always | The nested agent's reply; empty when its turn failed (`stop_reason: "error"`) |
@@ -396,6 +398,50 @@ The agent asks the user to keep a workspace running while they are away (`core.c
 | `agent_id` | string | when known | |
 | `parent_agent_id` | string | nested loops | |
 
+### `conversation_offer`
+
+The agent offers the user a new chat on one topic (`core.start_conversation`). Nothing exists yet: show a card with the title, the whole brief and one button, and on the click call `POST /api/v1/conversations/{conversation_id}/start` with `offer_id`, `title`, `brief` and `mode`. With `mode` `discuss` the brief is the new chat's first message and nothing runs. With `do`, let the user read and change the brief, then send it to the returned `conversation_id` through `POST /api/v1/chat` as their message. A reload finds the card on the call's `tool_summaries` row (`conversation_offer`) and the chats already made in `started`.
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `tool_name` | string | always | `core.start_conversation` |
+| `tool_call_id` | string | always | Its call |
+| `offer_id` | string | always | The card's id; one card creates one chat |
+| `conversation_id` | string | always | The conversation the card is in |
+| `title` | string | always | The new chat's title |
+| `brief` | string | always | What the new chat starts from, at most 8,000 characters |
+| `mode` | string | always | `discuss` or `do` |
+| `agent_id` | string | when known | |
+| `parent_agent_id` | string | nested loops | |
+
+### `steered`
+
+A person sent a message to this conversation while the turn ran, and it joined the turn: the agent reads it before its next step. Every client that reads the turn's stream receives it, so a second tab can show the message too. For the request that sent it, this is the first frame, and the turn's own frames follow. A message sent while the turn stores its reply starts the next turn: the request's `steered` then names that turn.
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `task_id` | string | always | The turn the message joined |
+| `conversation_id` | string | always | The conversation it was sent to. A message to a sub-agent arrives on the stream of the turn that started the sub-agent and names the sub-agent's conversation |
+| `message_id` | string | always | The message's id in the conversation |
+| `sender` | string | always | `person` |
+| `text` | string | always | What it says |
+| `attachments` | array | always | The files sent with it |
+| `sent_at` | number | always | When it was sent, in Unix seconds |
+| `not_applied` | array | always | The settings of its request the turn did not take, such as `model_name`: the turn had already chosen its model and limits |
+| `agent_id` | string | when known | |
+| `parent_agent_id` | string | nested loops | |
+
+### `steer_taken`
+
+The agent has read messages sent to the conversation; what it does from here takes them into account. A turn that a waiting message started (the turn before it named it in `next_task_id`) opens with this frame, so a client that follows it shows what the turn answers. A client that has not shown one of the messages shows it here.
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `conversation_id` | string | always | The conversation whose agent read them, as on `steered` |
+| `messages` | array | always | The messages, in the order they were sent: each has `message_id`, `sender`, `text`, `attachments` and `sent_at`, as on `steered`. `sender` is `parent` for what an agent told a sub-agent it started, which has no `steered` frame |
+| `agent_id` | string | when known | |
+| `parent_agent_id` | string | nested loops | |
+
 ### `end`
 
 The turn finished. Terminal.
@@ -411,6 +457,7 @@ The turn finished. Terminal.
 | `history_sent` | object | when known | How much of the conversation the turn's model was sent: `tokens` (the history's estimated tokens, at four characters a token, the agent's instructions included), `size` (the turn's history size in tokens) and `limited_by` (what set it: `setting`, `context_window`, `context_window_unknown`, `price_step`, `max_prompt_tokens` or `max_cost_usd`), `turns_sent` (earlier turns sent), `turns_left_out` (the earliest turns not sent), `prompt_tokens` and `cache_read_tokens` (the turn's model calls: the whole prompt, and the part read from the provider's cache) |
 | `auth_required` | boolean | `stop_reason: "auth_required"` | `true` |
 | `service_id`, `display_name`, `message`, `state`, `action`, `kind`, `entry`, `consumer`, `reason`, `authorization_endpoint`, `entry_endpoint`, `allow_endpoint`, `required_scopes`, `missing_scopes`, `scopes_not_offered` | | `stop_reason: "auth_required"` | The same fields as the `auth_required` frame, with the same values |
+| `next_task_id` | string | another turn starts | The turn that runs next in the conversation: a queued message's, or one that waited for this turn. Follow it at `GET /api/v1/tasks/{next_task_id}/events` |
 | `task_id` | string | always | |
 | `agent_id` | string | when known | |
 | `parent_agent_id` | string | nested loops | |
@@ -443,7 +490,8 @@ With `approval`, a call needs approval under the organization's tool policy, or 
 | `handed_back_tool_calls` | array | always | The calls for the caller to run: `tool_call_id`, `tool_name`, `parameters` |
 | `content` | string | always | Text the agent produced before handing back |
 | `usage` | object | when known | As on `end` |
-| `approval` | object | waiting for approval | `approval_id`, `tool_names`, `expires_at`, `notice` (the sentence to show the person), `deciders` (`approvers`, `person_or_approvers`, `person`, `person_then_approvers`), `you_decide`, `choices`, `commands` (per gated command: `tool_call_id`, `device_id`, `escalate`, `reason`, `asks`, `suggested_patterns`) and `decide` (the approve and reject routes); when sub-agents wait, `approval_ids`, `subagents` (how many) and `you_decide` instead |
+| `approval` | object | waiting for approval | `approval_id`, `tool_names`, `expires_at`, `notice` (the sentence to show the person), `deciders` (`approvers`, `person_or_approvers`, `person`, `person_then_approvers`), `you_decide`, `choices`, `commands` (per gated command: `tool_call_id`, `device_id`, `escalate`, `reason`, `asks`, `suggested_patterns`) and `decide` (the approve and reject routes); when sub-agents or an asked conversation wait, `approval_ids`, `subagents` (how many sub-agents) and `you_decide` instead |
+| `next_task_id` | string | another turn starts | The turn that runs next in the conversation: a queued message's, or one that waited for this turn. Follow it at `GET /api/v1/tasks/{next_task_id}/events` |
 | `task_id` | string | always | |
 | `agent_id` | string | when known | |
 | `parent_agent_id` | string | nested loops | |
@@ -483,6 +531,9 @@ The turn failed. `error` is a message safe to show a user, `code` is stable to b
 | `timeout` | The turn ran past its time limit | yes |
 | `agent_not_found`, `access_denied`, `tenant_disabled`, `invalid_request` | The request cannot succeed as sent | no |
 | `turn_failed`, `internal_error` | The turn failed | no |
+| `turn_running` | A turn runs in the conversation and this request cannot join it; the frame's `task_id` is that turn | yes, once it ends |
+| `queue_full` | The conversation already has ten queued messages | no |
+| `not_queued` | The queued message's turn has started, or it was deleted | no |
 | `tool_failed`, `step_failed` | Only on a tool or workflow-step frame, not on `error`; see [Failures inside a turn](#failures-inside-a-turn) | as `retryable` says |
 
 A failure is never sent as `token` or `end` content: do not render it as the agent's reply. A stop is not an error: it arrives as `end` with `stop_reason: "cancelled"`.

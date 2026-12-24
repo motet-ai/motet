@@ -849,12 +849,6 @@
                     "null"
                   ]
                 },
-                "priority": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ]
-                },
                 "resumable": {
                   "type": "boolean"
                 },
@@ -2576,12 +2570,6 @@
                   "null"
                 ]
               },
-              "priority": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
               "max_retries": {
                 "type": [
                   "integer",
@@ -2814,12 +2802,6 @@
             "type": "object",
             "properties": {
               "timeout_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "priority": {
                 "type": [
                   "integer",
                   "null"
@@ -3159,6 +3141,12 @@
           },
           "include_older": {
             "type": "boolean"
+          },
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "additionalProperties": false,
@@ -4023,12 +4011,6 @@
                   "null"
                 ]
               },
-              "priority": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
               "max_retries": {
                 "type": [
                   "integer",
@@ -4115,12 +4097,6 @@
             "type": "object",
             "properties": {
               "timeout_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "priority": {
                 "type": [
                   "integer",
                   "null"
@@ -4216,12 +4192,6 @@
                   "null"
                 ]
               },
-              "priority": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
               "max_retries": {
                 "type": [
                   "integer",
@@ -4300,12 +4270,6 @@
             "type": "object",
             "properties": {
               "timeout_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "priority": {
                 "type": [
                   "integer",
                   "null"
@@ -4403,12 +4367,6 @@
             "type": "object",
             "properties": {
               "timeout_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "priority": {
                 "type": [
                   "integer",
                   "null"

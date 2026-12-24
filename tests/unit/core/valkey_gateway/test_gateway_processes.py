@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-03
+Last Modified: 2026-12-22
 
 Description:
     With ``MOTET_VALKEY_GATEWAY_PROCESSES`` of 2 or more a parent accepts a
@@ -949,6 +949,67 @@ def test_one_process_owns_every_tenant_and_one_of_several_owns_what_it_was_given
     assert third.drop("wb-009", seq=4) == 0 and third.owns("wb-009")  # placed there again since: kept
     assert third.drop("wb-009", seq=5) == 0 and not third.owns("wb-009")
     assert third._process_fields() == {"process": 3, "processes": 4} and third._tenant_fields() == {"tenants": 0}
+
+
+class _Counted:
+    """A session the gateway counts for a tenant."""
+
+    _tenant_key = ""
+
+    def close_client(self) -> None:
+        raise AssertionError("closed")
+
+
+class _Parent:
+    """What a gateway process tells its parent about idle tenants."""
+
+    def __init__(self) -> None:
+        self.idled: List[str] = []
+
+    def idle(self, tenant_id: str) -> None:
+        self.idled.append(tenant_id)
+
+
+def _one_of_two() -> Tuple[Gateway, _Parent]:
+    gateway = Gateway(GatewayConfig(upstream_url="redis://127.0.0.1:1/0", mode="enforce", processes=2, process_index=1))
+    parent = _Parent()
+    gateway.placement = parent  # type: ignore[assignment]
+    return gateway, parent
+
+
+def test_a_tenant_is_not_idle_while_a_connection_handed_for_it_has_no_session_yet() -> None:
+    async def go() -> None:
+        gateway, parent = _one_of_two()
+        first = _Counted()
+        gateway.own("bench", 1)
+        gateway.track(first, "bench")  # type: ignore[arg-type]
+        ours, theirs = socket.socketpair()
+        theirs.setblocking(False)
+        gateway.own("bench", 2)
+        gateway.adopt(theirs, b"", "bench")
+        gateway._untrack(first, "bench")  # type: ignore[arg-type]
+        assert parent.idled == []  # said idle here, the parent's drop would close the connection just handed
+        await _until(lambda: len(gateway.by_tenant.get("bench", ())) == 1)
+        assert gateway._arriving == {}
+        ours.close()
+        await _until(lambda: parent.idled == ["bench"])  # its last connection ended: idle, once
+    _run(go())
+
+
+def test_a_handed_connection_that_cannot_be_served_leaves_the_tenant_idle(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refused(**_kwargs: Any) -> Any:
+        raise OSError("bad descriptor")
+
+    async def go() -> None:
+        gateway, parent = _one_of_two()
+        monkeypatch.setattr(asyncio, "open_connection", refused)
+        ours, theirs = socket.socketpair()
+        gateway.own("bench", 1)
+        gateway.adopt(theirs, b"", "bench")
+        await _until(lambda: parent.idled == ["bench"])
+        assert gateway._arriving == {}
+        ours.close()
+    _run(go())
 
 
 class RecordedValkey(FakeValkey):

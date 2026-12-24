@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-17
 
 Description:
         Transport (_call / _gather / _map) and public composition
@@ -806,11 +806,11 @@ class MotetCompositionMixin:
             )
             
         Example 3: Instance as template (NEW)
-            # Pre-configure routing, priority, timeout for entire batch
+            # Pre-configure routing and timeout for the entire batch
             template_cmd = ToolExecutionCommand(
                 data=None,  # Will be replaced per-input
                 target_worker_id="worker_123",
-                priority=10
+                timeout_seconds=120
             )
             results = motet._map(
                 template_cmd,

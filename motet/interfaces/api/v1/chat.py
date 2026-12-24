@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     The chat API: ``POST /api/v1/chat`` (JSON, or Server-Sent Events with
@@ -74,9 +74,9 @@ Notes:
 import asyncio
 import json
 from contextlib import aclosing, contextmanager
-from typing import List, Optional, Any, Dict, AsyncGenerator, Iterator, Tuple, Union
+from typing import List, Literal, Optional, Any, Dict, AsyncGenerator, Iterator, Set, Tuple, Union
 from fastapi import APIRouter, HTTPException, Header, Body, Request, Depends, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 import structlog
 
@@ -89,6 +89,10 @@ from ..shared.auth import held_role, principal_for_connection, verified_principa
 from ..shared.errors import PublicHTTPException
 from ..shared.identity import get_principal_context
 from ....core.commands.command_data_classes import TurnOverrides
+from ....core.conversations.inbox import Owner
+from ....core.conversations.registry import get_conversation_sync
+from ....core.orchestration.turn import asks
+from ....core.orchestration.stream_entries import public_error_from_event
 from ....core.orchestration.turn.turn_context import REQUEST_CONTEXT_KEYS, TURN_OVERRIDE_KEYS
 from ....core.conversations.ownership import (
     is_conversation_access_denied,
@@ -115,6 +119,7 @@ router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 from ..shared.models import TurnCitation  # noqa: E402
 from ..shared.client_frames import client_frame as _client_frame, note_shown, sse_line as _sse_line  # noqa: E402
 from ..shared.provider_people import provider_surface, refuse_turn_overrides  # noqa: E402
+from ..shared.turn_delivery import Delivery, deliver, free_unstarted, joined_turn_frames  # noqa: E402
 
 
 async def _ws_send_frame(ws: WebSocket, name: str, body: Dict[str, Any], entry_id: Optional[str] = None) -> None:
@@ -141,6 +146,9 @@ def _chat_agent(raw_id: Optional[str], tenant_id: str) -> Tuple[str, Any, bool]:
         logger.warning("chat_agent_catalog_unavailable", agent_id=raw_id, tenant_id=tenant_id, error=str(e),
                        error_type=type(e).__name__)
         return (raw_id or "").strip(), None, False
+
+
+MAX_MENTIONS = 5
 
 
 class Message(BaseModel):
@@ -172,6 +180,58 @@ class Message(BaseModel):
     )
 
 
+def _conversation_rows(principal: Principal, ids: List[str]) -> List[Optional[Dict[str, Any]]]:
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    return [get_conversation_sync(project_id, tenant_id, principal_id, cid) for cid in ids]
+
+
+async def _conversation_agent(principal: Principal, req: "ChatRequest") -> Optional[str]:
+    """The agent the request's conversation belongs to; None for a new one. A conversation has one agent, so a
+    request that names another is refused."""
+    conversation_id = (req.conversation_id or "").strip()
+    if not conversation_id:
+        return None
+    row = (await asyncio.to_thread(_conversation_rows, principal, [conversation_id]))[0]
+    bound = [str(a) for a in ((row or {}).get("turn_agent_id"), (row or {}).get("agent_id")) if a]
+    if not bound:
+        return None
+    asked = (req.agent_id or "").strip()
+    if not asked:
+        return bound[0]
+    tenant_id = get_principal_context(principal)[1]
+    qualified, config, read = await asyncio.to_thread(_chat_agent, asked, tenant_id)
+    if read and config is not None and qualified not in bound:
+        raise PublicErrorException(public_error(
+            PublicErrorCode.INVALID_REQUEST,
+            message=f"This conversation belongs to the agent '{bound[0]}'. Start a new conversation to use "
+                    f"'{qualified}'.",
+        ))
+    return asked
+
+
+async def _mentioned(principal: Principal, req: "ChatRequest",
+                     msgs: List[CoreMessage]) -> Tuple[List[CoreMessage], List[Dict[str, str]]]:
+    """The messages with the last user message naming what it mentions, and the turn's ``mentions`` stamp."""
+    ids = list(dict.fromkeys(m.conversation_id.strip() for m in req.mentions or []))
+    if not ids:
+        return msgs, []
+    at = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].role == "user"), None)
+    conversation_id = (req.conversation_id or "").strip()
+    if at is None or not conversation_id:
+        raise PublicErrorException(public_error(
+            PublicErrorCode.INVALID_REQUEST, message="mentions needs a user message and a conversation_id."))
+    found = await asyncio.to_thread(_conversation_rows, principal, ids)
+    rows = [row for row in found if row is not None]
+    if len(rows) != len(ids) or conversation_id in ids:
+        raise PublicErrorException(public_error(
+            PublicErrorCode.INVALID_REQUEST,
+            message="mentions names a conversation that is not another of yours in this project."))
+    text = str(msgs[at].content or "")
+    named = [{"conversation_id": str(row["id"]), "title": str(row.get("title") or "")} for row in rows]
+    noted = msgs[at].model_copy(update={"content": asks.with_mention_note(text, rows)})
+    return [*msgs[:at], noted, *msgs[at + 1:]], [{**entry, "text": text} for entry in named]
+
+
 def _to_core_messages(messages: List[Message]) -> List[CoreMessage]:
     """Map inbound API messages to canonical core Message (preserves agent ids)."""
     out: List[CoreMessage] = []
@@ -190,6 +250,16 @@ def _to_core_messages(messages: List[Message]) -> List[CoreMessage]:
             kwargs["parent_agent_id"] = parent
         out.append(CoreMessage(**kwargs))
     return out
+
+
+class Mention(BaseModel):
+    """A conversation the person names in their message, so the agent may ask it at once."""
+
+    conversation_id: str = Field(
+        ..., min_length=1, max_length=200,
+        description="Another of the caller's conversations in this project.",
+        json_schema_extra={"example": "conv-7f3a"},
+    )
 
 
 class ChatRequest(BaseModel):
@@ -226,6 +296,16 @@ class ChatRequest(BaseModel):
         description="Agent to use (e.g. 'default', 'motet_admin'). Resolved via registry; unknown IDs return 404.",
         json_schema_extra={"example": "default"},
     )
+    mentions: Optional[List[Mention]] = Field(
+        default=None,
+        max_length=MAX_MENTIONS,
+        description=(
+            "Conversations the last user message mentions (Chat Explorer's @). For this turn the agent may ask "
+            "their agents with core.ask_agent without a confirmation, and their agents read the message that "
+            "mentioned them. Each must be another of the caller's conversations in this project."
+        ),
+        json_schema_extra={"example": [{"conversation_id": "conv-7f3a"}]},
+    )
     surface_id: Optional[str] = Field(
         default=None,
         description="Surface/channel for conversation scoping; e.g. 'demo_chat', 'ops_dashboard'. Passed to registry on register.",
@@ -256,6 +336,45 @@ class ChatRequest(BaseModel):
         ),
         json_schema_extra={"example": False},
     )
+    if_running: Optional[Literal["interrupt", "refuse", "queue"]] = Field(
+        default=None,
+        description=(
+            "What to do when a turn is already running in the conversation. By default the message joins that "
+            "turn: the agent reads it before its next step, and this request is answered with that turn's reply. "
+            "`interrupt` stops the running turn, then runs the message as a new one. `refuse` answers 409 "
+            "`turn_running` with the running turn's `task_id`. `queue` keeps the message for a turn of its own, "
+            "with this request's settings, after the running one, and answers 202 with its `message_id` and place. "
+            "With no turn running the message starts one."
+        ),
+        json_schema_extra={"example": "queue"},
+    )
+
+
+class JoinedTurn(BaseModel):
+    """The running turn a message joined."""
+
+    task_id: str = Field(..., description="The turn's task id", json_schema_extra={"example": "task-xyz789"})
+    message_id: str = Field(..., description="The message's id in the conversation",
+                            json_schema_extra={"example": "msg_7f3a"})
+    not_applied: List[str] = Field(
+        default_factory=list,
+        description="Settings of this request the turn did not take: it had already chosen its model and limits",
+        json_schema_extra={"example": ["model_name"]},
+    )
+
+
+class QueuedMessage(BaseModel):
+    """The answer to a message that waits for a turn of its own (202)."""
+
+    status: Literal["queued"] = Field(default="queued", description="Always `queued`",
+                                      json_schema_extra={"example": "queued"})
+    conversation_id: str = Field(..., description="The conversation", json_schema_extra={"example": "conv-123"})
+    message_id: str = Field(..., description="The message's id: edit, delete or send it with the conversation's queue "
+                                             "routes", json_schema_extra={"example": "msg_7f3a"})
+    place: int = Field(..., description="Its place in the queue, from 1", json_schema_extra={"example": 1})
+    running_task_id: Optional[str] = Field(
+        default=None, description="The turn that runs now; its `end` names the queued turn in `next_task_id`",
+        json_schema_extra={"example": "task-xyz789"})
 
 
 class ChatResponse(BaseModel):
@@ -275,6 +394,10 @@ class ChatResponse(BaseModel):
             'How the agent turn ended (issue #188). Budget stops use max_iterations or max_model_calls — clients should offer Continue (continue_after_budget or the typed continue message). Suspended is a handback (same budget on resume), not Continue. Cancelled means the turn was stopped; it is not an error.'
         ),
         json_schema_extra={"example": "max_iterations"},
+    )
+    joined_turn: Optional[JoinedTurn] = Field(
+        default=None,
+        description="Set when a turn was already running and the message joined it: the content is that turn's reply",
     )
 
 
@@ -383,6 +506,7 @@ async def _turn_frames(
     principal: Principal,
     *,
     source: str,
+    delivery: Optional[Delivery] = None,
 ) -> AsyncGenerator[Tuple[str, Dict[str, Any], Optional[str]], None]:
     """The client frames of one turn, for SSE and the WebSocket alike: ``(name, body, entry id)``.
 
@@ -394,9 +518,18 @@ async def _turn_frames(
     to its ``end`` (or ``suspended``), its reply lands in the conversation,
     and the client reattaches or reads the history. Stop is an explicit
     ``POST /api/v1/tasks/{task_id}/cancel``.
+
+    A message that joined a running turn (``delivery``) reads that turn's
+    frames instead, after a ``steered`` frame.
     """
     task_id: Optional[str] = None
+    running = False
     try:
+        if delivery is not None and delivery.outcome == "joined":
+            async with aclosing(joined_turn_frames(delivery)) as joined:
+                async for joined_frame in joined:
+                    yield joined_frame
+            return
         with _config_overrides(stack, overrides):
             async for ev in stack.orchestrator.stream_events(stack, msgs, context=context):
                 if ev.get("event") == "task_created" and ev.get("task_id"):
@@ -408,6 +541,7 @@ async def _turn_frames(
                 frame = _client_frame(ev, task_id)
                 if frame is None:
                     continue
+                running = running or bool(ev.get("_entry_id"))
                 yield frame[0], frame[1], ev.get("_entry_id")
                 await note_shown(frame[0], frame[1], get_principal_context(principal)[1])
     except Exception as e:
@@ -415,6 +549,55 @@ async def _turn_frames(
         error_frame = _client_frame(turn_error_event(e, task_id=task_id), task_id)
         if error_frame is not None:
             yield error_frame[0], error_frame[1], None
+    if delivery is not None and not running:
+        await asyncio.to_thread(free_unstarted, delivery)
+
+
+async def _deliver(
+    req: ChatRequest, principal: Principal, msgs: List[CoreMessage], context: Dict[str, Any], stack: Any,
+    trace_id: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Optional[Delivery]]:
+    """Hand the request's message to its conversation; the turn's context, and what became of the message.
+
+    A request without a conversation has nobody else's turn to meet: it runs as it is.
+    """
+    conversation_id = (req.conversation_id or "").strip()
+    if not conversation_id:
+        return context, None
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    delivery = await asyncio.to_thread(
+        deliver, Owner(tenant_id, project_id, principal_id), conversation_id, msgs, context,
+        if_running=req.if_running, asked_agent=bool((req.agent_id or "").strip()), task_id=trace_id or "",
+    )
+    if delivery.outcome != "started":
+        return context, delivery
+    # The turn runs as the task and the command the conversation's marker names.
+    setattr(stack, "_current_trace_id", delivery.task_id)
+    return {**context, "turn_loop_id": delivery.loop_id}, delivery
+
+
+def _queued(delivery: Delivery) -> QueuedMessage:
+    return QueuedMessage(conversation_id=delivery.conversation_id, message_id=delivery.message_id,
+                         place=delivery.place, running_task_id=delivery.task_id or None)
+
+
+async def _joined_reply(delivery: Delivery) -> ChatResponse:
+    """The reply of the turn a message joined, for a request that does not stream."""
+    task_id = delivery.task_id
+    body: Dict[str, Any] = {}
+    async with aclosing(joined_turn_frames(delivery)) as frames:
+        async for name, body, _entry_id in frames:
+            task_id = str(body.get("task_id") or task_id)
+            if name == "error" and body.get("code"):
+                raise PublicErrorException(public_error_from_event(body))
+            if name in ("end", "suspended"):
+                break
+    citations = body.get("citations")
+    return ChatResponse(
+        content=str(body.get("content") or ""), citations=citations if isinstance(citations, list) else [],
+        stop_reason=str(body.get("stop_reason") or "") or None,
+        joined_turn=JoinedTurn(task_id=task_id, message_id=delivery.message_id, not_applied=delivery.not_applied),
+    )
 
 
 async def _prepare_turn(
@@ -457,7 +640,8 @@ async def _prepare_turn(
     # Resolve aliases / empty (None/"default" → core.default) so the turn and the
     # conversation registry always name a concrete agent; unknown is agent_not_found.
     tenant_id = get_principal_context(principal)[1]
-    agent_id, agent_config, agents_read = await asyncio.to_thread(_chat_agent, req.agent_id, tenant_id)
+    named_agent = await _conversation_agent(principal, req) or req.agent_id
+    agent_id, agent_config, agents_read = await asyncio.to_thread(_chat_agent, named_agent, tenant_id)
     if agents_read and agent_config is None:
         raise PublicErrorException(
             public_error(PublicErrorCode.AGENT_NOT_FOUND, message=f"Agent '{agent_id}' was not found.")
@@ -492,6 +676,9 @@ async def _prepare_turn(
         context["prefilled_tool_calls"] = prefilled if isinstance(prefilled, list) else [prefilled]
     context.update(_caller_context(req.context, agent_id))
     context.update(_caller_overrides(req.overrides))
+    msgs, mentions = await _mentioned(principal, req, msgs)
+    if mentions:
+        context["mentions"] = mentions
     return msgs, context
 
 
@@ -499,7 +686,7 @@ _SSE_EVENT_NAMES = (
     "token, thinking, turn, usage, agent_turn_start, agent_turn_complete, "
     "reasoning_step, conversation_analyzed, workflow_step, "
     "tool_execution_started, tool_execution_completed, tool_execution_failed, "
-    "auth_required, mcp_not_installed, seat_budget_full, keep_awake_offer, and one terminal frame: end, suspended or error"
+    "auth_required, mcp_not_installed, seat_budget_full, keep_awake_offer, conversation_offer, steered, steer_taken, and one terminal frame: end, suspended or error"
 )
 
 
@@ -515,7 +702,9 @@ _SSE_EVENT_NAMES = (
         "an `error` frame with a user-safe message, `code`, `retryable` and `retry_after_seconds`. "
         "The developer guide's Chat stream reference (Streaming Responses) lists every field of "
         "every frame. Each inbound message may include `agent_id` to round-trip assistant "
-        "provenance from conversation history."
+        "provenance from conversation history. A message sent to a conversation whose agent is still "
+        "working joins that turn (`steered`, then the turn's frames and its reply); `if_running` asks "
+        "for something else."
     ),
     response_model=ChatResponse,
     response_description="The reply as JSON, or an SSE stream of chat frames when stream is true",
@@ -538,8 +727,13 @@ _SSE_EVENT_NAMES = (
                 }
             },
         },
+        202: {"description": "The message waits for a turn of its own (`if_running: queue`)", "model": QueuedMessage},
         403: {"description": "Conversation owned by another principal, or agent not allowed for the caller's role"},
         404: {"description": "Unknown agent (code agent_not_found)"},
+        409: {"description": (
+            "A turn is running and this request cannot join it: `if_running: refuse`, or it asks for client tools, "
+            "an output contract, a prefilled call, Continue, or another agent or surface (code turn_running, with "
+            "the turn's task_id); or the conversation's queue is full (code queue_full)")},
         500: {"description": "The turn failed (code turn_failed or internal_error)"},
         503: {"description": "Tenant waking, no worker available, or service recovering; retry after Retry-After seconds"},
         504: {"description": "The turn timed out (code timeout)"},
@@ -617,11 +811,22 @@ async def chat(
         stack = MotetStack(cfg)
         attach_principal_to_stack(stack, principal)
         trace_id = getattr(request.state, "trace_id", None) if request else None
+        chat_context, delivery = await _deliver(req, principal, msgs, chat_context, stack,
+                                                trace_id if req.stream else None)
+        if delivery is not None and delivery.outcome == "queued":
+            return JSONResponse(_queued(delivery).model_dump(mode="json"), status_code=202)
+        if delivery is not None and delivery.outcome == "joined" and not req.stream:
+            return await _joined_reply(delivery)
 
         if not req.stream:
             _t0 = _t.perf_counter()
-            with _config_overrides(stack, req.overrides):
-                resp = await stack.chat(msgs, context=chat_context)
+            try:
+                with _config_overrides(stack, req.overrides):
+                    resp = await stack.chat(msgs, context=chat_context)
+            except Exception:
+                if delivery is not None:
+                    await asyncio.to_thread(free_unstarted, delivery)
+                raise
             logger.info(
                 "chat_model_done",
                 total_ms=round((_t.perf_counter() - _t0) * 1000, 2),
@@ -643,12 +848,13 @@ async def chat(
             )
 
         # The task id is the request's trace id.
-        setattr(stack, "_current_trace_id", trace_id)
+        if delivery is None:
+            setattr(stack, "_current_trace_id", trace_id)
 
         async def event_stream() -> AsyncGenerator[bytes, None]:
             """The turn's frames as Server-Sent Events."""
             async with aclosing(
-                _turn_frames(stack, msgs, chat_context, req.overrides, principal, source="sse")
+                _turn_frames(stack, msgs, chat_context, req.overrides, principal, source="sse", delivery=delivery)
             ) as frames:
                 async for name, body, entry_id in frames:
                     yield _sse_line(name, body, entry_id=entry_id)
@@ -702,8 +908,11 @@ async def ws_chat(ws: WebSocket):
     names and bodies as the SSE stream of ``POST /api/v1/chat``. A request
     the REST route would refuse (an unknown agent, another principal's
     conversation, an invalid body) is one ``error`` message and the socket
-    stays open. A socket that closes before a turn's ``end`` or
-    ``suspended`` cancels that turn.
+    stays open. A message sent while a turn runs is handled at once: it
+    joins that turn, whose frames already come on this socket and now carry
+    a ``steered`` frame, or, as ``if_running`` asks, is a ``queued``
+    message or an ``error`` with code ``turn_running``. A turn goes on when
+    the socket closes; stop it with ``POST /api/v1/tasks/{task_id}/cancel``.
 
     Args:
         ws: WebSocket connection
@@ -730,31 +939,67 @@ async def ws_chat(ws: WebSocket):
             redis_url=cfg.redis_url if cfg.rate_limit_backend == "redis" else None,
             limit_per_minute=cfg.rate_limit_per_minute,
         ).check(principal.id)
-        stack = MotetStack(cfg)
-        attach_principal_to_stack(stack, principal)
         requested_role = ws.headers.get("X-Role")
+        sending = asyncio.Lock()
+        #: The turns whose frames a request on this socket reads: a message that joined one of them adds no second copy.
+        read_here: Set[str] = set()
 
-        while True:
+        async def send(name: str, body: Dict[str, Any], entry_id: Optional[str] = None) -> None:
+            async with sending:
+                await _ws_send_frame(ws, name, body, entry_id)
+
+        async def run(req: ChatRequest) -> None:
+            """One request message: its turn's frames, or what became of its message."""
+            mine: Set[str] = set()
             try:
-                req = ChatRequest.model_validate(await ws.receive_json())
-                msgs, context = await _prepare_turn(req, principal, requested_role, cfg)
-            except ValidationError as e:
-                fields = ", ".join(".".join(str(part) for part in err["loc"]) for err in e.errors())
-                await _ws_send_frame(
-                    ws,
-                    "error",
-                    public_error(PublicErrorCode.INVALID_REQUEST, message=f"The request is not valid: {fields}.").sse_body(),
-                )
-                continue
+                turn_cfg = own_config()
+                apply_principal_to_config(turn_cfg, principal)
+                msgs, context = await _prepare_turn(req, principal, requested_role, turn_cfg)
+                stack = MotetStack(turn_cfg)
+                attach_principal_to_stack(stack, principal)
+                context, delivery = await _deliver(req, principal, msgs, context, stack)
+                if delivery is not None and delivery.outcome == "queued":
+                    await send("queued", _queued(delivery).model_dump(mode="json"))
+                    return
+                task_id = ""
+                async with aclosing(_turn_frames(stack, msgs, context, req.overrides, principal, source="ws",
+                                                 delivery=delivery)) as frames:
+                    async for name, body, entry_id in frames:
+                        if name in ("task_created", "steered") and body.get("task_id"):
+                            task_id = str(body["task_id"])
+                            if task_id not in read_here:
+                                read_here.add(task_id)
+                                mine.add(task_id)
+                        if not task_id or task_id in mine:
+                            await send(name, body, entry_id)
             except PublicErrorException as e:
-                await _ws_send_frame(ws, "error", e.error.sse_body())
-                continue
+                await send("error", e.error.sse_body())
+            except WebSocketDisconnect:
+                logger.info("chat_socket_closed_during_turn")
+            except Exception as e:
+                logger.error("chat_socket_turn_failed", error=str(e), error_type=type(e).__name__, exc_info=True)
+                await send("error", public_error_for(e, default=PublicErrorCode.TURN_FAILED).sse_body())
+            finally:
+                read_here.difference_update(mine)
 
-            async with aclosing(
-                _turn_frames(stack, msgs, context, req.overrides, principal, source="ws")
-            ) as frames:
-                async for frame in frames:
-                    await _ws_send_frame(ws, *frame)
+        requests: Set[asyncio.Task[None]] = set()
+        try:
+            while True:
+                try:
+                    req = ChatRequest.model_validate(await ws.receive_json())
+                except ValidationError as e:
+                    fields = ", ".join(".".join(str(part) for part in err["loc"]) for err in e.errors())
+                    await send(
+                        "error",
+                        public_error(PublicErrorCode.INVALID_REQUEST, message=f"The request is not valid: {fields}.").sse_body(),
+                    )
+                    continue
+                task = asyncio.create_task(run(req))
+                requests.add(task)
+                task.add_done_callback(requests.discard)
+        finally:
+            for task in requests:
+                task.cancel()
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected")

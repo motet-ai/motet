@@ -1,15 +1,14 @@
 """
 Tests for Routing Strategies
 
-Tests the least_loaded, fastest_response and specific_worker routing
+Tests the least_loaded and specific_worker routing
 strategies (seat_spread: tests/unit/workers/test_seat_spread_routing.py).
 """
 
 import pytest
 
-from motet.core.workers.routing.strategies.base import RoutingContext, RoutingPriority
+from motet.core.workers.routing.strategies.base import RoutingContext
 from motet.core.workers.routing.strategies.load_based import LeastLoadedStrategy
-from motet.core.workers.routing.strategies.performance import FastestResponseStrategy
 from motet.core.workers.routing.strategies.specific import SpecificWorkerStrategy
 
 
@@ -56,7 +55,6 @@ def basic_context():
     return RoutingContext(
         command_type="TestCommand",
         component="core",
-        priority=RoutingPriority.NORMAL,
         timeout_seconds=60
     )
 
@@ -74,19 +72,6 @@ class TestLoadBasedStrategies:
         # worker-3 has lowest load (0.1)
         assert selected['worker_id'] == 'worker-3'
         assert 'Least loaded' in selected['selection_reason']
-    
-class TestPerformanceStrategies:
-    """Test performance-based routing strategies"""
-    
-    def test_fastest_response_estimates_from_load(self, sample_workers, basic_context):
-        """The lowest current_load gives the lowest estimated response time."""
-        strategy = FastestResponseStrategy()
-
-        selected = strategy.select_worker(sample_workers, basic_context)
-
-        assert selected is not None
-        assert selected['worker_id'] == min(sample_workers, key=lambda w: w['current_load'])['worker_id']
-        assert selected['selection_reason'].startswith('Fastest response (estimated')
     
 class TestSpecificWorkerStrategies:
     """Test specific worker routing strategies"""

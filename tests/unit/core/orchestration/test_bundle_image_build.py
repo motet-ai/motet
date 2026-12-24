@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for the bundle exec image build in
@@ -373,26 +373,49 @@ def _stub_run(backend: _DockerCliBackend, responses: Dict[str, _CompletedStub], 
     return patch.object(backend, "_run", side_effect=fake_run)
 
 
-def test_push_and_pin_picks_the_digest_of_the_pushed_name() -> None:
+_NAME = f"{REGISTRY}/motet-mcp-github"
+_LISTED, _STORED = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+_PARTIAL_PUSH = f"""The push refers to repository [{_NAME}]
+95459497489f: Pushed
+v1: digest: {_STORED} size: 1917
+
+ Info -> Not all multiplatform-content is present and only the available single-platform image was pushed
+         {_LISTED} -> {_STORED}
+"""
+
+
+def test_push_and_pin_records_the_digest_the_registry_stored() -> None:
+    """Of a multi-platform image the engine holds in part, the push stores one platform's image, which the pin names."""
     backend = _DockerCliBackend(build_timeout_s=30, push_timeout_s=30)
-    image_ref = f"{REGISTRY}/motet-bundle-exec-acme.demo:v1"
-    digest = f"{REGISTRY}/motet-bundle-exec-acme.demo@sha256:" + "a" * 64
-    inspect = json.dumps(["other.registry/something@sha256:" + "0" * 64, digest])
     calls: List[List[str]] = []
-    with _stub_run(backend, {"docker push": _CompletedStub(0, "", ""),
-                             "docker inspect": _CompletedStub(0, inspect, "")}, calls):
-        assert backend.push_and_pin(image_ref) == digest
-    assert calls[0] == ["docker", "push", image_ref]
+    with _stub_run(backend, {"docker push": _CompletedStub(0, _PARTIAL_PUSH, ""),
+                             "docker image inspect": _CompletedStub(1, "", "No such image"),
+                             "docker pull": _CompletedStub(0, "", "")}, calls):
+        assert backend.push_and_pin(f"{_NAME}:v1") == f"{_NAME}@{_STORED}"
+    assert calls[0] == ["docker", "push", f"{_NAME}:v1"]
+    assert calls[-1] == ["docker", "pull", f"{_NAME}@{_STORED}"]  # the engine did not know it by that name
 
 
-def test_push_and_pin_without_a_matching_digest_raises() -> None:
-    """No RepoDigest for the pushed name means the push did not land."""
+def test_push_and_pin_pulls_nothing_the_engine_already_has() -> None:
     backend = _DockerCliBackend(build_timeout_s=30, push_timeout_s=30)
-    inspect = json.dumps(["other.registry/somethingelse@sha256:" + "0" * 64])
-    with _stub_run(backend, {"docker push": _CompletedStub(0, "", ""),
-                             "docker inspect": _CompletedStub(0, inspect, "")}, []):
-        with pytest.raises(BundleImageBuildError, match="RepoDigest"):
-            backend.push_and_pin(f"{REGISTRY}/wanted:v1")
+    calls: List[List[str]] = []
+    with _stub_run(backend, {"docker push": _CompletedStub(0, f"v1: digest: {_STORED} size: 856\n", ""),
+                             "docker image inspect": _CompletedStub(0, _STORED, "")}, calls):
+        assert backend.push_and_pin(f"{_NAME}:v1") == f"{_NAME}@{_STORED}"
+    assert not [argv for argv in calls if argv[1] == "pull"]
+
+
+@pytest.mark.parametrize("pushed,pulled,message", [
+    ("95459497489f: Pushed\n", 0, "named no digest"),
+    (_PARTIAL_PUSH, 1, "cannot be pulled back"),
+])
+def test_push_and_pin_never_names_an_image_the_registry_may_not_have(pushed: str, pulled: int, message: str) -> None:
+    backend = _DockerCliBackend(build_timeout_s=30, push_timeout_s=30)
+    with _stub_run(backend, {"docker push": _CompletedStub(0, pushed, ""),
+                             "docker image inspect": _CompletedStub(1, "", "No such image"),
+                             "docker pull": _CompletedStub(pulled, "", "not found")}, []):
+        with pytest.raises(BundleImageBuildError, match=message):
+            backend.push_and_pin(f"{_NAME}:v1")
 
 
 def test_build_dockerfile_runs_the_target_with_buildkit(tmp_path: Path) -> None:

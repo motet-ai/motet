@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     Bundle authors type-hint the second parameter of commands as MotetContext.
@@ -397,7 +397,6 @@ class SchedulesHelper(Protocol):
         interval_seconds: Optional[int] = None,
         timezone: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         schedule_context: Optional[Dict[str, Any]] = None,
     ) -> Any:
@@ -407,7 +406,7 @@ class SchedulesHelper(Protocol):
         recurring schedule's cadence, at most once a minute (an interval of at
         least 60, a cron of five fields; ``timezone``, an IANA name, is the zone a
         cron expression is read in; UTC when None), ``scheduled_at`` or ``delay_seconds`` a
-        delayed one's time; ``name``, ``timeout_seconds``, ``priority``,
+        delayed one's time; ``name``, ``timeout_seconds``,
         ``max_retries`` and ``schedule_context`` are the run's; None keeps the
         default."""
         ...
@@ -461,7 +460,6 @@ class CommandsHelper(Protocol):
         data: Any,
         *,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Any:
@@ -517,6 +515,7 @@ class ConversationsHelper(Protocol):
         until: Optional[Union[datetime, str]] = None,
         include_current: bool = False,
         include_older: bool = False,
+        conversation_id: Optional[str] = None,
     ) -> ConversationSearchResult:
         """Passages from the person's own past conversations in this project.
 
@@ -536,7 +535,9 @@ class ConversationsHelper(Protocol):
         also compares every exchange of the person's shelved conversations
         with the query (a few seconds), which runs on its own when nothing
         else matches; ``older`` in the result says whether it ran, or which
-        limit refused it (one at a time per person).
+        limit refused it (one at a time per person). ``conversation_id``
+        searches that one conversation and returns its best exchanges with
+        the text of both sides, in the order they were said.
         """
         ...
 
@@ -952,13 +953,12 @@ class MotetContext(Protocol):
         max_parallel: Optional[int] = None,
         *,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         """Dispatch commands without waiting (fire-and-forget). Returns command IDs.
 
-        ``timeout_seconds``, ``priority``, ``max_retries`` and ``metadata`` are
+        ``timeout_seconds``, ``max_retries`` and ``metadata`` are
         the child's own; None keeps the runtime's default.
         """
         ...
@@ -972,7 +972,6 @@ class MotetContext(Protocol):
         suspend: bool = False,
         command_template: Optional[Dict[str, Any]] = None,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Any:
@@ -981,7 +980,7 @@ class MotetContext(Protocol):
         ``suspend=True`` (commands declared ``resumable=True`` only) releases
         the worker slot while the child runs; the body re-enters when the
         child completes, with this call returning the recorded result.
-        ``timeout_seconds``, ``priority``, ``max_retries`` and ``metadata`` are
+        ``timeout_seconds``, ``max_retries`` and ``metadata`` are
         the child's own; None keeps the runtime's default.
         """
         ...
@@ -993,7 +992,6 @@ class MotetContext(Protocol):
         raise_on_first_error: bool = True,
         suspend: bool = False,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
@@ -1001,7 +999,7 @@ class MotetContext(Protocol):
 
         ``suspend=True`` (resumable commands only) releases the worker slot
         for the whole barrier and re-enters once every child has completed.
-        ``timeout_seconds``, ``priority``, ``max_retries`` and ``metadata`` are
+        ``timeout_seconds``, ``max_retries`` and ``metadata`` are
         the child's own; None keeps the runtime's default.
         """
         ...
@@ -1015,7 +1013,6 @@ class MotetContext(Protocol):
         batch_size: Optional[int] = None,
         suspend: bool = False,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
@@ -1023,7 +1020,7 @@ class MotetContext(Protocol):
 
         ``suspend=True`` (resumable commands only) releases the worker slot
         while the batch runs; ``batch_size`` is not applied on that path.
-        ``timeout_seconds``, ``priority``, ``max_retries`` and ``metadata`` are
+        ``timeout_seconds``, ``max_retries`` and ``metadata`` are
         the child's own; None keeps the runtime's default.
         """
         ...
@@ -1036,7 +1033,6 @@ class MotetContext(Protocol):
         suspend: bool = False,
         command_template: Optional[Dict[str, Any]] = None,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
@@ -1044,7 +1040,7 @@ class MotetContext(Protocol):
 
         ``suspend=True`` (resumable commands only) releases the worker slot
         for the wait, exactly as it does for ``do``.
-        ``timeout_seconds``, ``priority``, ``max_retries`` and ``metadata`` are
+        ``timeout_seconds``, ``max_retries`` and ``metadata`` are
         the child's own; None keeps the runtime's default.
         """
         ...

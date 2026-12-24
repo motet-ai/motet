@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-16
 
 Description:
     AST / YAML / skills / exec lint helpers for the bundle deployment pipeline.
@@ -119,6 +119,7 @@ import sys
 from pathlib import PurePosixPath
 from contextlib import contextmanager
 from contextvars import ContextVar
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import structlog
@@ -1737,6 +1738,7 @@ def _lint_bundle(bundle_files: Dict[str, bytes]) -> Tuple[bool, List[LintError]]
     all_errors.extend(_lint_manifest_run_as(bundle_files))
     all_errors.extend(_lint_manifest_depends_on(bundle_files))
     all_errors.extend(_lint_manifest_permissions(bundle_files))
+    all_errors.extend(_lint_core_command_names(bundle_files))
     all_errors.extend(_lint_organization_entries(bundle_files))
     all_errors.extend(_lint_entry_scopes(bundle_files))
     all_errors.extend(_lint_event_handlers(bundle_files))
@@ -1848,12 +1850,11 @@ def declared_schedule_problems(manifest: Dict[str, Any], schedule: Dict[str, Any
         problems.append(f"schedule {name}: {refused}")
     if owner == "core":
         from motet.core.commands.command_data_classes import create_command_data
-        from motet.core.commands.command_type_registry import command_type_registry
-        from motet.core.commands.distributed import DistributedCommand
+        from motet.core.commands.open_to import schedule_target_refusal
 
-        DistributedCommand._ensure_commands_registered()
-        if command_type_registry.get(target) is None:
-            problems.append(f"schedule {name}: {target} is not a core command")
+        not_schedulable = schedule_target_refusal(target)
+        if not_schedulable:
+            problems.append(f"schedule {name}: {not_schedulable}")
         else:
             try:
                 create_command_data(target, **dict(schedule.get("data") or {}))
@@ -1922,6 +1923,64 @@ def _lint_manifest_permissions(bundle_files: Dict[str, bytes]) -> List[LintError
     file_name = _manifest_file_name(bundle_files)
     return [LintError(file=file_name, line=0, message=problem, severity="error")
             for problem in permission_problems(manifest)]
+
+
+def _authored_command_names(bundle_files: Dict[str, bytes]) -> Iterator[Tuple[str, str, str]]:
+    """Each command name the bundle's files write for Motet to run: (file, where in it, the name).
+
+    Its workflows' steps, its agents' turn hooks and the exact names its manifest's ``permissions.commands``
+    lists. A file that does not parse is reported by its own rule and gives none.
+    """
+    import yaml
+
+    from motet.core.bundles.bundle_manifest import _parse_manifest
+    from motet.core.orchestration.turn.hook_resolve import collect_turn_hook_names
+    from motet_sdk.permissions import parse_permissions
+
+    try:
+        manifest = _parse_manifest(bundle_files)
+    except ValueError:
+        manifest = {}
+    for name in parse_permissions(manifest)[0].commands:
+        if not set(name) & set("*?["):
+            yield _manifest_file_name(bundle_files), "permissions.commands", name
+    for path, content in sorted(bundle_files.items()):
+        folder, _, file_name = path.rpartition("/")
+        if not file_name.endswith((".yaml", ".yml")) or folder not in ("workflows", "agents", "config"):
+            continue
+        try:
+            raw = yaml.safe_load(content.decode("utf-8", errors="replace"))
+        except (yaml.YAMLError, RecursionError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        if folder == "workflows":
+            steps = raw.get("steps") or {}
+            for key, step in steps.items() if isinstance(steps, dict) else enumerate(steps):
+                if isinstance(step, dict) and step.get("command_type"):
+                    yield path, f"step {step.get('step_id') or key}", str(step["command_type"])
+        elif file_name.rsplit(".", 1)[0] == "agents":
+            for agent in raw.get("agents") or []:
+                hooks = agent.get("turn_hooks") if isinstance(agent, dict) else None
+                if isinstance(hooks, dict):
+                    for name in collect_turn_hook_names(SimpleNamespace(**hooks)):
+                        yield path, f"agent {agent.get('agent_id')} turn_hooks", name
+
+
+def _lint_core_command_names(bundle_files: Dict[str, bytes]) -> List[LintError]:
+    """No file names a command only Motet itself sends (``motet.core.commands.open_to``): it would fail when run."""
+    from motet.core.commands.distributed import DistributedCommand
+    from motet.core.commands.open_to import OpenTo, open_to_refusal
+    from motet.core.workflow.utils import lookup_command_registration
+
+    DistributedCommand._ensure_commands_registered()
+    errors: List[LintError] = []
+    for path, where, name in _authored_command_names(bundle_files):
+        registration = lookup_command_registration(name)
+        refused = open_to_refusal(registration, needs=OpenTo.AUTHORS) if registration is not None else None
+        if refused:
+            errors.append(LintError(file=path, line=0, message=f"{where}: {refused}", severity="error"))
+    return errors
 
 
 def _lint_manifest_secrets(bundle_files: Dict[str, bytes]) -> List[LintError]:
@@ -2033,7 +2092,8 @@ def _collect_lint_errors(
     all_errors.extend(_lint_routing_modules(bundle_files))
     for cross_file_err in (_lint_runtime_files(bundle_files) + _lint_mcp_services(bundle_files)
                            + _lint_mcp_server(bundle_files) + _lint_organization_entries(bundle_files)
-                           + _lint_declared_schedules(bundle_files) + _lint_skill_portability(bundle_files)):
+                           + _lint_declared_schedules(bundle_files) + _lint_core_command_names(bundle_files)
+                           + _lint_skill_portability(bundle_files)):
         if motet is not None:
             motet.stream_event(
                 "lint_error",

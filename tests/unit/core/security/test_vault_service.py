@@ -17,6 +17,7 @@ from motet.core.security.vault_service import (
     CredentialScope,
     CredentialAccessRequest,
     CredentialAccessResponse,
+    row_binding,
 )
 from motet.core.security.vault_client import VaultClient
 from motet.core.security.vault_mcp_integration import VaultMCPIntegration
@@ -30,7 +31,7 @@ class TestVaultEncryption:
         """Test encryption initialization with master key."""
         encryption = VaultEncryption("test-master-key")
         assert encryption.master_key == "test-master-key"
-        assert encryption._fernet is not None
+        assert len(encryption.key_id) == 8 and encryption.key_id != VaultEncryption("another").key_id
     
     def test_encryption_without_master_key(self):
         """Test encryption initialization without master key (generates one when allowed)."""
@@ -57,12 +58,12 @@ class TestVaultEncryption:
         }
         
         # Encrypt
-        encrypted = encryption.encrypt_credential(test_data)
+        encrypted = encryption.encrypt_credential(test_data, "row-a")
         assert encrypted is not None
         assert encrypted != json.dumps(test_data)  # Should be encrypted
         
         # Decrypt
-        decrypted = encryption.decrypt_credential(encrypted)
+        decrypted = encryption.decrypt_credential(encrypted, "row-a")
         assert decrypted == test_data
     
     def test_encrypt_decrypt_different_data(self):
@@ -77,8 +78,8 @@ class TestVaultEncryption:
         ]
         
         for test_data in test_cases:
-            encrypted = encryption.encrypt_credential(test_data)
-            decrypted = encryption.decrypt_credential(encrypted)
+            encrypted = encryption.encrypt_credential(test_data, "row-a")
+            decrypted = encryption.decrypt_credential(encrypted, "row-a")
             assert decrypted == test_data
     
     def test_encryption_tamper_detection(self):
@@ -86,13 +87,14 @@ class TestVaultEncryption:
         encryption = VaultEncryption("test-master-key")
         
         test_data = {"api_key": "test-key"}
-        encrypted = encryption.encrypt_credential(test_data)
+        encrypted = encryption.encrypt_credential(test_data, "row-a")
         
         # Tamper with the encrypted data
-        tampered = encrypted[:-1] + "X"
+        body = encrypted.rsplit(".", 1)[1]
+        tampered = encrypted[: -len(body)] + ("A" if body[0] != "A" else "B") + body[1:]
         
         with pytest.raises(RuntimeError, match="Credential decryption failed"):
-            encryption.decrypt_credential(tampered)
+            encryption.decrypt_credential(tampered, "row-a")
     
     def test_different_keys_produce_different_encryption(self):
         """Test that different master keys produce different encryption."""
@@ -101,20 +103,34 @@ class TestVaultEncryption:
         
         test_data = {"api_key": "test-key"}
         
-        encrypted1 = encryption1.encrypt_credential(test_data)
-        encrypted2 = encryption2.encrypt_credential(test_data)
+        encrypted1 = encryption1.encrypt_credential(test_data, "row-a")
+        encrypted2 = encryption2.encrypt_credential(test_data, "row-a")
         
         assert encrypted1 != encrypted2
         
         # Each should only decrypt with its own key
-        assert encryption1.decrypt_credential(encrypted1) == test_data
-        assert encryption2.decrypt_credential(encrypted2) == test_data
+        assert encryption1.decrypt_credential(encrypted1, "row-a") == test_data
+        assert encryption2.decrypt_credential(encrypted2, "row-a") == test_data
         
         # Cross-decryption should fail
         with pytest.raises(RuntimeError):
-            encryption1.decrypt_credential(encrypted2)
+            encryption1.decrypt_credential(encrypted2, "row-a")
         with pytest.raises(RuntimeError):
-            encryption2.decrypt_credential(encrypted1)
+            encryption2.decrypt_credential(encrypted1, "row-a")
+
+    def test_a_sealed_text_opens_only_with_its_binding(self):
+        """The same key with another binding, another header or a bare old-style text opens nothing."""
+        encryption = VaultEncryption("test-master-key")
+        sealed = encryption.encrypt_credential({"api_key": "k"}, "row-a")
+        assert encryption.decrypt_credential(sealed, "row-a") == {"api_key": "k"}
+        with pytest.raises(RuntimeError, match="another row, owner or scope"):
+            encryption.decrypt_credential(sealed, "row-b")
+        with pytest.raises(RuntimeError, match="sealed under another key"):
+            VaultEncryption("another").decrypt_credential(sealed, "row-a")
+        with pytest.raises(RuntimeError, match="not a sealed credential"):
+            encryption.decrypt_credential("Z0FBQUFB", "row-a")
+        with pytest.raises(ValueError, match="needs a binding"):
+            encryption.encrypt_credential({"api_key": "k"}, "")
 
 
 class TestDistributedVaultService:
@@ -156,7 +172,8 @@ class TestDistributedVaultService:
         assert self._store(vault_service, data=sample_credential_data) is True
 
         row = _memory_vault_record.rows[("test_tenant", "test_credential")]
-        assert vault_service.encryption.decrypt_credential(row.encrypted_data) == sample_credential_data
+        binding = row_binding(row.home, row.credential_id, row.metadata)
+        assert vault_service.encryption.decrypt_credential(row.encrypted_data, binding) == sample_credential_data
         assert row.metadata["principal_id"] == "test_principal"
         assert row.metadata["scope"] == "principal"
         assert "security_level" not in row.metadata  # no row stores a classification, whatever a caller sends

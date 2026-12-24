@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-15
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Unit tests for primary-agent selection, one-turn slice ordering, and
@@ -697,4 +697,27 @@ test("mapHistoryToMessages: link citations are kept once per URL", () => {
     "core.default"
   );
   assert.deepEqual(mapped[1].citations, [link]);
+});
+
+test("mapHistoryToMessages: a reply with only model calls (a turn waiting for approval) keeps its steps", () => {
+  const mapped = mapHistoryToMessages([
+    { role: "user", content: "Create a schedule" },
+    {
+      role: "assistant",
+      content: "",
+      agent_id: "core.default",
+      model_calls: [{ label: "Calling the model", status: "done", step: 1 }],
+    },
+  ]);
+  assert.equal(mapped.length, 2);
+  const streams = mapped[1].meta?.agentStreams as Record<string, { modelCalls: { label: string }[] }>;
+  assert.equal(streams["core.default"].modelCalls[0].label, "Calling the model");
+});
+
+test("mapHistoryToMessages: a reply with nothing at all is left out", () => {
+  const mapped = mapHistoryToMessages([
+    { role: "user", content: "Hi" },
+    { role: "assistant", content: "", agent_id: "core.default", model_calls: [] },
+  ]);
+  assert.equal(mapped.length, 1);
 });

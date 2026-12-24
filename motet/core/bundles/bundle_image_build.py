@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-23
 
 Description:
     Builds the images a published bundle needs, on the deployer worker (the
@@ -167,6 +167,7 @@ from motet_sdk import bundle_build as sdk_build
 
 from motet.core.utils.async_helpers import run_blocking_io
 from motet.core.utils.env import env_flag, env_int
+from motet.core.utils.tool_environment import tool_environment
 
 logger = structlog.get_logger(__name__)
 
@@ -202,6 +203,9 @@ DEFAULT_BUILD_TIMEOUT_SECONDS = 600
 DEFAULT_PUSH_TIMEOUT_SECONDS = 300
 SUBPROCESS_OUTPUT_CAP_BYTES = 16 * 1024
 
+# What ``docker push`` prints for the tag it pushed: ``<tag>: digest: sha256:... size: ...``.
+_PUSHED_DIGEST = re.compile(r"^\S+: digest: (sha256:[0-9a-f]{64})\b", re.MULTILINE)
+
 
 def _enabled() -> bool:
     """Whether the deployer-side build orchestrator is active.
@@ -230,6 +234,11 @@ def _registry() -> Optional[str]:
 
 def _tag_prefix() -> str:
     return os.environ.get(ENV_TAG_PREFIX, "motet-bundle-exec").strip() or "motet-bundle-exec"
+
+
+def image_name_prefixes() -> Tuple[str, ...]:
+    """What the names of the images built or pinned here start with, each followed by ``-``."""
+    return WORKER_IMAGE_PREFIX, MCP_IMAGE_PREFIX, _tag_prefix().lower()
 
 
 def _build_timeout() -> int:
@@ -329,7 +338,7 @@ def fixable_vulnerabilities(fixable: List[Dict[str, Any]]) -> str:
 
 class _DockerCliBackend:
     """Default backend: shells out to ``docker build`` (BuildKit), ``docker
-    push`` and ``docker inspect``. Requires a reachable docker engine (host
+    push`` and ``docker pull``. Requires a reachable docker engine (host
     socket mount or DinD); see ADR-0100 §"Deployer build orchestration" for
     the security posture this implies."""
 
@@ -344,12 +353,13 @@ class _DockerCliBackend:
         timeout_s: int,
         env: Optional[Dict[str, str]] = None,
     ) -> subprocess.CompletedProcess[str]:
+        """Run one docker command; ``env`` adds to ``tool_environment`` (no platform secret reaches it)."""
         # Off the loop: a build runs for minutes, and the platform member that
         # runs it re-claims its stream entries from the loop (a peer reclaims
         # and fails an entry left idle past the reclaim idle).
         try:
             return run_blocking_io(subprocess.run, argv, capture_output=True, text=True, timeout=timeout_s,
-                                   check=False, env=env)
+                                   check=False, env=tool_environment(env))
         except subprocess.TimeoutExpired as e:
             raise BundleImageBuildError(
                 f"Subprocess {argv[0]!r} exceeded {timeout_s}s timeout",
@@ -362,7 +372,15 @@ class _DockerCliBackend:
             ) from e
 
     def push_and_pin(self, image_ref: str) -> str:
-        """Push ``image_ref`` and return the pushed ``name@sha256:...``."""
+        """Push ``image_ref`` and return the pushed ``name@sha256:...``; waits for a clean-up of the registry."""
+        from motet.core.bundles.registry_images import RegistryBusy, guarded_push
+
+        try:
+            return guarded_push(lambda: self._push_and_pin(image_ref), push_seconds=2 * self.push_timeout_s)
+        except RegistryBusy as e:
+            raise BundleImageBuildError(str(e), details={"image_ref": image_ref}) from e
+
+    def _push_and_pin(self, image_ref: str) -> str:
         # --- push ------------------------------------------------------------
         push_cmd = ["docker", "push", image_ref]
         logger.info("deployer_push_start", argv=push_cmd)
@@ -377,50 +395,18 @@ class _DockerCliBackend:
                 },
             )
 
-        # --- resolve digest --------------------------------------------------
-        # ``RepoDigests`` is populated *after* a successful push; pre-push it
-        # is empty even though the local image exists.
-        matched = self.repo_digest(image_ref)
-        if not matched:
+        # The digest the registry stored, from the push's own output. The engine's RepoDigests cannot say: of a
+        # multi-platform image it holds in part, the push stores this platform's image under a digest of its own.
+        stored = _PUSHED_DIGEST.search(proc.stdout or "")
+        if stored is None:
             raise BundleImageBuildError(
-                "docker inspect returned no RepoDigest for the pushed image — "
-                "push may have silently failed despite exit-0",
-                details={"image_ref": image_ref},
+                f"docker push {image_ref!r} named no digest: the push may have failed despite exit code 0",
+                details={"image_ref": image_ref, "stdout_tail": (proc.stdout or "")[-SUBPROCESS_OUTPUT_CAP_BYTES:]},
             )
-        return matched
-
-    def repo_digest(self, image_ref: str) -> str:
-        """The ``name@sha256:...`` the engine records for ``image_ref`` in its own registry, or "".
-
-        A single image can have several repo-digest entries when retagged
-        across registries; the one for the ref's own name is picked.
-        """
-        inspect_cmd = ["docker", "inspect", "--format={{json .RepoDigests}}", image_ref]
-        proc = self._run(inspect_cmd, timeout_s=30)
-        if proc.returncode != 0:
-            raise BundleImageBuildError(
-                f"docker inspect for digest resolution failed (exit {proc.returncode})",
-                details={
-                    "image_ref": image_ref,
-                    "stderr_tail": (proc.stderr or "")[-SUBPROCESS_OUTPUT_CAP_BYTES:],
-                },
-            )
-        # Output looks like: ["registry.example/foo@sha256:abcd...", ...]
-        try:
-            repo_digests = json.loads((proc.stdout or "").strip() or "[]")
-        except Exception as e:
-            raise BundleImageBuildError(
-                f"Could not parse RepoDigests JSON from docker inspect: {e}",
-                details={"image_ref": image_ref, "stdout": proc.stdout},
-            ) from e
-        # Match by the "name" portion of the ref (strip "@digest" or ":tag").
-        name_only = image_ref.split("@", 1)[0]
-        if ":" in name_only.rsplit("/", 1)[-1]:
-            name_only = name_only.rsplit(":", 1)[0]
-        return next(
-            (d for d in (repo_digests or []) if isinstance(d, str) and d.startswith(name_only + "@sha256:")),
-            "",
-        )
+        pin = f"{image_ref.rpartition(':')[0]}@{stored.group(1)}"
+        if not self.ensure_local(pin):
+            raise BundleImageBuildError(f"the pushed image {pin!r} cannot be pulled back", details={"image_ref": image_ref})
+        return pin
 
     def build_dockerfile(
         self,
@@ -442,7 +428,7 @@ class _DockerCliBackend:
         argv = sdk_build.build_argv(context_dir=context_dir, image_ref=image_ref, build_args=build_args,
                                     dockerfile=dockerfile, target=target)
         logger.info("deployer_build_start", argv=argv, image_ref=image_ref)
-        proc = self._run(argv, timeout_s=self.build_timeout_s, env={**os.environ, "DOCKER_BUILDKIT": "1"})
+        proc = self._run(argv, timeout_s=self.build_timeout_s, env={"DOCKER_BUILDKIT": "1"})
         output = ((proc.stdout or "") + (proc.stderr or ""))[-SUBPROCESS_OUTPUT_CAP_BYTES:]
         if proc.returncode != 0:
             reason = sdk_build.build_failure_reason(output)
@@ -481,6 +467,21 @@ class _DockerCliBackend:
         proc = self._run(["docker", "version", "--format", "{{.Server.Arch}} {{.Server.Os}}"], timeout_s=30)
         parts = (proc.stdout or "").split() if proc.returncode == 0 else []
         return (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+
+    def container_on_port(self, port: str) -> str:
+        """The container of this engine published on ``port``, or ""."""
+        proc = self._run(["docker", "ps", "--quiet", "--filter", f"publish={port}"], timeout_s=30)
+        found = (proc.stdout or "").split() if proc.returncode == 0 else []
+        return found[0] if len(found) == 1 else ""
+
+    def exec_in(self, container: str, argv: List[str], *, timeout_s: int) -> str:
+        """The output of a command run in ``container``, stopped there after ``timeout_s``."""
+        proc = self._run(["docker", "exec", container, "timeout", str(timeout_s), *argv], timeout_s=timeout_s + 30)
+        if proc.returncode != 0:
+            raise BundleImageBuildError(f"{' '.join(argv)} failed with exit code {proc.returncode}",
+                                        details={"container": container,
+                                                 "stderr_tail": (proc.stderr or "")[-SUBPROCESS_OUTPUT_CAP_BYTES:]})
+        return proc.stdout or ""
 
     def ensure_local(self, image_ref: str) -> bool:
         """Whether ``image_ref`` is on this engine, pulling it when it is not."""

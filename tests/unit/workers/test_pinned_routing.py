@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-17
 
 Description:
     A command pinned to a worker reaches that worker or fails. The router
@@ -72,7 +72,7 @@ def router(monkeypatch, reads):
     monkeypatch.setattr(router, "_apply_filters", lambda workers, context: (list(workers), SimpleNamespace(get_killer_filter=lambda: None)))
     context = SimpleNamespace(
         target_worker_id=None, require_specific_worker=False, tenant_id="acme", component="core",
-        session_id=None, avoid_worker_ids=None, preferred_worker_ids=None,
+        session_id=None, avoid_worker_ids=None,
     )
     monkeypatch.setattr(wr.RoutingContext, "from_command", staticmethod(lambda command: context))
     return router

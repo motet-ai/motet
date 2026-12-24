@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-17
 
 Description:
     The listing and the changes (suspend, resume, cancel, delete) a caller
@@ -130,12 +130,7 @@ def schedule_summary(schedule: ScheduleMetadata, *, include_metadata: bool = Tru
             "interval_seconds": schedule.interval_seconds,
             "scheduled_at": _iso(schedule.scheduled_at),
             "timeout_seconds": schedule.timeout_seconds,
-            "priority": schedule.priority,
             "max_retries": schedule.max_retries,
-            "target_worker_id": schedule.target_worker_id,
-            "preferred_worker_ids": schedule.preferred_worker_ids,
-            "worker_affinity": schedule.worker_affinity,
-            "avoid_worker_ids": schedule.avoid_worker_ids,
             "consecutive_failures": schedule.consecutive_failures,
             "last_error": schedule.last_error,
         })

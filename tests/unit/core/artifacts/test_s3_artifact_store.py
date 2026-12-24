@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-18
 
 Description:
     Unit tests for the S3-compatible artifact store backend. These tests verify
@@ -130,6 +130,10 @@ class DummyEncryptionService:
         import hashlib
 
         return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
+
+    def derivation_key(self, tenant_id: str) -> tuple:
+        """The key search keys derive from: version 1, the tenant key."""
+        return 1, self.get_tenant_key(tenant_id)
 
 class DummyS3Config:
     artifact_store_backend = "s3"

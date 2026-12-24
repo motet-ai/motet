@@ -13,7 +13,7 @@
 
 ### Components
 - `service.py`: Topology-aware `EmbeddingService` facade.
-- `backends.py`: In-process `SentenceTransformer` backend (loads in float32; the stack model's text backbone is quantised to int8 in place by `quantize_text_backbone` on the engine `text_backbone_engine` picks, its image and audio encoders left as they are; `plan_encode_passes` groups a batch into token-bounded forward passes), shared backend protocol, `KNOWN_MODEL_DIMENSIONS` (static dimensions for the models the image ships: `google/embeddinggemma-2`, the stack's model, at 768; the MiniLM models the memory embedding comparison runs at 384) and `KNOWN_MODEL_CONTEXT_TOKENS` (input caps for shipped models whose tokenizer names none).
+- `backends.py`: In-process `SentenceTransformer` backend (loads in float32; the stack model's text backbone is quantised to int8 in place by `quantize_text_backbone` on the engine `text_backbone_engine` picks, its image and audio encoders left as they are; `text_backbone` names the result, `int8-x86`, `int8-qnnpack` or `float32`, which the server's `/healthz` reports beside its `machine`, since vectors from different engines are close but not equal; `plan_encode_passes` groups a batch into token-bounded forward passes), shared backend protocol, `KNOWN_MODEL_DIMENSIONS` (static dimensions for the models the image ships: `google/embeddinggemma-2`, the stack's model, at 768; the MiniLM models the memory embedding comparison runs at 384) and `KNOWN_MODEL_CONTEXT_TOKENS` (input caps for shipped models whose tokenizer names none).
 - `client.py`: HTTP client for the sibling embedding server (`portal_request` on a command portal).
 
 ### Embedding dimension resolution

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Comprehensive tool command system for the Motet distributed framework.
@@ -30,6 +30,10 @@ Description:
     result under ``result_view``, never inside the tool's payload. A result
     whose store was tried and failed crosses whole when it is within the
     store's size limit.
+
+    An agent's own call (one with a ``tool_call_id``) of an MCP tool that
+    acts with a person's app sign-in carries ``reach_note`` beside the
+    result: where that sign-in reaches (``motet.core.tools.sign_in_reach``).
 
 Dependencies:
     - uuid: Unique identifier generation
@@ -111,7 +115,8 @@ Notes:
       by a note saying it was withheld (``motet.core.oversight``)
     - Client stream frames: ``tool_execution_started`` (with ``label``, the
       tool's ``presentation.activity``, when it has one, and ``workflow_id`` /
-      ``workflow_step_id`` when the call is a workflow step's own), then
+      ``workflow_step_id`` when the call is a workflow step's own, and
+      ``background`` when the agent does not wait for it), then
       ``tool_execution_completed`` (status ``success``, ``auth_required``, or
       ``error`` for an error result such as MCP ``isError``) or
       ``tool_execution_failed`` when the tool raised. A failure frame carries
@@ -157,6 +162,7 @@ logger = structlog.get_logger(__name__)
 from motet.core.commands.public_errors import tool_failure
 from motet.core.security.record_errors import VaultUnavailable
 from motet.core.commands.utils import require_context_identity
+from motet.core.commands.open_to import OpenTo
 from motet.core.tools.result_formatting import (
     RESULT_VIEW_KEY,
     TOOL_OUTCOME_KEY,
@@ -164,6 +170,7 @@ from motet.core.tools.result_formatting import (
     result_view,
     tool_result_payload,
 )
+from motet.core.tools.sign_in_reach import REACH_NOTE_KEY, reach_note
 from motet.core.tools.tool_output import running_tool_call
 from motet.log_safety import content_shape
 
@@ -766,10 +773,11 @@ def enforce_tool_policy(motet: Any, tool_name: str, parameters: Dict[str, Any]) 
     from motet.core.oversight.approvals import DENIED, NEEDS_APPROVAL, NEEDS_PERSON, approval_for_task
     from motet.core.oversight.call_gate import asks_person
     from motet.core.oversight.call_policy import call_policy
-    from motet.core.oversight.tool_policy import Effect, effect_for_call, policy_agent_id, tenant_rules
+    from motet.core.oversight.oversight_agent import oversight_agent_id
+    from motet.core.oversight.tool_policy import Effect, effect_for_call, tenant_rules
 
     tenant_id = getattr(motet, "tenant_id", None)
-    project_id, agent_id = getattr(motet, "project_id", None), policy_agent_id(motet)
+    project_id, agent_id = getattr(motet, "project_id", None), oversight_agent_id(motet)
     rules = tenant_rules(tenant_id)
     effect = effect_for_call(rules, tool_name, tenant_id=tenant_id, project_id=project_id, agent_id=agent_id)
     if effect is Effect.DENY:
@@ -789,6 +797,7 @@ def enforce_tool_policy(motet: Any, tool_name: str, parameters: Dict[str, Any]) 
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Execute a registered tool by name with parameters (built-in, bundle, or MCP), returning the tool observation.",
     timeout_seconds=300,
     # Journal armed so long-wait tools (core.spawn_agents) can suspend=True
@@ -957,6 +966,8 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
                 # The call is a workflow step's: the step's own row already says what ran.
                 event_data["workflow_id"] = step["workflow_id"]
                 event_data["workflow_step_id"] = step["step_id"]
+            if data.background:
+                event_data["background"] = True  # the agent went on; the row ends when the call does
             motet.stream_event(
                 "tool_execution_started",
                 stream_key=stream_key,
@@ -1183,6 +1194,16 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
             response["artifact_id"] = artifact_id
         response["duration_ms"] = execution_duration_ms
         response[TOOL_OUTCOME_KEY] = outcome
+        # Only Motet sets the note. An error result gets it too: a repository the app was not given is "not found".
+        response.pop(REACH_NOTE_KEY, None)
+        # A call that has only started has no answer yet: the note comes with its result.
+        from motet.core.reasoning.react.loop_results import background_start
+
+        if (data.tool_call_id and final_status != ToolInvocationStatus.AUTH_REQUIRED
+                and background_start(response.get("result")) is None):
+            note = reach_note(data.tool_name, data.parameters, motet)
+            if note:
+                response[REACH_NOTE_KEY] = note
         return response
 
     except Exception as e:
@@ -1823,6 +1844,7 @@ def _execute_regular_tool(data: ToolExecutionData, motet: MotetContext, stack: A
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="List tools available on this worker from the tool registry, with names, categories, and descriptions.",
     timeout_seconds=30,
 )
@@ -1921,6 +1943,7 @@ def tool_list(data: ToolListData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Semantically discover relevant tools for a natural-language query using hybrid embedding and keyword search.",
     timeout_seconds=30,
 )

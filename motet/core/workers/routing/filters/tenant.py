@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-21
 
 Description:
     Tenant routing filters for the Motet distributed framework.
@@ -90,7 +90,8 @@ PLATFORM_TARGETING_COMMANDS = frozenset({"core.claim_tenant_worker"})
 # a platform worker runs them for that tenant only
 # (``motet.core.tenancy.caller.require_platform_or_seat_of``): seats, and
 # the schedules the platform worker holds, and shelved conversations (their
-# rows are in Postgres, which seats cannot reach). And a platform admin's read from
+# rows are in Postgres, which seats cannot reach), and a waiting message's
+# turn (its user grant, which seats cannot sign). And a platform admin's read from
 # ``operator``'s seat (``core.admin_read``, ``require_operator_admin``).
 SEAT_REQUEST_COMMANDS = frozenset({
     "core.ensure_tenant_seat",
@@ -111,6 +112,7 @@ SEAT_REQUEST_COMMANDS = frozenset({
     "core.conversation_shelf_page",
     "core.conversation_shelf_search",
     "core.conversation_older_search",
+    "core.conversation_turn_start",
 })
 
 

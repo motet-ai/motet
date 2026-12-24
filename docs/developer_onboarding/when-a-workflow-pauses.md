@@ -68,7 +68,7 @@ An operator's pause freezes the run at the next boundary between steps. Steps al
 Resume it with `POST /api/v1/workflows/runs/{workflow_run_id}/resume`, or from a terminal:
 
 ```bash
-motet workflows runs list                                   # the paused runs
+motet workflows runs list                                   # your paused runs
 motet workflows runs get <workflow_run_id>                  # what one is waiting for
 motet workflows runs resume <workflow_run_id> --kind operator
 ```
@@ -88,7 +88,7 @@ When the child pauses, the parent pauses too. The parent records which child it 
 
 ## Cancelling
 
-`POST /api/v1/workflows/runs/{workflow_run_id}/cancel`, or `motet workflows runs cancel <id>`, abandons a run. A paused run is cancelled at once, and a running one stops at the next boundary between steps. Cancelling a parent cancels its child, and cancelling a child cancels a parent that waits on it.
+`POST /api/v1/workflows/runs/{workflow_run_id}/cancel`, or `motet workflows runs cancel <id>`, abandons a run. A paused run is cancelled at once, and a running one stops at the next boundary between steps. You cancel your own runs; an organization's admin can cancel or pause anyone's, and cannot resume one that is not theirs. Cancelling a parent cancels its child, and cancelling a child cancels a parent that waits on it.
 
 ## The limits
 

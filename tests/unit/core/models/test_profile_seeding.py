@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-04
+Last Modified: 2026-12-21
 
 Description:
     Startup seeding stores each profile in its tenant's own Valkey. A
@@ -83,7 +83,7 @@ def test_a_profile_whose_tenant_has_no_valkey_is_skipped_not_fatal(monkeypatch: 
                           model_profile_seed_overwrite=True)
     report = seeding.seed_model_profiles_if_configured_sync(cfg)
     assert report["seeded"] == 1 and report["unprovisioned"] == ["default/default"] and stored == ["acme/default"]
-    assert report["asleep"] == ["globex/default"]
+    assert report["not_read"] == ["globex/default"]
     stored.clear()
     report = asyncio.run(seeding.seed_model_profiles_if_configured(cfg))
     assert report["seeded"] == 1 and report["unprovisioned"] == ["default/default"] and stored == ["acme/default"]

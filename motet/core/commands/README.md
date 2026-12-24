@@ -142,12 +142,30 @@ without this check a payload like `{"message": "hi"}` for `core.agent_turn` is
 accepted, `messages` stays empty, and the turn runs with no user input — surfacing
 much later as a provider error. Callers that create schedules (`core.schedule_command`
 and `POST /api/v1/schedules`) validate at creation time, because a schedule is
-immutable and may be recurring. A schedule's core target must also be a member command
-(`api_exposure.schedule_target_refusal`, the groups the execute route holds callers
-to): `core.schedule` refuses a platform command or a runtime step as its target, and
-a fire refuses one too. Every other entry point gets warning-mode visibility:
+immutable and may be recurring. A schedule's core target must also be
+open to members (`open_to.schedule_target_refusal`), when the schedule is made and again
+when it fires. Every other entry point gets warning-mode visibility:
 `DistributedCommand._deserialize_command_data` logs `command_data_unknown_fields_dropped`
 whenever a payload carries keys the data class discards.
+
+## Who can use a core command (`open_to.py`)
+
+A core command says who can use it, meaning who can ask for it by name outside Motet's own code.
+It has one of three `open_to` levels, each wider than the one before. A decorator that states none
+gives `OpenTo.INTERNAL`:
+
+```python
+@motet.command(description="...")                           # OpenTo.INTERNAL: only Motet's own code sends it
+@motet.command(open_to=OpenTo.AUTHORS, description="...")   # a workflow step, a turn hook, bundle code
+@motet.command(open_to=OpenTo.MEMBERS, description="...")   # the execute route, a schedule, and everywhere above
+```
+
+`open_to_refusal(registration, needs=...)` answers at each place that turns a written name into
+a command. A platform admin may run any command through the execute route. A bundle's command
+is registered as `OpenTo.MEMBERS` whatever it states. `GET /api/v1/commands` gives each command's
+level (`members`, `authors`, `internal`), which Manage's Commands page and `motet command list` show. Motet's own code imports a command and sends it, so it never asks. A
+new place that takes a name calls the same check; `tests/unit/core/commands/test_open_to.py`
+fails until it is listed there.
 
 ## Command Categories
 
@@ -229,7 +247,6 @@ Hooks run inline in `agent_turn`.
 
 **Features:**
 - Selective memory clearing
-- High priority execution
 - Initialization phase support
 
 #### `prepare_context` (decorator-based)
@@ -387,7 +404,7 @@ from motet.core.commands.command_data_classes import ModelInferenceData
 
 # Create distributed command (decorator-based API)
 command = model_inference(data=ModelInferenceData(messages=[{"role": "user", "content": "Hello"}],
- model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.7},),
+ model_settings={"provider": "openai", "model_name": "gpt-6-luna", "temperature": 0.7},),
  command_id="model_123",
  task_id="task_456",
  conversation_id="conv_789",)

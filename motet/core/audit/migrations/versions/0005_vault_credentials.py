@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-04
+Last Modified: 2026-12-16
 
 Description:
     Creates schema ``vault`` with ``vault.credentials``: one row per vault
     credential, primary key (``home``, ``credential_id``), where ``home`` is
     the first segment of the row's Valkey keys (a tenant id, or ``motet``
     for the platform's rows). A row holds what Valkey holds for it: the
-    Fernet ciphertext (``encrypted_data``) and the metadata hash's string
+    ciphertext (``encrypted_data``) and the metadata hash's string
     fields (``metadata``), plus ``expires_at`` and timestamps. An index on
     (``credential_id``, ``updated_at``) serves the locator.
 

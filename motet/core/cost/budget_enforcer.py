@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-23
 
 Description:
     Budget enforcement for an organization's model spend.
@@ -46,7 +46,7 @@ Usage:
         tenant_id="tenant-123",
         usage=response.usage,
         provider="openai",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
     )
 
 Notes:
@@ -217,7 +217,7 @@ class BudgetEnforcer:
         tenant_id: str,
         estimated_usage: Optional[LLMUsage] = None,
         provider: str = "openai",
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         principal_id: Optional[str] = None,
     ) -> BudgetDecision:
         """

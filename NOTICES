@@ -15,7 +15,7 @@ Regenerate after dependency changes:
 
 ## Summary
 
-- Python packages (merged across requirement sets): 182
+- Python packages (merged across requirement sets): 180
 - Packages with GPL/AGPL/LGPL/SSPL/RSAL license expressions: 2
 
 Requirement sets scanned:
@@ -28,18 +28,17 @@ Requirement sets scanned:
 - docker/locked/vault-init.txt
 - docker/locked/whisper.txt
 - docker/locked/worker.txt
-- docker/images/local-inference/requirements.txt
 - docker/images/openapi-adapter-mcp/requirements.txt
 
 License expression counts (as reported by pip-licenses):
 
 | Count | License expression |
 |------:|--------------------|
-| 36 | MIT |
+| 35 | MIT |
 | 28 | Apache-2.0 |
 | 24 | MIT License |
 | 20 | BSD-3-Clause |
-| 17 | Apache Software License |
+| 16 | Apache Software License |
 | 17 | BSD License |
 | 3 | Apache Software License; MIT License |
 | 3 | BSD-2-Clause |
@@ -154,7 +153,6 @@ are reproduced as reported by installed package metadata (pip-licenses).
 | cyclopts | 5.0.0 | Apache-2.0 | https://github.com/BrianPugh/cyclopts |
 | ddgs | 9.16.0 | MIT | https://github.com/deedy5/ddgs |
 | defusedxml | 0.7.1 | Python Software Foundation License | https://github.com/tiran/defusedxml |
-| diskcache | 5.6.3 | Apache Software License | http://www.grantjenks.com/docs/diskcache/ |
 | distro | 1.9.0 | Apache Software License | https://github.com/python-distro/distro |
 | dnspython | 2.8.0 | ISC License (ISCL) | https://www.dnspython.org |
 | docstring_parser | 0.18.0 | MIT License | https://github.com/rr-/docstring_parser |
@@ -191,7 +189,6 @@ are reproduced as reported by installed package metadata (pip-licenses).
 | jsonschema-path | 0.4.6 | Apache Software License | https://github.com/p1c2u/jsonschema-path |
 | jsonschema-specifications | 2025.9.1 | MIT | https://github.com/python-jsonschema/jsonschema-specifications |
 | lazy-object-proxy | 1.12.0 | BSD-2-Clause | https://python-lazy-object-proxy.readthedocs.io/en/latest/changelog.html |
-| llama_cpp_python | 0.3.35 | MIT | https://github.com/abetlen/llama-cpp-python |
 | llvmlite | 0.49.0 | BSD-2-Clause AND Apache-2.0 WITH LLVM-exception | http://llvmlite.readthedocs.io |
 | lxml | 6.1.3 | BSD-3-Clause | https://lxml.de/ |
 | Mako | 1.4.3 | MIT | https://www.makotemplates.org/ |

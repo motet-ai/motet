@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-18
 
 Description:
     Two people whose own MCP servers list tools the evaluation's catalog
@@ -132,6 +132,10 @@ class EvalKeys:
 
     def get_tenant_key(self, tenant_id: str) -> bytes:
         return hashlib.sha256(f"tools-search-eval:{tenant_id}".encode("utf-8")).digest()
+
+    def derivation_key(self, tenant_id: str) -> Tuple[int, bytes]:
+        """The key the vector transform derives from, at version 1 (the run never rotates it)."""
+        return 1, self.get_tenant_key(tenant_id)
 
 
 def _rank(ranked: Sequence[str], name: str, at: int = TOP_K) -> Optional[int]:

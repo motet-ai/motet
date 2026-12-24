@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for DeepSeek-V4.1-Flash ModelSpec registration, adapter
@@ -171,9 +171,9 @@ def test_deepseek_v4_pro_model_spec() -> None:
     assert spec.supported_adapters == ["responses", "chat_completions"]
     assert spec.supported_builtin_tools == ["deepseek.web_search"]
     assert spec.pricing is not None
-    assert spec.pricing.input_per_1k == Decimal("0.00015")
-    assert spec.pricing.output_per_1k == Decimal("0.0006")
-    assert spec.pricing.cache_read_discount_pct == Decimal("98.0")
+    assert spec.pricing.input_per_1k == Decimal("0.00066")
+    assert spec.pricing.output_per_1k == Decimal("0.00198")
+    assert spec.pricing.cache_read_discount_pct == Decimal("96.67")
 
 
 def test_deepseek_adapter_capabilities() -> None:
@@ -192,7 +192,8 @@ def test_deepseek_adapter_capabilities() -> None:
 
 def test_resolve_reasoning_effort_mapping() -> None:
     assert _resolve_reasoning_effort({}) == "high"
-    assert _resolve_reasoning_effort({"reasoning_effort": "low"}) == "high"
+    assert _resolve_reasoning_effort({"reasoning_effort": "low"}) == "low"
+    assert _resolve_reasoning_effort({"reasoning_effort": "none"}) == "low"
     assert _resolve_reasoning_effort({"reasoning_effort": "medium"}) == "high"
     assert _resolve_reasoning_effort({"reasoning_effort": "high"}) == "high"
     assert _resolve_reasoning_effort({"reasoning_effort": "max"}) == "max"

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     ``LocalRuntime`` plays a seat's runtime for one bundle process, with no
@@ -1537,7 +1537,8 @@ class LocalRuntime:
         if method == "conversations.search":
             found = conversations.search(str(p["query"]), limit=int(p.get("limit") or 5), since=p.get("since"),
                                          until=p.get("until"), include_current=bool(p.get("include_current")),
-                                         include_older=bool(p.get("include_older")))
+                                         include_older=bool(p.get("include_older")),
+                                         conversation_id=p.get("conversation_id"))
             return {"result": found.model_dump(mode="json")}
         if method == "conversations.list":
             return {"conversations": conversations.list(int(p.get("limit") or 100), p.get("agent_id"),

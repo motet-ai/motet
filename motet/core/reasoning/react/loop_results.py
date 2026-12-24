@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Terminal-result and usage-accumulation helpers for the agentic loop (issue
@@ -117,7 +117,7 @@ def empty_usage_accumulator() -> Dict[str, Any]:
 # The part of ``cost_usd`` that ``core.spawn_agents`` children spent. It is shown
 # in the turn's cost and left off the turn's dollar rail: each child has a rail of its own.
 SPAWN_COST_KEY = "spawn_cost_usd"
-_SPAWN_TOOL_NAME = "core.spawn_agents"
+_SPAWN_TOOL_NAMES = ("core.spawn_agents", "core.ask_agent")
 
 
 def _peel_usage_cost(accumulated_usage: Dict[str, Any]) -> tuple[Dict[str, Any], Any]:
@@ -156,10 +156,19 @@ def accumulate_tool_spend(
         if spend is None:
             continue
         accumulated_usage["cost_usd"] = float(accumulated_usage.get("cost_usd") or 0.0) + spend
-        if index < len(tool_names) and tool_names[index] == _SPAWN_TOOL_NAME:
+        if index < len(tool_names) and tool_names[index] in _SPAWN_TOOL_NAMES:
             accumulated_usage[SPAWN_COST_KEY] = float(accumulated_usage.get(SPAWN_COST_KEY) or 0.0) + spend
         added += spend
     return added
+
+
+def add_background_cost(usage: Optional[Dict[str, Any]], cost_usd: float, *, by_subagents: float) -> Dict[str, Any]:
+    """``usage`` with what background work spent; ``by_subagents`` of it is counted as a waiting spawn's is."""
+    total = {**empty_usage_accumulator(), **(usage or {})}
+    for key, spent in (("cost_usd", cost_usd), (SPAWN_COST_KEY, by_subagents)):
+        if spent > 0:
+            total[key] = float(total.get(key) or 0.0) + spent
+    return total
 
 
 def _numeric_cost_usd(raw: Any, *, priced_only: bool) -> Optional[float]:
@@ -253,6 +262,16 @@ def _printed_output(value: Any) -> str:
     return "".join(part if part.endswith("\n") else part + "\n" for part in parts)[-TOOL_SUMMARY_OUTPUT_MAX:]
 
 
+#: The status of a background call's row until its result is read, and of one whose turn ended first.
+NO_RESULT = "no_result"
+
+
+def background_start(result: Any) -> Optional[Dict[str, Any]]:
+    """What ``core.tool_call`` says of a call it started without waiting (``call_id``, ``background``), or None."""
+    meta = result.get("meta") if isinstance(result, dict) else None
+    return meta if isinstance(meta, dict) and meta.get("background") and meta.get("call_id") else None
+
+
 def summarize_tool_results(
     tool_results: Any,
     *,
@@ -272,8 +291,11 @@ def summarize_tool_results(
     ``TOOL_SUMMARY_OUTPUT_MAX``), so a reload shows it under its step.
     ``label_for`` gives a tool's plain-word row label (``label``), the words
     the live ``tool_execution_started`` frame carried, so a reload shows them
-    too; a tool without one is shown by its name.
+    too; a tool without one is shown by its name. A call started in the
+    background is a ``NO_RESULT`` row with its ``call_id``.
     """
+    from motet.core.tools.builtin.start_conversation import find_conversation_offer
+
     out: List[Dict[str, Any]] = []
     if not isinstance(tool_results, list):
         return out
@@ -288,6 +310,12 @@ def summarize_tool_results(
         name = dispatched_tool_name(name, tool_call=calls.get(call_id), result=entry.get("result"))
         status = entry["status"]
         row: Dict[str, Any] = {"tool_name": name, "status": status}
+        started = background_start(entry.get("result"))
+        if started is not None:
+            if started["background"] != "ok":
+                continue  # the same call, running already, has its row
+            # The result replaces the row when the loop reads it; a turn that ends first keeps it.
+            row.update(status=NO_RESULT, call_id=started["call_id"])
         label = label_for(name) if label_for is not None else None
         if label:
             row["label"] = label
@@ -298,7 +326,7 @@ def summarize_tool_results(
             code = entry.get("code")
             if isinstance(code, str) and code:
                 row["code"] = code
-        else:
+        elif started is None:
             preview = _preview_text(entry.get("result"))
             if preview:
                 row["preview"] = preview
@@ -308,6 +336,9 @@ def summarize_tool_results(
             sources = tool_sources(name, entry.get("result"))
             if sources:
                 row["sources"] = sources
+            offer = find_conversation_offer(entry.get("result"))
+            if offer is not None:
+                row["conversation_offer"] = offer  # the card a reload shows
         duration_ms = duration_ms_from_payload(entry)
         if duration_ms is None:
             duration_ms = duration_ms_from_payload(entry.get("result"))

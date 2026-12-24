@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-19
  *
  * Description:
  *     Unit tests for streamChatTurn: a dropped chat stream reattaches to
@@ -13,13 +13,15 @@
  *     frame id replays from the start after a reset, a drop before the task
  *     id is a retryable network error, a gone task or exhausted attempts
  *     report stream_lost, an abort delivers nothing more, and a refused
- *     request is the API's error frame.
+ *     request is the API's error frame. followTaskTurn reads another task's
+ *     stream from its start at once, reattaches after a drop, ends on a
+ *     task's ``task_end`` too, and ends ``lost`` with no frame of its own.
  *     Run: npx tsx --test src/utils/chatStream.test.ts
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ChatOutput } from "../api/chat.ts";
-import { REATTACH_DELAYS_MS, streamChatTurn, taskIdOf } from "./chatStream.ts";
+import { REATTACH_DELAYS_MS, followTaskTurn, streamChatTurn, taskIdOf } from "./chatStream.ts";
 
 type Call = { url: string; method: string; headers: Record<string, string> };
 
@@ -206,4 +208,78 @@ test("an abort during the wait delivers nothing more", async () => {
 test("the default schedule waits about a minute in all", () => {
   const total = REATTACH_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
   assert.ok(total >= 45_000 && total <= 90_000, String(total));
+});
+
+function followHarness(responses: Array<Response | Error>) {
+  const h = harness(responses);
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    h.calls.push({
+      url: String(url),
+      method: String(init?.method || "GET"),
+      headers: { ...((init?.headers as Record<string, string>) || {}) },
+    });
+    const next = responses.shift();
+    if (!next) throw new TypeError("no response scripted");
+    if (next instanceof Error) throw next;
+    return next;
+  }) as typeof fetch;
+  const follow = (taskId = "resume-1") =>
+    followTaskTurn({
+      access: { headers: { Authorization: "Bearer t", "Content-Type": "application/json" }, fetch: fetchImpl },
+      taskId,
+      signal: h.controller.signal,
+      onEvent: (evt) => h.events.push(evt),
+      onReplayFromStart: () => h.resets.push(h.events.length),
+      sleep: async (ms) => {
+        h.sleeps.push(ms);
+      },
+      reattachDelaysMs: [10, 20],
+    });
+  return { ...h, follow };
+}
+
+test("following a task reads its stream from the start at once, to its end", async () => {
+  const h = followHarness([
+    streamResponse(sse([frame("token", { t: "Saved" }, "1-0"), frame("end", { content: "Saved" }, "2-0")])),
+  ]);
+  assert.equal(await h.follow(), "ended");
+  assert.deepEqual(h.events.map((e) => e.event), ["token", "end"]);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].url, "/api/v1/tasks/resume-1/events");
+  assert.equal(h.calls[0].method, "GET");
+  assert.equal(h.calls[0].headers["Last-Event-ID"], undefined);
+  assert.equal(h.calls[0].headers.Authorization, "Bearer t");
+  assert.equal(h.calls[0].headers["Content-Type"], undefined);
+  assert.deepEqual(h.sleeps, []);
+  assert.deepEqual(h.resets, [0]);
+});
+
+test("a followed task's stream that drops reattaches after its last frame id", async () => {
+  const h = followHarness([
+    streamResponse(sse([frame("token", { t: "Sav" }, "1-0")]), { dropAfter: true }),
+    streamResponse(sse([frame("token", { t: "ed" }, "2-0"), frame("suspended", { content: "" }, "3-0")])),
+  ]);
+  assert.equal(await h.follow(), "ended");
+  assert.deepEqual(h.events.map((e) => e.event), ["token", "token", "suspended"]);
+  assert.equal(h.calls[1].headers["Last-Event-ID"], "1-0");
+  assert.deepEqual(h.sleeps, [10]);
+});
+
+test("a followed task that is not a turn ends on its task_end", async () => {
+  const h = followHarness([streamResponse(sse([frame("task_end", { status: "completed" }, "1-0")]))]);
+  assert.equal(await h.follow(), "ended");
+});
+
+test("a followed task that cannot be read ends lost with no frame of its own", async () => {
+  const gone = followHarness([new Response("", { status: 404 })]);
+  assert.equal(await gone.follow(), "lost");
+  assert.equal(gone.calls.length, 1);
+  assert.deepEqual(gone.events, []);
+
+  const down = followHarness([new TypeError("offline"), new TypeError("offline"), new TypeError("offline")]);
+  assert.equal(await down.follow(), "lost");
+  assert.deepEqual(down.sleeps, [10, 20]);
+  assert.deepEqual(down.events, []);
+
+  assert.equal(await followHarness([]).follow(" "), "lost");
 });

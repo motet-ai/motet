@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Tool execution, dedup, prefilled-tool-call, and fast-path helpers for the
@@ -110,7 +110,7 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence
 from uuid import uuid4
 
 import structlog
@@ -128,6 +128,7 @@ from ..reasoning_events import emit_reasoning_event
 from ...commands.public_errors import tool_failed_message, tool_failure
 from ...tools.citations import source_lines, tool_sources
 from ...tools.result_formatting import TOOL_OUTCOME_KEY, view_record
+from ...tools.sign_in_reach import reach_note_of
 from ...orchestration.context.prompt_fit import NO_STORE_KEY, TOOL_ARTIFACT_KEY
 from .agentic_loop_data import AgenticLoopData, PrefilledToolCall
 from .loop_discovery import normalize_catalog_parameters
@@ -145,6 +146,7 @@ from ...tools.presentation import DISPATCH_TOOL_NAME, is_workflow_tool_name, wor
 from .loop_results import (
     accumulate_tool_spend,
     accumulate_usage,
+    background_start,
     emit_usage_event,
     build_loop_result,
     duration_ms_from_payload,
@@ -208,13 +210,14 @@ def _get_tool_presentation(motet: Any, tool_name: str) -> Optional[Dict[str, Any
 
 
 def _get_workflow_presentation(tool_name: str) -> Optional[Dict[str, Any]]:
-    """Fetch presentation metadata for a workflow tool from WorkflowRegistry."""
+    """Presentation metadata of a workflow tool the running command's caller may run (a saved workflow is read
+    from the tenant's catalog)."""
     if not is_workflow_tool_name(tool_name):
         return None
     try:
-        from ...workflow import WorkflowRegistry
+        from ...workflow.user_catalog import find_visible_workflow
 
-        workflow = WorkflowRegistry.get(workflow_id_from_tool_name(tool_name))
+        workflow = find_visible_workflow(workflow_id_from_tool_name(tool_name))
         if workflow and workflow.presentation:
             return workflow.presentation if isinstance(workflow.presentation, dict) else None
     except Exception as exc:
@@ -271,7 +274,7 @@ def _step_images(
     )
 
 
-def _append_step_images(data: AgenticLoopData, step_images: List[StepImages], *, current_iteration: int) -> None:
+def append_step_images(data: AgenticLoopData, step_images: List[StepImages], *, current_iteration: int) -> None:
     """Show the model a step's images in one message after its last tool result; a model without vision is told they were not shown.
 
     After, never between: a user message between a step's tool results
@@ -338,6 +341,8 @@ def _dispatched_workflow_name(tool_call: Dict[str, Any], result: Any) -> Optiona
     """
     if str(tool_call.get("tool_name") or "") != DISPATCH_TOOL_NAME:
         return None
+    if background_start(result) is not None:
+        return None  # it has only started: there is no output to show
 
     target: Optional[str] = None
     if isinstance(result, dict):
@@ -1001,6 +1006,12 @@ def _inherit_spawn_children(data: AgenticLoopData, payload: Any) -> None:
         )
 
 
+def inherit_spawn_meta(data: AgenticLoopData, payload: Any) -> None:
+    """Take in what a spawn's envelope carries beside its text: the pages its sub-agents fetched, and their cards."""
+    _inherit_spawn_snapshot_cache(data, payload)
+    _inherit_spawn_children(data, payload)
+
+
 def _append_cached_observation(
     tool_call: Dict[str, Any],
     data: AgenticLoopData,
@@ -1077,6 +1088,10 @@ def paused_workflow_result(tool_name: str, tool_result_data: Any) -> Optional[Di
     return None
 
 
+#: The tools whose result is sub-agents' work: it may wait for approvals, and carries their cards.
+SUBAGENT_TOOLS = ("core.spawn_agents", "core.ask_agent")
+
+
 def spawn_waiting(tool_result_data: Any) -> Optional[Dict[str, Any]]:
     """The wait a ``core.spawn_agents`` result reports when sub-agents wait for approval (``wait_id``, ``waiting``)."""
     node = tool_result_data
@@ -1088,6 +1103,115 @@ def spawn_waiting(tool_result_data: Any) -> Optional[Dict[str, Any]]:
             return dict(found)
         node = node.get("result")
     return None
+
+
+def show_result_notices(motet: Any, tool_call: Dict[str, Any], payload: Any) -> None:
+    """What a call's result has to tell the person directly; the model reads the same in the result's own text.
+
+    A call refused at the seat budget (an admin sets it), wherever its result carries it: a failed call's error,
+    or a target's error that ``core.tool_call`` returns as its result. An MCP server the organization has not
+    installed, with the gallery's link. An offer to keep a workspace running, or of a new chat, whose card the
+    person clicks.
+    """
+    from motet.core.distributed.seats.seat_budget import budget_notice
+    from motet.core.mcp.gallery import find_not_installed
+    from motet.core.tools.builtin.keep_running_offer import find_offer
+    from motet.core.tools.builtin.start_conversation import find_conversation_offer
+
+    budget_full = budget_notice(json.dumps(payload, default=str))
+    if budget_full:
+        motet.stream_event("seat_budget_full", tool_name=tool_call.get("tool_name"), message=budget_full)
+    if isinstance(payload, dict) and payload.get("_error"):
+        return
+    missing = find_not_installed(payload)
+    if missing is not None:
+        motet.stream_event("mcp_not_installed", service_id=missing.get("service_id"),
+                           display_name=missing.get("display_name"), message=missing.get("message"),
+                           gallery_url=missing.get("gallery_url"))
+    keep_offer = find_offer(payload)
+    if keep_offer is not None:
+        motet.stream_event("keep_awake_offer", tool_name=tool_call.get("tool_name"),
+                           tool_call_id=tool_call.get("tool_call_id"), **keep_offer)
+    chat_offer = find_conversation_offer(payload)
+    if chat_offer is not None:
+        motet.stream_event("conversation_offer", tool_name=tool_call.get("tool_name"),
+                           tool_call_id=tool_call.get("tool_call_id"), **chat_offer)
+
+
+class ObservedResult(NamedTuple):
+    """A call's result as the loop uses it: its entry, the text the model reads, the images it shows."""
+
+    entry: Dict[str, Any]
+    text: str
+    target_name: str
+    artifact_id: Optional[str] = None
+    images: Optional[StepImages] = None
+
+
+def observe_failure(tool_call: Dict[str, Any], payload: Dict[str, Any]) -> ObservedResult:
+    """A call that raised (a composed command's ``_error`` payload); its details carry the outcome it recorded."""
+    text = f"Error: {payload.get('message', 'Unknown error')}"
+    details = payload.get("details")
+    outcome = details.get(TOOL_OUTCOME_KEY) if isinstance(details, dict) else None
+    entry = _with_duration(_failed_entry(tool_call, text, payload.get("message"), outcome=outcome), payload)
+    return ObservedResult(entry=entry, text=text, target_name=str(tool_call["tool_name"]))
+
+
+def observe_result(motet: Any, tool_call: Dict[str, Any], payload: Any) -> ObservedResult:
+    """Read a finished call's result: its recorded outcome, its text cut for the model with the links it will be
+    cited for, and its images."""
+    tool_name = tool_call["tool_name"]
+    is_workflow = is_workflow_tool_name(tool_name) or (isinstance(payload, dict) and "step_results" in payload)
+    if is_workflow:
+        result_content = format_workflow_steps(payload)
+        raw_result = payload
+    elif isinstance(payload, str):
+        raw_result = result_content = payload
+    else:
+        raw_result = payload.get("result", {}) if isinstance(payload, dict) else payload
+        result_content = extract_text_from_mcp_result(raw_result)
+        if isinstance(payload, dict) and "result" not in payload:
+            # The tool never ran (its server is off, not installed, or does not offer it): the answer says why.
+            why = payload.get("error") or payload.get("message")
+            result_content = f"Error: {why}" if why else ""
+    entry = _with_duration(
+        _entry_with_outcome({
+            "tool_call_id": tool_call["tool_call_id"],
+            "tool_name": tool_name,
+            "result": raw_result,
+        }, _completed_outcome(payload, is_workflow=is_workflow)),
+        payload,
+    )
+    artifact_id = None
+    if isinstance(payload, dict):
+        raw_aid = payload.get("artifact_id")
+        if isinstance(raw_aid, str) and raw_aid.strip():
+            artifact_id = raw_aid.strip()
+    target_name = dispatched_tool_name(tool_name, tool_call=tool_call, result=payload)
+    sources_block = ""
+    if not is_workflow:
+        # Each link the summary row will cite is in what the model reads.
+        sources_block = source_lines(tool_sources(target_name, raw_result), result_content)
+        # Above the result, so a cut never drops it: what the person's sign-in does not reach.
+        note = reach_note_of(payload)
+        if note:
+            sources_block = f"{note}\n\n{sources_block}"
+        result_content = sources_block + result_content
+    # The command's own record of a result it carried as a view; never a key inside the result.
+    view = None if is_workflow else view_record(payload)
+    clip_presentation = _get_presentation_for_tool(motet, target_name)
+    text = clip_observation(
+        result_content,
+        limit=observation_limit_from_presentation(clip_presentation),
+        artifact_id=artifact_id,
+        observation_clip=observation_clip_from_presentation(clip_presentation),
+        total_chars=view["total_chars"] if view else None,
+        head_chars=view["head_chars"] if view else None,
+        tail_chars=view["tail_chars"] if view else None,
+        prefix_chars=len(sources_block),
+    )
+    images = _step_images(motet, tool_call, tool_name, raw_result, target_name=target_name)
+    return ObservedResult(entry=entry, text=text, target_name=target_name, artifact_id=artifact_id, images=images)
 
 
 def execute_tools_and_append_results(
@@ -1265,6 +1389,20 @@ def execute_tools_and_append_results(
         if data.tool_filter_metadata:
             inherited_metadata["tool_filter_metadata"] = data.tool_filter_metadata
 
+        from motet.core.orchestration.turn import asks
+        # Who the person mentioned, the messages that joined this turn included: who core.ask_agent asks at once.
+        mentions = asks.mentions_of(motet, data.mentions)
+        if mentions:
+            inherited_metadata[asks.MENTIONS_KEY] = asks.mention_list(mentions)
+
+        # The loop these calls belong to: for the tools that start and reach its background work.
+        from motet.core.orchestration.turn.background_work import LOOP_METADATA_KEY
+        from motet.core.orchestration.turn.turn_inbox import turn_inbox
+
+        loop_ref = turn_inbox(motet).loop_ref()
+        if loop_ref is not None:
+            inherited_metadata[LOOP_METADATA_KEY] = loop_ref
+
         from motet.core.commands.suspend_policy import suspend_turn_waits
 
         suspending = suspend_turn_waits(motet)
@@ -1302,48 +1440,18 @@ def execute_tools_and_append_results(
             emit_usage_event(motet, accumulated_usage, stream_key=data.stream_key)
 
         spawn_wait: Optional[Dict[str, Any]] = None
-        # The step's images, shown in one message after its last tool result (_append_step_images).
+        # The step's images, shown in one message after its last tool result (append_step_images).
         step_images: List[StepImages] = []
         for idx, tool_result_data in enumerate(results):
             tool_call = executed_tool_calls[idx] if idx < len(executed_tool_calls) else unique_tool_calls[idx]
             # motet.join() marks a command that raised with "_error"; a
             # tool_execution failure carries its outcome in the error details.
-            from motet.core.distributed.seats.seat_budget import budget_notice
-
-            # A call refused at the seat budget, wherever its result carries it (a failed call's
-            # error, or a target's error that core.tool_call returns as its result): the model
-            # reads the error; the person sees why, and that an admin sets the budget.
-            budget_full = budget_notice(json.dumps(tool_result_data, default=str))
-            if budget_full:
-                motet.stream_event("seat_budget_full", tool_name=tool_call.get("tool_name"), message=budget_full)
+            show_result_notices(motet, tool_call, tool_result_data)
             if isinstance(tool_result_data, dict) and tool_result_data.get("_error"):
-                error_msg = f"Error: {tool_result_data.get('message', 'Unknown error')}"
-                details = tool_result_data.get("details")
-                reported = details.get(TOOL_OUTCOME_KEY) if isinstance(details, dict) else None
-                _record_failed_call(
-                    _with_duration(
-                        _failed_entry(tool_call, error_msg, tool_result_data.get("message"), outcome=reported),
-                        tool_result_data,
-                    ),
-                    error_msg, tool_call, data, motet, current_iteration, tool_results,
-                )
+                failed = observe_failure(tool_call, tool_result_data)
+                _record_failed_call(failed.entry, failed.text, tool_call, data, motet, current_iteration, tool_results)
             else:
                 tool_name = tool_call["tool_name"]
-                from motet.core.mcp.gallery import find_not_installed
-
-                missing = find_not_installed(tool_result_data)
-                if missing is not None:
-                    # The model reads the result's message; the person sees a notice with the gallery link.
-                    motet.stream_event("mcp_not_installed", service_id=missing.get("service_id"),
-                                       display_name=missing.get("display_name"), message=missing.get("message"),
-                                       gallery_url=missing.get("gallery_url"))
-                from motet.core.tools.builtin.keep_running_offer import find_offer
-
-                keep_offer = find_offer(tool_result_data)
-                if keep_offer is not None:
-                    # The model reads the result's text; the person sees the card, whose click keeps it running.
-                    motet.stream_event("keep_awake_offer", tool_name=tool_name,
-                                       tool_call_id=tool_call.get("tool_call_id"), **keep_offer)
                 from motet.core.commands.builtin.auth_handler import check_auth_required, handle_auth_required
                 if check_auth_required(tool_result_data):
                     auth_result = handle_auth_required(
@@ -1366,7 +1474,7 @@ def execute_tools_and_append_results(
                         name=tool_name,
                         content=auth_result.to_user_message(),
                     ))
-                    _append_step_images(data, step_images, current_iteration=current_iteration)
+                    append_step_images(data, step_images, current_iteration=current_iteration)
                     return ExecuteToolsResult(
                         tool_results=tool_results,
                         auth_response=auth_result.to_reasoning_response(iterations_used=iterations_used),
@@ -1385,7 +1493,7 @@ def execute_tools_and_append_results(
                         suspend_reason=tool_result_data.get("suspend_reason"),
                         pending_count=len(tool_result_data.get("pending_tool_calls") or []),
                     )
-                    _append_step_images(data, step_images, current_iteration=current_iteration)
+                    append_step_images(data, step_images, current_iteration=current_iteration)
                     return ExecuteToolsResult(
                         tool_results=tool_results,
                         auth_response=None,
@@ -1407,71 +1515,24 @@ def execute_tools_and_append_results(
 
                 # Sub-agents waiting for approval: the parent turn waits for them, so this
                 # call gets no result now; the resume rebuilds the fan-in when they finish.
-                waiting = spawn_waiting(tool_result_data) if tool_name == "core.spawn_agents" else None
+                # The tool that ran, which core.tool_call may have named.
+                called = dispatched_tool_name(tool_name, tool_call=tool_call, result=tool_result_data)
+                waiting = spawn_waiting(tool_result_data) if called in SUBAGENT_TOOLS else None
                 if waiting is not None:
                     spawn_wait = {"spawn_approval_wait": True, "spawn_tool_call_id": tool_call.get("tool_call_id"),
                                   "spawn_tool_name": tool_name, **waiting}
                     continue
 
-                is_workflow = is_workflow_tool_name(tool_name) or (
-                    isinstance(tool_result_data, dict) and "step_results" in tool_result_data
-                )
-                if is_workflow:
-                    result_content = format_workflow_steps(tool_result_data)
-                    workflow_result = raw_result = tool_result_data
-                else:
-                    if isinstance(tool_result_data, str):
-                        raw_result = tool_result_data
-                        result_content = tool_result_data
-                    else:
-                        raw_result = tool_result_data.get("result", {}) if isinstance(tool_result_data, dict) else tool_result_data
-                        result_content = extract_text_from_mcp_result(raw_result)
-                    workflow_result = raw_result
-                tool_results.append(_with_duration(
-                    _entry_with_outcome({
-                        "tool_call_id": tool_call["tool_call_id"],
-                        "tool_name": tool_name,
-                        "result": workflow_result,
-                    }, _completed_outcome(tool_result_data, is_workflow=is_workflow)),
-                    tool_result_data,
-                ))
-                artifact_id = None
-                if isinstance(tool_result_data, dict):
-                    raw_aid = tool_result_data.get("artifact_id")
-                    if isinstance(raw_aid, str) and raw_aid.strip():
-                        artifact_id = raw_aid.strip()
-                target_name = dispatched_tool_name(
-                    tool_name,
-                    tool_call=tool_call,
-                    result=tool_result_data,
-                )
-                sources_block = ""
-                if not is_workflow:
-                    # Each link the summary row will cite is in what the model reads.
-                    sources_block = source_lines(tool_sources(target_name, raw_result), result_content)
-                    result_content = sources_block + result_content
-                # The command's own record of a result it carried as a view; never a key inside the result.
-                view = None if is_workflow else view_record(tool_result_data)
-                clip_presentation = _get_presentation_for_tool(motet, target_name)
+                seen = observe_result(motet, tool_call, tool_result_data)
+                tool_results.append(seen.entry)
                 data.conversation_history.append(Message(
                     role="tool",
                     tool_call_id=tool_call["tool_call_id"],
                     name=tool_name,
-                    content=clip_observation(
-                        result_content,
-                        limit=observation_limit_from_presentation(clip_presentation),
-                        artifact_id=artifact_id,
-                        observation_clip=observation_clip_from_presentation(
-                            clip_presentation
-                        ),
-                        total_chars=view["total_chars"] if view else None,
-                        head_chars=view["head_chars"] if view else None,
-                        tail_chars=view["tail_chars"] if view else None,
-                        prefix_chars=len(sources_block),
-                    ),
+                    content=seen.text,
                     # A cleared output's stub points the model at the stored copy (prompt_fit); an
                     # output that may never be stored is cleared only on a too-long retry.
-                    metadata=_tool_message_metadata(artifact_id, target_name),
+                    metadata=_tool_message_metadata(seen.artifact_id, seen.target_name),
                 ))
                 signature = str(tool_call.get("signature") or "")
                 if signature:
@@ -1481,14 +1542,12 @@ def execute_tools_and_append_results(
                         tool_name=tool_name,
                         payload=tool_result_data,
                     )
-                if tool_name == "core.spawn_agents":
-                    _inherit_spawn_snapshot_cache(data, tool_result_data)
-                    _inherit_spawn_children(data, tool_result_data)
-                images = _step_images(motet, tool_call, tool_name, raw_result, target_name=target_name)
-                if images is not None:
-                    step_images.append(images)
+                if called in SUBAGENT_TOOLS:
+                    inherit_spawn_meta(data, tool_result_data)
+                if seen.images is not None:
+                    step_images.append(seen.images)
 
-        _append_step_images(data, step_images, current_iteration=current_iteration)
+        append_step_images(data, step_images, current_iteration=current_iteration)
         logger.info("agentic_loop_tools_executed",
                    success_count=sum(1 for r in tool_results if r["status"] == "success"),
                    error_count=sum(1 for r in tool_results if r["status"] == "error"))

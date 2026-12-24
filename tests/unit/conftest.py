@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-18
 
 Description:
     Package-wide autouse helpers for ``tests/unit/``. Each unit test gets a
@@ -51,8 +51,8 @@ from motet.core.memory.floors import Floors
 def memory_records() -> Iterator[Dict[str, Any]]:
     """A fresh in-memory record for every record family in each unit test (no Postgres).
 
-    The API's cached project statuses and identity providers are dropped
-    too: they were read from another test's catalog.
+    The API's cached project statuses, identity providers and principal
+    cut-offs are dropped too: they were read from another test's catalog.
     """
     from tests.fixtures.record_families import memory_records as _installed
 
@@ -62,6 +62,9 @@ def memory_records() -> Iterator[Dict[str, Any]]:
     providers = sys.modules.get("motet.core.security.identity_providers")
     if providers is not None:
         providers.forget_providers()
+    cutoffs = sys.modules.get("motet.core.security.principal_cutoffs")
+    if cutoffs is not None:
+        cutoffs.forget_cutoffs()
     with _installed() as records:
         yield records
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for ``http_get_browser``: the extract bound keeps a real page
@@ -79,9 +79,6 @@ class _Element:
     def __init__(self, text: str = "", attributes: Optional[dict] = None) -> None:
         self._text, self._attributes = text, attributes or {}
 
-    async def inner_text(self) -> str:
-        return self._text
-
     async def get_attribute(self, name: str) -> Optional[str]:
         return self._attributes.get(name)
 
@@ -91,6 +88,9 @@ class _Page:
 
     def __init__(self, elements: dict) -> None:
         self._elements = elements
+
+    async def evaluate(self, _script: str) -> str:
+        return self._elements["body"]._text
 
     async def query_selector(self, selector: str) -> Optional[_Element]:
         return self._elements.get(selector)
@@ -107,7 +107,7 @@ def test_a_page_without_a_description_tag_is_not_waited_on() -> None:
 
 
 def test_a_page_description_tag_is_returned() -> None:
-    page = _Page({"main": _Element("The page"),
+    page = _Page({"body": _Element("The page"),
                   'meta[name="description"]': _Element(attributes={"content": "What the page is about"})})
     result = asyncio.run(_extract_browser_content_async(page, "auto", False, False))
     assert result["description"] == "What the page is about"

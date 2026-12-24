@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     The fleet is one backend over one Firecracker backend per host row: an
@@ -45,6 +45,7 @@ from tests.fixtures.memory_redis import MemoryRedis
 
 from motet.core.distributed.seats import backends_fleet as fleet_mod
 from motet.core.distributed.seats.registry import (
+    DOCKER_HOST_URL,
     HOST_STATE_DRAINING,
     MemorySeatStore,
     SeatHost,
@@ -68,7 +69,7 @@ class _Recorder:
 
     _STARTS = {"worker": "start_tenant_seat", "bundle": "start_bundle_seat", "media": "start_media_seat",
                "device_broker": "start_device_broker_seat",
-               "mcp_server": "start_mcp_server_seat", "workspace": "start_workspace_seat"}
+               "mcp_server": "start_mcp_server_seat", "workspace": "start_workspace_seat", "valkey": "start_valkey_seat"}
     _SHELVES = {"core_": "hibernate_worker", "mcp_": "hibernate_mcp_server_seat",
                 "workspace_": "hibernate_workspace_seat", "bundle_": "hibernate_bundle_seat", "media_": "hibernate_media_seat",
                 "broker_": "hibernate_device_broker_seat"}
@@ -88,6 +89,9 @@ class _Recorder:
         self.full = False
         self.unreachable = False
         self.push_fails = False
+        self.slow_pushes: set = set()  # versions or volumes whose push is still queued when the wait ends
+        self.refuses_handoff = False  # its gateway takes no tenant Valkey hand-off
+        self.valkey_handoffs: List[str] = []  # the tenants its gateway knows
         self.silent = False
         self.slow = False
         self.running: List[str] = [f"{host.host_id}-seat"]
@@ -120,8 +124,8 @@ class _Recorder:
     def restart_seat(self, seat_id: str) -> Dict[str, Any]:
         return self._call("restart_worker", (seat_id,), {})
 
-    def discard_seat(self, seat_id: str, volume_id: str = "") -> Dict[str, Any]:
-        return self._call("discard_seat", (seat_id, volume_id), {})
+    def discard_seat(self, seat_id: str, volume_id: str = "", *, keep_volume_history: bool = False) -> Dict[str, Any]:
+        return self._call("discard_seat", (seat_id, volume_id), {"keep_volume_history": keep_volume_history})
 
     def _call(self, name: str, args: tuple, kwargs: Dict[str, Any]) -> Any:
         self.calls.append((name, args, kwargs))
@@ -149,13 +153,21 @@ class _Recorder:
             if name == "shelf_status":
                 return {"admission": self.admission}
             if name == "push_snapshot":
-                if self.push_fails:
+                if self.push_fails or {args[0] if args else "", kwargs.get("volume_id", "")} & self.slow_pushes:
                     return {"success": True, "pushed": False, "volume_pushed": False, "note": "still_pushing"}
                 return {"success": True, "pushed": bool(args[0]) if args else False, "volume_pushed": bool(kwargs.get("volume_id"))}
+            if name == "drop_left_volumes":
+                return {"success": True, "removed": sorted(args[0]), "set_aside": [], "kept": [], "versions_deleted": []}
+            if name == "hand_off_tenant_valkey":
+                if self.refuses_handoff:
+                    return {"success": False, "note": "running", "error": "it runs here"}
+                address = {"fc-host-1": "10.99.0.1", "fc-host-2": "10.99.0.2"}.get(self.host.host_id, "10.99.0.9")
+                return {"success": True, "gateway": {"host": address, "port": 6390, "db": 0}}
             if name == "observe_seat_hosts":
                 if self.silent:
                     return {self.host.host_id: False}
-                fleet_mod.get_seat_registry().record_observation(self.host.host_id, {"running_seat_ids": list(self.running)})
+                fleet_mod.get_seat_registry().record_observation(
+                    self.host.host_id, {"running_seat_ids": list(self.running), "valkey_handoffs": list(self.valkey_handoffs)})
                 return {self.host.host_id: True}
             if name == "reconcile_seat_registry" and self.silent:
                 return None
@@ -535,8 +547,14 @@ def test_move_tenant_has_each_host_push_then_rehomes_the_records(monkeypatch: py
     registry.record_start("mcp_1", role="mcp_server", tenant_id="acme", host_id="fc-host-1", owner="media_acme")
     with pytest.raises(fleet_mod.NoSeatHostError):
         fleet.move_tenant("acme", "fc-host-9")
+    # A seat still running keeps the whole tenant put (G555): nothing is pushed or re-homed.
+    refused = fleet.move_tenant("acme", "fc-host-2", wait_seconds=5.0)
+    assert refused["note"] == "not_moved" and refused["moved"] == [] and refused["running"] == ["mcp_1"]
+    assert list(refused["errors"]) == ["mcp_1"] and "a move takes a released tenant" in refused["errors"]["mcp_1"]
+    assert not [c for c in hosts["fc-host-1"].calls if c[0] == "push_snapshot"] and registry.get("core_w1").host_id == "fc-host-1"
+    registry.record_discard("mcp_1")  # an MCP server seat's release discards it
     report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=5.0)
-    assert report["target"] == "fc-host-2" and report["running"] == ["mcp_1"] and report["stayed"] == ["core_w2"] and report["errors"] == {}
+    assert report["target"] == "fc-host-2" and report["running"] == [] and report["stayed"] == ["core_w2"] and report["errors"] == {}
     assert sorted(report["moved"]) == ["core_w1", "media_acme", "workspace_1"]
     pushes = [c for c in hosts["fc-host-1"].calls if c[0] == "push_snapshot"]
     assert sorted((c[1][0], c[2].get("volume_id", ""), c[2]["wait_seconds"]) for c in pushes) == [
@@ -551,7 +569,8 @@ def test_move_tenant_has_each_host_push_then_rehomes_the_records(monkeypatch: py
     back = fleet.move_tenant("acme", "fc-host-1", wait_seconds=5.0)
     assert sorted(back["moved"]) == ["core_w1", "core_w2", "media_acme", "workspace_1"] and back["errors"] == {}
     pushed_back = [c for c in hosts["fc-host-2"].calls if c[0] == "push_snapshot"]
-    # Each push names the record whose shelf key it is sealed under.
+    # Each push names the record whose shelf key it is sealed under; they run at once, in no set order.
+    pushed_back.sort(key=lambda c: c[2]["record"].seat_id)
     assert [c[2]["record"].seat_id for c in pushed_back] == ["core_w2", "workspace_1"]
     assert [(c[0], c[1], {k: v for k, v in c[2].items() if k != "record"}) for c in pushed_back] == [
         ("push_snapshot", ("tenant-acme-1726400200",), {"volume_id": "", "wait_seconds": 5.0}),  # never pushed: it stayed last time
@@ -570,7 +589,49 @@ def test_move_tenant_has_each_host_push_then_rehomes_the_records(monkeypatch: py
     registry.record_release("core_w3", "hibernated", snapshot_id="tenant-globex-1726400400")
     hosts["fc-host-1"].push_fails = True
     slow = fleet.move_tenant("globex", wait_seconds=1.0)  # no host named: the least loaded active host
-    assert slow["target"] in ("fc-host-1", "fc-host-2") and (slow["stayed"] == ["core_w3"] or "still_pushing" in slow["errors"]["core_w3"])
+    assert slow["target"] in ("fc-host-1", "fc-host-2") and (
+        slow["stayed"] == ["core_w3"] or ("still_pushing" in slow["errors"]["core_w3"] and slow["note"] == "not_moved"))
+
+
+def test_a_move_whose_push_is_not_in_the_bucket_in_time_moves_no_seat(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """G552: the drill's move left each worker on the new host and its Valkey on the old one, its upload still queued."""
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    registry.record_release("core_w1", "hibernated", snapshot_id="tenant-acme-1726400300")
+    registry.record_start("workspace_1", role="workspace", tenant_id="acme", host_id="fc-host-1", owner="core_w1",
+                          fields={"volume_id": "ws-acme-1"})
+    registry.record_release("workspace_1", "hibernated", snapshot_id="workspace-1726400000")
+    hosts["fc-host-1"].slow_pushes = {"ws-acme-1"}  # the volume's upload is still queued on the host
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert report["note"] == "not_moved" and report["moved"] == []
+    assert sorted(report["not_moved"]) == ["core_w1", "workspace_1"]
+    assert list(report["errors"]) == ["workspace_1"] and "not in the bucket yet" in report["errors"]["workspace_1"]
+    assert registry.get("core_w1").host_id == "fc-host-1" and registry.get("workspace_1").host_id == "fc-host-1"
+    # Both were asked at once, each with the move's wait.
+    asked = sorted((c[1][0], c[2]["volume_id"], c[2]["wait_seconds"]) for c in hosts["fc-host-1"].calls if c[0] == "push_snapshot")
+    assert asked == [("", "ws-acme-1", 1.0), ("tenant-acme-1726400300", "", 1.0)]
+    # Run again once the upload landed, the move takes both.
+    hosts["fc-host-1"].slow_pushes = set()
+    again = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert sorted(again["moved"]) == ["core_w1", "workspace_1"] and again["errors"] == {} and "note" not in again
+    assert registry.get("core_w1").host_id == "fc-host-2" and registry.get("workspace_1").host_id == "fc-host-2"
+
+
+def test_a_move_with_a_seat_on_an_unregistered_host_moves_none(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    registry.record_release("core_w1", "hibernated", snapshot_id="tenant-acme-1726400300")
+    registry.record_start("core_w2", role="worker", tenant_id="acme", host_id="fc-host-7")
+    registry.record_release("core_w2", "hibernated", snapshot_id="tenant-acme-1726400200")
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert report["note"] == "not_moved" and report["moved"] == [] and list(report["errors"]) == ["core_w2"]
+    assert report["not_moved"] == ["core_w1"]  # the one that could have moved; nothing is pushed for it either
+    assert not [c for c in hosts["fc-host-1"].calls if c[0] == "push_snapshot"]
+    assert registry.get("core_w1").host_id == "fc-host-1"
 
 
 def test_a_host_that_did_not_answer_is_tried_last_and_not_read_for_load_for_a_minute(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
@@ -702,6 +763,47 @@ def test_a_host_silent_past_the_threshold_is_lost_its_tenants_wake_elsewhere_and
                                                       "lifted": True}
     host2 = registry.get_host("fc-host-2")
     assert (host2.state, host2.fence, host2.silent_since) == ("active", False, 0.0)
+
+
+def test_the_docker_host_is_removed_once_no_seat_record_names_it(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, memory_records: Dict[str, Any]) -> None:
+    """A stack installed with Docker seats and switched to Firecracker kept `docker-local` as a lost host for good
+    (dev-ovh, 2026-12-16). Its running seats go when it is lost; a released one keeps it, its data is there."""
+    from dataclasses import replace as _replace
+
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    monkeypatch.setattr("motet.core.distributed.worker_readiness.get_readiness_service",
+                        lambda: type("R", (), {"get_all_workers": lambda self: {}})())
+    record = memory_records["seat_hosts"]
+    fleet = _fleet(registry, monkeypatch)
+    registry.upsert_host(SeatHost(host_id="docker-local", agent_url=DOCKER_HOST_URL))
+    registry.record_start("core_d1", role="worker", tenant_id="acme", host_id="docker-local")
+    registry.record_start("valkey_d1", role="valkey", tenant_id="acme", host_id="docker-local")
+    registry.record_release("valkey_d1", "stopped")
+    hosts = fleet.backends()
+    hosts["docker-local"].silent = hosts["fc-host-2"].silent = True
+
+    # A running seat: kept, and its silence clock starts.
+    fleet.reconcile_seat_registry(act=True)
+    docker = registry.get_host("docker-local")
+    assert docker.state == "active" and docker.silent_since > 0
+
+    # Lost: the running seat is retired, the stopped Valkey keeps the host listed.
+    for host_id in ("docker-local", "fc-host-2"):
+        host = registry.get_host(host_id)
+        registry.upsert_host(_replace(host, silent_since=host.silent_since - 1000))
+    fleet.reconcile_seat_registry(act=True)
+    assert registry.get("core_d1") is None and registry.get_host("docker-local").state == "lost"
+
+    # Nothing names it: a report-only pass leaves it, the next one removes it, here and in the durable record.
+    registry.record_discard("valkey_d1")
+    fleet.reconcile_seat_registry(act=False)
+    assert registry.get_host("docker-local") is not None
+    fleet.reconcile_seat_registry(act=True)
+    assert [h.host_id for h in registry.list_hosts()] == ["fc-host-1", "fc-host-2"]
+    assert record.get("docker-local") is None and "docker-local" not in fleet.backends()
+    # A lost Firecracker host with no seats is a real host that may come back: it stays.
+    assert registry.get_host("fc-host-2").state == "lost" and record.get("fc-host-2") is not None
 
 
 def test_idle_hosts_spread_tenant_versions_by_vcpu_not_by_name(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
@@ -871,6 +973,54 @@ def test_a_seat_that_woke_during_a_move_is_reported_not_moved(monkeypatch: pytes
     assert registry.get("core_w1").host_id == "fc-host-1"
 
 
+@pytest.mark.parametrize("role, moves", [("worker", True), ("valkey", False)])
+def test_a_record_retired_while_a_moves_pushes_ran_holds_back_only_a_valkeys_move(
+    monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, role: str, moves: bool) -> None:
+    """The reconcile retires a worker's record once a later version replaced the one it names; the rest still moves."""
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    for seat_id, seat_role, sid in (("gone", role, f"{'valkey-gone' if role == 'valkey' else 'tenant-acme'}-1726400200"),
+                                    ("core_w2", "worker", "tenant-acme-1726400300")):
+        registry.record_start(seat_id, role=seat_role, tenant_id="acme", host_id="fc-host-1")
+        registry.record_release(seat_id, "hibernated", snapshot_id=sid)
+    real_push = fleet._push
+
+    def _retired_meanwhile(push, record, **kw):
+        registry.record_discard("gone")
+        return real_push(push, record, **kw)
+
+    monkeypatch.setattr(fleet, "_push", _retired_meanwhile)
+    monkeypatch.setattr(fleet, "_hand_off_valkey", lambda *a, **kw: {"success": True, "gateway": {}})
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert report["moved"] == (["core_w2"] if moves else []) and bool(report["errors"]) is not moves
+    assert registry.get("core_w2").host_id == ("fc-host-2" if moves else "fc-host-1")
+
+
+def test_a_seat_that_woke_late_in_a_move_puts_the_ones_already_rehomed_back(monkeypatch: pytest.MonkeyPatch,
+                                                                           registry: SeatRegistry) -> None:
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    for seat_id, sid in (("core_w1", "tenant-acme-1726400300"), ("core_w2", "tenant-acme-1726400200")):
+        registry.record_start(seat_id, role="worker", tenant_id="acme", host_id="fc-host-1")
+        registry.record_release(seat_id, "hibernated", snapshot_id=sid)
+    real_rehome = registry.rehome
+    rehomed: List[str] = []
+
+    def _second_woke(seat_id, host_id, **kw):
+        if rehomed and host_id == "fc-host-2":
+            registry.record_start(seat_id, role="worker", tenant_id="acme", host_id="fc-host-1")
+        rehomed.append(seat_id)
+        return real_rehome(seat_id, host_id, **kw)
+
+    monkeypatch.setattr(registry, "rehome", _second_woke)
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert report["note"] == "not_moved" and report["moved"] == [] and len(report["errors"]) == 1
+    first = rehomed[0]
+    back = registry.get(first)
+    assert (back.host_id, back.snapshot_host, back.snapshot_pushed) == ("fc-host-1", "fc-host-1", True)
+    assert rehomed == [first, rehomed[1], first]  # moved, the wake refused the second, the first put back
+
+
 
 def test_observing_records_every_answering_hosts_seats_and_skips_lost_hosts(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
     """Routing skips a dead seat within one observe interval; a lost host is not asked."""
@@ -904,7 +1054,7 @@ def test_a_bundle_seat_is_retired_on_the_host_its_record_names(monkeypatch: pyte
     hosts = fleet.backends()
     registry.record_start("bundle_sales", role="bundle", tenant_id="acme", host_id="fc-host-2", instance_key="bundle_sales")
     assert fleet.discard_seat("bundle_sales")["host"] == "fc-host-2"
-    assert hosts["fc-host-2"].calls == [("discard_seat", ("bundle_sales", ""), {})]
+    assert hosts["fc-host-2"].calls == [("discard_seat", ("bundle_sales", ""), {"keep_volume_history": False})]
     assert not hosts["fc-host-1"].calls
 
 
@@ -914,7 +1064,7 @@ def test_a_workspace_is_discarded_on_the_host_its_record_names(monkeypatch: pyte
     hosts = fleet.backends()
     registry.record_start("workspace_k1", role="workspace", tenant_id="acme", host_id="fc-host-2", fields={"volume_id": "ws-acme-k1"})
     assert fleet.discard_seat("workspace_k1", "ws-acme-k1")["host"] == "fc-host-2"
-    assert hosts["fc-host-2"].calls == [("discard_seat", ("workspace_k1", "ws-acme-k1"), {})]
+    assert hosts["fc-host-2"].calls == [("discard_seat", ("workspace_k1", "ws-acme-k1"), {"keep_volume_history": False})]
     assert not hosts["fc-host-1"].calls
 
 
@@ -1153,6 +1303,80 @@ def test_a_stopped_workspace_moves_with_its_volume_and_wakes_on_its_volumes_host
     assert (moved.host_id, moved.state, moved.snapshot_id) == ("fc-host-2", "stopped", "")
 
 
+def _released_valkey_tenant(registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch) -> List[str]:
+    """acme's worker and Valkey released on fc-host-1, the Valkey reached at fc-host-1's gateway; the URLs this process forgets."""
+    from motet.core.distributed import tenant_valkeys
+
+    monkeypatch.setattr(tenant_valkeys, "read_password", lambda tid, vault=None: "pw-" + tid)
+    forgotten: List[str] = []
+    monkeypatch.setattr(tenant_valkeys, "forget_tenant_valkey_url", forgotten.append)
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    registry.record_release("core_w1", "hibernated", snapshot_id="tenant-acme-1726400300")
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="fc-host-1",
+                          fields={"volume_id": "valkey_acme", "service_host": "10.77.3.2", "service_port": "6379",
+                                  "gateway_host": "10.99.0.1", "gateway_port": "6390", "gateway_db": "0"})
+    registry.record_release("valkey_acme", "hibernated", snapshot_id="valkey-valkey_acme-1726400500")
+    return forgotten
+
+
+def test_a_moved_valkey_is_reached_at_its_new_hosts_gateway_and_its_old_host_lets_it_go(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """G556: after a move the first wake waited 30 s on the old host's gateway, which still held the Valkey as asleep."""
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    forgotten = _released_valkey_tenant(registry, monkeypatch)
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert sorted(report["moved"]) == ["core_w1", "valkey_acme"] and report["errors"] == {}
+    handoffs = {h: [c[2] for c in hosts[h].calls if c[0] == "hand_off_tenant_valkey"] for h in hosts}
+    assert handoffs == {"fc-host-2": [{"asleep": True, "password": "pw-acme"}],  # held and woken there from now
+                        "fc-host-1": [{"asleep": False, "password": ""}]}  # refused there at once
+    fields = registry.get("valkey_acme").fields
+    assert (fields["gateway_host"], fields["gateway_port"], fields["service_host"]) == ("10.99.0.2", "6390", "10.77.3.2")
+    assert forgotten == ["acme"]
+
+
+def test_a_move_whose_target_takes_no_valkey_hand_off_moves_no_seat(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    _released_valkey_tenant(registry, monkeypatch)
+    hosts["fc-host-2"].refuses_handoff = True
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert report["note"] == "not_moved" and "took no hand-off" in report["errors"]["valkey_acme"]
+    assert registry.get("core_w1").host_id == "fc-host-1" and registry.get("valkey_acme").fields["gateway_host"] == "10.99.0.1"
+    assert not [c for c in hosts["fc-host-1"].calls if c[0] == "hand_off_tenant_valkey"]
+    # One that took it, then a seat that woke meanwhile: the records go back and so does the hand-off.
+    hosts["fc-host-2"].refuses_handoff = False
+    real_rehome = registry.rehome
+    monkeypatch.setattr(registry, "rehome", lambda seat_id, *a, **kw: None if seat_id == "valkey_acme" else real_rehome(seat_id, *a, **kw))
+    again = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert again["note"] == "not_moved" and registry.get("core_w1").host_id == "fc-host-1"
+    # The refused hand-off, then the one taken and taken back.
+    assert [c[2]["asleep"] for c in hosts["fc-host-2"].calls if c[0] == "hand_off_tenant_valkey"] == [True, True, False]
+
+
+def _valkey_start() -> SeatStart:
+    return SeatStart(role="valkey", seat_id="valkey_acme", tenant_id="acme",
+                     options={"volume_id": "valkey_acme", "valkey_password": "pw-acme"})
+
+
+def test_a_valkey_woken_on_another_host_is_let_go_by_the_host_it_slept_on(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    forgotten = _released_valkey_tenant(registry, monkeypatch)
+    monkeypatch.setattr(fleet, "_candidates", lambda seat_id, **kw: fleet_mod.Placement([(hosts["fc-host-2"], "")]))
+    assert fleet.start_seat(_valkey_start())["host"] == "fc-host-2"
+    assert [c[2] for c in hosts["fc-host-1"].calls if c[0] == "hand_off_tenant_valkey"] == [{"asleep": False, "password": ""}]
+    assert forgotten == ["acme"]
+    # Woken where it slept: no host is told anything.
+    hosts["fc-host-1"].calls.clear()
+    monkeypatch.setattr(fleet, "_candidates", lambda seat_id, **kw: fleet_mod.Placement([(hosts["fc-host-1"], "")]))
+    fleet.start_seat(_valkey_start())
+    assert not [c for c in hosts["fc-host-1"].calls if c[0] == "hand_off_tenant_valkey"]
+
+
 # --- seats no record names (strays) ---
 
 
@@ -1189,9 +1413,9 @@ def _known(registry: SeatRegistry, count: int, host_id: str = "fc-host-1") -> Li
 def test_a_seat_no_record_names_is_stopped_by_its_host_alone_a_grace_after_it_was_first_seen(
     monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, valkey: MemoryRedis,
 ) -> None:
-    """After the platform Valkey is lost, the seats a host still runs have no record and no lease: a new worker
-    starts beside the old one. The reconcile stops the stateless ones through the host alone; a workspace and a
-    tenant Valkey keep a volume, so they are reported and left running. A start in flight is not a stray."""
+    """Seats a host runs that no record names: a new worker would start beside the old one. The reconcile stops
+    them through the host alone; a workspace and a tenant Valkey with no record are stopped with their volume held
+    and uploaded (``kept``). A start in flight is not a stray."""
     monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400")
     fleet = _fleet(registry, monkeypatch)
     host = fleet.backends()["fc-host-1"]
@@ -1200,13 +1424,17 @@ def test_a_seat_no_record_names_is_stopped_by_its_host_alone_a_grace_after_it_wa
     _observing(fleet, "fc-host-1", known + ["core_old", "mcp_old", "workspace_old", "valkey_old", "core_starting"])
 
     first = _strays(fleet)
-    assert first == {"seen": ["core_old", "mcp_old"], "kept": ["valkey_old", "workspace_old"], "stopped": [], "failed": []}
+    assert first == {"seen": ["core_old", "mcp_old", "valkey_old", "workspace_old"], "unknown_role": [],
+                     "stopped": [], "kept": [], "forked": [], "taken_back": [], "failed": []}
     assert _stray_stops(host) == []
 
     _age_sightings(valkey, "fc-host-1", fleet_mod.SeatRegistry.RECONCILE_GRACE_SECONDS + 1)
     second = _strays(fleet)
-    assert second["stopped"] == ["core_old", "mcp_old"] and second["kept"] == ["valkey_old", "workspace_old"]
-    assert _stray_stops(host) == ["core_old", "mcp_old"]
+    assert second["stopped"] == ["core_old", "mcp_old", "valkey_old", "workspace_old"]
+    assert second["kept"] == ["valkey_old", "workspace_old"] and second["forked"] == []
+    assert _stray_stops(host) == ["core_old", "mcp_old", "valkey_old", "workspace_old"]
+    held = {c[1][0]: c[2].get("keep_volume") for c in host.calls if c[0] == "stop_stray"}
+    assert held == {"core_old": None, "mcp_old": None, "valkey_old": True, "workspace_old": True}
     assert not [c for c in host.calls if c[0] in ("stop_worker", "remove_worker")]
     assert valkey.hgetall(fleet_mod.STRAYS_KEY.format(host="fc-host-1")) == {}
 
@@ -1345,10 +1573,114 @@ def test_strays_that_cannot_be_read_stop_nothing(
     assert _stray_stops(host) == []
 
 
-def test_a_role_that_keeps_state_or_cannot_be_told_is_never_stopped_as_a_stray() -> None:
+def test_a_role_that_keeps_state_is_told_by_its_id_and_an_unknown_role_is_never_stopped(
+    monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, valkey: MemoryRedis,
+) -> None:
     assert fleet_mod._keeps_state("workspace_ab12") and fleet_mod._keeps_state("valkey_ab12")
-    assert fleet_mod._keeps_state("something_else")
+    assert fleet_mod._keeps_state("something_else") and fleet_mod._role_of("something_else") is None
     assert not any(fleet_mod._keeps_state(s) for s in ("core_ab", "mcp_ab", "bundle_ab", "media_ab", "broker_ab"))
+
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400")
+    fleet = _fleet(registry, monkeypatch)
+    host = fleet.backends()["fc-host-1"]
+    _observing(fleet, "fc-host-1", _known(registry, 4) + ["something_else"])
+    _strays(fleet)
+    _age_sightings(valkey, "fc-host-1", 10_000)
+    report = _strays(fleet)
+    assert report["unknown_role"] == ["something_else"] and report["seen"] == [] and _stray_stops(host) == []
+
+
+def _stray_volume_host(registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch, running: List[str]) -> tuple:
+    """A fleet whose host 1 is a real host backend with captured agent requests, answering as ``_fenced_host``."""
+    from motet.core.distributed.seats.backends_firecracker import FirecrackerSeatBackend
+
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    fleet.backends()
+    backend = FirecrackerSeatBackend(base_url="http://a:9400", timeout_seconds=30, token="t")
+    backend.registry_host_id = "fc-host-1"
+    fleet._backends["fc-host-1"] = backend
+    sent: List[Dict[str, Any]] = []
+
+    def _agent(payload: Dict[str, Any]) -> Dict[str, Any]:
+        sent.append(dict(payload))
+        if payload["action"] == "describe":
+            if payload["seat_id"] not in running:
+                return {"success": False, "note": "not_running", "error": "does not run on this host"}
+            return {"success": True, "note": "already_running", "snapshot_id": "valkey.small-1797000000", "slot": 4,
+                    "service": {"host": "10.77.0.18", "port": 6379, "gateway": {"host": "10.40.0.1", "port": 6390}}}
+        if payload.get("keep_volume"):
+            return {"success": True, "outcome": "stopped", "volume_id": payload["seat_id"],
+                    "volume_push": {"state": "queued", "volume_id": payload["seat_id"], "gen": 13}}
+        return {"success": True}
+
+    backend._request = _agent  # type: ignore[method-assign]
+    backend.reconcile_seat_registry = lambda act=True: {  # type: ignore[method-assign]
+        "host_id": "fc-host-1", "running_on_host": len(running), "running_seat_ids": list(running),
+        "missing_on_host": [], "orphans_terminated": [],
+    }
+    return fleet, sent
+
+
+def test_a_tenant_valkey_running_under_a_record_released_here_is_taken_back_and_others_are_settled(
+    monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, valkey: MemoryRedis,
+) -> None:
+    """G543: a start whose answer the platform never recorded (its process killed mid-start) left a tenant Valkey
+    running under a hibernated record. It took its tenant's writes on that host alone, and the stray pass left it
+    running for days: no idle release, no upload, nothing above info in the log. It is now taken back: recorded
+    running from the host's ``describe`` (which never starts a seat), so its idle release hibernates it with
+    memory matched to its volume. One with no record is stopped with its volume kept and uploaded; one whose
+    record is on another host is a fork, stopped without a hold or an upload."""
+    from motet.core.distributed.seats.shelf_keys import volume_seal_state
+
+    known = _known(registry, 6)
+    registry.record_start("valkey_wb8", role="valkey", tenant_id="wb-008", host_id="fc-host-1",
+                          fields={"volume_id": "valkey_wb8", "size_class": "small", "service_host": "10.77.0.2"})
+    registry.record_release("valkey_wb8", "hibernated", snapshot_id="valkey-valkey_wb8-1797523928")
+    registry.record_start("valkey_wb5", role="valkey", tenant_id="wb-005", host_id="fc-host-2",
+                          fields={"volume_id": "valkey_wb5"})
+    fleet, sent = _stray_volume_host(registry, monkeypatch, known + ["valkey_wb8", "valkey_wb5", "valkey_lost"])
+    assert _strays(fleet)["seen"] == ["valkey_lost", "valkey_wb5", "valkey_wb8"] and sent == []
+    _age_sightings(valkey, "fc-host-1", 10_000)
+    report = _strays(fleet)
+    assert report["taken_back"] == ["valkey_wb8"]
+    assert report["stopped"] == ["valkey_lost", "valkey_wb5"]
+    assert report["kept"] == ["valkey_lost"] and report["forked"] == ["valkey_wb5"] and report["failed"] == []
+    by_seat = {p["seat_id"]: p for p in sent}
+    assert by_seat["valkey_wb8"] == {"seat_id": "valkey_wb8", "action": "describe"}  # never stopped, never started
+    assert by_seat["valkey_lost"].get("keep_volume") is True and "keep_volume" not in by_seat["valkey_wb5"]
+    back = registry.get("valkey_wb8")
+    assert (back.state, back.host_id, back.tenant_id, back.size_class) == ("running", "fc-host-1", "wb-008", "small")
+    assert back.fields["volume_id"] == "valkey_wb8" and back.fields["service_host"] == "10.77.0.18"
+    assert back.fields["gateway_port"] == "6390"
+    assert volume_seal_state(registry, "valkey_lost") == (0, 13) and volume_seal_state(registry, "valkey_wb5") == (0, 0)
+    assert (registry.get("valkey_wb5").state, registry.get("valkey_wb5").host_id) == ("running", "fc-host-2")
+    # Taken back, it is a known seat: the next pass finds no stray.
+    assert _strays(fleet).get("seen", []) == ["valkey_lost", "valkey_wb5"]
+
+
+def test_a_stray_that_stopped_before_it_was_taken_back_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, valkey: MemoryRedis,
+) -> None:
+    known = _known(registry, 6)
+    registry.record_start("valkey_wb8", role="valkey", tenant_id="wb-008", host_id="fc-host-1",
+                          fields={"volume_id": "valkey_wb8"})
+    registry.record_release("valkey_wb8", "hibernated", snapshot_id="valkey-valkey_wb8-1797523928")
+    fleet, sent = _stray_volume_host(registry, monkeypatch, known + ["valkey_wb8"])
+    _strays(fleet)
+    _age_sightings(valkey, "fc-host-1", 10_000)
+    fleet._backends["fc-host-1"].reconcile_seat_registry = lambda act=True: {  # type: ignore[method-assign]
+        "host_id": "fc-host-1", "running_on_host": 7, "running_seat_ids": known + ["valkey_wb8"],
+        "missing_on_host": [], "orphans_terminated": [],
+    }
+    original = fleet._backends["fc-host-1"]._request
+    fleet._backends["fc-host-1"]._request = lambda payload: (  # type: ignore[method-assign]
+        sent.append(dict(payload)) or {"success": False, "note": "not_running", "error": "gone"})
+    report = _strays(fleet)
+    assert report["taken_back"] == [] and report["failed"] == [] and report["stopped"] == []
+    assert registry.get("valkey_wb8").state == "hibernated"
+    fleet._backends["fc-host-1"]._request = original  # type: ignore[method-assign]
+
 
 
 def test_a_hosts_stray_stop_asks_the_host_only_and_writes_no_record(registry: SeatRegistry) -> None:
@@ -1415,7 +1747,7 @@ def test_a_fenced_hosts_workspace_and_tenant_valkey_with_no_record_keep_their_vo
     from motet.core.distributed.seats.shelf_keys import volume_seal_state
 
     fleet, backend, sent = _fenced_host(registry, monkeypatch, ["core_w2", "valkey_acme", "workspace_ws1"])
-    fenced = fleet._fence("fc-host-2", backend, {})
+    fenced = fleet._fence("fc-host-2", backend)
     stops = {p["seat_id"]: p for p in sent}
     assert stops["workspace_ws1"].get("keep_volume") is True
     assert stops["valkey_acme"].get("keep_volume") is True
@@ -1438,9 +1770,243 @@ def test_a_fenced_hosts_workspace_whose_replacement_runs_elsewhere_is_stopped_wi
     fields = {"volume_id": "ws-1", "image_stack": "base", "workspace_key": "k", "owner_seat_id": "core_w1"}
     registry.record_start("workspace_ws1", role="workspace", tenant_id="acme", host_id="fc-host-1", fields=fields)
     fleet, backend, sent = _fenced_host(registry, monkeypatch, ["workspace_ws1"])
-    fenced = fleet._fence("fc-host-2", backend, {})
+    fenced = fleet._fence("fc-host-2", backend)
     assert sent == [{"seat_id": "workspace_ws1", "action": "stop", "timeout_seconds": 30}]
     assert fenced["stopped"] == ["workspace_ws1"] and fenced["forked"] == ["workspace_ws1"] and fenced["kept"] == []
     assert volume_seal_state(registry, "ws-1") == (0, 0)
     replacement = registry.get("workspace_ws1")
     assert (replacement.state, replacement.host_id) == ("running", "fc-host-1")
+
+
+@pytest.mark.parametrize("released_on, newest_on, kept", [("fc-host-1", "fc-host-2", True), ("fc-host-2", "fc-host-1", False)])
+def test_a_seat_with_a_released_record_is_kept_where_its_volumes_newest_copy_is(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, valkey: MemoryRedis,
+        released_on: str, newest_on: str, kept: bool) -> None:
+    """A start whose answer was lost moved the volume to another host than the record's: the volume's own entry says so."""
+    from motet.core.distributed.seats.shelf_keys import claim_volume
+
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id=released_on, fields={"volume_id": "valkey_acme"})
+    registry.record_release("valkey_acme", "stopped")
+    claim_volume(registry, "valkey_acme", newest_on)
+    # A host that was given up on and answers again.
+    fleet, backend, sent = _fenced_host(registry, monkeypatch, ["valkey_acme"])
+    fenced = fleet._fence("fc-host-2", backend)
+    assert (fenced["kept"], fenced["forked"]) == ((["valkey_acme"], []) if kept else ([], ["valkey_acme"]))
+    assert bool(sent[0].get("keep_volume")) is kept
+    # A host that answered all along: the seat is recorded running there, or stopped as a fork.
+    claim_volume(registry, "valkey_acme", {"fc-host-2": "fc-host-1", "fc-host-1": "fc-host-2"}[newest_on])
+    fleet, sent = _stray_volume_host(registry, monkeypatch, [*_known(registry, 6), "valkey_acme"])
+    _strays(fleet)
+    _age_sightings(valkey, "fc-host-1", 10_000)
+    report = _strays(fleet)
+    assert (report["taken_back"], report["forked"]) == ((["valkey_acme"], []) if kept else ([], ["valkey_acme"]))
+    record = registry.get("valkey_acme")
+    assert (record.state, record.host_id) == (("running", "fc-host-1") if kept else ("stopped", released_on))
+
+
+# --- a volume whose newest copy is on another host ---
+
+
+def _workspace_released_on_host_1(registry: SeatRegistry) -> SeatStart:
+    from motet.core.distributed.seats.shelf_keys import claim_volume
+
+    registry.record_start("workspace_1", role="workspace", tenant_id="acme", host_id="fc-host-1", fields={"volume_id": "ws-1"})
+    registry.record_release("workspace_1", "stopped")
+    claim_volume(registry, "ws-1", "fc-host-1")
+    return SeatStart(role="workspace", seat_id="workspace_1", tenant_id="acme",
+                     options={"image_stack": "py", "volume_id": "ws-1", "workspace_key": "k", "owner_seat_id": "core_w1"})
+
+
+def test_a_start_elsewhere_waits_for_the_newest_copys_upload_once_then_asks_again(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    start = _workspace_released_on_host_1(registry)
+    answers = [{"success": False, "note": "volume_elsewhere", "volume_host": "fc-host-1", "error": "not in the bucket yet"}] * 2
+    real = hosts["fc-host-2"].start_seat
+    monkeypatch.setattr(hosts["fc-host-2"], "start_seat", lambda s: answers.pop() if answers else real(s))
+    monkeypatch.setattr(fleet, "_candidates", lambda *a, **k: fleet_mod.Placement([(hosts["fc-host-2"], ""), (hosts["fc-host-1"], "")]))
+
+    def waits() -> List[tuple]:
+        return [(c[2]["volume_id"], c[2]["wait_seconds"]) for c in hosts["fc-host-1"].calls if c[0] == "push_snapshot"]
+
+    # Still not there after the wait: the host that has the copy is the next candidate, and takes the start.
+    assert fleet.start_seat(start)["host"] == "fc-host-1"
+    assert waits() == [("ws-1", fleet_mod.VOLUME_WAIT_S)]
+    # Uploaded in time: the same host runs it.
+    answers.append({"success": False, "note": "volume_elsewhere", "volume_host": "fc-host-1", "error": "not in the bucket yet"})
+    assert fleet.start_seat(start)["host"] == "fc-host-2" and len(waits()) == 2
+
+
+def test_the_volume_of_a_seat_that_died_is_uploaded_by_its_host(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """Its host rebooted: no release planned a push, so the pass over the host asks for one."""
+    from motet.core.distributed.seats.shelf_keys import claim_volume, note_volume_push
+
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    host = fleet.backends()["fc-host-1"]
+    _workspace_released_on_host_1(registry)
+    # Not asked for: one that released (its push is planned), one that runs, one made for one call.
+    for seat_id, volume_id, fields in (("workspace_2", "ws-2", {}), ("workspace_3", "ws-3", {}), ("workspace_4", "ws-4", {"call_id": "c1"})):
+        registry.record_start(seat_id, role="workspace", tenant_id="acme", host_id="fc-host-1", fields={"volume_id": volume_id, **fields})
+        claim_volume(registry, volume_id, "fc-host-1")
+        if seat_id != "workspace_3":
+            registry.record_release(seat_id, "stopped")
+    note_volume_push(registry, "ws-2", "queued", 1, host_id="fc-host-1")
+    assert "workspace_1" in fleet._push_unreleased("fc-host-1", ["workspace_3"])
+    pushed = [c[2]["volume_id"] for c in host.calls if c[0] == "push_snapshot"]
+    assert "ws-1" in pushed and not {"ws-2", "ws-3"} & set(pushed)
+    host.calls.clear()
+    assert fleet._push_unreleased("fc-host-1", ["workspace_1", "workspace_3", "workspace_4"]) == []  # it is being started
+
+
+def test_a_host_drops_its_copies_of_volumes_that_live_elsewhere(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    from motet.core.distributed.seats.shelf_keys import claim_volume, confirm_volume_seal
+
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    host = fleet.backends()["fc-host-1"]
+    homes = {"ws-moved": "fc-host-2", "ws-home": "fc-host-1", "ws-newest-here": "fc-host-2", "ws-starting": "fc-host-2",
+             "ws-not-uploaded": "fc-host-2"}
+    for n, (volume_id, home) in enumerate(homes.items()):
+        registry.record_start(f"workspace_{n}", role="workspace", tenant_id="acme", host_id=home, fields={"volume_id": volume_id})
+        claim_volume(registry, volume_id, "fc-host-1" if volume_id == "ws-newest-here" else home)
+        if volume_id != "ws-not-uploaded":
+            confirm_volume_seal(registry, volume_id, 3)
+    monkeypatch.setattr(fleet._sent, "read", lambda host_id: {"workspace_3"})
+    # ``ws-unknown`` has no entry: nothing says a newer copy exists, so nothing is asked.
+    registry.record_observation("fc-host-1", {"volume_bytes": {v: 1 for v in [*homes, "ws-unknown", "ws-moved.aside-17"]}})
+    assert fleet._drop_left_copies("fc-host-1", host) == ["ws-moved"]
+    assert [c[1] for c in host.calls if c[0] == "drop_left_volumes"] == [({"ws-moved": 3},)]
+
+
+def _asked_to_let_go(host: _Recorder) -> List[bool]:
+    return [c[2]["asleep"] for c in host.calls if c[0] == "hand_off_tenant_valkey"]
+
+
+def test_a_valkey_move_cut_off_before_the_old_host_is_told_is_finished_by_the_next_move_or_wake(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    _released_valkey_tenant(registry, monkeypatch)
+    real = fleet._finish_valkey_move
+    monkeypatch.setattr(fleet, "_finish_valkey_move", lambda *a: (_ for _ in ()).throw(ConnectionError("the process died here")))
+    with pytest.raises(ConnectionError):
+        fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    # The record went over with its address in one write, and says which host is still to be told.
+    record = registry.get("valkey_acme")
+    assert (record.host_id, record.fields["gateway_host"], record.fields["left_host"]) == ("fc-host-2", "10.99.0.2", "fc-host-1")
+    assert _asked_to_let_go(hosts["fc-host-1"]) == []
+    monkeypatch.setattr(fleet, "_candidates", lambda *a, **k: fleet_mod.Placement([(hosts["fc-host-2"], "")]))
+    assert fleet.start_seat(_valkey_start())["success"] and _asked_to_let_go(hosts["fc-host-1"]) == [False]
+    hosts["fc-host-1"].calls.clear()
+    monkeypatch.setattr(fleet, "_finish_valkey_move", real)
+    again = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert again["errors"] == {} and _asked_to_let_go(hosts["fc-host-1"]) == [False]
+    assert registry.get("valkey_acme").fields["left_host"] == "fc-host-2"
+
+
+def _rebooted_host(registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch) -> tuple:
+    """fc-host-1, where acme's and globex's Valkeys sleep and initech's runs, its gateway having known all three."""
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    _released_valkey_tenant(registry, monkeypatch)
+    for tenant_id, host_id in (("globex", "fc-host-1"), ("initech", "fc-host-1"), ("umbrella", "fc-host-2")):
+        registry.record_start(f"valkey_{tenant_id}", role="valkey", tenant_id=tenant_id, host_id=host_id,
+                              fields={"volume_id": f"valkey_{tenant_id}"})
+        if tenant_id != "initech":
+            registry.record_release(f"valkey_{tenant_id}", "stopped")
+    host = hosts["fc-host-1"]
+    host.valkey_handoffs, hosts["fc-host-2"].valkey_handoffs = ["acme", "globex", "initech"], ["umbrella"]
+    fleet.observe_seat_hosts()
+    return fleet, hosts
+
+
+def _handed_off(host: _Recorder) -> Dict[str, Dict[str, Any]]:
+    return {c[1][0]: c[2] for c in host.calls if c[0] == "hand_off_tenant_valkey"}
+
+
+ASLEEP_AGAIN = {t: {"asleep": True, "password": "pw-" + t} for t in ("acme", "globex")}
+
+
+def test_a_rebooted_host_is_told_again_who_sleeps_there(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """G520: a reboot empties the hand-offs, and the gateway refused every sleeping organization until something woke it."""
+    fleet, hosts = _rebooted_host(registry, monkeypatch)
+    host = hosts["fc-host-1"]
+    assert _handed_off(host) == {}  # its gateway knows them all
+    host.valkey_handoffs = []
+    assert fleet.observe_seat_hosts() == {"fc-host-1": True, "fc-host-2": True}
+    # The sleeping ones; a running one is left to the answer check, which finds it by its refusal.
+    assert _handed_off(host) == ASLEEP_AGAIN and _handed_off(hosts["fc-host-2"]) == {}
+    # Nothing shrank since: the pass every few seconds reads no records and tells nobody.
+    host.calls.clear()
+    fleet.observe_seat_hosts()
+    assert _handed_off(host) == {}
+
+
+def test_the_reconcile_hands_off_a_sleeping_valkey_its_hosts_gateway_does_not_know(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    fleet, hosts = _rebooted_host(registry, monkeypatch)
+    host = hosts["fc-host-1"]
+    host.observation = {"running_seat_ids": ["fc-host-1-seat"], "valkey_handoffs": ["acme"]}
+    report = fleet.reconcile_seat_registry(act=True)
+    assert _handed_off(host) == {"globex": ASLEEP_AGAIN["globex"]}
+    assert report["hosts"]["fc-host-1"]["valkey_handoffs_restored"] == ["globex"]
+    # A host that says nothing of hand-offs is told nothing, and a report without acting changes nothing.
+    host.calls.clear()
+    host.observation = {"running_seat_ids": ["fc-host-1-seat"], "valkey_handoffs": []}
+    fleet.reconcile_seat_registry(act=False)
+    host.observation = {"running_seat_ids": ["fc-host-1-seat"]}
+    fleet.reconcile_seat_registry(act=True)
+    assert _handed_off(host) == {}
+
+
+def test_one_hand_off_that_cannot_be_written_again_does_not_stop_the_others(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    from motet.core.distributed import tenant_valkeys
+
+    fleet, hosts = _rebooted_host(registry, monkeypatch)
+    host = hosts["fc-host-1"]
+
+    def _password(tenant_id: str, vault: Any = None) -> str:
+        if tenant_id == "acme":
+            raise RuntimeError("its row does not open")
+        return "pw-" + tenant_id
+
+    monkeypatch.setattr(tenant_valkeys, "read_password", _password)
+    host.valkey_handoffs = []
+    assert fleet.observe_seat_hosts()["fc-host-1"] is True
+    assert _handed_off(host) == {"globex": ASLEEP_AGAIN["globex"]}
+    # A host that does not answer is asked once, not once an organization.
+    monkeypatch.setattr(tenant_valkeys, "read_password", lambda tid, vault=None: "pw-" + tid)
+    asked: List[str] = []
+    silent = lambda tid, **_kw: asked.append(tid) or {"success": False, "error": "connect failed"}
+    monkeypatch.setattr(host, "hand_off_tenant_valkey", silent, raising=False)
+    assert fleet._restore_hand_offs("fc-host-1", host) == [] and len(asked) == 1
+
+
+def test_a_valkey_that_woke_or_moved_meanwhile_is_not_marked_asleep(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    fleet, hosts = _rebooted_host(registry, monkeypatch)
+    host = hosts["fc-host-1"]
+    host.valkey_handoffs = []
+    listed = registry.list(host_id="fc-host-1", role="valkey")
+    monkeypatch.setattr(registry, "list", lambda **kw: listed)
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="fc-host-1", fields={"volume_id": "valkey_acme"})
+    registry.rehome("valkey_globex", "fc-host-2")
+    fleet.observe_seat_hosts()
+    assert _handed_off(host) == {}
+
+
+def test_a_move_whose_valkey_password_cannot_be_read_moves_nothing(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    from motet.core.distributed import tenant_valkeys
+
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    _released_valkey_tenant(registry, monkeypatch)
+    monkeypatch.setattr(tenant_valkeys, "read_password", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("vault down")))
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert report["note"] == "not_moved" and "vault down" in report["errors"]["valkey_acme"]
+    assert {registry.get(s).host_id for s in ("core_w1", "valkey_acme")} == {"fc-host-1"}

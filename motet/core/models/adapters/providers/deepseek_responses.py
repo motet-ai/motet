@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-24
 
 Description:
     DeepSeek V4 adapter for ``POST /responses`` at ``https://api.deepseek.com``.
@@ -15,11 +15,16 @@ Description:
       ``https://api.deepseek.com``.
     - Stateless only: drop ``store``, ``include``, ``previous_response_id``,
       ``prompt_cache_key``. Context cache is automatic on the host.
-    - ``reasoning.effort`` only (``high`` | ``max``). No summary and no
-      encrypted reasoning replay.
-    - Inherits parent mapping of unified ``web_search`` /
-      ``deepseek.web_search`` to ``{"type": "web_search"}``. Function tools
-      can share that request.
+    - ``reasoning.effort`` only: ``low`` | ``high`` | ``max`` with thinking on,
+      ``none`` with it off (the host thinks when the field is absent). A
+      request with built-in search gets ``low`` instead: without thinking,
+      Flash refuses search beside function tools and V4 Pro returns no sources.
+      The host has no summaries; its raw reasoning text is returned as thinking,
+      only when thinking is on.
+    - Unified ``web_search`` / ``deepseek.web_search`` goes as
+      ``{"type": "deepseek_web_search"}`` to ``deepseek-flash``, which ignores
+      ``web_search``, and as ``{"type": "web_search"}`` to ``deepseek-v4-pro``,
+      which refuses the other. Function tools can share that request.
     - Other OpenAI builtins (file_search, code_interpreter, …) are ignored.
 
 Dependencies:
@@ -47,9 +52,9 @@ Notes:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, Iterator
 
-from ....types import LLMRequest
+from ....types import LLMRequest, LLMResponse, LLMStreamEvent, ThinkingEvent
 from ..base import CapabilityDescriptor
 from .deepseek_chat_completions import (
     DEFAULT_DEEPSEEK_BASE_URL,
@@ -85,19 +90,41 @@ class DeepSeekResponsesAdapter(OpenAIResponsesAdapter):
             }
         )
 
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        response = super().complete(request)
+        if not (request.model_settings or {}).get("enable_thinking"):
+            # A search call reasons even with thinking off; the caller did not ask for it.
+            response.reasoning_content = None
+        return response
+
+    def stream(self, request: LLMRequest) -> Iterator[LLMStreamEvent]:
+        thinking = bool((request.model_settings or {}).get("enable_thinking"))
+        for event in super().stream(request):
+            if thinking or not isinstance(event, ThinkingEvent):
+                yield event
+
     def _finalize_responses_params(
         self,
         params: Dict[str, Any],
         request: LLMRequest,
     ) -> Dict[str, Any]:
         settings = request.model_settings or {}
-        if settings.get("enable_thinking") or params.get("reasoning"):
-            params["reasoning"] = {"effort": _resolve_reasoning_effort(settings)}
+        # DeepSeek thinks unless told not to, so thinking off is sent as ``none``.
+        # Built-in search only works while the model thinks.
+        searching = any(tool.get("type") == "web_search" for tool in params.get("tools") or [])
+        if settings.get("enable_thinking"):
+            effort = _resolve_reasoning_effort(settings)
         else:
-            params.pop("reasoning", None)
+            effort = "low" if searching else "none"
+        params["reasoning"] = {"effort": effort}
 
         for key in _DEEPSEEK_UNSUPPORTED_PARAMS:
             params.pop(key, None)
+        if params.get("tools") and str(params.get("model") or "").startswith("deepseek-flash"):
+            params["tools"] = [
+                {"type": "deepseek_web_search"} if tool.get("type") == "web_search" else tool
+                for tool in params["tools"]
+            ]
         return params
 
 

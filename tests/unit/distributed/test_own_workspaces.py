@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-21
 
 Description:
     A person's own workspace is a record of its own, outside any
@@ -95,7 +95,7 @@ def backend(monkeypatch: pytest.MonkeyPatch, registry: sr.SeatRegistry) -> Firec
     fc = FirecrackerSeatBackend(base_url="http://host:9400", token="t")
     sent: list = []
 
-    def _request(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _request(payload: Dict[str, Any], first: Any = None) -> Dict[str, Any]:
         sent.append(payload)
         if payload["action"] == "start":
             return {"success": True, "method": "firecracker", "shelf": "workspace", "snapshot_id": "workspace.medium",

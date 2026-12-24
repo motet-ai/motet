@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-16
 
 Description:
     A hosted bundle's Firecracker seat follows its pin. A start on the same
@@ -89,7 +89,7 @@ def host(monkeypatch) -> Dict[str, Any]:
         payload.pop("grant_mode", None)
         state["seat_config"] = payload.pop("seat_config", None)
         if url.endswith("/shelf"):
-            return _FakeResponse({"success": True, "vault_mode": "lease"})
+            return _FakeResponse({"success": True})
         state["calls"].append(payload)
         queued = state["answers"].get(payload.get("action")) or []
         return _FakeResponse(dict(queued.pop(0)) if queued else {"success": True})

@@ -85,26 +85,6 @@ def test_lock_acquire_sync_awaits_on_portal(monkeypatch: Any) -> None:
     assert lock.is_acquired is True
 
 
-def test_local_xread_awaits_on_portal(monkeypatch: Any) -> None:
-    from motet.core.models.local.inference_client import LocalInferenceClient
-
-    seen: List[str] = []
-
-    class _AsyncRedis:
-        async def xread(self, *_a: Any, **_k: Any) -> List[Any]:
-            seen.append("async")
-            return []
-
-    monkeypatch.setattr(rm, "get_redis_client", lambda *_a, **_k: _AsyncRedis())
-    client = LocalInferenceClient(MagicMock())
-
-    def _cmd() -> Any:
-        return client._xread({"s": "0"}, count=1, block=10)
-
-    assert asyncio.run(run_sync_command_with_portal(_cmd)) == []
-    assert seen == ["async"]
-
-
 def test_outcome_get_uses_sync_client_without_portal(monkeypatch: Any) -> None:
     from motet.core.distributed.redis_command_data_manager import RedisCommandDataManager
 

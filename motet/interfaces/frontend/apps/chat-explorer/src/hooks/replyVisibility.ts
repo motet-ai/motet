@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-05
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Which assistant rows the thread draws. A finished assistant row with
@@ -21,9 +21,11 @@
  *     rows.filter((info) => isAssistantRowShown(info.message, info.status))
  *
  * Notes:
- *     - A turn that stops for sign-in streams no text: the ``auth_required``
- *       frame marks the row failed and ``end`` keeps its content empty, so
- *       the request itself is what keeps the row (and its card) in the thread.
+ *     - A turn that stops for a sign-in before the agent said anything has
+ *       no text: the ``auth_required`` frame marks the row failed and ``end``
+ *       keeps its content empty, so the request itself is what keeps the row
+ *       (and its card) in the thread. When the agent did reply (a background
+ *       call's sign-in waits for that), the reply stays, above the card.
  */
 import { turnErrorOf } from "@motet/client";
 
@@ -53,6 +55,11 @@ export function hasAssistantThinkingMeta(meta: Meta): boolean {
 /** True when the row asks the user to connect an account (the connect card). */
 export function asksForSignIn(meta: Meta): boolean {
   return !!meta?.auth_required;
+}
+
+/** Whether a row with a sign-in request also has a reply to draw above the card. */
+export function showsReplyWithSignIn(msg: AssistantRow | null | undefined): boolean {
+  return !!(msg?.content ?? "").trim();
 }
 
 /** Whether the thread draws this row; rows other than the assistant's are always drawn. */

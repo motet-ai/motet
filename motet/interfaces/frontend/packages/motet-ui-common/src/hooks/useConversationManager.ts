@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Framework-agnostic conversation list management. Encapsulates CRUD
@@ -27,6 +27,8 @@
  *     - localStorage persistence for active conversation and list snapshot
  *       (id, title, time and parent, so sub-agent chats nest before the API answers)
  *     - Stale response rejection via monotonic version counter
+ *     - A conversation the person started, opened or writes in stays, and
+ *       stays open, when a list from the server replaces the one on screen
  *     - Track auto-updated titles
  *     - Clear list/active conversation on logout; replace (not merge) on
  *       principal change so principals do not see each other's sidebar
@@ -47,7 +49,8 @@
  *     - React: useState, useCallback, useRef, useEffect
  *     - @motet/client: listConversations and the other conversation calls
  *     - This package: randomId, buildHeaders, conversationAuth (identity +
- *       sync plan), conversationCacheStorage (cache owner + cleanup)
+ *       sync plan), conversationCacheStorage (cache owner + cleanup),
+ *       openedConversations (what stays when a list replaces another)
  *
  * Usage:
  *     import { useConversationManager } from "@motet/ui-common";
@@ -73,6 +76,7 @@ import {
   planConversationListSync,
 } from "./conversationAuth";
 import { claimConversationCaches } from "./conversationCacheStorage";
+import { OpenedConversations } from "./openedConversations";
 
 export {
   authIdentityKey,
@@ -272,6 +276,11 @@ export function useConversationManager(
   const identity = authIdentityKey(auth);
   // The conversation the address names, until a list holds it or the person picks another.
   const linkedRef = useRef<string>(String(options?.linkedConversationId || "").trim());
+  const [linkedPending, setLinkedPending] = useState(Boolean(linkedRef.current));
+  const settleLinked = useCallback(() => {
+    linkedRef.current = "";
+    setLinkedPending(false);
+  }, []);
   const onLinkedMissingRef = useRef(options?.onLinkedConversationMissing);
   onLinkedMissingRef.current = options?.onLinkedConversationMissing;
 
@@ -302,6 +311,7 @@ export function useConversationManager(
   const prevScopeKeyRef = useRef<string | null>(null);
   const prevAuthIdentityRef = useRef<string | null>(null);
   const loadVersionRef = useRef(0);
+  const [opened] = useState(() => new OpenedConversations());
 
   // ─────────────────────────────────────────────────────────────────────────────
   // INTERNAL HELPERS
@@ -326,26 +336,15 @@ export function useConversationManager(
 
   function restoreActiveForScope(
     targetScope: ConversationListScope | null | undefined,
-    validKeys: Set<string>,
+    list: ConversationEntry[],
   ) {
-    const linked = linkedRef.current;
-    if (linked && validKeys.has(linked)) {
-      linkedRef.current = "";
-      setActiveConversationKey(linked);
-      setConversationId(linked);
-      return;
-    }
-    const stored = localStorage.getItem(scopeStorageKey(prefix, targetScope))?.trim();
-    if (stored && validKeys.has(stored)) {
-      setActiveConversationKey(stored);
-      setConversationId(stored);
-    } else if (validKeys.size > 0) {
-      const first = validKeys.values().next().value!;
-      setActiveConversationKey(first);
-      setConversationId(first);
-    } else {
-      resetToFreshConversation();
-    }
+    const active = opened.activeIn(list, {
+      linked: linkedRef.current,
+      stored: localStorage.getItem(scopeStorageKey(prefix, targetScope))?.trim(),
+    });
+    if (active === linkedRef.current) settleLinked();
+    setActiveConversationKey(active);
+    setConversationId(active);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -359,6 +358,7 @@ export function useConversationManager(
     if (!currentAuth || !isAuthenticated(currentAuth)) return;
 
     const headers = buildHeaders(currentAuth);
+    const load = opened.beginLoad();
     let serverList: Awaited<ReturnType<typeof listConversations>>;
     try {
       serverList = await listConversations({ headers }, {
@@ -377,40 +377,27 @@ export function useConversationManager(
     if (serverList === null) return;
     setListLoadError(null);
 
+    const rows: ConversationEntry[] = serverList.map((c) => ({
+      key: c.id,
+      label: c.title || "New Chat",
+      timestamp: c.updated_at,
+      ...(c.agent_id ? { agent_id: c.agent_id } : {}),
+      ...(c.turn_agent_id ? { turn_agent_id: c.turn_agent_id } : {}),
+      parent_conversation_id: c.parent_conversation_id,
+      ...(c.memory_extraction === false ? { memory_extraction: false } : {}),
+    }));
+    const kept = opened.missingFrom(rows, load, conversationsRef.current);
     if (replace) {
-      const items = serverList.length > 0
-        ? serverList.map((c) => ({
-            key: c.id,
-            label: c.title || "New Chat",
-            timestamp: c.updated_at,
-            ...(c.agent_id ? { agent_id: c.agent_id } : {}),
-            ...(c.turn_agent_id ? { turn_agent_id: c.turn_agent_id } : {}),
-            parent_conversation_id: c.parent_conversation_id,
-            ...(c.memory_extraction === false ? { memory_extraction: false } : {}),
-          }))
-        : [{ key: randomId(), label: "New Chat", timestamp: Date.now() }];
+      const items = [...kept, ...rows];
+      if (items.length === 0) items.push({ key: randomId(), label: "New Chat", timestamp: Date.now() });
       setConversations(items);
-      const keys = new Set(items.map((c) => c.key));
       const linked = linkedRef.current;
-      restoreActiveForScope(scope, keys);
-      if (linked && !keys.has(linked)) onLinkedMissingRef.current?.(linked);
+      restoreActiveForScope(scope, items);
+      if (linked && !items.some((c) => c.key === linked)) onLinkedMissingRef.current?.(linked);
     } else {
       const existingKeys = new Set(conversationsRef.current.map((c) => c.key));
-      for (const c of serverList) {
-        if (!existingKeys.has(c.id)) {
-          addConversation(
-            {
-              key: c.id,
-              label: c.title || "New Chat",
-              timestamp: c.updated_at,
-              ...(c.agent_id ? { agent_id: c.agent_id } : {}),
-              ...(c.turn_agent_id ? { turn_agent_id: c.turn_agent_id } : {}),
-              parent_conversation_id: c.parent_conversation_id,
-              ...(c.memory_extraction === false ? { memory_extraction: false } : {}),
-            },
-            "append"
-          );
-        }
+      for (const row of rows) {
+        if (!existingKeys.has(row.key)) addConversation(row, "append");
       }
     }
   }, [addConversation, setConversations, setActiveConversationKey, scope?.agent_id, scope?.surface_id, scope?.project_id, prefix]);
@@ -434,6 +421,7 @@ export function useConversationManager(
     // principal's cache is cleared before this one writes to it.
     claimConversationCaches(prefix, identity);
 
+    if (plan.resetLocal || plan.restoreCached) opened.clear();
     if (plan.resetLocal) {
       setListLoadError(null);
       setDeleteError(null);
@@ -443,7 +431,7 @@ export function useConversationManager(
       const cached = cachedConversationsFor(prefix, scope);
       if (cached.length > 0) {
         setConversations(cached);
-        restoreActiveForScope(scope, new Set(cached.map((c) => c.key)));
+        restoreActiveForScope(scope, cached);
       } else {
         resetToFreshConversation();
       }
@@ -491,16 +479,18 @@ export function useConversationManager(
   // ─────────────────────────────────────────────────────────────────────────────
 
   const handleNewConversation = useCallback((): string => {
-    linkedRef.current = "";
-    const newConvId = randomId();
-    setConversationId(newConvId);
-    addConversation({ key: newConvId, label: "New Chat", timestamp: Date.now() }, "prepend");
-    setActiveConversationKey(newConvId);
-    return newConvId;
+    settleLinked();
+    const entry = { key: randomId(), label: "New Chat", timestamp: Date.now() };
+    opened.create(entry);
+    setConversationId(entry.key);
+    addConversation(entry, "prepend");
+    setActiveConversationKey(entry.key);
+    return entry.key;
   }, [addConversation, setActiveConversationKey]);
 
   const handleConversationChange = useCallback((key: string) => {
-    linkedRef.current = "";
+    settleLinked();
+    opened.choose(key);
     setActiveConversationKey(key);
     setConversationId(key);
   }, [setActiveConversationKey]);
@@ -508,15 +498,23 @@ export function useConversationManager(
   const openConversation = useCallback((key: string, opts?: { title?: string; agentId?: string }) => {
     const id = String(key || "").trim();
     if (!id) return;
-    linkedRef.current = "";
-    const exists = conversationsRef.current.some((c: { key?: string }) => c.key === id);
-    if (!exists) {
-      const title = String(opts?.title || "").trim() || "Sub-agent";
-      addConversation({ key: id, label: title, timestamp: Date.now() }, "prepend");
+    settleLinked();
+    if (conversationsRef.current.some((c) => c.key === id)) {
+      opened.choose(id);
+    } else {
+      const entry = { key: id, label: String(opts?.title || "").trim() || "Sub-agent", timestamp: Date.now() };
+      opened.open(entry);
+      addConversation(entry, "prepend");
     }
     setActiveConversationKey(id);
     setConversationId(id);
   }, [addConversation, setActiveConversationKey]);
+
+  /** The person writes in the open conversation: it stays, also when the server does not have it yet. */
+  const keepOpenConversation = useCallback(() => {
+    const entry = conversationsRef.current.find((c) => c.key === conversationId);
+    if (entry) opened.write(entry);
+  }, [conversationId]);
 
   const handleRenameConversation = useCallback((convKey: string) => {
     const conv = conversations.find((c: any) => c.key === convKey);
@@ -567,6 +565,7 @@ export function useConversationManager(
   const handleDeleteConversation = useCallback(async (convKey: string, options: DeleteConversationOptions = {}) => {
     if (conversations.length === 1) return;
 
+    opened.remove(convKey);
     if (convKey === activeConversationKey) {
       const otherConv = conversations.find((c: any) => c.key !== convKey);
       if (otherConv) {
@@ -597,8 +596,11 @@ export function useConversationManager(
   ): Promise<string | undefined> => {
     if (conversations.length === 0) return undefined;
     const toDelete = [...conversations];
-    const newId = randomId();
-    setConversations([{ key: newId, label: "New Chat", timestamp: Date.now() }]);
+    const fresh = { key: randomId(), label: "New Chat", timestamp: Date.now() };
+    const newId = fresh.key;
+    opened.clear();
+    opened.create(fresh);
+    setConversations([fresh]);
     setActiveConversationKey(newId);
     setConversationId(newId);
     const headers = auth && isAuthenticated(auth) ? buildHeaders(auth) : null;
@@ -629,12 +631,15 @@ export function useConversationManager(
     handleNewConversation,
     handleConversationChange,
     openConversation,
+    keepOpenConversation,
     handleRenameConversation,
     handleRenameSubmit,
     handleDeleteConversation,
     handleDeleteAllConversations,
     persistConversationTitle,
     refreshConversationList: loadConversationList,
+    /** The conversation the address names is still wanted: no list held it yet and the person picked no other. */
+    linkedPending,
     /** List load failure, else the last delete failure; null when fine. */
     conversationListError: listLoadError ?? deleteError,
     dismissConversationListError,

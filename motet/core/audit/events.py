@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-01
+Last Modified: 2026-12-17
 
 Description:
     Every command leaves up to three audit events on its tenant's audit
@@ -735,16 +735,29 @@ class CommandAuditRecorder:
         self.approval_id = approval_id
 
     def _agent_id(self, outcome: Optional[Mapping[str, Any]]) -> str:
-        """The agent whose call or turn it was: a sub-agent's call names its parent agent, as the tool policy does."""
-        raw = self.envelope.get("metadata")
-        metadata: Mapping[str, Any] = raw if isinstance(raw, dict) else {}
-        agent = metadata.get("parent_agent_id") or metadata.get("agent_id")
+        """The agent the action is recorded under, and whose action record scope decides whether it is kept.
+
+        A tool call names its oversight agent: the agent whose turn it is
+        part of (a sub-agent's call its parent turn's), none for a call no
+        agent's turn started. A turn names its own agent: the one its
+        result names, else the one it was asked for, else the one its
+        command carried when it ended (a resumed turn's, from its
+        checkpoint). ``agent_id`` on the envelope's metadata is a label and
+        is not read.
+        """
+        from motet.core.activity.record import TURN_COMMAND_TYPES
+        from motet.core.oversight.oversight_agent import oversight_agent_of
+
+        if redis_text(self.envelope.get("command_type")) not in TURN_COMMAND_TYPES:
+            return redis_text(oversight_agent_of(self.envelope.get("metadata")) or "")
+        agent = None
+        if isinstance(outcome, Mapping) and isinstance(outcome.get("result"), dict):
+            data = outcome["result"].get("data")
+            agent = data.get("agent_id") if isinstance(data, dict) else None
         if not agent:
-            data = getattr(self.command, "data", None)
-            agent = getattr(data, "agent_id", None)
-        if not agent and isinstance(outcome, Mapping) and isinstance(outcome.get("result"), dict):
-            agent = (outcome["result"].get("data") or {}).get("agent_id") \
-                if isinstance(outcome["result"].get("data"), dict) else None
+            agent = getattr(getattr(self.command, "data", None), "agent_id", None)
+        if not agent:
+            agent = oversight_agent_of(getattr(getattr(self.command, "distributed_context", None), "metadata", None))
         return redis_text(agent or "")
 
     def _record_activity(self, status: str, error_class: str, duration: Any,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-17
 
 Description:
     REST API for inspecting and invoking registered distributed commands.
@@ -22,7 +22,7 @@ Dependencies:
     - motet.core.workers: global_invoker for command execution
     - interfaces.api.shared.auth: Principal authentication
     - motet.core.bundles.bundle_catalog: bundle catalog (command names and descriptors)
-    - motet.core.commands.api_exposure: which core commands a member may run here
+    - motet.core.commands.open_to: which core commands a member may run here
     - interfaces.api.shared.task_start: starting without waiting, or as a stream
 
 Usage:
@@ -34,11 +34,11 @@ Notes:
       with ``wait: false`` (202: task id, stream and result URLs) or
       ``Accept: text/event-stream`` (the task's stream; ``shared.task_start``).
       Leaving the stream does not cancel the command.
-    - Who runs a core command here is ``api_exposure``: a member runs the
-      member commands, a platform admin any; a platform command or a
-      runtime step is 403 for anyone else, and so is a core command not yet
-      classified. Detail rows carry ``api_access`` (member, platform,
-      runtime). A bundle command is decided by its targeting.
+    - Who runs a core command here is its ``open_to`` level: a member runs
+      those open to members, a platform admin any; an ``authors`` or
+      ``internal`` one is 403. List and detail rows carry ``open_to``
+      (``members``, ``authors`` or ``internal``). A bundle command is
+      ``members``, and decided by its targeting.
     - Command schema is derived from the data_class Pydantic model (if registered).
     - List/detail payloads include ``description`` from CommandRegistration
       (discovery/help prose) when present. Catalog-only bundle rows take
@@ -85,6 +85,7 @@ from pydantic import BaseModel, Field
 
 from ..shared.auth import get_current_principal, is_platform_admin
 from ..shared.errors import public_http_error, raise_for_dispatch_failure
+from ....core.commands.open_to import OpenTo, open_to_refusal
 from ....core.commands.public_errors import (
     PublicErrorCode,
     command_failed_error,
@@ -172,15 +173,13 @@ def _registration_to_dict(reg: Any) -> Dict[str, Any]:
         except Exception:
             schema = None
 
-    from ....core.commands.api_exposure import api_access
-
     description = str(getattr(reg, "description", "") or "").strip()
     command_type = str(reg.command_type)
     return {
         "command_type": command_type,
-        # Who runs it through the execute route: member, platform or runtime (core commands);
-        # a bundle's command is its targeting's to decide.
-        "api_access": api_access(command_type) or ("member" if not command_type.startswith("core.") else "platform"),
+        # Who can use it: members (this route, schedules, and all that authors covers),
+        # authors (workflow steps, turn hooks, bundle code) or internal (only Motet itself sends it).
+        "open_to": reg.open_to.value,
         "implementation_type": (
             reg.implementation_type.value
             if hasattr(reg.implementation_type, "value")
@@ -321,6 +320,7 @@ def _catalog_command_row(bundle_id: str, catalog: Dict[str, Any], command_type: 
     raw_schema = descriptor.get("schema")
     return {
         "command_type": command_type,
+        "open_to": OpenTo.MEMBERS.value,  # a bundle's command: its targeting and install decide who runs it
         "implementation_type": "BUNDLE",
         "version": catalog.get("bundle_version", ""),
         "bundle_id": bundle_id,
@@ -397,8 +397,6 @@ async def _dispatch_bundle_command(
     """
     from motet.core.commands.distributed import DistributedCommand
     from motet.core.commands.base_command_data import BaseCommandData
-    # EventPriority.NORMAL = 5 (avoid circular import via motet.core.events)
-    _EVENT_PRIORITY_NORMAL = 5
 
     task_id = str(uuid.uuid4())
     conversation_id = _resolve_execute_conversation_id(req)
@@ -422,9 +420,6 @@ async def _dispatch_bundle_command(
 
         def _get_default_timeout(self) -> int:
             return _timeout
-
-        def _get_default_priority(self) -> int:
-            return _EVENT_PRIORITY_NORMAL
 
         def _do_execute(self, worker_context: Dict[str, Any]) -> Dict[str, Any]:
             # Never runs in the API process — executes on the worker
@@ -651,7 +646,7 @@ async def get_command(
         "A member runs the model, tool, memory, conversation, artifact, agent and workflow commands "
         "and the commands of bundles installed for its organization; platform commands (seats, tenants, "
         "schedules, bundle deployment) and the runtime's own steps need the platform role here "
-        "(the command's `api_access` on GET /api/v1/commands/{command_type})."
+        "(the command's `open_to` on GET /api/v1/commands/{command_type}: `members`, `authors` or `internal`)."
     ),
     responses={
         200: {"description": "Command result; with Accept: text/event-stream, the task's stream (task_created first, end last)",
@@ -726,9 +721,7 @@ async def execute_command(
             return await _dispatch_bundle_command(resolved_type, req, principal, global_invoker, request)
 
         # Who may run it here: members run the member commands, a platform admin any.
-        from ....core.commands.api_exposure import execute_refusal
-
-        refusal = execute_refusal(reg.command_type, platform_admin=is_platform_admin(principal))
+        refusal = None if is_platform_admin(principal) else open_to_refusal(reg, needs=OpenTo.MEMBERS)
         if refusal:
             logger.warning("execute_command_refused", command_type=reg.command_type,
                            principal_id=getattr(principal, "id", ""), tenant_id=tenant_id)

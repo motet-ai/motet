@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-23
 
 Description:
     Conversations API for the Motet. Provides REST endpoints
@@ -25,6 +25,8 @@ Usage:
 
 Notes:
     - List/get/clear delegate to conversation commands.
+    - Get lists the caller's queued messages (``queue``); the ``queue`` routes change, delete or send one while it
+      waits for its turn.
     - Commands run on workers with MEMORY_OPERATIONS capability.
     - List rejects unknown surface_id values and agents the principal
       cannot see. The agent is a core agent or one of a bundle the
@@ -65,11 +67,14 @@ from ..shared.errors import (
 from ..shared.identity import get_principal_context
 from ..shared.models import PrincipalLabel, TurnCitation
 from ..shared.scope import ManageAppScope, admin_project_scope, get_manage_app_scope
+from ..shared.turn_delivery import delete_queued, edit_queued, send_queued
 from ....core.commands.public_errors import (
     PublicErrorCode,
     envelope_error,
     public_error,
 )
+from ....core.conversations.inbox import Owner
+from ....core.conversations.ownership import ConversationAccessDenied, require_not_owned_by_other_sync
 from ....core.conversations.transcript_replay import DEFAULT_PAGE_TURNS, MAX_PAGE_TURNS, parse_page_cursor
 from ....core.types import Principal
 
@@ -342,6 +347,19 @@ class ConversationModelCall(BaseModel):
     )
 
 
+class ConversationOffer(BaseModel):
+    """A card offering a new chat, as ``core.start_conversation`` showed it."""
+
+    offer_id: str = Field(..., description="Pass to POST /api/v1/conversations/{conversation_id}/start")
+    title: str = Field(default="", description="The new chat's title", json_schema_extra={"example": "Boat insurance"})
+    brief: str = Field(default="", description="What the new chat starts from, written by the agent")
+    mode: str = Field(
+        default="discuss",
+        description="discuss opens the new chat for the person to write in; do also sends the brief as their message",
+        json_schema_extra={"example": "discuss"},
+    )
+
+
 class ConversationToolSummary(BaseModel):
     """Short tool invocation for chat reload. No arguments or result body; a command's printed output's end."""
 
@@ -357,7 +375,8 @@ class ConversationToolSummary(BaseModel):
     )
     status: str = Field(
         ...,
-        description="Invocation outcome (success, error or auth_required), as the tool's stream frame reported it",
+        description=("Invocation outcome (success, error or auth_required), as the tool's stream frame reported it; "
+                     "no_result for a background call whose result the turn ended without"),
         json_schema_extra={"example": "success"},
     )
     code: Optional[str] = Field(
@@ -385,6 +404,57 @@ class ConversationToolSummary(BaseModel):
         description="The end of what a command printed (stdout, then stderr), at most 16 KB, for a shell call",
         json_schema_extra={"example": "added 212 packages in 6s\n"},
     )
+    conversation_offer: Optional[ConversationOffer] = Field(
+        default=None,
+        description="The new-chat card this call showed, for core.start_conversation",
+    )
+
+
+class ConversationBrief(BaseModel):
+    """Marks a message that is the brief a new chat was started with."""
+
+    from_conversation_id: str = Field(..., description="The conversation the agent wrote the brief in")
+
+
+class ConversationStartedFrom(BaseModel):
+    """The conversation this one was started from."""
+
+    conversation_id: str = Field(..., description="Its id")
+    title: Optional[str] = Field(default=None, description="Its title, when it has one")
+    exists: bool = Field(default=True, description="False once it has been deleted")
+
+
+class ConversationStartedChat(BaseModel):
+    """A new chat one of this conversation's cards created."""
+
+    offer_id: str = Field(..., description="The card's offer_id")
+    conversation_id: str = Field(..., description="The conversation it created")
+    exists: bool = Field(default=True, description="False once it has been deleted")
+
+
+class ConversationStartRequest(BaseModel):
+    """The person's click on a new-chat card."""
+
+    offer_id: str = Field(..., min_length=1, max_length=64, description="The card's offer_id")
+    title: str = Field(default="", max_length=200, description="The new chat's title",
+                       json_schema_extra={"example": "Boat insurance"})
+    brief: str = Field(
+        default="", max_length=8000,
+        description="For mode discuss: the brief written as the new chat's first message",
+    )
+    mode: Literal["discuss", "do"] = Field(
+        default="discuss",
+        description="discuss writes the brief and runs nothing; do writes nothing, and the caller sends the brief",
+    )
+
+
+class ConversationStartResponse(BaseModel):
+    """The chat the card created."""
+
+    conversation_id: str = Field(..., description="The new conversation's id")
+    created: bool = Field(..., description="False when an earlier click had created it")
+    agent_id: Optional[str] = Field(default=None, description="The agent it talks to, the original's",
+                                    json_schema_extra={"example": "core.default"})
 
 
 class ConversationSpawnChild(BaseModel):
@@ -485,11 +555,35 @@ class ConversationHistorySent(BaseModel):
     )
 
 
+class ConversationInboxMark(BaseModel):
+    """What the history says about a message that was sent while a turn was running, or asked by another chat."""
+
+    sender: Optional[str] = Field(default=None, description=("Who sent it: ``person`` for the person in the chat, ``parent`` for the agent "
+                                                              "that started this sub-agent, ``agent`` for the agent of another of the person's "
+                                                              "conversations that asked this one"),
+                                  json_schema_extra={"example": "person"})
+    message_id: Optional[str] = Field(default=None, description="The id the chat request was answered with",
+                                      json_schema_extra={"example": "msg-7f3a"})
+    sent_at: Optional[float] = Field(default=None, description="When it was sent, in epoch seconds",
+                                     json_schema_extra={"example": 1798000000.0})
+    answered: bool = Field(default=True, description="False when the turn ended before the agent read it",
+                           json_schema_extra={"example": True})
+    from_conversation_id: Optional[str] = Field(default=None, description="With sender ``agent``: the conversation "
+                                                                         "whose agent asked",
+                                               json_schema_extra={"example": "conv-7f3a"})
+    from_title: Optional[str] = Field(default=None, description="With sender ``agent``: that conversation's title",
+                                      json_schema_extra={"example": "Quarterly numbers"})
+
+
 class ConversationHistoryMessage(BaseModel):
     """One message in conversation history (canonical transcript replay shape)."""
 
     model_config = ConfigDict(extra="ignore")
 
+    brief: Optional[ConversationBrief] = Field(
+        default=None,
+        description="Set on the first message of a chat started from another one: the agent's brief, not the person's words",
+    )
     content: str = Field(
         default="",
         description="Message body text",
@@ -585,6 +679,13 @@ class ConversationHistoryMessage(BaseModel):
             "Same record the live end event carries. Used by chat UIs after reload; not model replay content."
         ),
     )
+    inbox: Optional[ConversationInboxMark] = Field(
+        default=None,
+        description=(
+            "Set on a user message that was sent while a turn was running: who sent it, and whether the "
+            "agent answered it. The message belongs to that turn and stands where the agent read it."
+        ),
+    )
     stopped: Optional[bool] = Field(
         default=None,
         description=(
@@ -669,6 +770,60 @@ class ConversationSummary(BaseModel):
                                          json_schema_extra={"example": "2026-10-12T18:40:00+00:00"})
 
 
+class QueuedConversationMessage(BaseModel):
+    """A message that waits for a turn of its own."""
+
+    message_id: str = Field(..., description="The message's id", json_schema_extra={"example": "msg_7f3a"})
+    text: str = Field(..., description="What it says", json_schema_extra={"example": "Then write the release note"})
+    attachments: List[ConversationHistoryAttachment] = Field(default_factory=list, description="Files sent with it")
+    sent_at: float = Field(..., description="When it was sent, in Unix seconds",
+                           json_schema_extra={"example": 1798761600.0})
+    place: int = Field(..., description="Its place in the queue, from 1", json_schema_extra={"example": 1})
+
+
+class ConversationQueue(BaseModel):
+    """A conversation's queued messages."""
+
+    held: Optional[Literal["stopped", "failed", "limit", "auth_required", "expired", "refused"]] = Field(
+        None,
+        description=(
+            "Why the queue waits for the person, or null when it runs on its own after the current turn. The last "
+            "turn was `stopped`, `failed`, reached a `limit`, needed a sign-in (`auth_required`) or its approval "
+            "`expired`; or the next message's turn was `refused` (access or spend). Sending a queued message lets "
+            "the rest go on."
+        ),
+        json_schema_extra={"example": "stopped"},
+    )
+    messages: List[QueuedConversationMessage] = Field(default_factory=list, description="In the order they run")
+
+
+class QueuedMessageEdit(BaseModel):
+    """What a queued message should say."""
+
+    text: str = Field(..., min_length=1, description="The new text; its files and settings stay",
+                      json_schema_extra={"example": "Then write the release note, in German"})
+
+
+class QueuedMessageSent(BaseModel):
+    """What became of a queued message that was sent now."""
+
+    message_id: str = Field(..., description="The message's id", json_schema_extra={"example": "msg_7f3a"})
+    outcome: Literal["started", "joined", "held"] = Field(
+        ...,
+        description=(
+            "`started`: it runs as a turn of its own. `joined`: it joined the running turn, whose stream carries a "
+            "`steered` frame. `held`: its turn may not start, and it waits in the queue"
+        ),
+        json_schema_extra={"example": "started"},
+    )
+    task_id: Optional[str] = Field(
+        None,
+        description="The turn to follow at /api/v1/tasks/{task_id}/events; null while the running turn stores its "
+                    "reply (its `end` frame names the next one)",
+        json_schema_extra={"example": "task-xyz789"},
+    )
+
+
 class ConversationDetailResponse(ConversationParentage):
     """Response model for conversation details."""
     conversation_id: str = Field(..., description="Conversation ID", json_schema_extra={"example": "conv-123"})
@@ -712,6 +867,16 @@ class ConversationDetailResponse(ConversationParentage):
             "agent (e.g. core.subagent on a spawn child)."
         ),
         json_schema_extra={"example": "core.subagent"},
+    )
+    queue: ConversationQueue = Field(
+        default_factory=lambda: ConversationQueue(held=None),
+        description="The caller's messages that wait for a turn of their own, in the order they run",
+    )
+    started_from: Optional[ConversationStartedFrom] = Field(
+        None, description="The conversation this one was started from, or null",
+    )
+    started: List[ConversationStartedChat] = Field(
+        default_factory=list, description="The new chats this conversation's cards created",
     )
 
 
@@ -945,6 +1110,7 @@ async def get_conversation(
     (artifact-backed images from this turn), **citations** (sources the
     turn's tools showed the model: file places and links), and
     **spawn_children** when this turn created isolated spawn conversations,
+    **inbox** on a message sent while a turn was running,
     and **stopped** on a reply the person stopped (its text is what had
     streamed). The conversation includes **parent_conversation_id** (null for root chats).
     The history is one page: the newest ``page_size`` turns (50 unless set),
@@ -957,9 +1123,123 @@ async def get_conversation(
         parse_page_cursor(cursor)
     except ValueError:
         raise HTTPException(status_code=422, detail="cursor is not a next_cursor this endpoint returned")
-    return await _conversation_detail(conversation_id, project_id=project_id, tenant_id=tenant_id,
-                                      principal_id=principal_id, operation="get_conversation",
-                                      cursor=cursor, page_size=page_size)
+    detail = await _conversation_detail(conversation_id, project_id=project_id, tenant_id=tenant_id,
+                                        principal_id=principal_id, operation="get_conversation",
+                                        cursor=cursor, page_size=page_size)
+    # Read once the command has answered: it has checked that the conversation is the caller's.
+    detail.queue = await asyncio.to_thread(_queue_of, tenant_id, conversation_id)
+    await asyncio.to_thread(_name_askers, detail, project_id, tenant_id, principal_id)
+    return detail
+
+
+def _name_askers(detail: Any, project_id: str, tenant_id: str, principal_id: str) -> None:
+    """Title each chat that asked this one as it is titled now; it may have had none when it asked."""
+    from ....core.conversations.registry import get_conversation_sync
+
+    titles: Dict[str, str] = {}
+    for message in detail.history:
+        mark = message.inbox
+        if mark is None or not mark.from_conversation_id:
+            continue
+        asker = mark.from_conversation_id
+        if asker not in titles:
+            row = get_conversation_sync(project_id, tenant_id, principal_id, asker)
+            titles[asker] = str((row or {}).get("title") or "")
+        mark.from_title = titles[asker] or mark.from_title
+
+
+def _queue_of(tenant_id: str, conversation_id: str) -> ConversationQueue:
+    from ....core.conversations.inbox import ConversationInbox
+
+    found = ConversationInbox(tenant_id, conversation_id).queue()
+    return ConversationQueue.model_validate({
+        "held": found.held or None,
+        "messages": [{**entry, "attachments": entry.get("attachments") or [], "place": place}
+                     for place, entry in enumerate(found.entries, start=1)],
+    })
+
+
+async def _queue_owner(conversation_id: str, principal: Principal) -> Owner:
+    """Who acts on the conversation's queue; 403 when the conversation is another person's."""
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    try:
+        await asyncio.to_thread(require_not_owned_by_other_sync, project_id=project_id, tenant_id=tenant_id,
+                                principal_id=principal_id, conversation_id=conversation_id)
+    except ConversationAccessDenied as exc:
+        raise PublicHTTPException(public_error(PublicErrorCode.ACCESS_DENIED)) from exc
+    return Owner(tenant_id, project_id, principal_id)
+
+
+_QUEUE_RESPONSES: Dict[Any, Dict[str, Any]] = {
+    403: _ERROR_RESPONSES[403],
+    409: {"description": "The message is no longer queued: its turn has started, or it was deleted "
+                         "(code not_queued)"},
+}
+
+
+@router.put(
+    "/{conversation_id}/queue/{message_id}",
+    summary="Change a queued message",
+    response_model=ConversationQueue,
+    response_description="The conversation's queue",
+    responses={200: {"description": "Message changed"}, **_QUEUE_RESPONSES},
+)
+async def edit_queued_message(
+    conversation_id: str,
+    message_id: str,
+    body: QueuedMessageEdit,
+    principal: Principal = Depends(get_current_principal),
+):
+    """Change what a message says while it waits for its turn; its files, settings and place stay."""
+    owner = await _queue_owner(conversation_id, principal)
+    await asyncio.to_thread(edit_queued, owner, conversation_id, message_id, body.text)
+    return await asyncio.to_thread(_queue_of, owner.tenant_id, conversation_id)
+
+
+@router.delete(
+    "/{conversation_id}/queue/{message_id}",
+    summary="Delete a queued message",
+    response_model=ConversationQueue,
+    response_description="The conversation's queue",
+    responses={200: {"description": "Message deleted"}, **_QUEUE_RESPONSES},
+)
+async def delete_queued_message(
+    conversation_id: str,
+    message_id: str,
+    principal: Principal = Depends(get_current_principal),
+):
+    """Take a message off the queue before its turn starts."""
+    owner = await _queue_owner(conversation_id, principal)
+    await asyncio.to_thread(delete_queued, owner, conversation_id, message_id)
+    return await asyncio.to_thread(_queue_of, owner.tenant_id, conversation_id)
+
+
+@router.post(
+    "/{conversation_id}/queue/{message_id}/send",
+    summary="Send a queued message now",
+    response_model=QueuedMessageSent,
+    response_description="What became of the message",
+    responses={
+        200: {"description": "Message sent, or held when its turn may not start"},
+        403: _ERROR_RESPONSES[403],
+        409: {"description": "The message is no longer queued (code not_queued), or it asks for a turn the running "
+                             "one cannot become (code turn_running)"},
+    },
+)
+async def send_queued_message(
+    conversation_id: str,
+    message_id: str,
+    principal: Principal = Depends(get_current_principal),
+):
+    """
+    Send a queued message without waiting for its place. With a turn running it joins that turn; otherwise it
+    starts one. A held queue goes on after it.
+    """
+    owner = await _queue_owner(conversation_id, principal)
+    sent = await asyncio.to_thread(send_queued, owner, conversation_id, message_id)
+    outcome: Literal["started", "joined", "held"] = (
+        "started" if sent.outcome == "started" else "joined" if sent.outcome == "joined" else "held")
+    return QueuedMessageSent(message_id=message_id, task_id=sent.task_id or None, outcome=outcome)
 
 
 async def _conversation_detail(conversation_id: str, *, project_id: str, tenant_id: str, principal_id: str,
@@ -990,6 +1270,8 @@ async def _conversation_detail(conversation_id: str, *, project_id: str, tenant_
         cost_usd=_conversation_priced_cost(tenant_id, conversation_id),
         turn_agent_id=data.get("turn_agent_id"),
         parent_conversation_id=data.get("parent_conversation_id"),
+        started_from=data.get("started_from"),
+        started=data.get("started") or [],
     )
 
 
@@ -1023,6 +1305,51 @@ async def _clear_as(conversation_id: str, *, project_id: str, tenant_id: str, pr
     )
     data = await _run_conversation_command(command, operation=operation, conversation_id=conversation_id)
     return _clear_response(conversation_id, data)
+
+
+@router.post(
+    "/{conversation_id}/start",
+    summary="Create the chat a new-chat card offers",
+    description=(
+        "The person's click on a card core.start_conversation showed in this conversation. Creates a conversation "
+        "with the same project and agent that records this one; a second click answers with the same conversation. "
+        "With mode discuss the brief is its first message and nothing runs; with mode do, send the brief to the "
+        "returned conversation_id through the chat endpoint"
+    ),
+    response_model=ConversationStartResponse,
+    response_description="The new conversation",
+    responses={
+        200: {"description": "The conversation, new or already created"},
+        409: {"description": "No conversation can be created from this card, with why"},
+        **_ERROR_RESPONSES,
+    },
+)
+async def start_conversation_from(
+    conversation_id: str,
+    body: ConversationStartRequest,
+    principal: Principal = Depends(get_current_principal),
+):
+    """Create the conversation a card offers, or answer with the one it already created."""
+    from motet.core.commands.builtin.conversation import conversation_start as conversation_start_cmd
+    from motet.core.commands.command_data_classes import StartConversationData
+
+    project_id, tenant_id, principal_id = get_principal_context(principal)
+    command = _distributed_command(
+        conversation_start_cmd,
+        task_id=str(uuid4()),
+        conversation_id=conversation_id,
+        data=StartConversationData(conversation_id=conversation_id, offer_id=body.offer_id, title=body.title,
+                                   brief=body.brief, mode=body.mode),
+        project_id=project_id,
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+    )
+    data = await _run_conversation_command(command, operation="start_conversation_from",
+                                           conversation_id=conversation_id)
+    if data.get("refused"):
+        raise HTTPException(status_code=409, detail=str(data["refused"]))
+    return ConversationStartResponse(conversation_id=data["conversation_id"], created=bool(data.get("created")),
+                                     agent_id=data.get("agent_id"))
 
 
 @router.post(

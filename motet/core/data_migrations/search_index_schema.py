@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-17
 
 Description:
     Compares each tenant's memory vector index (``imf_memory_vectors_idx:{T}``)
@@ -51,6 +51,7 @@ Notes:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import structlog
@@ -168,29 +169,12 @@ def current_definition(memory_base: str, chunk_base: str) -> Definition:
     return _definition
 
 
-def _index_names(redis: Any, wanted: Optional[set], bases: Tuple[str, str]) -> List[str]:
-    """Every index name to check: ``FT._LIST`` on every instance, or on each wanted tenant's own Valkey.
+def _index_names(redis: Any, wanted: Optional[set]) -> List[str]:
+    """Every index name to check: on the ``wanted`` tenants' own Valkeys (``covering``), else on every one reached."""
+    from motet.core.distributed.plane_router import covering
 
-    A routing client sends a bare ``FT._LIST`` to every Valkey it has
-    reached, a sleeping tenant's included; with a tenant list it is sent to
-    those tenants' Valkeys only. A plain client (one instance) lists once.
-    """
-    router = getattr(redis, "_router", None)
-    if wanted is None or router is None:
-        return sorted(redis_text(n) for n in (redis.execute_command("FT._LIST") or []))
-    from motet.core.valkey_gateway.planes import INDEX, PLATFORM_PLANE, TENANT, Plane, tenant_segment
-
-    names: set = set()
-    seen: set = set()
-    for tenant_id in sorted(wanted):
-        # The platform's own tenants (``platform``, the shared discovery identity) keep their indexes on its Valkey.
-        plane = Plane(TENANT, tenant_id) if tenant_segment(tenant_id) else PLATFORM_PLANE
-        client = router.client_for("FT._LIST", INDEX, [plane])
-        if id(client) in seen:
-            continue
-        seen.add(id(client))
-        names.update(redis_text(n) for n in (client.execute_command("FT._LIST") or []))
-    return sorted(names)
+    with covering(*wanted) if wanted is not None else nullcontext():
+        return sorted({redis_text(n) for n in (redis.execute_command("FT._LIST") or [])})
 
 
 def schema_fingerprint(bases: Optional[Tuple[str, str]] = None, definition: Optional[Definition] = None) -> str:
@@ -217,7 +201,7 @@ def check_search_indexes(
     definition = definition or current_definition(memory_base, chunk_base)
     wanted = set(tenants) if tenants else None
     reports: List[Report] = []
-    for raw in _index_names(redis, wanted, (memory_base, chunk_base)):
+    for raw in _index_names(redis, wanted):
         base, _, tenant_id = raw.partition(":")
         if base not in (memory_base, chunk_base) or not tenant_id or (wanted is not None and tenant_id not in wanted):
             continue

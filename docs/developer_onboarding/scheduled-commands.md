@@ -9,7 +9,7 @@ For the builder whose agent or command has to run when nobody is asking: tomorro
 | A person, in a chat | They ask an agent ("send me this every Monday"). The agent calls `core.schedule_command`, and the person approves the schedule before it exists | The person's, listed under **Automations** in Chat Explorer |
 | Your bundle's code | `motet.schedules.create(...)` inside a command or a tool | The person the command runs as, or one of the bundle's service principals |
 | An `app` bundle, for every organization that installs it | One file for each schedule, `schedules/<name>.yaml` | The bundle's |
-| You, from a terminal or the API | `motet schedules create`, or `POST /api/v1/schedules/` | Yours |
+| You, from a terminal or the API | `motet schedules create`, or `POST /api/v1/schedules` | Yours |
 
 ## Create one from your code
 

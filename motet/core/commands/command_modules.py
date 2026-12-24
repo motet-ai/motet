@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-21
 
 Description:
     The modules whose import registers the runtime's own command types, and
@@ -70,6 +70,7 @@ COMMAND_MODULES: Tuple[str, ...] = (
     "motet.core.commands.builtin.conversation",
     "motet.core.commands.builtin.admin_read",
     "motet.core.commands.builtin.conversation_shelf",
+    "motet.core.commands.builtin.conversation_turn",
     "motet.core.commands.builtin.conversation_analysis",
     "motet.core.commands.builtin.derivation",
     "motet.core.commands.builtin.devices",
@@ -81,7 +82,6 @@ COMMAND_MODULES: Tuple[str, ...] = (
     "motet.core.commands.builtin.previews",
     "motet.core.commands.builtin.rag",
     "motet.core.commands.builtin.schedule",
-    "motet.core.commands.builtin.sync_user_workflow",
     "motet.core.commands.builtin.tenancy",
     "motet.core.commands.builtin.tool",
     "motet.core.commands.builtin.transform",

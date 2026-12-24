@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-17
+Last Modified: 2026-12-21
 
 Description:
     Unit tests for the worker tool-roster side key: the detailed tool list is
@@ -161,7 +161,7 @@ def test_the_roster_read_drops_a_registration_fragment_and_keeps_the_workers(ser
     monkeypatch.setattr(service, "_seat_view", lambda: None)
     monkeypatch.setattr(service, "fleet_scopes", lambda: [""])
     monkeypatch.setattr(service.redis_client, "smembers", lambda key: {"core_a", "core_gone"}, raising=False)
-    monkeypatch.setattr(service, "_hgetall_many", lambda keys: [rows[k] for k in keys])
+    monkeypatch.setattr(service, "_hgetall_many", lambda keys, what="": [rows[k] for k in keys])
     assert list(service.get_all_workers()) == ["core_a"]
     calls = service.redis_client.calls
     assert ("delete", "worker:registration:core_gone", "worker:tools:core_gone") in calls

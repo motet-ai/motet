@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-17
 
 Description:
     What keeps a command off a minted seat that is no longer running. The
@@ -43,7 +43,7 @@ import pytest
 
 from motet.core.distributed.worker_readiness import WorkerInfo, WorkerState
 from motet.core.workers.routing import worker_router as wr
-from motet.core.workers.routing.strategies.base import RoutingContext, RoutingPriority
+from motet.core.workers.routing.strategies.base import RoutingContext
 
 
 def _info(worker_id: str, *, stamp: str = "firecracker") -> WorkerInfo:
@@ -65,7 +65,7 @@ def _router(monkeypatch: pytest.MonkeyPatch, rows: Dict[str, WorkerInfo], *, pub
     readiness = SimpleNamespace(routing_workers=lambda tenant_id: (dict(rows), published),
                                 get_worker_info=lambda wid: rows.get(wid))
     router = wr.WorkerRouter(readiness)
-    context = RoutingContext(command_type="core.agent_turn", component="core", priority=RoutingPriority.NORMAL,
+    context = RoutingContext(command_type="core.agent_turn", component="core",
                              timeout_seconds=60, tenant_id="acme")
     monkeypatch.setattr(wr.RoutingContext, "from_command", staticmethod(lambda command: context.model_copy()))
     return router

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-23
+Last Modified: 2026-12-24
 
 Description:
     Verifies ModelSpec.released_at backfill and live-matrix canary selection
@@ -51,18 +51,18 @@ def test_openai_and_anthropic_flagship_released_at() -> None:
 
 def test_default_live_cases_prefer_newest_month_then_cheapest() -> None:
     """
-    OpenAI newest month is September 2026 (gpt-6-astra, gpt-6-luna) → cheapest gpt-6-luna.
-    Anthropic newest month is October 2026 (haiku-5-5) → haiku-5-5.
+    OpenAI newest month is December 2026 (gpt-6.3-astra).
+    Anthropic newest month is December 2026 (opus-5-6, sonnet-5-6) → cheapest sonnet-5-6.
     Gemini newest month includes flash-lite → cheapest flash-lite preview.
     """
     cases = dict(default_live_cases())
-    assert cases["openai"] == "gpt-6-luna"
-    assert cases["anthropic"] == "claude-haiku-5-5"  # newest month (October 2026)
-    assert cases["gemini"] == "gemini-3.1-flash-lite-preview"
-    assert cases["moonshot"] == "kimi-k3"
+    assert cases["openai"] == "gpt-6.3-astra"
+    assert cases["anthropic"] == "claude-sonnet-5-6"
+    assert cases["gemini"] == "gemini-helium"
+    assert cases["moonshot"] == "kimi-k3.1-pro"
     assert cases["deepseek"] == "deepseek-flash"
-    assert cases["xai"] == "grok-4.6"
-    assert cases["meta"] == "muse-spark-1.2"
+    assert cases["xai"] == "grok-4.7"
+    assert cases["meta"] == "muse-spark-1.3"
 
 
 def test_alias_keys_not_selected_as_live_canary() -> None:

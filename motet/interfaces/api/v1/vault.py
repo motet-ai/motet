@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-23
 
 Description:
     Vault API for the Motet distributed framework.
@@ -180,6 +180,10 @@ Notes:
       (``_seat_entry_request``): the lease's tenant, the seat role the
       route allows, the principal, and the running command's user grant.
       Each route's rules are an ``_EntryGuard``.
+    - ``/entry-reach`` takes what ``/entry-describe`` does and answers where
+      a person's app sign-in reaches (the accounts the app is installed on,
+      asked of the provider) and the app's install link, for the note an
+      agent reads beside that service's tool results.
     - ``/entry-describe`` and ``/entry-remove`` take only a worker seat's
       lease, acting for one of its tenant's people under the running
       command's user grant: what the agent's own lockbox tools ask.
@@ -213,6 +217,7 @@ from ....core.security.vault_service import (
 )
 from ....core.security.vault_client import get_vault_client
 from ....core.security.record_errors import RecordUnreadable, VaultUnavailable
+from ....core.security.tenant_key_versions import kek_tenant
 from ....core.security.vault_record import PLATFORM_HOME
 from ..shared.auth import (
     get_current_principal,
@@ -1213,19 +1218,6 @@ async def get_vault_metrics(principal: Principal = Depends(get_current_principal
         )
 
 
-_PREVIOUS_KEK_SUFFIX = ":previous"
-
-
-def _kek_tenant(credential_key: str) -> Optional[str]:
-    """The tenant a KEK credential key names (``:previous`` stripped); None for any other key."""
-    if not credential_key.startswith(TENANT_KEK_CREDENTIAL_PREFIX):
-        return None
-    named = credential_key[len(TENANT_KEK_CREDENTIAL_PREFIX):]
-    if named.endswith(_PREVIOUS_KEK_SUFFIX):
-        named = named[: -len(_PREVIOUS_KEK_SUFFIX)]
-    return named or None
-
-
 def _enforce_tenant_kek_scope(credential_key: str, tenant_id: Optional[str], *, bundle_seat: bool = False) -> None:
     """Block cross-tenant KEK access from seats.
 
@@ -1237,12 +1229,8 @@ def _enforce_tenant_kek_scope(credential_key: str, tenant_id: Optional[str], *, 
     """
     if not credential_key.startswith(TENANT_KEK_CREDENTIAL_PREFIX):
         return
-    requested_tenant = credential_key[len(TENANT_KEK_CREDENTIAL_PREFIX):]
-    # ``encryption:tenant:{tid}:previous`` is the KEK a rotation replaced: the
-    # same tenant's key, under the same check (D6). It used to parse as the
-    # tenant "{tid}:previous" and be refused for everyone.
-    if requested_tenant.endswith(_PREVIOUS_KEK_SUFFIX):
-        requested_tenant = requested_tenant[: -len(_PREVIOUS_KEK_SUFFIX)]
+    # A kept version (``encryption:tenant:{tid}:v{n}``) is the same tenant's key, under the same check.
+    requested_tenant = kek_tenant(credential_key) or ""
     # The one shared tenant a seat may read: MCP discovery
     # instances run as ``discovery-tenant``. Everything the platform sends a
     # seat, and everything a seat sends the platform, is encrypted under the
@@ -1411,6 +1399,15 @@ async def resolve_credential(
             logger.info("vault_resolve_platform_key_refused", provider=platform_provider, tenant_id=tenant_id,
                         reason=refusal)
             raise HTTPException(status_code=403, detail=refusal)
+    from ....core.models.endpoint_store import OPERATOR_ROW
+
+    if body.credential_key == OPERATOR_ROW:
+        if not _is_worker_seat(claims):
+            logger.warning("vault_resolve_operator_endpoints_refused", tenant_id=tenant_id,
+                           seat_role=claims.get("seat_role"))
+            raise HTTPException(status_code=403, detail="Only a worker seat resolves the operator's model endpoints")
+        return VaultResolveResponse(ok=True, found=True, error_code=None, error_message=None,
+                                    credential_data=_operator_endpoints_for(tenant_id))
     # The organization's own read names no person: it reads the tenant row as the seat itself.
     principal_id = own_principal_id if organization_read else _resolve_as(own_principal_id, body.principal_id,
                                                                            body.credential_key)
@@ -1432,7 +1429,7 @@ async def resolve_credential(
     # that tenant (the caller's own, or ``discovery-tenant``); looking it up
     # inside the caller's tenant would find nothing for the shared one.
     # Every other key stays inside the caller's tenant.
-    lookup_tenant_id = _kek_tenant(body.credential_key) or tenant_id
+    lookup_tenant_id = kek_tenant(body.credential_key) or tenant_id
 
     try:
         vault_service = get_vault_service()
@@ -1529,6 +1526,17 @@ def _platform_key_refusal(tenant_id: Optional[str], provider: str) -> Optional[s
 def _is_worker_seat(claims: Dict[str, Any]) -> bool:
     """A worker seat's lease: the seats that make model calls for their tenant."""
     return claims.get("seat_role") == "worker"
+
+
+def _operator_endpoints_for(tenant_id: Optional[str]) -> Dict[str, Any]:
+    """The operator's model endpoints that ``tenant_id`` may use, with their sign-ins, from this process's settings."""
+    from ....core.models.endpoint_store import load_operator_settings
+
+    settings = load_operator_settings()
+    document = settings.document()
+    document["endpoints"] = [entry for entry in document["endpoints"]
+                             if _platform_key_refusal(tenant_id, str(entry["name"])) is None]
+    return document
 
 
 class _NoVaultRows:
@@ -2225,6 +2233,29 @@ class VaultEntryDescribeResponse(BaseModel):
                                                                        "allowed": True, "on": True}]})
 
 
+class VaultEntryInstallation(BaseModel):
+    """One account or organization an app's sign-in reaches."""
+    account: str = Field(..., description="The account or organization the app is installed on",
+                         json_schema_extra={"example": "acme-corp"})
+    repositories: str = Field(default="", description="all: every repository there; selected: the ones chosen when "
+                              "the app was installed; empty when the provider does not say",
+                              json_schema_extra={"example": "selected"})
+
+
+class VaultEntryReachResponse(BaseModel):
+    """Where a person's app sign-in reaches. It has no field for the value."""
+    known: bool = Field(..., description="False when there is nothing to say: the entry is no app's sign-in, it cannot "
+                                         "be used, or the provider gave no answer", json_schema_extra={"example": True})
+    title: str = Field(default="", description="The service's name", json_schema_extra={"example": "GitHub"})
+    installations: List[VaultEntryInstallation] = Field(
+        default_factory=list, description="The accounts the app is installed on that the sign-in can use; empty with "
+        "known true when it is installed on none",
+        json_schema_extra={"example": [{"account": "acme-corp", "repositories": "selected"}]})
+    install_url: str = Field(default="", description="Where a person installs the app or adds repositories to it; "
+                             "empty when the platform names no app",
+                             json_schema_extra={"example": "https://github.com/apps/motet-acme/installations/new"})
+
+
 class VaultEntryRemoveResponse(BaseModel):
     """What a removal asked by a worker seat did."""
     removed: bool = Field(..., description="True when an entry was removed; false when the person had none there",
@@ -2268,6 +2299,36 @@ async def seat_lockbox_entry_describe(
 
 
 @router.post(
+    "/entry-reach",
+    response_model=VaultEntryReachResponse,
+    responses={200: {"description": "Where the sign-in reaches, or that it is not known"}, **_SEAT_ENTRY_RESPONSES},
+)
+async def seat_lockbox_entry_reach(
+    body: VaultEntryRequest,
+    request: Request,
+    principal: Principal = Depends(_get_seat_lease_principal),
+) -> VaultEntryReachResponse:
+    """
+    Where a person's app sign-in reaches, for a worker seat running that person's command.
+
+    The accounts the app is installed on, as the provider lists them for
+    the sign-in now, and the app's install link. Never a value: the agent
+    reads it beside the service's tool results, which leave out what the
+    app was not given without saying so.
+    """
+    from ....core.security.lockbox import get_lockbox
+
+    tenant_id, _claims = _seat_entry_request(principal, request, _WORKER_ENTRY_GUARD, entry=body.entry,
+                                             principal_id=body.principal_id, project_id=body.project_id)
+    found = await get_lockbox().reach(body.entry, tenant_id, body.project_id, body.principal_id)
+    if found is None:
+        return VaultEntryReachResponse(known=False)
+    return VaultEntryReachResponse(
+        known=True, title=found.title, install_url=found.install_url,
+        installations=[VaultEntryInstallation(**item.to_dict()) for item in found.installations])
+
+
+@router.post(
     "/entry-remove",
     response_model=VaultEntryRemoveResponse,
     responses={200: {"description": "Whether an entry was removed, and which"}, **_SEAT_ENTRY_RESPONSES},
@@ -2306,7 +2367,7 @@ class VaultRecordResponse(BaseModel):
         "a boolean for put, delete and exists, a list of [home, credential_id] pairs for list, "
         "a tenant id or null for locate",
         json_schema_extra={"example": {"home": "acme", "credential_id": "zoom_oauth",
-                                       "encrypted_data": "Z0FBQUFB...", "metadata": {"scope": "principal"},
+                                       "encrypted_data": "mv1.3f9c21aa.q0Zk...", "metadata": {"scope": "principal"},
                                        "expires_at": None}},
     )
 

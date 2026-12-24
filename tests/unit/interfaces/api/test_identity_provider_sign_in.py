@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-18
 
 Description:
     What the API makes of a bearer token from an organization's identity
@@ -13,7 +13,9 @@ Description:
     ``limited`` principal of the provider's project, a browser page's
     origin must be one the provider lists, only the routes the role's
     table opens answer, and which refusals count as failed sign-ins.
-    Nothing but a provider gives the ``limited`` role.
+    Nothing but a provider gives the ``limited`` role. A person the
+    organization disabled is refused with a token that verifies, and
+    after they are enabled a token issued before it stays refused.
 
 Dependencies:
     - motet.core.security.auth / motet.interfaces.api.shared.auth: the code under test
@@ -134,6 +136,71 @@ def test_a_disabled_provider_signs_nobody_in(client: TestClient, key: Any, memor
     memory_records["identity_providers"].set_disabled("acme", "portal", True)
     forget_providers("acme")
     assert _get(client, signed(key[0])).status_code == 401
+
+
+@pytest.fixture
+def grant_store(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The user-grant store in memory: disabling a person writes it before the cut-off record."""
+    from tests.fixtures.memory_redis import MemoryRedis, mark_records_whole
+
+    store = mark_records_whole(MemoryRedis())
+    monkeypatch.setattr("motet.core.security.user_grant_revocations._redis", lambda: store)
+    return store
+
+
+def test_a_disabled_persons_token_is_refused_and_not_counted(client: TestClient, key: Any, grant_store: Any) -> None:
+    from motet.core.security.principal_cutoffs import disable_person
+
+    token = signed(key[0], sub="user-17")
+    assert _get(client, token).status_code == 200
+    disable_person("acme", "idp:portal:user-17", actor="admin-1")
+    for _ in range(4):  # more than the failed sign-in limit: a cut-off person is not a guessed credential
+        answer = _get(client, token)
+        assert answer.status_code == 403 and "disabled" in answer.json()["detail"]
+    assert _get(client, signed(key[0], sub="user-17")).status_code == 403  # a new token is no way back in
+    assert _get(client, signed(key[0], sub="user-18")).status_code == 200  # nobody else is cut off
+
+
+def test_enabling_a_person_leaves_the_tokens_they_held_revoked(
+        client: TestClient, key: Any, grant_store: Any, memory_records: Dict[str, Any]) -> None:
+    from motet.core.security.principal_cutoffs import Cutoff, disable_person, enable_person, forget_cutoffs
+
+    held = signed(key[0], sub="user-17", issued=time.time() - 60)
+    assert _get(client, held).status_code == 200
+    disable_person("acme", "idp:portal:user-17", actor="admin-1")
+    enable_person("acme", "idp:portal:user-17", actor="admin-1")
+    # They were enabled ten seconds ago: the token from a minute ago is revoked, one issued now is not.
+    memory_records["principal_cutoffs"].rows[("acme", "idp:portal:user-17")] = Cutoff(False, time.time() - 10)
+    forget_cutoffs("acme")
+    for _ in range(4):  # not counted as failed sign-ins
+        answer = _get(client, held)
+        assert answer.status_code == 401 and answer.json()["detail"] == "token revoked"
+        assert 'error_description="token revoked"' in answer.headers["www-authenticate"]
+    assert _get(client, signed(key[0], sub="user-17")).status_code == 200
+
+
+def test_signing_a_person_out_revokes_what_they_hold_and_nobody_elses(
+        client: TestClient, key: Any, memory_records: Dict[str, Any]) -> None:
+    from motet.core.security.principal_cutoffs import Cutoff, forget_cutoffs, sign_out_person
+
+    held, other = signed(key[0], sub="user-17", issued=time.time() - 60), signed(key[0], sub="user-18")
+    assert _get(client, held).status_code == 200 and _get(client, other).status_code == 200
+    sign_out_person("acme", "idp:portal:user-17", actor="admin-1")
+    memory_records["principal_cutoffs"].rows[("acme", "idp:portal:user-17")] = Cutoff(False, time.time() - 10)
+    forget_cutoffs("acme")
+    answer = _get(client, held)
+    assert answer.status_code == 401 and answer.json()["detail"] == "token revoked"
+    assert _get(client, signed(key[0], sub="user-17")).status_code == 200  # the token their app fetches next
+    assert _get(client, other).status_code == 200
+
+
+def test_cut_offs_that_cannot_be_read_answer_503(client: TestClient, key: Any, memory_records: Dict[str, Any]) -> None:
+    from motet.core.security.principal_cutoffs import forget_cutoffs
+
+    memory_records["principal_cutoffs"].fail = RuntimeError("catalog down")
+    forget_cutoffs()
+    for _ in range(4):
+        assert _get(client, signed(key[0])).status_code == 503
 
 
 def test_keys_or_a_record_that_cannot_be_read_answer_503_without_counting(

@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Ant Design X adapter for the shared useConversationManager hook.
@@ -30,7 +30,7 @@
  *       organizations share localStorage.
  *     - A conversation the address names (``/chat/<organization>/c/<id>``)
  *       opens as soon as a list holds it; ``waitingForLinked`` is true
- *       until then. When the server's list does not hold it, the person is
+ *       until then, or until the person opens another. When the server's list does not hold it, the person is
  *       told once, unless this browser was already on that conversation (a
  *       reload of a chat with no messages yet).
  *     - The boot cache is read only for the principal that wrote it; a
@@ -123,5 +123,5 @@ export function useConversation(auth?: AuthState | null, scope?: ConversationLis
     return () => window.clearTimeout(timer);
   }, [linkedMissing, reached, linked.wasHere]);
 
-  return { ...manager, waitingForLinked: Boolean(linked.id) && !reached && !linkedMissing };
+  return { ...manager, waitingForLinked: manager.linkedPending && !reached && !linkedMissing };
 }

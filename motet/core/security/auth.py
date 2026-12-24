@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-18
 
 Description:
     Authentication security module for the Motet distributed framework.
@@ -88,6 +88,15 @@ Notes:
       is 403 ``access_denied``. A token no enabled provider of the
       organization verifies is a failed authentication, counted like any
       other; an expired one and unreadable keys (503) are not counted
+    - A principal whose token verified is then checked against its
+      organization's cut-off record (``_cut_off_failure``,
+      ``principal_cutoffs``), whichever of the three issued the token: the
+      stack's own sign-in, an organization's identity provider or a
+      service account. 403 while the principal is disabled; 401 ``token
+      revoked`` for a token issued before the principal was signed out
+      everywhere or last enabled; 503 when the record cannot be read. None
+      is counted as a failed authentication. The API key and the
+      development headers are not checked: neither is a person's credential
     - ``limited`` comes only from that path: a sign-in token or a
       development header that names it has it dropped
       (``platform_roles.provider_role_reasons``)
@@ -987,6 +996,50 @@ def _provider_issuer(cfg, token: str) -> Optional[str]:
     return issuer if issuer and issuer != stack_issuer else None
 
 
+def _cut_off_failure(
+    request: Request, principal: Principal, *, issued_at: Optional[float], token: str, auth_type: str,
+) -> Optional[HTTPException]:
+    """Why a principal whose credential verified is refused all the same, or None.
+
+    The organization's cut-off record (``principal_cutoffs``) is read for
+    every principal a token authenticates: 403 while the principal is
+    disabled, 401 ``token revoked`` for a token issued before the
+    principal was signed out everywhere or last enabled (``issued_at`` is
+    the token's ``iat``; None for a credential that has none, which only a
+    disabled principal is refused with). A record that cannot be read
+    answers 503. None of them counts as a failed authentication: the
+    credential is genuine.
+    """
+    if not principal.id or not principal.tenant_id:
+        return None
+    from .principal_cutoffs import REFUSAL_DISABLED, token_refusal
+
+    try:
+        refusal = token_refusal(str(principal.tenant_id), principal.id, issued_at=issued_at)
+    except Exception as exc:
+        logger.error("principal_cutoff_read_failed", tenant_id=principal.tenant_id, principal_id=principal.id,
+                     auth_type=auth_type, error=str(exc), error_type=type(exc).__name__, exc_info=True)
+        return HTTPException(status_code=503, detail="Whether this sign-in is still allowed could not be read; try again")
+    if refusal is None:
+        return None
+    logger.info("principal_cut_off_refused", tenant_id=principal.tenant_id, principal_id=principal.id,
+                reason=refusal, auth_type=auth_type, token_fingerprint=_token_fingerprint(token))
+    if refusal == REFUSAL_DISABLED:
+        return HTTPException(status_code=403, detail="This person is disabled in the organization.")
+    return HTTPException(
+        status_code=401, detail="token revoked",
+        headers={"WWW-Authenticate": 'Bearer error="invalid_token", error_description="token revoked"'},
+    )
+
+
+def _issued_at(claims: Dict[str, Any]) -> float:
+    """A token's ``iat`` in epoch seconds; 0 when it carries none, so any revocation refuses it."""
+    try:
+        return float(claims.get("iat") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _provider_principal(cfg, request: Request, token: str, issuer: str) -> Optional[Principal]:
     """The person an organization's identity provider vouches for with ``token``.
 
@@ -997,7 +1050,7 @@ def _provider_principal(cfg, request: Request, token: str, issuer: str) -> Optio
     ``token expired`` and is not counted. A request with an ``Origin``
     must name one of the provider's origins (403).
     """
-    from .identity_provider_tokens import TokenRefused, provider_principal
+    from .identity_provider_tokens import TokenRefused, provider_sign_in
 
     tenant_id = requested_organization(request)
     if not tenant_id:
@@ -1007,7 +1060,7 @@ def _provider_principal(cfg, request: Request, token: str, issuer: str) -> Optio
             f"This token is not from Motet's own sign-in; name its organization with {ORGANIZATION_HEADER}.",
         )
     try:
-        principal, provider = provider_principal(
+        principal, provider, issued_at = provider_sign_in(
             token, issuer, tenant_id=tenant_id, leeway=int(getattr(cfg, "jwt_leeway_seconds", 0) or 0),
         )
     except TokenRefused as refused:
@@ -1019,7 +1072,7 @@ def _provider_principal(cfg, request: Request, token: str, issuer: str) -> Optio
         else:
             logger.info("identity_provider_token_refused", tenant_id=tenant_id, reason=refused.reason,
                         token_fingerprint=_token_fingerprint(token))
-            headers = ({"WWW-Authenticate": 'Bearer error="invalid_token", error_description="token expired"'}
+            headers = ({"WWW-Authenticate": f'Bearer error="invalid_token", error_description="{refused.detail}"'}
                        if refused.status == 401 else None)
             failure = HTTPException(status_code=refused.status, detail=refused.detail, headers=headers)
         _set_cached_auth_result(request, principal=None, failure=failure)
@@ -1038,6 +1091,10 @@ def _provider_principal(cfg, request: Request, token: str, issuer: str) -> Optio
                        origin=origin)
         raise AuthRefused(PublicErrorCode.ACCESS_DENIED, "This origin is not one the identity provider lists.")
     _reject_reserved_system_principal(principal.id, source="identity_provider")
+    cut_off = _cut_off_failure(request, principal, issued_at=issued_at, token=token, auth_type="identity_provider")
+    if cut_off is not None:
+        _set_cached_auth_result(request, principal=None, failure=cut_off)
+        return None
     logger.info("identity_provider_authenticated", principal_id=principal.id, tenant_id=principal.tenant_id,
                 provider_id=provider.provider_id)
     return principal
@@ -1165,6 +1222,11 @@ def _extract_principal(cfg, request: Request) -> Optional[Principal]:
                         _require_own_tenant(request, principal.tenant_id, "service_account")
                         _require_token_scope(request, sa_token.scope, sa_token.id)
                         principal = _scoped_principal(principal, source="service_account")
+                        cut_off = _cut_off_failure(request, principal, issued_at=None, token=token,
+                                                   auth_type="service_account")
+                        if cut_off is not None:
+                            _set_cached_auth_result(request, principal=None, failure=cut_off)
+                            return None
                         _set_cached_auth_result(request, principal=principal, failure=None)
                         return principal
 
@@ -1279,6 +1341,11 @@ def _extract_principal(cfg, request: Request) -> Optional[Principal]:
                     claims=claims
                 )
                 principal = _scoped_principal(principal, source="jwt", ignored_reasons=realm_ignored)
+                cut_off = _cut_off_failure(request, principal, issued_at=_issued_at(claims), token=token,
+                                           auth_type="jwt")
+                if cut_off is not None:
+                    _set_cached_auth_result(request, principal=None, failure=cut_off)
+                    return None
                 _set_cached_auth_result(request, principal=principal, failure=None)
                 return principal
 

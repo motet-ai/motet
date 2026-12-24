@@ -75,6 +75,12 @@ graph TD
 The loop keeps control throughout: the children's results are already in its
 history when it decides, and still there when the answers return.
 
+With `wait: false` the call returns at once and the loop goes on. It reads each
+result at the head of the iteration after it arrives, and does not end while a
+sub-agent works (`motet/core/orchestration/turn/background_subagents.py`). A tool
+call made with `core.tool_call` and `wait: false` works the same way
+(`background_tools.py`).
+
 **Rails:**
 - **Width** is capped at `MAX_FANOUT_WIDTH` (8). Over the cap the call is
  rejected with the limit stated, rather than truncated: silently dropping

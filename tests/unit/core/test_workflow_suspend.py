@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-12
+Last Modified: 2026-12-16
 
 Description:
     Unit coverage for workflow step-wait suspension: the env flag plus
@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 
 
 from motet.core.commands.continuation import ContinuationJournal
+from motet.core.commands.open_to import OpenTo
 from motet.core.workflow import Workflow, WorkflowStep
 from motet.core.workflow.checkpoint import allocate_workflow_run_id_once
 from motet.core.workflow.executor import WorkflowExecutor
@@ -164,7 +165,7 @@ def _motet_with_journal() -> Mock:
 @patch("motet.core.commands.command_type_registry.command_type_registry")
 def test_executor_passes_suspend_on_step_do(mock_registry, monkeypatch) -> None:
     monkeypatch.setenv("MOTET_WORKFLOW_SUSPEND_WAITS", "1")
-    mock_reg = Mock()
+    mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
     mock_reg.implementation = Mock()
     mock_reg.data_class = Mock(return_value=Mock())
     mock_registry.get.return_value = mock_reg
@@ -185,7 +186,7 @@ def test_executor_resolves_unprefixed_core_command(monkeypatch) -> None:
     """Live steps often omit the core. prefix; prepare must still resolve."""
     monkeypatch.setenv("MOTET_WORKFLOW_SUSPEND_WAITS", "1")
     from tests.fixtures.commands.decorator_echo import test_decorator_command  # noqa: F401
-    from motet.core.workflow.utils import get_command_by_name
+    from motet.core.workflow.utils import step_command
 
     motet = _motet_with_journal()
     motet.do = Mock(return_value={"status": "success", "original_message": "alpha"})
@@ -204,13 +205,13 @@ def test_executor_resolves_unprefixed_core_command(monkeypatch) -> None:
     )
     result = WorkflowExecutor().execute_workflow(workflow, motet)
     assert result["step_results"]["one"]["status"] == "success"
-    assert motet.do.call_args.args[0] is get_command_by_name("test_decorator_command")
+    assert motet.do.call_args.args[0] is step_command("test_decorator_command").implementation
 
 
 @patch("motet.core.commands.command_type_registry.command_type_registry")
 def test_executor_joins_parallel_level_when_suspending(mock_registry, monkeypatch) -> None:
     monkeypatch.setenv("MOTET_WORKFLOW_SUSPEND_WAITS", "1")
-    mock_reg = Mock()
+    mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
     # Calling the command function itself builds a command with no task or tenant.
     mock_reg.implementation = Mock(side_effect=AssertionError("a join child is built by the context, not called"))
     mock_reg.data_class = Mock(return_value=Mock())
@@ -240,7 +241,7 @@ def test_a_journaled_run_joins_a_parallel_level_while_parking(mock_registry, mon
     """Waits that park still join a level when the run keeps a journal: its steps on their own threads would
     take journal indexes in call order and record them in completion order ("journal is append-only")."""
     monkeypatch.delenv("MOTET_WORKFLOW_SUSPEND_WAITS", raising=False)
-    mock_reg = Mock()
+    mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
     mock_reg.data_class = Mock(return_value=Mock())
     mock_registry.get.return_value = mock_reg
 

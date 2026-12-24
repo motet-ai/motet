@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-18
+Last Modified: 2026-12-21
 
 Description:
     The platform publishes one roster per tenant with trusted tenants
@@ -47,10 +47,10 @@ class _Readiness:
         self._workers, self._ready = workers, ready
         self.tenant_listings = []
 
-    def get_all_workers(self):
+    def get_all_workers(self, *, unread=None):
         return dict(self._workers)
 
-    def get_ready_workers(self):
+    def get_ready_workers(self, *, unread=None):
         return list(self._ready)
 
     def _in_scopes_of(self, tenant_id):

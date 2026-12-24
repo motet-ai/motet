@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-21
 
 Description:
     A device is registered by a person in an organization, with the static
@@ -224,6 +224,7 @@ def reconcile_device_locators(client: Any, *, tenant_ids: Optional[List[str]] = 
     ``{"skipped": 1}``). Reads and writes go in batches.
     """
     from motet.core.distributed.tenant_keys import product_key
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
     from motet.core.tenancy.tenant_projection import for_each_tenant
 
     if tenant_ids is None and not client.set(product_key(_logical("reconcile_gate")), "1", nx=True,
@@ -232,14 +233,13 @@ def reconcile_device_locators(client: Any, *, tenant_ids: Optional[List[str]] = 
     tenants = list(tenant_ids) if tenant_ids is not None else list(for_each_tenant(client))
     counts = {"written": 0, "dropped": 0}
     for tenant_id in tenants:
-        device_ids = sorted(_text(d) for d in (client.smembers(_tenant_key(tenant_id, _logical("all"))) or set()))
-        if not device_ids:
+        try:
+            live = _live_hashes(client, tenant_id)
+        except Exception as exc:
+            # Not read this pass (asleep since the tenants were listed, or not answering): its locators stand.
+            if tenant_ids is not None or not skipped_tenant(exc, what="device locators", tenant_id=tenant_id):
+                raise
             continue
-        pipe = client.pipeline(transaction=False)
-        for device_id in device_ids:
-            pipe.hmget(_tenant_key(tenant_id, _logical("meta", device_id)), "token_hash", "offered", "revoked")
-        live = [h for current, offered, revoked in pipe.execute() if _text(revoked) != "true"
-                for h in _device_hashes({"token_hash": _text(current), "offered": _text(offered)})]
         if live:
             pipe = client.pipeline(transaction=False)
             for hashed in live:
@@ -260,18 +260,35 @@ def reconcile_device_locators(client: Any, *, tenant_ids: Optional[List[str]] = 
     return counts
 
 
+def _live_hashes(client: Any, tenant_id: str) -> List[str]:
+    """The token hashes, offered ones included, of every device of the tenant that is not revoked."""
+    device_ids = sorted(_text(d) for d in (client.smembers(_tenant_key(tenant_id, _logical("all"))) or set()))
+    if not device_ids:
+        return []
+    pipe = client.pipeline(transaction=False)
+    for device_id in device_ids:
+        pipe.hmget(_tenant_key(tenant_id, _logical("meta", device_id)), "token_hash", "offered", "revoked")
+    return [h for current, offered, revoked in pipe.execute() if _text(revoked) != "true"
+            for h in _device_hashes({"token_hash": _text(current), "offered": _text(offered)})]
+
+
 def _drop_orphan_locators(client: Any, locators: List[str], prefix: str) -> int:
-    """Delete the locators in ``locators`` whose tenant's token row is gone; the number deleted."""
+    """Delete the locators in ``locators`` whose tenant's token row is gone; the number deleted.
+
+    The rows of a tenant whose Valkey sleeps or does not answer are not read (``pipelined_by_valkey``), so its
+    locators stay.
+    """
+    from motet.core.distributed.plane_router import pipelined_by_valkey
+
     pipe = client.pipeline(transaction=False)
     for locator in locators:
         pipe.get(locator)
     tenants = [_text(t) for t in pipe.execute()]
-    pipe = client.pipeline(transaction=False)
-    for locator, tenant_id in zip(locators, tenants):
-        if tenant_id:
-            pipe.exists(_tenant_key(tenant_id, _logical("token", locator[len(prefix):])))
-    present = iter(pipe.execute())
-    orphans = [loc for loc, tenant_id in zip(locators, tenants) if not tenant_id or not next(present)]
+    rows = [_tenant_key(tenant_id, _logical("token", locator[len(prefix):]))
+            for locator, tenant_id in zip(locators, tenants) if tenant_id]
+    present = iter(pipelined_by_valkey(client, rows, lambda pipe, key: pipe.exists(key), what="device locators"))
+    # The reply for a row that was not read is not a 0: only a row read as gone makes an orphan.
+    orphans = [loc for loc, tenant_id in zip(locators, tenants) if not tenant_id or next(present) == 0]
     if orphans:
         client.delete(*orphans)
     return len(orphans)

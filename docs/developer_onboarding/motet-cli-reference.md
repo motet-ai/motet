@@ -103,7 +103,7 @@ motet deploy list
 | Chat with another agent | `motet chat --message "…" --agent roundtable.facilitator` (`motet agents list` names them). Follow-ups stay with that agent without `--agent`; naming a different agent, or `--new`, starts a new conversation |
 | Read a turn from a script | `motet chat --message "…" --json` for the whole answer; add `--stream` for one JSON object a line for every event of the turn. See [Machine-readable output](#machine-readable-output) |
 | Chat about your files | `motet chat --message "What does the contract say about notice?"` (the agent searches your files; model: `--provider`, `--model-name`, `--model-profile`) |
-| List or run commands | `motet command list` / `motet command run NAME --data '{…}'` (`--json` for the answer alone; a failed command exits 1) |
+| List or run commands | `motet command list` / `motet command run NAME --data '{…}'` (`--json` for the answer alone; a failed command exits 1). The list and `motet command info NAME` print each command's `Open to` level: `members`, `authors` (a workflow step, a turn hook or bundle code) or `internal` (only Motet sends it) |
 | List tools | `motet tools list` / `motet tools describe` (`--json`) |
 | Start a bundle | `motet bundle init my-bundle` (hosted, with an example command, tool and tests) |
 | Import skills | `motet bundle init my-skills --type skills --from https://github.com/org/skills#skills/pdf` (or `--from skills.zip`, or a folder): the folders unchanged, pinned to the commit in `config/source.yaml`; `--network none\|open\|hosts:a,b`, `--ref`, `--json` |
@@ -127,7 +127,7 @@ motet deploy list
 | Give agents a token of your own (GitHub) | `printf '%s' "$TOKEN" \| motet lockbox add github` |
 | Inspect traces | `motet traces list` / `motet traces show` |
 | See what ran and how it ended | `motet audit list --status failed --since 2026-10-18T00:00:00Z` (`--principal-id`, `--command-type`; page with `--cursor`) |
-| Cut off a person's grants during an incident | `motet grants disable <principal_id>` (`grants enable` to restore; `grants revoke <jti>` for one grant). `disable` takes any id, so someone already removed can still be cut off, and warns when no one with that id has signed in to the organization; `disable` and `enable` say when nothing changed. `revoke` does not check the jti: grants are not listed when they are issued |
+| Cut a person off during an incident | `motet grants disable <principal_id>` (`grants enable` to restore; `grants sign-out <principal_id>` to end what they are signed in with and leave them enabled; `grants revoke <jti>` for one grant). `disable` stops their commands at once and their API requests within 5 seconds. It takes any id, so someone already removed can still be cut off, and warns when no one with that id has signed in to the organization; `disable` and `enable` say when nothing changed. `revoke` does not check the jti: grants are not listed when they are issued |
 | Manage vault / MCP | `motet vault list` / `motet vault mcp-servers` |
 | See which of an MCP server's variables are set for you, and by which credential (never a value) | `motet vault mcp-env --server <id>` |
 | See MCP service health, restart one | `motet mcp list` / `motet mcp restart <service_id>` |
@@ -201,7 +201,7 @@ export MOTET_JWT_TOKEN=$(motet auth token)                # the stored token for
 
 ## Running an organization
 
-The groups an organization's admin uses are on [CLI reference for admins](./cli-for-admins.md): `people`, `identity-providers`, `services`, `grants`, `tool-policy`, `approvals`, `action-record`, `checks`, `cases`, `support`, `privacy`, `health`, `providers` and `tenants`. Their subcommands are also in [All groups](#all-groups-alphabetical).
+The groups an organization's admin uses are on [CLI reference for admins](./cli-for-admins.md): `people`, `identity-providers`, `services`, `grants`, `tool-policy`, `approvals`, `action-record`, `checks`, `cases`, `support`, `privacy`, `health`, `providers`, `model-endpoints` and `tenants`. Their subcommands are also in [All groups](#all-groups-alphabetical).
 
 ## Agent, commands & tools
 
@@ -210,7 +210,7 @@ The groups an organization's admin uses are on [CLI reference for admins](./cli-
 | **chat** | Single command: chat with the agent. `--stream` prints the reply's text as it arrives, and another agent's reply in the same turn (an invited or spawned agent) whole, headed `[agent-id]`, when that agent finishes; `--json` prints the whole answer, or with `--stream` every event of the turn, one JSON object a line. `--agent` names the agent; a conversation stays with the agent it started with. | `--message`, `--agent`, `--stream`, `--json`, `--new`, `--provider`, `--model-name`, `--model-profile`, `--api-url` |
 | **agents** | Agents visible to the current principal (API: /api/v1/agents); `surfaces` sets an agent's surface allow-list in the tenant (tenant admin). | `list`, `surfaces <id> --allow <surface>…\|--all\|--clear` |
 | **command** | Commands API: list, info, run (commands are deployed via bundles). | `list`, `info`, `run` |
-| **models** | List models (no subcommand), and the organization's model profile. See [Supported models](./supported-models.md). | `--provider`, `--api-url`, `--json`; `profile get [name]`, `profile set [name] --file FILE\|-\|JSON` |
+| **models** | List models (no subcommand), and the organization's model profile. See [Supported models](./supported-models.md). | `--provider`, `--api-url`, `--json`; `profile get [name]`, `profile set [name] --file FILE\|-\|JSON` (an organization's admin) |
 | **skills** | Installed Agent Skills (API: /api/v1/skills). | `list` |
 | **tools** | Tools/MCP utilities. `call` exits 1 when the tool reports an error. | `list`, `describe`, `call` |
 | **workflows** | Workflow management (API: /api/v1/workflows). Templates via `list`/`validate`/`register`/`share`/`export`/`unregister`/`execute` (a registered workflow is yours until `share` shares it with its project); checkpointed runs via `runs`. | `list`, `validate`, `register`, `share`, `export`, `unregister`, `execute`, `runs list\|get\|watch\|pause\|cancel\|resume` |
@@ -319,6 +319,7 @@ For quick scanning, all top-level groups in alphabetical order. For option-level
 | **artifacts** | `ls`, `search <q>`, `put`, `get`, `rm`, `rm-all`, `rm-chat-files` (every file your chats made), `rm-files` (every file in your Files panel), `info`, `metadata`, `indexing-status`, `reindex`, `reindex-task`, `indexing-policy`, `strategies`, `plan`, `files` (yours and the project's shared files), `share <id> [--stop]`, `people [--q] [--owner]` (admins: every upload by name and owner; totals when admin data access is off), `open <id> [--reason]` and `admin-rm <id> [--reason]` (admins: another person's file inside a case or with a reason, recorded). `ls`, `rm` and `rm-all` act on your own artifacts. |
 | **audit** | `list`, `principals [q]`, `tasks`, `task <task_id>`, `content <command_id>` (`--reason`, `--principal-id`, `--command-type`, `--status`, `--conversation-id`, `--task-id`, `--started-by`, `--since`, `--until`, `--limit`, `--cursor`, `--tenant-id`, `--json`) |
 | **cases** | `ls [--person]`, `open --name --reason --person…\|--project [--days]`, `show <id>`, `search <id> <query> [--kind files\|conversations]`, `renew <id> --days`, `diagnostics <id> --hours`, `end-diagnostics <id>`, `close <id>` (`--diagnostics-hours`, `--no-access`, `--tenant-id`, `--project-id`, `--json`) |
+| **model-endpoints** | `list`, `set <name> --file`, `remove <name>` (`--tenant`) |
 | **support** | `preview <conversation_id>`, `send <conversation_id> --turn [--scope] [--file…] [-m]`, `ls [--mine]`, `show <id>`, `withdraw <id>`, `close <id>` (`--json`) |
 | **tool-policy** | `ls`, `add <tool> <effect> [--command] [--project] [--agent] [--note]`, `rm <rule_id>`, `notice`, `provider-tools`, `provider-tools-set <mode>`, `provider-tools-rm <setting_id>` (`--tenant-id`, `--json`) |
 | **approvals** | `ls [--mine] [--status]`, `show <id>`, `approve <id> [--edit…] [--always-allow] [--note]`, `reject <id> [--note]`, `metrics [--days]`, `approvers`, `assign <principal_id>`, `unassign <grant_id>` (`--json`) |
@@ -335,7 +336,7 @@ For quick scanning, all top-level groups in alphabetical order. For option-level
 | **docs** | `list`, `search <q>`, `get <id> [--out FILE]` (`--json`) |
 | **device** | `register`, `configure`, `start`, `stop`, `status`, `logs`, `list`, `revoke`, `rules ls\|add\|rm` |
 | **events** | `stream`, `stats` |
-| **grants** | `disable <principal_id>`, `enable <principal_id>`, `disabled`, `revoke <jti>` (`--tenant-id`, `--json` on `disabled`) |
+| **grants** | `disable <principal_id>`, `enable <principal_id>`, `sign-out <principal_id>`, `disabled`, `revoke <jti>` (`--tenant-id`, `--json` on `disabled`) |
 | **health** | (no subcommand), `agents`, `connections`, `devices` (`--hours`, `--tenant-id`, `--json`) |
 | **handlers** | `list`, `get <id>`, `pause <id>`, `resume <id>`, `replay <id> [--batch <id>]` (`--tenant-id`, `--json`) |
 | **identity** | `me`, `tenant`, `grants` |
@@ -358,7 +359,7 @@ For quick scanning, all top-level groups in alphabetical order. For option-level
 | **surfaces** | `list`, `get`, `create`, `update`, `delete` |
 | **tasks** | `live`, `get`, `cancel`, `watch` (`--after`), `result` |
 | **logs** | `--since 15m`, `--until`, `--tenant-id`, `--seat`, `--role`, `--source`, `--command`, `--channel operator` (platform admins, with `--tenant-id`), `--follow` (the window, then new lines from the seats' hosts every 2 s), `--json` |
-| **tenants** | `list`, `get`, `create`, `update`, `delete`, `admin-data-access <tenant> with_reason\|off --reason`, `workspace-storage <tenant> <gib>`, `seat-budget <tenant> [<gib>]`, `schedule-limits <tenant> [--per-person N] [--per-organization N]`, `plans`, `plan <tenant> [--tier] [--seat-budget-gib] [--max-size-class] [--max-package-seats] [--schedules-per-person] [--schedules-per-organization]`, `workspace-retire-max <tenant> <days>`, `audit-retention <tenant> <days>`, `keep-awake <tenant> --on\|--off [--cap-hours N]`, `ensure-defaults`, `projects list\|get\|create\|update\|delete`, `domain list\|get\|provision\|delete` |
+| **tenants** | `list`, `get`, `create`, `update`, `delete`, `admin-data-access <tenant> with_reason\|off --reason`, `workspace-storage <tenant> <gib>`, `seat-budget <tenant> [<gib>]`, `schedule-limits <tenant> [--per-person N] [--per-organization N]`, `plans`, `plan <tenant> [--tier] [--seat-budget-gib] [--max-size-class] [--max-package-seats] [--schedules-per-person] [--schedules-per-organization]`, `workspace-retire-max <tenant> <days>`, `audit-retention <tenant> <days>`, `keep-awake <tenant> --on\|--off [--cap-hours N]`, `rotate-key <tenant> --reason [--emergency] [--timeout-seconds N]`, `ensure-defaults`, `projects list\|get\|create\|update\|delete`, `domain list\|get\|provision\|delete` |
 | **tools** | `list`, `describe`, `call` |
 | **traces** | `list`, `show`, `watch`, `replay` |
 | **vault** | `list`, `get`, `store`, `retrieve`, `delete`, `mcp-env --server <id>` (`--json`; names, set or missing, and which credential fills each; no value), `mcp-servers`, `health`, `stats`, `metrics` |

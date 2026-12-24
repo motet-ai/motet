@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-23
 
 Description:
     Centralized Redis connection manager for all distributed services in the Motet.
@@ -78,13 +78,19 @@ Notes:
       tenant's own Valkey, or a test instance that is not the platform's) or
       strict planes are on, every client handed out is a
       ``plane_router.RoutingClient`` over this manager's client and, per
-      other URL, a manager of its own; when the test instance is the
+      other URL, a manager of its own, dropped once nothing has used that
+      URL for ten minutes (``idle_addresses``); when the test instance is the
       platform's Valkey the plain clients are handed out unchanged.
+    - ``health_check_sync`` asks this manager's own Valkey only: a routing
+      client's ``PING`` is the platform's, and a tenant's Valkey says nothing
+      about this process.
 """
 
 
+import asyncio
 import os
 import ssl
+import weakref
 
 from motet.core.constants import (
     DEFAULT_REDIS_URL,
@@ -137,6 +143,7 @@ class UnifiedRedisManager:
     def __init__(self, config: Optional[RedisConfig] = None, *, route_planes: bool = True):
         from motet.core.workers.concurrency_primitives import WorkerLock
 
+        from .idle_addresses import IdleAddresses
         from .plane_router import routing_enabled
 
         self.config = config or self._get_default_config()
@@ -146,6 +153,9 @@ class UnifiedRedisManager:
         self._planes_lock = WorkerLock()
         self._routed: Dict[Tuple[str, str, int], Any] = {}
         self._instance_managers: Dict[str, "UnifiedRedisManager"] = {}
+        # Every routing client handed out and still held, those dropped from ``_routed`` too.
+        self._routers: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._addresses = IdleAddresses(self._drop_instance)
         self._async_connection_pool: Optional[async_redis.ConnectionPool] = None
         self._sync_connection_pool: Optional[sync_redis.ConnectionPool] = None
         self._pubsub_connection_pool: Optional[async_redis.ConnectionPool] = None
@@ -284,12 +294,14 @@ class UnifiedRedisManager:
                         lambda url: getattr(self._instance_manager(url), getter)(client_id),
                         is_async=is_async,
                         platform_url=self.config.url,
+                        on_use=lambda url: self._addresses.use(url, is_async=is_async),
                     )
+                    self._routers.add(routed)
         return cast(_Client, routed)
 
     def reset_async_clients(self) -> None:
         """Drop the async clients and pools (this manager's and every other plane's): they are bound to one event loop."""
-        for manager in (self, *self._instance_managers.values()):
+        for manager in (self, *list(self._instance_managers.values())):
             manager._async_clients.clear()
             manager._pubsub_clients.clear()
             manager._async_connection_pool = None
@@ -483,15 +495,27 @@ class UnifiedRedisManager:
                     logger.warning("redis_glide_adapter_close_failed", client_id=client_id, error=str(exc))
                 del self._sync_clients[client_id]
                 self._forget_routers(client_id)
-        for manager in self._instance_managers.values():
+        for manager in list(self._instance_managers.values()):
             manager._evict_sync_glide_adapters()
 
-    def _forget_instances(self, urls: List[str]) -> None:
-        """Drop the pools of other planes' Valkeys at ``urls``: a tenant Valkey that moved or restarted on another
-        address is reached again at its current URL, which a router looks up on its next call."""
+    def _drop_instance(self, url: str, loop: Optional[asyncio.AbstractEventLoop]) -> None:
+        """Drop the pools of another plane's Valkey at ``url`` and every router's client on them."""
+        from .idle_addresses import close_pools
+
         with self._planes_lock:
-            for url in urls:
-                self._instance_managers.pop(url, None)
+            manager = self._instance_managers.pop(url, None)
+            routers = list(self._routers)
+        for client in routers:
+            client.router.forget(url)
+        if manager is None:
+            return
+        logger.info("valkey_address_dropped_idle", url=redacted_url(url))
+        close_pools(
+            [manager._sync_connection_pool, *(c.connection_pool for c in list(manager._sync_clients.values()))],
+            [manager._async_connection_pool, manager._pubsub_connection_pool,
+             *(c.connection_pool for c in list(manager._async_clients.values()))],
+            loop,
+        )
 
     def _forget_routers(self, client_id: str) -> None:
         """Drop the routers of ``client_id``'s sync client: a router of an evicted client would keep it."""
@@ -528,20 +552,7 @@ class UnifiedRedisManager:
         """Check if synchronous Redis connection is healthy."""
         try:
             client = self.get_sync_client(client_id)
-            client.ping()
-            # A routing client's PING reaches the platform only: every other instance is checked too, but never
-            # through a login that wakes (``fleet:<T>``): a health check is no tenant's work, and reconnecting
-            # such a client to a tenant Valkey that sleeps since would wake it.
-            from motet.core.distributed.tenant_valkey_sleep import is_waking_login
-
-            unhealthy = [url for url, manager in list(self._instance_managers.items())
-                         if not is_waking_login(url) and not manager.health_check_sync(client_id)]
-            if unhealthy:
-                logger.warning("Redis sync health check failed on another plane", client_id=client_id,
-                               urls=[redacted_url(u) for u in unhealthy])
-                self._forget_routers(client_id)
-                self._forget_instances(unhealthy)
-                return False
+            client.ping()  # a routing client's reaches the platform's Valkey, and no tenant's
             return True
         except Exception as e:
             from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
@@ -595,7 +606,7 @@ class UnifiedRedisManager:
                     error=str(e),
                     error_type=type(e).__name__,
                 )
-        for manager in self._instance_managers.values():
+        for manager in list(self._instance_managers.values()):
             await manager.disconnect_sockets()
     
     async def scan_keys(self, pattern: str, client_id: str = "default", limit: Optional[int] = None) -> List[str]:
@@ -791,7 +802,7 @@ def portal_redis_call(
     this thread.
 
     Usage:
-        portal_redis_call(lambda c: c.xadd(stream, fields), client_id="local_inference")
+        portal_redis_call(lambda c: c.xadd(stream, fields), client_id="events")
     """
     from motet.core.workers.sync_portal import portal_call
 

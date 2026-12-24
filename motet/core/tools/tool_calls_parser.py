@@ -11,7 +11,6 @@ Description:
     Extract tool calls from model_inference payloads and normalize them to
     ``{tool_name, parameters, id}`` dicts via the codec.
 
-    Local XML / ``<tool_call>`` parsing lives in ``motet.core.models.local.reasoning``.
 
 Dependencies:
     - motet.core.models.adapters.tool_call_codec: lift mixed payloads

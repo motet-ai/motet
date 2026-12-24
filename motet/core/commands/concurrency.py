@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-12
+Last Modified: 2026-12-20
 
 Description:
     Distributed concurrency command system for the Motet distributed framework.
@@ -44,7 +44,8 @@ Notes:
       so its grant's root holds and cancelling the caller reaches it.
     - Gather/map fan-in waits Motet result wakes and loads hydrated ``cmd:outcome``,
       each under the child's own tenant and project (a platform gather may hold
-      children for several tenants' seats)
+      children for several tenants' seats; every other gather runs its children
+      as itself, ``_deserialize_children``)
     - A child whose body failed (its wait outcome ``success``, its envelope
       ``error``) keeps its own error in the gather's result
     - Leftover child waits and outcome hydrates run concurrently
@@ -88,7 +89,6 @@ from motet.core.commands.distributed import DistributedCommand
 from motet.core.commands.response_models import child_command_envelope
 
 from motet.core.commands.command_data_classes import GatherCommandData, MapCommandData
-from motet.core.workers.observers import EventPriority
 from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 
@@ -729,18 +729,29 @@ def _retrieve_wait_envelopes(
 
 
 def _deserialize_children(
-    serialized: List[str], parent_command_id: str, failure_event: str
+    serialized: List[str], parent: DistributedCommand, failure_event: str
 ) -> List[DistributedCommand]:
-    """Rebuild child commands from their transport JSON and parent each to ``parent_command_id``.
+    """Rebuild child commands from their transport JSON, each under ``parent`` and run for whom it runs.
 
-    The parent link puts the children under the gather / dispatch in Task Flow.
-    A child that does not deserialize is logged under ``failure_event`` and skipped.
+    The parent link puts the children under the gather in Task Flow. A child
+    takes the gather's organization, project, person and user grant, whatever
+    its serialized form says: a gather never runs work as anyone else. Only a
+    gather the platform sends under its own tenant keeps each child's, which
+    may be different tenants' seats. A child that does not deserialize is
+    logged under ``failure_event`` and skipped.
     """
+    from motet.core.distributed.tenant_keys import is_platform_tenant_id
+
+    own = parent.distributed_context
+    keeps_identity = is_platform_tenant_id(own.tenant_id)
     children: List[DistributedCommand] = []
     for cmd_json_string in serialized:
         try:
             cmd = DistributedCommand.deserialize_from_transport(cmd_json_string)
-            cmd.distributed_context.parent_command_id = parent_command_id
+            cmd.distributed_context.parent_command_id = parent.command_id
+            if not keeps_identity:
+                for field in ("tenant_id", "project_id", "principal_id", "user_grant"):
+                    setattr(cmd.distributed_context, field, getattr(own, field))
             children.append(cmd)
         except Exception as e:
             logger.warning(failure_event, error=str(e), exc_info=True)
@@ -753,10 +764,6 @@ class GatherCommand(DistributedCommand):
     def _get_default_timeout(self) -> int:
         """Default timeout for group execution (child max + overhead, else 600s)."""
         return DEFAULT_JOIN_TIMEOUT_SECONDS
-    
-    def _get_default_priority(self) -> int:
-        """Default priority for group execution."""
-        return EventPriority.NORMAL
     
     def _setup_command_specifics(self):
         """Setup command-specific configuration."""
@@ -1037,7 +1044,7 @@ class GatherCommand(DistributedCommand):
 
     def _deserialize_child_commands(self, worker_context: Dict[str, Any]) -> List[DistributedCommand]:
         """The child commands in ``self.data.commands``, each parented to this gather."""
-        return _deserialize_children(self.data.commands, self.command_id, "gather_command_child_deserialize_failed")
+        return _deserialize_children(self.data.commands, self, "gather_command_child_deserialize_failed")
     
     def _aggregate_results(
         self,
@@ -1225,7 +1232,7 @@ class GatherCommand(DistributedCommand):
             aggregation_strategy: How to aggregate results ("all_results")
             fail_fast: Stop on first failure
             max_parallel: Limit concurrent execution
-            **kwargs: Additional command parameters (timeout, priority, etc.)
+            **kwargs: Additional command parameters (timeout_seconds, metadata, etc.)
             
         Returns:
             GatherCommand instance
@@ -1280,7 +1287,6 @@ class MapCommand(DistributedCommand):
         command_id: Optional[str] = None,  # Accept command_id for deserialization
         metadata: Optional[Dict[str, Any]] = None,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         **kwargs  # Accept all other distributed kwargs (trace_id, parent_span_id, etc.)
     ):
         # Filter out None values before passing to parent __init__
@@ -1302,8 +1308,6 @@ class MapCommand(DistributedCommand):
             init_kwargs['metadata'] = metadata
         if timeout_seconds is not None:
             init_kwargs['timeout_seconds'] = timeout_seconds
-        if priority is not None:
-            init_kwargs['priority'] = priority
         
         # Pass through any additional distributed kwargs (trace_id, parent_span_id, etc.)
         init_kwargs.update(kwargs)
@@ -1566,7 +1570,6 @@ class MapCommand(DistributedCommand):
                     parent_command_id=self.command_id,  # This MapCommand is the parent
                     metadata=parent_metadata,
                     timeout_seconds=self.distributed_context.timeout_seconds,
-                    priority=self.distributed_context.priority,
                     # The caller's cancel scopes and user grant, as composition gives
                     # a do/join child: no command context is bound while this class
                     # runs, so without them a child carries neither the root's scope
@@ -1578,8 +1581,7 @@ class MapCommand(DistributedCommand):
                 # Override command_id to ensure uniqueness
                 cmd.command_id = command_id
 
-                # Propagate per-input target_worker_id so each map item is routed to the intended worker
-                # (e.g. sync_user_workflow sends one command per worker with target_worker_id set).
+                # Propagate per-input target_worker_id so each map item is routed to the worker it names.
                 target_worker_id = getattr(command_data, "target_worker_id", None)
                 if target_worker_id and hasattr(cmd, "distributed_context") and cmd.distributed_context:
                     cmd.distributed_context.target_worker_id = target_worker_id

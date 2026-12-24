@@ -107,13 +107,16 @@ accepted on a stack whose organizations trust each other.
 
 ## Vault
 
-Wake secrets by vault mode (`MOTET_FC_GUEST_VAULT_MODE` on the host,
-reported on `/shelf`):
+Every seat start carries a lease of the seat's own, and the host agent
+refuses a start without one before it restores anything. No seat, host
+agent or wake holds the platform's vault master key, and no setting
+changes that. What a wake carries for the vault:
 
-| Mode | Worker receives | Bundle seat receives | MCP server seat receives |
-|---|---|---|---|
-| `lease` (the default) | `vault_lease` + `vault_resolve_url` | `vault_lease` + `vault_resolve_url` only | no vault secret: its lease is in its gateway address only, and the API refuses it |
-| `master_key` | `vault_master_key` | nothing | no vault secret |
+| Seat | Receives |
+|---|---|
+| Worker, media, device broker | `vault_lease` + `vault_resolve_url` |
+| Bundle | `vault_lease` + `vault_resolve_url` only |
+| MCP server | no vault secret: its lease is in its gateway address only, and the API refuses it |
 
 An MCP server seat's lease is minted for a role with no vault access
 (`role_gets_lease`, not `role_has_vault_access`): the Valkey gateway
@@ -122,8 +125,7 @@ accepts it and every API route that takes a seat lease refuses it
 server's credentials arrive sealed in the `spawn` a calling worker sends
 on the link ([auth-oauth.md](./auth-oauth.md)). The host starts a
 stream-link seat only with the Valkey gateway configured, a lease and a
-tenant, and the gateway needs lease mode, so a `master_key` Firecracker
-host starts no MCP server seat.
+tenant.
 
 No wake carries a model provider key (only the optional GitHub token,
 `MOTET_FC_GUEST_GITHUB_PERSONAL_ACCESS_TOKEN`, rides a worker wake). A worker seat's model call resolves its tenant's
@@ -131,8 +133,7 @@ No wake carries a model provider key (only the optional GitHub token,
 and its provider policy allows the platform's key, the platform's
 `{p}_api_key`: `/resolve` checks the policy in the record (403 for an
 own-keys-only tenant or a used-up `refuse` allowance) and answers from
-the `motet` row or the API's own configuration. A `master_key` seat
-reads platform keys from vault rows only. A Docker seat holds the same:
+the `motet` row or the API's own configuration. A Docker seat holds the same:
 its template's provider keys and platform secrets are left out of its env
 ([seat-orchestration.md](./seat-orchestration.md)).
 
@@ -153,7 +154,7 @@ tenant's worker seats, which read the tenant's `provider:*` row over
 
 ## Valkey gateway
 
-With `MOTET_FC_GUEST_REDIS_GATEWAY_URL` set (lease mode only), the
+With `MOTET_FC_GUEST_REDIS_GATEWAY_URL` set, the
 `redis_url` of a seat that runs the worker runtime, in its identity and
 every wake, is the Valkey
 gateway with the seat's id and lease as credentials
@@ -281,7 +282,20 @@ platform's sweeps: it never wakes a sleeping Valkey (below).
 
 **The front.** On a stack whose tenant Valkeys sleep, the gateway is the
 front of those on its host (`valkey_gateway/front.py`). The agent's hand-off
-for a hibernated tenant Valkey says asleep and keeps the password. A
+for a hibernated tenant Valkey says asleep and keeps the password. A wake
+that fails leaves it so, and the gateway goes on holding the tenant's logins
+and asking for the next one (`FirecrackerHost._retire_seat`); a first start
+that fails, a discard and a Valkey whose VM exited leave no hand-off, and the
+gateway refuses the tenant's logins. The answer check finds an exited one by
+that refusal. A move hands a sleeping Valkey's hand-off to the host it moved
+to and withdraws it from the one it left ([seat-registry.md](./seat-registry.md)). The hand-offs are in `/run`, so a host's reboot removes them
+all. The host names the tenants it has one for (`valkey_handoffs` on `/shelf`), and the platform
+hands off again each Valkey whose record says it sleeps there and that is missing
+(`FirecrackerSeatFleet._restore_hand_offs`): within seconds of the host's agent answering, when the
+observation (every 3 s) names fewer tenants than the one before, and on every reconcile (two minutes)
+for any it missed. Until then the gateway refuses that tenant's logins and asks for no wake. A Valkey that
+ran when the host went down is recorded as running until the answer check restarts it or the reconcile
+records it as stopped; it is handed off in that same pass. A
 connection that needs a sleeping or quiescing tenant's Valkey waits; the
 gateway pushes the tenant onto `motet:tenant_valkey_wakes` at most once
 every 5 s while anyone waits, and lets the waiters on when the hand-off
@@ -505,24 +519,20 @@ container, numbered from 0, and serves no command itself:
   (`valkey_gateway_placement`).
 
 On the local stack the gateway is the `valkey-gateway` service, in `log`
-mode by default. Every Valkey client of a seat role reaches it: leased
-Docker seats as themselves, a `master_key` seat by a claim (its seat id
-with the password `claim`, accepted in `log` and `off` mode only). A
+mode by default. Docker seats reach it as themselves, with their leases.
+A claim (a seat id with the password `claim`, which proves nothing) is
+accepted in `log` and `off` mode only; no seat uses one. A
 claim by a seat id whose record is an MCP server seat's gets the
 `mcp_server` role for the record's tenant, never a worker's.
 
-## Vault in lease mode
+## Reading and writing the vault from a seat
 
-A lease-mode host needs `MOTET_FC_GUEST_VAULT_RESOLVE_URL`; the EC2
-deployer points it at the stack's public HTTPS URL (or the API on the
+A host needs `MOTET_FC_GUEST_VAULT_RESOLVE_URL`, or it refuses to start a
+seat that reads the vault; the deployer points it at the stack's public HTTPS URL (or the API on the
 host's own address for a stack without a public name) and the lab
-scripts at the Compose host. The deployer writes the platform master key
-into the agent's environment only for a `master_key` host. The control
-plane reads the mode from `/shelf`; a `/shelf` without it, or an
-unreachable agent, reads as `lease`, and a `master_key` host ignores the
-lease a start carries.
+scripts at the Compose host.
 
-In `lease` mode the guest reads the vault through
+The guest reads the vault through
 `POST /api/v1/vault/resolve` with the lease as bearer; on-behalf-of is
 allowed only inside the lease's tenant. A lease gets its own tenant's KEK and the shared `discovery-tenant` one
 (a bundle seat's lease only its own tenant's: it runs no MCP discovery;

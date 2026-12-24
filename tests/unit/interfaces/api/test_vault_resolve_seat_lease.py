@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-18
 
 Description:
     A Firecracker seat presents a lease to /api/v1/vault/resolve instead of
@@ -297,18 +297,19 @@ async def test_a_lease_cannot_read_another_tenants_kek(registry, monkeypatch) ->
 
 
 def test_a_rotated_kek_is_served_under_the_same_tenant_check() -> None:
-    """D6: ``encryption:tenant:acme:previous`` is acme's key, not the key of a tenant called 'acme:previous'."""
-    vault_api._enforce_tenant_kek_scope("encryption:tenant:acme:previous", "acme")  # allowed
-    vault_api._enforce_tenant_kek_scope("encryption:tenant:discovery-tenant:previous", "acme")  # system tenant
-    with pytest.raises(HTTPException) as err:
-        vault_api._enforce_tenant_kek_scope("encryption:tenant:globex:previous", "acme")
-    assert err.value.status_code == 403
+    """``encryption:tenant:acme:v2`` is acme's kept key, not the key of a tenant called 'acme:v2'."""
+    vault_api._enforce_tenant_kek_scope("encryption:tenant:acme:v2", "acme")  # allowed
+    vault_api._enforce_tenant_kek_scope("encryption:tenant:discovery-tenant:v1", "acme")  # system tenant
+    for key in ("encryption:tenant:globex:v2", "encryption:tenant:acme:previous", "encryption:tenant:acme:v0"):
+        with pytest.raises(HTTPException) as err:
+            vault_api._enforce_tenant_kek_scope(key, "acme")
+        assert err.value.status_code == 403
 
 
 def test_a_bundle_seat_gets_only_its_own_tenants_kek() -> None:
     """A bundle seat runs no MCP discovery: the shared discovery key is not handed to it."""
     vault_api._enforce_tenant_kek_scope("encryption:tenant:acme", "acme", bundle_seat=True)
-    for key in ("encryption:tenant:discovery-tenant", "encryption:tenant:discovery-tenant:previous"):
+    for key in ("encryption:tenant:discovery-tenant", "encryption:tenant:discovery-tenant:v1"):
         with pytest.raises(HTTPException) as err:
             vault_api._enforce_tenant_kek_scope(key, "acme", bundle_seat=True)
         assert err.value.status_code == 403
@@ -326,18 +327,18 @@ async def test_a_system_tenants_kek_is_looked_up_where_it_lives(registry, monkey
 
     monkeypatch.setattr(vault_api, "get_vault_service", lambda: SimpleNamespace(retrieve_credential=_retrieve))
     principal = await vault_api._get_seat_lease_principal(_request(registry.issue_lease("core_w1")))
-    for key in ("encryption:tenant:discovery-tenant", "encryption:tenant:acme", "encryption:tenant:acme:previous", "github_personal_token"):
+    for key in ("encryption:tenant:discovery-tenant", "encryption:tenant:acme", "encryption:tenant:acme:v3", "github_personal_token"):
         await _resolve(vault_api.VaultResolveRequest(credential_key=key), principal)
     assert seen == [
         ("encryption:tenant:discovery-tenant", "discovery-tenant"),
         ("encryption:tenant:acme", "acme"),
-        ("encryption:tenant:acme:previous", "acme"),
+        ("encryption:tenant:acme:v3", "acme"),
         ("github_personal_token", "acme"),  # everything else stays inside the caller's tenant
     ]
 
 
 
-@pytest.mark.parametrize("tenant", ["platform", "platform:previous", "default", "default-tenant"])
+@pytest.mark.parametrize("tenant", ["platform", "platform:v1", "default", "default-tenant"])
 def test_no_seat_reads_the_platform_or_default_keks(tenant: str) -> None:
     """Seats send and receive everything under their own tenant, so a lease is refused the
     platform key and the ``default`` fallbacks."""

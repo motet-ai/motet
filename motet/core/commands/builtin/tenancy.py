@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-20
 
 Description:
     Control-plane commands for tenant compute domains:
@@ -15,7 +15,8 @@ Description:
       the domain record (tier, worker
       sizing, request budget), gets the tenant's
       function-discovery catalog ready (its index, its own manifest and its
-      copy of the platform catalog blob), and marks the domain ready. Runs on the lifecycle management
+      copy of the platform catalog blob), creates its artifact and memory
+      search indexes, and marks the domain ready. Runs on the lifecycle management
       worker.
     - ``claim_tenant_worker`` converts the executing blank checkout-pool
       worker into a tenant worker (one-way): re-registers readiness with the
@@ -73,6 +74,7 @@ Dependencies:
     - motet.core.tenancy.caller: who may invoke each command (platform, or the tenant's own seat)
     - motet.core.tenancy.tenant_domains: domain catalog registry
     - motet.core.tools.tenant_catalog: discovery catalog materialization
+    - motet.core.tenancy.search_indexes: the tenant's search indexes
     - motet.core.workers.worker_assignment: warm-pool claim orchestration
     - motet.core.commands.command_data_classes: data payload models
 
@@ -121,6 +123,7 @@ from motet.core.commands.command_data_classes import (
     DeleteTenantData,
     ReleaseSeatData,
     ReleaseTenantSeatsData,
+    RotateTenantKeyData,
     TenantDomainListData,
 )
 from motet.core.commands.decorator import MotetContext
@@ -170,7 +173,8 @@ def provision_tenant(data: ProvisionTenantData, motet: MotetContext) -> Dict[str
     Valkey and maps it, since everything after is written there. Then it
     writes the domain record, gets the tenant discovery catalog ready (its
     index, its own manifest, its copy of the platform catalog blob; no
-    re-embedding), and marks the domain ready.
+    re-embedding), creates its artifact and memory search indexes, and marks
+    the domain ready. An index that cannot be created fails the command.
 
     Args:
         data: ProvisionTenantData with tenant id, tier, and sizing.
@@ -230,15 +234,15 @@ def provision_tenant(data: ProvisionTenantData, motet: MotetContext) -> Dict[str
         ) from e
 
     # The tenant's search indexes are the platform's to create: seats only
-    # read and write documents under them.
-    from motet.core.rag import ensure_tenant_artifact_indexes
+    # read and write documents under them. Without its memory index a tenant
+    # learns no fact and finds no earlier conversation.
+    from motet.core.tenancy.search_indexes import create_tenant_indexes
 
-    rag_outcome = ensure_tenant_artifact_indexes([record.tenant_id])
-    catalog_stats["artifact_index"] = rag_outcome.get(record.tenant_id)
-    if rag_outcome.get(record.tenant_id) != "ready":
-        raise RuntimeError(
-            f"Tenant {record.tenant_id} artifact search index could not be created: {rag_outcome.get(record.tenant_id)}"
-        )
+    indexes = create_tenant_indexes([record.tenant_id])[record.tenant_id]
+    catalog_stats.update(indexes)
+    missing = {name: outcome for name, outcome in indexes.items() if outcome != "ready"}
+    if missing:
+        raise RuntimeError(f"Tenant {record.tenant_id} search indexes could not be created: {missing}")
 
     # Its seats read its bundle-name index (the platform's shared installs) from the first turn.
     from motet.core.bundles.bundle_names import publish_indexes
@@ -532,6 +536,32 @@ def release_tenant_seats(data: ReleaseTenantSeatsData, motet: MotetContext) -> D
 
 @motet.command(
     description=(
+        "Rotate an organization's encryption key. Routine: a new key wraps new records, the old one is kept as "
+        "a version so everything stays readable, nothing goes offline. Emergency (`emergency`): also releases "
+        "every seat of the organization and moves its search and workspace authority to the new key before "
+        "any seat starts again. Answers status rotated or refused (with the reason). Runs on a platform worker."
+    ),
+    timeout_seconds=3600,
+)
+def rotate_tenant_key(data: RotateTenantKeyData, motet: MotetContext) -> Dict[str, Any]:
+    require_platform_caller(motet, "core.rotate_tenant_key")
+    from motet.core.security.tenant_key_rotation import RotationRefused, rotate_tenant_key as rotate
+
+    _require_platform_worker("rotate_tenant_key")
+    reason = (data.reason or "operator").strip()
+    if data.requested_by:
+        reason = f"{reason} ({data.requested_by})"
+    try:
+        result = rotate(data.tenant_id, emergency=bool(data.emergency), reason=reason)
+    except RotationRefused as exc:
+        logger.info("tenant_key_rotation_refused", tenant_id=data.tenant_id, requested_by=data.requested_by,
+                    reason=str(exc))
+        return {"status": "refused", "tenant_id": normalize_tenant_id(data.tenant_id), "reason": str(exc)}
+    return {"status": "rotated", **result.as_dict()}
+
+
+@motet.command(
+    description=(
         "Release one seat with its role's usual outcome, under its tenant's seat lock: a worker, "
         "an MCP server, workspace, bundle, media or device broker seat, or the tenant's own "
         "Valkey (put to sleep). Answers status released, refused (with the reason) or unknown. "
@@ -561,9 +591,11 @@ def release_seat(data: ReleaseSeatData, motet: MotetContext) -> Dict[str, Any]:
 
 @motet.command(
     description=(
-        "Move a tenant to another seat host: release every seat, have each host push the seat's "
+        "Move a tenant to another seat host: release every seat and put its Valkey to sleep, have each host push the seat's "
         "version and volume to the bucket, and re-home the records to the target (the least loaded "
-        "active host when none is named), which pulls them on the next wake. "
+        "active host when none is named), which pulls them on the next wake. Every released seat "
+        "moves or none does: when one push is not in the bucket in time, or the Valkey or another seat stays up, the answer says not_moved "
+        "and which seats, and running the move again finishes it. "
         "Runs on a platform worker."
     ),
     timeout_seconds=900,

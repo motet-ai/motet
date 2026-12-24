@@ -11,8 +11,7 @@ Description:
     CLI for worker management — calls /api/v1/workers.
     Readiness, health, claim (blank pool → tenant), ensure-seat (wake or
     claim a tenant seat), terminate, start, stop, restart,
-    terminate-unhealthy, termination-history, managers (the
-    local-inference managers), skill-workspaces,
+    terminate-unhealthy, termination-history, skill-workspaces,
     one conversation's workspaces and their reset (the caller's own
     conversation), and the caller's own workspaces, kept beyond any one
     conversation (``own-workspace``: list, create, get, update, reset,
@@ -29,7 +28,6 @@ Dependencies:
 Usage:
     motet workers readiness
     motet workers health
-    motet workers managers
     motet workers skill-workspaces
     motet workers conversation-workspaces <conversation_id>
     motet workers reset-workspace <conversation_id> [--bundle-id B --skill-name S]
@@ -86,16 +84,6 @@ def health(api_url: str) -> None:
     """Worker health status (GET /api/v1/workers/health)."""
     base = normalize_base_url(api_url)
     r = api_request("GET", f"{base}/api/v1/workers/health", headers=get_api_headers(), timeout=API_TIMEOUT)
-    emit_json(r.json())
-
-
-@workers_group.command("managers")
-@json_flag()
-@api_url_option()
-def managers_status(api_url: str) -> None:
-    """Local-inference managers and their health (GET /api/v1/workers/managers/status)."""
-    base = normalize_base_url(api_url)
-    r = api_request("GET", f"{base}/api/v1/workers/managers/status", headers=get_api_headers(), timeout=API_TIMEOUT)
     emit_json(r.json())
 
 

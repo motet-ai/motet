@@ -12,8 +12,8 @@ Resource **helpers** (`motet.tools`, `motet.memory`, `motet.agents`, etc.) are f
 
 ```python
 # Model inference (use helper or commands; no motet.agent)
-motet.models.infer("openai", "gpt-4o-mini", messages=[...])   # Non-streaming
-motet.models.stream("openai", "gpt-4o-mini", messages=[...]) # Streaming
+motet.models.infer("openai", "gpt-6-luna", messages=[...])   # Non-streaming
+motet.models.stream("openai", "gpt-6-luna", messages=[...]) # Streaming
 # To compose a model call in join or dispatch: motet.commands.get("core.model_inference")
 
 # Memory (helper: store, recall, forget; facts about the person)
@@ -139,7 +139,6 @@ from motet_sdk import motet, MotetContext
 
 @motet.command(
     timeout_seconds=60,                   # Command timeout
-    priority=None,                        # Queue priority (optional)
     streaming_enabled=False,              # Emit incremental events (optional)
     resumable=False,                      # Journaled re-entry with suspend=True waits (optional)
     description=None                      # Shown in command listings (optional)
@@ -297,10 +296,10 @@ Call the models helper. It runs the canonical model commands, `core.model_infere
 messages = [{"role": "user", "content": "Hello!"}]
 
 # One-shot completion; returns a dict with content, finish_reason and usage
-response = motet.models.infer("openai", "gpt-4o-mini", messages, temperature=0.2)
+response = motet.models.infer("openai", "gpt-6-luna", messages, temperature=0.2)
 
 # Streaming: tokens go to the task stream as they arrive; returns the final result
-final = motet.models.stream("openai", "gpt-4o-mini", messages)
+final = motet.models.stream("openai", "gpt-6-luna", messages)
 ```
 
 Keyword arguments: `temperature`, `max_tokens`, `stop`, `enable_thinking`, `reasoning_effort`, `tools`, `request_context`, `model_settings` (and `stream` on `infer`). Any other keyword is a `TypeError`.

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-17
+Last Modified: 2026-12-18
 
 Description:
     POST /api/v1/vault/store and /delete let a seat (vault lease) write its
@@ -118,7 +118,7 @@ def test_a_seat_writes_for_one_of_its_tenants_users_under_the_grant_check(vault:
 
 
 @pytest.mark.parametrize("key", [
-    "encryption:tenant:globex", "encryption:tenant:acme:previous",  # tenant keys, own or not
+    "encryption:tenant:globex", "encryption:tenant:acme:v1",  # tenant keys, own or not
     "platform:user_grant_signing_key",                               # platform-private
     "openai_api_key", "langfuse:public", "system_config",            # platform-shared rows
     "xai_api_key", "provider:openai",                                # the platform's and a tenant's provider keys

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     Checkpoint-write half of Turn Runtime. The agentic loop returns
@@ -49,9 +49,13 @@ from uuid import uuid4
 import structlog
 
 from motet.core.orchestration.turn.runtime.result import ResumeHandle
+from motet.core.oversight.oversight_agent import oversight_agent_id
+from motet.core.orchestration.turn.asks import asked_by
+from motet.core.orchestration.turn.turn_inbox import turn_inbox
 from motet.core.skills.turn_skills import skill_checkpoint_fields
 from motet.core.reasoning.react.loop_intents import (
     INTENT_APPROVAL,
+    INTENT_BACKGROUND_WAIT,
     INTENT_SPAWN_WAIT,
     INTENT_BUDGET_STOP,
     INTENT_HANDBACK,
@@ -177,6 +181,8 @@ def materialize_intent(motet: Any, data: Any, intent: Dict[str, Any]) -> Dict[st
         return _materialize_approval(motet, data, intent)
     if kind == INTENT_SPAWN_WAIT:
         return _materialize_spawn_wait(motet, data, intent)
+    if kind == INTENT_BACKGROUND_WAIT:
+        return _materialize_background_wait(motet, data, intent)
     if kind == INTENT_NESTED_WORKFLOW:
         return _materialize_nested_workflow(motet, data, intent)
     if kind == INTENT_BUDGET_STOP:
@@ -243,6 +249,7 @@ def _materialize_handback(motet: Any, data: Any, intent: Dict[str, Any]) -> Dict
         task_id=getattr(motet, "task_id", None),
         conversation_id=getattr(motet, "conversation_id", None),
         **skill_checkpoint_fields(getattr(motet, "metadata", None)),
+        background_work=turn_inbox(motet).open_work(),
         handed_back_tool_calls=handed_back,
         conversation_history=[
             m.model_dump(mode="json") for m in data.conversation_history
@@ -320,6 +327,7 @@ def _materialize_approval(motet: Any, data: Any, intent: Dict[str, Any]) -> Dict
         task_id=getattr(motet, "task_id", None),
         conversation_id=getattr(motet, "conversation_id", None),
         **skill_checkpoint_fields(getattr(motet, "metadata", None)),
+        background_work=turn_inbox(motet).open_work(),
         handed_back_tool_calls=handed_back,
         approval_tool_call_ids=gated_ids,
         conversation_history=[m.model_dump(mode="json") for m in data.conversation_history],
@@ -331,10 +339,13 @@ def _materialize_approval(motet: Any, data: Any, intent: Dict[str, Any]) -> Dict
     sub_agent = _is_nested_subagent(data)
     approval = request_approval(
         motet, checkpoint_id=checkpoint.checkpoint_id, calls=unique_tool_calls, gated_ids=set(gated_ids),
-        # A sub-agent is approved under its parent agent, and the person sees it in the parent's conversation.
-        agent_id=str(getattr(data, "parent_agent_id", "") or "").strip() or owning_agent_id,
+        # The request names the agent whose rules sent the call to approval (the turn's; a sub-agent's is its
+        # parent turn's), and the person sees a sub-agent's in the parent's conversation.
+        agent_id=oversight_agent_id(motet),
         waits=Waits.SUBAGENT if sub_agent else Waits.TURN,
-        root_conversation_id=_root_conversation_id(motet) if sub_agent else "",
+        # An asked turn's request shows in the conversation the person asked from, too.
+        root_conversation_id=(_root_conversation_id(motet) if sub_agent
+                              else str((asked_by(motet) or {}).get("root_conversation_id") or "")),
         deciders=Deciders(intent.get("deciders") or Deciders.APPROVERS.value),
         notes=dict(intent.get("notes") or {}),
     )
@@ -362,7 +373,6 @@ def _materialize_spawn_wait(motet: Any, data: Any, intent: Dict[str, Any]) -> Di
     """
     from motet.core.checkpoints import CheckpointKind, TurnCheckpoint, store_turn_checkpoint
     from motet.core.orchestration.turn.subagent_wait import link_children, resume_parent
-    from motet.core.reasoning.react.loop_results import build_loop_result
     from motet.core.reasoning.react.loop_state_snapshot import LoopStateSnapshot
 
     wait: Dict[str, Any] = dict(intent.get("wait") or {})
@@ -377,7 +387,7 @@ def _materialize_spawn_wait(motet: Any, data: Any, intent: Dict[str, Any]) -> Di
     loop_fields = LoopStateSnapshot.from_loop_data(
         data,
         executed_signatures=list(data.executed_signatures or []),
-        used_tool_names=list(set(data.used_tool_names) | {"core.spawn_agents"}),
+        used_tool_names=list(set(data.used_tool_names) | {str(wait.get("spawn_tool_name") or "core.spawn_agents")}),
         usage_accumulator=dict(accumulated_usage),
         media_accumulator=list(accumulated_media),
         agent_id=owning_agent_id,
@@ -390,6 +400,7 @@ def _materialize_spawn_wait(motet: Any, data: Any, intent: Dict[str, Any]) -> Di
         task_id=getattr(motet, "task_id", None),
         conversation_id=getattr(motet, "conversation_id", None),
         **skill_checkpoint_fields(getattr(motet, "metadata", None)),
+        background_work=turn_inbox(motet).open_work(),
         handed_back_tool_calls=[],
         approval_tool_call_ids=[],
         spawn_wait_id=str(wait["wait_id"]),
@@ -402,19 +413,74 @@ def _materialize_spawn_wait(motet: Any, data: Any, intent: Dict[str, Any]) -> Di
     all_done = link_children(motet, wait_id=str(wait["wait_id"]), parent_checkpoint_id=checkpoint.checkpoint_id,
                              child_cids=child_cids)
     if all_done:
-        resume_parent({"wait_id": wait["wait_id"], "parent_checkpoint_id": checkpoint.checkpoint_id,
-                       "conversation_id": str(getattr(motet, "conversation_id", "") or ""),
-                       "tenant_id": str(getattr(motet, "tenant_id", "") or ""),
-                       "project_id": str(getattr(motet, "project_id", "") or "default"),
-                       "principal_id": str(getattr(motet, "principal_id", "") or "")})
-    tools = sorted({t for w in waiting for t in w.get("tool_names") or []})
-    you_decide = any(w.get("you_decide") for w in waiting)
-    who = "You decide it in the sub-agent's conversation" if you_decide else \
-        "Approvers in your organization will see its details"
-    notice = (f"A sub-agent's action needs approval ({', '.join(tools) or 'a tool'}). {who}; I'll continue once it is "
-              "decided.")
+        resume_parent(_resume_link(motet, checkpoint, wait_id=str(wait["wait_id"])))
     logger.info("agentic_loop_waiting_for_subagents", checkpoint_id=checkpoint.checkpoint_id,
                 wait_id=wait["wait_id"], waiting=len(waiting), already_done=all_done)
+    return _waiting_result(motet, data, checkpoint, waiting, iterations_used, accumulated_usage, accumulated_media)
+
+
+def _materialize_background_wait(motet: Any, data: Any, intent: Dict[str, Any]) -> Dict[str, Any]:
+    """Checkpoint a turn with nothing left to do but wait for its background work, all of which needs approval.
+
+    The first result to arrive resumes it; when one came while the loop was getting here, the resume starts at once.
+    """
+    from motet.core.checkpoints import CheckpointKind, TurnCheckpoint, store_turn_checkpoint
+    from motet.core.orchestration.turn.subagent_wait import resume_parent
+    from motet.core.reasoning.react.loop_state_snapshot import LoopStateSnapshot
+
+    waiting = [{"kind": about.get("kind"), **dict(about.get("approval") or {})}
+               for about in dict(intent.get("waiting") or {}).values()]
+    checkpoint = TurnCheckpoint(
+        checkpoint_kind=CheckpointKind.APPROVAL,
+        project_id=getattr(motet, "project_id", None) or "default",
+        tenant_id=getattr(motet, "tenant_id", None),
+        principal_id=getattr(motet, "principal_id", None),
+        task_id=getattr(motet, "task_id", None),
+        conversation_id=getattr(motet, "conversation_id", None),
+        **skill_checkpoint_fields(getattr(motet, "metadata", None)),
+        background_work=turn_inbox(motet).work_id,
+        handed_back_tool_calls=[],
+        approval_tool_call_ids=[],
+        conversation_history=[m.model_dump(mode="json") for m in data.conversation_history],
+        **LoopStateSnapshot.from_loop_data(data, agent_id=_owning_agent_id(motet, data)).to_checkpoint_loop_fields(),
+    )
+    store_turn_checkpoint(checkpoint)
+    link = _resume_link(motet, checkpoint, **({"subagent": "1"} if _is_nested_subagent(data) else {}))
+    ready = turn_inbox(motet).park(link)
+    if ready:
+        resume_parent(link)
+    logger.info("agentic_loop_waiting_for_background_subagents", checkpoint_id=checkpoint.checkpoint_id,
+                waiting=len(waiting), already_done=ready)
+    return _waiting_result(motet, data, checkpoint, waiting, int(intent.get("iterations_used") or 0),
+                           dict(data.usage_accumulator or {}), list(data.media_accumulator or []))
+
+
+def _resume_link(motet: Any, checkpoint: Any, **extra: str) -> Dict[str, Any]:
+    """What ``resume_parent`` needs to resume this turn."""
+    return {"parent_checkpoint_id": checkpoint.checkpoint_id,
+            "conversation_id": str(getattr(motet, "conversation_id", "") or ""),
+            "tenant_id": str(getattr(motet, "tenant_id", "") or ""),
+            "project_id": str(getattr(motet, "project_id", "") or "default"),
+            "principal_id": str(getattr(motet, "principal_id", "") or ""), **extra}
+
+
+def _waiting_result(motet: Any, data: Any, checkpoint: Any, waiting: List[Dict[str, Any]], iterations_used: int,
+                    accumulated_usage: Dict[str, Any], accumulated_media: List[Any]) -> Dict[str, Any]:
+    """The loop's end for a turn that waits for approvals of its sub-agents' actions, or of a workflow's step it
+    runs in the background: what the person is told, and by whom."""
+    from motet.core.orchestration.turn.background_work import KIND_ASK, KIND_CALL
+    from motet.core.reasoning.react.loop_results import build_loop_result
+
+    tools = sorted({t for w in waiting for t in w.get("tool_names") or []})
+    you_decide = any(w.get("you_decide") for w in waiting)
+    subagents = sum(1 for w in waiting if w.get("kind") not in (KIND_CALL, KIND_ASK))
+    asked = any(w.get("kind") == KIND_ASK for w in waiting)
+    who = ("You decide it in the sub-agent's conversation" if subagents else
+           "You decide it in that conversation" if asked else "You decide it in your approvals") \
+        if you_decide else "Approvers in your organization will see its details"
+    what = "A sub-agent's action" if subagents else "An action in a conversation that was asked" if asked else \
+        "A step of a workflow running in the background"
+    notice = f"{what} needs approval ({', '.join(tools) or 'a tool'}). {who}; I'll continue once it is decided."
     motet.stream_event("agentic_loop_suspended", checkpoint_id=checkpoint.checkpoint_id, tool_count=0,
                        stream_key=data.stream_key)
     result = build_loop_result(notice, [], iterations_used, "suspended", accumulated_usage, media=accumulated_media)
@@ -424,7 +490,7 @@ def _materialize_spawn_wait(motet: Any, data: Any, intent: Dict[str, Any]) -> Di
     first = waiting[0]
     result["approval"] = {"approval_id": str(first.get("approval_id") or ""), "tool_names": tools,
                           "approval_ids": [str(w.get("approval_id") or "") for w in waiting], "notice": notice,
-                          "subagents": len(waiting), "you_decide": you_decide}
+                          "subagents": subagents, "you_decide": you_decide}
     return result
 
 
@@ -508,6 +574,7 @@ def _materialize_nested_workflow(motet: Any, data: Any, intent: Dict[str, Any]) 
         task_id=getattr(motet, "task_id", None),
         conversation_id=getattr(motet, "conversation_id", None),
         **skill_checkpoint_fields(getattr(motet, "metadata", None)),
+        background_work=turn_inbox(motet).open_work(),
         handed_back_tool_calls=pending,
         conversation_history=synthetic_history,
         nested_resume_history=nested_resume_history,

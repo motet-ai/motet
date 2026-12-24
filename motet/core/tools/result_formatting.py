@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-17
 
 Description:
     Shared helpers for formatting tool results into small, human-readable previews
@@ -26,6 +26,11 @@ Description:
     - Agentic-loop observation formatting
     - ``core.artifact_read`` of a stored tool result
     - ``core.transform`` ``mcp_text`` (workflow authoring)
+
+    A result with ``main_content`` (a fetched page) is rendered as its title,
+    its description, what the call asked for besides the text (``links``,
+    ``images``, ``javascript_result``) and then the text. They come first
+    because a long result keeps its start.
 
     ``result_view`` builds the bounded stand-in ``core.tool_execution``
     carries for a result too large to cross the queue, and the view's
@@ -125,6 +130,40 @@ def _extract_text_from_mcp_content(result: Dict[str, Any]) -> Optional[str]:
     return joined or None
 
 
+def _page_references(label: str, items: Any) -> Optional[str]:
+    """A page's ``links`` or ``images`` as a Markdown list, or None when the result carries no such list."""
+    if not isinstance(items, list):
+        return None
+    lines = []
+    for item in items:
+        if isinstance(item, dict) and item.get("url"):
+            text = " ".join(str(item.get("text") or item.get("alt") or "").split())
+            lines.append(f"- [{text}]({item['url']})")
+    return "\n".join([f"\n{label} ({len(lines)}):", *lines]) if lines else f"\n{label}: none found"
+
+
+def _page_text(result: Dict[str, Any], main_content: str) -> str:
+    """A fetched page as the model reads it: what the call asked for besides the text, then the text."""
+    parts: list[str] = []
+    if "title" in result:
+        parts.append(f"Title: {result['title']}")
+    if result.get("description"):
+        parts.append(f"Description: {result['description']}")
+    for label, key in (("Links", "links"), ("Images", "images")):
+        listed = _page_references(label, result.get(key))
+        if listed is not None:
+            parts.append(listed)
+    if "javascript_result" in result:
+        from motet.core.tools.observation_media import redact_inband_image_payloads
+
+        value = result["javascript_result"]
+        shown = value if isinstance(value, str) else json.dumps(
+            redact_inband_image_payloads(value), default=str, ensure_ascii=False)
+        parts.append(f"\nScript result:\n{shown}")
+    parts.append(f"\nContent:\n{main_content}")
+    return "\n".join(parts)
+
+
 def extract_text_from_mcp_result(result: Any) -> str:
     """
     Extract readable text from an MCP CallToolResult (or similar dict).
@@ -132,7 +171,8 @@ def extract_text_from_mcp_result(result: Any) -> str:
     Resolution order:
       1. ``structuredContent.result`` (string, or dict with ``text``)
       2. ``content[]`` text parts (MCP standard)
-      3. Common tool fields (``main_content``, ``text``, string ``result``)
+      3. Common tool fields (``main_content`` with the page's links, images
+         and script result, ``text``, string ``result``)
       4. JSON stringification for other dicts; ``str()`` otherwise
 
     Does not parse Playwright ``### Result`` markdown — that is a separate
@@ -157,13 +197,7 @@ def extract_text_from_mcp_result(result: Any) -> str:
         if "main_content" in result:
             main_content = result["main_content"]
             if isinstance(main_content, str):
-                parts: list[str] = []
-                if "title" in result:
-                    parts.append(f"Title: {result['title']}")
-                if "description" in result and result.get("description"):
-                    parts.append(f"Description: {result['description']}")
-                parts.append(f"\nContent:\n{main_content}")
-                return "\n".join(parts)
+                return _page_text(result, main_content)
         if isinstance(result.get("text"), str):
             return str(result["text"])
         result_value = result.get("result")

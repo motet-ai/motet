@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-22
 
 Description:
     Tells people when a schedule ends ``failed``. ``announce_stop`` runs once
@@ -72,7 +72,7 @@ MAILED_PREFIX = "motet:schedule_stops:mailed:"
 #: How many waiting people one pass mails at most; the rest wait for the next pass.
 MAX_PER_PASS = 200
 _SEPARATOR = "\t"
-_SERVICE_PREFIXES = ("service:", "service-account:", "seat:")
+SERVICE_OWNER_PREFIXES = ("service:", "service-account:", "seat:")
 
 
 def _platform_valkey() -> Any:
@@ -109,7 +109,7 @@ def mail_recipients(tenant_id: str, owner: Optional[str], *, directory: Any = No
     directory = directory if directory is not None else _directory()
     if directory is None:
         return []
-    if owner and not owner.startswith(_SERVICE_PREFIXES):
+    if owner and not owner.startswith(SERVICE_OWNER_PREFIXES):
         entry = directory.lookup([tenant_id], [owner]).get(owner)
         if entry is not None and entry.kind == PERSON and entry.email and not entry.provider:
             return [owner]

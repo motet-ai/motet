@@ -56,7 +56,7 @@ It does not seed model provider keys. Model inference takes the platform's key f
 
 ## Environment Variables
 
-The script reads credentials from environment variables. See `docker-compose.distributed.yml` for the full list of supported variables.
+The script needs `MOTET_VAULT_MASTER_KEY` and exits 1 without it. It reads credentials from environment variables. See `docker-compose.distributed.yml` for the full list of supported variables.
 
 ## Integration
 

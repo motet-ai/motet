@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-23
 
 Description:
     Distributed commands for conversation list, get, clear, and register.
@@ -14,7 +14,8 @@ Description:
     conversation_get reads a page of the conversation's turns (newest page
     first, ``page_size`` turns, 50 unless set) from its turns index and
     returns ``next_cursor`` for the page before; a cursor no page returned
-    raises ``ValueError``.
+    raises ``ValueError``. The newest page also carries the messages of a turn
+    that waits (``conversations.waiting_turns``).
     conversation_get raises ``RecordUnreadable`` when a stored transcript row
     does not decrypt (the API answers ``record_unreadable``) and re-raises
     any other history read failure; it never answers a failed read with an
@@ -53,7 +54,8 @@ Description:
 Dependencies:
     - conversation_registry (sync): list_conversations_sync, register_or_touch_conversation_sync, remove_conversation_sync
     - motet.command / decorator: get_motet_context
-    - command_data_classes: ListConversationsData, GetConversationData, ClearConversationData, RegisterConversationData
+    - command_data_classes: ListConversationsData, GetConversationData,
+    StartConversationData, ClearConversationData, RegisterConversationData
     - motet.memory (MemoryManager.conversation_summary): the conversation's summary row
     - motet.core.artifacts.deletion (delete_conversation_artifacts): what a cleared conversation stored, and its files when asked
     - motet.core.distributed.seats.workspace_tombstones (mark_conversations_deleted): the deleted conversations' marks
@@ -69,7 +71,7 @@ Usage:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import structlog
 
@@ -79,10 +81,12 @@ from motet.core.commands.utils import require_context_identity
 from motet.core.commands.command_data_classes import (
     ListConversationsData,
     GetConversationData,
+    StartConversationData,
     ClearConversationData,
     RegisterConversationData,
     UpdateConversationTitleData,
 )
+from motet.core.commands.open_to import OpenTo
 from motet.core.agents import resolve_agent_id
 from motet.core.security.record_errors import RecordUnreadable
 from motet.core.conversations.ownership import (
@@ -118,6 +122,7 @@ def _require_conversation_identity(operation: str) -> tuple[str, str, str]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="List conversations for the current user and tenant, for browsing or picking a chat history.",
     timeout_seconds=30,
 )
@@ -143,6 +148,7 @@ def conversations_list(data: ListConversationsData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Fetch one conversation's transcript and metadata by conversation id.",
     timeout_seconds=30,
 )
@@ -152,7 +158,9 @@ def conversation_get(data: GetConversationData) -> Dict[str, Any]:
     memories (rendered as prepare_context replays them) plus memory count. The
     newest ``page_size`` turns without ``cursor``; with it, the turns before
     the page that returned it. ``next_cursor`` reads the page before this one,
-    None at the conversation's start. Memory count is
+    None at the conversation's start. A turn that waits for an approval or a
+    client's tool has stored no row: its messages, and what the agent wrote
+    before it stopped, are on the newest page from its checkpoint. Memory count is
     the conversation index size and does not decrypt payloads. ``counts.vector``
     stays 0 on this path (no Search).
     History items include attachments (artifact_id, content_type, etc.) when the
@@ -206,9 +214,13 @@ def conversation_get(data: GetConversationData) -> Dict[str, Any]:
         parse_page_cursor(data.cursor)
         try:
             from motet.core.conversations.children import hydrate_spawn_children
+            from motet.core.conversations.waiting_turns import with_waiting_turns
 
             page, next_cursor = get_conversation_page(motet, conversation_id, cursor=data.cursor,
                                                       page_turns=data.page_size)
+            if data.cursor is None:  # a turn that waits has stored no row yet
+                page = with_waiting_turns(page, tenant_id=tenant_id, project_id=project_id,
+                                          principal_id=principal_id, conversation_id=conversation_id)
             for created_at, msg in page:
                 item = message_to_history_item(msg, created_at)
                 if item is None:
@@ -244,6 +256,7 @@ def conversation_get(data: GetConversationData) -> Dict[str, Any]:
 
     turn_agent_id = None
     parent_conversation_id = None
+    links: Dict[str, Any] = {"started_from": None, "started": []}
     try:
         from motet.core.conversations.registry import get_conversation_sync
 
@@ -251,6 +264,7 @@ def conversation_get(data: GetConversationData) -> Dict[str, Any]:
         if isinstance(row, dict):
             turn_agent_id = str(row.get("turn_agent_id") or "").strip() or None
             parent_conversation_id = str(row.get("parent_conversation_id") or "").strip() or None
+            links = _started_links(project_id, tenant_id, principal_id, row)
     except Exception as e:
         logger.warning("conversation_registry_lookup_failed", conversation_id=conversation_id, error=str(e))
 
@@ -262,7 +276,56 @@ def conversation_get(data: GetConversationData) -> Dict[str, Any]:
         "summary": summary,
         "turn_agent_id": turn_agent_id,
         "parent_conversation_id": parent_conversation_id,
+        **links,
     }
+
+
+@motet.command(
+    open_to=OpenTo.MEMBERS,
+    description=(
+        "Create the conversation a new-chat card offers, or find the one it already created: same project and "
+        "agent, recording the conversation it was started from."
+    ),
+    timeout_seconds=30,
+)
+def conversation_start(data: StartConversationData) -> Dict[str, Any]:
+    """
+    The person's click on a card ``core.start_conversation`` showed. One card
+    creates one conversation; a second click answers with the first. In mode
+    ``discuss`` the brief is the new conversation's first message, labelled as
+    notes an agent wrote, and nothing runs. In mode ``do`` nothing is written:
+    the caller sends the brief as the person's message.
+
+    Returns ``conversation_id``, ``created`` and ``agent_id``, or ``refused``
+    with why there is no conversation.
+    """
+    from motet.core.conversations.started import CannotStart, start_from
+
+    motet = get_motet_context()
+    project_id, tenant_id, principal_id = _require_conversation_identity("conversation_start")
+    require_conversation_exists_sync(project_id, tenant_id, data.conversation_id)
+    authorize_conversation_access_sync(project_id=project_id, tenant_id=tenant_id, principal_id=principal_id,
+                                       conversation_id=data.conversation_id, bind_if_unclaimed=False)
+    try:
+        return start_from(motet, project_id=project_id, tenant_id=tenant_id, principal_id=principal_id,
+                          original_id=data.conversation_id, offer_id=data.offer_id, title=data.title,
+                          brief=data.brief, mode=data.mode)
+    except CannotStart as exc:
+        return {"refused": str(exc)}
+
+
+def _started_links(project_id: str, tenant_id: str, principal_id: str,
+                   row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Where a conversation was started from, and which conversations its cards created."""
+    from motet.core.conversations.registry import get_conversation_sync
+    from motet.core.conversations.started import started_chats
+
+    origin_id = str((row or {}).get("started_from") or "")
+    origin = None
+    if origin_id:
+        held = get_conversation_sync(project_id, tenant_id, principal_id, origin_id)
+        origin = {"conversation_id": origin_id, "title": (held or {}).get("title"), "exists": held is not None}
+    return {"started_from": origin, "started": started_chats(project_id, tenant_id, principal_id, row)}
 
 
 def _tenant_memory_store(stack: Any, *, project_id: str, tenant_id: str) -> Any:
@@ -363,6 +426,7 @@ def _discard_workspaces(*, tenant_id: str, conversation_ids: List[str], identity
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=(
         "Delete a conversation and its isolated descendants: remove registry "
         "rows, clear scoped memory and vector entries, delete the files the "
@@ -441,6 +505,12 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
     deleted_ids = [*child_ids, conversation_id]
     mark_conversations_deleted(tenant_id, deleted_ids)
 
+    # Its queued messages go first, so none starts a turn in a conversation that is going away.
+    from motet.core.conversations.inbox import ConversationInbox
+
+    for deleted_id in deleted_ids:
+        ConversationInbox(tenant_id, deleted_id).forget()
+
     cleared = {"memory": 0, "vector": 0, "artifacts": 0}
     for child_id in child_ids:
         part = _clear_one_conversation(
@@ -477,6 +547,7 @@ def conversation_clear(data: ClearConversationData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Register or touch a conversation in the registry so it exists and updated_at is current.",
     timeout_seconds=15,
 )
@@ -509,6 +580,7 @@ def conversation_register(data: RegisterConversationData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Rename a conversation by updating its display title in the registry.",
     timeout_seconds=15,
 )

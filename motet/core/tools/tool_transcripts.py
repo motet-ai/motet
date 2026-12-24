@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-10
+Last Modified: 2026-12-23
 
 Description:
     Defines the data models for Tool Invocations, which serve as the canonical
@@ -17,6 +17,9 @@ Description:
     Oversized tool arguments are offloaded to ArtifactKind.TOOL_ARGUMENTS
     (``arguments_artifact_id``); ``arguments_json`` holds a capped valid-JSON
     preview suitable for memory, not for provider replay until hydrated.
+
+    Also the task ids of a resumed turn's earlier slices, which the stored
+    turn reads tool records under.
 
 Dependencies:
     - pydantic: Data validation and serialization
@@ -36,7 +39,7 @@ Usage:
 
 from enum import Enum
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from pydantic import BaseModel, Field
 
 class ToolInvocationStatus(str, Enum):
@@ -145,3 +148,26 @@ def dedupe_tool_invocations(invocations: List[ToolInvocation]) -> Tuple[List[Too
     started_only_ids = [tid for tid, inv in inv_by_id.items() if inv.status == ToolInvocationStatus.STARTED]
     return (final_invs, started_only_ids)
 
+
+
+#: The task ids of a resumed turn's earlier slices. A turn that suspends stores no row, so the row a later slice
+#: writes reads their tool records too. ``resume_turn`` writes it; child commands inherit it with the metadata.
+EARLIER_TASK_IDS_KEY = "earlier_task_ids"
+
+
+def earlier_task_ids(motet: Any) -> List[str]:
+    """The running turn's earlier task ids; empty for a turn that never suspended."""
+    metadata = getattr(motet, "metadata", None)
+    value = metadata.get(EARLIER_TASK_IDS_KEY) if isinstance(metadata, dict) else None
+    return [str(task_id) for task_id in value or []]
+
+
+def carry_earlier_task_ids(context: Any, task_ids: Sequence[str]) -> None:
+    """Set a resuming command context's earlier task ids to the ones its checkpoint kept."""
+    if context is None:
+        return
+    metadata = dict(getattr(context, "metadata", None) or {})
+    metadata.pop(EARLIER_TASK_IDS_KEY, None)
+    if task_ids:
+        metadata[EARLIER_TASK_IDS_KEY] = [str(task_id) for task_id in task_ids]
+    context.metadata = metadata

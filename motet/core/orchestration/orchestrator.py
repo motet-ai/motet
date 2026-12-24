@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-21
 
 Description:
     Distributed orchestrator entrypoint used by the stack and chat API. It builds
@@ -481,6 +481,8 @@ class DistributedOrchestrator:
         # Motet writes.
         options, stamps = split_turn_context(context or {})
         turn_options, overrides, output_contract = turn_request(options)
+        # The route that claimed the conversation for this turn chose its command id: the marker names it.
+        claimed = {"command_id": context["turn_loop_id"]} if context.get("turn_loop_id") else {}
         run_cmd = cast(Any, agent_turn)(
             data=AgentTurnData(
                 agent_id=agent_id,
@@ -494,6 +496,7 @@ class DistributedOrchestrator:
             principal_id=principal_id,
             tenant_id=tenant_id,
             project_id=project_id,
+            **claimed,
         )
         # The user grant minted for the turn signs these roles; the seat reads the signed list.
         run_cmd.distributed_context.metadata.update(stamps)
@@ -522,6 +525,8 @@ class DistributedOrchestrator:
                     if terminal:
                         continue
                     event = {"event": "end", "content": "", "stop_reason": "cancelled", "task_id": task_id}
+                if terminal and event.get("event") == "end" and event.get("stop_reason") == "cancelled":
+                    continue  # the stop is already told
                 if event.get("event") in ("end", "suspended", "error"):
                     terminal = True
                 yield event

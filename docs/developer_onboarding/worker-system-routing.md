@@ -68,7 +68,7 @@ Routing runs in two stages. **Filters** remove workers that must not receive the
 
 The filters are readiness, component, tenant, platform trust, circuit breaker, and worker targeting. A composite filter chains them. The circuit breaker one matters most in practice: a worker that keeps failing is taken out of rotation rather than being handed more work.
 
-The router picks one of six strategies from the routing context: `specific_worker` (a target worker), `seat_spread` (a tenant: spread over that tenant's seats), `fastest_response` (critical priority), `geographic_proximity` (a preferred region), `cost_optimized` (a cost cap), and otherwise `least_loaded`. Component matching happens in the filters, so a command never declares where it runs: an unpinned command goes to a worker that serves its component, and a pinned one to a worker that implements it. When no worker serves the component for the tenant, the dispatch wakes the seat kind that does (a Core seat, a media seat or the bundle's seats) and retries.
+The router picks one of five strategies from the routing context: `specific_worker` (a target worker), `seat_spread` (a tenant: spread over that tenant's seats), `geographic_proximity` (a preferred region), `cost_optimized` (a cost cap), and otherwise `least_loaded`. Component matching happens in the filters, so a command never declares where it runs: an unpinned command goes to a worker that serves its component, and a pinned one to a worker that implements it. When no worker serves the component for the tenant, the dispatch wakes the seat kind that does (a Core seat, a media seat or the bundle's seats) and retries.
 
 Custom strategies are a supported extension point of the runtime. This sample is runtime code; a bundle's commands are always routed to its own seat. Subclass `RoutingStrategy` and implement both abstract methods:
 
@@ -84,7 +84,7 @@ class CustomRoutingStrategy(RoutingStrategy):
         return "custom"
 ```
 
-To pin specific work to specific workers, prefer command-level targeting (`target_worker_id`, `preferred_worker_ids`, `worker_affinity`, `avoid_worker_ids`) over writing a strategy.
+No caller chooses a worker: not a schedule, a workflow step, a bundle's code or the API. Motet's own code pins a command with `target_worker_id` where the work belongs to one worker.
 
 Alongside what it implements and serves, each worker keeps its current load, health, readiness, and location in Redis, so routing decisions are made against live state rather than a static config:
 
@@ -165,7 +165,6 @@ Nothing in a command body changes when you do this, which is the payoff of never
 ```bash
 motet workers health       # health of the fleet
 motet workers readiness    # who is ready to take work
-motet workers managers     # local-inference managers and their health
 motet mcp list             # MCP servers: state, tools and running seats
 motet version              # API + worker + sibling Motet versions (skew if mixed)
 ```

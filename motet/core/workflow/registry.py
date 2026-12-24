@@ -5,16 +5,17 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-20
 
 Description:
-    ``WorkflowRegistry``: the process's scoped registry of workflows (built-in,
-    bundle and user workflows), with scope-filtered listing and the export of
-    tool-facing workflows as ``workflow_<id>`` tool schemas.
+    ``WorkflowRegistry``: the process's scoped registry of core and bundle
+    workflows, with scope-filtered listing, the export of the workflows a
+    caller may run (these and their saved ``user.*`` workflows) as
+    ``workflow_<id>`` tool schemas, and their preparation for a run.
 
 Dependencies:
     - motet.core.registry: ScopedRegistry and scope resolution
-    - motet.core.workflow.user_catalog: scopes for user workflows
+    - motet.core.workflow.user_catalog: the caller's saved ``user.*`` workflows and their visibility
 
 Usage:
     from motet.core.workflow import WorkflowRegistry
@@ -23,9 +24,12 @@ Usage:
     WorkflowRegistry.get("web_research")
 
 Notes:
-    - ``user.*`` workflows are listed, exported and run only for a caller
-      who may see them (``user_catalog.user_workflow_visible``); the export
-      reads the running command's caller unless given one.
+    - A person's saved ``user.*`` workflow is never registered here: it lives
+      in its tenant's catalog, and ``register`` refuses one. The export and
+      ``prepare_workflow_for_execution`` read it through
+      ``user_catalog.find_visible_workflow`` / ``list_visible_workflows`` for
+      a caller who may see it; the export reads the running command's caller
+      unless given one.
     - Discovery documents are written by source publishers, not by
       registration; registering or unregistering touches only this process.
 """
@@ -53,16 +57,16 @@ class WorkflowRegistry:
 
     @classmethod
     def register(cls, workflow: "Workflow", *, scope: Optional[RegistryScope] = None) -> None:
-        resolved_scope = scope
-        if resolved_scope is None:
-            from motet.core.workflow.user_catalog import (
-                is_user_workflow_id,
-                scope_for_user_workflow,
-            )
+        """Register (or replace) a core or bundle workflow. A ``user.*`` id is refused: it lives in its
+        tenant's catalog (``user_catalog.persist_user_workflow``)."""
+        from motet.core.workflow.user_catalog import is_user_workflow_id
 
-            if is_user_workflow_id(str(workflow.workflow_id)):
-                resolved_scope = scope_for_user_workflow(workflow)
-        resolved_scope = resolved_scope or scope_from_qualified_name(workflow.workflow_id)
+        if is_user_workflow_id(str(workflow.workflow_id)):
+            raise ValueError(
+                f"{workflow.workflow_id!r} is a saved workflow: it is kept in its organization's catalog, "
+                "not in a worker's registry"
+            )
+        resolved_scope = scope or scope_from_qualified_name(workflow.workflow_id)
         cls._registry.register(workflow.workflow_id, workflow, scope=resolved_scope)
 
     @classmethod
@@ -117,7 +121,6 @@ class WorkflowRegistry:
         reasoning_task: Optional[Any] = None,
     ) -> Any:
 
-        workflow = cls.get(workflow_id)
         from motet.core.workflow.user_catalog import (
             assert_user_workflow_invokable,
             caller_of,
@@ -126,6 +129,8 @@ class WorkflowRegistry:
 
         if is_user_workflow_id(str(workflow_id or "")):
             workflow = assert_user_workflow_invokable(workflow_id, caller_of(motet))
+        else:
+            workflow = cls.get(workflow_id)
         if not workflow:
             raise ValueError(f"Workflow '{workflow_id}' not found in registry")
 
@@ -138,10 +143,11 @@ class WorkflowRegistry:
 
     @classmethod
     def export_canonical_schemas(
-        cls, *, caller: Optional["WorkflowCaller"] = None
+        cls, *, caller: Optional["WorkflowCaller"] = None, workflows: Optional[List["Workflow"]] = None
     ) -> List["CanonicalToolSchema"]:
         """The workflows *caller* (default: the running command's) may run, as tool schemas; a workflow another
-        member shared says who shared it."""
+        member shared says who shared it. *workflows* is that caller's ``list_visible_workflows``, when the
+        caller has already read it."""
         import structlog
         from ..types import CanonicalToolSchema
         from motet.core.workflow.user_catalog import caller_of, list_visible_workflows, shared_by_note
@@ -151,7 +157,7 @@ class WorkflowRegistry:
         who = caller if caller is not None else caller_of()
         emitted: set[str] = set()
 
-        for workflow in list_visible_workflows(who):
+        for workflow in (workflows if workflows is not None else list_visible_workflows(who)):
             if not workflow.is_used_for_tool():
                 continue
             if workflow.workflow_id in emitted:

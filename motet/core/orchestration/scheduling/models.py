@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     Comprehensive scheduling models for the Motet distributed framework.
@@ -59,7 +59,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 
@@ -134,12 +134,6 @@ class ScheduleMetadata(BaseModel):
     project_id: Optional[str] = None   # For multi-project isolation (ADR-0056)
     metadata: Dict[str, Any] = Field(default_factory=dict)
     
-    # Worker targeting (ADR-0025 enhancement)
-    target_worker_id: Optional[str] = None  # Force execution on specific worker
-    preferred_worker_ids: List[str] = Field(default_factory=list)  # Preferred workers in order
-    worker_affinity: Optional[str] = None  # Affinity key for consistent worker selection
-    avoid_worker_ids: List[str] = Field(default_factory=list)  # Workers to avoid
-    
     # Error tracking
     last_error: Optional[str] = None
     consecutive_failures: int = 0
@@ -149,7 +143,6 @@ class ScheduleMetadata(BaseModel):
     interval_seconds: Optional[int] = None  # For RECURRING schedules
     max_retries: int = 3  # Maximum retry attempts
     timeout_seconds: int = 300  # Command timeout in seconds
-    priority: int = 5  # Command priority (1-10, higher is more important)
     
     def is_expired(self) -> bool:
         """Check if the schedule has expired"""

@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Public exports for shared UI components.
@@ -56,6 +56,10 @@ export { MermaidBlock, renderMarkdownWithMermaid } from "./markdown";
 // The lockbox: a person's entries and the token field
 export { InfoTip, LockboxEntries, OrganizationServers, TokenField, linkParts } from "./lockbox";
 export type { HelpPart, InfoTipProps, LockboxEntriesProps, TokenFieldProps } from "./lockbox";
+
+// A waiting call in words
+export { CallSummaryView, LabelledLine } from "./CallSummaryView";
+export type { CallSummaryViewProps } from "./CallSummaryView";
 
 // Modals
 export { RenameModal } from "./RenameModal";

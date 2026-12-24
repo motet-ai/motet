@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-20
 
 Description:
     Regression tests for concurrency command routing behavior. Validates that
@@ -13,7 +13,7 @@ Description:
     and never fall back to a shared queue for strict-routing commands (a
     device tool's core.device component, an explicit target); the failure is
     that child's alone and
-    its siblings still run.
+    its siblings still run. A gather's children run for whom the gather runs.
 
 Dependencies:
     - pytest: Assertion framework and exception assertions
@@ -165,7 +165,7 @@ def test_map_strict_routing_fails_the_instance_when_no_worker_selected() -> None
 def test_map_aggregate_uses_nested_adr_status_for_failure() -> None:
     """MapCommand counts nested ADR error as failed even if event status is success."""
     map_cmd = MapCommand.create(
-        command_type="core.sync_user_workflow",
+        command_type="core.claim_tenant_worker",
         inputs=[{"bundle_id": "expert-panel"}],
         task_id="task-map-aggregate-1",
         tenant_id="test-tenant-123",
@@ -199,7 +199,7 @@ def test_map_aggregate_uses_nested_adr_status_for_failure() -> None:
 def test_map_aggregate_reports_partial_success_from_nested_status() -> None:
     """MapCommand reports partial_success when nested ADR statuses are mixed."""
     map_cmd = MapCommand.create(
-        command_type="core.sync_user_workflow",
+        command_type="core.claim_tenant_worker",
         inputs=[{"bundle_id": "a"}, {"bundle_id": "b"}],
         task_id="task-map-aggregate-2",
         tenant_id="test-tenant-123",
@@ -272,3 +272,23 @@ def test_a_product_tenant_command_never_falls_back_to_the_shared_queue(monkeypat
     assert concurrency._get_strict_routing_reason(cmd("no-domain-yet")) == "tenant_id=no-domain-yet"
     assert concurrency._get_strict_routing_reason(cmd("platform")) is None
     assert concurrency._get_strict_routing_reason(cmd(None)) is None
+
+
+@pytest.mark.parametrize("tenant_id, child_runs_as", [
+    ("acme", ("acme", "bob")),          # whatever the child's serialized form says
+    ("platform", ("other", "alice")),   # the platform's own gather, for several tenants' seats
+])
+def test_a_gathers_children_run_as_the_gather(tenant_id: str, child_runs_as: tuple) -> None:
+    child = tool_execution(
+        data=ToolExecutionData(tool_name="core.current_time", parameters={}), task_id="task-6",
+        tenant_id="other", principal_id="alice", conversation_id="conv-1",
+    )
+    gather = GatherCommand.create(commands=[child], task_id="task-6", tenant_id=tenant_id, principal_id="bob",
+                                  conversation_id="conv-2")
+    (rebuilt,) = gather._deserialize_child_commands({})
+    ctx = rebuilt.distributed_context
+    assert (ctx.tenant_id, ctx.principal_id) == child_runs_as
+    assert ctx.parent_command_id == gather.command_id
+    if tenant_id != "platform":
+        assert ctx.user_grant is gather.distributed_context.user_grant
+        assert ctx.project_id == gather.distributed_context.project_id

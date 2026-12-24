@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-10-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Typed fetch helpers for an organization's model provider keys over
@@ -62,6 +62,7 @@ export interface PolicyDocument {
   allowance?: Allowance | null;
   markup_pct?: number | null;
   own_keys_only?: string[];
+  own_endpoints?: boolean | null;
 }
 
 export interface EffectivePolicy {

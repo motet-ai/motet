@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-17
 
 Description:
     The seat budget is the class memory an organization's running seats may
@@ -276,9 +276,9 @@ def _valkey_class(reg: Any, tid: str) -> str:
 
 def _acquire_budget_lock(tid: str) -> Any:
     from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
-    from motet.core.workers.platform_member import seat_lock_holder
+    from motet.core.workers.platform_member import member_lock_holder
 
-    return acquire_distributed_lock_sync(LOCK_CLIENT_ID, f"{LOCK_PREFIX}{tid}", lock_value=seat_lock_holder(),
+    return acquire_distributed_lock_sync(LOCK_CLIENT_ID, f"{LOCK_PREFIX}{tid}", lock_value=member_lock_holder(),
                                          ttl_seconds=LOCK_TTL_SECONDS)
 
 

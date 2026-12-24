@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     The machine checks (``motet.core.oversight.checks``):
@@ -130,7 +130,9 @@ def test_a_secret_in_a_call_is_flagged_then_blocked(redis: MemoryRedis, rows: Li
 
 def test_a_reply_is_flagged_never_blocked(redis: MemoryRedis, rows: List[Dict[str, Any]]) -> None:
     checks.put_setting("acme", check=Check.PERSONAL_DATA, mode=Mode.BLOCK, actor="admin")
-    checks.check_reply(_motet(), f"Your card {CARD} is on file.", agent_id="core.default")
+    in_turn = _motet(_command=SimpleNamespace(distributed_context=SimpleNamespace(
+        metadata={"agent_id": "another.label", "oversight_agent_id": "core.default"})))
+    checks.check_reply(in_turn, f"Your card {CARD} is on file.")
     (hit,) = _outcomes(redis)
     assert (hit["check_name"], hit["verdict"], hit["location"], hit["agent_id"]) == \
         ("personal_data", "flag", "reply", "core.default")
@@ -295,7 +297,7 @@ def test_an_unknown_mode_acts_as_block(redis: MemoryRedis, rows: List[Dict[str, 
     checks.check_tool_call(_motet(), "mcp.github.create_issue", {"body": "nothing here"})  # a clean call passes
     with pytest.raises(CheckBlocked, match="an AWS access key"):
         checks.check_tool_call(_motet(), "mcp.github.create_issue", {"body": f"creds {AWS}"})
-    checks.check_reply(_motet(), f"Your card {CARD} is on file.", agent_id="core.default")
+    checks.check_reply(_motet(), f"Your card {CARD} is on file.")
     assert _outcomes(redis)[-1]["verdict"] == "flag"  # a reply is only flagged
     monkeypatch.setattr(checks, "classify_injection", lambda *_a: None)
     assert checks.check_tool_result(_motet(), "mcp.web.fetch", {"text": "fine"}) is None  # read, nothing found

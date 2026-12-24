@@ -94,9 +94,8 @@ function Chat({ conversationId }: { conversationId: string }) {
         </p>
       ))}
       <input value={draft} onChange={(event) => setDraft(event.target.value)} />
-      {busy
-        ? <button onClick={stop}>Stop</button>
-        : <button onClick={() => { send(draft); setDraft(""); }}>Send</button>}
+      <button onClick={() => { send(draft); setDraft(""); }}>Send</button>
+      {busy && <button onClick={stop}>Stop</button>}
     </>
   );
 }
@@ -115,6 +114,8 @@ function Chat({ conversationId }: { conversationId: string }) {
 | `context` | Per-turn options. `mode` forces how the turn runs (`auto`, `no_tools`, `agentic`). `page_context` is an object saying where the person is in your app (`{ current_page: "orders/1042" }`); an agent sees it, as JSON in front of the model, only when its bundle runs `core.page_context` in its `context_inject` hook. |
 
 Not using React? `ChatSession` is the same conversation as a plain store ([Without React](./conversations-agents-and-asks.md#without-react)).
+
+A person can write while the agent works. `send` then gives the message to the running turn: the agent reads it before its next step, and `messages` shows it where the agent read it. `enqueue` keeps it for a turn of its own after the running one; `queue` lists the waiting messages, and `editQueued`, `removeQueued` and `sendQueued` change them. `sendError` says why the last one was refused.
 
 `send` sends only the new message; Motet holds the conversation and puts the earlier turns in front of the model itself ([What is sent](./conversations-agents-and-asks.md#what-is-sent)).
 

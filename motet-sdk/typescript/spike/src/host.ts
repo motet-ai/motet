@@ -165,7 +165,7 @@ function describe(imported: Imported): Record<string, unknown> {
     const s = r.spec as any;
     return {
       kind: "command", name: r.name, description: s.description, schema: schemaOf(s.input),
-      timeout_seconds: s.timeoutSeconds ?? null, priority: s.priority ?? null, resumable: Boolean(s.resumable),
+      timeout_seconds: s.timeoutSeconds ?? null, resumable: Boolean(s.resumable),
       streaming_enabled: false, stream_key: null, activity: s.activity ?? null, scope_keys: ["*:*:*:*"],
     };
   });

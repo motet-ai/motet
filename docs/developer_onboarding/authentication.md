@@ -186,7 +186,7 @@ curl -H "Authorization: Bearer $USER_TOKEN" -H "X-Motet-Organization: acme" $MOT
 
 **The browser.** A page on one of the provider's `origins` calls the API directly with the user's token in `Authorization`; requests from any other origin with that provider's token are refused (403), and a call with no `Origin` (your backend) passes. Cross-origin answers never allow credentials.
 
-**Stopping access.** `motet identity-providers disable portal` stops every token of the provider within 5 seconds; a provider is deleted only once disabled. One person is stopped by disabling their principal ([User grants](./identity-and-authorization.md#user-grants)): new commands are refused at once, and a token they still hold reads their own conversations and files until it expires. When a provider's key endpoint cannot be reached, the keys last read serve for up to 1 hour.
+**Stopping access.** `motet identity-providers disable portal` stops every token of the provider within 5 seconds; a provider is deleted only once disabled. One person is stopped by disabling their principal ([User grants](./identity-and-authorization.md#user-grants), `motet grants disable idp:portal:<sub>`): new commands are refused at once, and within 5 seconds every request with a token of theirs answers `403`, whatever the token's expiry. Enabling them again lets in only tokens issued after that moment. To revoke the tokens a person holds without stopping the person (a lost device, a token that leaked), sign them out: `motet grants sign-out idp:portal:<sub>`. A token issued before the sign-out answers `401` with `detail` `token revoked`, and your app fetches a new one from your sign-in. A stream that is already open stays open until its connection ends. When a provider's key endpoint cannot be reached, the keys last read serve for up to 1 hour.
 
 ## Service Accounts
 
@@ -259,7 +259,7 @@ motet service-account create \
     --tenant tenant-001 \
     --project default \
     --facade-mode passthrough \
-    --allowed-models openai/gpt-4o-mini
+    --allowed-models openai/gpt-6-luna
 
 # List service accounts (your tenant's; a platform admin sees every tenant's)
 motet service-account list

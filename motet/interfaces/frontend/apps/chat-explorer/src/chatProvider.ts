@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Ant Design X chat provider over the framework-free client
@@ -31,6 +31,16 @@
  *     retry hint, so the reducer stores them on ``meta.error`` like a
  *     streamed failure.
  *
+ *     ``followTask`` shows a turn the page did not send: the task an
+ *     approval resumed the conversation's turn under, read from the start of
+ *     its stream into the conversation's live slot, continuing the reply the
+ *     turn paused in.
+ *
+ *     A message sent while a turn runs goes through ``deliver``, which
+ *     leaves the conversation's stream alone: the message joins that turn
+ *     or waits in the queue. ``nextTaskId`` names the turn that starts once
+ *     one has ended.
+ *
  *     Stop cancels the task on the server, feeds a local ``stopped`` event
  *     into that conversation's message (status success, ``meta.stopped``,
  *     no thinking status), then closes the stream quietly. Events read after
@@ -53,6 +63,8 @@ import {
   type ChatInput as TurnRequest,
   type ChatOutput,
   ChatTurns,
+  type ChatStreamOutcome,
+  type DeliveredMessage,
   LiveTurnRegistry,
   chatOutputConversationId,
   DEFAULT_STREAM_AGENT_KEY,
@@ -123,6 +135,19 @@ class MultiplexChatRequest {
     return this.turns.stop(conversationId);
   }
 
+  follow(conversationId: string, taskId: string, headers: Record<string, string>, from?: ChatMessage): Promise<ChatStreamOutcome> {
+    return this.turns.follow(conversationId, taskId, { access: { headers }, ...(from ? { from } : {}) });
+  }
+
+  deliver(params: ChatInput): Promise<DeliveredMessage> {
+    const { headers: _headers, ...request } = params;
+    return this.turns.deliver(request, { access: { headers: buildHeaders(params) } });
+  }
+
+  nextTaskId(conversationId: string): string {
+    return this.turns.nextTaskId(conversationId);
+  }
+
   abort(conversationId?: string): void {
     this.turns.abort(conversationId);
   }
@@ -189,6 +214,8 @@ export class MotetChatProvider extends AbstractChatProvider<
       surface_id: requestParams.surface_id ?? baseParams.surface_id,
       continue_after_budget:
         requestParams.continue_after_budget ?? baseParams.continue_after_budget,
+      // The mentions belong to the message being sent, never to the next one.
+      ...(requestParams.mentions?.length ? { mentions: requestParams.mentions } : {}),
       messages: requestParams.messages || baseParams.messages || [],
       headers: requestParams.headers ?? baseParams.headers,
     };
@@ -229,6 +256,27 @@ export class MotetChatProvider extends AbstractChatProvider<
    */
   stopConversation(conversationId: string): boolean {
     return this._multiplex.stop(conversationId);
+  }
+
+  /**
+   * Show a turn this page did not send, the task an approval resumed the
+   * conversation's turn under, in the conversation's live slot (the thread
+   * overlays it, as for ``startOwnerStream``), continuing ``from``, the reply
+   * it paused in. ``lost`` when its stream could not be read: nothing was
+   * shown for that, and the reply is in the conversation's history.
+   */
+  followTask(conversationId: string, taskId: string, headers: Record<string, string>, from?: ChatMessage): Promise<ChatStreamOutcome> {
+    return this._multiplex.follow(conversationId, taskId, headers, from);
+  }
+
+  /** Send a message to a conversation whose turn is running: it joins the turn, or with ``if_running: "queue"`` waits. */
+  deliver(params: ChatInput): Promise<DeliveredMessage> {
+    return this._multiplex.deliver(params);
+  }
+
+  /** The turn that starts after the conversation's last one here ended, or "". */
+  nextTaskId(conversationId: string): string {
+    return this._multiplex.nextTaskId(conversationId);
   }
 
   /**

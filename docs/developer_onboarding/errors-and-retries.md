@@ -28,9 +28,9 @@ With the client you do not parse this. A failed turn does not throw: its message
 | `timeout` | 504 | The work ran past its time limit | Offer **Try again**; the person may want to ask for less |
 | `rate_limited` | 429 | Too many requests | Wait `retry_after_seconds`, then send again |
 | `budget_exceeded` | 429 | A spending limit refused a model call | Show the message, which names the limit and when it resets. Do not retry before then |
-| `unauthorized` | 401 | The user's token expired, or no enabled provider of the organization verifies it (wrong issuer, audience or key, or the provider is disabled) | Get a new token from your own sign-in and send again. If that fails, your sign-in is not connected to the organization |
+| `unauthorized` | 401 | The user's token expired or was revoked (`detail` `token revoked`: it was issued before the organization's admin signed the person out or enabled them again), or no enabled provider of the organization verifies it (wrong issuer, audience or key, or the provider is disabled) | Get a new token from your own sign-in and send again. If that fails, your sign-in is not connected to the organization |
 | `organization_required` | 400 | The request named no organization | Set `organization` on the access |
-| `access_denied` | 403 | A route your users may not call, or a page on an origin the provider does not list (a browser reports a blocked cross-origin request) | A fault in your app, not something to show the person |
+| `access_denied` | 403 | A route your users may not call, a page on an origin the provider does not list (a browser reports a blocked cross-origin request), or a person the organization's admin disabled (the message says so) | A fault in your app, not something to show the person. For a disabled person, close the agent for them: a new token does not help until the admin enables them |
 | `invalid_request` | 400 | The request cannot run as sent, such as an agent not allowed on the surface | A fault in your app |
 | `agent_not_found`, `conversation_not_found` | 404 | An id that does not exist | Start a new conversation, or list the agents again |
 | `turn_failed`, `internal_error` | 500 | The work failed | Show the message and offer **Try again** once |

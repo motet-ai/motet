@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-22
 
 Description:
     A task response stream record is plaintext routing fields plus an
@@ -177,7 +177,8 @@ def entry_event(event: str, payload: Dict[str, Any], fields: Any, *, task_id: st
             "tool_name": payload.get("tool_name"),
             "arguments_delta": payload.get("arguments_delta"),
         }
-    elif event in ("suspended", "auth_required", "mcp_not_installed", "seat_budget_full", "keep_awake_offer"):
+    elif event in ("suspended", "auth_required", "mcp_not_installed", "seat_budget_full", "keep_awake_offer",
+                   "conversation_offer", "steered", "steer_taken"):
         body = {"event": event, **payload}
     elif event == "agent_turn_start":
         body = {"event": "agent_turn_start", **payload, "task_id": task_id}

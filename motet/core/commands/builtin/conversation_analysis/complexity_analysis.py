@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-23
 
 Description:
     Task complexity assessment command using LLM.
@@ -24,7 +24,7 @@ Usage:
         conversation_id="conv-456",
         data=ComplexityAnalysisData(
             user_text="Compare economic policies of France and Germany",
-            analysis_model="gpt-4o-mini"
+            analysis_model="gpt-6-luna"
         )
     )
     result = motet.do(command)
@@ -45,18 +45,19 @@ import structlog
 from typing import Dict, Any
 from motet import motet
 from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
-from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     ComplexityAnalysisData,
     ComplexityAnalysisResult,
 )
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Estimate task complexity from the user message and context to guide reasoning strategy and tool budget.",
-    timeout_seconds=30, priority=EventPriority.NORMAL)
+    timeout_seconds=30)
 def complexity_analysis(
     data: ComplexityAnalysisData) -> Dict[str, Any]:
     """

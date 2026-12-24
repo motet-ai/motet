@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-30
+Last Modified: 2026-12-17
 
 Description:
     Registers a bundle's commands and tools from descriptors on a worker
@@ -116,7 +116,6 @@ def _command_class(
     data_class: type,
     *,
     timeout: int,
-    priority: int,
     description: str,
     streaming_enabled: bool = False,
     stream_key: Optional[str] = None,
@@ -143,9 +142,6 @@ def _command_class(
         def _get_default_timeout(self) -> int:
             return timeout
 
-        def _get_default_priority(self) -> int:
-            return priority
-
         def _do_execute(self, worker_context: Dict[str, Any]) -> Dict[str, Any]:
             raise HostedProxyError(
                 f"'{command_type}' runs on the worker that has its code; this worker has its descriptor only"
@@ -155,22 +151,6 @@ def _command_class(
     return HostedBundleCommand
 
 
-def _routing_priority(value: Any) -> int:
-    """The descriptor's priority when it is one the router routes by, else normal.
-
-    A decorated command's own default (60) is its event priority, which the
-    router refuses as a routing priority; the API dispatches bundle
-    commands at normal priority too.
-    """
-    from motet.core.workers.observers import EventPriority
-    from motet.core.workers.routing.strategies.base import RoutingPriority
-
-    try:
-        return RoutingPriority(int(value)).value
-    except (TypeError, ValueError):
-        return int(EventPriority.NORMAL.value)
-
-
 def proxy_command_class(desc: Dict[str, Any]) -> "type[DistributedCommand]":
     """The proxy command class for one command descriptor, not registered anywhere."""
     command_type = str(desc["name"])
@@ -178,7 +158,6 @@ def proxy_command_class(desc: Dict[str, Any]) -> "type[DistributedCommand]":
     return _command_class(
         command_type, data_class,
         timeout=int(desc.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS),
-        priority=_routing_priority(desc.get("priority")),
         description=str(desc.get("description") or ""),
         streaming_enabled=bool(desc.get("streaming_enabled")),
         stream_key=desc.get("stream_key") or None,
@@ -191,7 +170,6 @@ def _register_command(bundle_id: str, desc: Dict[str, Any], targeting: Optional[
 
     command_type = str(desc["name"])
     timeout = int(desc.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
-    priority = _routing_priority(desc.get("priority"))
     description = str(desc.get("description") or "")
     implementation = proxy_command_class(desc)
     data_class = implementation._get_data_class()
@@ -201,7 +179,7 @@ def _register_command(bundle_id: str, desc: Dict[str, Any], targeting: Optional[
         implementation_type=CommandImplementationType.CLASS_BASED,
         data_class=data_class,
         description=description or None,
-        metadata={"timeout_seconds": timeout, "priority": priority, "hosted": True,
+        metadata={"timeout_seconds": timeout, "hosted": True,
                   **({"targeting": targeting} if targeting else {})},
         bundle_id=bundle_id,
         hot_loadable=True,

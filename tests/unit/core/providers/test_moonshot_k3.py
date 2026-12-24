@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-11
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for live Moonshot ModelSpec registration and Chat Completions
@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from motet.core.models.registry import get_model_spec
 from motet.core.models.specs import (
     CAP_REASONING,
@@ -41,6 +43,8 @@ def test_moonshot_live_catalog_only() -> None:
         "kimi-k2.7-code",
         "kimi-k2.7-code-highspeed",
         "kimi-k3",
+        "kimi-k3.1-pro",
+        "kimi-k3.1-pro-highspeed",
     }
 
 
@@ -209,3 +213,11 @@ def test_ensure_reasoning_content_on_assistant_tool_calls() -> None:
     ]
     moon._ensure_reasoning_content(messages)
     assert messages[0]["reasoning_content"] == ""
+
+
+@pytest.mark.parametrize("model_name", ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
+def test_the_k3_series_sends_an_effort_and_no_sampling(model_name: str) -> None:
+    params: dict = {"model": model_name}
+    moon._apply_moonshot_generation_params(params, model_name=model_name, settings={"temperature": 0.7}, moonshot_tools=None)
+    assert params["reasoning_effort"] == "max"
+    assert "temperature" not in params and "extra_body" not in params

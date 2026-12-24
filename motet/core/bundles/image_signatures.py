@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-01
+Last Modified: 2026-12-16
 
 Description:
     What publish records about a tenant's MCP server image's signature,
@@ -45,7 +45,6 @@ Notes:
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
@@ -86,8 +85,9 @@ def _signers(stdout: str) -> List[Dict[str, str]]:
 
 def _cosign(argv: List[str]) -> subprocess.CompletedProcess:
     from motet.core.utils.async_helpers import run_blocking_io
+    from motet.core.utils.tool_environment import tool_environment
 
-    env = {**os.environ, "TUF_ROOT": TUF_ROOT}
+    env = tool_environment({"TUF_ROOT": TUF_ROOT})
     return run_blocking_io(subprocess.run, argv, capture_output=True, text=True, timeout=COSIGN_TIMEOUT_SECONDS,
                            check=False, env=env)
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-17
 
 Description:
     Each device tool is two halves. The leaf runs on the device
@@ -413,13 +413,13 @@ class _CommandCheck:
     """
 
     def __init__(self, params: Dict[str, Any], motet: Any) -> None:
-        from motet.core.oversight.tool_policy import policy_agent_id
+        from motet.core.oversight.oversight_agent import oversight_agent_id
 
         self.params = params
         self.tenant_id = str(getattr(motet, "tenant_id", "") or "")
         self.task_id = getattr(motet, "task_id", None)
         self.project_id = getattr(motet, "project_id", None)
-        self.agent_id = policy_agent_id(motet)
+        self.agent_id = oversight_agent_id(motet)
         self.approval_id: Optional[str] = None
 
     async def __call__(self, device: Any) -> None:

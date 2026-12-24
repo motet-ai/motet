@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-19
 
 Description:
     A schedule made through ``core.schedule`` stores its target's context,
@@ -16,7 +16,8 @@ Description:
     on every child command it dispatches. These tests drive
     ``imf.commands.schedule`` with a stored context that has a parent and
     check the envelope the target is built from, then build a command from
-    such an envelope and check the grant's root rule on its child.
+    such an envelope and check the grant's root rule on its child. A fire's
+    command is made when it fires, whenever the schedule was stored.
 
 Dependencies:
     - motet.core.workers.schedule_tasks: schedule_distributed_command, fire_command_id
@@ -163,6 +164,18 @@ def test_a_fires_command_carries_its_schedule_among_its_cancel_scopes(
     data = {"tool_name": "mcp.github.get_me", "parameters": {}}
     assert fire_parts(fired_by_schedule(command.distributed_context.cancel_scopes)) == (
         "s1", target_digest("core.tool_execution", data))
+
+
+def test_a_fire_is_made_when_it_fires(envelopes: List[Dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command rebuilt from its transport keeps when it was made; a fire is a new command, made now, so its
+    audit row is keyed by the fire and not by the time the schedule was stored."""
+    run: List[Any] = []
+    monkeypatch.setattr("motet.core.workers.invoker_context.get_distributed_invoker", lambda: SimpleNamespace(
+        execute_command=lambda command: run.append(command) or {"status": "completed"}))
+    before = datetime.utcnow()
+    assert _fire()["status"] == "success"
+    (command,) = run
+    assert before <= command.distributed_context.created_at <= datetime.utcnow()
 
 
 def test_a_targets_digest_is_the_same_for_the_same_type_and_data_and_no_other() -> None:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-07
+Last Modified: 2026-12-17
 
 Description:
     The durable half of each seat host's row (``catalog.seat_hosts``): its
@@ -36,8 +36,9 @@ Usage:
 Notes:
     - Only the API, the platform worker and vault-init hold the catalog
       URL; elsewhere ``SeatRegistry`` skips the record (``CatalogUnavailable``).
-    - Hosts are never deleted, so recording a Valkey-only host in the
-      rebuild cannot bring back a removed one.
+    - A host is deleted only by ``SeatRegistry.forget_host``, here before
+      Valkey. If its Valkey row outlives that, a rebuild may record the host
+      again; the reconcile that removes it runs again two minutes later.
 """
 
 from __future__ import annotations
@@ -73,6 +74,7 @@ class SeatHostRecord:
 
     def get(self, host_id: str) -> Optional[SeatHostRow]: raise NotImplementedError
     def put(self, row: SeatHostRow) -> None: raise NotImplementedError
+    def delete(self, host_id: str) -> None: raise NotImplementedError
     def list(self) -> List[SeatHostRow]: raise NotImplementedError
 
 
@@ -105,6 +107,12 @@ class PostgresSeatHostRecord(CatalogTable, SeatHostRecord):
             )
 
         self.pool.run("seat_host_put", _fn)
+
+    def delete(self, host_id: str) -> None:
+        def _fn(cur: Any) -> None:
+            cur.execute("DELETE FROM catalog.seat_hosts WHERE host_id = %s", (host_id,))
+
+        self.pool.run("seat_host_delete", _fn)
 
     def list(self) -> List[SeatHostRow]:
         def _fn(cur: Any) -> List[SeatHostRow]:

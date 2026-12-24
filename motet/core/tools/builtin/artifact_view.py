@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-19
 
 Description:
     Agent-facing tool that shows an image artifact, or a video artifact's
     poster and keyframes, to a vision model. Returns plain-text metadata
     plus staged_media artifact IDs; the agentic loop appends a synthetic
     user sidecar message carrying MediaParts before the next model call.
+    With ``show`` the image (or the video) is also handed to the person:
+    it is returned as ``media``, which the turn puts under its reply.
     Any other content type is answered ``unsupported`` with where to read
     it instead.
 
@@ -24,9 +26,13 @@ Dependencies:
 Usage:
     Tool call: core.artifact_view({"artifact_id": "video-1", "max_frames": 3})
     Tool call: core.artifact_view({"artifact_id": "slide-grid"})   # an image artifact, staged as it is
+    Tool call: core.artifact_view({"artifact_id": "shot-1", "show": true})   # and shown under the reply
 
 Notes:
     - Does not embed images in tool-result messages; sidecar delivery is loop-side.
+    - ``show`` hands only the person's own file to the reply; another
+      person's file shared with the project is staged for the model and the
+      result says it was not shown.
     - Shows the person's own files and files shared with the project (an
       upload or an image from someone's chat); the model's image loading
       reads a shared image at project scope too.
@@ -67,6 +73,13 @@ class ArtifactViewParams(BaseModel):
         ge=1,
         le=_MAX_FRAMES_CAP,
         description="Video only: the most keyframe images to stage (small cap)",
+    )
+    show: bool = Field(
+        default=False,
+        description=(
+            "True to also show the image, or the video, to the person under your reply. Set it when they ask to "
+            "see it; without it only you see it"
+        ),
     )
 
 
@@ -124,6 +137,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     source_meta = artifact_store.get_metadata(parsed.artifact_id)
+    shared = False
     if source_meta is None:
         # Another person's file shared with the project: read at project scope (the model's image loading
         # reads it the same way).
@@ -131,6 +145,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         if shared_store is not None:
             artifact_store = shared_store
             source_meta = artifact_store.get_metadata(parsed.artifact_id)
+            shared = source_meta is not None
     if source_meta is None:
         return {
             "status": "not_found",
@@ -139,13 +154,17 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     content_type = str(getattr(source_meta, "content_type", None) or "")
+    shown = parsed.show and not shared
     if content_type.startswith("image/"):
+        part = media_part_dict(parsed.artifact_id, content_type)
+        # ``media`` goes under the reply and to the model; ``staged_media`` to the model only.
         return {
             "status": "ok",
             "artifact_id": parsed.artifact_id,
             "frame_count": 1,
-            "staged_media": [media_part_dict(parsed.artifact_id, content_type)],
-            "message": f"Staged image artifact {parsed.artifact_id}.",
+            **({"media": [part]} if shown else {"staged_media": [part]}),
+            "shown": shown,
+            "message": f"Staged image artifact {parsed.artifact_id}. {_shown_note(parsed.show, shown)}",
         }
     if content_type and not content_type.startswith("video/"):
         return {
@@ -191,24 +210,41 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     timestamps = [str(t_ms) for _, t_ms in frames]
-    return {
+    result: Dict[str, Any] = {
         "status": "ok",
         "artifact_id": parsed.artifact_id,
         "frame_count": len(frames),
         "timestamps_ms": timestamps,
         "staged_media": [media_part_dict(str(meta.id), getattr(meta, "content_type", None) or "image/jpeg")
                          for meta, _ in frames],
+        "shown": shown,
         "message": (
             f"Staged {len(frames)} frame(s) from artifact {parsed.artifact_id} "
-            f"at {', '.join(timestamps)}ms."
+            f"at {', '.join(timestamps)}ms. {_shown_note(parsed.show, shown)}"
         ),
     }
+    if shown:
+        # The video itself goes under the reply; its frames stay the model's.
+        result["media"] = [media_part_dict(parsed.artifact_id, content_type or "video/mp4")]
+    return result
+
+
+def _shown_note(asked: bool, shown: bool) -> str:
+    """What the result tells the model about the person seeing it, so it never claims a display that did not happen."""
+    if shown:
+        return "It is shown to the person under your reply."
+    if asked:
+        return "It is not shown to the person: it is another person's file shared with the project."
+    return "Only you see it; the person does not. Call again with show=true to show it to them."
 
 
 def _format_observation(result: Dict[str, Any]) -> str:
     status = result.get("status", "unknown")
     count = int(result.get("frame_count") or 0)
-    return f"artifact_view(status={status}, frames={count})"
+    text = f"artifact_view(status={status}, frames={count})"
+    if status == "ok":
+        text += " " + ("shown to the person" if result.get("shown") else "not shown to the person")
+    return text
 
 
 def register(registry: ToolRegistry) -> None:
@@ -218,7 +254,8 @@ def register(registry: ToolRegistry) -> None:
             "Look at an image artifact, or at a video artifact's poster and keyframes. Use it to see an image a "
             "tool made or kept (a rendered page, a chart, a screenshot) or a video's pixels (silent video, "
             "on-screen text, visual details). For a video pass source_artifact_id from attachment metadata, and "
-            "optionally timestamp_ms or keyframe_index. Do not use it for an image the user attached, which is "
+            "optionally timestamp_ms or keyframe_index. Set show=true when the person asks to see it: the image (or "
+            "video) then appears under your reply; without it only you see it. Do not use it for an image the user attached, which is "
             "already in context, or for text documents: read those with core.artifact_read. Returns the staged "
             "images, which arrive on your next step, status not_ready when a video has no frames yet, or status "
             "unsupported for any other content type."

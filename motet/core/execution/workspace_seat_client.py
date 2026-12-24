@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-22
 
 Description:
     A workspace is a seat: a Firecracker microVM or a Docker container
@@ -107,6 +107,7 @@ Dependencies:
     - motet.core.execution.models: the ExecutionRequest / ExecutionResult
       contract every backend speaks
     - motet.core.seat.link: ``open_owner_link`` (the proof) and ``encode_header`` (the header line)
+    - motet.core.workers.sync_portal, motet.core.utils.async_helpers: waiting without holding a worker's loop
     - motet.core.distributed.seats.tenant: ``workspace_names``, the key a workspace derives
     - motet.core.distributed.seats.workspace_usage: a kept workspace's reported disk use and last call
     - motet.core.execution.workspace_delivered: the scrub of a call's delivered secrets
@@ -125,6 +126,10 @@ Usage:
     discard_conversation_workspaces(tenant_id="acme", conversation_ids=["c1"])  # a conversation delete
 
 Notes:
+    - A command's answer takes as long as the command runs. On a worker's
+      loop the read waits through the loop (``_Link._recv``), and the
+      connect and the request go out on a thread, so the worker's other
+      commands run meanwhile. Off the loop both block their own thread.
     - ``workspace_exec.run_in_workspace`` is the one caller for commands
       and ``workspace_exec``'s file functions the one caller for files;
       the lifecycle backend decides what the seat is on each substrate.
@@ -167,6 +172,7 @@ Notes:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import socket
@@ -179,7 +185,9 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tupl
 import structlog
 
 from motet.core.distributed.seats.workspace_usage import note_usage, parse_scratch
+from motet.core.utils.async_helpers import run_blocking_io
 from motet.core.workers.concurrency_primitives import WorkerLock
+from motet.core.workers.sync_portal import has_command_portal, portal_await
 
 from motet_sdk.process.delivered import DELIVERED_KEY
 
@@ -370,8 +378,24 @@ def get_workspace_seat_broker() -> WorkspaceSeatBroker:
 
 # --- the link ---
 
+async def _readable(sock: socket.socket, timeout_s: Optional[float]) -> None:
+    """Return once ``sock`` has bytes; ``TimeoutError`` past ``timeout_s``."""
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    fd = sock.fileno()
+    loop.add_reader(fd, lambda: None if ready.done() else ready.set_result(None))
+    try:
+        await asyncio.wait_for(ready, timeout_s)
+    finally:
+        loop.remove_reader(fd)
+
+
 class _Link:
-    """One connection to the seat's link server: JSON lines and raw byte frames."""
+    """One connection to the seat's link server: JSON lines and raw byte frames.
+
+    A read waits as long as the seat's command runs, so on a worker's loop
+    it waits through the loop: the worker's other commands run meanwhile.
+    """
 
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
@@ -391,9 +415,25 @@ class _Link:
         for i in range(0, len(content), FRAME_BYTES):
             self._sock.sendall(content[i:i + FRAME_BYTES])
 
+    def _recv(self, size: int) -> bytes:
+        """The next bytes, within the socket's timeout."""
+        if not has_command_portal():
+            return self._sock.recv(size)
+        limit = self._sock.gettimeout()
+        cutoff = None if limit is None else time.monotonic() + limit
+        self._sock.settimeout(0)
+        try:
+            while True:
+                try:
+                    return self._sock.recv(size)
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    portal_await(_readable(self._sock, None if cutoff is None else max(0.0, cutoff - time.monotonic())))
+        finally:
+            self._sock.settimeout(limit)
+
     def read_line(self) -> Dict[str, Any]:
         while b"\n" not in self._buf:
-            chunk = self._sock.recv(65536)
+            chunk = self._recv(65536)
             if not chunk:
                 raise RuntimeError("workspace seat closed the link without an answer")
             self._buf += chunk
@@ -404,7 +444,7 @@ class _Link:
 
     def read_bytes(self, size: int) -> bytes:
         while len(self._buf) < size:
-            chunk = self._sock.recv(min(FRAME_BYTES, size - len(self._buf)) or 1)
+            chunk = self._recv(min(FRAME_BYTES, size - len(self._buf)) or 1)
             if not chunk:
                 raise RuntimeError("workspace seat closed the link mid-file")
             self._buf += chunk
@@ -471,21 +511,30 @@ def _exchange(
             raise TimeoutError(f"workspace seat exchange passed its {deadline_s:.0f} s deadline")
         sock.settimeout(min(float(timeout_s), left))
 
-    try:
-        plain = socket.create_connection((link["host"], int(link["port"])), timeout=LINK_CONNECT_TIMEOUT_S)
-    except OSError as exc:
-        raise LinkUnreachable(str(exc)) from exc
-    try:
-        sock = open_owner_link(plain, secret)  # the handshake, within the connect timeout
-    except (ssl.SSLError, OSError) as exc:
-        raise LinkUnreachable(f"the workspace seat did not prove its link: {exc}") from exc
-    with sock:
-        sock.settimeout(timeout_s)
+    def _send() -> socket.socket:
+        """Connect, prove the link and send the request."""
+        try:
+            plain = socket.create_connection((link["host"], int(link["port"])), timeout=LINK_CONNECT_TIMEOUT_S)
+        except OSError as exc:
+            raise LinkUnreachable(str(exc)) from exc
+        try:
+            sock = open_owner_link(plain, secret)  # the handshake, within the connect timeout
+        except (ssl.SSLError, OSError) as exc:
+            raise LinkUnreachable(f"the workspace seat did not prove its link: {exc}") from exc
+        try:
+            sock.settimeout(timeout_s)
+            wire = _Link(sock)
+            sock.sendall(encode_header(header))
+            for item in files:
+                wire.send_file(item)
+            wire.send_line({"type": "run"})
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    with run_blocking_io(_send) as sock:  # on a thread: a connect or a large file must not hold a worker's loop
         wire = _Link(sock)
-        sock.sendall(encode_header(header))
-        for item in files:
-            wire.send_file(item)
-        wire.send_line({"type": "run"})
         _next(sock)
         answer = wire.read_line()
         while answer.get("type") in ("output", "waiting"):  # waiting: another request holds the link

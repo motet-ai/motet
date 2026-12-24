@@ -23,6 +23,8 @@ The package module exports nothing; import each submodule directly
   sealed on the server; the client holds a refresh handle (`mr_…`) that
   each renewal replaces. A replaced handle presented again ends every
   session of that identity-provider sign-in.
+  `end_person` ends every session of one person, for an admin signing
+  them out everywhere.
 - `boot_signing.py`: signs a bundle disk's manifest after the host pushes it
   to the runtime bucket, with the stack's boot-signing key in AWS KMS
   (`MOTET_BOOT_SIGNING_KEY_ID`, and the sign-only identity
@@ -94,6 +96,17 @@ The package module exports nothing; import each submodule directly
   `idp:{provider_id}:{sub}` in the provider's project with the role
   `limited` and the claim `provider`. `TokenRefused` carries the status and
   whether the failure counts toward the failed-authentication limit.
+- `principal_cutoffs.py`: who the API refuses whatever token they hold
+  (`catalog.principal_cutoffs`, one row per organization and principal:
+  `disabled` and `revoked_before`). A token cannot be taken back once
+  issued, so `auth.py` checks every principal a token authenticates (the
+  stack's own sign-in, an organization's identity provider, a service
+  account) against its row, read by key and kept per person for
+  `CUTOFF_CACHE_SECONDS`: a disabled principal answers 403, and a token
+  issued before the principal was signed out or last enabled answers 401.
+  `disable_person`, `enable_person` and `sign_out_person` are what the
+  API's routes call; the first two change the user-grant store and this
+  record together.
 - `identity_provider_admin.py`: the admin's three changes (`create_provider`,
   `update_provider`, `delete_provider`) with the checks the record's shape
   cannot make: the issuer is not the stack's own sign-in, the project is an
@@ -141,6 +154,10 @@ The package module exports nothing; import each submodule directly
   `motet:auth:service_account:{ref}` → tenant) that verify reads, filled
   from the record on a miss. Revocation is the record's
   `revoked_at`; `last_used_at` is a separate Valkey key.
+- `vault_rekey.py`: every vault row sealed again under another master key, in
+  one transaction (`status`, `check`, `apply`), and every sign-in ended
+  (`sign-out`). The keys arrive on stdin. Run it with every process that holds
+  the key stopped.
 - `platform_seal.py`: `seal` / `open_sealed` — AES-256-GCM under an HKDF key
   from `MOTET_VAULT_MASTER_KEY`, one key per purpose, bound to a caller value
   (the principal). Keycloak refresh tokens are stored sealed. A value that
@@ -181,9 +198,22 @@ The package module exports nothing; import each submodule directly
   envelopes and MCP stream messages; one that does not open raises
   `RecordUnreadable` (a KEK outage raises as itself), so no stream reader
   skips it.
-- `encryption_service.py`: Tenant AES-256-GCM. Unwrap tries the current KEK, then
-  `encryption:tenant:{tid}:previous` so rows written before a rotation still open;
-  the previous KEK is fetched only when the current one does not open the DEK.
+- `encryption_service.py`: Tenant AES-256-GCM. A wrap records the fingerprint of
+  the KEK that made it, and unwrap opens it with that version: the current key
+  (`encryption:tenant:{tid}`) or a kept one (`encryption:tenant:{tid}:v{n}`,
+  checked against the fingerprint the current row records). A process keeps a
+  tenant's key row at most `MOTET_TENANT_KEY_CACHE_SECONDS` (3600).
+  `derivation_key` gives the version search keys and workspace authorities
+  derive from.
+- `tenant_key_versions.py`: the key row (`KeyRow`: version, kept fingerprints,
+  derivation version, a pending re-key) and its vault ids.
+- `tenant_key_rotation.py`: `rotate_tenant_key`, run on a platform worker by
+  `core.rotate_tenant_key` (`POST /api/v1/tenants/{tid}/key/rotate`,
+  `motet tenants rotate-key`). Routine: a new current key, the old one kept.
+  Emergency: also a new derivation version, the tenant's seats released and
+  its search moved to the new key (`motet.core.retrieval.rekey`) before a seat
+  starts; run after one whose re-key did not finish, it finishes that re-key
+  and makes no key. The module's header gives the order of its steps.
   A KEK is minted only when the vault record has none, and stored only if
   still absent, so two processes never mint two. `wrap_key` / `unwrap_key`
   take an optional `aad`: a seat's shelf key is wrapped under
@@ -229,6 +259,9 @@ The package module exports nothing; import each submodule directly
   (`POST /api/v1/vault/entry-describe`) and `remove_entry` has the entry
   their project uses removed (`POST /api/v1/vault/entry-remove`): a worker
   seat's, for the agent's own lockbox tools, and neither carries a value.
+  `entry_reach` asks where an app's sign-in reaches
+  (`POST /api/v1/vault/entry-reach`): account names and the install link,
+  kept for 20 seconds, for the note an agent reads with the service's results.
   `entry_use` asks for the value of the running command's user's entry for
   a bundle seat's bundle (`POST /api/v1/vault/entry-use`): never cached,
   the state and the value only when it is connected, 403 as a

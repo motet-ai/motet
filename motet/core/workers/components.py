@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-21
 
 Description:
     The routing unit. A component is a set of commands and tools that need
@@ -114,6 +114,8 @@ PLATFORM_COMMANDS: FrozenSet[str] = frozenset({
     "core.conversation_shelf_search",
     "core.conversation_older_search",
     "core.conversation_unshelve",
+    # a waiting message's turn (a seat cannot sign its grant)
+    "core.conversation_turn_start",
     "core.delete_project",
     "core.delete_tenant",
     "core.discard_workspace_seat",
@@ -130,6 +132,7 @@ PLATFORM_COMMANDS: FrozenSet[str] = frozenset({
     "core.release_seat",
     "core.release_tenant_seats",
     "core.release_workspace_seat",
+    "core.rotate_tenant_key",
     "core.worker_lifecycle",
     # schedules
     "core.schedule",

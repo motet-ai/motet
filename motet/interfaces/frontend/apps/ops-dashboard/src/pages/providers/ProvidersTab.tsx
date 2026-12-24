@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-20
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     The Models page's Providers tab: one row per model provider for the
@@ -287,7 +287,11 @@ export function ProvidersTab({ tenantId }: ProvidersTabProps) {
           open={termsOpen}
           tenantId={query.data.tenant_id}
           onClose={() => setTermsOpen(false)}
-          onSaved={refresh}
+          onSaved={() => {
+            refresh();
+            // The terms also say whether an organization may have model endpoints of its own.
+            queryClient.invalidateQueries({ queryKey: ["model-endpoints"] });
+          }}
         />
       ) : null}
       {query.error ? (

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-23
 
 Description:
     Helper functions to integrate cost tracking into model inference results.
@@ -234,7 +234,7 @@ def _record_budget_usage(
 def check_budget_before_inference(
     tenant_id: str,
     provider: str = "openai",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     estimated_tokens: int = 1000,
     principal_id: Optional[str] = None,
 ) -> bool:

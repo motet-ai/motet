@@ -6,10 +6,11 @@
  *
  * Lists registered command types (core + bundle) from GET /api/v1/commands
  * using the header tenant/project selector.
- * Shows discovery ``description`` when the API includes it (CommandRegistration).
+ * Shows discovery ``description`` when the API includes it (CommandRegistration),
+ * and each command's ``open_to`` level: who can use it.
  */
 import { useMemo, useState } from "react";
-import { Typography, Card, Table, Alert, Tag, Input } from "antd";
+import { Typography, Card, Table, Alert, Tag, Input, Tooltip } from "antd";
 import { ThunderboltOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { namespaceFromQualifiedName } from "@motet/client";
@@ -30,7 +31,27 @@ interface CommandInfo {
   bundle_id?: string;
   description?: string;
   namespace: string;
+  open_to: string;
 }
+
+/** A command's ``open_to`` level: who can use it (ask for it by name). */
+const OPEN_TO: Record<string, { label: string; color: string; means: string }> = {
+  members: {
+    label: "Members",
+    color: "green",
+    means: "Any member can use it, anywhere: the API, a schedule, a workflow step, a turn hook, bundle code",
+  },
+  authors: {
+    label: "Authors",
+    color: "gold",
+    means: "Usable only inside what an author writes: a workflow step, a turn hook or bundle code",
+  },
+  internal: {
+    label: "Internal",
+    color: "default",
+    means: "Nobody uses it directly: only Motet itself runs it",
+  },
+};
 
 
 async function fetchCommands(scope: Scope): Promise<CommandInfo[]> {
@@ -63,6 +84,7 @@ async function fetchCommands(scope: Scope): Promise<CommandInfo[]> {
       bundle_id: c.bundle_id != null ? String(c.bundle_id) : undefined,
       description,
       namespace,
+      open_to: String(c.open_to ?? ""),
     };
   });
 }
@@ -86,7 +108,7 @@ export function CommandsPage({ scope }: CommandsPageProps) {
     }
     return commands.filter((cmd) => {
       const haystack =
-        `${cmd.command_type} ${cmd.namespace} ${cmd.bundle_id ?? ""} ${cmd.implementation_type} ${cmd.description ?? ""}`.toLowerCase();
+        `${cmd.command_type} ${cmd.namespace} ${cmd.bundle_id ?? ""} ${cmd.implementation_type} ${cmd.open_to} ${cmd.description ?? ""}`.toLowerCase();
       return haystack.includes(normalizedSearch);
     });
   }, [commands, normalizedSearch]);
@@ -128,7 +150,7 @@ export function CommandsPage({ scope }: CommandsPageProps) {
           allowClear
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search by command id, namespace, bundle, implementation, or description"
+          placeholder="Search by command id, namespace, bundle, implementation, open to, or description"
           style={{ maxWidth: 560, marginBottom: 12 }}
         />
         <Table
@@ -148,7 +170,7 @@ export function CommandsPage({ scope }: CommandsPageProps) {
               title: "Namespace",
               dataIndex: "namespace",
               key: "namespace",
-              width: 110,
+              width: 130,
               render: (namespace: string) => <Tag>{namespace}</Tag>,
             },
             {
@@ -160,10 +182,28 @@ export function CommandsPage({ scope }: CommandsPageProps) {
                 bundle_id ? <Tag color="blue">{bundle_id}</Tag> : <Text type="secondary">core</Text>,
             },
             {
+              title: "Open to",
+              dataIndex: "open_to",
+              key: "open_to",
+              width: 110,
+              filters: Object.entries(OPEN_TO).map(([value, level]) => ({ text: level.label, value })),
+              onFilter: (value, cmd) => cmd.open_to === value,
+              render: (open_to: string) => {
+                const level = OPEN_TO[open_to];
+                return level ? (
+                  <Tooltip title={level.means}>
+                    <Tag color={level.color}>{level.label}</Tag>
+                  </Tooltip>
+                ) : (
+                  <Text type="secondary">—</Text>
+                );
+              },
+            },
+            {
               title: "Implementation",
               dataIndex: "implementation_type",
               key: "implementation_type",
-              width: 130,
+              width: 150,
               render: (type: string) => <Tag color="default">{type}</Tag>,
             },
             {

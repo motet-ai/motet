@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-01
+Last Modified: 2026-12-17
 
 Description:
     POST /api/v1/schedules takes max_executions and recurring_until and
     hands both to ScheduleCommandService.create_schedule; GET list and GET
     detail show them beside execution_count. A recurring_until without an
     offset is UTC and must be in the future; max_executions is at least 1.
+    The create route answers with and without the trailing slash.
 
 Dependencies:
     - motet.interfaces.api.v1.schedules: the router, mounted on a bare
@@ -36,6 +37,7 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -55,14 +57,6 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
-def _create_path() -> str:
-    """The create route's exact path (avoid a 405/307 on a slash variant)."""
-    for route in schedules_module.router.routes:
-        if "POST" in (getattr(route, "methods", None) or ()) and route.path.rstrip("/").endswith("schedules"):
-            return route.path
-    raise AssertionError("schedules create route not found")
-
-
 def _recurring(**extra: Any) -> Dict[str, Any]:
     return {
         "command_type": "core.tool_execution",
@@ -73,7 +67,7 @@ def _recurring(**extra: Any) -> Dict[str, Any]:
     }
 
 
-def _post(body: Dict[str, Any]) -> tuple[Any, MagicMock]:
+def _post(body: Dict[str, Any], path: str = "/api/v1/schedules") -> tuple[Any, MagicMock]:
     create = MagicMock(return_value=SimpleNamespace())
     with patch(
         "motet.core.commands.builtin.schedule.ScheduleCommandService.create_schedule", create
@@ -86,8 +80,15 @@ def _post(body: Dict[str, Any]) -> tuple[Any, MagicMock]:
     ), patch(
         "motet.core.commands.command_data_classes.validate_command_data", return_value=None
     ):
-        response = _client().post(_create_path(), json=body)
+        response = _client().post(path, json=body, follow_redirects=False)
     return response, create
+
+
+@pytest.mark.parametrize("path", ["/api/v1/schedules", "/api/v1/schedules/"])
+def test_create_answers_with_and_without_the_trailing_slash(path: str) -> None:
+    response, create = _post(_recurring(), path)
+    assert response.status_code == 200, (path, response.text)
+    assert create.call_count == 1
 
 
 def test_create_passes_both_limits_to_the_service() -> None:

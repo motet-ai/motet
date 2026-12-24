@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-21
 
 Description:
     Each owner has a bundle registry in its own keyspace: a product tenant,
@@ -1310,12 +1310,12 @@ def installs_for(
     runs no worker), and is never woken for the read. An owner in
     ``required`` is not left out: while its Valkey sleeps (or is falling
     asleep, the asleep set leading the seat record) the read raises
-    ``TenantValkeyAsleepReply``, an ``ASLEEP`` answer, so a caller that
+    ``TenantNotRead``, an ``ASLEEP`` answer, so a caller that
     writes from the result (the owner's own projections) skips the owner
     instead of writing what it sees without its own installs.
     """
-    from motet.core.distributed.plane_router import TenantValkeyAsleepReply
-    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_asleep
+    from motet.core.distributed.plane_router import TenantNotRead
+    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_tenant
 
     chosen: Dict[str, Tuple[str, InstallRecord]] = {}
     found: List[Tuple[str, InstallRecord]] = []
@@ -1324,12 +1324,12 @@ def installs_for(
     for owner in owners:
         if owner in asleep:
             if owner in must:
-                raise TenantValkeyAsleepReply(f"ASLEEP tenant {owner!r}'s Valkey sleeps: its installs were not read")
+                raise TenantNotRead(f"ASLEEP tenant {owner!r}'s Valkey sleeps: its installs were not read")
             continue
         try:
             listed = list_installs(redis_client, owner)
         except Exception as exc:
-            if owner not in must and skipped_asleep(exc, what="bundle_installs", tenant_id=owner):
+            if owner not in must and skipped_tenant(exc, what="bundle_installs", tenant_id=owner):
                 continue
             raise
         for install in listed:

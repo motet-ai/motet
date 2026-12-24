@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-16
 
 Description:
     Step and level execution for WorkflowExecutor: parallel/sequential levels,
@@ -860,13 +860,9 @@ class WorkflowStepsMixin:
             if isolated is not None:
                 effective_conversation_id = isolated.conversation_id
 
-        from motet.core.commands.command_type_registry import command_type_registry
-        from motet.core.workflow.utils import lookup_command_registration
+        from motet.core.workflow.utils import step_command
 
-        registration = lookup_command_registration(step.command_type)
-        if not registration:
-            available = ", ".join(sorted(command_type_registry.get_command_types()))
-            raise ValueError(f"Unknown command '{step.command_type}'. Available: {available}")
+        registration = step_command(step.command_type)
 
         data_class = registration.data_class
         if not data_class:
@@ -883,10 +879,9 @@ class WorkflowStepsMixin:
 
         resolved_data = substitute_parameters(copy.deepcopy(step.command_data), context)
         data = data_class(**resolved_data)
-        execution_kwargs = step.execution_context or {}
-        # Preserve parent metadata but allow step-specific execution context metadata.
-        # Critical for stream attribution: nested core.agent_turn steps must carry their
-        # own agent identity so task-stream frames include the correct agent_id.
+        # A step's command carries the parent's metadata, with its own agent identity:
+        # nested core.agent_turn steps must be told apart, so task-stream frames
+        # include the correct agent_id.
         # Only treat real dict metadata as metadata; unittest.Mock exposes arbitrary attrs as
         # MagicMock, which breaks dict() / .keys() merge and caused workflow tests to fail
         # before motet.do ran.
@@ -898,12 +893,6 @@ class WorkflowStepsMixin:
         merged_meta: Dict[str, Any] = dict(parent_meta)
         # Preserve chat primary agent for nested agent_turn transcript ordering (turn.agent_turn).
         _primary = merged_meta.get("conversation_primary_agent_id")
-        step_meta = execution_kwargs.get("metadata") if isinstance(execution_kwargs, dict) else None
-        if isinstance(step_meta, dict):
-            # A workflow definition sets no turn stamps (roles, surface, approvals, the handoff chain, the filter).
-            from motet.core.orchestration.turn.turn_context import strip_turn_stamps
-
-            merged_meta.update(strip_turn_stamps(step_meta, source="workflow_step"))
         if isinstance(resolved_data, dict):
             step_agent_id = resolved_data.get("agent_id")
             if isinstance(step_agent_id, str) and step_agent_id.strip():
@@ -931,7 +920,7 @@ class WorkflowStepsMixin:
             "step_id": emit_id,
             "workflow_command_id": getattr(motet, "command_id", None),
         }
-        execution_kwargs = {**execution_kwargs, "metadata": merged_meta}
+        execution_kwargs: Dict[str, Any] = {**step.run_options(), "metadata": merged_meta}
         if effective_conversation_id:
             # motet.do merges kwargs after parent conversation_id → override wins.
             execution_kwargs["conversation_id"] = effective_conversation_id

@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Gives the hooks below it how requests reach the Motet API and one turn
@@ -54,6 +54,11 @@ export type MotetProviderProps = {
 export function MotetProvider({ access, turns, children }: MotetProviderProps) {
   const value = useMemo(() => ({ access, turns: turns ?? new ChatTurns({ access }) }), [access, turns]);
   return <MotetContext.Provider value={value}>{children}</MotetContext.Provider>;
+}
+
+/** The nearest ``MotetProvider``'s value, or null: for a hook that can be given an access instead. */
+export function useOptionalMotet(): MotetContextValue | null {
+  return useContext(MotetContext);
 }
 
 /** The access and the turn runner of the nearest ``MotetProvider``. */

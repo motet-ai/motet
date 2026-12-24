@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-21
 
 Description:
     Optional startup-time seeding of Redis-backed ModelProfiles from a YAML/JSON config file.
@@ -36,8 +36,9 @@ Notes:
     - A profile is stored in its tenant's own Valkey: one whose tenant has
       none (``TenantValkeyUnmapped``: no such tenant, or not provisioned yet)
       is skipped with a warning, never a failed startup; the result counts
-      it under ``unprovisioned``. One whose Valkey sleeps is skipped the same
-      way (``asleep``): startup is not the tenant's work and does not wake it.
+      it under ``unprovisioned``. One whose Valkey sleeps or does not answer
+      is skipped the same way (``not_read``): startup is not the tenant's
+      work, so it neither wakes it nor fails on it.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ import structlog
 
 from ..config import Config
 from ..distributed.plane_router import TenantValkeyUnmapped
-from ..distributed.tenant_valkey_sleep import is_asleep_error
+from ..distributed.tenant_valkey_sleep import skipped_tenant
 from ..distributed.redis_manager import acquire_distributed_lock, acquire_distributed_lock_sync
 from ..distributed.tenant_keys import scoped_lock_key
 from .profiles import ModelProfile, load_model_profile, load_model_profile_sync, store_model_profile, store_model_profile_sync
@@ -150,7 +151,7 @@ async def seed_model_profiles_if_configured(cfg: Config) -> Dict[str, Any]:
         created = 0
         skipped = 0
         unprovisioned: List[str] = []
-        asleep: List[str] = []
+        not_read: List[str] = []
         for prof in profiles:
             try:
                 existing = await load_model_profile(tenant_id=prof.tenant_id, profile_name=prof.name)
@@ -163,15 +164,16 @@ async def seed_model_profiles_if_configured(cfg: Config) -> Dict[str, Any]:
                 unprovisioned.append(f"{prof.tenant_id}/{prof.name}")
                 continue
             except Exception as exc:
-                if not is_asleep_error(exc):
+                # Startup is not the tenant's work: a sleeping tenant's Valkey is not woken, and one that does not
+                # answer does not stop the process; the next startup seeds it.
+                if not skipped_tenant(exc, what="model_profile_seed", tenant_id=prof.tenant_id):
                     raise
-                # Startup is not the tenant's work: a sleeping tenant's Valkey is not woken; the next startup seeds it.
-                logger.warning("model_profile_seed_tenant_asleep", tenant_id=prof.tenant_id, profile=prof.name, file=path)
-                asleep.append(f"{prof.tenant_id}/{prof.name}")
+                logger.warning("model_profile_seed_tenant_not_read", tenant_id=prof.tenant_id, profile=prof.name, file=path)
+                not_read.append(f"{prof.tenant_id}/{prof.name}")
                 continue
             created += 1
 
-        return {"status": "success", "seeded": created, "skipped": skipped, "unprovisioned": unprovisioned, "asleep": asleep,
+        return {"status": "success", "seeded": created, "skipped": skipped, "unprovisioned": unprovisioned, "not_read": not_read,
                 "file": path}
 
     except Exception as e:
@@ -208,7 +210,7 @@ def seed_model_profiles_if_configured_sync(cfg: Config) -> Dict[str, Any]:
         created = 0
         skipped = 0
         unprovisioned: List[str] = []
-        asleep: List[str] = []
+        not_read: List[str] = []
         for prof in profiles:
             try:
                 existing = load_model_profile_sync(tenant_id=prof.tenant_id, profile_name=prof.name)
@@ -221,15 +223,16 @@ def seed_model_profiles_if_configured_sync(cfg: Config) -> Dict[str, Any]:
                 unprovisioned.append(f"{prof.tenant_id}/{prof.name}")
                 continue
             except Exception as exc:
-                if not is_asleep_error(exc):
+                # Startup is not the tenant's work: a sleeping tenant's Valkey is not woken, and one that does not
+                # answer does not stop the process; the next startup seeds it.
+                if not skipped_tenant(exc, what="model_profile_seed", tenant_id=prof.tenant_id):
                     raise
-                # Startup is not the tenant's work: a sleeping tenant's Valkey is not woken; the next startup seeds it.
-                logger.warning("model_profile_seed_tenant_asleep", tenant_id=prof.tenant_id, profile=prof.name, file=path)
-                asleep.append(f"{prof.tenant_id}/{prof.name}")
+                logger.warning("model_profile_seed_tenant_not_read", tenant_id=prof.tenant_id, profile=prof.name, file=path)
+                not_read.append(f"{prof.tenant_id}/{prof.name}")
                 continue
             created += 1
 
-        return {"status": "success", "seeded": created, "skipped": skipped, "unprovisioned": unprovisioned, "asleep": asleep,
+        return {"status": "success", "seeded": created, "skipped": skipped, "unprovisioned": unprovisioned, "not_read": not_read,
                 "file": path}
 
     except Exception as e:

@@ -190,7 +190,7 @@ The same record, the same link and the same tools serve both. A bundle does not 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/v1/workspaces/keep-awake` | The organization's workspaces kept running: whose (with `principals`, their names), which conversation, since and until when (`tenant_id`; its tenant admin or a platform admin; Manage's Seats page shows them). `DELETE /api/v1/workspaces/keep-awake/{seat_id}` stops one |
-| `GET` | `/api/v1/workspaces` | The workspace seats, per tenant, with how long each has been idle, the disk each used at its last call (`used_bytes` of `limit_bytes`), `last_call_at` and `retires_at` |
+| `GET` | `/api/v1/workspaces` | For an organization's admin: its workspace seats, with how long each has been idle, the disk each used at its last call (`used_bytes` of `limit_bytes`), `last_call_at` and `retires_at` |
 | `GET` | `/api/v1/exec/image-stacks` | The image stacks and their pins |
 
 `motet workers skill-workspaces` prints the first; Manage shows it as **Workspaces**. Its **Accounts** column names the Lockbox entries a workspace's code was given at its last call (`github`): that workspace acts as its person on those services, with the credential added by the workspace's proxy and never held by the code, and its network is open to the internet through that proxy. It shows names only, never who the person is. `MOTET_WORKSPACE_DEFAULT_IMAGE_STACK` (`python-minimal`) is the stack a skill workspace runs on when its bundle names none; the conversation workspace always runs on `code`. Settings are in the [Configuration reference](./configuration-reference.md#tool-configuration).

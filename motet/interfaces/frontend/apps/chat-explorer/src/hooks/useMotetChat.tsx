@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Core chat integration hook that bridges Ant Design X's useXChat with the
@@ -103,8 +103,8 @@
  *     - bubbleListItems keys must be stable across renders (avoid Date.now())
  *     - Image previews are prefetched when attachments appear in messages
  *     - A turn's ``auth_required`` is rendered inline as the lockbox card
- *       (LockboxCard); a turn that stops for it keeps its row
- *       (replyVisibility.ts)
+ *       (LockboxCard), under what the agent said when it said anything;
+ *       a turn that stops for it keeps its row (replyVisibility.ts)
  *     - A question a running call's MCP server asks the person
  *       (``meta.serverQuestions``) is rendered inline as ServerQuestionCard
  *     - One assistant bubble per turn; spawn-child cards open the child
@@ -121,6 +121,21 @@
  *       overlays that chat's in-flight assistant until end. The composer
  *       is busy only for the visible conversation (or a spawn child of an
  *       active parent).
+ *     - followResumedTurn (the approval card, after a decision) shows the
+ *       turn the approval resumed under its own task as it runs: its frames
+ *       continue the reply it paused in, in the conversation's live slot,
+ *       with Stop and the busy composer as for a turn sent here.
+ *     - sendWhileRunning sends a message while a turn runs: it joins that
+ *       turn, whose stream then shows it (threadRows splits the reply
+ *       there), or waits in the queue (useMessageQueue). When a turn ends
+ *       and another starts after it (a queued message's, or one the turn
+ *       had not read), the thread gets a new reply row and follows that
+ *       turn's task. A message that joined a turn this page was not showing
+ *       reloads the history once that turn ends.
+ *     - reloadHistory (the approval card when a resumed turn cannot be
+ *       followed, or a retry after a failed read) marks its conversation:
+ *       that read's history replaces the shown rows, the live stream's
+ *       included, once no turn of the conversation is in flight.
  */
 import React, { useMemo, useEffect, useRef, useCallback, useState } from "react";
 import { useXChat } from "@ant-design/x-sdk";
@@ -130,13 +145,15 @@ import { TurnErrorNotice } from "../components/TurnErrorNotice";
 import { LockboxCard } from "../components/LockboxCard";
 import { ServerQuestionCard } from "../components/ServerQuestionCard";
 import { KeepRunningCard } from "../components/KeepRunningCard";
+import { NewChatCard } from "../components/NewChatCard";
 import {
-  type KeepAwakeOffer, type ServerQuestion, assistantTurnSlices, assistantTranscriptTurnSlice, spawnCardsForTurn,
+  backgroundCallCount, type KeepAwakeOffer, type ServerQuestion, assistantTurnSlices, assistantTranscriptTurnSlice, spawnCardsForTurn,
   peerSpeakerSlices, type FileCitation, type TurnCitation, isBudgetStopReason, formatThinkingTitle,
   CONTINUE_AFTER_BUDGET_USER_MESSAGE, knownCostUsd, turnErrorOf, chatTurnErrorFromUnknown, type AssistantTurnSlice,
   type ChatTurnError, type SpawnChildCard, getConversation, getConversationPages, getConversationCost,
-  getConversationCostSummary, mapHistoryToMessages, openFileInNewTab, settleStoppedTurnCost,
-  type ConversationCostSummary,
+  getConversationCostSummary, mapHistoryToMessages, openFileInNewTab, settleStoppedTurnCost, startConversationFrom,
+  type ConversationOffer, type ConversationStartedChat, type ConversationStartedFrom,
+  type ConversationCostSummary, joinedMessagesOf, MotetApiError, sendQueuedMessage,
 } from "@motet/client";
 import { useLiveTurns, useThrottle } from "@motet/react";
 import {
@@ -151,6 +168,8 @@ import {
 } from "@motet/ui-common";
 import { useChatProcessing } from "./useChatProcessing";
 import { lastTurnFailed, planTurnRetry } from "./turnRetry";
+import { inboxNote, threadRows } from "./threadRows";
+import { useMessageQueue } from "./useMessageQueue";
 import { buildHeaders } from "./useAuth";
 import {
   shouldApplyHistory,
@@ -162,8 +181,9 @@ import {
   shouldClearLiveTurn,
   shouldKeepLiveStreamOverHistory,
   shouldWriteSendToStore,
+  historyHasUnseenTurn,
 } from "./conversationHistoryApply";
-import { hasAssistantThinkingMeta, isAssistantRowShown, isStoppedReply } from "./replyVisibility";
+import { hasAssistantThinkingMeta, isAssistantRowShown, isStoppedReply, showsReplyWithSignIn } from "./replyVisibility";
 
 function spawnCardThinking(
   card: SpawnChildCard,
@@ -252,6 +272,16 @@ function appendLocalUserIfMissing(
   return infos;
 }
 
+/** The thread's last reply (the one a resumed turn continues), or null. */
+function lastAssistantMessage(current: unknown[]): ChatMessage | null {
+  for (let i = current.length - 1; i >= 0; i -= 1) {
+    const row = current[i] as { message?: ChatMessage; role?: string } | undefined;
+    const msg = (row?.message || row) as ChatMessage | undefined;
+    if (msg && msg.role === "assistant") return msg;
+  }
+  return null;
+}
+
 function withLiveAssistant(
   current: unknown[],
   assistant: ChatMessage
@@ -322,6 +352,7 @@ function buildAgentAvatar(agentName: string, agentKey: string): React.ReactNode 
  * @param openOAuthPopup - Function to open OAuth popup
  * @param onOpenConversation - Open an isolated spawn-child conversation (id + title)
  * @param onConversationTurnAgent - Follow-up agent for the opened conversation
+ * @param onStartedConversation - Open a chat a new-chat card created
  */
 export function useMotetChat(
   auth: AuthState,
@@ -339,7 +370,8 @@ export function useMotetChat(
   authorizedMessages: Map<string, { serviceId: string; displayName: string }>,
   openOAuthPopup: (endpoint: string, serviceId: string, messageId: string, conversationId?: string) => void,
   onOpenConversation?: (conversationId: string, opts?: { title?: string; agentId?: string }) => void,
-  onConversationTurnAgent?: (conversationId: string, turnAgentId: string | null) => void
+  onConversationTurnAgent?: (conversationId: string, turnAgentId: string | null) => void,
+  onStartedConversation?: (conversationId: string, opts?: { title?: string; agentId?: string }) => void
 ) {
   // ─────────────────────────────────────────────────────────────────────────────
   // SETUP: Provider and request context
@@ -411,22 +443,25 @@ export function useMotetChat(
   }, [provider, conversationId]);
   const pendingLocalUsersRef = useRef<Map<string, ChatMessage>>(new Map());
 
+  /** A turn of ``cid`` starts: price it from here if the person stops it. */
+  const noteTurnStart = useCallback((cid: string) => {
+    turnCostBaselinesRef.current.set(
+      cid,
+      getConversationCostSummary({ headers: buildHeaders(authRef.current) }, cid),
+    );
+    setStoppedTurnCosts((prev) => {
+      if (!prev.has(cid)) return prev;
+      const next = new Map(prev);
+      next.delete(cid);
+      return next;
+    });
+  }, []);
+
   const requestOnOwnerStore = useCallback(
     (params: Partial<ChatInput>) => {
       const cid = String(params.conversation_id || activeConversationKeyRef.current || "").trim();
       const payload = { ...params, conversation_id: cid };
-      if (cid) {
-        turnCostBaselinesRef.current.set(
-          cid,
-          getConversationCostSummary({ headers: buildHeaders(authRef.current) }, cid),
-        );
-        setStoppedTurnCosts((prev) => {
-          if (!prev.has(cid)) return prev;
-          const next = new Map(prev);
-          next.delete(cid);
-          return next;
-        });
-      }
+      if (cid) noteTurnStart(cid);
       if (shouldWriteSendToStore(storeReadyKeyRef.current, cid)) {
         onRequest(payload);
         return;
@@ -440,7 +475,7 @@ export function useMotetChat(
       });
       provider.startOwnerStream(payload as ChatInput);
     },
-    [onRequest, provider]
+    [onRequest, provider, noteTurnStart]
   );
 
   /** Issue #188: Continue after budget stop — new turn, fresh budget (not resume). */
@@ -457,6 +492,35 @@ export function useMotetChat(
       ...requestContext,
     });
   }, [isRequesting, requestOnOwnerStore, requestContext]);
+
+  /** The person's click on a new-chat card: create the chat, send the brief there when it is to be done, open it. */
+  const startNewChat = useCallback(
+    async (originalId: string, offer: ConversationOffer, brief: string) => {
+      const made = await startConversationFrom({ headers: buildHeaders(authRef.current) }, originalId, {
+        offer_id: offer.offer_id,
+        title: offer.title,
+        brief,
+        mode: offer.mode,
+      });
+      setStartedChats((prev) => ({
+        ...prev,
+        [originalId]: {
+          ...prev[originalId],
+          [offer.offer_id]: { offer_id: offer.offer_id, conversation_id: made.conversation_id, exists: true },
+        },
+      }));
+      if (offer.mode === "do" && made.created) {
+        requestOnOwnerStore({
+          messages: [{ role: "user", content: brief }],
+          ...requestContext,
+          conversation_id: made.conversation_id,
+          agent_id: made.agent_id || requestContext.agent_id,
+        });
+      }
+      onStartedConversation?.(made.conversation_id, { title: offer.title, agentId: made.agent_id ?? undefined });
+    },
+    [requestOnOwnerStore, requestContext, onStartedConversation]
+  );
 
   // Keep latest setMessages in a ref so the load-history effect can call it after async fetch without needing it in deps (avoids duplicate GET when setMessages ref changes each render).
   const setMessagesRef = useRef(setMessages);
@@ -490,7 +554,11 @@ export function useMotetChat(
   }>({ key: null, cursor: null, loading: false, error: null });
   const olderHistoryRef = useRef(olderHistory);
   olderHistoryRef.current = olderHistory;
+  // The conversation whose history the page asked for (``reloadHistory``): that read replaces what is shown,
+  // the live stream's rows included, once no turn of it is in flight.
+  const reloadAskedForRef = useRef<string | null>(null);
   const reloadHistory = useCallback(() => {
+    reloadAskedForRef.current = activeConversationKeyRef.current;
     setHistoryError(null);
     setHistoryReloadNonce((n) => n + 1);
   }, []);
@@ -499,6 +567,10 @@ export function useMotetChat(
   // one/two frames on later key changes (conversationKey state + store swap).
   const storeReadyKeyRef = useRef<string | null>(activeConversationKey);
   const [storeReadyKey, setStoreReadyKey] = useState<string | null>(activeConversationKey);
+
+  // New chats: what each conversation's cards created, and where one was started from.
+  const [startedChats, setStartedChats] = useState<Record<string, Record<string, ConversationStartedChat>>>({});
+  const [startedFroms, setStartedFroms] = useState<Record<string, ConversationStartedFrom | null>>({});
 
   /** False → true on login; stays true across JWT refresh (deps use credential strings, not `auth` identity). */
   const canFetchHistory = useMemo(
@@ -513,6 +585,99 @@ export function useMotetChat(
 
   const messagesRef = useRef<unknown[]>([]);
   messagesRef.current = messages as unknown[];
+
+  /**
+   * Show the turn an approval resumed (``taskId``, its own task) as it runs,
+   * continuing the reply it paused in. True once it is shown to its end, or
+   * the person stopped it; false when it cannot be (another turn streams in
+   * this chat, or its stream could not be read): the caller reloads the
+   * conversation instead.
+   */
+  const followResumedTurn = useCallback(async (taskId: string): Promise<boolean> => {
+    const cid = String(activeConversationKeyRef.current || "").trim();
+    const id = String(taskId || "").trim();
+    if (!cid || !id || provider.isActive(cid)) return false;
+    const paused = lastAssistantMessage(Array.isArray(messagesRef.current) ? messagesRef.current : []);
+    const outcome = await provider.followTask(cid, id, buildHeaders(authRef.current), paused ?? undefined);
+    return outcome !== "lost";
+  }, [provider]);
+
+  const messageQueue = useMessageQueue({
+    headers: () => buildHeaders(authRef.current),
+    conversationId: activeConversationKey,
+    busy: isRequesting,
+    onMovedOn: reloadHistory,
+  });
+  const showQueue = messageQueue.show;
+  const refreshQueue = messageQueue.refresh;
+
+  /** A turn a message started just as the one shown here ended: shown after it. */
+  const startedAfterRef = useRef<Map<string, { taskId: string; message: ChatMessage }>>(new Map());
+
+  /**
+   * Show a turn that started without a request of this page streaming it (a queued message's, or the one after
+   * a turn that ended): a new reply row, then its task's stream. ``message`` when the stream does not show what
+   * the turn answers.
+   */
+  const followNextTurn = useCallback((cid: string, taskId: string, message?: ChatMessage) => {
+    noteTurnStart(cid);
+    setMessagesRef.current(((rows: unknown[]) => [
+      ...rows,
+      ...(message ? [{ id: `turn-${taskId}:message`, message, status: "success" }] : []),
+      { id: `turn-${taskId}`, message: { role: "assistant", content: "", status: "loading" }, status: "loading" },
+    ]) as unknown as Parameters<typeof setMessages>[0]);
+    void provider.followTask(cid, taskId, buildHeaders(authRef.current)).then((outcome) => {
+      if (outcome === "lost" && activeConversationKeyRef.current === cid) reloadHistory();
+    });
+    void refreshQueue();
+  }, [provider, noteTurnStart, reloadHistory, refreshQueue]);
+
+  /**
+   * Send a message while the conversation's turn runs: it joins that turn, or with ``queue`` waits for its own.
+   * Throws ``MotetApiError`` when it was not taken.
+   */
+  const sendWhileRunning = useCallback(async (params: Partial<ChatInput>, queue: boolean): Promise<void> => {
+    const cid = String(params.conversation_id || "").trim();
+    const sent = await provider.deliver({ ...(params as ChatInput), ...(queue ? { if_running: "queue" as const } : {}) });
+    if (sent.outcome === "queued") {
+      await refreshQueue();
+      return;
+    }
+    if (sent.outcome === "joined") {
+      // The turn's stream shows the message, when this page reads it. In a sub-agent's conversation that is its
+      // parent's stream, and the message may have started a turn of its own (the sub-agent had just finished).
+      const owner = provider.overlayOwner(cid);
+      const reads = owner === cid || (owner != null && live.get(owner)?.message.taskId === sent.taskId);
+      if (!reads && activeConversationKeyRef.current === cid) followNextTurn(cid, sent.taskId);
+      return;
+    }
+    const last = params.messages?.[params.messages.length - 1];
+    const message: ChatMessage = {
+      role: "user", content: last?.content || "", status: "success",
+      ...(last?.attachments ? { attachments: last.attachments } : {}),
+    };
+    if (provider.isActive(cid)) startedAfterRef.current.set(cid, { taskId: sent.taskId, message });
+    else if (activeConversationKeyRef.current === cid) followNextTurn(cid, sent.taskId, message);
+  }, [provider, refreshQueue, followNextTurn]);
+
+  /** Send a queued message now: it joins the running turn, or starts its own, shown here. */
+  const sendQueuedNow = useCallback(async (messageId: string): Promise<void> => {
+    const cid = activeConversationKeyRef.current;
+    try {
+      const sent = await sendQueuedMessage({ headers: buildHeaders(authRef.current) }, cid, messageId);
+      if (sent.outcome === "held") {
+        throw new MotetApiError({
+          code: "access_denied", message: "This message cannot start a turn now. It is back in the queue.",
+          retryable: false, retryAfterSeconds: null,
+        });
+      }
+      if (sent.outcome === "started" && sent.task_id && !provider.isActive(cid) && activeConversationKeyRef.current === cid) {
+        followNextTurn(cid, sent.task_id);
+      }
+    } finally {
+      void refreshQueue();
+    }
+  }, [provider, refreshQueue, followNextTurn]);
 
   /**
    * Retry after a failed turn: drop the failed exchange from the thread and
@@ -531,6 +696,7 @@ export function useMotetChat(
   const applyPendingHistoryIfStoreReady = () => {
     const pending = pendingHistoryRef.current;
     if (!pending) return;
+    const reloadAsked = reloadAskedForRef.current === pending.key;
     if (
       !shouldApplyHistory({
         pendingKey: pending.key,
@@ -542,6 +708,7 @@ export function useMotetChat(
         streamingConversationKey:
           provider.liveTurns.overlayOwner(pending.key) || streamingConversationKeyRef.current,
         ownerLiveActive: provider.liveTurns.isActive(pending.key),
+        reloadAsked,
       })
     ) {
       if (
@@ -560,11 +727,12 @@ export function useMotetChat(
     // store swaps, so richer-state must run after storeReadyKey matches.
     // Keep live toolExecutions and in-flight bubbles; do not replace them
     // with a GET snapshot that regroups steps.
-    if (hydratedConversationKeysRef.current.has(pending.key)) {
+    if (!reloadAsked && hydratedConversationKeysRef.current.has(pending.key)) {
       const current = messagesRef.current as Array<{
         message?: { meta?: { agentStreams?: Record<string, { toolSummaries?: unknown[] }> } };
       }>;
       if (
+        !historyHasUnseenTurn(current, pending.messageInfos) &&
         shouldKeepLiveStreamOverHistory({
           liveHasAgentStreams: messageInfosHaveAgentStreams(current),
           liveHasToolSummaries: messageInfosHaveToolSummaries(current),
@@ -581,6 +749,7 @@ export function useMotetChat(
     setMessagesRef.current(pending.messageInfos);
     hydratedConversationKeysRef.current.add(pending.key);
     pendingHistoryRef.current = null;
+    if (reloadAsked) reloadAskedForRef.current = null;
   };
 
   // setMessages identity changes when useXChat swaps to the active conversation store.
@@ -623,6 +792,7 @@ export function useMotetChat(
   }, [storeReadyKey, activeConversationKey, live, live.epoch]);
 
   useEffect(() => {
+    if (storeReadyKey !== activeConversationKey) return;
     const turn = live.get(activeConversationKey);
     if (
       shouldClearLiveTurn({
@@ -635,9 +805,15 @@ export function useMotetChat(
       if (streamingConversationKeyRef.current === activeConversationKey) {
         streamingConversationKeyRef.current = null;
       }
+      const started = startedAfterRef.current.get(activeConversationKey);
+      const next = provider.nextTaskId(activeConversationKey) || started?.taskId || "";
+      const joinedUnseenTurn = joinedMessagesOf(turn?.message).some((m) => m.own);
+      startedAfterRef.current.delete(activeConversationKey);
       provider.clearLiveTurn(activeConversationKey);
+      if (next) followNextTurn(activeConversationKey, next, started?.taskId === next ? started.message : undefined);
+      else if (joinedUnseenTurn) reloadHistory();
     }
-  }, [sdkIsRequesting, activeConversationKey, provider, live, live.epoch]);
+  }, [sdkIsRequesting, activeConversationKey, storeReadyKey, provider, live, live.epoch, followNextTurn, reloadHistory]);
 
   const viewingChildDuringParentTurn = Boolean(
     activeConversationKey &&
@@ -680,7 +856,15 @@ export function useMotetChat(
         if (activeConversationKeyRef.current !== key) return;
         // null: the server has never seen this id — a new, empty chat.
         setHistoryError(null);
+        if (detail) {
+          setStartedChats((prev) => ({
+            ...prev,
+            [key]: Object.fromEntries((detail.started ?? []).map((made) => [made.offer_id, made])),
+          }));
+          setStartedFroms((prev) => ({ ...prev, [key]: detail.started_from ?? null }));
+        }
         setConversationCostUsd(knownCostUsd(detail?.cost_usd));
+        showQueue(key, detail?.queue);
         onConversationTurnAgent?.(
           key,
           typeof detail?.turn_agent_id === "string" && detail.turn_agent_id.trim()
@@ -821,6 +1005,7 @@ export function useMotetChat(
 
   // Throttle message updates to 50ms to prevent jank during streaming
   const throttledMessages = useThrottle(messages, 50, storeReadyKey);
+  const backgroundCalls = useMemo(() => backgroundCallCount(throttledMessages.map((info) => info.message)), [throttledMessages]);
 
   // ─────────────────────────────────────────────────────────────────────────────
   // METADATA EXTRACTION: Reasoning Chain
@@ -946,8 +1131,8 @@ export function useMotetChat(
           return -1;
         })()
       : -1;
-    return throttledMessages
-      .map((msgInfo: any, rowIndex: number) => ({ msgInfo, rowIndex }))
+    return threadRows(throttledMessages as unknown[])
+      .map(({ info, rowIndex }) => ({ msgInfo: info as any, rowIndex }))
       // A finished assistant row with nothing to show (tool-call placeholder) is hidden;
       // one that asks the user to connect an account keeps its card.
       .filter(({ msgInfo }: { msgInfo: any }) =>
@@ -1046,9 +1231,9 @@ export function useMotetChat(
           />
         ) : null;
 
-      if ((authorizedInfo || authRequired) && msg.role === "assistant") {
-        // A tool call that could not use the person's lockbox entry: one action for its state.
-        content = (
+      // A tool call that could not use the person's lockbox entry: one action for its state, under what the agent said.
+      const signInNode: React.ReactNode =
+        (authorizedInfo || authRequired) && msg.role === "assistant" ? (
           <LockboxCard
             auth={authRequired ?? { service_id: authorizedInfo?.serviceId, display_name: authorizedInfo?.displayName }}
             signedIn={Boolean(authorizedInfo)}
@@ -1056,7 +1241,10 @@ export function useMotetChat(
             getHeaders={() => buildHeaders(authRef.current)}
             onSignIn={(endpoint, serviceId) => openOAuthPopup(endpoint, serviceId, messageId, conversationId)}
           />
-        );
+        ) : null;
+
+      if (signInNode && !showsReplyWithSignIn(msg)) {
+        content = signInNode;
       } else {
         if (msg.role === "assistant") {
           const st = msgInfo.status ?? msg?.status;
@@ -1182,6 +1370,21 @@ export function useMotetChat(
               ))}
             </>
           ) : null;
+          const chatOffers = Object.values((msg?.meta?.conversation_offer as Record<string, ConversationOffer>) || {});
+          const newChatNode = chatOffers.length > 0 ? (
+            <>
+              {chatOffers.map((offer) => (
+                <NewChatCard
+                  key={offer.offer_id}
+                  offer={offer}
+                  darkMode={darkMode}
+                  made={startedChats[activeConversationKey]?.[offer.offer_id] ?? null}
+                  onStart={(chosen, brief) => startNewChat(activeConversationKey, chosen, brief)}
+                  onOpen={(id, title) => onOpenConversation?.(id, { title })}
+                />
+              ))}
+            </>
+          ) : null;
           const streamSlices = assistantTurnSlices(msg?.meta, availableAgents, agentId);
           const transcriptSlice = assistantTranscriptTurnSlice(msg, availableAgents);
           const turnSlices: AssistantTurnSlice[] =
@@ -1266,6 +1469,8 @@ export function useMotetChat(
                   {notInstalledNode}
                   {budgetFullNode}
                   {keepRunningNode}
+                  {newChatNode}
+                  {signInNode}
                   {continueNode}
                   {errorNode}
                   {stoppedNode}
@@ -1288,17 +1493,30 @@ export function useMotetChat(
                 {notInstalledNode}
                 {budgetFullNode}
                 {keepRunningNode}
+                {newChatNode}
+                {signInNode}
                 {continueNode}
                 {errorNode}
                 {stoppedNode}
               </>
             );
           }
+        } else if (msg.meta?.brief) {
+          content = (
+            <div className="thread-brief">
+              <div style={{ fontSize: 12, opacity: 0.6, marginBottom: 4 }}>Brief from the chat this was started from</div>
+              {renderMarkdownWithMermaid(String(msg.content || ""), darkMode, {
+                resolveImageUrl: (id: string) => imageBlobUrls.get(id),
+                onRequestImage: ensureImagePreview,
+              })}
+            </div>
+          );
         } else {
           content = (
             <>
               {attachmentsNode}
               {msg.content}
+              {inboxNote(msg.meta?.inbox) ? <div className="thread-inbox-note">{inboxNote(msg.meta?.inbox)}</div> : null}
             </>
           );
         }
@@ -1311,9 +1529,10 @@ export function useMotetChat(
       return [{
         key: messageId,
         role: msg.role,
-        placement: msg.role === "user" ? "end" : "start",
+        // A brief is the other chat's notes, not the person's words: it sits with the replies.
+        placement: msg.role === "user" && !msg.meta?.brief ? "end" : "start",
         content,
-        variant: msg.role === "user" ? "filled" : "borderless",
+        variant: msg.meta?.brief ? "outlined" : msg.role === "user" ? "filled" : "borderless",
         loading:
           !failedTurn &&
           (msgInfo.status === "loading" ||
@@ -1338,13 +1557,22 @@ export function useMotetChat(
     isRequesting,
     continueAfterBudget,
     retryLastTurn,
+    startedChats,
+    startNewChat,
   ]);
 
   return {
+    startedFrom: startedFroms[activeConversationKey] ?? null,
     messages: throttledMessages,
     storeMessages: messages as unknown[],
     bubbleListItems,
     onRequest: requestOnOwnerStore,
+    sendWhileRunning,
+    messageQueue: messageQueue.queue,
+    backgroundCalls,
+    sendQueuedNow,
+    editQueued: messageQueue.edit,
+    deleteQueued: messageQueue.remove,
     isRequesting,
     stopRequest,
     requestContext,
@@ -1353,6 +1581,7 @@ export function useMotetChat(
     continueAfterBudget,
     historyError,
     reloadHistory,
+    followResumedTurn,
     /** True while turns before the oldest shown remain to be read */
     hasOlderHistory: Boolean(activeOlderHistory.cursor),
     loadingOlderHistory: activeOlderHistory.loading,

@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-19
  *
  * Description:
  *     A turn is sent as the runner's person, reduced into the registry (or
@@ -13,6 +13,7 @@
  *     idle when it ends. Stop cancels the task on the server, marks the
  *     reply stopped and closes the stream; a newer turn in a conversation
  *     replaces the one before it without touching the newer one's state.
+ *     A followed task continues the reply it is given, and Stop cancels it.
  *     Run: npx tsx --test src/utils/chatTurns.test.ts
  */
 import assert from "node:assert/strict";
@@ -118,4 +119,39 @@ test("abort closes streams without stopping their turns", async () => {
   turns.abort();
   assert.equal(await two, "aborted");
   assert.equal(server.calls.filter((call) => call.url.endsWith("/cancel")).length, 0);
+});
+
+test("a followed task's turn continues the reply it paused in, and Stop cancels it", async () => {
+  const server = api();
+  const turns = new ChatTurns({ access: { headers: { Authorization: "Bearer t" }, fetch: server.fetch } });
+  const paused = { role: "assistant" as const, content: "I'll save it. ", status: "success" as const };
+  const done = turns.follow("c1", "resume-1", { from: paused });
+  await settle();
+  assert.equal(server.calls[0].url, "/api/v1/tasks/resume-1/events");
+  assert.equal(server.calls[0].method, "GET");
+  assert.equal(turns.isRunning("c1"), true);
+  assert.equal(turns.liveTurns.get("c1")?.message.content, "I'll save it. ");
+
+  server.streams[0].write(frame("token", { t: "Saved." }, "1-0"));
+  await settle();
+  assert.equal(turns.liveTurns.get("c1")?.message.content, "I'll save it. Saved.");
+  assert.equal(turns.liveTurns.isActive("c1"), true);
+
+  assert.equal(turns.stop("c1"), true);
+  assert.equal(await done, "aborted");
+  assert.equal(server.calls.find((call) => call.url.endsWith("/cancel"))?.url, "/api/v1/tasks/resume-1/cancel");
+  assert.equal(turns.liveTurns.isActive("c1"), false);
+});
+
+test("a followed task ends with its turn's end and leaves the conversation idle", async () => {
+  const server = api();
+  const turns = new ChatTurns({ access: { headers: {}, fetch: server.fetch } });
+  const done = turns.follow("c1", "resume-1");
+  await settle();
+  server.streams[0].write(frame("end", { content: "Saved." }, "1-0"));
+  server.streams[0].close();
+  assert.equal(await done, "ended");
+  assert.equal(turns.isRunning("c1"), false);
+  assert.equal(turns.liveTurns.get("c1")?.message.content, "Saved.");
+  await assert.rejects(turns.follow("", "resume-1"), /conversation/);
 });

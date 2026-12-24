@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-21
 
 Description:
     A router needs the workers a command may go to, and nothing else: the
@@ -216,25 +216,31 @@ def _fingerprint(fields: Dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def build_rosters(readiness: Any = None, *, tenant_id: Optional[str] = None) -> Dict[str, Dict[str, str]]:
+def build_rosters(readiness: Any = None, *, tenant_id: Optional[str] = None,
+                  unread: Optional[Set[str]] = None) -> Dict[str, Dict[str, str]]:
     """group -> {worker_id: json}, from the full roster with the platform's records applied.
 
     With ``tenant_id``, only that tenant's group and the platform's, built
     from that tenant's workers and the platform's
     (``get_tenant_workers``): the same rows a full build gives those two
     groups, without listing the rest of the fleet.
+
+    ``unread`` is given the tenants a full build could not read (their
+    Valkeys do not answer): they have no group here and may still run
+    workers.
     """
     from motet.core.distributed.worker_readiness import get_readiness_service
     from motet.core.distributed.worker_tenancy import apply_trusted_identity
 
     readiness = readiness or get_readiness_service()
     tenant_id = normalize_tenant_id(tenant_id) or None
+    unread = set() if unread is None else unread
     if tenant_id:
         workers = readiness.get_tenant_workers(tenant_id)
         ready: Set[str] = set(readiness.get_tenant_ready_workers(tenant_id))
     else:
-        workers = readiness.get_all_workers()
-        ready = set(readiness.get_ready_workers())
+        workers = readiness.get_all_workers(unread=unread)
+        ready = set(readiness.get_ready_workers(unread=unread))
     rows = []
     for worker_id, info in workers.items():
         data = info.to_dict()
@@ -250,8 +256,8 @@ def build_rosters(readiness: Any = None, *, tenant_id: Optional[str] = None) -> 
     groups: Dict[str, Dict[str, str]] = {}
     for data in rows:
         group = _group_for(data.get("assigned_tenant_id"))
-        if group is None:
-            continue
+        if group is None or group in unread:
+            continue  # read in one listing and not the other: its workers would be published as not ready
         if tenant_id and group not in (tenant_id, PLATFORM_GROUP):
             # Not this tenant's: its own scope was not listed, so its group here would be a part of it.
             continue
@@ -316,19 +322,20 @@ def _tenant_keys(group: str) -> List[Tuple[str, str]]:
 
 def _drop_group(redis_client: Any, group: str) -> None:
     """Delete a group that has no worker left and take it out of the index (left listed when its Valkey sleeps)."""
-    if _unless_asleep(group, partial(_drop_rosters, redis_client, _tenant_keys(group))):
+    if _unless_passed_over(group, partial(_drop_rosters, redis_client, _tenant_keys(group))):
         redis_client.srem(ROSTER_INDEX, group)
 
 
-def _unless_asleep(group: str, write: Callable[[], Any]) -> bool:
-    """Run one tenant group's write; False when its Valkey is going to sleep (no seats: the next pass writes it)."""
-    from motet.core.distributed.tenant_valkey_sleep import skipped_asleep
+def _unless_passed_over(group: str, write: Callable[[], Any]) -> bool:
+    """Run one tenant group's write; False when its Valkey is going to sleep or does not answer (a later pass
+    writes it)."""
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
 
     try:
         write()
         return True
     except Exception as exc:
-        if not skipped_asleep(exc, what="tenant_roster", tenant_id=group):
+        if not skipped_tenant(exc, what="tenant_roster", tenant_id=group):
             raise
         return False
 
@@ -338,13 +345,16 @@ def publish_rosters(redis_client: Any = None, readiness: Any = None) -> Dict[str
 
     Each tenant's group is written with its copy of the platform group, the
     one that tenant's seats read; the fleet groups and the index are the
-    platform's, written apart.
+    platform's, written apart. A tenant whose Valkey does not answer is
+    left out (``unread``): the others are published, and what it had
+    published stands until it expires or the tenant is read again.
     """
     if redis_client is None:
         from motet.core.distributed.redis_manager import get_sync_redis_client
 
         redis_client = get_sync_redis_client("tenant_roster")
-    groups = build_rosters(readiness)
+    unread: Set[str] = set()
+    groups = build_rosters(readiness, unread=unread)
     platform_rows = groups.get(PLATFORM_GROUP, {})
     platform_fp = _fingerprint(platform_rows)
     now = str(time.time())
@@ -353,12 +363,12 @@ def publish_rosters(redis_client: Any = None, readiness: Any = None) -> Dict[str
         _write_rosters(redis_client, [(roster_key(g), version_key(g), groups[g], _fingerprint(groups[g]))
                                       for g in fleet], now)
     for tenant in (g for g in groups if not _is_fleet_group(g)):
-        _unless_asleep(tenant, partial(_write_rosters, redis_client,
-                                       _tenant_writes(tenant, groups[tenant], platform_rows, platform_fp), now))
+        _unless_passed_over(tenant, partial(_write_rosters, redis_client,
+                                            _tenant_writes(tenant, groups[tenant], platform_rows, platform_fp), now))
     if groups:
         redis_client.sadd(ROSTER_INDEX, *groups)
     published = {_text(m) for m in redis_client.smembers(ROSTER_INDEX)}
-    for group in published - set(groups):
+    for group in published - set(groups) - unread:
         _drop_group(redis_client, group)
     redis_client.set(PUBLISHED_AT_KEY, now, ex=ROSTER_TTL_SECONDS)
     return {group: len(fields) for group, fields in groups.items()}
@@ -392,7 +402,7 @@ def publish_tenant_roster(tenant_id: str, redis_client: Any = None, readiness: A
         return 0
     platform_rows = groups.get(PLATFORM_GROUP, {})
     writes = _tenant_writes(tenant, rows, platform_rows, _fingerprint(platform_rows))
-    if _unless_asleep(tenant, partial(_write_rosters, redis_client, writes, str(time.time()))):
+    if _unless_passed_over(tenant, partial(_write_rosters, redis_client, writes, str(time.time()))):
         redis_client.sadd(ROSTER_INDEX, tenant)
     return len(rows)
 

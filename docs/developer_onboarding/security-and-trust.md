@@ -48,7 +48,7 @@ It describes the hosted service as it runs today, and each section ends with wha
 
 Search indexes over your text hold only keyed one-way transforms of words and transformed vectors, never the text itself.
 
-**Encrypted under a platform key, not your organization's.** Stored credentials: model provider keys you add, people's sign-ins to other services, tokens they save, and your organization's own key. The refresh tokens behind people's Motet sign-ins are sealed under a key derived from the same platform key.
+**Encrypted under a platform key, not your organization's.** Stored credentials: model provider keys you add, people's sign-ins to other services, tokens they save, and your organization's own key. The refresh tokens behind people's Motet sign-ins are sealed under a key derived from the same platform key. Each stored credential is tied to its organization and owner when it is encrypted: copied to another organization or person in the database, it does not open.
 
 **Not encrypted by Motet**, and protected by access rules and disk encryption only: metadata. That is identifiers; the names of commands, tools and agents; times, status, sizes and file names; organization and project names; people's names and email addresses; your settings; the audit record and the cost record.
 
@@ -57,7 +57,10 @@ Search indexes over your text hold only keyed one-way transforms of words and tr
 **Limits.**
 
 - Encryption at rest protects against lost disks and storage. It does not keep out the people who run Motet: whoever holds the platform key and the stored data can decrypt every organization's data outside the product. You cannot hold your organization's key yourself.
-- Neither your organization's key nor the platform key can be rotated.
+- Your organization's key is replaced yearly, whenever who at Motet has production access changes, and when you ask, with nothing taken offline: new data is encrypted under the new key from then on, within an hour everywhere. If a key may have leaked, an emergency replacement also moves your organization's search and workspaces to the new key; your organization is unavailable while that runs: seconds for a small organization, minutes for a large one. Each replacement is run by a person at Motet; nothing schedules it. Your organization's Audit record shows each one before it runs: who ran it, when, whether it was routine or an emergency, and the reason given. A replacement that cannot be recorded does not run.
+- Replaced keys are kept, never deleted, so data encrypted before a replacement still opens with the key it was encrypted under. Someone who obtained an earlier key and the stored data could read what was encrypted under it, so an emergency replacement protects what is stored afterwards, not what was stored before.
+- The key that protects the passwords of organizations' data stores cannot be replaced: if it leaked, the service would have to be wiped and set up again.
+- The platform key can be replaced. It takes a short stop of the service, seconds long, and everyone who signs in through Motet signs in again afterwards. The earlier key is kept for about a week, encrypted to a key one person at Motet holds offline, so that older backups can still be restored.
 - While a virtual machine runs, the data it works on is in its memory unencrypted.
 
 ## Data in transit
@@ -122,6 +125,7 @@ graph LR
 - Tokens for automation (service accounts) are shown once and stored only as a hash. Each is limited to deploying or to the API, lasts 90 days unless your admin sets up to 365, and your admin can revoke it.
 - Credentials people store for other services are used only by the tools and packages that person allowed, and are never shown again, to admins or to the person ([Credentials](./credentials.md)).
 - Repeated failed attempts with bad tokens are rate limited.
+- **Cutting a person off.** When your admin disables or removes a person, Motet refuses that person's tokens within 5 seconds, whoever issued them. Your admin can also sign a person out everywhere without disabling them: every token issued to them before that moment stops working and their sign-ins end, in every organization they belong to.
 - **Your own application's users.** If you put a Motet agent in a product of your own, your admin can name that product's sign-in as one Motet accepts. Its users are then people in your organization with one narrow role: they chat and manage their own conversations, files, memory and connected accounts, and reach nothing an admin does. Motet verifies each of their tokens against the keys you named, stores no session for them, and accepts a token for at most the time your admin set: an hour by default, a day at most. Your admin can turn a sign-in off at any time ([Each user's data](./each-users-data.md)).
 
 **Limits.**
@@ -129,6 +133,7 @@ graph LR
 - Two-step sign-in is not offered.
 - Your own people cannot sign in to Motet's apps through your company's identity provider. That is offered only for the users of an application you build.
 - Someone who knows a person's sign-in address can lock that account for up to 15 minutes by failing to sign in as them.
+- Cutting a person off does not stop a request already under way, such as a reply still streaming, or work already running for them. One of a person's devices cannot be signed out on its own: signing out ends them all.
 - The access token is held in the browser's storage, where script running in the page can use it while the page is open.
 
 ## Who can read your data
@@ -138,7 +143,7 @@ graph LR
 - **Motet staff** follow your organization's setting exactly as your admins do. A staff read of your people's content needs a reason or a case, and is recorded in your organization's audit record, where your admins see it. When your setting is off, staff cannot read it through the product either.
 - **Support requests** a person sends go only to your organization's own admins, and share only the part of a conversation the person chose. Motet staff do not receive them.
 
-**Limit.** These rules are enforced by Motet's software and recorded in your audit record. People who operate Motet's servers and hold its keys could read data outside the product, and that would not appear in your audit record. The copy of the platform key kept with the database backups is encrypted to a key one person at Motet holds offline; it is on none of Motet's servers.
+**Limit.** These rules are enforced by Motet's software and recorded in your audit record. People who operate Motet's servers and hold its keys could read data outside the product, and that would not appear in your audit record. On Motet's servers the platform key is held only by the services that serve the API and run the platform's own jobs, on the main server. It is never on the servers that run organizations' virtual machines, nor inside one. The copy of the platform key kept with the database backups is encrypted to a key one person at Motet holds offline; it is on none of Motet's servers.
 
 ## The audit record and the action record
 
@@ -175,6 +180,7 @@ graph LR
 
 - The audit record and the cost record keep a deleted person's, project's or organization's rows until their retention ends.
 - Deleting a person's data does not remove their identifier from cost rows, the people directory or audit rows outside that project.
+- A deleted or replaced file's old copy stays in the file store, encrypted, for up to 7 days before it is removed for good.
 - Deleted data remains in database backups until those backups expire, and a backup restored from before a deletion would bring it back.
 
 ## Not on this page

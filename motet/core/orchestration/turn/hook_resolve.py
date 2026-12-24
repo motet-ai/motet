@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-20
+Last Modified: 2026-12-16
 
 Description:
     Every TurnHooks slot resolves through command_type_registry. None skips
@@ -17,6 +17,10 @@ Description:
     an unknown name fails before any turn runs. Motet default command names
     are always accepted so builtin agents can register before those modules
     are imported. Turn-time warn-and-skip is the backstop for registry drift.
+
+    A hook naming a command that is internal (``motet.core.commands.open_to``)
+    is refused with ``HookRefusedError``, when the agent is loaded and again
+    when the hook resolves; finalize has no fallback from that refusal.
 
     List-hook payloads are the declared TurnContextHookData /
     TurnAfterFinalizeData models. A data-model mismatch at resolve is a
@@ -55,7 +59,8 @@ import structlog
 from pydantic import BaseModel, ValidationError
 
 from motet.core.commands.command_data_registry import command_data_registry
-from motet.core.commands.command_type_registry import command_type_registry
+from motet.core.commands.command_type_registry import CommandRegistration, command_type_registry
+from motet.core.commands.open_to import OpenTo, open_to_refusal
 
 logger = structlog.get_logger(__name__)
 
@@ -82,6 +87,10 @@ _LIST_SLOTS = ("context_inject", "after_finalize")
 
 class HookPayloadError(ValueError):
     """The hook's registered data class rejected the declared payload."""
+
+
+class HookRefusedError(ValueError):
+    """A hook names a command only Motet itself sends."""
 
 
 def collect_turn_hook_names(turn_hooks: Any) -> List[str]:
@@ -118,8 +127,15 @@ def _is_registered(name: str) -> bool:
     return bool(registration and callable(getattr(registration, "implementation", None)))
 
 
+def _require_open(registration: Optional[CommandRegistration]) -> None:
+    """Raise ``HookRefusedError`` for a command an agent's author may not name (``motet.core.commands.open_to``)."""
+    refused = open_to_refusal(registration, needs=OpenTo.AUTHORS) if registration is not None else None
+    if refused:
+        raise HookRefusedError(f"A turn hook cannot run this command: {refused}")
+
+
 def validate_turn_hooks(turn_hooks: Any, *, require_registered: bool = True) -> None:
-    """Fail if any configured hook name is unknown.
+    """Fail if any configured hook name is unknown, or a command no hook may name.
 
     Motet defaults always pass. Other names fail when the command registry
     is populated and the name is missing. ``require_registered=False`` is
@@ -138,6 +154,8 @@ def validate_turn_hooks(turn_hooks: Any, *, require_registered: bool = True) -> 
             + ", ".join(unknown)
             + ". Set the field to a registered command name or None to skip."
         )
+    for name in collect_turn_hook_names(turn_hooks):
+        _require_open(command_type_registry.get(name))
 
 
 def resolve_hook_implementation(
@@ -145,11 +163,12 @@ def resolve_hook_implementation(
     *,
     slot: str,
 ) -> Optional[Any]:
-    """Look up a hook command. None skips. Unknown warns, or finalize falls back."""
+    """Look up a hook command. None skips. Unknown warns, or finalize falls back. One no hook may name raises."""
     if not name or not str(name).strip():
         return None
     hook_name = str(name).strip()
     registration = command_type_registry.get(hook_name)
+    _require_open(registration)
     impl = getattr(registration, "implementation", None) if registration else None
     if callable(impl):
         return impl
@@ -210,6 +229,7 @@ def validate_bundle_agent_hooks(agent_ids: Iterable[str]) -> None:
 __all__ = [
     "DEFAULT_FINALIZE_COMMAND",
     "HookPayloadError",
+    "HookRefusedError",
     "MOTE_DEFAULT_HOOK_COMMANDS",
     "collect_turn_hook_names",
     "instantiate_hook_data",

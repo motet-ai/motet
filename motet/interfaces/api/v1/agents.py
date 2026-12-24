@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-17
 
 Description:
     Agent discovery API for agent configuration registry. Provides a
@@ -314,7 +314,6 @@ async def list_agents(
             principal_id=getattr(principal, "id", "") or "",
             trace_id=None,
             timeout_seconds=30,
-            priority=5,
             max_retries=1,
         )
         result = await asyncio.to_thread(global_invoker.execute_command, command)

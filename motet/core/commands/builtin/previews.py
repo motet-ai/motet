@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-16
+Last Modified: 2026-12-16
 
 Description:
     ``core.preview_wake`` wakes the conversation workspace of one of the
@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 
 from motet import motet
 from motet.core.commands.decorator import MotetContext
+from motet.core.commands.open_to import OpenTo
 from motet.core.workers.concurrency_primitives import worker_sleep
 
 logger = structlog.get_logger(__name__)
@@ -62,6 +63,7 @@ class PreviewWakeData(BaseModel):
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=("Wake the conversation workspace of one of the person's open previews and wait until the preview "
                  "relay reaches it again (the preview's asleep page). Runs as the conversation's owner."),
     timeout_seconds=120,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     CLI for the tenant and project catalog and tenant compute domains.
@@ -25,6 +25,8 @@ Usage:
     motet tenants update acme --name "Acme Corporation"
     motet tenants update acme --status disabled
     motet tenants admin-data-access acme off --reason "Works council agreement"
+    motet tenants rotate-key acme --reason yearly                  # the platform role
+    motet tenants rotate-key acme --emergency --reason "suspected leak"
     motet tenants workspace-storage acme 10
     motet tenants seat-budget acme
     motet tenants seat-budget acme 12
@@ -262,6 +264,41 @@ def set_admin_data_access(tenant_id: str, setting: str, reason: str, api_url: st
         timeout=API_TIMEOUT,
     )
     click.echo(f"Admin data access in '{tenant_id}': {response.json().get('admin_data_access')}")
+
+
+@tenants_group.command("rotate-key")
+@click.argument("tenant_id")
+@click.option("--reason", required=True, help="Why: a yearly rotation, a change of who has production access, the "
+                                              "customer's request, a suspected leak (kept on the organization's Audit record)")
+@click.option("--emergency", is_flag=True, default=False,
+              help="Also move the organization's search and workspace authority to the new key: its seats are "
+                   "released and its search re-keyed before any starts again (an outage of that organization). "
+                   "Run again after a re-key that did not finish, it finishes it and makes no key")
+@click.option("--timeout-seconds", type=click.IntRange(min=30, max=3600), default=1800, show_default=True,
+              help="Seconds to wait for the rotation")
+@api_url_option()
+def rotate_key(tenant_id: str, reason: str, emergency: bool, timeout_seconds: int, api_url: str) -> None:
+    """Rotate the organization's encryption key (the platform role); the replaced key stays readable."""
+    response = api_request(
+        "POST",
+        f"{_base(api_url)}/api/v1/tenants/{tenant_id}/key/rotate",
+        headers=get_api_headers(),
+        json={"emergency": emergency, "reason": reason, "timeout_seconds": timeout_seconds},
+        timeout=timeout_seconds + 30,
+    )
+    report = response.json()
+    if report.get("resumed"):
+        click.echo(f"Finished the re-key of '{tenant_id}' (no new key): key version {report.get('version')}, "
+                   f"search on version {report.get('derivation_version')} ({report.get('seconds')} s)")
+    else:
+        kind = "Emergency rotation" if report.get("emergency") else "Rotated"
+        click.echo(f"{kind} of '{tenant_id}': key version {report.get('previous_version')} -> "
+                   f"{report.get('version')}, search on version {report.get('derivation_version')} "
+                   f"({report.get('seconds')} s)")
+    if report.get("rekey_unfinished"):
+        click.echo(f"Re-key not finished: {report['rekey_unfinished']}. Run the emergency rotation again to "
+                   "finish it.", err=True)
+    emit_json(report)
 
 
 @tenants_group.command("workspace-storage")

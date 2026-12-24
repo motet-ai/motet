@@ -22,8 +22,9 @@ It is the main “try it” / explore UI for the stack and a practical reference
 ## Open it
 
 **URL:** served at **`/chat/`** (Vite base and API static/proxy mount).
-In local Docker compose, open the API origin and navigate to `/chat/`
-(or the Vite dev proxy path). On AWS EC2: `https://<public-ip>/chat/`.
+In local Docker compose, open the API origin (`http://localhost:8000`): a
+browser there is sent to Chat Explorer. A deployed stack is the same at its
+own address.
 
 Configure base URL and auth as needed for your environment. On a local stack,
 sign in with the seeded users from [Quick Start — Log in](./quick-start-guide.md#log-in).
@@ -41,6 +42,10 @@ The agent picker is in the header. It lists agents by display name; an agent's i
 ### Signing in
 
 JWT, API key, service account, or SSO (OAuth) via the auth and OAuth APIs. Chat Explorer and Manage share one sign-in (SSO tokens under `motet_*`; Manage signs you out after 15 minutes without activity in any Motet tab, which signs Chat Explorer out with it), and each tab works in one of your organizations, the one its address names: `/chat/<organization>` (Manage: `/manage/<organization>/...`). When you belong to more than one, switch with the organization and project menu at the left of the header (Manage: **Switch organization** in the account menu). Switching loads the other organization's address and never signs you in again, so different tabs can work in different organizations at once; `/chat` on its own opens the organization you used last, and an address that names an organization you are not in shows a page that says so. The address also names the open conversation, `/chat/<organization>/c/<conversation>`: opening another conversation changes it, Back and Forward move between conversations, and a reload or a bookmark returns to the same one. A link to a conversation that is not in your list (another project's, or another person's) opens your own list with a notice. A new sign-in (the in-app **Sign in with SSO** button, or a same-tab login such as `/api/v1/auth/login?redirect_uri=/chat`, or `/manage` for Administration) replaces the browser's session in both apps. **Logout** signs you out of both apps and clears the cached conversation lists. The header shows the display name plus organization. When you are signed out, Chat Explorer and Administration show a full-page sign-in landing; the app shell is not on screen. When your token expires, the next request refreshes it and carries on; if the refresh fails (the sign-in itself has ended), the app stops its requests and sends you to sign in, then brings you back to the page you were on. Sign-in pages left open too long start over instead of showing an error. On a local stack, sign in with a seeded Keycloak user — `motet-admin` / `RootPassword1!` or `acme-user` / `AcmeUser1!` (see [Quick Start — Log in](./quick-start-guide.md#log-in)).
+
+### Manage
+
+An organization's admin has **Manage** in the account menu, which opens Manage for the organization the tab is in.
 
 ### Motet Settings
 
@@ -72,7 +77,21 @@ Under a reply whose tools gave sources, a Sources row (`TurnSources`) shows the 
 
 ### Stop
 
-While a turn runs, the send button becomes **Stop response**. Stop cancels the turn's task on the server (`POST /api/v1/tasks/{task_id}/cancel`) and closes the stream. The reply keeps the text it had and is marked **Stopped**, and so it stays after a reload or on another device (the conversation keeps your message and the part of the reply that had arrived, with the tool calls that had finished); a model call still running in **Activity** reads *stopped*. The status next to the chat's title clears, and the turn cost appears as [Model picker](#model-picker) describes. The task id arrives on the stream's first frame, so Stop works from the first moment of a turn.
+While a turn runs, **Stop response** is next to the send button. Stop cancels the turn's task on the server (`POST /api/v1/tasks/{task_id}/cancel`) and closes the stream. The reply keeps the text it had and is marked **Stopped**, and so it stays after a reload or on another device (the conversation keeps your message and the part of the reply that had arrived, with the tool calls that had finished); a model call still running in **Activity** reads *stopped*. The status next to the chat's title clears, and the turn cost appears as [Model picker](#model-picker) describes. The task id arrives on the stream's first frame, so Stop works from the first moment of a turn.
+
+### Write while the agent works
+
+You can send a message at any time. While a turn runs, **Send** (Enter) gives the message to the working agent: it reads it before its next step, and the thread shows your message where the agent read it. The reply keeps the model and limits it started with. A message the agent never got to, because the turn was stopped or failed, is marked as not answered.
+
+**Queue** (Cmd+Enter or Ctrl+Enter) keeps the message for a turn of its own after the running one, with the model and files you chose for it. Queued messages are listed above the composer, up to ten, where you can edit, delete or send one now. They run one at a time. When a turn is stopped, fails or reaches a limit, the queue waits and says why until you send a message from it.
+
+To write to a sub-agent while it works, open its card and send the message there. The agent that started it sees your message with the sub-agent's result.
+
+### Ask another chat
+
+Type **@** in the message box and pick one of your other chats (up to 5 in a message). For that message the agent can ask that chat's agent a question, or to do something there, and it answers from the reply. The asked chat shows the request as **Asked by the agent of “…”**, and the work stays in that chat, where you can watch it, add to it or stop it. The list offers titled chats that are remembered, not sub-agent chats.
+
+The agent can also ask a chat you did not mention, one it found by searching. You then see a card first with that chat's title and the exact message, and nothing is sent until you approve it. If the asked agent needs your approval for a tool, the card shows in both chats and links to the asked one. A chat's finished sub-agent can be asked for more without a card.
 
 ### Long conversations
 
@@ -90,7 +109,7 @@ When a tool call needs your own account or token and cannot use it, the thread s
 
 ### Model picker
 
-One searchable select below the composer. Each option is `provider : model`, by the model's display name (its API id shows on hover, matches a search, and joins the name only when two models of a provider share it); Auto leaves routing to the backend. A key icon marks providers with an API key configured (environment or vault). Models that need a key and do not have one stay in the list but cannot be selected. The Thinking select sits to the right: Off, or a reasoning effort from Low to Max. Off keeps the saved effort for next time; a model whose thinking is always on shows Max (required). Provider, model, thinking, and effort persist per conversation in `chat_explorer_overrides_by_conversation` so switching chats restores that chat’s composer. New chats copy the last saved model and thinking. A saved model that is missing or uncredentialed shows Auto without clearing the stored choice. When Motet Settings has reply or chat cost on, priced estimates align to the right of that row: **Reply** (this turn) and **Chat** (the whole conversation), with four decimals under a cent and two from a cent up. The reply total updates on each priced `usage` frame during the turn, then again on `end`. A stopped turn has no `end`, so its total is the conversation cost after the stop minus the conversation cost when the turn was sent; it appears a few seconds after the stop. Before the costs, when Show history sent is on, a line says how much of the conversation the last reply's model was sent, from the `end` frame's `history_sent` (and from the conversation's history after a reload): **History 24k tokens · 98% cached**. The history is the agent's instructions and the conversation's earlier turns; it is one part of what the model is sent, beside the new message and the reply's own tool results. The line names the history size only when it matters: **History 71k of 80k tokens** once the history is within a fifth of the size, and **earliest 40 turns not sent** when the oldest turns were left out, which the agent did not see for that reply. Hover it for the detail: what was sent and its estimated tokens, whether any earlier turns were left out, the size past which the oldest turns are left out and what set it, and the prompt and cached tokens of the reply's model calls.
+One searchable select below the composer. Each option is `provider : model`, by the model's display name (its API id shows on hover, matches a search, and joins the name only when two models of a provider share it); Auto leaves routing to the backend. A key icon marks providers with an API key configured (environment or vault). A model that needs a key and has none is not listed, nor is the mock test model. A [model endpoint](./model-endpoints.md)'s models are listed under the endpoint's name. The Thinking select sits to the right: Off, or a reasoning effort from Low to Max. Off keeps the saved effort for next time; a model whose thinking is always on shows Max (required). Provider, model, thinking, and effort persist per conversation in `chat_explorer_overrides_by_conversation` so switching chats restores that chat’s composer. New chats copy the last saved model and thinking. A saved model that is missing or uncredentialed shows Auto without clearing the stored choice. When Motet Settings has reply or chat cost on, priced estimates align to the right of that row: **Reply** (this turn) and **Chat** (the whole conversation), with four decimals under a cent and two from a cent up. The reply total updates on each priced `usage` frame during the turn, then again on `end`. A stopped turn has no `end`, so its total is the conversation cost after the stop minus the conversation cost when the turn was sent; it appears a few seconds after the stop. Before the costs, when Show history sent is on, a line says how much of the conversation the last reply's model was sent, from the `end` frame's `history_sent` (and from the conversation's history after a reload): **History 24k tokens · 98% cached**. The history is the agent's instructions and the conversation's earlier turns; it is one part of what the model is sent, beside the new message and the reply's own tool results. The line names the history size only when it matters: **History 71k of 80k tokens** once the history is within a fifth of the size, and **earliest 40 turns not sent** when the oldest turns were left out, which the agent did not see for that reply. Hover it for the detail: what was sent and its estimated tokens, whether any earlier turns were left out, the size past which the oldest turns are left out and what set it, and the prompt and cached tokens of the reply's model calls.
 
 ### Attachments
 
@@ -104,7 +123,7 @@ An icon strip on the window's right edge switches the rail between six views: **
 
 The rail's Activity view shows per-agent reasoning chains, tool executions, and workflow steps — each attributed to the agent that produced them. Thinking traces stay in the reply.
 
-The rail's Activity view shows a collapsible panel for each agent (including spawn children) as soon as that agent starts thinking. The panel body shows a Thinking spinner while the trace is in progress, not the thinking text (that stays in the bubble or spawn card). Steps and priced cost fill in as they arrive. A tool that prints output, such as a shell command, gets a small scrolling window under its step line. It streams while the command runs, follows new output unless you scroll up, and after a reload shows the end of the output the turn stored. Display names come from the agent registry via `resolveAgentDisplayName`.
+The rail's Activity view shows a collapsible panel for each agent (including spawn children) as soon as that agent starts thinking. The panel body shows a Thinking spinner while the trace is in progress, not the thinking text (that stays in the bubble or spawn card). Steps and priced cost fill in as they arrive. A tool that prints output, such as a shell command, gets a small scrolling window under its step line. It streams while the command runs, follows new output unless you scroll up, and after a reload shows the end of the output the turn stored. A tool call the agent does not wait for reads **running in background** until its result comes, and a line above the composer counts the ones still running. If the turn ends first, the call's line reads **no result**. Display names come from the agent registry via `resolveAgentDisplayName`.
 
 Optional event stream panel for debugging task and stream events.
 
@@ -121,6 +140,15 @@ The rail's **Files** view, titled with the project, lists every file the agent c
 ### Memory
 
 The rail's **Memory** view lists what the agents remember about you in the current project, newest first, with things marked to use in every chat at the top. Each item shows where it came from (**You told me**, **You confirmed**, **Your organization**, **I inferred this**) and when it was saved. Items the agent inferred are marked **Not confirmed**, with **That's right** to confirm them. **Edit** saves the new text as a new item that replaces the old one, which moves to history. **Forget** asks first and names the older versions it removes with it, then says what was removed. **Show history** lists replaced items, greyed, with when each was replaced. **Check these** lists things the agent picked up that differ from what you told it; it uses none of them until you choose **Keep this** (it replaces the old one) or **Forget**. **From your organization** lists the facts your organization's admins added for the project, which the agent also uses; you cannot change them. Items are written to you ("You live in Lisbon"). **Tell me something to remember** adds one in your own words. The bulb at the right of the chat's header row (**Remember this chat**) works from a new chat's first moment: off, nothing is learned from that chat. The view is titled with the project; the same row of privacy tags as the Files view (without file sharing) says whether your organization's admins can read your memories and what oversight applies. A failed load shows the error with Retry, never an empty list.
+
+### Start a new chat from this one
+
+Say "let's discuss that in a new chat", or "do that in a new chat", and the agent puts a card under its reply with a title and a brief: what the new chat needs to know, since it sees none of this one. Nothing is created until you click.
+
+- **Open new chat** creates the chat with the brief at the top and opens it. Nothing runs until you write there.
+- **Start** (for something to be done) shows the brief in a box you can change, then sends it there as your message.
+
+The new chat has the same project, agent and model, and a link back to where it came from under its name. It can search the original for details, unless the original is not remembered. The card stays as a link to the chat it made. API clients get the card as the `conversation_offer` frame and create the chat with `POST /api/v1/conversations/{conversation_id}/start`.
 
 ### Don't remember this chat
 

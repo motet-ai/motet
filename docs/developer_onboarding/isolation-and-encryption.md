@@ -101,16 +101,15 @@ The modes are settings, and their defaults differ by how the stack was made:
 | `MOTET_VALKEY_GATEWAY_MODE` | `off`, `log`, `enforce` | `log` | `enforce` |
 | `MOTET_FC_EGRESS_POLICY` (host agent) | `off`, `log`, `enforce` | `log` | `enforce` |
 | `MOTET_USER_GRANT_MODE` (user grants: a signed statement of which user a command is for, verified by the seat before it runs the command and by the vault before it resolves on that user's behalf; a tenant's domain may set its own) | `off`, `log`, `enforce` | `off` | `enforce` |
-| `MOTET_FC_GUEST_VAULT_MODE` (host agent) | `lease`, `master_key` | `lease` | `lease` |
 
-So: a deployed stack (EC2 with Firecracker seat hosts) enforces all four. The local Compose
+So: a deployed stack (EC2 with Firecracker seat hosts) enforces all three. The local Compose
 stack runs its tenant workers as plain containers behind the gateway in `log`
 mode, which is scoping, not enforcement; it does enforce user grants (Compose
 sets `MOTET_USER_GRANT_MODE` to `enforce`, and each Docker seat is started
 with its tenant's mode and the public keys). A stack you
-assemble by hand has the code defaults until you set the modes. Check a host's
-vault mode on its `/shelf`; on a `master_key` host every worker seat holds the
-platform master key, so keep that mode for a lab.
+assemble by hand has the code defaults until you set the modes. No setting
+gives a seat the platform's vault master key: every seat reads the vault with a
+lease of its own.
 
 ## Where the record lives
 
@@ -174,7 +173,7 @@ def process_sensitive_data(data: MyData, motet: MotetContext):
 
 | Data Type | Encryption Status | Notes |
 |-----------|------------------|-------|
-| Vault credentials | ✅ Always encrypted (AES-256) | Highest security |
+| Vault credentials | ✅ Always encrypted (AES-256-GCM, bound to the credential's owner) | Highest security |
 | Command data | ✅ Encrypted with envelope | Contains API keys, PII |
 | Command results | ✅ Encrypted with envelope | May contain sensitive data |
 | Memory items | ✅ Encrypted with envelope | User conversations, content |
@@ -198,7 +197,7 @@ tenant_a_key = vault.get_encryption_key("tenant-a")
 - ✅ One tenant's key does not open another tenant's data
 - ✅ Cryptographic isolation (not just access control)
 
-Every tenant's key is itself sealed under the platform's key, and there is no operation to rotate a tenant's key ([Key Rotation](#key-rotation)).
+Every tenant's key is itself sealed under the platform's key. A tenant's key is rotated by a platform admin, and the keys it replaces are kept ([Key Rotation](#key-rotation)).
 
 ### Key Management
 
@@ -219,7 +218,8 @@ Each tenant's key lives in the vault under `encryption:tenant:{tenant_id}`, as a
 base64 `key` field holding 32 bytes for AES-256. The vault's record is Postgres
 (`vault.credentials`, sealed under the master key); Valkey holds a read-through
 copy that a write invalidates. `EncryptionService` caches the key in memory
-after first use, and a mismatch in length is rejected rather than truncated.
+for at most an hour (`MOTET_TENANT_KEY_CACHE_SECONDS`), and a mismatch in
+length is rejected rather than truncated.
 
 A seat never holds a tenant key it was not leased: its `/resolve` lease opens
 its own tenant's key, and every other tenant's key is refused.
@@ -230,16 +230,49 @@ holds the lease.
 
 #### Key Rotation
 
-**There is no rotate operation.** Decryption tries the tenant's current key
-first, then the key stored at `encryption:tenant:{tid}:previous`, so data written
-under the old key stays readable while a new key is in place. Nothing writes
-that `:previous` key or re-wraps existing data for you.
+A platform admin rotates a tenant's key with the API or the CLI:
 
-Plan around it: rotating a tenant key means storing the old key at
-`encryption:tenant:{tid}:previous`, writing the new one, and re-encrypting the
-tenant's data yourself before the old key is retired. If rotation is a
-compliance requirement for your deployment, treat it as work to schedule rather
-than a setting to switch on.
+```bash
+motet tenants rotate-key acme --reason "yearly rotation"
+motet tenants rotate-key acme --reason "suspected leak" --emergency
+```
+
+The route is `POST /api/v1/tenants/{tenant_id}/key/rotate` with a `reason` and
+`emergency`. The organization's Audit record shows who rotated the key, when,
+whether it was an emergency rotation, and the reason; a rotation whose Audit row
+cannot be written does not run. A rotation is run by a platform
+admin: nothing schedules one. A rotation writes a new key as `encryption:tenant:{tid}` and keeps
+the one it replaces as `encryption:tenant:{tid}:v{n}`. Each wrapped record key
+names the fingerprint of the key that wrapped it, and decryption opens it with
+that version, so data written before a rotation stays readable.
+
+- **A routine rotation** takes nothing offline. New record keys are wrapped
+  under the new key from each process's next read of it: at once on the API and
+  the platform workers, within `MOTET_TENANT_KEY_CACHE_SECONDS` (an hour) on a
+  seat. Search keys and workspace certificate authorities stay where they are.
+- **An emergency rotation** also moves search and workspaces to the new key.
+  The tenant's seats are released, every stored search vector and keyword entry
+  is moved to the new key before any seat starts again (no re-embedding), and
+  workspaces start again under a new authority. The tenant is unavailable until
+  that step ends: seconds for a small tenant, minutes for a large one (an
+  estimated 3 to 4 minutes for each 100,000 stored vectors). Workspaces keep
+  their files but not their memory: a long-running process in one is stopped,
+  and only a process started to restart on wake starts again by itself.
+
+An emergency rotation is refused, with nothing changed, while a seat of the
+tenant does not release or while a catch-up of its stored data is running; run
+it again. If its step fails, the report says so (`rekey_unfinished`): a tenant
+that sleeps runs the step again at its next wake, before any seat starts, and
+for any tenant an emergency rotation run again finishes the step without
+making another key. A routine rotation is refused until the step has finished.
+Where tenants do not sleep (`MOTET_TENANT_VALKEY_SLEEP` off, as on a local
+stack), seats start after a failed step with search part moved, so run the
+emergency rotation again at once.
+
+A replaced key is never deleted, and stored record keys are not wrapped again
+under the new key: whoever holds an earlier key and the stored data can open
+what that key wrapped. An emergency rotation protects what is written after
+it, and search; it does not protect what was stored before.
 
 ### Performance Impact
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-21
 
 Description:
     Builds LoopContext + AgenticLoopData from AgentData and runs the loop via
@@ -25,7 +25,6 @@ Dependencies:
     - LoopStateSnapshot: Shared loop-state codec (issue #147)
     - turn.runtime.start: in-process loop owner
     - AgentData: Command input model
-    - EventPriority: Distributed config
 
 Usage:
     from motet.core.reasoning.react.agent import run_agent, AgentData
@@ -42,6 +41,9 @@ Notes:
     - agent_turn must call run_agent / runtime.start, not motet.do(agent_loop).
     - spawn_agents children set use_task_stream and stamp metadata.agent_id
       so tokens and thinking land on the parent task stream with the child id.
+    - A spawn child holds its own conversation (``holds_conversation``,
+      ``turn/subagent_turn.py``): the person's messages there join its loop.
+      A hosted_tools hop holds none.
     - agent_loop is always resumable; MOTET_TURN_SUSPEND_WAITS flips the
       loop's model/tool waits from parked to suspended.
 """
@@ -50,7 +52,7 @@ from typing import Any, Dict
 
 from motet import motet
 from motet.core.commands.decorator import get_motet_context
-from ...workers.observers import EventPriority
+from motet.core.commands.open_to import OpenTo
 from ..loop_context import build_loop_context, resolve_conversation_history
 from .agent_data import AgentData
 from .agentic_loop_data import AgenticLoopData
@@ -183,9 +185,9 @@ def run_agent(motet_ctx: Any, data: AgentData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Run a configured agent end-to-end: build loop context and invoke the agentic tool-calling loop for the current turn.",
     timeout_seconds=300,
-    priority=EventPriority.HIGH,
     streaming_enabled=True,
     # Same journal as agent_turn so spawn children can suspend model/tool waits.
     resumable=True,
@@ -196,4 +198,8 @@ def agent_loop(data: AgentData) -> Dict[str, Any]:
     hosted_tools hop (allowlist + handback, no agent_turn hooks). Turn
     owners call ``run_agent`` in-process.
     """
+    if data.holds_conversation:
+        from motet.core.orchestration.turn.subagent_turn import run_subagent
+
+        return run_subagent(get_motet_context(), data)
     return run_agent(get_motet_context(), data)

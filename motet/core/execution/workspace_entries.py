@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-18
 
 Description:
     The agent's own code never holds a person's credential. When a person
@@ -27,7 +27,7 @@ Description:
       ``start`` sends the seat: each credential's value, level and proxy
       part, a leaf certificate per credentialed host, and the certificate
       of the workspace's authority (``workspace_ca``, derived from the
-      tenant's key). It also words one line per entry for the agent
+      derivation version of the tenant's key). It also words one line per entry for the agent
       ("`gh` and `git` to github.com act as you, read only").
 
     In a schedule's fire an entry is read only when the person approved
@@ -98,7 +98,7 @@ Dependencies:
       a part's form
     - motet_sdk.exec_config: ``EntryCredential``, a skill's credential that names a person's entry
     - motet.core.execution.workspace_ca: the workspace's authority and its leaves
-    - motet.core.security.encryption_service: the tenant's key the authority is derived from
+    - motet.core.security.encryption_service: the derivation version of the tenant's key (``derivation_key``), which the authority is derived from
     - motet.core.conversations.ownership: the conversation is the person's own
     - motet.core.commands.context: the call's person, project and command
     - motet.core.distributed.task_control: whether the call's command belongs to a schedule's fire
@@ -175,7 +175,7 @@ _AUTHORITIES_KEPT = 1024
 Granted = Tuple[Tuple[str, str], ...]
 
 _leaves = LeafCache()
-_authorities: Dict[Tuple[str, str], WorkspaceAuthority] = {}
+_authorities: Dict[Tuple[str, str, int], WorkspaceAuthority] = {}
 _authorities_lock = WorkerLock()
 
 
@@ -385,15 +385,17 @@ def accounts_needed(granted: Granted, output: str, tenant_id: Optional[str] = No
 
 
 def _authority(tenant_id: str, name: str) -> WorkspaceAuthority:
-    """The workspace's authority, derived from the tenant's key: once per process, again near its expiry."""
+    """The workspace's authority, derived from the derivation version of the tenant's key (``derivation_key``):
+    once per process and version, again near its expiry. A routine rotation keeps it; an emergency one moves it."""
     from motet.core.security.encryption_service import get_encryption_service
 
-    key = (tenant_id, name)
+    version, tenant_secret = get_encryption_service().derivation_key(tenant_id)
+    key = (tenant_id, name, version)
     with _authorities_lock:
         known = _authorities.get(key)
     if known is not None and not known.expires_within(_AUTHORITY_RENEW_S):
         return known
-    derived = derive_authority(get_encryption_service().get_tenant_key(tenant_id), tenant_id, name)
+    derived = derive_authority(tenant_secret, tenant_id, name)
     with _authorities_lock:
         _authorities.pop(key, None)
         _authorities[key] = derived

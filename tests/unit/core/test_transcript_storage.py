@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-23
 
 Description:
     Verifies deterministic transcript sequence behavior and finalize storage path.
     Ensures pre-reserved transcript_sequence is honored, system messages are
     never stored, empty tool_summaries are stored, in-thread
-    rows do not ingest another agent's tool invocations, and a journal
+    rows do not ingest another agent's tool invocations, a sub-agent's own
+    conversation keeps each of its calls in one row, and a journal
     re-entry still issues memory.store_row so the recorded do() hydrates.
 
 Dependencies:
@@ -148,6 +149,7 @@ def test_first_turn_never_stores_system_messages(monkeypatch: pytest.MonkeyPatch
         agent_id: str | None = None,
         pending_action: Dict[str, Any] | None = None,
         assistant_metadata: Any = None,
+        joined: Any = (),
     ) -> List[Message]:
         captured_roles[:] = [m.role for m in turn_messages]
         return [Message(role="assistant", content=assistant_response, agent_id=agent_id)]
@@ -824,3 +826,68 @@ def test_a_failed_transcript_write_is_reported_as_an_error_and_on_the_result(mon
     assert result.get("canonical_transcript_stored") is not True
     failed = [entry for entry in logs if entry.get("event") == "store_turn_transcript_failed"]
     assert failed and failed[0]["log_level"] == "error"
+
+
+def test_a_sub_agents_conversation_keeps_each_of_its_tool_calls_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its calls are recorded under its run's id, not core.subagent, and a second reply takes only the new ones."""
+    from motet.core.conversations import lineage
+    from motet.core.conversations.children import store_child_reply
+
+    monkeypatch.setattr(lineage, "is_child_conversation_id", lambda cid, tenant_id=None: cid == "iso-1")
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    motet.tenant_id = "t"
+
+    def _called(call_id: str, output: str) -> None:
+        mem.store_row(
+            item_id=f"tool_invocation:iso-1:{call_id}", type="tool_invocation",
+            metadata={"tool_name": "core.current_time", "tool_call_id": call_id, "task_id": "task-1",
+                      "conversation_id": "iso-1", "agent_id": "core.default.spawn-1", "arguments_json": "{}",
+                      "status": "success", "preview_observation": output,
+                      "started_at": "2026-12-22T10:00:00+00:00"})
+
+    def _rows() -> List[List[str]]:
+        rows = mem.recall_conversation(conversation_id="iso-1", types=["conversation_transcript"], limit=10)
+        return [[item["call_id"] for item in row.metadata["items"] if item.get("call_id")] for row in rows]
+
+    _called("call-1", "noon")
+    # A row with no answer yet leaves the calls to the reply's row.
+    assert store_child_reply(motet, child_cid="iso-1", answer={}, joined=[])
+    assert store_child_reply(motet, child_cid="iso-1", answer={"response": "It is noon."}, joined=[])
+    _called("call-2", "one")
+    assert store_child_reply(motet, child_cid="iso-1", answer={"response": "Now it is one."}, joined=[])
+
+    # Each call with its result, in the reply that made it.
+    assert _rows() == [[], ["call-1", "call-1"], ["call-2", "call-2"]]
+
+
+def test_a_resumed_turns_row_holds_the_calls_of_its_earlier_slices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn that waited for approval stored no row, and its resume is a new task."""
+    mem = FakeMemory()
+    motet = _fake_motet(mem)
+    motet.redis = FakeRedis()
+    motet.tenant_id = "t"
+
+    def _called(call_id: str, task_id: str) -> None:
+        mem.store_row(
+            item_id=f"tool_invocation:conv-1:{call_id}", type="tool_invocation",
+            metadata={"tool_name": "core.current_time", "tool_call_id": call_id, "task_id": task_id,
+                      "conversation_id": "conv-1", "agent_id": "core.default", "arguments_json": "{}",
+                      "status": "success", "preview_observation": "noon",
+                      "started_at": "2026-12-22T10:00:00+00:00"})
+
+    def _store(task_id: str, earlier: List[str]) -> List[str]:
+        motet.task_id, motet.metadata = task_id, {"earlier_task_ids": earlier}
+        assert transcript_storage.store_turn_transcript(
+            motet, [Message(role="user", content="go")], "done", agent_id="core.default",
+        )["canonical_transcript_stored"]
+        row = mem.recall_conversation(conversation_id="conv-1", types=["conversation_transcript"], limit=10)[-1]
+        return sorted({item["call_id"] for item in row.metadata["items"] if item.get("call_id")})
+
+    _called("call-old", "task-0")
+    assert _store("task-0", []) == ["call-old"]
+    # The turn called one tool, waited for approval, ran the approved call, and only now stores its row.
+    _called("call-before", "task-1")
+    _called("call-approved", "task-2")
+    assert _store("task-2", ["task-0", "task-1"]) == ["call-approved", "call-before"]

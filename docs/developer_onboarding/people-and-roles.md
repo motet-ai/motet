@@ -45,7 +45,9 @@ Neither needs to be an admin. An approver who is not one sees only Approvals in 
 
 ## Remove someone
 
-**Remove** on their row, or `motet people remove ada@example.com`. They can no longer sign in to your organization, and their credentials stop being used at once. Work of theirs that is already running finishes.
+**Remove** on their row, or `motet people remove ada@example.com`. They can no longer sign in to your organization, their credentials stop being used at once, and within 5 seconds a browser or CLI they are still signed in with is refused. Work of theirs that is already running finishes.
+
+To sign someone out everywhere without removing them (a lost laptop, a token that leaked), use `motet grants sign-out <principal_id>`: everything they are signed in with stops working and they sign in again.
 
 A removal can be undone: `motet people restore ada@example.com`. Deleting what they stored is a separate, deliberate step ([Your people's data](./your-peoples-data.md#deleting-all-of-a-persons-data)).
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     The memories API: facts and the memory policy. Long-term memory is
@@ -779,7 +779,8 @@ async def put_memory_policy(
     if body.extraction_model is not None:
         from ....core.models.registry import get_model_spec
 
-        if get_model_spec(body.extraction_model.provider, body.extraction_model.model_name) is None:
+        if get_model_spec(body.extraction_model.provider, body.extraction_model.model_name,
+                          tenant_id=tenant_id) is None:
             raise HTTPException(status_code=422, detail=f"Unknown model {body.extraction_model.model_name!r}")
     try:
         stored = await asyncio.to_thread(write_memory_policy, tenant_id, body, actor=str(principal.id))

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-23
 
 Description:
     Command-transport broker. Every ``motet.do`` / ``join`` / ``apply``
@@ -59,7 +59,9 @@ Notes:
       platform stream and one pool per other Valkey for a tenant's
       ``{tenant}:worker.{id}``; one listen reads one Valkey, and a listen
       whose queue moves to another (a claimed blank) reads there next.
-      Each Valkey gets its own connection settings (``broker_connect_args(url)``)
+      Each Valkey gets its own connection settings (``broker_connect_args(url)``),
+      and a tenant's pool goes once nothing has used it for ten minutes
+      (``idle_addresses``)
     - Do not convert the SDK to ``await motet.do`` here
     - The listen broker is ``StampedStreamBroker``: the Valkey gateway's
       ``motet_stamp`` entry field becomes a message label and
@@ -113,6 +115,7 @@ from motet.core.constants import (
     REDIS_SOCKET_CONNECT_TIMEOUT,
     REDIS_SOCKET_TIMEOUT,
 )
+from motet.core.distributed.idle_addresses import IdleAddresses, close_pools
 from motet.core.utils.env import env_float
 from motet.core.workers.concurrency_primitives import (
     WorkerEvent,
@@ -313,9 +316,9 @@ class StampedStreamBroker(RedisStreamBroker):
     lanes: Any = None
     member: Any = None
 
-    # Other planes' pools (one per Valkey) and the Valkey each stream was found on; set at first use.
+    # Other planes' pools (one per Valkey) and when each was used; set at first use.
     _other_pools: Optional[Dict[str, Any]] = None
-    _stream_urls: Optional[Dict[str, str]] = None
+    _addresses: Optional[IdleAddresses] = None
     _routes: Optional[bool] = None
     # Entries delivered here and not yet acknowledged, by stream (a worker without lanes); set at first use.
     _held: Optional[Dict[str, set[str]]] = None
@@ -329,21 +332,16 @@ class StampedStreamBroker(RedisStreamBroker):
 
     def _pool_for(self, stream: Any) -> Any:
         """The pool of the Valkey ``stream`` lives on: this broker's own for the platform's streams (and on a
-        one-instance stack), a tenant Valkey's for a tenant's ``{T}:worker.{S}``, one pool per instance."""
+        one-instance stack), a tenant Valkey's for a tenant's ``{T}:worker.{S}``, one pool per instance. A tenant's is
+        looked up each time (the map caches it 5 s): its Valkey may move while a worker of it runs."""
         if self._routes is None:
             from motet.core.distributed.plane_router import routing_enabled
 
-            self._routes, self._other_pools, self._stream_urls = routing_enabled(), {}, {}
+            self._routes, self._other_pools = routing_enabled(), {}
+            self._addresses = IdleAddresses(self._drop_pool)
         if not self._routes:
             return self.connection_pool
-        name = redis_text(stream)
-        urls = cast(Dict[str, str], self._stream_urls)
-        url = urls.get(name)
-        if url is None:
-            if len(urls) > 4096:
-                urls.clear()
-            url = urls[name] = self._url_of_stream(name)
-        return self._pool_of_url(url)
+        return self._pool_of_url(self._url_of_stream(redis_text(stream)))
 
     @staticmethod
     def _url_of_stream(stream: str) -> str:
@@ -357,12 +355,17 @@ class StampedStreamBroker(RedisStreamBroker):
 
         if url == platform_valkey_url():
             return self.connection_pool
+        cast(IdleAddresses, self._addresses).use(url, is_async=True)
         others = cast(Dict[str, Any], self._other_pools)
         if url not in others:
             clean, kwargs = broker_connect_args(url)
             others[url] = BlockingConnectionPool.from_url(
                 url=clean, max_connections=self.connection_pool.max_connections, **kwargs)
         return others[url]
+
+    def _drop_pool(self, url: str, loop: Any) -> None:
+        """Let go of the pool of a Valkey nothing here has used lately."""
+        close_pools((), [(self._other_pools or {}).pop(url, None)], loop)
 
     def _listen_pool(self) -> Any:
         """The pool this broker reads from: its queue's instance, which every other stream it reads shares."""

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-21
 
 Description:
     The platform side of the command audit record, the cost record, seat
@@ -955,9 +955,9 @@ def _ingest_once(*, redis: Any, connect: Optional[Callable[..., Any]], tenants: 
                     try:
                         after_tenant(redis, conn, tid)
                     except Exception as exc:
-                        from motet.core.distributed.tenant_valkey_sleep import skipped_asleep
+                        from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
 
-                        if skipped_asleep(exc, what="ingest_housekeeping", tenant_id=tid):
+                        if skipped_tenant(exc, what="ingest_housekeeping", tenant_id=tid):
                             continue  # its housekeeping runs on the pass after its wake
                         logger.error("ingest_after_tenant_failed", tenant_id=tid, error=str(exc), exc_info=True)
                         report["failed"][f"after:{tid}"] = str(exc)[:200]

@@ -5,19 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-18
+Last Modified: 2026-12-17
 
 Description:
     ``POST /api/v1/commands/{type}/execute`` runs a command as its caller,
-    so a member reaches only the member commands: a platform command
-    (``core.worker_lifecycle``, the seat commands, tenants, schedules,
-    deployment) and the runtime's own steps are 403 for anyone but a
-    platform admin, and a core command no group names is refused too. Every
-    registered core command is in exactly one group, and discovery reports
-    each one's ``api_access``.
+    so a member reaches only the commands open to members; any other is 403
+    for anyone but a platform admin. Discovery reports each command's
+    ``open_to``. The marks are held in tests/unit/core/commands/test_open_to.py.
 
 Dependencies:
-    - motet.core.commands.api_exposure: the groups
+    - motet.core.commands.open_to: the marks
     - motet.interfaces.api.v1.commands: the router, on a bare FastAPI app
     - global_invoker.execute_command, patched to record what was dispatched
 
@@ -36,7 +33,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from motet.core.commands import api_exposure as exposure
 from motet.core.types import Principal
 from motet.interfaces.api.shared.auth import get_current_principal
 
@@ -45,48 +41,15 @@ MEMBER = Principal(id="acme-user", roles=["user"], tenant_id="acme")
 TENANT_ADMIN = Principal(id="acme-admin", roles=["tenant-admin"], tenant_id="acme")
 
 
-def _defined_in_motet(registration: Any) -> bool:
-    """A command Motet ships (not one a test registered under ``core.``)."""
-    impl = registration.implementation
-    func = getattr(impl, "_original_function", None) or impl
-    return str(getattr(func, "__module__", "")).startswith("motet.")
-
-
-def _registered_core_commands() -> List[str]:
-    from motet.core.commands.command_type_registry import command_type_registry
+def _register_core_commands() -> None:
     from motet.core.commands.distributed import DistributedCommand
 
     DistributedCommand._ensure_commands_registered()
-    return sorted(n for n, reg in command_type_registry.get_all_registrations().items()
-                  if str(n).startswith("core.") and _defined_in_motet(reg))
-
-
-def test_every_core_command_is_in_exactly_one_group() -> None:
-    groups = (exposure.MEMBER_COMMANDS, exposure.PLATFORM_ONLY_COMMANDS, exposure.RUNTIME_COMMANDS)
-    unclassified = [n for n in _registered_core_commands() if sum(n in g for g in groups) != 1]
-    assert unclassified == [], f"classify these in motet/core/commands/api_exposure.py: {unclassified}"
-    registered = set(_registered_core_commands())
-    stale = sorted(n for g in groups for n in g if n not in registered)
-    assert stale == [], f"no longer registered: {stale}"
-
-
-@pytest.mark.parametrize("command_type, platform_admin, refused", [
-    ("core.model_stream", False, False),
-    ("core.worker_lifecycle", False, True),
-    ("core.ensure_tenant_seat", False, True),
-    ("core.claim_tenant_worker", False, True),
-    ("core.resume_agent_turn", False, True),
-    ("core.something_new", False, True),          # not classified: closed
-    ("core.worker_lifecycle", True, False),       # a platform admin runs anything
-    ("shop.table_tool", False, False),            # a bundle's command: its targeting decides
-])
-def test_who_may_run_what(command_type: str, platform_admin: bool, refused: bool) -> None:
-    assert bool(exposure.execute_refusal(command_type, platform_admin=platform_admin)) is refused
 
 
 @pytest.fixture()
 def dispatched(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
-    _registered_core_commands()  # the API process registers them at start
+    _register_core_commands()  # the API process registers them at start
     sent: List[Any] = []
 
     def _execute(command: Any, *_a: Any, **_k: Any) -> Dict[str, Any]:
@@ -127,11 +90,11 @@ def test_a_member_runs_a_member_command_and_a_platform_admin_a_platform_one(disp
     assert [c.get_command_type() for c in dispatched] == ["core.model_list", "core.tenant_domain_list"]
 
 
-def test_discovery_reports_api_access() -> None:
+def test_discovery_reports_where_a_command_may_be_named() -> None:
     from motet.core.commands.command_type_registry import command_type_registry
     from motet.interfaces.api.v1.commands import _registration_to_dict
 
-    _registered_core_commands()
-    assert _registration_to_dict(command_type_registry.get("core.model_stream"))["api_access"] == "member"
-    assert _registration_to_dict(command_type_registry.get("core.release_tenant_seats"))["api_access"] == "platform"
-    assert _registration_to_dict(command_type_registry.get("core.finalize_turn"))["api_access"] == "runtime"
+    _register_core_commands()
+    for command_type, open_to in (("core.model_stream", "members"), ("core.finalize_turn", "authors"),
+                                  ("core.release_tenant_seats", "internal")):
+        assert _registration_to_dict(command_type_registry.get(command_type))["open_to"] == open_to

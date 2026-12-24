@@ -48,8 +48,9 @@ A user grant is the platform's signed statement of which user a command is for; 
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/v1/grants/principals/{principal_id}/disable` | Stop issuing and renewing grants for the principal and stop resolving credentials on its behalf. Grants it holds stop at their next refresh or resolve, within 15 minutes. Any id is disabled, so someone already removed can still be cut off; the answer's `seen` is `false` when no one with that id has signed in to the organization (usually a mistyped id), and `changed` is `false` when the principal was already disabled. |
-| POST | `/api/v1/grants/principals/{principal_id}/enable` | Let the principal get grants again. `changed` is `false` when it was not disabled. |
+| POST | `/api/v1/grants/principals/{principal_id}/disable` | Stop issuing and renewing grants for the principal and stop resolving credentials on its behalf. Grants it holds stop at their next refresh or resolve, within 15 minutes. The API also refuses the principal on every route within 5 seconds (`403`), whatever token it holds and however it signs in. The caller's own id is refused (`400`). Any id is disabled, so someone already removed can still be cut off; the answer's `seen` is `false` when no one with that id has signed in to the organization (usually a mistyped id), and `changed` is `false` when the principal was already disabled. |
+| POST | `/api/v1/grants/principals/{principal_id}/enable` | Let the principal get grants and use the API again. `changed` is `false` when it was not disabled. A token issued to the principal before this moment answers `401` `token revoked`. |
+| POST | `/api/v1/grants/principals/{principal_id}/sign-out` | Sign a person out everywhere without disabling them: every token issued to them before now answers `401` `token revoked` within 5 seconds, and when the organization's directory has the person (`seen`), the sign-in sessions the stack holds for them are ended (`sessions_ended`), which signs them out of every organization they belong to. A person an identity provider of the organization signs in has none here: their application fetches a new token. All three routes answer `503` when the change could not be recorded; send it again. |
 | GET | `/api/v1/grants/principals/disabled` | The tenant's disabled principals. |
 | POST | `/api/v1/grants/revoke` | Body `{"jti": "…"}`: refuse one grant, by the id the command audit record carries (`grant_jti`), until it would have expired. The id is not checked: grants are not listed when they are issued, so a jti no grant has is denied like any other. |
 | POST | `/api/v1/grants/exchange` | Seats only, authenticated by the seat's vault lease: refresh or re-bind a grant the seat holds. Not a client call. |
@@ -118,6 +119,18 @@ motet providers list
 motet providers policy set --tenant-id acme --fallback openai=off --allowance 25 --period once
 motet providers policy show --tenant-id acme
 ```
+
+## Model endpoints API
+
+An organization's own model servers and gateways, for its admin or a platform admin (`tenant_id` names another organization). What an endpoint is: [Model endpoints](./model-endpoints.md).
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/v1/model-endpoints` | The organization's endpoints (`name`, `base_url`, `protocol`, `models`, `sign_in` summarised as `api_key_last_four`, `username` and `header_names`, and `not_used_reason`), the platform's as far as it may use them, and `own_endpoints_allowed`. Never a sign-in |
+| PUT | `/api/v1/model-endpoints/{name}` | Add or replace one. Body: `base_url` (https, public), `protocol` (`chat_completions` or `responses`), `models`, and `sign_in` (`api_key`, or `username` and `password`, and `headers`; `{}` for none). Without `sign_in` the stored one is kept, for the same address only. The answer is every endpoint after |
+| DELETE | `/api/v1/model-endpoints/{name}` | Remove one and its sign-in |
+
+A provider policy's `own_endpoints` (`true`, `false` or left out to inherit) says whether an organization may use endpoints of its own. Each change is an audit row. The CLI is `motet model-endpoints list|set|remove`.
 
 ## Vault API
 

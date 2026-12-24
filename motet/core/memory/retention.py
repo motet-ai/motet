@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-21
 
 Description:
     The platform worker's pass (``imf.memory.retention``, every six hours)
@@ -411,7 +411,7 @@ def prune_memory_records(redis: Any, tenants: Sequence[str], *, manager: Optiona
     With ``connect`` (the record's connection), the exchanges of shelved
     conversations past the search retention go from ``records.kv`` too.
     """
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
     from motet.core.tenancy.tenant_status import tenant_disabled
 
     moment = time.time() if now is None else float(now)
@@ -423,7 +423,7 @@ def prune_memory_records(redis: Any, tenants: Sequence[str], *, manager: Optiona
         try:
             projects = project_ids(tenant_id)
         except Exception as exc:
-            if skipped_asleep(exc, what="memory_retention", tenant_id=tenant_id):
+            if skipped_tenant(exc, what="memory_retention", tenant_id=tenant_id):
                 continue
             logger.error("memory_retention_projects_failed", tenant_id=tenant_id, error=str(exc),
                          error_type=type(exc).__name__)
@@ -457,7 +457,7 @@ def prune_memory_records(redis: Any, tenants: Sequence[str], *, manager: Optiona
                 report["reindexed"] += reindex_pending(redis, tenant_id, project_id, run=reindex,
                                                        store=store)["reindexed"]
             except Exception as exc:
-                if skipped_asleep(exc, what="memory_retention", tenant_id=tenant_id):
+                if skipped_tenant(exc, what="memory_retention", tenant_id=tenant_id):
                     break
                 logger.error("memory_retention_project_failed", tenant_id=tenant_id, project_id=project_id,
                              error=str(exc), error_type=type(exc).__name__, exc_info=True)

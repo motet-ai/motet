@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-16
+Last Modified: 2026-12-17
 
 Description:
     During a release the leaving worker seat (``terminating``) is often its
@@ -71,7 +71,7 @@ def router(monkeypatch: pytest.MonkeyPatch, rows: Dict[str, WorkerInfo]) -> wr.W
     monkeypatch.setattr(router, "_apply_filters", _acme_ready)
     context = SimpleNamespace(
         target_worker_id=None, require_specific_worker=False, tenant_id="acme", component="core",
-        session_id=None, avoid_worker_ids=None, preferred_worker_ids=None, command_type="core.memory_vector_index",
+        session_id=None, avoid_worker_ids=None, command_type="core.memory_vector_index",
     )
     monkeypatch.setattr(wr.RoutingContext, "from_command", staticmethod(lambda command: context))
     return router

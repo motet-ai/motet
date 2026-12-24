@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-17
 
 Description:
     Opt-in conversation analysis command for tone / profile / complexity on
@@ -58,7 +58,6 @@ from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 from motet import motet
 from motet.core.commands.decorator import get_motet_context
-from motet.core.workers.observers import EventPriority
 from motet.core.conversations.pending_action import pending_action_block_reason
 from motet.core.conversations.trivial_message import (
     is_trivial_message,
@@ -73,6 +72,7 @@ from motet.core.commands.builtin.conversation_analysis.tone_analysis import tone
 from motet.core.commands.builtin.conversation_analysis.complexity_analysis import complexity_analysis, ComplexityAnalysisData
 from motet.core.commands.builtin.conversation_analysis.context_analysis import context_analysis, ContextAnalysisData
 from motet.core.commands.builtin.conversation_analysis.user_profile_analysis import user_profile_analysis, UserProfileAnalysisData
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
@@ -369,8 +369,9 @@ def _lightweight_intent_detection(messages: List[Any]) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Run multi-dimensional conversation analysis in parallel. Default dimensions are intent and context; tone, complexity, and user-profile are opt-in.",
-    timeout_seconds=60, priority=EventPriority.HIGH)
+    timeout_seconds=60)
 def conversation_analysis(
     data: ConversationAnalysisData) -> Dict[str, Any]:
     """

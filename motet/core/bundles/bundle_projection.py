@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-21
 
 Description:
     The write-through projection of an owner's bundle record into the
@@ -166,14 +166,14 @@ def project_owner(redis_client: Any, owner: str, revision: int, state: OwnerStat
     ``ASLEEP``: skipped, not failed (logged at info); the catalog pass
     projects it after its wake.
     """
-    from motet.core.distributed.tenant_valkey_sleep import skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
 
     try:
         ops = projection_ops(state, _existing_keys(redis_client, owner))
         return project(redis_client, revision_key(owner), revision, ops,
                        platform_revision_key=platform_revision_key(owner))
     except Exception as exc:
-        if skipped_asleep(exc, what="bundle_projection", tenant_id=owner):
+        if skipped_tenant(exc, what="bundle_projection", tenant_id=owner):
             return False
         logger.error("bundle_projection_failed", owner=owner, revision=revision, error=str(exc),
                      error_type=type(exc).__name__, exc_info=True)

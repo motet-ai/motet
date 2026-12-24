@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-23
 
 Description:
     Calls that wait for approval under the organization's tool policy, and
@@ -72,6 +72,7 @@ from ....core.oversight.approvals import (
     NOTE_MAX_CHARS, VIEW_ACTION, Approval, ApprovalError, ApprovalErrorCode, Decision, Status, approver_grant_for,
     can_decide, decide, get_approval_record, mark_seen, open_calls,
 )
+from ....core.oversight.call_summary import summary_of
 from ....core.types import Principal
 from ..shared.auth import get_current_principal, require_tenant_admin
 from ..shared.records_changed import publishes
@@ -138,6 +139,29 @@ class ApprovalCommand(BaseModel):
                                           description="What \"always allow\" saves as the person's rules for the device")
 
 
+class ApprovalAsk(BaseModel):
+    """The conversation a waiting ask names."""
+
+    title: str = Field("", description="Its title, as Motet's record holds it",
+                       json_schema_extra={"example": "Quarterly numbers"})
+
+
+class ApprovalSummaryLine(BaseModel):
+    """One labelled line of a call's description."""
+
+    label: str = Field(..., description="What the line says", json_schema_extra={"example": "Runs"})
+    text: str = Field(..., description="Its value", json_schema_extra={"example": "Weekdays at 9:00 AM (UTC time)"})
+    time: str = Field("", description="When the value is an instant, that instant as ISO 8601, to show in the "
+                                      "reader's own time")
+
+
+class ApprovalSummary(BaseModel):
+    """A waiting call in words, built from its arguments."""
+
+    title: str = Field(..., description="What the call does", json_schema_extra={"example": "Schedule a task"})
+    lines: List[ApprovalSummaryLine] = Field(default_factory=list, description="What it runs, when and how often")
+
+
 class ApprovalCall(BaseModel):
     """One call of the waiting step."""
 
@@ -147,6 +171,10 @@ class ApprovalCall(BaseModel):
     gated: bool = Field(..., description="Whether it waits for approval (the others run when the turn resumes)")
     shell: Optional[ApprovalCommand] = Field(None, description="For a command on the person's device: its device, "
                                                                "why it asks, and what always allowing it saves")
+    ask: Optional[ApprovalAsk] = Field(None, description="For core.ask_agent asking another of the person's "
+                                                        "conversations: which one")
+    summary: Optional[ApprovalSummary] = Field(None, description="The call in words, for a tool that describes "
+                                                                 "its calls; its arguments stay in parameters")
 
 
 class ApprovalDetail(BaseModel):
@@ -309,7 +337,9 @@ def _read(principal: Principal, approval: Approval, admin: bool) -> ApprovalDeta
         mark_seen(approval.tenant_id, [approval.approval_id])
     calls = [ApprovalCall(tool_call_id=str(c.get("tool_call_id") or ""), tool_name=str(c.get("tool_name") or ""),
                           parameters=dict(c.get("parameters") or {}), gated=bool(c.get("gated")),
-                          shell=ApprovalCommand(**c["shell"]) if isinstance(c.get("shell"), dict) else None)
+                          shell=ApprovalCommand(**c["shell"]) if isinstance(c.get("shell"), dict) else None,
+                          ask=ApprovalAsk(**c["ask"]) if isinstance(c.get("ask"), dict) else None,
+                          summary=ApprovalSummary(**said) if (said := summary_of(c)) else None)
              for c in open_calls(approval)]
     return ApprovalDetail(approval=view, calls=calls)
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-19
 
 Description:
     Serialization / Redis transport mixin for DistributedCommand (issue #158).
@@ -153,13 +153,10 @@ class DistributedCommandSerializationMixin:
             "metadata": getattr(self.distributed_context, "metadata", {}) or {},
             "trace_id": getattr(self.distributed_context, "trace_id", None),
             "timeout_seconds": getattr(self.distributed_context, "timeout_seconds", None),
-            "priority": getattr(self.distributed_context, "priority", None),
             "max_retries": getattr(self.distributed_context, "max_retries", None),
             "tenant_isolation_required": getattr(self.distributed_context, "tenant_isolation_required", None),
             "worker_security_level": getattr(self.distributed_context, "worker_security_level", None),
             "target_worker_id": getattr(self.distributed_context, "target_worker_id", None),
-            "preferred_worker_ids": getattr(self.distributed_context, "preferred_worker_ids", []) or [],
-            "worker_affinity": getattr(self.distributed_context, "worker_affinity", None),
             "avoid_worker_ids": getattr(self.distributed_context, "avoid_worker_ids", []) or [],
             "schedule_name": getattr(self.distributed_context, "schedule_name", None),
             "resumable": bool(getattr(self.distributed_context, "resumable", False)),
@@ -465,11 +462,8 @@ class DistributedCommandSerializationMixin:
                 "metadata": getattr(self.distributed_context, "metadata", {}) or {},
                 "trace_id": getattr(self.distributed_context, "trace_id", None),
                 "timeout_seconds": getattr(self.distributed_context, "timeout_seconds", None),
-                "priority": getattr(self.distributed_context, "priority", None),
                 "max_retries": getattr(self.distributed_context, "max_retries", None),
                 "target_worker_id": getattr(self.distributed_context, "target_worker_id", None),
-                "preferred_worker_ids": getattr(self.distributed_context, "preferred_worker_ids", []) or [],
-                "worker_affinity": getattr(self.distributed_context, "worker_affinity", None),
                 "avoid_worker_ids": getattr(self.distributed_context, "avoid_worker_ids", []) or [],
                 "schedule_name": getattr(self.distributed_context, "schedule_name", None),
                 "resumable": bool(getattr(self.distributed_context, "resumable", False)),
@@ -485,8 +479,6 @@ class DistributedCommandSerializationMixin:
         base_dict.update({
             "distributed_context": {
                 "timeout_seconds": self.distributed_context.timeout_seconds,
-                "preferred_worker_ids": self.distributed_context.preferred_worker_ids,
-                "priority": self.distributed_context.priority,
                 "target_worker_id": self.distributed_context.target_worker_id,
                 "max_retries": self.distributed_context.max_retries,
                 "trace_id": self.distributed_context.trace_id,
@@ -614,19 +606,19 @@ class DistributedCommandSerializationMixin:
             "cancel_scopes": data.get("cancel_scopes") or [],
             "own_cancel_scope": data.get("own_cancel_scope"),
             "timeout_seconds": data.get("timeout_seconds", 60),
-            "priority": data.get("priority", 5),  # EventPriority.NORMAL
             "max_retries": data.get("max_retries", 3),
             "tenant_isolation_required": data.get("tenant_isolation_required", True),
             "worker_security_level": data.get("worker_security_level", "standard"),
             # Worker targeting fields (ADR-0025)
             "target_worker_id": data.get("target_worker_id"),
-            "preferred_worker_ids": data.get("preferred_worker_ids", []) or [],
-            "worker_affinity": data.get("worker_affinity"),
             "avoid_worker_ids": data.get("avoid_worker_ids", []) or [],
             "schedule_name": data.get("schedule_name"),
             "resumable": bool(data.get("resumable", False)),
             "resume_epoch": int(data.get("resume_epoch", 0) or 0),
             "continuation_parent_id": data.get("continuation_parent_id"),
+            # When the command was made: kept by every slice of a resumable command, so
+            # the audit record folds them into the command's one row.
+            "created_at": data.get("created_at"),
         }
 
 

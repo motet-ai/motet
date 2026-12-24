@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     Unit coverage for ``core.spawn_agents``, the parallel sub-agent fan-out.
@@ -128,12 +128,19 @@ def _agent_payloads(motet: _FakeMotet) -> List[Any]:
 # rejected there with Pydantic's wording and these branches never run. They are
 # tested because direct invocation is a real entry point, not because these are
 # the messages a model sees.
-def test_rejects_a_single_task():
-    """One task is not a fan-out; the loop should just call the tool it needs."""
+def test_a_single_task_runs_one_sub_agent():
+    """Asking for one sub-agent is a request like any other: it runs, and its result comes back."""
     result = _run(_FakeMotet(), ["only one thing"])
 
+    assert result["status"] == "success", result
+    assert [row["response"] for row in result["result"]["results"]] == ["answer 0"]
+
+
+def test_rejects_no_task_at_all():
+    result = _run(_FakeMotet(), ["  "])
+
     assert result["status"] == "error"
-    assert "at least 2" in result["error"]
+    assert "at least 1" in result["error"]
 
 
 def test_rejects_more_tasks_than_the_width_cap_and_says_the_limit():
@@ -419,6 +426,35 @@ def test_persists_successful_children_on_isolated_conversations():
     assert registered[0]["turn_agent_id"] == "core.subagent"
     assert registered[0]["surface_id"] == "demo_chat"
     assert registered[1]["title"] == "read the postmortems"
+
+
+def test_a_child_that_stored_its_reply_only_gets_its_card_and_the_parent_reads_what_the_person_told_it():
+    motet = _FakeMotet(results=[
+        {"final_response": "EU prices", "reply_stored": True, "person_messages": ["only the EU"]},
+        {"final_response": "outage notes"},
+    ])
+    motet.conversation_id, motet.memory = "conv-1", object()
+    stored: List[str] = []
+
+    def _store(_motet: Any, _messages: Any, text: str, **_: Any) -> Dict[str, Any]:
+        stored.append(text)
+        return {"canonical_transcript_stored": True}
+
+    with (
+        patch("motet.core.conversations.transcript_storage.store_turn_transcript", side_effect=_store),
+        patch("motet.core.conversations.registry.register_or_touch_conversation_sync"),
+        patch("motet.core.conversations.ownership.authorize_conversation_access_sync", return_value=None),
+        patch("motet.core.conversations.lineage.record_conversation_lineage_sync", return_value="conv-1"),
+    ):
+        result = _run(motet, ["research pricing", "read the postmortems"])
+    assert [text for text in stored if text] == ["outage notes"]
+    assert [card["preview"] for card in result["meta"]["spawn_children"]] == ["EU prices", "outage notes"]
+    assert [data.holds_conversation for data in _agent_payloads(motet)] == [True, True]
+    first, second = result["result"]["results"]
+    assert first["person_messages"] == ["only the EU"] and "person_messages" not in second
+    lines = result["text"].splitlines()
+    assert lines[1] == f"conversation_id: {first['child_conversation_id']}"  # what core.ask_agent takes
+    assert lines[2].startswith("The person wrote to this sub-agent") and lines[3:5] == ["- only the EU", "EU prices"]
 
 
 def test_does_not_persist_incomplete_child_rows():
@@ -1266,3 +1302,34 @@ def test_a_sub_agent_waiting_for_approval_makes_the_fan_in_wait():
     assert stored["results"][0]["final_response"] == "Prices are 12 EUR"  # the finished sibling is kept
     assert [t["instruction"] for t in stored["tasks"]] == ["research pricing", "open an issue"]
     assert spawn_waiting({"result": {"status": "success", "result": {"results": []}}}) is None
+
+
+def test_a_task_title_names_the_childs_chat_and_its_card():
+    """Siblings with alike instructions are told apart by the title; the brief stays the instruction."""
+    motet = _FakeMotet(results=[{"final_response": "a"}, {"final_response": "b"}])
+    motet.conversation_id = "conv-1"
+    motet.memory = object()
+    stored: List[Dict[str, Any]] = []
+    titles: List[str] = []
+
+    def _store(_motet: Any, messages: Any, text: str, **kwargs: Any) -> Dict[str, Any]:
+        stored.append({"text": text, "user": getattr(messages[0], "content", None) if messages else None})
+        return {"canonical_transcript_stored": True}
+
+    with (
+        patch("motet.core.conversations.transcript_storage.store_turn_transcript", side_effect=_store),
+        patch("motet.core.conversations.registry.register_or_touch_conversation_sync",
+              side_effect=lambda *_a, **kwargs: titles.append(kwargs.get("title"))),
+        patch("motet.core.conversations.ownership.authorize_conversation_access_sync", return_value=None),
+        patch("motet.core.conversations.lineage.record_conversation_lineage_sync", return_value="conv-1"),
+    ):
+        result = _run(motet, [
+            {"instruction": "Browse the site and report the price of plan A", "title": "  Plan A\n price  "},
+            {"instruction": "Browse the site and report the price of plan B", "title": "x" * 90},
+        ])
+
+    assert result["status"] == "success"
+    assert titles == ["Plan A price", "x" * 60]
+    assert [card["title"] for card in result["meta"]["spawn_children"]] == titles
+    assert [row["user"] for row in stored if not row["text"]] == [
+        "Browse the site and report the price of plan A", "Browse the site and report the price of plan B"]

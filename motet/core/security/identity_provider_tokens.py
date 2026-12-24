@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-18
 
 Description:
     Turns a token one of an organization's identity providers signed into
@@ -49,6 +49,9 @@ Notes:
     - ``TokenRefused.counted`` says whether the failure is a guessed or
       forged credential (counted by the failed-authentication limiter) or
       not (an expired token, a key endpoint that cannot be reached).
+    - ``provider_sign_in`` also returns the token's ``iat``: the API checks
+      it against the moment before which the person's tokens are refused
+      (``motet.core.security.principal_cutoffs``).
     - The key fetch connects to an address it checked and verifies TLS
       for the host's name, so a name that resolves elsewhere between the
       check and the connect is never dialled. It follows no redirect and
@@ -325,9 +328,9 @@ def _display_name(claims: Dict[str, Any], provider: IdentityProvider) -> str:
     return " ".join(value.split())[:NAME_MAX_CHARS] if isinstance(value, str) else ""
 
 
-def provider_principal(token: str, issuer: str, *, tenant_id: str, leeway: int = 0,
-                       keys: Optional[ProviderKeys] = None) -> Tuple[Principal, IdentityProvider]:
-    """The person ``token`` names in ``tenant_id``, and the provider that vouches for them.
+def provider_sign_in(token: str, issuer: str, *, tenant_id: str, leeway: int = 0,
+                     keys: Optional[ProviderKeys] = None) -> Tuple[Principal, IdentityProvider, float]:
+    """The person ``token`` names in ``tenant_id``, the provider that vouches for them, and the token's ``iat``.
 
     Raises:
         TokenRefused: the organization has no enabled provider for
@@ -347,6 +350,13 @@ def provider_principal(token: str, issuer: str, *, tenant_id: str, leeway: int =
         display_name=name or None,
         claims={PROVIDER_CLAIM: provider.provider_id, **({"name": name} if name else {})},
     )
+    return principal, provider, float(claims["iat"])
+
+
+def provider_principal(token: str, issuer: str, *, tenant_id: str, leeway: int = 0,
+                       keys: Optional[ProviderKeys] = None) -> Tuple[Principal, IdentityProvider]:
+    """The person ``token`` names in ``tenant_id``, and the provider that vouches for them (``provider_sign_in``)."""
+    principal, provider, _issued_at = provider_sign_in(token, issuer, tenant_id=tenant_id, leeway=leeway, keys=keys)
     return principal, provider
 
 
@@ -354,6 +364,6 @@ __all__ = [
     "ALGORITHMS_BY_KEY_TYPE", "KEY_CACHE_SECONDS", "KEY_FETCH_MAX_BYTES", "KEY_REFETCH_SECONDS",
     "KEY_STALE_SECONDS", "KeysUnavailable", "PRINCIPAL_PREFIX", "PROVIDER_CLAIM", "ProviderKeys",
     "SUBJECT_PATTERN", "TokenRefused", "discover_jwks_url", "fetch_keys", "principal_provider",
-    "provider_keys", "provider_principal", "provider_principal_id", "unverified_issuer",
+    "provider_keys", "provider_principal", "provider_principal_id", "provider_sign_in", "unverified_issuer",
     "verify_provider_token",
 ]

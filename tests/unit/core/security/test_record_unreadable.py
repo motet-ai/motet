@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     A record that is stored but does not decrypt is never "absent". Each
@@ -195,7 +195,7 @@ def _store_then_reseal_under_another_master_key(vault: Any, record: Any, redis: 
                                                 tenant_id: str = "acme") -> None:
     from motet.core.security.vault_record import VaultRow
     from motet.core.security.vault_service import CredentialScope, CredentialType, \
-        VaultEncryption
+        VaultEncryption, row_binding
 
     assert vault.store_credential(credential_id=credential_id, credential_data={"token": "t"},
                                   credential_type=CredentialType.CUSTOM, scope=CredentialScope.TENANT,
@@ -204,7 +204,8 @@ def _store_then_reseal_under_another_master_key(vault: Any, record: Any, redis: 
     (home, row) = next(((k[0], r) for k, r in record.rows.items() if k[1] == credential_id))
     record.rows[(home, credential_id)] = VaultRow(
         home=row.home, credential_id=row.credential_id, metadata=row.metadata, expires_at=row.expires_at,
-        encrypted_data=VaultEncryption("another-master-key").encrypt_credential({"token": "t"}),
+        encrypted_data=VaultEncryption("another-master-key").encrypt_credential(
+            {"token": "t"}, row_binding(row.home, row.credential_id, row.metadata)),
     )
     redis._data.clear()
 
@@ -334,15 +335,33 @@ def test_a_kek_outage_propagates_as_itself_never_as_an_unreadable_record() -> No
     assert not [e for e in logs if e["event"] == "stored_record_unreadable"]
 
 
-def test_a_dek_no_kek_opens_is_a_sealed_data_mismatch() -> None:
+def test_a_dek_its_named_kek_does_not_open_is_a_sealed_data_mismatch() -> None:
     from motet.core.security.encryption_service import EncryptionService, SealedDataMismatch
 
     service = object.__new__(EncryptionService)
-    service._unwrap_keks = lambda tenant_id, fpr: iter([b"\x01" * 32])
+    service._unwrap_kek = lambda tenant_id, fpr: b"\x01" * 32
+    blob = {"tenant_id": "acme", "encryption_version": "aes-256-gcm-v1", "kek_fingerprint_sha256": "f" * 64,
+            "wrapped_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "iv": "AAAAAAAAAAAAAAAA"}
+    with pytest.raises(SealedDataMismatch, match="does not open the DEK"):
+        service.unwrap_key(blob)
+    with pytest.raises(SealedDataMismatch, match="does not open the DEK"):  # a malformed IV is the record's too
+        service.unwrap_key({**blob, "iv": "AAAA"})
+
+
+def test_a_wrap_that_names_no_key_or_one_no_version_has_is_a_sealed_data_mismatch() -> None:
+    from motet.core.security.encryption_service import EncryptionService, SealedDataMismatch
+    from motet.core.security.tenant_key_versions import KeyRow
+
+    service = object.__new__(EncryptionService)
+    reads: list = []
+    service.tenant_key_row = lambda tenant_id, fresh=False: reads.append(fresh) or KeyRow(key=b"\x01" * 32)
     blob = {"tenant_id": "acme", "encryption_version": "aes-256-gcm-v1",
             "wrapped_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "iv": "AAAAAAAAAAAAAAAA"}
-    with pytest.raises(SealedDataMismatch, match="Key unwrapping failed"):
+    with pytest.raises(SealedDataMismatch, match="Missing kek_fingerprint_sha256"):
         service.unwrap_key(blob)
+    with pytest.raises(SealedDataMismatch, match="no version of tenant acme's key has"):
+        service.unwrap_key({**blob, "kek_fingerprint_sha256": "f" * 64})
+    assert reads == [False, True]  # the row is read again once before the record is blamed
 
 
 class _VaultServiceThatCannotOpen:

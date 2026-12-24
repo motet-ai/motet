@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-24
 
 Description:
     Configuration management system for the Motet distributed framework.
@@ -64,9 +64,9 @@ class Config(BaseSettings):
     # Model — the stack default (types.DEFAULT_MODEL_*: Claude Haiku 5.5); any provider via override.
     model_provider: str = DEFAULT_MODEL_PROVIDER  # mock|openai|anthropic|gemini|moonshot|deepseek|xai|local
     model_name: str = DEFAULT_MODEL_NAME
-    openai_model_name: str = "gpt-4o-mini"
+    openai_model_name: str = "gpt-6-luna"
     anthropic_model_name: str = "claude-haiku-5-5"
-    gemini_model_name: str = "gemini-2.5-flash"
+    gemini_model_name: str = "gemini-3.5-flash-lite"
 
     @model_validator(mode="after")
     def _align_mock_model_name(self) -> "Config":
@@ -374,6 +374,12 @@ class Config(BaseSettings):
     # true lets the HTTP tools fetch private, loopback and link-local addresses (a stack whose agents fetch
     # its own services); otherwise every address a fetched host resolves to must be public.
     http_tool_allow_private: bool = False
+    # Model endpoints the operator configures (motet.core.models.endpoint_store): a YAML file
+    # (config/model_endpoints.yaml when unset and that file exists), and the private ranges with
+    # their ports an operator endpoint may be in, such as "10.0.0.0/24:8000". Organization
+    # endpoints are public addresses whatever these say.
+    model_endpoints_file: Optional[str] = None
+    model_endpoint_private_ranges: Optional[str] = None
     # MCP integration (client/server) – optional, behind flags
     mcp_enabled: bool = False
     # Remote MCP servers a tenant adds (motet.core.mcp.remote_bridge): operator
@@ -395,24 +401,6 @@ class Config(BaseSettings):
     # largest image a publish copies, in bytes (2 GiB).
     mcp_image_registries: Optional[str] = None
     mcp_image_max_bytes: int = 2 * 1024 * 1024 * 1024
-
-    # ADR-0105 (LocalInferenceManager hoist): the local inference manager is a sibling
-    # deployment. It runs as an independent supervised
-    # service (the ``local-inference`` compose service in dev, a sibling Deployment in
-    # cloud k8s) rather than a per-worker subprocess, so it survives worker restarts while
-    # keeping models warm.
-    #
-    #   - MOTET_LOCAL_INFERENCE_MANAGER_ID : the bus-routing prefix shared between every
-    #                                        LocalInferenceClient (in the worker) and the sibling
-    #                                        LocalInferenceManager. All request/response Redis
-    #                                        Streams are keyed ``local-inference:{manager_id}:...``
-    #                                        so one manager serves N workers and no two managers
-    #                                        sharing a Redis bus claim each other's traffic
-    #                                        (ADR-0105 §R2/§R3). The client/manager read this env
-    #                                        var directly; this field documents the contract and
-    #                                        gives a typed accessor. Defaults to the same value the
-    #                                        client/manager fall back to when unset.
-    local_inference_manager_id: str = "local-inference-default"
 
     # Tool policies
     tool_allowlist: Optional[str] = None  # comma-separated tool names

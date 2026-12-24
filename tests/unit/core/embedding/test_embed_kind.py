@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-22
+Last Modified: 2026-12-18
 
 Description:
     The in-process backend encodes a query with ``encode_query`` and a
@@ -98,6 +98,25 @@ def test_a_model_loads_in_float32_and_only_the_text_model_is_quantized(monkeypat
     assert quantized == ["language_model"]
     # EmbeddingGemma 2 ships with no input cap; the backend sets its 8,192-token window. Others keep their own.
     assert gemma.max_seq_length == 8192 and minilm.max_seq_length is None
+    # Each loaded model says what its text backbone computes with: the quantized engine it was packed for.
+    assert service.text_backbone() == "int8-x86"
+    assert service.text_backbone("sentence-transformers/all-MiniLM-L12-v2") == "float32"
+
+
+def test_text_backbone_loads_a_model_it_has_not_loaded(monkeypatch) -> None:
+    class _ST:
+        max_seq_length = None
+
+        def __init__(self, name, **kwargs):  # noqa: ANN001
+            pass
+
+    fake_torch = SimpleNamespace(float32="float32", backends=SimpleNamespace(quantized=SimpleNamespace(engine="qnnpack")))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=_ST))
+    monkeypatch.setattr(backends, "quantize_text_backbone", lambda model: ["language_model"])
+    # The answer is what this process embeds with, so asking loads the model rather than reading the setting.
+    assert InProcessEmbeddingService(default_model="m", int8_text_backbone="m").text_backbone() == "int8-qnnpack"
+    assert InProcessEmbeddingService(default_model="m").text_backbone() == "float32"
 
 
 def test_quantize_text_backbone_targets_the_language_tower_or_the_whole_model() -> None:

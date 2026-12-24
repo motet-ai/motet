@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for ``motet.core.data_migrations.search_index_schema``: the
@@ -130,30 +130,23 @@ def test_a_tenant_filter_limits_the_check() -> None:
     assert [r["key"] for r in rows] == ["imf_memory_vectors_idx:globex"]
 
 
-def test_a_tenant_list_lists_only_those_tenants_valkeys() -> None:
-    """A routing client lists each named tenant's own Valkey, never a bare FT._LIST over every one it reached."""
-    acme = SearchRedis({"imf_memory_vectors_idx:acme": (dict(CURRENT), 384)})
-    globex = SearchRedis({"imf_memory_vectors_idx:globex": (dict(CURRENT), 384)})
+def test_a_tenant_list_lists_only_those_tenants_valkeys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A routing client lists each named tenant's own Valkey, never every one it reached."""
+    from motet.core.distributed.plane_router import RoutingClient
 
+    monkeypatch.delenv("MOTET_TENANT_VALKEY_TEST_INSTANCE", raising=False)
+    valkeys = {t: SearchRedis({f"imf_memory_vectors_idx:{t}": (dict(CURRENT), 384)}) for t in ("acme", "globex")}
     platform = SearchRedis({"imf_memory_vectors_idx:platform": (dict(CURRENT), 384)})
+    routed = RoutingClient(platform, lambda url: valkeys[url.split("//")[1].split("/")[0]], is_async=False,
+                           platform_url="redis://platform/0", url_for_tenant=lambda t: f"redis://{t}/0")
+    for tenant in valkeys:
+        routed.router.client_for_url(f"redis://{tenant}/0")
 
-    class _Router:
-        def client_for(self, what: str, kind: str, planes: List[Any]) -> Any:
-            return {"acme": acme, "globex": globex, "": platform}[planes[0].tenant_id]
-
-    class _Routing(SearchRedis):
-        _router = _Router()
-
-        def execute_command(self, *args: Any) -> Any:
-            assert args[0] != "FT._LIST", "a tenant list never lists every instance"
-            return acme.execute_command(*args)
-
-    rows = schema.check_search_indexes(_Routing({}), apply=False, tenants=["acme"], bases=BASES,
-                                       definition=_definition)
+    rows = schema.check_search_indexes(routed, apply=False, tenants=["acme"], bases=BASES, definition=_definition)
     assert [r["key"] for r in rows] == ["imf_memory_vectors_idx:acme"]
-    assert not [c for c in globex.commands]
+    assert not valkeys["globex"].commands and not platform.commands
     # The platform's own tenants are listed on the platform's Valkey.
-    listed = schema._index_names(_Routing({}), {"acme", "platform", "discovery-tenant"}, BASES)
+    listed = schema._index_names(routed, {"acme", "platform", "discovery-tenant"})
     assert listed == ["imf_memory_vectors_idx:acme", "imf_memory_vectors_idx:platform"]
 
 

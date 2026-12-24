@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-17
 
 Description:
     ``result_view`` stands in for a tool result whose JSON is longer than
@@ -70,6 +70,16 @@ def test_the_view_reads_what_the_model_would_have() -> None:
     view, _ = result_view(page, max_chars=20_000, artifact_id="a")
     assert "main_content" not in view
     assert view["text"].startswith("Title: Docs\n\nContent:\nIt was line 0")
+
+
+def test_a_long_pages_view_keeps_the_links_the_call_asked_for() -> None:
+    links = [{"url": f"https://example.com/story/{n}", "text": f"Story {n}"} for n in range(200)]
+    page = {"title": "News", "main_content": BOOK, "links": links}
+    view, meta = result_view(page, max_chars=40_000, artifact_id="a")
+    assert "links" not in view  # said once, in the text
+    assert all(f"- [Story {n}](https://example.com/story/{n})\n" in view["text"] for n in range(200))
+    # An offset in the view's head is the same offset in the text core.artifact_read renders.
+    assert view["text"].startswith(extract_text_from_mcp_result(page)[:meta["head_chars"]])
 
 
 def test_a_result_over_the_limit_crosses_as_its_view() -> None:

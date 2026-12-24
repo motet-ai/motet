@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-21
 
 Description:
     The write-through projection of the tenant catalog record into the
@@ -33,6 +33,8 @@ Description:
 Dependencies:
     - motet.core.records.cache: ``ProjectionOp``, ``project``, ``reconcile_projection``
     - motet.core.tenancy.tenant_catalog_record: the record's revisions and snapshots
+    - motet.core.distributed.plane_router: ``covered_tenants``, the tenants work in this context is for
+    - motet.core.distributed.tenant_valkey_sleep: which tenants a pass leaves out, and an ``ASLEEP`` answer
 
 Usage:
     from motet.core.tenancy.tenant_projection import project_tenant, reconcile_tenant_projection
@@ -159,15 +161,20 @@ def for_each_tenant(redis: Any, *, platform: bool = False) -> List[str]:
 
     Each tenant's keys are on its own plane, so a pass over tenants reads
     one tenant's keys at a time instead of one pattern over every tenant.
-    A tenant whose own Valkey sleeps is left out unless this is its work
+    Work done for named tenants (``plane_router.covering``) gets those
+    tenants, whatever the index and the asleep set say. Otherwise a tenant whose own Valkey sleeps is left out unless this is its work
     (``tenant_valkey_sleep.waking``): the pass would only be told it sleeps.
     So is one the current work leaves asleep (``leaving_asleep``: a
     migration run that records it as pending). The asleep set is a hint; a
     tenant it misses is reached with a login that does not wake it, since
     the work is not its own.
     """
+    from motet.core.distributed.plane_router import covered_tenants
     from motet.core.distributed.tenant_valkey_sleep import passed_over
 
+    covered = covered_tenants()
+    if covered is not None:
+        return [t for t in covered if platform or t != PLATFORM_TENANT_ID]
     tenants = fleet_tenant_ids(redis)
     tenants = tenants if platform else tenants[1:]
     skip = passed_over()
@@ -181,11 +188,24 @@ def scan_each_tenant(redis: Any, logical_match: str, *, platform: bool = False, 
     """SCAN ``{tenant}:{logical_match}`` in each tenant in turn: a scan across tenants that never spans planes.
 
     ``tenant_ids`` limits it to those tenants (``platform`` is then ignored);
-    ``scan_options`` go to each ``scan_iter`` (``_type="stream"``).
+    ``scan_options`` go to each ``scan_iter`` (``_type="stream"``). A tenant
+    that falls asleep under the scan is passed over (logged), like one
+    asleep when it began, unless the work is that tenant's: named in
+    ``tenant_ids``, covered (``plane_router.covering``) or woken for
+    (``tenant_valkey_sleep.waking``). Then its ``ASLEEP`` is raised.
     """
+    from motet.core.distributed.plane_router import covered_tenants
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant, wakes_for
+
+    named = tenant_ids is not None or covered_tenants() is not None
     tenants = list(tenant_ids) if tenant_ids is not None else for_each_tenant(redis, platform=platform)
     for tenant_id in tenants:
-        yield from redis.scan_iter(match=f"{tenant_id}:{logical_match}", count=count, **scan_options)
+        try:
+            yield from redis.scan_iter(match=f"{tenant_id}:{logical_match}", count=count, **scan_options)
+        except Exception as exc:
+            if named or wakes_for(tenant_id) or not skipped_tenant(exc, what=f"scan {logical_match}",
+                                                                   tenant_id=tenant_id):
+                raise
 
 
 def fleet_seat_scopes(tenant_ids: Iterable[str]) -> List[str]:

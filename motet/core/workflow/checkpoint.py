@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-17
 
 Description:
     Redis-backed checkpoint store for paused workflow runs.
@@ -103,6 +103,10 @@ Notes:
       checkpoint; ``resume_workflow`` puts the fire's scope on the resuming
       command, so a run a schedule started stays that schedule's across a
       pause.
+    - ``oversight_agent_id`` is the agent whose oversight settings the run
+      is held to (the agent whose turn started it; None for a run no
+      agent's turn started), read from the command that writes the
+      checkpoint; ``resume_workflow`` puts it on the resuming command.
 """
 
 from __future__ import annotations
@@ -115,7 +119,8 @@ from uuid import uuid4
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
-from motet.core.checkpoints.checkpoint import current_fire
+from motet.core.checkpoints.checkpoint import MADE_IN_COMMAND_FIELDS, current_fire
+from motet.core.oversight.oversight_agent import current_oversight_agent
 from motet.core.checkpoints.redis_store import (
     from_nested_blob,
     load_json_blob,
@@ -154,6 +159,7 @@ _IDENTITY_FIELDS = (
     "workflow_id",
     "workflow_name",
     "fired_by",
+    "oversight_agent_id",
 )
 _RUN_STATE_FIELDS = (
     "completed_step_ids",
@@ -341,6 +347,9 @@ class WorkflowCheckpoint(BaseModel):
     # the checkpoint, so no place that builds one can leave it out; a resume, which is a new root command,
     # carries it on before anything of the run is written again (``resume_workflow``).
     fired_by: Optional[str] = Field(default_factory=current_fire)
+    # The agent whose oversight settings the run is held to (the agent whose turn started it), None for a run
+    # no agent's turn started. Read and carried on like ``fired_by``.
+    oversight_agent_id: Optional[str] = Field(default_factory=lambda: current_oversight_agent())
 
     workflow_id: str = ""
     workflow_name: str = ""
@@ -420,6 +429,7 @@ class WorkflowCheckpoint(BaseModel):
                 sections=_STORAGE_SECTIONS,
                 id_field="workflow_run_id",
                 schema_version=WORKFLOW_CHECKPOINT_SCHEMA_VERSION,
+                keep_none=MADE_IN_COMMAND_FIELDS,
             )
         )
 
@@ -1261,53 +1271,81 @@ def request_workflow_run_control(
     return result
 
 
+# Index entries read at a time when a list is held to one person's runs.
+_PAUSED_SCAN_BATCH = 100
+
+
 def list_paused_workflow_runs(
     *,
     tenant_id: Optional[str],
     project_id: Optional[str],
     limit: int = 50,
     offset: int = 0,
+    principal_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Enumerate paused runs for a tenant, newest first.
+    """Enumerate a project's paused runs, newest first: ``principal_id``'s own when it is named, else every one.
 
-    Self-healing: members whose checkpoint expired or moved on are pruned from
-    the index as they are encountered, so TTL expiry does not leave phantom rows.
+    ``offset`` and ``limit`` count the runs returned, so one person's page is
+    full while they have runs left. Self-healing: members whose checkpoint
+    expired or moved on are pruned from the index as they are encountered, so
+    TTL expiry does not leave phantom rows.
     """
+    owner = str(principal_id or "").strip()
+    skip, want = max(int(offset), 0), max(int(limit), 1)
     try:
         from motet.core.distributed.redis_manager import get_sync_redis_client
 
         client = get_sync_redis_client(_SERVICE)
         paused_key = _paused_index_key(tenant_id, project_id)
-        start = max(int(offset), 0)
-        stop = start + max(int(limit), 1) - 1
-        # redis-py stubs type sync zrevrange as Awaitable in some versions.
-        members = cast(Any, client.zrevrange(paused_key, start, stop))
     except Exception as e:
-        logger.warning(
-            "workflow_paused_index_read_failed",
-            tenant_id=tenant_id,
-            error=str(e),
-            error_type=type(e).__name__,
-        )
+        logger.warning("workflow_paused_index_read_failed", tenant_id=tenant_id, error=str(e),
+                       error_type=type(e).__name__)
         return []
 
     runs: List[Dict[str, Any]] = []
-    for member in members or []:
-        run_id = redis_text(member)
+    # Every run: the index is the list, so start at the offset. One person's: walk it from the top and count theirs.
+    position = 0 if owner else skip
+    to_skip = skip if owner else 0
+    while len(runs) < want:
+        batch = _PAUSED_SCAN_BATCH if owner else want - len(runs)
         try:
-            checkpoint = load_workflow_checkpoint(
-                tenant_id=tenant_id, project_id=project_id, workflow_run_id=run_id
-            )
-        except RecordUnreadable:
-            # Logged by unreadable_record; one bad run must not hide the rest.
-            continue
-        if checkpoint is None or _status_value(checkpoint) != WorkflowRunStatus.PAUSED.value:
+            # redis-py stubs type sync zrevrange as Awaitable in some versions.
+            members = cast(Any, client.zrevrange(paused_key, position, position + batch - 1))
+        except Exception as e:
+            logger.warning("workflow_paused_index_read_failed", tenant_id=tenant_id, error=str(e),
+                           error_type=type(e).__name__)
+            return runs
+        if not members:
+            break
+        pruned = 0
+        for member in members:
+            if len(runs) >= want:
+                break
+            run_id = redis_text(member)
             try:
-                client.zrem(paused_key, run_id)
-            except Exception:
-                logger.debug("workflow_paused_index_prune_failed", workflow_run_id=run_id)
-            continue
-        runs.append(checkpoint.summary())
+                checkpoint = load_workflow_checkpoint(
+                    tenant_id=tenant_id, project_id=project_id, workflow_run_id=run_id
+                )
+            except RecordUnreadable:
+                # Logged by unreadable_record; one bad run must not hide the rest.
+                continue
+            if checkpoint is None or _status_value(checkpoint) != WorkflowRunStatus.PAUSED.value:
+                try:
+                    client.zrem(paused_key, run_id)
+                    pruned += 1
+                except Exception:
+                    logger.debug("workflow_paused_index_prune_failed", workflow_run_id=run_id)
+                continue
+            if owner and str(checkpoint.principal_id or "").strip() != owner:
+                continue
+            if to_skip:
+                to_skip -= 1
+                continue
+            runs.append(checkpoint.summary())
+        # A pruned entry moved the ones after it up by one.
+        position += len(members) - pruned
+        if len(members) < batch:
+            break
     return runs
 
 

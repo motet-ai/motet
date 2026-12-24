@@ -90,6 +90,8 @@ class Server:
         if self.fail_with:
             return httpx.Response(self.fail_with, json={"errorMessage": "boom"})
         parts = path.split("/admin/realms/motet/", 1)[1].split("/")
+        if parts == ["logout-all"] and request.method == "POST":
+            return httpx.Response(200, json={"successRequests": [], "failedRequests": []})
         if parts == ["organizations"] and request.method == "POST":
             body = __import__("json").loads(request.content)
             if body["alias"] in self.extra_orgs or body["alias"] == "acme":
@@ -189,6 +191,14 @@ def server() -> Server:
 def client(server: Server) -> KeycloakOrganizations:
     return KeycloakOrganizations(base_url="http://keycloak:8080", realm="motet", client_id="motet-people",
                                  client_secret="s3cret", transport=httpx.MockTransport(server.handle))
+
+
+def test_every_session_of_the_realm_is_ended_or_it_is_an_error(server: Server, client: KeycloakOrganizations) -> None:
+    client.end_every_session()
+    assert server.calls[-1] == "POST /admin/realms/motet/logout-all"
+    server.fail_with = 403
+    with pytest.raises(KeycloakPeopleError):
+        client.end_every_session()
 
 
 def test_role_group_paths() -> None:

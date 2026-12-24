@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Message composition area with file attachment and model controls.
@@ -15,8 +15,8 @@
  *        (plus Auto). An option shows the model's display name; its API id is
  *        the hover title, matches a search, and shows in parentheses only when
  *        another model of the provider has the same display name. A key icon
- *        marks providers with an API key; models
- *        without a key stay listed but cannot be selected. The Thinking
+ *        marks providers with an API key. A model that needs a key and has
+ *        none is not listed, nor is the mock test model. The Thinking
  *        select sits to the right. Priced totals for the reply ("Reply") and
  *        the conversation ("Chat") align to the right of the same row.
  *
@@ -24,8 +24,11 @@
  *        (antd's border color, and the elevated background one step up from
  *        the chat's container surface)
  *        - Supports Enter to send, Shift+Enter for new line
- *        - Shows loading state during request; the action button is named
- *          "Send message", or "Stop response" while a turn runs
+ *        - While a turn runs the box stays open: Enter sends the message to
+ *          the running turn, Cmd/Ctrl+Enter (or the Queue button) makes it
+ *          wait for a turn of its own. "Stop response" is always there, and
+ *          Queue and "Send to the running turn" join it once there is
+ *          something to send
  *        - Prefix button to toggle attachments
  *
  *     3. Attachments Panel (collapsible):
@@ -37,7 +40,6 @@
  *     Guards:
  *     - Prevents sending while uploads are in progress
  *     - Prevents sending empty messages (unless attachments present)
- *     - Prevents double-submit during request
  *
  * Dependencies:
  *     - @ant-design/x: Sender, Attachments components
@@ -57,10 +59,12 @@
  *     />
  *
  * Notes:
+ *     - Typing @ offers the person's other conversations by title; picking one writes ``@Title`` and tells the
+ *       app, which sends it as the message's mention.
  *     - Model override is one searchable select of ``provider : model`` values
  *       below the sender. Clearing it (or choosing Auto) leaves routing to the backend.
- *     - ``has_api_key`` from ``GET /api/v1/models`` drives the key icon; models
- *       that ``requires_api_key`` and lack a key are listed but disabled.
+ *     - ``has_api_key`` from ``GET /api/v1/models`` drives the key icon;
+ *       ``utils/offeredModels`` says which of the listed models are offered.
  *     - Thinking is one select to the right of the model select: Off, or a
  *       reasoning effort (Low to Max). Off turns thinking off and keeps the
  *       saved effort; a level turns it on at that effort. A model whose
@@ -73,10 +77,10 @@
  *       turns were left out), with the detail on hover
  *       (describeHistorySent).
  */
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import { Button, Flex, message, Select, Tooltip, Typography, Badge, Space } from "antd";
-import { Attachments, Sender } from "@ant-design/x";
-import { PaperClipOutlined, CloseOutlined, CloudUploadOutlined, KeyOutlined } from "@ant-design/icons";
+import { Attachments, Sender, Suggestion } from "@ant-design/x";
+import { PaperClipOutlined, CloseOutlined, StopOutlined, CloudUploadOutlined, KeyOutlined } from "@ant-design/icons";
 import { BrainOutlined } from "./icons";
 import { randomId, type DraftUploadItem } from "@motet/ui-common";
 import {
@@ -86,6 +90,8 @@ import {
   formatCostUsd,
   type HistorySent,
 } from "@motet/client";
+import { mentionQuery, mentionable, withMention, type Mention, type MentionRow } from "../api/mentions";
+import { isOfferedModel } from "../utils/offeredModels";
 
 const { Text } = Typography;
 
@@ -97,6 +103,7 @@ type ModelInfo = {
   display_name?: string;
   requires_api_key?: boolean;
   has_api_key?: boolean;
+  available?: boolean;
 };
 
 type ModelSelectOption = {
@@ -104,20 +111,8 @@ type ModelSelectOption = {
   label: string;
   /** Model API id, matched by search alongside the label. */
   modelId?: string;
-  disabled?: boolean;
   title?: string;
 };
-
-function modelCredentialFlags(model: ModelInfo): { showKey: boolean; disabled: boolean } {
-  if (typeof model.has_api_key !== "boolean") {
-    return { showKey: false, disabled: false };
-  }
-  const requiresKey = model.requires_api_key !== false;
-  return {
-    showKey: Boolean(model.has_api_key),
-    disabled: requiresKey && !model.has_api_key,
-  };
-}
 
 function modelOptionNode(text: string, showKey: boolean): React.ReactNode {
   if (!showKey) return text;
@@ -136,7 +131,7 @@ function modelSelectLabel(value: string, text: string, models: ModelInfo[]): Rea
     (m) =>
       String(m.provider || "").trim() === provider && String(m.name || "").trim() === name,
   );
-  return modelOptionNode(text, model ? modelCredentialFlags(model).showKey : false);
+  return modelOptionNode(text, Boolean(model?.has_api_key));
 }
 
 function encodeModelValue(provider: string, name: string): string {
@@ -188,10 +183,18 @@ interface ChatInputAreaProps {
   setInputValue: (val: string) => void;
   /** Whether a request is currently in progress */
   isRequesting: boolean;
-  /** Callback to send the message */
+  /** Send the message: it starts a turn, or while one runs joins it */
   onSend: () => void;
+  /** Make the message wait for a turn of its own while one runs */
+  onQueue: () => void;
   /** Stop the turn in progress (the Sender's stop button while isRequesting). */
   onStop?: () => void;
+  /** The person's conversations, for typing @ to mention one. */
+  mentionRows: readonly MentionRow[];
+  /** The conversation the message goes to, never offered as a mention. */
+  conversationId: string;
+  /** The person picked a conversation to mention. */
+  onMention: (mention: Mention) => void;
   /** Whether the input is disabled (e.g., when user is not authenticated) */
   disabled?: boolean;
   
@@ -248,6 +251,10 @@ export function ChatInputArea({
   isRequesting,
   onStop,
   onSend,
+  onQueue,
+  mentionRows,
+  conversationId,
+  onMention,
   disabled = false,
   showAttachments,
   setShowAttachments,
@@ -269,22 +276,23 @@ export function ChatInputArea({
   conversationCostUsd = null,
   historySent = null,
 }: ChatInputAreaProps) {
+  /** The mention list is open: it takes Enter. */
+  const [picking, setPicking] = useState(false);
   const modelOptions = useMemo(() => {
-    const shared = sharedDisplayNames(availableModels || []);
-    const items = (availableModels || [])
+    const offered = (availableModels || []).filter(isOfferedModel);
+    const shared = sharedDisplayNames(offered);
+    const items = offered
       .map((m) => {
         const provider = String(m.provider || "").trim();
         const name = String(m.name || "").trim();
         if (!provider || !name) return null;
         const withId = shared.has(`${provider}\u0000${String(m.display_name || "").trim()}`);
         const text = modelOptionLabel(provider, name, m.display_name, withId);
-        const { disabled } = modelCredentialFlags(m);
         const option: ModelSelectOption = {
           value: encodeModelValue(provider, name),
           label: text,
           modelId: name,
-          disabled,
-          title: disabled ? `${name}: no API key configured for this provider` : name,
+          title: name,
         };
         return option;
       })
@@ -398,6 +406,20 @@ export function ChatInputArea({
     }
   };
 
+  /** Send, or queue, what is written and attached, unless there is nothing yet or a file is still uploading. */
+  const submit = (value: string, send: () => void) => {
+    if (disabled) return;
+    // Files alone may be sent.
+    if (!value.trim() && fileCardList.length === 0) return;
+    if (draftUploads.some((d) => d.status === "uploading")) {
+      message.warning("Please wait for uploads to finish before sending.");
+      return;
+    }
+    send();
+  };
+  const hasDraft = Boolean(inputValue.trim()) || fileCardList.length > 0;
+  const queueKeys = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘Enter" : "Ctrl+Enter";
+
   return (
     <div className="input-area">
       {/* Collapsible Attachments panel */}
@@ -440,62 +462,92 @@ export function ChatInputArea({
           />
         </div>
       )}
-      <Sender
-        value={inputValue}
-        // The one framed box in the chat: antd's border color, and the elevated background
-        // one step up from the chat's container surface (Ant Design X's own border token
-        // is too faint).
-        style={{ borderColor: token.colorBorder, background: token.colorBgElevated }}
-        loading={isRequesting}
-        onCancel={onStop}
-        disabled={disabled}
-        prefix={
-          <Space size={4}>
-            <Badge count={fileCardList.length} size="small" offset={[0, 4]}>
-              <Button
-                type="text"
-                aria-label={fileCardList.length > 0 ? `Attach files (${fileCardList.length} attached)` : "Attach files"}
-                aria-expanded={showAttachments}
-                title="Attach files"
-                icon={<PaperClipOutlined style={{ fontSize: 18, color: showAttachments ? token.colorPrimary : undefined }} />}
-                onClick={() => setShowAttachments((prev) => !prev)}
-                disabled={disabled}
-              />
-            </Badge>
-          </Space>
-        }
-        onSubmit={(value) => {
-          // Block if disabled (e.g., not authenticated)
-          if (disabled) return;
-          // Guard against accidental double-submit
-          if (isRequesting) return;
-          const trimmed = String(value || "").trim();
-          // Allow sending if there are attachments even if text is empty
-          if (!trimmed && fileCardList.length === 0) return;
-          
-          if (draftUploads.some((d) => d.status === "uploading")) {
-            message.warning("Please wait for uploads to finish before sending.");
-            return;
-          }
-          
-          onSend();
+      <Suggestion<string>
+        block
+        onOpenChange={setPicking}
+        items={(query) => mentionable(mentionRows, conversationId, query || "")
+          .map((m) => ({ value: m.id, label: m.title }))}
+        onSelect={(id) => {
+          const picked = mentionable(mentionRows, conversationId, mentionQuery(inputValue) || "").find((m) => m.id === id);
+          if (!picked) return;
+          onMention(picked);
+          setInputValue(withMention(inputValue, picked.title));
         }}
-        suffix={(_, { components: { SendButton, LoadingButton } }) =>
-          isRequesting ? (
-            <LoadingButton aria-label="Stop response" title="Stop response" />
-          ) : (
-            <SendButton aria-label="Send message" title="Send message" />
-          )
-        }
-        onChange={(value) => setInputValue(value as string)}
-        placeholder={
-          disabled
-            ? "Please log in to send messages..."
-            : compact
-              ? "Message"
-              : "Type your message... (Enter to send, Shift+Enter for new line)"
-        }
-      />
+      >
+        {({ onTrigger, onKeyDown }) => (
+          <Sender
+              value={inputValue}
+              // The one framed box in the chat: antd's border color, and the elevated background
+              // one step up from the chat's container surface (Ant Design X's own border token
+              // is too faint).
+              style={{ borderColor: token.colorBorder, background: token.colorBgElevated }}
+              disabled={disabled}
+              prefix={
+                <Space size={4}>
+                  <Badge count={fileCardList.length} size="small" offset={[0, 4]}>
+                    <Button
+                      type="text"
+                      aria-label={fileCardList.length > 0 ? `Attach files (${fileCardList.length} attached)` : "Attach files"}
+                      aria-expanded={showAttachments}
+                      title="Attach files"
+                      icon={<PaperClipOutlined style={{ fontSize: 18, color: showAttachments ? token.colorPrimary : undefined }} />}
+                      onClick={() => setShowAttachments((prev) => !prev)}
+                      disabled={disabled}
+                    />
+                  </Badge>
+                </Space>
+              }
+              onSubmit={(value) => submit(String(value || ""), onSend)}
+              onKeyDown={(event) => {
+                // An open mention list takes the arrows, Enter and Escape.
+                if (picking) {
+                  onKeyDown(event);
+                  if (event.key === "Enter") return false;
+                }
+                if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                submit(inputValue, isRequesting ? onQueue : onSend);
+                return false;
+              }}
+              suffix={(_, { components: { SendButton } }) =>
+                isRequesting ? (
+                  <Space size={4}>
+                    {hasDraft ? (
+                      <Tooltip title={`Runs as its own turn after this one (${queueKeys})`}>
+                        <Button size="small" type="text" onClick={() => submit(inputValue, onQueue)}>Queue</Button>
+                      </Tooltip>
+                    ) : null}
+                    <Button
+                      shape="circle"
+                      aria-label="Stop response"
+                      title="Stop response"
+                      icon={<StopOutlined />}
+                      onClick={onStop}
+                    />
+                    {hasDraft ? <SendButton aria-label="Send to the running turn" title="Send to the running turn (Enter)" /> : null}
+                  </Space>
+                ) : (
+                  <SendButton aria-label="Send message" title="Send message" />
+                )
+              }
+              onChange={(value) => {
+                setInputValue(value as string);
+                const query = mentionQuery(value as string);
+                if (query !== null && mentionable(mentionRows, conversationId, query).length > 0) onTrigger(query);
+                else onTrigger(false);
+              }}
+              placeholder={
+                disabled
+                  ? "Please log in to send messages..."
+                  : compact
+                    ? "Message"
+                    : isRequesting
+                      ? `Message the agent while it works... (Enter to send, ${queueKeys} to queue)`
+                    : "Type your message... (Enter to send, Shift+Enter for new line)"
+              }
+            />
+        )}
+      </Suggestion>
       <Flex className="input-model-row" align="center" justify="space-between" gap={12} wrap="wrap">
         <Flex align="center" gap={12} wrap="wrap">
           <Select
@@ -517,8 +569,6 @@ export function ChatInputArea({
                 onSelectModel("", "");
                 return;
               }
-              const chosen = modelOptions.find((item) => item.value === value);
-              if (chosen?.disabled) return;
               const next = decodeModelValue(String(value));
               onSelectModel(next.provider, next.name);
             }}

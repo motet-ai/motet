@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-03
+Last Modified: 2026-12-22
 
 Description:
     An asyncio RESP proxy between seats and Valkey. Each client connection
@@ -347,16 +347,20 @@ class GatewayConfig:
 
 def default_script_allowlist() -> frozenset:
     """SHA1s of the Lua scripts the runtime's own clients run: redis-py's Lock, Motet's DistributedLock, the command
-    reclaim and a worker's active-command count on its own readiness row."""
+    reclaim, a worker's active-command count on its own readiness row and the conversation inbox.
+
+    It runs before the gateway can reach a tenant's Valkey, so nothing it imports may open a Valkey client.
+    """
     import hashlib
 
     import redis.lock
 
     from motet.core.distributed.command_reclaim import RECLAIM_UNDELIVERED_SCRIPT
+    from motet.core.distributed.inbox_scripts import SCRIPTS as INBOX_SCRIPTS
     from motet.core.distributed.readiness_scripts import ADJUST_ACTIVE_COMMANDS_SCRIPT
     from motet.core.distributed.redis_manager import RELEASE_LOCK_SCRIPT
 
-    scripts = [RELEASE_LOCK_SCRIPT, RECLAIM_UNDELIVERED_SCRIPT, ADJUST_ACTIVE_COMMANDS_SCRIPT] + [
+    scripts = [RELEASE_LOCK_SCRIPT, RECLAIM_UNDELIVERED_SCRIPT, ADJUST_ACTIVE_COMMANDS_SCRIPT, *INBOX_SCRIPTS] + [
         getattr(redis.lock.Lock, name) for name in ("LUA_RELEASE_SCRIPT", "LUA_EXTEND_SCRIPT", "LUA_REACQUIRE_SCRIPT")
         if isinstance(getattr(redis.lock.Lock, name, None), str)
     ]
@@ -1374,6 +1378,8 @@ class Gateway:
         # None while this process is the host's only one: it serves every tenant.
         self.owned: Optional[Dict[str, int]] = {} if config.processes > 1 else None
         self.by_tenant: Dict[str, Set["Session"]] = {}
+        # Connections handed here for a tenant whose session is not in ``by_tenant`` yet.
+        self._arriving: Dict[str, int] = {}
         self.placement: Optional[Placement] = None
         # One of several processes: each tenant's round trips since the process last reported its load.
         self.round_trips_by_tenant: Optional[Dict[str, int]] = {} if config.processes > 1 else None
@@ -1410,9 +1416,10 @@ class Gateway:
             self.maybe_idle(tenant_id)
 
     def maybe_idle(self, tenant_id: str) -> None:
-        """Tell the parent ``tenant_id`` holds nothing here (no session, no quiesce), so it may be placed anew."""
+        """Tell the parent ``tenant_id`` holds nothing here (no session, none arriving, no quiesce)."""
         if (self.placement is not None and self.owned is not None and tenant_id in self.owned
-                and not self.by_tenant.get(tenant_id) and tenant_id not in self.front.quiescing):
+                and not self.by_tenant.get(tenant_id) and not self._arriving.get(tenant_id)
+                and tenant_id not in self.front.quiescing):
             self.placement.idle(tenant_id)
 
     def drop(self, tenant_id: str, seq: Optional[int] = None) -> int:
@@ -1538,10 +1545,24 @@ class Gateway:
 
     def adopt(self, sock: socket.socket, initial: bytes = b"", tenant_id: str = "") -> None:
         """Serve a connection another process accepted; ``initial`` is what that process read of it, and
-        ``tenant_id`` the tenant its login named there."""
+        ``tenant_id`` the tenant its login named there.
+
+        It counts as the tenant's from here, before its session starts: another of the tenant's connections
+        ending in between does not report the tenant idle, which would close this one.
+        """
+        if tenant_id:
+            self._arriving[tenant_id] = self._arriving.get(tenant_id, 0) + 1
         task = asyncio.create_task(self._adopt(sock, initial, tenant_id))
         self._adopted.add(task)
         task.add_done_callback(self._adopted.discard)
+
+    def _arrived(self, tenant_id: str) -> None:
+        """A handed connection of ``tenant_id`` has its session, or never gets one."""
+        left = self._arriving.get(tenant_id, 0) - 1
+        if left > 0:
+            self._arriving[tenant_id] = left
+        else:
+            self._arriving.pop(tenant_id, None)
 
     async def _adopt(self, sock: socket.socket, initial: bytes, tenant_id: str) -> None:
         try:
@@ -1549,9 +1570,10 @@ class Gateway:
         except OSError as exc:
             logger.warning("valkey_gateway_adopt_failed", error=str(exc))
             sock.close()
+            self._arrived(tenant_id)
             self.maybe_idle(tenant_id)
             return
-        await self._session(reader, writer, initial, tenant_id)
+        await self._session(reader, writer, initial, tenant_id, handed=True)
 
     async def close(self) -> None:
         """Stop listening, end every session and wait for their connections to close."""
@@ -1569,10 +1591,12 @@ class Gateway:
                 task.cancel()
 
     async def _session(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                       initial: bytes = b"", tenant_id: str = "") -> None:
+                       initial: bytes = b"", tenant_id: str = "", handed: bool = False) -> None:
         session = Session(self, reader, writer, initial)
         self.sessions.add(session)
         self.track(session, tenant_id)
+        if handed:
+            self._arrived(tenant_id)
         try:
             await session.run()
         finally:

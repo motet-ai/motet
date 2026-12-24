@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     The signed-in person's own schedules and saved workflows: list their
@@ -49,6 +49,8 @@ export type MySchedule = {
   recurring_until: string | null;
   cron_expression: string | null;
   interval_seconds: number | null;
+  /** How often a recurring schedule fires, in the server's words; null for a one-time one (see ``scheduled_at``). */
+  repeats?: string | null;
   consecutive_failures: number;
   last_error: string | null;
   /** Who made it: the one person who can allow its runs to use their accounts. */

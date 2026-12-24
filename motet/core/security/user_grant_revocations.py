@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-18
 
 Description:
     The revocation store user grants are checked against where the platform
@@ -55,6 +55,11 @@ Notes:
       plus the clock skew). Seats have no access to either.
     - A revoked grant's record row expires with the key, so a rebuild
       restores it with its remaining time and never one already dead.
+    - The grants API's disable and enable routes call
+      ``principal_cutoffs.disable_person`` / ``enable_person``, which change
+      this store and the record the API checks an identity provider's token
+      against. Removing a member (the People API) calls this module alone:
+      the stack's own sign-in ends that person's token.
     - A read that fails is a refusal (``revocation_unknown``), never a pass;
       so is a read on a tenant whose Valkey lost the store before it is
       restored (its ``{tid}:kv:built`` marker is missing): one round trip

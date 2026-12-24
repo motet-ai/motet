@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-22
 
 Description:
     Command data model for ``core.agent_loop`` / ``run_agent``. Provides
@@ -81,6 +81,27 @@ class AgentData(MessageFieldMixin, BaseCommandData):
         default=None,
         description="Parent agent identity for nested sub-agents.",
     )
+    holds_conversation: bool = Field(
+        default=False,
+        description=(
+            "Set by core.spawn_agents: the run is a sub-agent in a conversation of its own, which it holds while it "
+            "works, so a message the person sends there joins its loop."
+        ),
+    )
+    asked: bool = Field(
+        default=False,
+        description=(
+            "The input is a request to a sub-agent that has worked before: the loop reads its "
+            "conversation's stored turns first and stores the request there."
+        ),
+    )
+    reports_to: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Set by core.spawn_agents with wait false: the conversation and work record of the loop that started this "
+            "sub-agent, where it puts its result."
+        ),
+    )
     base_stream_key: Optional[str] = Field(
         default=None,
         description="Base stream key; agent scopes it per agent_id. When None, derived from motet.task_id.",
@@ -107,6 +128,13 @@ class AgentData(MessageFieldMixin, BaseCommandData):
     tool_filter_metadata: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Filter metadata for discovery mode (exclude_tools, exclude_workflows, required_tools, required_workflows, prefix, category). Applied when tools is None.",
+    )
+    mentions: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Conversations mentioned by messages that joined this turn while it ran, each with the message's text "
+            "(core.ask_agent may ask them without a confirmation)."
+        ),
     )
     max_iterations: int = Field(
         default=AGENT_MAX_ITERATIONS,

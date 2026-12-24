@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-17
 
 Description:
     A tenant's work is spread over its seats. The router takes
@@ -39,12 +39,12 @@ import pytest
 from motet.core.distributed.worker_readiness import WorkerInfo, WorkerState
 from motet.core.workers.routing import worker_router as wr
 from motet.core.workers.routing.strategies import STRATEGY_REGISTRY, get_strategy
-from motet.core.workers.routing.strategies.base import RoutingContext, RoutingPriority
+from motet.core.workers.routing.strategies.base import RoutingContext
 from motet.core.workers.routing.strategies.spread import SeatSpreadStrategy
 
 
 def _context(component: str = "bundle:sales", tenant: str = "acme", **kw: Any) -> RoutingContext:
-    return RoutingContext(command_type="sales.lookup", component=component, priority=RoutingPriority.NORMAL,
+    return RoutingContext(command_type="sales.lookup", component=component,
                           timeout_seconds=30, tenant_id=tenant, **kw)
 
 
@@ -117,8 +117,7 @@ def test_a_bundles_calls_reach_both_of_its_seats(monkeypatch: pytest.MonkeyPatch
                         lambda workers, context: (list(workers), SimpleNamespace(get_killer_filter=lambda: None)))
     context = SimpleNamespace(target_worker_id=None, require_specific_worker=False, tenant_id="acme",
                               component="bundle:sales", session_id=None, avoid_worker_ids=None,
-                              preferred_worker_ids=None, priority=RoutingPriority.NORMAL, preferred_region=None,
-                              max_cost=None)
+                              preferred_region=None, max_cost=None)
     monkeypatch.setattr(wr.RoutingContext, "from_command", staticmethod(lambda command: context))
 
     served: Counter = Counter()
@@ -142,8 +141,7 @@ def test_a_tenants_turns_reach_each_of_its_worker_seats(monkeypatch: pytest.Monk
                         lambda workers, context: (list(workers), SimpleNamespace(get_killer_filter=lambda: None)))
     context = SimpleNamespace(target_worker_id=None, require_specific_worker=False, tenant_id="acme",
                               component="core", session_id=None, avoid_worker_ids=None,
-                              preferred_worker_ids=None, priority=RoutingPriority.NORMAL, preferred_region=None,
-                              max_cost=None)
+                              preferred_region=None, max_cost=None)
     monkeypatch.setattr(wr.RoutingContext, "from_command", staticmethod(lambda command: context))
 
     served = Counter(router.route_command(SimpleNamespace()).selected_worker["worker_id"] for _ in range(9))

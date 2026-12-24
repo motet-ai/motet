@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-19
 
 Description:
     Taskiq tasks for distributed command processing, execution, and coordination.
@@ -1119,6 +1119,10 @@ def _process_distributed_command_body(
         # Deserialize the command
         try:
             command = DistributedCommand.deserialize_from_transport(command_data)
+            # The budget a slice hands its children counts from when this slice started: the
+            # context's ``created_at`` is when the command was made, before any queue wait or
+            # earlier slice of a resumable command.
+            command.distribution_started_at = datetime.utcnow()
             if audit is not None:
                 audit.note_command(command)  # what it acts on, for its final audit event
             logger.debug(

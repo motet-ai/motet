@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-21
+Last Modified: 2026-12-18
 
 Description:
     Pydantic request and response models for the text embedding server.
@@ -23,7 +23,8 @@ Notes:
     - The first implementation is text-only. Multimodal request models should
       be added here later without changing the text endpoint contract.
     - ``/healthz`` includes ``motet_version`` so ``GET /api/v1/version`` can
-      compare this process to the API.
+      compare this process to the API, and ``machine`` and ``text_backbone``,
+      which together name the arithmetic behind this server's vectors.
 """
 
 from __future__ import annotations
@@ -102,4 +103,17 @@ class HealthResponse(BaseModel):
     motet_version: str = Field(
         ...,
         description="Motet product version of this embedding-server process",
+    )
+    machine: str = Field(
+        ...,
+        description="CPU architecture this process runs on.",
+        json_schema_extra={"example": "x86_64"},
+    )
+    text_backbone: str = Field(
+        ...,
+        description=(
+            "How the default model's text backbone computes: float32, or int8 on a named quantized engine. "
+            "Vectors from servers that differ in machine or text_backbone are close but not equal."
+        ),
+        json_schema_extra={"example": "int8-x86"},
     )

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-18
 
 Description:
     Local embedding backend implementations for the Motet runtime: a
@@ -39,6 +39,12 @@ Notes:
       ``max_batch_tokens`` padded tokens, longest first, so one encode's peak
       memory depends on the budget and not on how many long texts a request
       holds.
+    - ``text_backbone`` says how a loaded model's text backbone computes:
+      ``float32``, or ``int8-<engine>`` for the quantized engine it was
+      packed for (``int8-x86`` on an x86 CPU, ``int8-qnnpack`` on ARM). The
+      engines' integer arithmetic differs, so the same text gets slightly
+      different vectors on each, and a search can rank its results in a
+      different order.
     - ``text_threads`` and ``batch_threads`` set the torch threads an
       ``embed`` and an ``embed_batch`` run on (``use_encode_threads``), on
       the calling thread only: torch's OpenMP thread count belongs to the
@@ -213,6 +219,7 @@ class InProcessEmbeddingService:
         self.text_threads = text_threads
         self.batch_threads = batch_threads
         self._models: dict[str, Any] = {}
+        self._text_backbones: dict[str, str] = {}
         logger.info("InProcessEmbeddingService initialized", default_model=default_model,
                     int8_text_backbone=int8_text_backbone, max_batch_tokens=max_batch_tokens,
                     text_threads=text_threads, batch_threads=batch_threads)
@@ -229,10 +236,13 @@ class InProcessEmbeddingService:
             context_tokens = KNOWN_MODEL_CONTEXT_TOKENS.get(model_name)
             if context_tokens is not None:
                 model.max_seq_length = context_tokens
+            backbone = "float32"
             if model_name == self._int8_text_backbone:
                 quantized = quantize_text_backbone(model)
+                backbone = f"int8-{torch.backends.quantized.engine}"
                 logger.info("embedding_text_backbone_quantized", model=model_name, modules=quantized,
                             engine=torch.backends.quantized.engine)
+            self._text_backbones[model_name] = backbone
             self._models[model_name] = model
             logger.info("Embedding model loaded successfully", model=model_name,
                         max_seq_length=model.max_seq_length)
@@ -354,6 +364,17 @@ class InProcessEmbeddingService:
                 exc_info=True,
             )
             raise RuntimeError(f"Batch embedding generation failed: {e}") from e
+
+    def text_backbone(self, model: Optional[str] = None) -> str:
+        """How a model's text backbone computes: ``float32``, or ``int8-<engine>`` (``int8-x86``, ``int8-qnnpack``).
+
+        Loads the model when it is not loaded: the answer is what this process embeds with, not what it was
+        configured to.
+        """
+        model_name = model or self.default_model
+        if model_name not in self._text_backbones:
+            run_blocking_io(lambda: self._get_model(model_name))
+        return self._text_backbones[model_name]
 
     def get_embedding_dimension(self, model: Optional[str] = None) -> int:
         """

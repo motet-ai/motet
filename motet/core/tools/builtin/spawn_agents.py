@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
-    Parallel sub-agent fan-out as an ordinary tool.
+    Sub-agents as an ordinary tool: one, or several in parallel.
 
     The calling loop names concrete work items; each becomes one sub-agent
     running on its own Taskiq worker via the ``agent_loop`` command. Children write
@@ -118,6 +118,11 @@ Notes:
     - A child's kept workspaces (its code workspace and each skill's) are
       the parent conversation's (``workspace_exec.resolve_workspace``), so
       children read the files the parent made and the parent sees theirs.
+    - **The person can write to a running child** in its conversation: the
+      child holds it (``AgentData.holds_conversation``), reads the message at
+      its next step, and stores its own reply. Its row carries
+      ``person_messages``, and the observation shows them above the
+      write-up, so the parent knows the child was redirected.
     - Width is capped by ``MAX_FANOUT_WIDTH``. Over the cap the call is rejected
       with the limit stated, rather than silently truncating declared work.
     - **Partial failure is recovered, not propagated.** ``join`` raises when any
@@ -130,7 +135,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -143,6 +148,7 @@ from motet.core.agents.registry import (
 )
 from motet.core.types import AUTHORED_PROMPT_KEY, Message
 
+from ..name_hints import model_tool_name
 from ..presentation import normalize_tool_name
 from ..protocol import err, ok
 from ..registry import ToolRegistry
@@ -151,6 +157,8 @@ from motet.core.commands.context import get_motet_context_optional
 logger = structlog.get_logger(__name__)
 
 TOOL_NAME = "core.spawn_agents"
+#: Tools a sub-agent never has: it starts no sub-agents, so it has none to write to.
+NOT_FOR_SUBAGENTS = (TOOL_NAME, "core.ask_agent", "core.message_agent", "core.start_conversation")
 
 # Width rail. Each task is a worker slot held for the duration of the fan-out,
 # so an unbounded list starves the pool until gather timeout (ADR-0023 Risk 5).
@@ -183,9 +191,11 @@ def _persist_spawn_children(
     tasks: Sequence[Any],
     entries: List[Dict[str, Any]],
     child_cids: Sequence[str],
+    child_ids: Sequence[str],
     brief_written: Optional[Set[str]] = None,
+    replies_stored: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Persist each successful child reply on its isolated conversation and return parent pointers."""
+    """Persist each successful child reply the child did not store itself, and return parent pointers."""
     if not getattr(motet, "memory", None):
         return []
     from motet.core.conversations.children import (
@@ -217,8 +227,9 @@ def _persist_spawn_children(
             child_cid=child_cid,
             reply_text=text,
             instruction=instruction,
+            title=getattr(tasks[index], "title", "") if index < len(tasks) else "",
             registry_agent_id=registry_agent,
-            pointer_agent_id=spawn_child_id(parent_agent_id, index),
+            pointer_agent_id=child_ids[index],
             surface_id=surface_id,
             brief_written=child_cid in written,
             thinking_text=str(entry.get("thinking_text") or "") or None,
@@ -226,10 +237,15 @@ def _persist_spawn_children(
             model_calls=entry.get("model_calls"),
             tool_summaries=entry.get("tool_summaries") or None,
             cost_usd=entry.get("cost_usd"),
+            reply_stored=child_cid in (replies_stored or set()),
         )
         if pointer:
             pointers.append(pointer)
     return pointers
+
+
+#: A sub-agent chat's given title, at most.
+MAX_TITLE_CHARS = 60
 
 
 class SpawnTask(BaseModel):
@@ -242,6 +258,13 @@ class SpawnTask(BaseModel):
         description=(
             "Self-contained instruction for one sub-agent. The sub-agent sees "
             "only this text, not the conversation, so name any context it needs."
+        ),
+    )
+    title: str = Field(
+        default="",
+        description=(
+            "A few words that name this sub-agent's chat in the user's list, telling it apart from the others, "
+            "such as 'Acme pricing'. Without one the chat is named after the instruction's first words."
         ),
     )
     tools: List[str] = Field(
@@ -267,6 +290,16 @@ class SpawnTask(BaseModel):
         ),
     )
 
+    @field_validator("title")
+    @classmethod
+    def _short_title(cls, value: str) -> str:
+        """One line, cut to what the chat list shows rather than refused."""
+        return " ".join(value.split())[:MAX_TITLE_CHARS]
+
+    @property
+    def chat_title(self) -> str:
+        return self.title or self.instruction
+
     @field_validator("tools")
     @classmethod
     def _canonical_tool_names(cls, value: List[str]) -> List[str]:
@@ -289,11 +322,22 @@ class SpawnAgentsParams(BaseModel):
     tasks: List[SpawnTask] = Field(
         ...,
         description=(
-            "Independent work items to run in parallel, one sub-agent each. Use "
-            "for work whose parts do not depend on each other's results."
+            "Work items, one sub-agent each. Several run in parallel, so they "
+            "must not depend on each other's results."
         ),
-        min_length=2,
+        min_length=1,
         max_length=MAX_FANOUT_WIDTH,
+    )
+    wait: bool = Field(
+        default=True,
+        description=(
+            "True returns every result together once all sub-agents have finished. "
+            "False returns their conversation ids at once and lets you go on "
+            "working: each result comes to you by itself when that sub-agent is "
+            "done, and core.message_agent can tell a running one something. Use "
+            "false when there is something useful to do meanwhile, or when one "
+            "result may change what the others should do."
+        ),
     )
 
     @field_validator("tasks", mode="before")
@@ -372,7 +416,7 @@ def _allowed_declared_tools(
     """Declared names the parent could itself call, minus discovery meta tools."""
     excluded = {
         *(parent_filter_metadata.get("exclude_tools") or []),
-        TOOL_NAME,
+        *NOT_FOR_SUBAGENTS,
         *_always_sticky_tool_names(),
     }
     return list(dict.fromkeys(name for name in declared_tools if name and name not in excluded))
@@ -432,7 +476,7 @@ def _child_filter_metadata(
     """
     sticky = _always_sticky_tool_names()
     child = dict(parent_filter_metadata)
-    excluded = {*(child.get("exclude_tools") or []), TOOL_NAME}
+    excluded = {*(child.get("exclude_tools") or []), *NOT_FOR_SUBAGENTS}
     if caged:
         excluded.update(sticky)
     child["exclude_tools"] = sorted(excluded)
@@ -475,6 +519,7 @@ def _normalize_tasks(raw_tasks: Any) -> List[SpawnTask]:
             declared = item.get("tools")
             candidate = SpawnTask(
                 instruction=instruction,
+                title=str(item.get("title") or ""),
                 tools=[str(t) for t in declared if str(t or "").strip()]
                 if isinstance(declared, list)
                 else [],
@@ -488,6 +533,7 @@ def _normalize_tasks(raw_tasks: Any) -> List[SpawnTask]:
             tasks.append(
                 SpawnTask(
                     instruction=instruction,
+                    title=candidate.title,
                     tools=list(candidate.tools),
                     discover=candidate.discover,
                 )
@@ -587,7 +633,27 @@ def _tools_used(result: Any) -> List[str]:
     return list(dict.fromkeys(names))
 
 
-def _collect_snapshot_state(results: Sequence[Any]) -> tuple[Dict[str, Any], List[str]]:
+def child_answer(raw: Any) -> Dict[str, Any]:
+    """What a sub-agent's loop answered, as its row holds it; empty when it stopped without an answer."""
+    writeup = _summarize(raw)
+    finalized = isinstance(raw, dict) and bool(raw.get("finalized")) and bool(writeup)
+    if _stop_reason(raw) in INCOMPLETE_STOP_REASONS and not finalized:
+        # Scaffolding text ("Maximum iterations reached…"), not an answer.
+        # A successful tools-off finalize is findings and is counted as one.
+        return {}
+    return {
+        "response": writeup,
+        "tools_used": _tools_used(raw),
+        "stop_reason": _stop_reason(raw),
+        "thinking_text": _thinking_text(raw),
+        "thinking_ms": _thinking_ms(raw),
+        "model_calls": _model_calls(raw),
+        "tool_summaries": _tool_summaries(raw),
+        "cost_usd": _cost_usd(raw),
+    }
+
+
+def collect_snapshot_state(results: Sequence[Any]) -> tuple[Dict[str, Any], List[str]]:
     """Merge snapshot-tool cache entries from every child loop result."""
     from ..cache_control import inherit_snapshot_cache
 
@@ -605,7 +671,7 @@ def _collect_snapshot_state(results: Sequence[Any]) -> tuple[Dict[str, Any], Lis
     return merged_cache, merged_signatures
 
 
-def _store_full_fanin(motet: Any, full_entries: List[Dict[str, Any]]) -> Optional[str]:
+def store_full_fan_in(motet: Any, full_entries: List[Dict[str, Any]]) -> Optional[str]:
     """Persist uncapped results so the parent can artifact_read the rest."""
     store = getattr(motet, "artifact_store", None)
     if store is None or not hasattr(store, "put"):
@@ -642,8 +708,17 @@ def _format_observation(res: Dict[str, Any]) -> str:
     inner = res.get("result")
     if not isinstance(inner, dict):
         return "spawn_agents(ok)"
+    started = inner.get("started")
+    if isinstance(started, list):
+        rows = [f"{index}. {row.get('conversation_id')}: {row.get('title')}" for index, row in enumerate(started, start=1)]
+        return "\n".join([str(inner.get("note") or ""), *rows])
+    return format_observation(inner.get("results") or [])
+
+
+def format_observation(rows: Sequence[Any]) -> str:
+    """The write-ups of some sub-agents as prose, in order."""
     lines: List[str] = []
-    for index, entry in enumerate(inner.get("results") or [], start=1):
+    for index, entry in enumerate(rows, start=1):
         if not isinstance(entry, dict):
             continue
         status = entry.get("status") or "unknown"
@@ -652,6 +727,12 @@ def _format_observation(res: Dict[str, Any]) -> str:
         if reason:
             header += f" ({reason})"
         lines.append(header.strip())
+        if entry.get("child_conversation_id"):
+            lines.append(f"conversation_id: {entry['child_conversation_id']}")
+        told = entry.get("person_messages") or []
+        if told:
+            lines.append("The person wrote to this sub-agent while it worked, and its result follows that:")
+            lines.extend(f"- {text}" for text in told)
         response = str(entry.get("response") or "").strip()
         if response:
             lines.append(response)
@@ -689,16 +770,14 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
     # bad shape or count is already rejected with Pydantic's wording. They stay
     # for the two cases that reach here anyway — direct `run_spawn_agents`
     # calls, which skip that layer, and whitespace-only instructions, which
-    # satisfy `minItems: 2` and so are invisible to the schema.
+    # satisfy `minItems: 1` and so are invisible to the schema.
     if not isinstance(params.get("tasks"), list):
         return err("spawn_agents requires a 'tasks' list of work items.")
 
     tasks = _normalize_tasks(params.get("tasks"))
-    if len(tasks) < 2:
-        return err(
-            "spawn_agents needs at least 2 non-empty tasks. For a single piece of "
-            "work, call the tool it needs directly."
-        )
+    in_background = params.get("wait") is False
+    if not tasks:
+        return err("spawn_agents needs at least 1 non-empty task.")
     if len(tasks) > MAX_FANOUT_WIDTH:
         # Reject rather than truncate: silently dropping declared work would let
         # the model believe it ran. The schema's maxItems is what the model
@@ -725,42 +804,28 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             "or use a workflow for declared parallel steps."
         )
 
-    from motet.core.commands.response_models import GatherExecutionError
-    from motet.core.reasoning.react import AgentData, agent_loop
-    from motet.core.reasoning.react.agent_data import (
-        DEFAULT_MODEL_NAME,
-        DEFAULT_MODEL_PROVIDER,
-    )
+    from motet.core.orchestration.turn.background_subagents import MAX_AT_ONCE, TOO_MANY, started_so_far
+    from motet.core.orchestration.turn.background_work import LOOP_METADATA_KEY, needs_a_loop, running_loop
+
+    loop = running_loop(motet) if in_background else None
+    if in_background and loop is None:
+        return err(needs_a_loop("Sub-agents can work"))
+    # A loop may start more while the first are at work: each has an id, and a stream, of its own.
+    before, at_work = started_so_far(loop) if loop is not None else (0, 0)
+    if at_work + len(tasks) > MAX_AT_ONCE and loop is not None:
+        return err(TOO_MANY)
+
     from motet.core.reasoning.reasoning_events import emit_reasoning_event
 
-    # One catalog per task. Default: declared names that resolve become
-    # AgentData.tools (the cage). discover=True, or no declared names, keeps
-    # the required_tools pin and stays on the discovery path.
-    allowed_by_task = [
-        _allowed_declared_tools(parent_filter_metadata, task.tools) for task in tasks
-    ]
-    wants_discovery = [
-        bool(task.discover) or not allowed_by_task[index]
-        for index, task in enumerate(tasks)
-    ]
-    schemas_by_task = [
-        None
-        if wants_discovery[index]
-        else resolve_child_tool_schemas(motet, allowed_by_task[index])
-        for index in range(len(tasks))
-    ]
-    child_filters = [
-        _child_filter_metadata(
-            parent_filter_metadata,
-            task.tools,
-            caged=schemas_by_task[index] is not None,
-        )
-        for index, task in enumerate(tasks)
-    ]
+    catalogs = [child_catalog(motet, parent_filter_metadata, task.tools, discover=task.discover) for task in tasks]
+    allowed_by_task = [catalog.allowed for catalog in catalogs]
+    wants_discovery = [catalog.discover for catalog in catalogs]
+    schemas_by_task = [catalog.schemas for catalog in catalogs]
+    child_filters = [catalog.filter_metadata for catalog in catalogs]
 
     parent_agent_id = metadata.get("agent_id") or "agent"
     stream_key = getattr(motet, "stream_key", None)
-    parent_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    parent_metadata = {key: value for key, value in metadata.items() if key != LOOP_METADATA_KEY}
     parent_cid = str(getattr(motet, "conversation_id", None) or "").strip()
     children_by_index: List[Any] = []
     if parent_cid:
@@ -777,12 +842,14 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
                 create_child_conversation(
                     motet,
                     instruction=task.instruction,
+                    title=task.title,
                     registry_agent_id=registry_agent,
-                    pointer_agent_id=spawn_child_id(parent_agent_id, index),
+                    pointer_agent_id=spawn_child_id(parent_agent_id, before + index),
                     surface_id=surface_id,
                     kind=SPAWN_CHILD_KIND,
                     turn_agent_id=CORE_SUBAGENT_ID,
                     spawn_contract={
+                        "agent_id": spawn_child_id(parent_agent_id, before + index),
                         "discover": wants_discovery[index],
                         "tools": list(allowed_by_task[index]),
                         "tool_filter_metadata": child_filters[index],
@@ -811,9 +878,9 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
         motet,
         strategy="agentic_loop",
         step=1,
-        thought=f"Running {len(tasks)} tasks in parallel",
+        thought=f"Running {len(tasks)} tasks in parallel" if len(tasks) > 1 else "Running one sub-agent",
         action="spawn_agents",
-        observation="; ".join(t.instruction[:80] for t in tasks),
+        observation="; ".join(t.chat_title[:80] for t in tasks),
         stream_key=stream_key,
         spawn_children=early_pointers or None,
     )
@@ -830,59 +897,163 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
         task_id=getattr(motet, "task_id", None),
     )
 
-    child_ids = [spawn_child_id(parent_agent_id, index) for index in range(len(tasks))]
-    rails = _subagent_loop_rails()
+    child_ids = [spawn_child_id(parent_agent_id, before + index) for index in range(len(tasks))]
     calls = []
     for index, task in enumerate(tasks):
-        child_data = AgentData(
-            agent_id=child_ids[index],
+        child = children_by_index[index]
+        calls.append(child_call(
+            motet,
+            metadata=parent_metadata,
             parent_agent_id=parent_agent_id,
-            use_task_stream=True,
-            base_stream_key=stream_key,
-            metadata={
-                **parent_metadata,
-                "agent_id": child_ids[index],
-                "parent_agent_id": parent_agent_id,
-                **(
-                    {
-                        "parent_conversation_id": children_by_index[index].parent_conversation_id,
-                        "root_conversation_id": children_by_index[index].root_conversation_id,
-                    }
-                    if children_by_index[index] is not None
-                    else {}
-                ),
-            },
-            input=task.instruction,
-            # Worker brief only. The parent transcript would make a child
-            # re-answer the user's original question; an empty history would
-            # let the loop inject the Motet assistant fallback (MUST fetch
-            # via http_get_browser). Same string on every sibling so the
-            # system prefix stays cacheable; declared tools are already on
-            # required_tools.
-            conversation_history=_child_conversation_history(
-                discover=wants_discovery[index]
-            ),
+            child_id=child_ids[index],
+            child_cid=child_cids[index],
+            lineage=(child.parent_conversation_id, child.root_conversation_id) if child is not None else None,
+            instruction=task.instruction,
+            discover=wants_discovery[index],
             tool_filter_metadata=child_filters[index],
-            # None keeps discovery. A list (even of one schema) is the cage:
-            # the loop will not rebuild a shortlist or persist it onto the
-            # parent conversation.
-            tools=schemas_by_task[index],
-            max_iterations=rails["max_iterations"],
-            max_tools=rails["max_tools"],
-            max_cost_usd=rails["max_cost_usd"],
-            max_prompt_tokens=rails["max_prompt_tokens"],
-            max_tool_time_ms=rails["max_tool_time_ms"],
-            model_provider=metadata.get("model_provider") or DEFAULT_MODEL_PROVIDER,
-            model_name=metadata.get("model_name") or DEFAULT_MODEL_NAME,
-            model_profile_name=metadata.get("model_profile_name"),
-            enable_thinking=bool(metadata.get("enable_thinking", False)),
-            reasoning_effort=metadata.get("reasoning_effort") or "medium",
-        )
-        child_cid = child_cids[index]
-        if child_cid:
-            calls.append(agent_loop(data=child_data, conversation_id=child_cid))
-        else:
-            calls.append((agent_loop, child_data))
+            tool_schemas=schemas_by_task[index],
+            # The child's own conversation, with its brief stored: the person can write to it there.
+            # One that works in the background always holds it: that is where its messages and its result go through.
+            holds_conversation=loop is not None or child_cids[index] in brief_written,
+            loop=loop,
+        ))
+    return run_children(
+        motet, loop=loop, tasks=tasks, calls=calls, child_cids=child_cids, child_ids=child_ids,
+        brief_written=brief_written, pointers=early_pointers, parent_agent_id=str(parent_agent_id),
+        undeclared=undeclared,
+    )
+
+
+class ChildCatalog(NamedTuple):
+    """The tools a sub-agent may use, as the calling turn may hand them on."""
+
+    allowed: List[str]
+    discover: bool
+    schemas: Optional[List[Any]]
+    filter_metadata: Dict[str, Any]
+
+
+def child_catalog(
+    motet: Any, parent_filter_metadata: Dict[str, Any], declared: Sequence[str], *, discover: bool,
+) -> ChildCatalog:
+    """One sub-agent's catalog. Declared names that resolve become ``AgentData.tools`` (the cage).
+
+    ``discover``, or no name the parent may hand on, keeps the required_tools pin and stays on
+    the discovery path.
+    """
+    allowed = _allowed_declared_tools(parent_filter_metadata, declared)
+    discover = bool(discover) or not allowed
+    schemas = None if discover else resolve_child_tool_schemas(motet, allowed)
+    return ChildCatalog(allowed, discover, schemas, _child_filter_metadata(
+        parent_filter_metadata, declared, caged=schemas is not None))
+
+
+def child_call(
+    motet: Any,
+    *,
+    metadata: Dict[str, Any],
+    parent_agent_id: str,
+    child_id: str,
+    child_cid: str,
+    lineage: Optional[Tuple[Optional[str], Optional[str]]],
+    instruction: str,
+    discover: bool,
+    tool_filter_metadata: Dict[str, Any],
+    tool_schemas: Optional[List[Any]],
+    holds_conversation: bool,
+    loop: Any,
+    asked: bool = False,
+) -> Any:
+    """One sub-agent's loop command: a new one's, or a finished one's that is asked again (``asked``).
+
+    ``metadata`` is the calling turn's without its loop, ``lineage`` the child's parent and root
+    conversation, and ``loop`` the calling loop when the child works in the background.
+    """
+    from motet.core.orchestration.turn.background_subagents import reports_to
+    from motet.core.reasoning.react import AgentData, agent_loop
+    from motet.core.reasoning.react.agent_data import DEFAULT_MODEL_NAME, DEFAULT_MODEL_PROVIDER
+
+    rails = _subagent_loop_rails()
+    parent, root = lineage or (None, None)
+    child_data = AgentData(
+        agent_id=child_id,
+        parent_agent_id=parent_agent_id,
+        use_task_stream=True,
+        base_stream_key=getattr(motet, "stream_key", None),
+        metadata={
+            **{key: value for key, value in metadata.items() if key != "mentions"},  # the person named it to the parent
+            "agent_id": child_id,
+            "parent_agent_id": parent_agent_id,
+            **({"parent_conversation_id": parent, "root_conversation_id": root} if lineage is not None else {}),
+        },
+        input=instruction,
+        holds_conversation=holds_conversation,
+        asked=asked,
+        reports_to=reports_to(loop, child_id) if loop is not None else None,
+        # Worker brief only. The parent transcript would make a child
+        # re-answer the user's original question; an empty history would
+        # let the loop inject the Motet assistant fallback (MUST fetch
+        # via http_get_browser). Same string on every sibling so the
+        # system prefix stays cacheable; declared tools are already on
+        # required_tools.
+        conversation_history=_child_conversation_history(discover=discover),
+        tool_filter_metadata=tool_filter_metadata,
+        # None keeps discovery. A list (even of one schema) is the cage:
+        # the loop will not rebuild a shortlist or persist it onto the
+        # parent conversation.
+        tools=tool_schemas,
+        max_iterations=rails["max_iterations"],
+        max_tools=rails["max_tools"],
+        max_cost_usd=rails["max_cost_usd"],
+        max_prompt_tokens=rails["max_prompt_tokens"],
+        max_tool_time_ms=rails["max_tool_time_ms"],
+        model_provider=metadata.get("model_provider") or DEFAULT_MODEL_PROVIDER,
+        model_name=metadata.get("model_name") or DEFAULT_MODEL_NAME,
+        model_profile_name=metadata.get("model_profile_name"),
+        enable_thinking=bool(metadata.get("enable_thinking", False)),
+        reasoning_effort=metadata.get("reasoning_effort") or "medium",
+    )
+    if child_cid:
+        return agent_loop(data=child_data, conversation_id=child_cid)
+    return (agent_loop, child_data)
+
+
+def run_children(
+    motet: Any,
+    *,
+    loop: Any,
+    tasks: Sequence[SpawnTask],
+    calls: List[Any],
+    child_cids: Sequence[str],
+    child_ids: Sequence[str],
+    brief_written: Set[str],
+    pointers: List[Dict[str, Any]],
+    parent_agent_id: str,
+    undeclared: int,
+) -> Dict[str, Any]:
+    """Start the sub-agents' commands and return the tool's envelope.
+
+    With ``loop`` they work in the background. Without, the call waits for them: a sub-agent that
+    waits for an approval makes the parent turn wait, and the rest fan in.
+    """
+    if loop is not None:
+        from motet.core.orchestration.turn.background_subagents import start_in_background
+
+        refusal = start_in_background(motet, loop, dict(zip(child_cids, calls)))
+        if refusal:
+            return err(refusal)
+        envelope = ok({
+            "started": [{"conversation_id": cid, "title": task.chat_title[:80]} for cid, task in zip(child_cids, tasks)],
+            "note": (f"{len(tasks)} sub-agent{'s are' if len(tasks) > 1 else ' is'} working. Each result comes to you by "
+                     "itself when it is ready: do not wait, poll or start the same work again. Go on with something "
+                     "else, or, if there is nothing to do, say so in a sentence and end your turn: you continue when a "
+                     f"result arrives. To tell a running one something, call {model_tool_name('core.tool_call')} with "
+                     "tool_name \"core.message_agent\" and its conversation_id and your message."),
+        }, meta={"task_count": len(tasks), "spawn_children": pointers})
+        envelope["text"] = _format_observation(envelope)
+        return envelope
+
+    from motet.core.commands.response_models import GatherExecutionError
 
     try:
         from motet.core.commands.suspend_policy import suspend_turn_waits
@@ -923,12 +1094,13 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
     }
     if waiting:
         return _wait_for_approvals(
-            motet, tasks=tasks, results=list(results), child_cids=child_cids, brief_written=brief_written,
-            parent_agent_id=str(parent_agent_id), undeclared=undeclared, waiting=waiting,
+            motet, tasks=tasks, results=list(results), child_cids=child_cids, child_ids=child_ids,
+            brief_written=brief_written, parent_agent_id=parent_agent_id, undeclared=undeclared, waiting=waiting,
         )
     return finish_fan_in(
-        motet, tasks=tasks, results=list(results), child_cids=child_cids, brief_written=brief_written,
-        parent_agent_id=str(parent_agent_id), undeclared=undeclared, stream_key=stream_key,
+        motet, tasks=tasks, results=list(results), child_cids=child_cids, child_ids=child_ids,
+        brief_written=brief_written, parent_agent_id=parent_agent_id, undeclared=undeclared,
+        stream_key=getattr(motet, "stream_key", None),
     )
 
 
@@ -938,6 +1110,7 @@ def _wait_for_approvals(
     tasks: Sequence[SpawnTask],
     results: List[Any],
     child_cids: Sequence[str],
+    child_ids: Sequence[str],
     brief_written: Set[str],
     parent_agent_id: str,
     undeclared: int,
@@ -956,6 +1129,7 @@ def _wait_for_approvals(
         "tasks": [task.model_dump(mode="json") for task in tasks],
         "results": results,
         "child_cids": list(child_cids),
+        "child_ids": list(child_ids),
         "brief_written": sorted(brief_written),
         "parent_agent_id": parent_agent_id,
         "undeclared": undeclared,
@@ -964,9 +1138,34 @@ def _wait_for_approvals(
     tools = sorted({name for row in rows for name in row["tool_names"]})
     logger.info("spawn_agents_waiting_for_approval", waiting=len(rows), tools=tools, wait_id=wait_id)
     envelope = ok({"spawn_waiting": {"wait_id": wait_id, "waiting": rows}})
-    envelope["text"] = (f"{len(rows)} of {len(tasks)} sub-agents are waiting for approval to use "
-                        f"{', '.join(tools) or 'a tool'}; the others finished.")
+    needed = ", ".join(tools) or "a tool"
+    envelope["text"] = (f"The sub-agent is waiting for approval to use {needed}." if len(tasks) == 1 else
+                        f"{len(rows)} of {len(tasks)} sub-agents are waiting for approval to use {needed}; "
+                        "the others finished.")
     return envelope
+
+
+def fan_in_row(instruction: str, raw: Any, child_cid: str, *, had_tools: bool = True) -> Dict[str, Any]:
+    """One sub-agent's result as its row: ``success``, ``incomplete`` (it stopped without an answer) or ``error``."""
+    if isinstance(raw, dict) and raw.get("_error"):
+        return {"task": instruction, "status": "error", "response": "",
+                "error": raw.get("message") or "sub-agent failed", "stop_reason": "", "tools_used": []}
+    # What the person told the sub-agent, which its answer may be about instead of the task.
+    told = {"person_messages": raw["person_messages"]} if isinstance(raw, dict) and raw.get("person_messages") else {}
+    answer = child_answer(raw)
+    if not answer:
+        stop_reason = _stop_reason(raw)
+        reason = f"sub-agent stopped early ({stop_reason}) without an answer"
+        if not had_tools:
+            reason += "; it was given no tools and had to search for its own"
+        row: Dict[str, Any] = {"task": instruction, "status": "incomplete", "response": "", "error": reason,
+                               "stop_reason": stop_reason, "tools_used": _tools_used(raw), "cost_usd": _cost_usd(raw),
+                               **told}
+    else:
+        row = {"task": instruction, "status": "success", **answer, **told}
+    if child_cid:
+        row["child_conversation_id"] = child_cid
+    return row
 
 
 def finish_fan_in(
@@ -975,6 +1174,7 @@ def finish_fan_in(
     tasks: Sequence[SpawnTask],
     results: List[Any],
     child_cids: Sequence[str],
+    child_ids: Sequence[str],
     brief_written: Set[str],
     parent_agent_id: str,
     undeclared: int,
@@ -985,65 +1185,27 @@ def finish_fan_in(
     Called by the fan-in, and by a parent turn resuming after its sub-agents' approvals
     (``motet.core.orchestration.turn.subagent_wait``) with the results it waited for.
     """
+    from motet.core.orchestration.turn.subagent_turn import free_lost_subagent
     from motet.core.reasoning.reasoning_events import emit_reasoning_event
 
     parent_cid = str(getattr(motet, "conversation_id", None) or "").strip()
+    replies_stored: Set[str] = set()
     entries: List[Dict[str, Any]] = []
     succeeded = 0
     incomplete = 0
     for index, task in enumerate(tasks):
         raw = results[index] if index < len(results) else None
-        if isinstance(raw, dict) and raw.get("_error"):
-            entries.append(
-                {
-                    "task": task.instruction,
-                    "status": "error",
-                    "response": "",
-                    "error": raw.get("message") or "sub-agent failed",
-                    "stop_reason": "",
-                    "tools_used": [],
-                }
-            )
-            continue
-
-        stop_reason = _stop_reason(raw)
-        writeup = _summarize(raw)
-        finalized = isinstance(raw, dict) and bool(raw.get("finalized")) and bool(writeup)
-        if stop_reason in INCOMPLETE_STOP_REASONS and not finalized:
-            # Scaffolding text ("Maximum iterations reached…"), not an answer.
-            # A successful tools-off finalize is findings and is counted below.
+        child_cid = child_cids[index] if index < len(child_cids) else ""
+        entry = fan_in_row(task.instruction, raw, child_cid, had_tools=bool(task.tools))
+        entries.append(entry)
+        if entry["status"] == "error":
+            free_lost_subagent(motet, child_cid)
+        elif entry["status"] == "incomplete":
             incomplete += 1
-            reason = f"sub-agent stopped early ({stop_reason}) without an answer"
-            if not task.tools:
-                reason += "; it was given no tools and had to search for its own"
-            entries.append(
-                {
-                    "task": task.instruction,
-                    "status": "incomplete",
-                    "response": "",
-                    "error": reason,
-                    "stop_reason": stop_reason,
-                    "tools_used": _tools_used(raw),
-                }
-            )
-            continue
-
-        succeeded += 1
-        success_row: Dict[str, Any] = {
-            "task": task.instruction,
-            "status": "success",
-            "response": writeup,
-            "tools_used": _tools_used(raw),
-            "stop_reason": stop_reason,
-            "thinking_text": _thinking_text(raw),
-            "thinking_ms": _thinking_ms(raw),
-            "model_calls": _model_calls(raw),
-            "tool_summaries": _tool_summaries(raw),
-            "cost_usd": _cost_usd(raw),
-        }
-        if index < len(child_cids) and child_cids[index]:
-            success_row["child_conversation_id"] = child_cids[index]
-        entries.append(success_row)
+        else:
+            succeeded += 1
+            if child_cid and isinstance(raw, dict) and raw.get("reply_stored"):
+                replies_stored.add(child_cid)
 
     pointers: List[Dict[str, Any]] = []
     if parent_cid:
@@ -1055,7 +1217,9 @@ def finish_fan_in(
                 tasks,
                 entries,
                 child_cids,
+                child_ids,
                 brief_written=brief_written,
+                replies_stored=replies_stored,
             )
         }
         from motet.core.conversations.children import child_pointer
@@ -1078,8 +1242,9 @@ def finish_fan_in(
             pointers.append(
                 child_pointer(
                     child_cid=child_cid,
-                    agent_id=spawn_child_id(str(parent_agent_id), index),
-                    title=instruction or str(entry.get("task") or ""),
+                    agent_id=child_ids[index],
+                    title=(getattr(tasks[index], "title", "") if index < len(tasks) else "")
+                    or instruction or str(entry.get("task") or ""),
                     preview=str(entry.get("response") or ""),
                     cost_usd=entry.get("cost_usd"),
                     thinking_text=str(entry.get("thinking_text") or "") or None,
@@ -1112,6 +1277,7 @@ def finish_fan_in(
             incomplete=incomplete,
             task_id=getattr(motet, "task_id", None),
         )
+        who = "The sub-agent" if len(tasks) == 1 else f"All {len(tasks)} parallel sub-agents"
         if incomplete == len(tasks):
             # Budget, not breakage. Say so, or the model retries the same shape
             # and buys the same nothing.
@@ -1122,16 +1288,13 @@ def finish_fan_in(
                 else "Narrow each task so it needs fewer steps"
             )
             return err(
-                f"All {len(tasks)} parallel sub-agents ran out of budget before "
-                f"answering. {hint}, or do the work directly in this turn "
-                "instead of fanning out."
+                f"{who} ran out of budget before answering. {hint}, or do the work "
+                "directly in this turn instead."
             )
         first_error = next(
             (e["error"] for e in entries if e.get("error")), "sub-agents failed"
         )
-        return err(
-            f"All {len(tasks)} parallel sub-agents failed. First error: {first_error}"
-        )
+        return err(f"{who} failed. First error: {first_error}")
 
     logger.info(
         "spawn_agents_complete",
@@ -1141,8 +1304,8 @@ def finish_fan_in(
         task_id=getattr(motet, "task_id", None),
     )
 
-    artifact_id = _store_full_fanin(motet, entries)
-    snapshot_cache, snapshot_signatures = _collect_snapshot_state(results)
+    artifact_id = store_full_fan_in(motet, entries)
+    snapshot_cache, snapshot_signatures = collect_snapshot_state(results)
     payload: Dict[str, Any] = {"results": entries}
     if artifact_id:
         payload["artifact_id"] = artifact_id
@@ -1174,8 +1337,12 @@ def register(registry: ToolRegistry) -> None:
         description=(
             "Use this instead of running the same kind of work several times "
             "in a row. Run independent pieces of work at the same time, one "
-            "sub-agent each, and get all their results back together. Use when "
+            "sub-agent each, and get all their results back together, or each "
+            "one as it finishes with wait false. Use when "
             "a request splits into parts that do not depend on each other. "
+            "One task is fine too: when the person asks for a sub-agent, or to "
+            "keep a long self-contained piece of work out of this conversation; "
+            "for a single quick step, call its tool yourself. "
             "Each task needs a self-contained instruction plus the names of "
             "the tools it requires; sub-agents cannot see the conversation or "
             "each other, and one left to find its own tools will usually run "
@@ -1185,7 +1352,7 @@ def register(registry: ToolRegistry) -> None:
             "they write; give each sub-agent its own output file or folder. "
             "Set discover=true on a task only when that "
             "slice may need tools you cannot name. Do not use for steps that "
-            "must happen in order."
+            "must happen in order. To give a finished sub-agent more work, use core.ask_agent."
         ),
         category="orchestration",
         priority=5,
@@ -1215,8 +1382,12 @@ __all__ = [
     "MAX_FANOUT_WIDTH",
     "SpawnAgentsParams",
     "SpawnTask",
+    "collect_snapshot_state",
+    "fan_in_row",
+    "format_observation",
     "register",
     "resolve_child_tool_schemas",
+    "store_full_fan_in",
     "run_spawn_agents",
     "finish_fan_in",
     "spawn_child_id",

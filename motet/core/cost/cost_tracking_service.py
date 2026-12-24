@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-23
 
 Description:
     Cost tracking on the canonical protocol. Each priced model call is
@@ -34,7 +34,7 @@ Usage:
     service = get_cost_tracking_service()
     cost_usd = service.track_model_usage(
         usage=response.usage,
-        execution_provenance={"provider": "openai", "model_name": "gpt-4o-mini", ...},
+        execution_provenance={"provider": "openai", "model_name": "gpt-6-luna", ...},
         tenant_id="acme",
         task_id="task-123",
     )

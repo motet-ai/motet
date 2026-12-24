@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-20
 
 Description:
     The release side of the tenant idle policy: a tenant is quiet when no
@@ -67,6 +67,7 @@ import pytest
 
 from motet.core.distributed import tenant_idle as ti
 from motet.core.distributed.seats.backends import Capability
+from motet.core.distributed.seats.roles import valkey_seat_id
 from motet.core.distributed.seats.registry import MemorySeatStore, SeatRegistry, set_seat_registry
 from motet.core.distributed.worker_readiness import WorkerState
 from motet.core.tenancy.tenant_domains import TenantDomainRecord
@@ -430,6 +431,66 @@ def test_a_move_releases_the_tenant_then_has_the_fleet_rehome_it(monkeypatch: py
     _wire(monkeypatch, backend=plain, infos=[_Info("core_w1", "acme")], domains=[_acme()])
     with pytest.raises(RuntimeError, match="fleet"):
         ti.move_tenant("acme")
+
+
+def test_a_move_sleeps_the_tenants_valkey_first_or_moves_nothing(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """G555: a move with the Valkey up re-homed the workers alone; the next wake started a new worker beside the Valkey."""
+    class _Fleet(_Backend):
+        capabilities = _Backend.capabilities | {Capability.MULTI_HOST}
+
+        def seat_capabilities(self, seat_id):
+            return frozenset(self.capabilities)
+
+        def move_tenant(self, tenant_id: str, host_id: str = "", *, wait_seconds: float = 120.0) -> Dict[str, Any]:
+            self.log.append(("move_tenant", tenant_id, registry.get(valkey_seat_id(tenant_id)).state))
+            return {"tenant_id": tenant_id, "target": host_id, "moved": ["core_w1", valkey_seat_id(tenant_id)], "errors": {}}
+
+    backend = _Fleet(running={"core_w1"})
+    _wire(monkeypatch, backend=backend, infos=[_Info("core_w1", "acme")], domains=[_acme()])
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    registry.record_start(valkey_seat_id("acme"), role="valkey", tenant_id="acme", host_id="fc-host-1")
+    asked: list = []
+
+    def _sleeps(tid, _backend, *, wait_seconds=0.0, registry=None):
+        asked.append((tid, wait_seconds))
+        registry.record_release(valkey_seat_id(tid), "stopped")
+        return {"status": "asleep", "outcome": "stopped", "changed": True, "waited_s": 2.0}
+
+    monkeypatch.setattr(ti, "sleep_tenant_valkey", _sleeps)
+    report = ti.move_tenant("acme", "fc-host-2", push_wait_seconds=30.0)
+    assert asked == [("acme", ti.MOVE_VALKEY_WAIT_S)] and report["valkey"]["status"] == "asleep"
+    assert backend.log[-1] == ("move_tenant", "acme", "stopped")  # the fleet saw it asleep
+    # A Valkey already asleep is not asked again.
+    asked.clear()
+    ti.move_tenant("acme", "fc-host-2")
+    assert asked == [] and backend.log[-1][0] == "move_tenant"
+    # One that will not sleep moves nothing; the fleet is not asked.
+    registry.record_start(valkey_seat_id("acme"), role="valkey", tenant_id="acme", host_id="fc-host-1")
+    monkeypatch.setattr(ti, "sleep_tenant_valkey", lambda *_a, **_kw: {"status": "refused", "reason": "kept awake by its plan"})
+    backend.log.clear()
+    refused = ti.move_tenant("acme", "fc-host-2")
+    assert refused["note"] == "not_moved" and refused["moved"] == [] and not [e for e in backend.log if e[0] == "move_tenant"]
+    assert refused["errors"] == {valkey_seat_id("acme"): "its Valkey did not sleep: kept awake by its plan"}
+    assert sorted(refused["not_moved"]) == sorted(["core_w1", valkey_seat_id("acme")])
+
+
+def test_work_that_needs_every_seat_released_does_not_run_when_one_is_left(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """An emergency key rotation writes nothing while a seat that still reads and writes search is up."""
+    backend = _Backend(running={"core_w1"})
+    _wire(monkeypatch, backend=backend, infos=[_Info("core_w1", "acme")], domains=[_acme()])
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    ran: list = []
+    stuck = {"workers": {"hibernated": [], "errors": {"core_w1": "hibernate timed out"}}, "reason": "x"}
+    monkeypatch.setattr(ti, "_release_locked", lambda *a, **kw: stuck)
+
+    assert ti.release_errors(stuck) == {"core_w1": "hibernate timed out"}
+    with pytest.raises(ti.SeatsNotReleased, match="core_w1") as refused:
+        ti.release_and_run("acme", lambda: ran.append("work"), reason="key rotation", all_released=True)
+    assert ran == [] and refused.value.errors == {"core_w1": "hibernate timed out"}
+    # Without it the work runs on whatever the release reported (a move rehomes what it could release).
+    report, _ = ti.release_and_run("acme", lambda: ran.append("work"), reason="move")
+    assert ran == ["work"] and report is stuck
 
 
 def test_a_move_holds_the_tenant_lock_once_across_the_release_and_the_rehoming(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
@@ -951,6 +1012,44 @@ def test_a_kept_awake_workspace_survives_a_release_while_the_workers_go(
     assert entry["hibernated"] == "core_w1"  # the workers go
     assert entry["workspaces_released"] == ["workspace_other"] and entry["workspaces_kept_awake"] == ["workspace_kept"]
     assert released == ["workspace_other"]  # the kept-awake workspace is never released
+
+
+def test_work_without_workspace_memory_stops_every_workspace_and_drops_kept_memory(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """An emergency key rotation: no managed process may resume holding the old workspace authority."""
+    backend = _Backend(running={"core_w1"})
+    _wire(monkeypatch, backend=backend, infos=[_Info("core_w1", "acme")], domains=[_acme()])
+    _workspace_releases(monkeypatch)
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    _workspace(registry, "workspace_kept", kept_until=time.time() + 3600)
+    _workspace(registry, "workspace_warm")
+    registry.record_release("workspace_warm", "hibernated", snapshot_id="workspace-ws-acme-workspace_warm-1")
+    kept_memory: Dict[str, bool] = {}
+
+    def _release(*, seat_id: str, tenant_id: str, keep_memory: bool, generation: int) -> Dict[str, Any]:
+        kept_memory[seat_id] = keep_memory
+        return {"success": True, "outcome": "stopped"}
+
+    dropped: List[str] = []
+    answers = {"workspace_warm": {"success": True, "snapshot_id": "workspace-ws-acme-workspace_warm-1"}}
+    monkeypatch.setattr(ti, "release_workspace_seat", _release)
+    monkeypatch.setattr(ti, "holds_memory_file", lambda record: record.seat_id == "workspace_warm")
+    monkeypatch.setattr(ti, "drop_memory_file",
+                        lambda *, seat_id, tenant_id, wait_seconds: dropped.append(seat_id) or answers[seat_id])
+    ran: list = []
+
+    report, _ = ti.release_and_run("acme", lambda: ran.append("work"), reason="key rotation", all_released=True,
+                                   workspace_memory=False)
+    assert kept_memory == {"workspace_kept": False}  # stopped, not hibernated, the kept-awake one too
+    assert dropped == ["workspace_warm"] and report["workspace_memory_files"]["dropped"] == ["workspace_warm"]
+    assert ran == ["work"]
+
+    # A memory file that is not dropped leaves a process to resume: the work does not run.
+    answers["workspace_warm"] = {"success": False, "error": "host unreachable"}
+    with pytest.raises(ti.SeatsNotReleased, match="workspace_warm") as refused:
+        ti.release_and_run("acme", lambda: ran.append("again"), reason="key rotation", all_released=True,
+                           workspace_memory=False)
+    assert ran == ["work"] and refused.value.errors == {"workspace_warm": "host unreachable"}
 
 
 def test_an_expired_keep_awake_does_not_spare_its_workspace(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:

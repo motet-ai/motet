@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-22
 
 Description:
     The in-memory stack of the recall experience test, with exchange rows
@@ -41,7 +41,10 @@ Description:
        unless ``include_current`` and passes ``since`` / ``until``; the
        agent tool formats passages with who said them and marks a result
        from outside the query's dates.
-    6. ``core.conversation_get`` returns the conversation's summary to its
+    6. A search of one conversation returns its exchanges with the text of
+       both sides in the order said, shelved or not, and never another
+       person's.
+    7. ``core.conversation_get`` returns the conversation's summary to its
        owner (sentences with their fact ids, when it was written), None
        before there is one and after "don't remember this chat"; another
        person's conversation is refused.
@@ -124,6 +127,9 @@ def _exchange(world: _World, conversation_id: str, turn_id: str, user: str, agen
 def _search(world: _World, question: str, *, conversation_id: str = "conv-now", principal_id: str = PERSON,
             project_id: str = "default", **kwargs: Any) -> Dict[str, Any]:
     ctx = world.context(conversation_id, project_id=project_id, principal_id=principal_id)
+    only = kwargs.pop("only_conversation", None)
+    if only:
+        return cs.search_one_conversation(world.manager, ctx, question, only, **kwargs)
     return cs.search_conversations(world.manager, ctx, question, now=NOW, **kwargs)
 
 
@@ -705,6 +711,61 @@ def test_the_tool_formats_passages_with_who_said_them(world: _World) -> None:
     assert tool._fmt({"results": [], "date_range": {"start": "2026-10-13", "end": None}}).endswith(
         "Nothing in the user's past conversations matched.")
     assert tool._fmt({"error": "down"}) == "conversation_search(error=down)"
+
+
+def test_one_conversation_comes_back_in_full_in_the_order_said(world: _World) -> None:
+    _boat(world, days_ago=5)
+    _exchange(world, "conv-boat", "t2", "Where do we moor it?", "The north pier. Ask for berth 12.", days_ago=1)
+    _exchange(world, "conv-other", "t1", "Is the blue boat fast?", "Fast enough.")
+
+    found = _search(world, "which berth did we pick", only_conversation="conv-boat")
+
+    assert _conversations(found) == ["conv-boat", "conv-boat"]
+    assert [_passages(r)["you"] for r in found["results"]] == [
+        "Should we buy the blue boat or the red sailboat?", "Where do we moor it?"]
+    # Both sides are the stored text, not the best sentence.
+    assert _passages(found["results"][1])["agent"] == "The north pier. Ask for berth 12."
+    assert _passages(found["results"][0])["agent"].endswith("Let's take the blue boat.")
+    # limit keeps the best, still in the order said.
+    one = _search(world, "which berth did we pick", only_conversation="conv-boat", limit=1)
+    assert [_passages(r)["you"] for r in one["results"]] == ["Where do we moor it?"]
+
+
+def test_one_conversation_of_another_person_or_none_stored_is_empty(world: _World) -> None:
+    _boat(world, principal_id="someone-else")
+
+    assert _search(world, "the blue boat", only_conversation="conv-boat")["results"] == []
+    assert _search(world, "the blue boat", only_conversation="conv-never")["results"] == []
+
+
+def test_a_shelved_conversation_is_searched_alone_too(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    row_id = _boat(world)
+    _shelve(world, monkeypatch, row_id, "conv-boat")
+    from motet.core.conversations import shelf
+
+    held = shelf.search_older(TENANT, "default", PERSON, b"", limit=1)[0]
+    monkeypatch.setattr(shelf, "search_shelved", lambda *_a, **_k: held)
+
+    found = _search(world, "the blue boat", only_conversation="conv-boat")
+
+    assert _conversations(found) == ["conv-boat"]
+    assert "budget of 9000 euros" in _passages(found["results"][0])["agent"]
+
+
+def test_the_tool_reads_one_conversation(world: _World) -> None:
+    from motet.core.tools.builtin import conversation_search as tool
+
+    _boat(world)
+    _title("conv-boat", "Boat shopping")
+    ctx = world.context("conv-now")
+    with patch.object(tool, "get_motet_context_optional", return_value=ctx):
+        found = tool.run({"query": "boat", "conversation_id": "conv-boat"})
+        empty = tool.run({"query": "boat", "conversation_id": "conv-never"})
+
+    text = tool._fmt(found)
+    assert text.startswith('conversation_search(n=1, conversation conv-boat "Boat shopping")')
+    assert "  you (agent): The blue boat fits your budget of 9000 euros. Let's take the blue boat." in text
+    assert "Nothing of that conversation can be searched" in tool._fmt(empty)
 
 
 def test_the_tool_needs_a_context() -> None:

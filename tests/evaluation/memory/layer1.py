@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-18
 
 Description:
     Runs every scenario of ``scenarios.yaml`` against the memory code with no
@@ -162,6 +162,17 @@ def check_embedding_server(endpoint: str, timeout: float = 30.0) -> None:
         raise EmbeddingUnavailable(
             f"embedding server {endpoint} is not reachable ({type(exc).__name__}: {exc}); "
             "start it with: docker-compose -f tests/docker-compose.test.yml --profile workers up -d embedding-server"
+        ) from exc
+
+
+def embedding_server_health(endpoint: str, timeout: float = 30.0) -> Dict[str, Any]:
+    """The server's ``/healthz`` answer: its model, and what computes its vectors (``machine``, ``text_backbone``)."""
+    try:
+        with urllib.request.urlopen(f"{endpoint}/healthz", timeout=timeout) as response:
+            return dict(json.loads(response.read()))
+    except Exception as exc:  # noqa: BLE001 - any failure means "not usable"
+        raise EmbeddingUnavailable(
+            f"embedding server {endpoint} did not answer /healthz ({type(exc).__name__}: {exc})"
         ) from exc
 
 

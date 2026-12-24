@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     The vault with Postgres as its record and Valkey as a read-through copy,
@@ -105,6 +105,23 @@ def _read(vault: DistributedVaultService, credential_id: str, *, tenant_id="acme
 # --- read-through -------------------------------------------------------------
 
 
+def test_a_copy_under_a_replaced_master_key_is_read_past_and_replaced(vault, redis, _memory_vault_record, monkeypatch):
+    from dataclasses import replace
+
+    from motet.core.security.vault_service import VaultEncryption, row_binding, sealing_key_id
+
+    _store(vault, "zoom_oauth", {"token": "t1"})
+    assert _read(vault, "zoom_oauth") == {"token": "t1"}  # and Valkey has the copy under the old key
+    row = _memory_vault_record.get("acme", "zoom_oauth")
+    vault.encryption = VaultEncryption("another-master-key-after-the-replacement")
+    _memory_vault_record.put(replace(row, encrypted_data=vault.encryption.encrypt_credential(
+        {"token": "t1"}, row_binding("acme", "zoom_oauth", row.metadata))))
+    assert _read(vault, "zoom_oauth") == {"token": "t1"}
+    copy = redis.hgetall("acme:vault:credential:zoom_oauth")
+    assert sealing_key_id({k if isinstance(k, str) else k.decode(): v if isinstance(v, str) else v.decode()
+                           for k, v in copy.items()}["encrypted_data"]) == vault.encryption.key_id
+
+
 def test_a_cold_cache_fills_from_the_record_and_the_next_read_stays_in_valkey(vault, redis, _memory_vault_record):
     _store(vault, "zoom_oauth", {"token": "t1"})
     assert not redis.exists("acme:vault:metadata:zoom_oauth")  # the write left no copy
@@ -199,19 +216,19 @@ def test_a_platform_rows_change_goes_to_the_platform_channel(vault, events):
 
 
 def test_a_kek_rotation_reaches_the_reader(vault, redis, events):
-    """Storing a new KEK (old one kept as :previous) drops both rows' copies: no reader keeps the old KEK."""
+    """Storing a new KEK (old one kept as :v1) drops both rows' copies: no reader keeps the old KEK."""
     old = {"key": base64.b64encode(b"\x01" * 32).decode()}
     new = {"key": base64.b64encode(b"\x02" * 32).decode()}
     _store(vault, "encryption:tenant:acme", old, principal_id="system", scope=CredentialScope.GLOBAL)
     assert _read(vault, "encryption:tenant:acme", principal_id="system") == old
 
-    _store(vault, "encryption:tenant:acme:previous", old, principal_id="system", scope=CredentialScope.GLOBAL)
+    _store(vault, "encryption:tenant:acme:v1", old, principal_id="system", scope=CredentialScope.GLOBAL)
     _store(vault, "encryption:tenant:acme", new, principal_id="system", scope=CredentialScope.GLOBAL)
 
     assert not redis.exists("acme:vault:credential:encryption:tenant:acme")
     assert _read(vault, "encryption:tenant:acme", principal_id="system") == new
-    assert _read(vault, "encryption:tenant:acme:previous", principal_id="system") == old
-    assert {e["data"]["credential_id"] for e in events} == {"encryption:tenant:acme", "encryption:tenant:acme:previous"}
+    assert _read(vault, "encryption:tenant:acme:v1", principal_id="system") == old
+    assert {e["data"]["credential_id"] for e in events} == {"encryption:tenant:acme", "encryption:tenant:acme:v1"}
 
 
 def test_a_read_that_raced_a_write_cannot_put_the_old_row_back(vault, redis, _memory_vault_record):
@@ -332,7 +349,7 @@ def test_the_change_event_evicts_every_in_process_copy(monkeypatch: pytest.Monke
     monkeypatch.setattr(user_grant_keys, "reset_grant_key_cache", lambda: resets.append(True))
 
     observer = vault_cache_observer.VaultCacheObserver()
-    for credential_id in ("zoom_oauth", "encryption:tenant:acme:previous", "platform:user_grant_signing_key"):
+    for credential_id in ("zoom_oauth", "encryption:tenant:acme:v1", "platform:user_grant_signing_key"):
         observer.on_event(Event(event_type=VAULT_CHANGED_EVENT, source="vault_service", data={"credential_id": credential_id}))
 
     assert list(client._local_cache) == [("alice", "acme", "default", "other")]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-21
 
 Description:
     The error contract callers see. A failure that reaches a client (chat SSE
@@ -140,6 +140,9 @@ class PublicErrorCode(str, Enum):
     ORGANIZATION_NOT_MEMBER = "organization_not_member"
     ORGANIZATION_REQUIRED = "organization_required"
     BUDGET_EXCEEDED = "budget_exceeded"
+    TURN_RUNNING = "turn_running"
+    QUEUE_FULL = "queue_full"
+    NOT_QUEUED = "not_queued"
 
 
 # Seconds a client should wait before retrying. The breaker figure matches the
@@ -163,6 +166,9 @@ class PublicError(BaseModel):
     error_type: Optional[str] = Field(
         default=None, description="Exception type a command raised (command_failed only)"
     )
+    task_id: Optional[str] = Field(
+        default=None, description="The turn that runs in the conversation (turn_running only)"
+    )
 
     def _body(self, message_field: str) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -173,6 +179,8 @@ class PublicError(BaseModel):
         }
         if self.error_type:
             out["error_type"] = self.error_type
+        if self.task_id:
+            out["task_id"] = self.task_id
         return out
 
     def sse_body(self) -> Dict[str, Any]:
@@ -373,6 +381,21 @@ _SPECS: Dict[PublicErrorCode, Dict[str, Any]] = {
         "message": "A spending limit in this organization is reached; an admin can raise it.",
         "retryable": False,
         "http_status": 429,
+    },
+    PublicErrorCode.TURN_RUNNING: {
+        "message": "A turn is running in this conversation. Send this once it has ended.",
+        "retryable": True,
+        "http_status": 409,
+    },
+    PublicErrorCode.QUEUE_FULL: {
+        "message": "This conversation's queue is full. Delete a queued message, or wait for one to run.",
+        "retryable": False,
+        "http_status": 409,
+    },
+    PublicErrorCode.NOT_QUEUED: {
+        "message": "That message is no longer in the queue: its turn has started, or it was deleted.",
+        "retryable": False,
+        "http_status": 409,
     },
 }
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-19
 
 Description:
     Vault Service for the Motet distributed framework: credential storage
@@ -18,7 +18,7 @@ Description:
 Dependencies:
     - motet.core.security.vault_record: the record (Postgres, or the API's
       record endpoint for a master-key holder without a database URL)
-    - cryptography: Fernet encryption of credential data under the master key
+    - cryptography: AES-256-GCM sealing of credential data under the master key
     - redis: the read-through copy and the change generation
     - motet.core.workers.events: the ``vault.credential_changed`` event
     - pydantic: Data validation and models
@@ -37,6 +37,16 @@ Usage:
     )
 
 Notes:
+    - A row's ciphertext is bound to its place (``row_binding``): its home,
+      its credential id and the fields a read decides on (``BOUND_FIELDS``:
+      type, scope, owner, tenant, project, expiry, writer), as the string
+      fields the record and Valkey hold. A ciphertext copied to another row,
+      or a row whose scope or owner was changed beside it, does not open
+      (``RecordUnreadable``). Tags, the description and ``created_at`` are
+      not bound. Nothing detects an older ciphertext of the same row with
+      its own fields put back.
+    - The sealed text is ``mv1.{key id}.{base64}``. The key id names the key
+      that sealed it, so a row sealed under another master key says so.
     - A write (store or delete) goes to the record first (one atomic
       statement: an upsert, an insert that does nothing on conflict for
       ``if_absent``, or a delete), then bumps the row's generation
@@ -86,10 +96,11 @@ Notes:
       is placed by its id (``bundle_row_placement``): a tenant-scope value
       has ``tenant`` scope and no owner, a user-scope value is owned by the
       principal its id names, and only that principal stores it.
-    - A tenant KEK row (``encryption:tenant:{tid}`` and ``:previous``) is
+    - A tenant KEK row (``encryption:tenant:{tid}`` and its kept versions ``:v{n}``) is
       read from the record alone when its tenant's Valkey answers that it
-      sleeps (``ASLEEP``): the row is not filled into Valkey and nothing
-      wakes. A tenant Valkey's own start is the one
+      sleeps (``ASLEEP``), has no seat record, or is not in the map (a main
+      host rebuilt from its backups): the row is not filled into Valkey and
+      nothing wakes. A tenant Valkey's own start is the one
       start that needs its tenant's KEK while that Valkey sleeps (the shelf
       key its bucket copy is sealed under). The record is never older than
       the copy: every write goes to the record first and a fill copies only
@@ -112,12 +123,15 @@ import os
 import time
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional
 from pydantic import BaseModel, Field, ValidationError
-from cryptography.fernet import Fernet
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 import base64
+import hashlib
+import hmac
 import structlog
 
 from ..distributed.redis_manager import (
@@ -238,13 +252,58 @@ class CredentialAccessResponse(BaseModel):
     row_source: Optional[str] = Field(default=None, description="valkey when the copy served the row, record when it was filled")
 
 
+#: The metadata fields a read decides on, sealed with the row (``row_binding``).
+BOUND_FIELDS = ("credential_type", "scope", "principal_id", "tenant_id", "project_id", "expires_at", "created_by")
+
+SEAL_FORMAT = "mv1"
+_NONCE_BYTES = 12
+
+
+def row_binding(home: str, credential_id: str, fields: Mapping[str, str]) -> str:
+    """What a vault row's ciphertext is bound to: where the row lives and the fields a read decides on.
+
+    ``fields`` are the metadata's string fields as the record and Valkey
+    hold them, not decoded ones: a decoded number or boolean has lost how it
+    was written. A field that is missing is not one that says ``None``.
+    """
+    return json.dumps(["vault.row", home, credential_id, [[name, fields.get(name)] for name in BOUND_FIELDS]],
+                      separators=(",", ":"))
+
+
+def sealing_key_id(encrypted_data: str) -> str:
+    """The id of the key a sealed text names (``VaultEncryption.key_id``); "" when it is not a sealed text."""
+    parts = encrypted_data.split(".")
+    return parts[1] if len(parts) == 3 and parts[0] == SEAL_FORMAT else ""
+
+
+class StoredRow(NamedTuple):
+    """One vault row as read: its decoded metadata, its ciphertext and what that ciphertext is bound to."""
+
+    metadata: Dict[str, Any]
+    encrypted_data: str
+    binding: str
+
+    @classmethod
+    def of(cls, home: str, credential_id: str, fields: Mapping[Any, Any], encrypted_data: str) -> "StoredRow":
+        text = {redis_text(k): redis_text(v) for k, v in fields.items()}
+        return cls(decode_hash_fields(text), encrypted_data, row_binding(home, credential_id, text))
+
+
 class VaultEncryption:
-    """Handles encryption/decryption of credential data."""
-    
+    """Seals small JSON documents with AES-256-GCM under a key derived from a master key.
+
+    Every sealed text is bound to the ``binding`` it was made with and opens
+    only with the same one. Its header (format and key id) is authenticated
+    with it.
+    """
+
     def __init__(self, master_key: Optional[str] = None):
         self.master_key = master_key or self._get_master_key()
-        self._fernet = self._create_fernet()
-    
+        key = self._derive_key()
+        self._aead = AESGCM(key)
+        #: Names the derived key in every sealed text; tells nothing about it.
+        self.key_id = hmac.new(key, b"motet:vault:key-id", hashlib.sha256).hexdigest()[:8]
+
     def _get_master_key(self) -> str:
         """Get master encryption key from environment or generate one."""
         key = os.getenv('MOTET_VAULT_MASTER_KEY')
@@ -258,54 +317,56 @@ class VaultEncryption:
                     "to allow auto-generation in non-production environments."
                 )
             # Generate a new key for non-production/test environments only
-            key = Fernet.generate_key().decode()
+            key = base64.urlsafe_b64encode(os.urandom(32)).decode()
             logger.warning(
                 "Generated new vault master key - set MOTET_VAULT_MASTER_KEY for production",
                 allow_ephemeral=allow_ephemeral,
                 test_mode=test_mode,
             )
         return key
-    
-    def _create_fernet(self) -> Fernet:
-        """Create Fernet encryption instance."""
-        if isinstance(self.master_key, str):
-            key_bytes = self.master_key.encode()
-            salt_hex = os.getenv("MOTET_VAULT_SALT")
-            if salt_hex:
-                salt = bytes.fromhex(salt_hex)
-            else:
-                salt = b"imf_vault_salt"
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=salt,
-                iterations=100000,
-            )
-            key = base64.urlsafe_b64encode(kdf.derive(key_bytes))
-        else:
-            key = self.master_key
-        
-        return Fernet(key)
-    
-    def encrypt_credential(self, data: Dict[str, Any]) -> str:
-        """Encrypt credential data."""
+
+    def _derive_key(self) -> bytes:
+        """The 32-byte AES key for the master key (PBKDF2-HMAC-SHA256, ``MOTET_VAULT_SALT`` or the built-in salt)."""
+        salt_hex = os.getenv("MOTET_VAULT_SALT")
+        salt = bytes.fromhex(salt_hex) if salt_hex else b"imf_vault_salt"
+        return PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=100000).derive(
+            self.master_key.encode())
+
+    @staticmethod
+    def _aad(header: str, binding: str) -> bytes:
+        return f"{header}\x00{binding}".encode("utf-8")
+
+    def encrypt_credential(self, data: Dict[str, Any], binding: str) -> str:
+        """``data`` sealed so that it opens only with the same ``binding``."""
+        if not binding:
+            raise ValueError("a sealed credential needs a binding")
         try:
-            json_data = json.dumps(data)
-            encrypted_data = self._fernet.encrypt(json_data.encode())
-            return base64.urlsafe_b64encode(encrypted_data).decode()
+            header = f"{SEAL_FORMAT}.{self.key_id}"
+            nonce = os.urandom(_NONCE_BYTES)
+            sealed = self._aead.encrypt(nonce, json.dumps(data).encode("utf-8"), self._aad(header, binding))
+            return f"{header}.{base64.urlsafe_b64encode(nonce + sealed).decode('ascii')}"
         except Exception as e:
             logger.error("Failed to encrypt credential", error=str(e))
-            raise RuntimeError(f"Credential encryption failed: {e}")
-    
-    def decrypt_credential(self, encrypted_data: str) -> Dict[str, Any]:
-        """Decrypt credential data."""
+            raise RuntimeError(f"Credential encryption failed: {e}") from e
+
+    def decrypt_credential(self, encrypted_data: str, binding: str) -> Dict[str, Any]:
+        """The document ``encrypt_credential`` sealed with ``binding``; ``RuntimeError`` when it does not open."""
         try:
-            encrypted_bytes = base64.urlsafe_b64decode(encrypted_data.encode())
-            decrypted_data = self._fernet.decrypt(encrypted_bytes)
-            return json.loads(decrypted_data.decode())
+            parts = encrypted_data.split(".")
+            if len(parts) != 3 or parts[0] != SEAL_FORMAT:
+                raise ValueError(f"not a sealed credential in format {SEAL_FORMAT}")
+            if parts[1] != self.key_id:
+                raise ValueError(f"sealed under another key ({parts[1][:16]}; this process holds {self.key_id})")
+            raw = base64.b64decode(parts[2].encode("ascii"), altchars=b"-_", validate=True)
+            try:
+                plain = self._aead.decrypt(raw[:_NONCE_BYTES], raw[_NONCE_BYTES:],
+                                           self._aad(f"{parts[0]}.{parts[1]}", binding))
+            except InvalidTag as exc:
+                raise ValueError("altered, or sealed for another row, owner or scope") from exc
+            return json.loads(plain.decode("utf-8"))
         except Exception as e:
             logger.error("Failed to decrypt credential", error=str(e))
-            raise RuntimeError(f"Credential decryption failed: {e}")
+            raise RuntimeError(f"Credential decryption failed: {e}") from e
 
 
 class DistributedVaultService:
@@ -404,8 +465,8 @@ class DistributedVaultService:
         return [PLATFORM_HOME]
 
     def _read_row(self, home: str, credential_id: str,
-                  stats: Optional[Dict[str, Any]] = None) -> Optional[tuple[Dict[str, Any], str]]:
-        """(metadata, ciphertext) of one row: Valkey first, filled from the record on a miss.
+                  stats: Optional[Dict[str, Any]] = None) -> Optional[StoredRow]:
+        """One row: Valkey first, filled from the record on a miss.
 
         ``stats`` (optional) gets ``source`` and the record read's ``record_ms``.
         """
@@ -421,10 +482,11 @@ class DistributedVaultService:
                 raise
             return self._read_record_only(home, credential_id, stats)
         encrypted = (credential_raw or {}).get("encrypted_data") or (credential_raw or {}).get(b"encrypted_data")
-        if metadata_raw and encrypted:
+        # A copy under a key this process does not hold was made before the master key was replaced: a miss.
+        if metadata_raw and encrypted and sealing_key_id(redis_text(encrypted)) in ("", self.encryption.key_id):
             if stats is not None:
                 stats["source"] = "valkey"
-            return decode_hash_fields(metadata_raw), redis_text(encrypted)
+            return StoredRow.of(home, credential_id, metadata_raw, redis_text(encrypted))
         started = time.perf_counter()
         row = self.record.get(home, credential_id)
         if stats is not None:
@@ -436,26 +498,28 @@ class DistributedVaultService:
                 self.redis.delete(keys["metadata"], keys["credential"])
             return None
         self._fill_row(row, generation)
-        return decode_hash_fields(row.metadata), row.encrypted_data
+        return StoredRow.of(home, credential_id, row.metadata, row.encrypted_data)
 
     @staticmethod
     def _kek_past_sleeping_valkey(home: str, credential_id: str, exc: BaseException) -> bool:
         """Whether a failed Valkey read of this row is a tenant KEK's, refused because its tenant's Valkey sleeps or is down.
 
-        Down is a Valkey with no seat record: the start that brings it back
-        opens its volume with a key wrapped under this KEK, so the KEK cannot
-        wait for the Valkey.
+        Down is a Valkey with no seat record, or one the map does not name
+        (a main host rebuilt from its backups starts with an empty map): the
+        start that brings it back opens its volume with a key wrapped under
+        this KEK, so the KEK cannot wait for the Valkey.
         """
         if home == PLATFORM_HOME or not is_tenant_kek_credential(credential_id):
             return False
+        from motet.core.distributed.plane_router import TenantValkeyUnmapped
         from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
         from motet.core.distributed.tenant_valkeys import TenantValkeyNotRecorded
 
-        return is_asleep_error(exc) or isinstance(exc, TenantValkeyNotRecorded)
+        return is_asleep_error(exc) or isinstance(exc, (TenantValkeyNotRecorded, TenantValkeyUnmapped))
 
     def _read_record_only(self, home: str, credential_id: str,
-                          stats: Optional[Dict[str, Any]] = None) -> Optional[tuple[Dict[str, Any], str]]:
-        """(metadata, ciphertext) from the record alone: a tenant KEK row while its tenant's Valkey sleeps or is down.
+                          stats: Optional[Dict[str, Any]] = None) -> Optional[StoredRow]:
+        """One row from the record alone: a tenant KEK row while its tenant's Valkey sleeps or is down.
 
         Nothing is written to Valkey (a write would not reach it); ``stats["source"]`` is ``record_asleep``.
         """
@@ -468,7 +532,7 @@ class DistributedVaultService:
                     reason="tenant_valkey_asleep_or_down")
         if row is None:
             return None
-        return decode_hash_fields(row.metadata), row.encrypted_data
+        return StoredRow.of(home, credential_id, row.metadata, row.encrypted_data)
 
     def _fill_row(self, row: VaultRow, generation: Any) -> None:
         """Copy a record row into Valkey unless a writer touched it since ``generation`` was read."""
@@ -487,12 +551,12 @@ class DistributedVaultService:
 
     def _find_row(
         self, credential_id: str, tenant_id: Optional[str], stats: Optional[Dict[str, Any]] = None,
-    ) -> Optional[tuple[str, Dict[str, Any], str]]:
-        """(home, metadata, ciphertext) of the row a caller resolves, or None."""
+    ) -> Optional[tuple[str, StoredRow]]:
+        """(home, row) of the row a caller resolves, or None."""
         for home in self._candidate_homes(credential_id, tenant_id):
             found = self._read_row(home, credential_id, stats)
             if found is not None:
-                return home, found[0], found[1]
+                return home, found
         return None
 
     def _invalidate_row_retrying(self, home: str, credential_id: str) -> bool:
@@ -573,7 +637,8 @@ class DistributedVaultService:
         found = self._find_row(request.credential_key, request.tenant_id)
         if found is None:
             return None
-        home, metadata, _ = found
+        home, row = found
+        metadata = row.metadata
         if not self._check_authorization(request, metadata):
             return None
         expiry = parse_expires_at(metadata.get("expires_at"))
@@ -611,9 +676,8 @@ class DistributedVaultService:
         found = self._read_row(home, credential_id)
         if found is None:
             return None
-        metadata, encrypted = found
-        data = self.encryption.decrypt_credential(encrypted) if encrypted else None
-        return self._clean_metadata_for_parsing(dict(metadata)), data
+        data = self.encryption.decrypt_credential(found.encrypted_data, found.binding) if found.encrypted_data else None
+        return self._clean_metadata_for_parsing(dict(found.metadata)), data
 
     def store_credential(
         self,
@@ -672,20 +736,19 @@ class DistributedVaultService:
                 description=description
             )
 
-            # Encrypt credential data
-            encrypted_data = self.encryption.encrypt_credential(credential_data)
-
             metadata_dict = metadata.__dict__.copy()
             metadata_dict["scope"] = metadata.scope.value
             metadata_dict["credential_type"] = metadata.credential_type.value
             if metadata_dict.get("expires_at") is not None and hasattr(metadata_dict["expires_at"], "isoformat"):
                 metadata_dict["expires_at"] = metadata_dict["expires_at"].isoformat()
             home = self._home_for(credential_id, tenant_id)
+            fields = encode_hash_fields(metadata_dict)
             row = VaultRow(
                 home=home,
                 credential_id=credential_id,
-                encrypted_data=encrypted_data,
-                metadata=encode_hash_fields(metadata_dict),
+                encrypted_data=self.encryption.encrypt_credential(
+                    credential_data, row_binding(home, credential_id, fields)),
+                metadata=fields,
                 expires_at=parse_expires_at(expires_at),
             )
 
@@ -745,7 +808,8 @@ class DistributedVaultService:
                     error_message=f"Credential not found: {request.credential_key}",
                     timings_ms=timings,
                 )
-            home, metadata_data, encrypted_data = found
+            home, row = found
+            metadata_data = row.metadata
 
             # Check authorization
             if not self._check_authorization(request, metadata_data):
@@ -763,7 +827,7 @@ class DistributedVaultService:
                     error_message="Credential has expired"
                 )
             
-            if not encrypted_data:
+            if not row.encrypted_data:
                 return CredentialAccessResponse(
                     success=False,
                     error_message="Invalid credential format"
@@ -771,7 +835,7 @@ class DistributedVaultService:
 
             started = time.perf_counter()
             try:
-                decrypted_data = self.encryption.decrypt_credential(encrypted_data)
+                decrypted_data = self.encryption.decrypt_credential(row.encrypted_data, row.binding)
             except RuntimeError as exc:
                 # The row is there and does not open: never "not found", and
                 # never a reason for a caller to write a new value over it.
@@ -915,7 +979,7 @@ class DistributedVaultService:
                 found = self._read_row(home, credential_id)
                 if found is None:
                     continue
-                metadata_data = dict(found[0])
+                metadata_data = dict(found.metadata)
                 
                 # Skip authorization check if include_all is True
                 if not include_all:
@@ -968,7 +1032,8 @@ class DistributedVaultService:
             found = self._find_row(credential_id, tenant_id)
             if found is None:
                 return False
-            home, metadata_data, _ = found
+            home, row = found
+            metadata_data = row.metadata
             
             # Authorization check:
             # - Global credentials (empty stored principal_id) can be deleted by any authenticated user

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-04
+Last Modified: 2026-12-23
 
 Description:
     Shared helpers for Motet's provider prompt-caching policy.
@@ -47,7 +47,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from ...types import LLMRequest, Message, TextPart
+from ...types import LLMRequest, Message, TextPart, is_inbox_message
 from ..registry import get_model_spec
 from ..specs import CAP_PROMPT_CACHING, ModelSpec
 from .base import request_model_name
@@ -121,16 +121,33 @@ def _system_text(message: Message) -> str:
     return "\n\n".join(chunks)
 
 
+def turn_message_index(messages: List[Message]) -> Optional[int]:
+    """Where the message that started the turn is: the last user message that did not join a running turn.
+
+    What comes before it is the prefix a turn's model calls share, so a message
+    that joins the turn later must not move it. None without a user message.
+    """
+    users = [i for i, m in enumerate(messages) if m.role == "user"]
+    return next((i for i in reversed(users) if not is_inbox_message(messages[i])), users[-1] if users else None)
+
+
+#: Around what the person wrote, once notes sit ahead of it in their message. Without it a model reads
+#: the notes and the request as one message: a small one then answers the saved instructions, or asks
+#: before doing what was asked. The notes stay unwrapped so that their instructions are still followed.
+_USER_OPEN = "<user_message>"
+_USER_CLOSE = "</user_message>"
+
+
 def move_turn_notes_into_user_message(messages: List[Message]) -> List[Message]:
     """``messages`` with each ``cache_volatile`` system message moved into the turn's user message.
 
-    The turn's user message is the last ``role="user"`` message; the notes go
-    ahead of its text, in their order. Without a user message, or without
-    notes, ``messages`` is returned as it is.
+    The turn's user message is the one that started it (``turn_message_index``); the notes go
+    ahead of its text, in their order, and its own text is then marked ``<user_message>``. Without a
+    user message, or without notes, ``messages`` is returned as it is.
     """
     notes = [m for m in messages
              if m.role in ("system", "developer") and (getattr(m, "metadata", None) or {}).get("cache_volatile")]
-    turn_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), None)
+    turn_index = turn_message_index(messages)
     if not notes or turn_index is None:
         return messages
     text = "\n\n".join(t for t in (_system_text(m) for m in notes) if t)
@@ -138,9 +155,12 @@ def move_turn_notes_into_user_message(messages: List[Message]) -> List[Message]:
     if not text:
         moved = turn
     elif getattr(turn, "content_parts", None):
-        moved = turn.model_copy(update={"content_parts": [TextPart(text=text), *(turn.content_parts or [])]})
+        parts = [TextPart(text=f"{text}\n\n{_USER_OPEN}"), *(turn.content_parts or []), TextPart(text=_USER_CLOSE)]
+        moved = turn.model_copy(update={"content_parts": parts})
+    elif turn.content:
+        moved = turn.model_copy(update={"content": f"{text}\n\n{_USER_OPEN}\n{turn.content}\n{_USER_CLOSE}"})
     else:
-        moved = turn.model_copy(update={"content": f"{text}\n\n{turn.content}" if turn.content else text})
+        moved = turn.model_copy(update={"content": text})
     note_ids = {id(m) for m in notes}
     return [moved if i == turn_index else m for i, m in enumerate(messages) if id(m) not in note_ids]
 
@@ -150,4 +170,5 @@ __all__ = [
     "conversation_prompt_cache_key",
     "apply_prompt_cache_key",
     "move_turn_notes_into_user_message",
+    "turn_message_index",
 ]

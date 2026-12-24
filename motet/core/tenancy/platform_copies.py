@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-21
 
 Description:
     A tenant's seats read no platform key. The platform data they need
@@ -26,7 +26,7 @@ Dependencies:
     - motet.core.distributed.redis_manager: the binary sync client (a DUMP is bytes)
     - motet.core.distributed.tenant_keys: tenant keys and the platform tenant
     - motet.core.tenancy.tenant_projection: for_each_tenant (the fleet's tenants)
-    - motet.core.distributed.tenant_valkey_sleep: ``sweeping``, ``awake_only``, ``skipped_asleep``
+    - motet.core.distributed.tenant_valkey_sleep: ``sweeping``, ``awake_only``, ``skipped_tenant``
     - motet.core.workers.worker_assignment: whether this process is a tenant's seat
 
 Usage:
@@ -207,7 +207,7 @@ def copy_platform_keys(platform_keys: Iterable[str], *, redis: Any = None,
     So is a tenant whose gateway refuses the keys, once its gateway
     carries them.
     """
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep, sweeping
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant, sweeping
     from motet.core.tenancy.tenant_projection import for_each_tenant
 
     client = _client(redis)
@@ -223,7 +223,7 @@ def copy_platform_keys(platform_keys: Iterable[str], *, redis: Any = None,
             except Exception as exc:
                 if is_refused(exc):
                     refused.append(tenant)
-                elif skipped_asleep(exc, what="platform_copies", tenant_id=tenant):
+                elif skipped_tenant(exc, what="platform_copies", tenant_id=tenant):
                     skipped.append(tenant)
                 else:
                     raise
@@ -310,7 +310,7 @@ def reconcile_copies(*, redis: Any = None) -> Dict[str, Any]:
     neither the tenant's other families nor the other tenants wait with
     them.
     """
-    from motet.core.distributed.tenant_valkey_sleep import skipped_asleep, sweeping
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant, sweeping
     from motet.core.tenancy.tenant_projection import for_each_tenant
 
     client = _client(redis)
@@ -329,7 +329,7 @@ def reconcile_copies(*, redis: Any = None) -> Dict[str, Any]:
                     seed_tenant(tenant, redis=client, families=behind)
                     refreshed[tenant] = behind
             except Exception as exc:
-                if not skipped_asleep(exc, what="platform_copies_reconcile", tenant_id=tenant):
+                if not skipped_tenant(exc, what="platform_copies_reconcile", tenant_id=tenant):
                     raise
     if refused:
         _warn_refused(refused, what="reconcile")

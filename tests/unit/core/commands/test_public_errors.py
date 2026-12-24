@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-17
 
 Description:
     The errors a client sees carry a code, a user-safe message and a retry
@@ -251,7 +251,7 @@ class _Communicator:
 def _command(tenant: str) -> Any:
     return SimpleNamespace(
         command_id=f"cmd-{tenant}", status=None, get_command_type=lambda: "core.agent_turn",
-        distributed_context=SimpleNamespace(avoid_worker_ids=[], target_worker_id=None, tenant_id=tenant, priority=5,
+        distributed_context=SimpleNamespace(avoid_worker_ids=[], target_worker_id=None, tenant_id=tenant,
                                             component="core"),
     )
 

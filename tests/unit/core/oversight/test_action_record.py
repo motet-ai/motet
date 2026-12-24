@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-17
 
 Description:
     The action record (``motet.core.oversight.action_record`` and the
@@ -52,7 +52,7 @@ from tests.fixtures.sealed_command_store import KeyService
 SECRET = "refund order 4411 to ada@example.com"
 TOOL_ENVELOPE = {"command_id": "cmd-1", "command_type": "core.tool_execution", "tenant_id": "acme",
                  "project_id": "default", "principal_id": "ada", "conversation_id": "c-1", "task_id": "t-1",
-                 "metadata": {"agent_id": "core.default"}}
+                 "metadata": {"agent_id": "core.default.spawn-0", "oversight_agent_id": "core.default"}}
 
 
 @pytest.fixture
@@ -166,6 +166,26 @@ def test_a_call_through_core_tool_call_is_left_to_its_target(redis: MemoryRedis,
     action_record.add_scope("acme", actor="admin")
     _tool_call(tool="core.tool_call")
     assert _entries(redis) == []
+
+
+def test_a_tool_call_is_recorded_under_its_oversight_agent_not_its_label(redis: MemoryRedis,
+                                                                        rows: List[Dict[str, Any]]) -> None:
+    """The record is kept for one agent only: a call labelled with that agent, in no turn of it, is not recorded."""
+    from motet.core.audit.events import CommandAuditRecorder
+
+    action_record.add_scope("acme", actor="admin", agent_id="sales.bot")
+
+    def call(metadata: Dict[str, Any]) -> None:
+        data = SimpleNamespace(model_dump=lambda mode: {"tool_name": "mcp.shop.refund", "parameters": {}})
+        CommandAuditRecorder(envelope={**TOOL_ENVELOPE, "metadata": metadata}, enabled=True,
+                             subject={"tool_name": "mcp.shop.refund"}, command=SimpleNamespace(data=data)).finished(
+            {"status": "completed", "result": {"status": "success", "data": {}}})
+
+    call({"agent_id": "sales.bot", "parent_agent_id": "sales.bot"})
+    assert _entries(redis) == []
+    call({"agent_id": "sales.bot.spawn-0", "oversight_agent_id": "sales.bot"})
+    (entry,) = _entries(redis)
+    assert entry["agent_id"] == "sales.bot"
 
 
 def test_a_turn_seals_its_message_and_reply(redis: MemoryRedis, rows: List[Dict[str, Any]]) -> None:

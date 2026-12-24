@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-22
 
 Description:
     Decides, for one authenticated connection, whether a command may run.
@@ -248,6 +248,13 @@ WORKER_RULES: Tuple[KeyRule, ...] = (
     KeyRule("{T}:workspace:holds", DENY, roles=("bundle",),
             note="the hold each kept workspace's proxy took, which the platform renews: the worker that sent it "
                  "writes it"),
+    # Which turn runs in a conversation and the messages waiting for it: agent turns run on the tenant's workers,
+    # and a bundle's code that could write here would speak as the person.
+    *(KeyRule(f"{{T}}:conversation:*:{name}", DENY, roles=("bundle",),
+              note="a conversation's running turn, its inbox and its queue: not a bundle's to read or write")
+      for name in ("active_turn", "inbox", "waiting", "queue", "queue_held", "message_turns", "suspended_turns",
+                   "unanswered", "taken:*", "work:*")),
+    KeyRule("{T}:conversation:waiting_index", DENY, roles=("bundle",), note="conversations with waiting turns"),
     # Tool-schema discovery streams of services a worker runs itself (named by its own seat id).
     KeyRule("{T}:discovery:mcp:{S}:*", READ_WRITE, roles=("worker",)),
     KeyRule("{T}:discovery:*", DENY, note="another seat's discovery streams; a bundle seat runs none"),

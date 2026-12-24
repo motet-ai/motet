@@ -19,7 +19,7 @@ The distributed orchestration architecture:
 | Path | Responsibility |
 |------|----------------|
 | `orchestrator.py` | `DistributedOrchestrator` — entry point that turns a request into a turn: the caller's options become the turn's typed `context` and `overrides`, the route's own values (verified roles, surface, memory policy, approvals) go on the command's metadata |
-| `turn/` | The turn lifecycle: `agent_turn` / `resume_agent_turn` commands, phase commands (prepare_context, finalize_turn, page_context), Turn Runtime (`runtime/` package, persist, in-process `start` / `continue_after_budget`, private resume re-entry), and helpers (`turn_context.py`: which keys of a turn come from the caller and which only from Motet, and the turn's working context built from both; `gate.py` turn gate, `prepare.py`, `hooks.py`, `complete.py`, `outcome.py`, `budget_continue.py` for issue #188 Continue — shared TurnCheckpoint rehydrate with fresh-budget policy) |
+| `turn/` | The turn lifecycle: `agent_turn` / `resume_agent_turn` commands, phase commands (prepare_context, finalize_turn, page_context), Turn Runtime (`runtime/` package, persist, in-process `start` / `continue_after_budget`, private resume re-entry), and helpers (`turn_context.py`: which keys of a turn come from the caller and which only from Motet, and the turn's working context built from both; `gate.py` turn gate, `prepare.py`, `hooks.py`, `complete.py`, `outcome.py`, `turn_inbox.py` (the turn holds its conversation, reads the messages people send while it works, and starts what comes next), `subagent_turn.py` (the same for a `core.spawn_agents` child), `budget_continue.py` for issue #188 Continue — shared TurnCheckpoint rehydrate with fresh-budget policy) |
 | `context/` | context preparation providers |
 | `scheduling/` | Scheduled and recurring command execution |
 
@@ -66,7 +66,7 @@ The token budget's estimate (characters / 4) is multiplied by the turn's
 calibration ratio, the provider's reported prompt tokens over the estimate
 for the same model, which `agent_turn` reads from the previous turn's
 assistant message. `prompt_fit.py` holds the rest of fitting a prompt to a
-model: its context window (the catalog's, a local model's `n_ctx`, or one a
+model: its context window (the catalog's, or one a
 refusal named), its prompt limit, and clearing a turn's older tool outputs
 to stubs that name their stored artifact, which the agentic loop runs
 before each model call. A turn's history size is the agent's

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-23
 
 Description:
     The lifecycle for a child conversation created by a fan-out: mint an
@@ -512,6 +512,7 @@ def create_child_conversation(
     motet: Any,
     *,
     instruction: str,
+    title: str = "",
     registry_agent_id: str,
     pointer_agent_id: str,
     surface_id: Optional[str] = None,
@@ -566,7 +567,7 @@ def create_child_conversation(
     register_child_conversation(
         motet,
         child_cid=iso.conversation_id,
-        title=instruction,
+        title=title or instruction,
         agent_id=registry_agent_id,
         surface_id=surface_id,
         turn_agent_id=resolved_turn or None,
@@ -582,7 +583,7 @@ def create_child_conversation(
         conversation_id=iso.conversation_id,
         parent_conversation_id=iso.parent_conversation_id,
         root_conversation_id=iso.root_conversation_id,
-        title=instruction,
+        title=title or instruction,
         registry_agent_id=registry_agent_id,
         pointer_agent_id=pointer_agent_id,
         turn_agent_id=resolved_turn,
@@ -594,12 +595,43 @@ def create_child_conversation(
     return child
 
 
+def store_child_reply(motet: Any, *, child_cid: str, answer: Dict[str, Any], joined: List[Any]) -> bool:
+    """Write what a sub-agent came to as a row of its conversation, after its brief; False when it could not be.
+
+    ``answer`` is the fan-in's row for it (empty when it gave none), ``joined`` the person's messages it read.
+    """
+    from motet.core.agents import CORE_SUBAGENT_ID
+    from motet.core.conversations.transcript_replay import text_before_tools_metadata
+    from motet.core.conversations.transcript_storage import store_turn_transcript
+
+    if not child_cid or not getattr(motet, "memory", None):
+        return False
+    try:
+        stored = store_turn_transcript(
+            motet, [], str(answer.get("response") or "").strip(), conversation_id=child_cid,
+            agent_id=CORE_SUBAGENT_ID, root_turn=False, joined=joined,
+            # This command ran the sub-agent's loop, so its stamp is the sub-agent's own.
+            assistant_metadata=text_before_tools_metadata(getattr(motet, "metadata", None)) if answer else None,
+            # A row with no answer yet (a request, or a wait for an approval) leaves the calls to the reply's row.
+            include_tool_invocations=bool(answer),
+            thinking_text=str(answer.get("thinking_text") or "").strip() or None,
+            thinking_ms=answer.get("thinking_ms"), model_calls=answer.get("model_calls"),
+            tool_summaries=answer.get("tool_summaries") or None, cost_usd=answer.get("cost_usd"),
+        )
+    except Exception as exc:
+        logger.warning("child_conversation_reply_failed", conversation_id=child_cid, error=str(exc),
+                       error_type=type(exc).__name__, exc_info=True)
+        return False
+    return bool(stored.get("canonical_transcript_stored"))
+
+
 def complete_child_conversation(
     motet: Any,
     *,
     child_cid: str,
     reply_text: str,
     instruction: str = "",
+    title: str = "",
     registry_agent_id: str,
     pointer_agent_id: str,
     surface_id: Optional[str] = None,
@@ -611,8 +643,9 @@ def complete_child_conversation(
     cost_usd: Optional[Any] = None,
     include_tool_invocations: bool = True,
     turn_agent_id: Optional[str] = None,
+    reply_stored: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Persist the child's reply on its conversation and return the card pointer.
+    """Persist the child's reply on its conversation (unless the child did) and return the card pointer.
 
     When the brief was not written earlier, the instruction is included inline
     as the child's first user message. Returns ``None`` (after logging) when
@@ -629,32 +662,36 @@ def complete_child_conversation(
     brief = (instruction or "").strip() or text
     resolved_turn = (turn_agent_id or "").strip() or CORE_SUBAGENT_ID
     try:
-        store_turn_transcript(
-            motet,
-            [] if brief_written else [Message(role="user", content=brief)],
-            text,
-            conversation_id=child_cid,
-            agent_id=resolved_turn,
-            root_turn=not brief_written,
-            include_tool_invocations=include_tool_invocations,
-            thinking_text=(thinking_text or "").strip() or None,
-            thinking_ms=thinking_ms,
-            model_calls=model_calls,
-            tool_summaries=tool_summaries or None,
-            cost_usd=cost_usd,
-        )
-        register_child_conversation(
-            motet,
-            child_cid=child_cid,
-            title=brief,
-            agent_id=registry_agent_id,
-            surface_id=surface_id,
-            turn_agent_id=resolved_turn,
-        )
+        if not reply_stored:
+            store_turn_transcript(
+                motet,
+                [] if brief_written else [Message(role="user", content=brief)],
+                text,
+                conversation_id=child_cid,
+                agent_id=resolved_turn,
+                root_turn=not brief_written,
+                include_tool_invocations=include_tool_invocations,
+                thinking_text=(thinking_text or "").strip() or None,
+                thinking_ms=thinking_ms,
+                model_calls=model_calls,
+                tool_summaries=tool_summaries or None,
+                cost_usd=cost_usd,
+            )
+        # One whose brief is stored was registered when it was created, under that title: what it is asked
+        # later does not rename it.
+        if not brief_written:
+            register_child_conversation(
+                motet,
+                child_cid=child_cid,
+                title=title or brief,
+                agent_id=registry_agent_id,
+                surface_id=surface_id,
+                turn_agent_id=resolved_turn,
+            )
         return child_pointer(
             child_cid=child_cid,
             agent_id=pointer_agent_id,
-            title=brief,
+            title=title or brief,
             preview=text,
             cost_usd=cost_usd,
             thinking_text=thinking_text,

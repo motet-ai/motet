@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-23
 
 Description:
     Discovery and shortlist helpers for the agentic loop (issue #147).
@@ -62,7 +62,7 @@ from typing import Any, Dict, List, Optional
 
 import structlog
 
-from ...types import Message, tool_schema_name
+from ...types import Message, is_from_agent, tool_schema_name
 from .agentic_loop_data import AgenticLoopData
 
 logger = structlog.get_logger(__name__)
@@ -105,6 +105,8 @@ def build_context_query(
         content = getattr(msg, "content", "") if not isinstance(msg, dict) else msg.get("content", "")
         content = str(content or "").strip()
 
+        if role == "user" and is_from_agent(msg):
+            continue  # a sub-agent's result or a parent agent's message says nothing of what the person asked
         if role == "user":
             if not current_user_seen:
                 # Skip the current user message (same text as query, already included).
@@ -271,6 +273,30 @@ _EXEC_PIN_KEYWORDS = (
 _EXEC_PIN_TOOLS = ("core.code_shell", "core.code_file_read", "core.code_file_write", "core.code_file_edit",
                    "core.code_process", "core.code_preview", "core.device_shell")
 
+_NEW_CHAT_PIN_KEYWORDS = (
+    "new chat",
+    "new conversation",
+    "new thread",
+    "separate chat",
+    "separate conversation",
+    "another chat",
+    "another conversation",
+)
+_NEW_CHAT_PIN_TOOLS = ("core.start_conversation",)
+
+_ASK_PIN_KEYWORDS = (
+    "sub-agent",
+    "subagent",
+    "other chat",
+    "other conversation",
+    "that chat",
+    "that conversation",
+    "ask the chat",
+    "ask my chat",
+)
+#: Also offered whenever the person mentions a conversation (``with_ask_tool``).
+_ASK_PIN_TOOLS = ("core.ask_agent",)
+
 _TEMPORAL_PIN_KEYWORDS = (
     "current time",
     "what time",
@@ -352,6 +378,10 @@ def _keyword_pinned_tool_names(query: str) -> List[str]:
         pinned.extend(_EXEC_PIN_TOOLS)
     if any(kw in query_lower for kw in _TEMPORAL_PIN_KEYWORDS):
         pinned.extend(_TEMPORAL_PIN_TOOLS)
+    if any(kw in query_lower for kw in _NEW_CHAT_PIN_KEYWORDS):
+        pinned.extend(_NEW_CHAT_PIN_TOOLS)
+    if any(kw in query_lower for kw in _ASK_PIN_KEYWORDS):
+        pinned.extend(_ASK_PIN_TOOLS)
     return pinned
 
 
@@ -391,6 +421,21 @@ def _resolve_tool_schemas_by_name(names: List[str], motet: Any) -> Dict[str, Any
                 logger.warning("agentic_loop_sticky_schema_resolve_failed", tool=name, error_type=type(e).__name__,
                                error=str(e))
     return resolved
+
+
+def with_ask_tool(
+    tool_schemas: List[Any], motet: Any, tool_filter_metadata: Optional[Dict[str, Any]] = None,
+) -> List[Any]:
+    """``tool_schemas`` with ``core.ask_agent``, for a turn in which the person mentioned a conversation: a mention
+    that joins a running turn finds its tools already chosen."""
+    if any(tool_schema_name(s) in _ASK_PIN_TOOLS for s in tool_schemas):
+        return tool_schemas
+    added = list(_resolve_tool_schemas_by_name(list(_ASK_PIN_TOOLS), motet).values())
+    if tool_filter_metadata:
+        # The filter also adds the tools it always keeps, which the list already holds.
+        added = [s for s in _apply_discovery_filters(added, tool_filter_metadata, motet)
+                 if tool_schema_name(s) in _ASK_PIN_TOOLS]
+    return [*tool_schemas, *added]
 
 
 def merge_sticky_tool_schemas(

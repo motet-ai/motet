@@ -23,9 +23,7 @@ Description:
     caller names that is not a task response stream is
     ``{tenant}:stream:…`` (``task_stream_key``). MCP I/O
     streams are ``{tenant}:mcp:{seat_id}:mcp-…``, under the id of the MCP
-    server seat that serves them, and a local-inference manager's status keys
-    are ``{tenant}:manager:{manager_id}:…`` (``manager_key``). Tenant id ``mcp``
-    is reserved.
+    server seat that serves them. Tenant id ``mcp`` is reserved.
 
     Tenant KEKs (``vault:`` + ``encryption:tenant:{tid}``) store under
     ``{tid}:vault:…``. Platform secrets (API keys, langfuse, system_config)
@@ -83,10 +81,7 @@ Notes:
       ``{tid}:mcp:{seat_id}:mcp-{service}-{visibility}-{scope}-{type}``,
       and ``{tid}:discovery:mcp:{seat_id}:mcp-…`` for tool-schema
       discovery; ``{seat_id}`` is the MCP server seat that serves the
-      stream and ``{tid}`` its tenant. A local-inference manager's keys are
-      ``{tid}:manager:{manager_id}:…`` and a tenant's managers are listed
-      in ``{tid}:manager:registered``; a manager no tenant owns is the
-      platform tenant's.
+      stream and ``{tid}`` its tenant.
     - UnifiedRedisManager does not auto-prefix; callers that know tenant_id
       use these helpers.
     - FT.SEARCH isolation remains TAG filters; search bypasses
@@ -262,7 +257,6 @@ TENANT_SCOPED_PREFIXES: Tuple[str, ...] = (
     "previews:",
     "user_wf:",
     "mcp:",
-    "manager:",
     "discovery:",
     "audit:",
     "activity:",
@@ -567,22 +561,6 @@ def strip_tenant_prefix(tenant_id: str, key: str) -> str:
 def tenant_or_platform_key(tenant_id: Optional[str], logical_key: str) -> str:
     """``{tenant}:{logical}``, or the platform tenant's ``platform:{logical}`` when there is no tenant."""
     return tenant_key(normalize_tenant_id(tenant_id) or PLATFORM_TENANT_ID, logical_key)
-
-
-def manager_key(tenant_id: Optional[str], manager_id: str, logical: str) -> str:
-    """One of a local-inference manager's keys: ``{tenant}:manager:{manager_id}:{logical}``.
-
-    The tenant is the one the manager serves; a manager no tenant owns is the platform tenant's.
-    """
-    mid = (manager_id or "").strip()
-    if not mid:
-        raise ValueError("manager_id is required for a manager key")
-    return tenant_or_platform_key(tenant_id, f"manager:{mid}:{logical}")
-
-
-def manager_registered_key(tenant_id: Optional[str]) -> str:
-    """The set of a tenant's managers' status keys: ``{tenant}:manager:registered``."""
-    return tenant_or_platform_key(tenant_id, "manager:registered")
 
 
 # A seat's own runtime keys (registration, tools, utilization, metrics,

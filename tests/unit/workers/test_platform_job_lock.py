@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-17
 
 Description:
     A periodic platform job runs one at a time: it takes
@@ -57,7 +57,8 @@ def test_a_job_runs_under_its_lease_and_releases_it(monkeypatch: pytest.MonkeyPa
     job = schedule_tasks.platform_job("imf.test.job", ttl_seconds=30)(lambda: {"status": "ok"})
     assert job() == {"status": "ok"}
     assert calls == [
-        {"client_id": "platform_jobs", "lock_key": "lock:platform:job:imf.test.job", "ttl_seconds": 30},
+        {"client_id": "platform_jobs", "lock_key": "lock:platform:job:imf.test.job", "lock_value": None,
+         "ttl_seconds": 30},
         {"released": "lock:platform:job:imf.test.job"},
     ]
 
@@ -186,3 +187,11 @@ def test_the_bundle_reaudit_keeps_a_gap_of_its_interval() -> None:
     from motet.core.bundles.reaudit import interval_hours
 
     assert schedule_tasks.reaudit_bundle_images.original_func.min_gap_seconds == interval_hours() * 3600 - 300
+
+
+def test_a_platform_members_job_lock_names_the_member(monkeypatch: pytest.MonkeyPatch) -> None:
+    """So the other members drop it within seconds of its loss, not at the end of its TTL."""
+    calls = _locks(monkeypatch, held=False)
+    monkeypatch.setattr("motet.core.workers.platform_member.member_lock_holder", lambda: "platform/member/a")
+    schedule_tasks.platform_job("imf.test.job", ttl_seconds=1800)(lambda: {"status": "ok"})()
+    assert calls[0]["lock_value"] == "platform/member/a"

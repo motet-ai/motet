@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-22
 
 Description:
     Prepare-phase helpers for `agent_turn` (GitHub issue #147 factorization).
@@ -48,6 +48,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import structlog
 
 from motet.core.types import (
+    is_from_agent,
     REASONING_EFFORT_LADDER,
     Message,
     ReasoningEffort,
@@ -224,7 +225,7 @@ def extract_turn_input_text(history: Sequence[Message]) -> str:
     """Determine current turn input from the last user message (else last message)."""
     input_text = ""
     for msg in reversed(history):
-        if msg.role == "user":
+        if msg.role == "user" and not is_from_agent(msg):
             input_text = msg.content or ""
             break
     if not input_text and history:

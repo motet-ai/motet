@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-17
 
 Description:
     DRY Redis plumbing for turn and workflow checkpoint stores. A checkpoint
@@ -89,6 +89,7 @@ def from_nested_blob(
     schema_version: int,
     extras: Optional[Sequence[str]] = None,
     required_extras: Sequence[str] = (),
+    keep_none: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Turn a stored nested blob into flat model kwargs; raise ``ValueError`` on any other shape.
 
@@ -96,7 +97,9 @@ def from_nested_blob(
     carry ``schema_version == schema_version``, a non-empty ``id_field``, every
     section as a mapping, and a non-empty value for each of ``required_extras``.
     Section fields are read from their section only. ``None`` values are
-    dropped so the model's defaults apply.
+    dropped so the model's defaults apply, except the ``keep_none`` fields:
+    their default is read from the running command when a checkpoint is
+    made, so a stored ``None`` stays ``None`` in whatever command loads it.
     """
     if not isinstance(data, dict):
         raise ValueError(f"stored checkpoint is a {type(data).__name__}, not a mapping")
@@ -128,7 +131,9 @@ def from_nested_blob(
         for key in fields:
             if key in section:
                 flat[key] = section[key]
-    return {k: v for k, v in flat.items() if v is not None}
+    kept = {k: v for k, v in flat.items() if v is not None}
+    kept.update({name: flat.get(name) for name in keep_none})
+    return kept
 
 
 def to_nested_blob(

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-20
 
 Description:
     Dict-backed stand-ins for the catalog records, with the Postgres
@@ -626,6 +626,9 @@ class MemorySeatHostRecord(SeatHostRecord):
         self.rows[row.host_id] = row
         self.puts += 1
 
+    def delete(self, host_id: str) -> None:
+        self.rows.pop(host_id, None)
+
     def list(self) -> List[SeatHostRow]:
         return [self.rows[h] for h in sorted(self.rows)]
 
@@ -684,6 +687,17 @@ class MemorySeatSnapshotRecord(SeatSnapshotRecord):
         for key in doomed:
             del self.rows[key]
         return len(doomed)
+
+    def raise_volume_seal(self, volume_id: str, seal: str) -> int:
+        from motet.core.distributed.seats.snapshot_record import VOLUME_SEAL_FIELD, seal_order
+
+        n = 0
+        for key, row in list(self.rows.items()):
+            if (row.gone_at is None and row.fields.get("volume_id") == volume_id
+                    and seal_order(row.fields.get(VOLUME_SEAL_FIELD)) < seal_order(seal)):
+                self.rows[key] = dataclasses.replace(row, fields={**row.fields, VOLUME_SEAL_FIELD: seal})
+                n += 1
+        return n
 
 
 class MemoryGrantRecord(GrantRecord):

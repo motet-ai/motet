@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-23
 
 Description:
     Persist one turn's canonical transcript to conversation-scoped memory.
@@ -60,7 +60,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 import structlog
@@ -70,7 +70,14 @@ from motet.core.conversations.history_sent import coerce_history_sent
 from motet.core.tools.citations import turn_citations
 from motet.core.utils.redis_decode import decode_bytes
 
-from ..types import MemoryScopeType, Message
+from ..types import (
+    INBOX_METADATA_KEY,
+    SENDER_AGENT,
+    MemoryScopeType,
+    Message,
+    ToolCallRequest,
+    is_inbox_message,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -348,6 +355,10 @@ def _display_tool_summaries(value: Any) -> Optional[List[Dict[str, Any]]]:
         duration_ms = _summary_duration_ms(raw.get("duration_ms"))
         if duration_ms is not None:
             row["duration_ms"] = duration_ms
+        offer = raw.get("conversation_offer")
+        if not failed and isinstance(offer, dict) and offer.get("offer_id"):
+            row["conversation_offer"] = {key: str(offer.get(key) or "")
+                                         for key in ("offer_id", "title", "brief", "mode")}
         out.append(row)
     return out or None
 
@@ -454,6 +465,28 @@ def _tool_invocations_for_agent(memories: Any, agent_id: Optional[str]) -> List[
     return [row for row in rows if _memory_item_agent_id(row) == author]
 
 
+def _is_sub_agents_own_conversation(motet: Any, conversation_id: Optional[str], agent_id: Optional[str]) -> bool:
+    from ..agents import CORE_SUBAGENT_ID
+    from .lineage import is_child_conversation_id
+
+    return agent_id == CORE_SUBAGENT_ID and is_child_conversation_id(
+        conversation_id, tenant_id=getattr(motet, "tenant_id", None))
+
+
+def _stored_call_ids(motet: Any, conversation_id: Optional[str]) -> Set[str]:
+    """The ids of the tool calls the conversation's stored turns hold."""
+    from .transcript_codec import deserialize_transcript_items
+
+    rows = motet.memory.recall_conversation(
+        conversation_id=conversation_id, types=["conversation_transcript"], limit=500)
+    return {
+        item.call_id
+        for row in rows or []
+        for item in deserialize_transcript_items((getattr(row, "metadata", None) or {}).get("items"))
+        if isinstance(item, ToolCallRequest)
+    }
+
+
 def resolve_transcript_agent_id(
     motet: Any,
     *,
@@ -484,6 +517,45 @@ def resolve_transcript_agent_id(
         return raw
 
 
+def _left_unanswered(message: Message) -> bool:
+    """A message an earlier turn was sent and never answered, that no row holds (a replayed one names its row)."""
+    from .transcript_replay import TURN_SEQUENCE_KEY
+
+    return (message.role == "user" and is_inbox_message(message)
+            and TURN_SEQUENCE_KEY not in (message.metadata or {}))
+
+
+def _starts_turn(message: Message) -> bool:
+    """The request of this turn: the person's message, or another conversation's ask that no row holds yet."""
+    from .transcript_replay import TURN_SEQUENCE_KEY
+
+    if message.role != "user":
+        return False
+    if not is_inbox_message(message):
+        return True
+    metadata = message.metadata or {}
+    return metadata[INBOX_METADATA_KEY].get("sender") == SENDER_AGENT and TURN_SEQUENCE_KEY not in metadata
+
+
+def turn_delta(messages: List[Message]) -> Tuple[List[Message], List[Message]]:
+    """What a turn adds to its conversation, from the messages it ran on: ``(before its work, during it)``.
+
+    Before: the message that started it, after any an earlier turn was sent
+    and never answered. During: the messages that joined it while it ran and
+    the replies it had finished by then. Their files are named, not copied:
+    a later turn reads them again.
+    """
+    at = next((i for i in range(len(messages) - 1, -1, -1) if _starts_turn(messages[i])), None)
+    if at is None:
+        return [], [m.model_copy(update={"content_parts": None}) for m in messages if is_inbox_message(m)]
+    first = at
+    while first > 0 and _left_unanswered(messages[first - 1]):
+        first -= 1
+    left = [m.model_copy(update={"content_parts": None}) for m in messages[first:at]]
+    during = [m.model_copy(update={"content_parts": None}) for m in messages[at + 1:] if is_inbox_message(m)]
+    return [*left, messages[at]], during
+
+
 def store_turn_transcript(
     motet: Any,
     messages: List[Any],
@@ -507,6 +579,7 @@ def store_turn_transcript(
     spawn_children: Optional[List[Dict[str, Any]]] = None,
     history_sent: Optional[Dict[str, Any]] = None,
     summaries_from_invocations: bool = False,
+    joined: Optional[List[Message]] = None,
 ) -> Dict[str, Any]:
     """
     Persist this turn as one conversation_transcript memory (impl-070).
@@ -532,7 +605,9 @@ def store_turn_transcript(
     ``summaries_from_invocations`` builds the display ``tool_summaries``
     from the turn's recorded tool calls when the caller has none (a turn
     the person stopped has no loop result to read them from); a call that
-    only started is not among them.
+    only started is not among them. ``joined`` are the messages that joined a
+    turn whose first message has its own row already (a sub-agent's brief);
+    otherwise they are found in ``messages``.
 
     Returns:
         Dict with canonical_transcript_stored, conversation_stored, items_stored (1),
@@ -549,6 +624,7 @@ def store_turn_transcript(
         return result
 
     try:
+        from ..tools.tool_transcripts import earlier_task_ids
         from ..tools.transcript_service import parse_and_dedupe_tool_invocation_memories
         from .transcript_codec import build_transcript_items_for_turn, serialize_transcript_items
 
@@ -574,17 +650,21 @@ def store_turn_transcript(
         resolved_author = resolve_transcript_agent_id(motet, explicit=agent_id)
         invs: List[Any] = []
         if include_tool_invocations:
-            tool_memories = _tool_invocations_for_agent(
-                motet.memory.recall_conversation(
-                    conversation_id=cid,
-                    types=["tool_invocation"],
-                    limit=500,
-                ),
-                resolved_author,
+            # A sub-agent's own conversation holds only its calls, and each is recorded under the id of its run
+            # (the parent's, with a spawn number), not under core.subagent, the agent its turns are stored as.
+            sub_agents_own = _is_sub_agents_own_conversation(motet, cid, resolved_author)
+            tool_memories = motet.memory.recall_conversation(
+                conversation_id=cid,
+                types=["tool_invocation"],
+                limit=500,
             )
+            if not sub_agents_own:
+                tool_memories = _tool_invocations_for_agent(tool_memories, resolved_author)
+            earlier = earlier_task_ids(motet)
             invs = parse_and_dedupe_tool_invocation_memories(
                 tool_memories,
                 task_id=motet.task_id,
+                earlier_task_ids=earlier,
                 log_started_only=True,
                 log_context={
                     "conversation_id": cid,
@@ -592,8 +672,14 @@ def store_turn_transcript(
                     "agent_id": resolved_author,
                 },
             )
+            if (sub_agents_own or earlier) and invs:
+                # An agent can ask its sub-agent again within one turn, and a slice before a suspension may have
+                # stored a row (a sign-in stop does): the records then include calls a row already holds.
+                stored = _stored_call_ids(motet, cid)
+                invs = [inv for inv in invs if inv.tool_call_id not in stored]
 
-        # Persist the turn delta: the current user message only. System
+        # Persist the turn delta: the message that started the turn and the
+        # messages that joined it while it ran. System
         # messages (agent prompt, skill catalog, memory context) are rebuilt
         # every turn and never stored, so history never carries them to a
         # client and replay never prepends a stale prompt.
@@ -608,18 +694,11 @@ def store_turn_transcript(
                 except ValidationError as e:
                     logger.warning("store_turn_transcript_message_invalid", conversation_id=cid, error=str(e))
 
-        current_user: Message | None = None
-        for msg in reversed(normalized_messages):
-            if msg.role == "user":
-                current_user = msg
-                break
-
-        turn_messages: List[Message] = []
-        include_current_user = True
-        if root_turn is not None:
-            include_current_user = bool(root_turn)
-        if current_user is not None and include_current_user:
-            turn_messages.append(current_user)
+        turn_messages, during = turn_delta(normalized_messages)
+        if root_turn is not None and not root_turn:
+            turn_messages, during = [], []
+        if joined:
+            during = turn_delta(joined)[1]
 
         # ADR-0121 Phase 1 writer: heuristic marker when this turn asks a
         # tail question; otherwise re-attach an unconsumed deferred proposal
@@ -656,6 +735,7 @@ def store_turn_transcript(
             agent_id=resolved_author,
             pending_action=pending_marker,
             assistant_metadata=assistant_metadata,
+            joined=during,
         )
         transcript_payload = serialize_transcript_items(items)
         display_thinking = display_thinking_fields(thinking_text, thinking_ms)

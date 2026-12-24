@@ -120,6 +120,9 @@ class PolicyDocument(BaseModel):
     own_keys_only: List[str] = Field(default_factory=list,
                                      description="Providers the tenant itself chose to use only its own key for "
                                                  "(a tenant's row only)", json_schema_extra={"example": ["anthropic"]})
+    own_endpoints: Optional[bool] = Field(
+        default=None, description="Whether the tenant may use model endpoints of its own; null inherits (on the default: yes)",
+        json_schema_extra={"example": False})
 
     def platform_layer(self) -> "PolicyDocument":
         """This document without the tenant's own tightening."""
@@ -139,9 +142,12 @@ class EffectivePolicy(BaseModel):
     allowance: Optional[Allowance] = Field(None, description="The allowance on platform-key spend, if any")
     markup_pct: float = Field(0.0, description="Percent over cost platform-key spend is billed at")
     own_keys_only: List[str] = Field(default_factory=list, description="The tenant's own tightening")
+    default_fallback: bool = Field(True, description="What applies to a name not listed, such as a model endpoint "
+                                                     "of the operator's")
+    own_endpoints: bool = Field(default=True, description="Whether the tenant may use model endpoints of its own")
 
     def allows(self, provider: str) -> bool:
-        return self.fallback.get((provider or "").strip().lower(), True)
+        return self.fallback.get((provider or "").strip().lower(), self.default_fallback)
 
 
 SHIPPING_DEFAULT = PolicyDocument(default=ProviderTerms(platform_fallback=True))
@@ -163,8 +169,12 @@ def effective(default_doc: Optional[PolicyDocument], tenant_doc: Optional[Policy
         return True
 
     tightened = {p.strip().lower() for p in own.own_keys_only}
-    platform = {p: _layer(p) for p in providers}
+    named = set(providers) | set(base.providers) | set(own.providers) | tightened
+    platform = {p: _layer(p) for p in sorted(named)}
+    own_endpoints = own.own_endpoints if own.own_endpoints is not None else base.own_endpoints
     return EffectivePolicy(
+        default_fallback=_layer(""),
+        own_endpoints=own_endpoints is not False,
         fallback={p: allowed and p not in tightened for p, allowed in platform.items()},
         platform_fallback=platform,
         allowance=own.allowance if own.allowance is not None else base.allowance,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-17
 
 Description:
     Where the tool policy acts in a turn:
@@ -66,7 +66,8 @@ def _rule(tool: str, effect: Effect) -> ToolRule:
 
 def _motet(task_id: str = "t1") -> Any:
     return SimpleNamespace(tenant_id="acme", project_id="default", principal_id="ada", task_id=task_id,
-                           _command=SimpleNamespace(distributed_context=SimpleNamespace(metadata={"agent_id": "core.default"})))
+                           _command=SimpleNamespace(distributed_context=SimpleNamespace(
+                               metadata={"agent_id": "core.default", "oversight_agent_id": "core.default"})))
 
 
 def test_tool_execution_refuses_denied_and_unapproved_calls(redis: MemoryRedis) -> None:
@@ -91,7 +92,7 @@ def test_the_loop_never_offers_a_denied_tool(redis: MemoryRedis) -> None:
     agentic_loop = importlib.import_module("motet.core.reasoning.react.agentic_loop")
 
     _rules(redis, _rule("core.web_search", Effect.DENY))
-    data = SimpleNamespace(agent_id="core.default", parent_agent_id=None)
+    data = SimpleNamespace(agent_id="core.default", parent_agent_id=None, mentions=None)
     schemas = [{"name": "core.web_search"}, {"name": "core.memory_recall"}]
     kept = agentic_loop._without_denied_tools(_motet(), data, schemas)
     assert [s["name"] for s in kept] == ["core.memory_recall"]
@@ -100,7 +101,7 @@ def test_the_loop_never_offers_a_denied_tool(redis: MemoryRedis) -> None:
 def test_only_a_chat_turns_loop_waits_and_it_checks_the_target(redis: MemoryRedis) -> None:
     agentic_loop = importlib.import_module("motet.core.reasoning.react.agentic_loop")
 
-    chat = SimpleNamespace(agent_id="core.default", parent_agent_id=None, handback_tools=None, inject_meta_tools=True)
+    chat = SimpleNamespace(agent_id="core.default", parent_agent_id=None, handback_tools=None, inject_meta_tools=True, mentions=None)
     in_conversation = SimpleNamespace(**vars(_motet()), conversation_id="c1")
     assert agentic_loop._can_wait_for_approval(in_conversation, chat)
     sub_agent = SimpleNamespace(**{**vars(chat), "agent_id": "core.default.spawn-0", "parent_agent_id": "core.default"})
@@ -120,10 +121,14 @@ def test_only_a_chat_turns_loop_waits_and_it_checks_the_target(redis: MemoryRedi
         {"tool_call_id": "c", "tool_name": "mcp.github.add_label", "parameters": {"label": "bug"}},
     ]
     assert agentic_loop._approval_gate(_motet(), chat, calls).ids == ["a", "c"]
-    # A sub-agent is held to its parent agent's rules.
+    # A sub-agent is held to the rules of the agent whose turn started it (its command's oversight agent),
+    # whatever its loop is labelled.
     _rules(redis, ToolRule(rule_id="r", tenant_id="acme", tool="mcp.github.*", effect=Effect.APPROVE,
                            agent_id="core.default"))
     assert agentic_loop._approval_gate(_motet(), sub_agent, calls).ids == ["a", "c"]
+    labelled = SimpleNamespace(**{**vars(_motet()), "_command": SimpleNamespace(
+        distributed_context=SimpleNamespace(metadata={"agent_id": "core.default", "parent_agent_id": "core.default"}))})
+    assert agentic_loop._approval_gate(labelled, sub_agent, calls).ids == []  # the labels alone choose no rule
     redis.set(approvals.decided_key("acme", "t1"), json.dumps([
         {"tool_name": "mcp.github.add_label", "arguments_hash": approvals.arguments_hash({"label": "bug"})}]))
     assert agentic_loop._approval_gate(_motet(), chat, calls).ids == ["a"]
@@ -137,7 +142,7 @@ def test_a_trusted_servers_unreviewed_tool_waits_and_is_refused_without_a_rule(
     entry = {"config": {"transport": "stdio", "visibility": "user"}, "list_version": "x", "trust_changes": True,
              "tools": [{"name": "list_issues", "description": "List", "inputSchema": {"type": "object"}}]}
     monkeypatch.setattr("motet.core.bundles.mcp_installs.installed_mcp_services", lambda tenant, **_k: {"github": entry})
-    chat = SimpleNamespace(agent_id="core.default", parent_agent_id=None, handback_tools=None, inject_meta_tools=True)
+    chat = SimpleNamespace(agent_id="core.default", parent_agent_id=None, handback_tools=None, inject_meta_tools=True, mentions=None)
     calls: List[Dict[str, Any]] = [
         {"tool_call_id": "a", "tool_name": "core.tool_call",
          "parameters": {"tool_name": "mcp.github.create_gist", "parameters": {"name": "x"}}},

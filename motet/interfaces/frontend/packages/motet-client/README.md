@@ -99,12 +99,35 @@ if (failed?.retryable) await session.retry();       // the last message again
 session.stop();                                     // the Stop button
 ```
 
+A person can write while a turn runs. `send` then joins the running turn: the
+agent reads the message before its next step, and `messages` shows it where
+the agent read it. `enqueue` keeps it for a turn of its own, after the running
+one. `getState().queue` lists the waiting messages (`messages`) and why they
+wait for the person (`held`); `editQueued`, `removeQueued` and `sendQueued`
+change them until their turn starts. `getState().sendError` is why the last
+one was refused.
+
 `send` sends only the new message: Motet holds the conversation by its
 `conversation_id`. `request` may be a function, asked when a message is sent.
 `sendTranscript: true` sends the messages so far as well; it is only for an
 agent whose turns do not read the stored conversation (one with no
 context-prepare step, as Manage's admin assistant), since for any other agent
 the stored turns are the history and a client's earlier messages are dropped.
+
+A message can name the person's other conversations (`send(text, { mentions:
+[conversationId] })`), which the agent may then ask without a confirmation. A
+message another conversation's agent asked carries
+`meta.inbox.askedBy` (its `conversationId` and `title`).
+
+A reply may offer a new chat (`meta.conversation_offer`, one card per
+`offer_id`). On the person's click, `startConversationFrom(access,
+conversationId, { offer_id, title, brief, mode })` creates it, or returns the
+one the card already created; with `mode: "do"`, send the brief there as their
+message. `getState().started` lists the cards already used and `startedFrom`
+the chat this one came from, both as `load` read them.
+
+`backgroundCallCount(messages)` is how many tool calls the agent started
+without waiting are still running.
 
 ## Conversations
 
@@ -125,10 +148,24 @@ conversation's turns cost.
 A turn can need the person. Each of these has its call here:
 
 - **An approval.** A tool the organization's policy holds for the person, or a
-  command on their own device. `myApprovals(access, conversationId)` lists
-  them, `youDecide(approval)` says which are the person's, `approvalDetail`
+  command on their own device. `ApprovalWatcher` does all of the following for
+  a chat view and keeps the result as a store (`@motet/react`'s `useApprovals`
+  reads it). The calls it makes: `myApprovals(access, conversationId)` lists
+  them, `approvalLine(approval)` words each, `youDecide(approval)` says which
+  are the person's, `approvalDetail`
   with `commandsOf` and `callsOf` gives what to show, and `decideApproval`
-  approves or refuses. The turn continues by itself.
+  approves or refuses. Every call but a question to another conversation
+  carries a `summary` (a title and labelled lines: what runs, when, how often,
+  or each argument) to show first, with its `fields` behind a "Details"
+  control; `summaryLineText(line)` gives a line's value, a time in the
+  reader's zone. A value with line breaks is best drawn as a block under its
+  label. The turn continues by itself, as its own task: the
+  decided approval names it (`resume_task_id`), and
+  `turns.follow(conversationId, approval.resume_task_id, { from: pausedReply })`
+  shows the rest of the turn in the reply it paused in as it runs. A
+  sub-agent's approval (`waits: "subagent"`) resumes the sub-agent first and
+  its parent turn under another task; read the conversation again for that
+  one, and when `follow` ends `"lost"`.
 - **A question from an MCP server** (the live message's
   `meta.serverQuestions`, while the tool call waits).
   `questionFields(question)` gives the form's fields, `answerProblem` says

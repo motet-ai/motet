@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-18
 
 Description:
     A tenant whose Valkey slept through a deploy's run keeps a pending row
@@ -73,6 +73,8 @@ Notes:
       run this (``catching_up``), or it would wait on its own lease.
     - Platform-own tenants (no Valkey of their own) are never stamped and
       are skipped.
+    - A pending re-key step (``REKEY_ID``) runs at a wake before every
+      other row, so no seat reads search half moved to a new key.
 """
 
 from __future__ import annotations
@@ -179,11 +181,13 @@ def _registry(registry: Optional[Sequence[DataMigration]]) -> Sequence[DataMigra
 
 
 def split_pending(pending: Sequence[str], registry: Sequence[DataMigration]) -> Tuple[List[str], List[str]]:
-    """``(at_wake, left)``: the rows a wake runs (registry order, the index check last) and those it leaves."""
-    from motet.core.data_migrations.runner import INDEX_CHECK_ID
+    """``(at_wake, left)``: the rows a wake runs (a re-key step first, then registry order, the index check last)
+    and those it leaves."""
+    from motet.core.data_migrations.runner import INDEX_CHECK_ID, REKEY_ID
 
     wanted = set(pending)
-    at_wake = [m.id for m in registry if m.id in wanted and m.catch_up == AT_WAKE]
+    at_wake = [REKEY_ID] if REKEY_ID in wanted else []
+    at_wake += [m.id for m in registry if m.id in wanted and m.catch_up == AT_WAKE]
     if INDEX_CHECK_ID in wanted:
         at_wake.append(INDEX_CHECK_ID)
     left = [p for p in pending if p not in at_wake]
@@ -224,14 +228,12 @@ def _tenant_writer() -> Any:
 
 def _take_lease(tenant_id: str, wait_seconds: float) -> Tuple[Any, float]:
     """The tenant's migration lease, waiting while another migrator holds it; raises past ``wait_seconds``."""
-    from motet.core.data_migrations.catch_up import LEASE_TTL_SECONDS, lease_key
-    from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
+    from motet.core.data_migrations.catch_up import take_lease
     from motet.core.workers.concurrency_primitives import worker_sleep
 
     started = time.monotonic()
     while True:
-        lease = acquire_distributed_lock_sync(client_id="tenant_migrate", lock_key=lease_key(tenant_id),
-                                              ttl_seconds=LEASE_TTL_SECONDS)
+        lease = take_lease(tenant_id)
         if lease is not None:
             return lease, round(time.monotonic() - started, 3)
         if time.monotonic() - started >= wait_seconds:

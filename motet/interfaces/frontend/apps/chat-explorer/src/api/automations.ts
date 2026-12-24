@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     What the Automations panel says of the person's own schedules and saved
@@ -103,29 +103,12 @@ function dateTimeText(iso: string, locale?: string): string {
   });
 }
 
-function everyText(seconds: number): string {
-  const units: Array<[number, string, string]> = [
-    [86400, "day", "days"], [3600, "hour", "hours"], [60, "minute", "minutes"], [1, "second", "seconds"],
-  ];
-  for (const [size, one, many] of units) {
-    if (seconds % size === 0) {
-      const n = seconds / size;
-      return n === 1 ? `Every ${one}` : `Every ${n} ${many}`;
-    }
-  }
-  return `Every ${seconds} seconds`;
-}
-
-/** How often it fires: "Every day", "Repeats on cron 0 9 * * 1-5", "Once, Tue 3 Nov, 09:00", "Once". */
+/** When it fires: the server's words for how often ("Weekdays at 9:00 AM (UTC time)"), or "Once, Tue 3 Nov, 09:00". */
 export function whenText(
-  s: Pick<MySchedule, "schedule_type" | "interval_seconds" | "cron_expression" | "scheduled_at">,
+  s: Pick<MySchedule, "schedule_type" | "repeats" | "scheduled_at">,
   locale?: string,
 ): string {
-  if (s.schedule_type === "recurring") {
-    if (s.interval_seconds) return everyText(s.interval_seconds);
-    if (s.cron_expression) return `Repeats on cron ${s.cron_expression}`;
-    return "Repeats";
-  }
+  if (s.schedule_type === "recurring") return s.repeats || "Repeats";
   return s.scheduled_at ? `Once, ${dateTimeText(s.scheduled_at, locale)}` : "Once";
 }
 

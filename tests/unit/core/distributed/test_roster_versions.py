@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-21
 
 Description:
     Each published roster group carries a version that moves when what
@@ -51,10 +51,10 @@ class _Fleet:
     def __init__(self, workers: Dict[str, WorkerInfo]) -> None:
         self.workers = workers
 
-    def get_all_workers(self) -> Dict[str, WorkerInfo]:
+    def get_all_workers(self, *, unread: Any = None) -> Dict[str, WorkerInfo]:
         return dict(self.workers)
 
-    def get_ready_workers(self) -> List[str]:
+    def get_ready_workers(self, *, unread: Any = None) -> List[str]:
         return [w for w, i in self.workers.items() if i.state == WorkerState.READY]
 
 

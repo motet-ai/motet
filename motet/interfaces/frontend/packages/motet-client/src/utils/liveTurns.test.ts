@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-19
  *
  * Description:
  *     Unit tests for the conversation-keyed live-turn map.
@@ -141,6 +141,27 @@ test("LiveTurnRegistry: start resets only the named conversation", () => {
   turns.applyChunk("conv-b", { event: "token", data: { t: "new" } });
   assert.equal(turns.get("conv-a")?.message.content, "keep");
   assert.equal(turns.get("conv-b")?.message.content, "new");
+});
+
+test("LiveTurnRegistry: start from a reply continues it", () => {
+  const turns = new LiveTurnRegistry();
+  turns.start("conv-a", { role: "assistant", content: "Saving it. ", status: "success", meta: { suspended: true } });
+  assert.equal(turns.isActive("conv-a"), true);
+  assert.equal(turns.get("conv-a")?.message.status, "updating");
+  turns.applyChunk("conv-a", { event: "token", data: { t: "Saved." } });
+  assert.equal(turns.get("conv-a")?.message.content, "Saving it. Saved.");
+  turns.start("conv-b", {
+    role: "assistant", content: "Saving it.", status: "success",
+    meta: { agentStreams: { "core.default": { contentText: "Saving it." }, "core.helper": { contentText: "" } } },
+  });
+  turns.applyChunk("conv-b", { event: "token", data: { t: "Saved.", agent_id: "core.default" } });
+  const continued = turns.get("conv-b")?.message;
+  assert.equal(continued?.content, "Saving it.\n\nSaved.");
+  assert.equal(continued?.meta?.agentStreams?.["core.default"]?.contentText, "Saving it.\n\nSaved.");
+  assert.equal(continued?.meta?.agentStreams?.["core.helper"]?.contentText, "");
+  turns.applyChunk("conv-a", { event: "end", data: { content: "Saved." } });
+  assert.equal(turns.isActive("conv-a"), false);
+  assert.equal(turns.get("conv-a")?.message.status, "success");
 });
 
 test("shouldClearLiveTurn: finished owner only", () => {

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     Single conversion surface between AgenticLoopData, in-process continuations, and TurnCheckpoint loop-state fields (issue #147).
@@ -45,7 +45,8 @@ Usage:
 Notes:
     - conversation_history / stream_key / prefilled_tool_calls are intentionally
       outside the snapshot: history is checkpointed separately (and may be
-      caller-overridden on resume), stream_key is invocation-scoped, and
+      caller-overridden on resume), stream_key and text_shown are
+      invocation-scoped, and
       prefilled_tool_calls applies only to first-action entry.
     - to_checkpoint_loop_fields() serializes nested models for Redis durability.
     - Checkpoint Redis blobs are nested v1 (``schema_version`` + identity /
@@ -77,6 +78,7 @@ _LOOP_STATE_FIELDS = (
     "input",
     "tools",
     "tool_filter_metadata",
+    "mentions",
     "executed_signatures",
     "stalled_iterations",
     "observation_cache",
@@ -100,9 +102,11 @@ _LOOP_STATE_FIELDS = (
     "media_accumulator",
     "thinking_parts",
     "thinking_ms",
+    "text_before_tools",
     "model_calls",
     "tool_summaries",
     "spawn_children",
+    "sign_in",
     "skill_refs",
     "handback_tool_names",
     "handback_tools",
@@ -135,6 +139,7 @@ class LoopStateSnapshot(BaseModel):
     input: str = ""
     tools: Optional[List[Union[Dict[str, Any], CanonicalToolSchema]]] = None
     tool_filter_metadata: Optional[Dict[str, Any]] = None
+    mentions: Optional[Dict[str, str]] = None
     executed_signatures: List[str] = Field(default_factory=list)
     stalled_iterations: int = 0
     observation_cache: Dict[str, Any] = Field(default_factory=dict)
@@ -159,9 +164,11 @@ class LoopStateSnapshot(BaseModel):
     media_accumulator: List[Dict[str, Any]] = Field(default_factory=list)
     thinking_parts: List[str] = Field(default_factory=list)
     thinking_ms: int = 0
+    text_before_tools: List[str] = Field(default_factory=list)
     model_calls: List[Dict[str, Any]] = Field(default_factory=list)
     tool_summaries: List[Dict[str, Any]] = Field(default_factory=list)
     spawn_children: List[Dict[str, Any]] = Field(default_factory=list)
+    sign_in: Optional[Dict[str, Any]] = None
     skill_refs: Optional[List[Union[SkillRef, Dict[str, Any]]]] = None
     handback_tool_names: Optional[List[str]] = None
     handback_tools: Optional[List[Union[Dict[str, Any], CanonicalToolSchema]]] = None
@@ -249,6 +256,7 @@ class LoopStateSnapshot(BaseModel):
             "input": self.input,
             "tools": _serialize_optional_items(self.tools),
             "tool_filter_metadata": self.tool_filter_metadata,
+            "mentions": self.mentions,
             "executed_signatures": list(self.executed_signatures or []),
             "stalled_iterations": self.stalled_iterations,
             "observation_cache": dict(self.observation_cache or {}),
@@ -274,9 +282,11 @@ class LoopStateSnapshot(BaseModel):
             "media_accumulator": list(self.media_accumulator or []),
             "thinking_parts": list(self.thinking_parts or []),
             "thinking_ms": int(self.thinking_ms or 0),
+            "text_before_tools": list(self.text_before_tools or []),
             "model_calls": [dict(row) for row in (self.model_calls or [])],
             "tool_summaries": [dict(row) for row in (self.tool_summaries or [])],
             "spawn_children": [dict(row) for row in (self.spawn_children or [])],
+            "sign_in": dict(self.sign_in) if self.sign_in else None,
             "skill_refs": _serialize_optional_items(self.skill_refs),
             # Always a list on the checkpoint (matches prior suspend field copy).
             "handback_tool_names": list(self.handback_tool_names or []),
@@ -318,9 +328,11 @@ class LoopStateSnapshot(BaseModel):
                 "usage_accumulator": None,
                 "thinking_parts": [],
                 "thinking_ms": 0,
+                "text_before_tools": [],
                 "model_calls": [],
                 "tool_summaries": [],
                 "spawn_children": [],
+                "sign_in": None,
             }
         )
 

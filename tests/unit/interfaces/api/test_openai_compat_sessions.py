@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-10
+Last Modified: 2026-12-21
 
 Description:
     Unit tests for the two stateless-client continuity mechanisms in the
@@ -35,12 +35,14 @@ Notes:
       command; these tests cover the continuity contract, not storage behavior
 """
 
+from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
 
 from motet.core.types import Message, Principal
 from motet.interfaces.api.openai_compat import sessions
+from motet.interfaces.api.openai_compat.errors import FacadeError
 from motet.interfaces.api.openai_compat.wire import ChatCompletionRequest
 
 PRINCIPAL = Principal(
@@ -548,3 +550,20 @@ class TestResolutionPrecedence:
             infer_from_transcript=True,
         )
         assert resolved.conversation_id == "openai-window-b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False])
+async def test_a_conversation_whose_turn_runs_refuses_a_completion(
+    monkeypatch: pytest.MonkeyPatch, running: bool
+) -> None:
+    from motet.core.conversations.inbox import ConversationInbox
+
+    monkeypatch.setattr(ConversationInbox, "running", lambda self: object() if running else None)
+    principal = SimpleNamespace(id="ada", tenant_id="acme", project_id="default")
+    if not running:
+        await sessions.ensure_no_running_turn("conv-1", principal)
+        return
+    with pytest.raises(FacadeError) as found:
+        await sessions.ensure_no_running_turn("conv-1", principal)
+    assert (found.value.status_code, found.value.code) == (409, "turn_running")

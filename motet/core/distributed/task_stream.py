@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-21
 
 Description:
     Every command writes its events to its task's response stream
@@ -169,6 +169,36 @@ def end_payload(
     return payload
 
 
+def _sealed_entry(event: str, payload: Dict[str, Any], *, tenant_id: str, project_id: str, task_id: str,
+                  command_id: str, agent_id: str = "") -> Dict[str, Any]:
+    """One record of a task's stream: its routing fields, and ``payload`` sealed for this stream and event."""
+    from motet.core.security.aad_helpers import compute_command_stream_aad
+    from motet.core.security.encrypted_stream_codec import encode_encrypted_message_data
+    from motet.core.security.encryption_contexts import EncryptionContext
+
+    routing = {"event": event, "timestamp": time.time(), "command_id": command_id, "task_id": task_id,
+               "tenant_id": tenant_id, "project_id": project_id}
+    return encode_encrypted_message_data(
+        message_data=payload, tenant_id=tenant_id, project_id=project_id,
+        context=EncryptionContext.COMMAND_STREAM.value,
+        include_plaintext={**routing, "agent_id": agent_id} if agent_id else routing,
+        aad=compute_command_stream_aad(stream_key=task_response_stream(tenant_id, task_id), event=event,
+                                       task_id=task_id, command_id=command_id, tenant_id=tenant_id,
+                                       project_id=project_id),
+    )
+
+
+def write_stream_event(event: str, payload: Dict[str, Any], *, tenant_id: str, project_id: str, task_id: str,
+                       command_id: str, agent_id: str = "") -> None:
+    """Write one event onto a running task's stream from outside its commands (the API)."""
+    stream_key, project = task_response_stream(tenant_id, task_id), project_id or "default"
+    pipe = _client().pipeline()
+    pipe.xadd(stream_key, _sealed_entry(event, payload, tenant_id=tenant_id, project_id=project, task_id=task_id,
+                                        command_id=command_id, agent_id=agent_id), maxlen=STREAM_MAXLEN)
+    pipe.expire(stream_key, TASK_RESPONSE_STREAM_TTL_SECONDS)
+    pipe.execute()
+
+
 def write_task_end(
     command: Any,
     status: str,
@@ -189,20 +219,10 @@ def write_task_end(
     project_id = str(getattr(ctx, "project_id", "") or "") or "default"
     command_id = str(getattr(command, "command_id", "") or "")
     try:
-        from motet.core.security.aad_helpers import compute_command_stream_aad
-        from motet.core.security.encrypted_stream_codec import encode_encrypted_message_data
-        from motet.core.security.encryption_contexts import EncryptionContext
-
         payload = end_payload(task_id, status, error_type, error_message, result=result)
         stream_key = task_response_stream(tenant_id, task_id)
-        fields = encode_encrypted_message_data(
-            message_data=payload, tenant_id=tenant_id, project_id=project_id,
-            context=EncryptionContext.COMMAND_STREAM.value,
-            include_plaintext={"event": END_EVENT, "timestamp": time.time(), "command_id": command_id,
-                               "task_id": task_id, "tenant_id": tenant_id, "project_id": project_id},
-            aad=compute_command_stream_aad(stream_key=stream_key, event=END_EVENT, task_id=task_id,
-                                           command_id=command_id, tenant_id=tenant_id, project_id=project_id),
-        )
+        fields = _sealed_entry(END_EVENT, payload, tenant_id=tenant_id, project_id=project_id, task_id=task_id,
+                               command_id=command_id)
         pipe = _client().pipeline()
         pipe.xadd(stream_key, fields, maxlen=STREAM_MAXLEN)
         pipe.expire(stream_key, TASK_RESPONSE_STREAM_TTL_SECONDS)
@@ -228,5 +248,6 @@ __all__ = [
     "classify_result",
     "end_payload",
     "terminal_events",
+    "write_stream_event",
     "write_task_end",
 ]

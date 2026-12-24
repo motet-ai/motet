@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-23
 
 Description:
     Schedule API for the Motet distributed framework.
@@ -25,7 +25,8 @@ Usage:
 
 Notes:
     - Provides comprehensive schedule management
-    - Includes CRUD operations for schedules
+    - Includes CRUD operations for schedules; list and create answer at
+      /api/v1/schedules with or without the trailing slash
     - Supports cron expressions and one-time schedules
     - Integrates with distributed command system
     - Delayed schedules accept scheduled_at (absolute ISO 8601) or delay_seconds (relative)
@@ -38,7 +39,7 @@ Notes:
       schedule is immutable and may be recurring, so a payload that only fails at
       execution time would keep failing on every firing
     - A core command as the target must be one any member may run
-      (``api_exposure.schedule_target_refusal``): create answers 400 for a
+      (``open_to.schedule_target_refusal``): create answers 400 for a
       platform or runtime command, and ``command-types`` lists none
     - tenant_id and created_by on create are names, not permission (issue #214).
       Foreign values 403 unless is_platform_admin; lists default to the
@@ -94,6 +95,7 @@ from ..shared.models import PrincipalLabel
 from ..shared.principals import resolve_principals
 from ..shared.scope import ManageAppScope, get_manage_app_scope
 from ....core.types import Principal
+from ....core.orchestration.scheduling.cron_utils import describe_recurrence
 from ....core.orchestration.scheduling.manager import ScheduledCommandManager
 from ....core.orchestration.scheduling.models import (
     ScheduleFilter, ScheduleMetadata, ScheduleStatus, ScheduleType, schedule_target_digest,
@@ -212,17 +214,14 @@ def _schedule_view(schedule: ScheduleMetadata) -> Dict[str, Any]:
         "workflow_id": _schedule_workflow_id(schedule),
         # The digest of what it runs, which its creator's approval of it for an account names.
         "target": schedule_target_digest(schedule),
-        # Worker targeting info
-        "target_worker_id": schedule.target_worker_id,
-        "preferred_worker_ids": schedule.preferred_worker_ids,
-        "worker_affinity": schedule.worker_affinity,
-        "avoid_worker_ids": schedule.avoid_worker_ids,
         # Schedule-specific info
+        # How often it fires, in words; None for a one-time schedule, whose time is scheduled_at.
+        "repeats": (describe_recurrence(schedule.cron_expression, schedule.interval_seconds, schedule.timezone) or None)
+        if schedule.schedule_type == ScheduleType.RECURRING else None,
         "cron_expression": schedule.cron_expression,
         "timezone": schedule.timezone,
         "interval_seconds": schedule.interval_seconds,
         "timeout_seconds": schedule.timeout_seconds,
-        "priority": schedule.priority,
         "schedule_context": context_meta or None,
     }
 
@@ -336,12 +335,7 @@ class CreateScheduleRequest(BaseModel):
         json_schema_extra={"example": "2026-12-31T00:00:00Z"},
     )
     timeout_seconds: int = Field(default=300, description="Maximum execution time in seconds")
-    priority: int = Field(default=5, description="Execution priority (1=highest, 10=lowest)")
     max_retries: int = Field(default=3, description="Maximum retry attempts on failure")
-    target_worker_id: Optional[str] = Field(default=None, description="Pin execution to a specific worker")
-    preferred_worker_ids: List[str] = Field(default_factory=list, description="Preferred workers for execution")
-    worker_affinity: Optional[str] = Field(default=None, description="Worker affinity key for sticky routing")
-    avoid_worker_ids: List[str] = Field(default_factory=list, description="Workers to exclude from execution")
     tenant_id: Optional[str] = Field(
         default=None,
         description=(
@@ -437,7 +431,7 @@ async def get_available_command_types(
         command_data_classes = get_all_command_data_classes()
         
         # Format command types with descriptions: the core commands a schedule may run, and every other type
-        from motet.core.commands.api_exposure import schedule_target_refusal
+        from motet.core.commands.open_to import schedule_target_refusal
 
         command_types = []
         for command_type in command_type_list:
@@ -656,12 +650,17 @@ async def resume_schedule(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to resume schedule: {str(e)}")
 
-@router.post("/", response_model=CreateScheduleResponse, responses={
+_CREATE_RESPONSES: Dict[int | str, Dict[str, Any]] = {
     400: {"description": "Invalid schedule: a timing more often than once a minute, a six-field cron, a core "
                          "command that is not a member command as the target, ..."},
-    403: {"description": "Naming another owner or pinning a worker needs the platform role"},
+    403: {"description": "Naming another owner needs the platform role"},
     409: {"description": "The owner or the organization has as many schedules as its cap allows"},
-})
+}
+
+
+# Create answers at the collection's path with or without the trailing slash, as the list does.
+@router.post("", response_model=CreateScheduleResponse, responses=_CREATE_RESPONSES)
+@router.post("/", response_model=CreateScheduleResponse, responses=_CREATE_RESPONSES)
 async def create_schedule(
     request: CreateScheduleRequest,
     principal: Principal = Depends(get_current_principal)
@@ -683,21 +682,10 @@ async def create_schedule(
                 detail="Not authorized to impersonate another principal",
             )
         created_by = request.created_by or principal.id
-        # Pinning a schedule to a worker is a control-plane choice: a tenant
-        # caller could otherwise aim recurring commands at another tenant's
-        # worker (the router only honors such pins for platform work anyway).
-        if (request.target_worker_id or request.preferred_worker_ids) and not is_platform_admin(principal):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "target_worker_id / preferred_worker_ids need the platform role; "
-                    "tenant schedules are routed within the tenant's pool"
-                ),
-            )
 
         # A schedule's core target is a member command (core.schedule holds every create to this; checked
         # here first so the caller gets 400).
-        from motet.core.commands.api_exposure import schedule_target_refusal
+        from motet.core.commands.open_to import schedule_target_refusal
         from motet_sdk.permissions import schedule_target
 
         not_schedulable = schedule_target_refusal(schedule_target(request.command_type))
@@ -769,12 +757,7 @@ async def create_schedule(
             max_executions=request.max_executions,
             recurring_until=recurring_until,
             timeout_seconds=request.timeout_seconds,
-            priority=request.priority,
             max_retries=request.max_retries,
-            target_worker_id=request.target_worker_id,
-            preferred_worker_ids=request.preferred_worker_ids,
-            worker_affinity=request.worker_affinity,
-            avoid_worker_ids=request.avoid_worker_ids,
             conversation_id="",
             tenant_id=tenant_id,
             principal_id=created_by,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-16
+Last Modified: 2026-12-18
 
 Description:
     ``motet_sdk.testing.LocalRuntime`` against the ``local-probe`` test
@@ -118,7 +118,7 @@ def test_another_bundles_command_is_refused_or_answered_by_a_stub(bundle: Path) 
 
 
 PLATFORM_ROW = "platform credentials and tenant encryption keys belong to the platform"
-PLATFORM_IDS = ("encryption:tenant:acme", "encryption:tenant:acme:previous", "openai_api_key", "platform:grant_key")
+PLATFORM_IDS = ("encryption:tenant:acme", "encryption:tenant:acme:v1", "openai_api_key", "platform:grant_key")
 
 
 @pytest.mark.parametrize("launcher", ["plain", "in-process"])

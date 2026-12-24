@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-20
 
 Description:
     Smoke coverage for eval scenarios E1–E3 and E6 in
@@ -21,6 +21,9 @@ Dependencies:
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 import motet.core.commands.builtin.memory  # noqa: F401
 import motet.core.commands.builtin.tool  # noqa: F401
@@ -55,8 +58,6 @@ def _reg() -> ToolRegistry:
 
 
 def _run(**kwargs):
-    kwargs.setdefault("persist", False)
-    kwargs.setdefault("fan_out", False)
     kwargs.setdefault("tool_registry", _reg())
     kwargs.setdefault("principal_id", "p1")
     kwargs.setdefault("tenant_id", "acme")
@@ -64,13 +65,13 @@ def _run(**kwargs):
     return run_workflow_builder(**kwargs)
 
 
-def setup_function() -> None:
-    for wf in list(WorkflowRegistry.list_all()):
-        if wf.workflow_id.startswith("user."):
-            WorkflowRegistry.unregister(wf.workflow_id)
+@pytest.fixture(autouse=True)
+def catalog(user_workflow_catalog: Any) -> Any:
+    """Saved workflows live in an in-memory catalog for every scenario."""
+    return user_workflow_catalog
 
 
-def test_e1_validate_register_export_call_shape() -> None:
+def test_e1_validate_register_export_call_shape(catalog: Any) -> None:
     v = _run(mode="validate", yaml_text=YAML)
     assert v.ok, v.to_dict()
     assert v.data["workflow"]["tool_name"].startswith("workflow_user.")
@@ -78,7 +79,7 @@ def test_e1_validate_register_export_call_shape() -> None:
     r = _run(mode="register", yaml_text=YAML, principal_id="p1", tenant_id="acme")
     assert r.ok, r.to_dict()
     wid = r.data["workflow_id"]
-    assert WorkflowRegistry.get(wid) is not None
+    assert wid in catalog.rows["acme"]
 
     # Same path the agent uses after register: prepare + execution data.
     data = WorkflowRegistry.prepare_workflow_for_execution(

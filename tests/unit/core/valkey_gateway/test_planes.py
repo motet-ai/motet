@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-23
 
 Description:
     Holds the key-family inventory to its planes: every family is the
@@ -14,7 +14,8 @@ Description:
     key cannot be read as the wrong plane. ``plane_of`` places every family's
     sample key on its family's plane, places the keys the runtime's key
     helpers build, refuses a key no family covers, and every lock says its
-    plane. Search indexes and channels follow the same rule.
+    plane. Every ``product_key(...)`` written out in the runtime's code has a
+    family. Search indexes and channels follow the same rule.
 
 Dependencies:
     - motet.core.valkey_gateway.planes / inventory: the classifier and the families
@@ -25,6 +26,10 @@ Usage:
 """
 
 from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Iterator, Tuple
 
 import pytest
 
@@ -75,8 +80,6 @@ def test_every_lock_says_its_plane() -> None:
     (tk.task_response_stream("acme", "t1"), ACME),
     (tk.tenant_or_platform_key(None, "routing:analysis_decisions:2026-11-03"), PLATFORM_PLANE),
     (tk.tenant_or_platform_key("acme", "tool_shortlist:default:c1"), ACME),
-    (tk.manager_key("acme", "mcp-tenant-acme", "control"), ACME),
-    (tk.manager_registered_key("acme"), ACME),
     (tk.worker_stream_name("acme", "core_acme0001"), ACME),
     (tk.worker_stream_name("", "core_blank01"), PLATFORM_PLANE),
     (tk.seat_key("acme", "worker:registration:core_acme0001"), ACME),
@@ -101,6 +104,35 @@ def test_the_key_helpers_keys_are_on_their_plane(key: str, plane: Plane) -> None
 def test_a_key_no_family_covers_is_refused(key: str) -> None:
     with pytest.raises(UnclassifiedKey):
         plane_of(key)
+
+
+def _written_product_keys() -> Iterator[Tuple[str, str]]:
+    """Where, and the key, for each ``product_key(...)`` whose family is written out; an id in it reads as ``p1``."""
+    root = Path(tk.__file__).resolve().parents[2]
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "product_key(" not in source:
+            continue
+        for call in ast.walk(ast.parse(source)):
+            if not (isinstance(call, ast.Call) and call.args
+                    and "product_key" in (getattr(call.func, "id", ""), getattr(call.func, "attr", ""))):
+                continue
+            words = call.args[0].values if isinstance(call.args[0], ast.JoinedStr) else [call.args[0]]
+            if isinstance(words[0], ast.Constant):
+                key = "".join(str(w.value) if isinstance(w, ast.Constant) else "p1" for w in words)
+                yield f"{path.relative_to(root)}:{call.lineno}", tk.product_key(key + "p1" if key.endswith(":") else key)
+
+
+def test_every_product_key_in_the_code_has_a_family() -> None:
+    """A key without one works on a single Valkey and is refused on a stack that routes by plane."""
+    found, unknown = 0, []
+    for where, key in _written_product_keys():
+        found += 1
+        try:
+            plane_of(key)
+        except UnclassifiedKey as exc:
+            unknown.append(f"{where}: {exc}")
+    assert found > 50 and unknown == []
 
 
 def test_indexes_and_channels_follow_the_first_segment_rule() -> None:

@@ -45,8 +45,6 @@ ASYNC_GETTERS = {"get_redis_client", "get_pubsub_redis_client"}
 
 # Objects that keep an async client, each with why it never meets another loop. Adding one needs that reason.
 ALLOWED: Dict[str, str] = {
-    "motet/core/models/local/inference_manager.py":
-        "the local inference server's own process: one loop, no platform job or command thread reaches it",
     "motet/core/mcp/proxy/stream_bridge.py":
         "a bridge lives inside one MCP proxy connection, made and used on that connection's loop",
     "motet/core/workers/event_observer_manager.py":

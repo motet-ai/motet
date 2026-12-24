@@ -5,12 +5,11 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-16
 
 Description:
     Worker management API for the Motet distributed framework.
     Provides REST API endpoints for monitoring, managing, and terminating workers.
-    GET /managers/status reports the local-inference managers and their health.
     Readiness rows include each worker's Motet product version and tenant
     compute-domain assignment and lifecycle seat stamp (backend, shelf,
     snapshot, slot): every worker's for a platform admin, only its own
@@ -52,7 +51,7 @@ import asyncio
 import uuid
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from fastapi import APIRouter, HTTPException, Depends, Query, Request
+from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import structlog
@@ -173,7 +172,7 @@ class WorkerEnsureSeatRequest(EnsureSeatOptions):
 # else, signed in or not, sees states and health).
 _TENANT_LAYOUT_FIELDS = (
     "assigned_tenant_id", "lifecycle_backend", "lifecycle_shelf", "lifecycle_snapshot_id", "lifecycle_slot",
-    "tools", "tool_count", "instance_managers", "serves", "implements",
+    "tools", "tool_count", "serves", "implements",
 )
 # Readiness scope of a signed-in caller who is neither admin: every worker, without the tenant layout.
 _MEMBER = "__member__"
@@ -298,7 +297,6 @@ def _readiness_view(scope: str) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any
             # Detailed roster from the worker:tools side key; registrations
             # that still carry an inline list are honored as-is.
             'tools': readiness_service.get_worker_tools(worker_id) or worker_info.tools,
-            'instance_managers': worker_info.instance_managers or {},
             'warmup_completed': worker_info.warmup_completed,
             'warmup_duration_ms': worker_info.warmup_duration_ms,
             'pool_type': worker_info.pool_type,  # ADR-0033: Worker concurrency model
@@ -411,7 +409,7 @@ async def ensure_tenant_seat(
     Ensure a listening worker is assigned to the tenant.
 
     Dispatches ``core.ensure_tenant_seat`` to the lifecycle management
-    worker. Firecracker wakes seats; Docker claims a running blank.
+    worker, which wakes or starts a seat for the tenant.
 
     Args:
         request: Tenant id, optional seat id, timeout
@@ -419,7 +417,7 @@ async def ensure_tenant_seat(
 
     Returns:
         Seat result with worker_id and path (already_seated, restore_tenant,
-        restore_blank_and_claim, or claim_running_blank)
+        mint_tenant, or restore_blank_and_claim)
     """
     require_platform_admin(principal, detail=_LIFECYCLE_ADMIN_DETAIL)
     note_platform_action(principal, request.tenant_id)
@@ -1016,158 +1014,3 @@ async def get_termination_history(
     except Exception as e:
         logger.error("Failed to get termination history", error=str(e), exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to get termination history: {str(e)}")
-
-
-class ManagerInstances(BaseModel):
-    """How many inference processes a manager runs, and how many are alive."""
-
-    total: int = Field(0, description="Inference processes the manager started", json_schema_extra={"example": 2})
-    healthy: int = Field(0, description="Processes that are alive", json_schema_extra={"example": 2})
-    unhealthy: int = Field(0, description="Processes that have exited", json_schema_extra={"example": 0})
-
-
-class ManagerStats(BaseModel):
-    """A manager's request counters since it started."""
-
-    total_requests: int = Field(0, description="Requests the manager has taken", json_schema_extra={"example": 120})
-    active_requests: int = Field(0, description="Requests in flight now", json_schema_extra={"example": 1})
-    errors: int = Field(0, description="Requests that failed", json_schema_extra={"example": 0})
-    uptime_seconds: float = Field(0.0, description="Seconds since the manager started", json_schema_extra={"example": 3600.0})
-
-
-class ManagerResources(BaseModel):
-    """What a manager process uses on its host."""
-
-    memory_mb: float = Field(0.0, description="Resident memory of the manager process, in MB", json_schema_extra={"example": 512.0})
-    cpu_percent: float = Field(0.0, description="CPU use of the manager process, in percent", json_schema_extra={"example": 3.5})
-
-
-class ManagerEntry(BaseModel):
-    """One local-inference manager: its identity, the workers it serves, health and counters."""
-
-    manager_id: str = Field(..., description="The manager's id, the one workers route local inference to", json_schema_extra={"example": "local-inference-default"})
-    tenant_id: str = Field(..., description="The organization the manager serves", json_schema_extra={"example": "acme"})
-    served_workers: List[str] = Field(default_factory=list, description="Workers whose readiness row names this manager", json_schema_extra={"example": ["core_w1"]})
-    worker_id: str = Field(..., description="The process tag the manager started under; not a served worker", json_schema_extra={"example": "local-inference"})
-    type: str = Field(..., description="Manager type: local_inference", json_schema_extra={"example": "local_inference"})
-    status: str = Field(..., description="starting | running | stopping | stopped | error, or stale when the manager has not reported within its status lifetime", json_schema_extra={"example": "running"})
-    pid: Optional[int] = Field(None, description="The manager's process id", json_schema_extra={"example": 4242})
-    last_update: float = Field(..., description="Unix time of the manager's last report", json_schema_extra={"example": 1794000000.0})
-    instances: ManagerInstances = Field(..., description="The manager's inference processes")
-    stats: ManagerStats = Field(..., description="Request counters")
-    resources: ManagerResources = Field(..., description="Memory and CPU of the manager process")
-    metadata: Dict[str, Any] = Field(default_factory=dict, description="What else the manager reports about itself (loaded models, queue depth)", json_schema_extra={"example": {"models": ["qwen2.5-7b"]}})
-
-
-class ManagersStatusResponse(BaseModel):
-    """The local-inference managers the caller may see, keyed by ``{manager_id}-{type}``."""
-
-    status: str = Field("success", description="Always success on a 200", json_schema_extra={"example": "success"})
-    managers: Dict[str, ManagerEntry] = Field(default_factory=dict, description="Managers keyed by ``{manager_id}-{type}``; empty when no local-inference manager runs")
-    timestamp: float = Field(..., description="Unix time the answer was built", json_schema_extra={"example": 1794000000.0})
-
-
-@router.get(
-    "/managers/status",
-    response_model=ManagersStatusResponse,
-    summary="Local-inference managers and their health",
-    description=(
-        "The local-inference managers that report to this deployment: the workers each serves, "
-        "its inference processes, request counters and resource use. A manager that has stopped "
-        "reporting reads ``stale``. A platform admin gets every organization's and the platform's, "
-        "or one organization's with ``tenant_id``; any other caller gets their own organization's. "
-        "A deployment that runs no local inference answers an empty ``managers``."
-    ),
-    response_description="Managers keyed by manager id and type",
-    responses={
-        200: {"description": "The managers the caller may see (possibly none)"},
-        401: {"description": "No valid credentials"},
-        403: {"description": "A caller who is not a platform admin named another organization"},
-        500: {"description": "The manager registry could not be read"},
-    },
-)
-async def get_managers_status(
-    tenant_id: Optional[str] = Query(
-        None,
-        description="The organization whose managers to return. A platform admin may name any organization and "
-                    "gets every organization's when omitted; any other caller gets their own.",
-        json_schema_extra={"example": "acme"},
-    ),
-    principal: Principal = Depends(get_current_principal),
-) -> ManagersStatusResponse:
-    """
-    Report the local-inference managers and their health.
-
-    A platform admin sees every organization's managers and the platform's,
-    or one organization's with ``tenant_id``; any other caller sees the
-    managers of their own organization, and is refused (403) another's.
-    Each manager names its organization (``tenant_id``) and the workers whose
-    readiness row names it (``served_workers``).
-
-    **Authentication:** JWT or service account. ``/readiness`` and
-    ``/health`` stay unauthenticated for process probes.
-    """
-    from ....core.distributed.manager_status import ManagerStatusRegistry
-    from ....core.distributed.worker_readiness import WorkerReadinessService
-
-    from ..shared.auth import is_platform_admin
-
-    asked = normalize_tenant_id(tenant_id)
-    own = normalize_tenant_id(principal.tenant_id)
-    tenants: Optional[List[str]]
-    if is_platform_admin(principal):
-        tenants = [asked] if asked else None
-    elif asked and asked != own:
-        raise HTTPException(status_code=403, detail="You can see the managers of your own organization only")
-    else:
-        tenants = [own] if own else []
-
-    try:
-        registry = ManagerStatusRegistry()
-        all_statuses = registry.get_statuses_by_tenant(tenants)
-
-        # A manager cannot name the workers it serves: they post to its
-        # streams anonymously. The served set is each worker's published
-        # local_inference_manager_id, inverted.
-        served_by_manager: Dict[str, List[str]] = {}
-        for w in WorkerReadinessService().get_all_workers().values():
-            if w.local_inference_manager_id:
-                served_by_manager.setdefault(w.local_inference_manager_id, []).append(w.worker_id)
-
-        managers: Dict[str, ManagerEntry] = {}
-        for manager_tenant, mgr_status in all_statuses:
-            manager_id = mgr_status.manager_id
-            # The manager's own worker_id is the tag it started under, never a served worker.
-            served_workers = sorted(served_by_manager.get(manager_id, [])) or list(mgr_status.served_workers)
-            managers[f"{manager_id}-{mgr_status.manager_type.value}"] = ManagerEntry(
-                manager_id=manager_id,
-                tenant_id=manager_tenant,
-                served_workers=served_workers,
-                worker_id=mgr_status.worker_id,
-                type=mgr_status.manager_type.value,
-                status="stale" if registry.is_stale(mgr_status) else mgr_status.status,
-                pid=mgr_status.pid,
-                last_update=mgr_status.last_update,
-                instances=ManagerInstances(
-                    total=mgr_status.instances_total,
-                    healthy=mgr_status.instances_healthy,
-                    unhealthy=mgr_status.instances_unhealthy,
-                ),
-                stats=ManagerStats(
-                    total_requests=mgr_status.total_requests,
-                    active_requests=mgr_status.active_requests,
-                    errors=mgr_status.errors,
-                    uptime_seconds=mgr_status.uptime_seconds,
-                ),
-                resources=ManagerResources(
-                    memory_mb=mgr_status.memory_mb,
-                    cpu_percent=mgr_status.cpu_percent,
-                ),
-                metadata=mgr_status.metadata,
-            )
-
-        return ManagersStatusResponse(status="success", managers=managers, timestamp=time.time())
-
-    except Exception as e:
-        logger.error("Failed to get manager status", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get manager status: {str(e)}")

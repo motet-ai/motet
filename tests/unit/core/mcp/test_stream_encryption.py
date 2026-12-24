@@ -41,7 +41,6 @@ from unittest.mock import patch
 import pytest
 from motet.core.security.record_errors import RecordUnreadable
 from motet.core.security.envelope_decode_helpers import decode_mcp_stream_envelope
-from motet.core.distributed.tenant_keys import manager_key
 from motet.core.mcp.protocol import (
     MCPRequestMessage,
     StreamType,
@@ -178,8 +177,7 @@ def test_decode_with_physical_stream_key_directly_fails_aad() -> None:
 
 
 def test_io_scan_patterns_match_only_a_routing_prefixs_io_streams() -> None:
-    control = manager_key("acme", "mcp-local-default", "control")
-    assert control == "acme:manager:mcp-local-default:control"
+    control = "acme:manager:mcp-local-default:control"
     patterns = mcp_io_stream_scan_patterns("acme", "mcp-local-default")
     for pattern in patterns:
         assert not fnmatch(control, pattern)

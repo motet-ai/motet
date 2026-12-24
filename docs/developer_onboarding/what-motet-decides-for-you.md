@@ -23,7 +23,7 @@ This is the second week, already done. Two decisions stand between a new organiz
 | What an agent did, afterwards | The command audit record and each task's trace, in Manage |
 | Where an organization's work runs | In that organization's own seats: microVMs that wake from a snapshot when work arrives and release when idle. On a Docker stack you host yourself, in its own Docker seats, made on demand |
 | Who runs it in production | The hosted service does: the seat hosts, the upgrades and the stack under your agents are not yours to operate |
-| How locked in you are to one provider | Seven cloud vendors (OpenAI, Anthropic, Gemini, xAI, Meta, DeepSeek, Moonshot) plus local llama.cpp and mock — [Supported models](./supported-models.md) |
+| How locked in you are to one provider | Seven cloud vendors (OpenAI, Anthropic, Gemini, xAI, Meta, DeepSeek, Moonshot) plus any server or gateway that answers Chat Completions or Responses — [Supported models](./supported-models.md) |
 
 None of this is exotic. It is the list most teams rebuild, in roughly that order, and the reason the second week costs more than the first.
 

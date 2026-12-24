@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-16
 
 Description:
     Checks on the onboarding pages a reader copies from, for the kinds of
@@ -234,7 +234,7 @@ def _registered_command_types() -> Set[str]:
 
 
 def test_documented_command_types_are_commands_and_schedules_name_schedulable_ones() -> None:
-    from motet.core.commands.api_exposure import schedule_target_refusal
+    from motet.core.commands.open_to import schedule_target_refusal
 
     registered = _registered_command_types()
     failures = []

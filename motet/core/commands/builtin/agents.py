@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-17
+Last Modified: 2026-12-16
 
 Description:
     Distributed command support for agent discovery. This module
@@ -47,12 +47,14 @@ import structlog
 from motet import motet
 from motet.core.commands.command_data_classes import AgentListData
 from motet.core.commands.decorator import get_motet_context
+from motet.core.commands.open_to import OpenTo
 from motet.core.agents.discovery import list_visible_agents
 
 logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="List available agents the current user can see, with ids, names, and config summaries for agent selection and routing.",
     timeout_seconds=30,
 )

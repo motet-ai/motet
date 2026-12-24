@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-20
 
 Description:
     ``catalog.seat_snapshots`` beside the live registry: a hibernate records
@@ -14,7 +14,9 @@ Description:
     bucket no longer has, marks pushed versions and deletes gone rows past
     the retention; after Valkey loses the hibernated records, the rebuild
     writes one for the newest live version of each alias, on a host that
-    holds it or, for a version only the bucket has, on an active host.
+    holds it or, for a version only the bucket has, on an active host, with
+    its volume's latest seal generations, which every change sets on the
+    volume's live rows.
 
 Dependencies:
     - pytest; the unit tests' autouse in-memory records (``seat_snapshots``)
@@ -147,6 +149,49 @@ def test_after_valkey_loses_them_the_hibernated_records_come_back_from_the_inven
     # Once per lost sentinel; a second rebuild finds every alias recorded.
     assert sr.rebuild_hibernated(redis, fresh, inventory) == {"status": "current"}
     assert sr.rebuild_hibernated(redis, fresh, inventory, force=True)["restored"] == []
+
+
+def test_a_rebuilt_registry_expects_the_volume_generation_the_bucket_holds(inventory: Any) -> None:
+    """dev-ovh restore drill 2026-12-19 (G542): the row was written at hibernate, before the release's push and the
+    host's confirm raised the volume's generation, so every rebuilt tenant Valkey expected a copy one upload old."""
+    from motet.core.distributed.seats import shelf_keys as sk
+
+    registry = _registry()
+    sk.confirm_volume_seal(registry, "vk-acme", 37)
+    sk.note_volume_push(registry, "vk-acme", "queued", 38)
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="fc-host-1",
+                          fields={"volume_id": "vk-acme"})
+    sk.confirm_volume_seal(registry, "vk-acme", 38, seat_id="valkey_acme")
+    registry.record_release("valkey_acme", "hibernated", snapshot_id="valkey-valkey_acme-1791399000")
+    # The release's push makes 39 pending, then a host's observation confirms it (no seat named).
+    sk.note_volume_push(registry, "vk-acme", "queued", 39, seat_id="valkey_acme")
+    sk.confirm_volume_seal(registry, "vk-acme", 39)
+    [row] = inventory.list(live=True)
+    assert sr.seal_order(row.fields[sr.VOLUME_SEAL_FIELD]) == (39, 0)
+    # The bucket's copy is added later from a record whose copy of the generations is older: the rebuild takes the
+    # volume's latest across its rows.
+    inventory.put(sr.SeatSnapshotRow(snapshot_id="valkey-valkey_acme-1791399000", host_id=sr.BUCKET,
+                                     alias="valkey-valkey_acme", tenant_id="acme", role="valkey", seat_id="valkey_acme",
+                                     fields={"volume_id": "vk-acme", sr.VOLUME_SEAL_FIELD: sk.volume_seal_field(37, 38)},
+                                     created_at=1791399000.0, pushed_at=NOW))
+    fresh = SeatRegistry(MemorySeatStore())
+    for host in registry.list_hosts():
+        fresh.upsert_host(host)
+    sr.rebuild_hibernated(MemoryRedis(), fresh, inventory, force=True)
+    assert sk.volume_seal_state(fresh, "vk-acme", fresh.get("valkey_acme")) == (39, 0)
+
+
+def test_an_earlier_generation_never_lowers_a_rows_copy(inventory: Any) -> None:
+    inventory.put(sr.SeatSnapshotRow(snapshot_id="valkey-valkey_acme-1791399000", host_id="fc-host-1",
+                                     alias="valkey-valkey_acme", tenant_id="acme", role="valkey", seat_id="valkey_acme",
+                                     fields={"volume_id": "vk-acme", sr.VOLUME_SEAL_FIELD: '{"gen":5}'},
+                                     created_at=1791399000.0))
+    assert sr.record_volume_seal("vk-acme", '{"gen":4,"pending":6}') == 0
+    assert sr.record_volume_seal("vk-acme", '{"gen":5,"pending":6}') == 1
+    assert sr.record_volume_seal("vk-other", '{"gen":9}') == 0
+    [row] = inventory.list(live=True)
+    assert sr.seal_order(row.fields[sr.VOLUME_SEAL_FIELD]) == (5, 6)
+    assert sr.seal_order("not json") < sr.seal_order(None) == (0, 0)
 
 
 def test_the_rebuild_skips_a_lost_hosts_copy_and_a_row_it_cannot_wake(inventory: Any) -> None:

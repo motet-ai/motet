@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-23
 
 Description:
     HTTP routes for the OpenAI-compatible facade: ``/models``,
@@ -227,7 +227,7 @@ async def _prepare(
         cfg=cfg,
     )
 
-    provider, registry_key, spec = translation.resolve_model(model_base, policy)
+    provider, registry_key, spec = translation.resolve_model(model_base, policy, principal.tenant_id)
     messages = translation.messages_to_canonical(req)
     tools = translation.tools_to_canonical(req)
     output_contract = translation.output_contract_from_request(req)
@@ -258,6 +258,8 @@ async def _prepare(
         # back by the client is a caller-supplied id like any other, so a
         # hand-edited one cannot reach another principal's conversation.
         await sessions.ensure_conversation_access(conversation_id, principal)
+        if not resolved.is_new:
+            await sessions.ensure_no_running_turn(conversation_id, principal)
 
     # The transcript keeps its banners for fingerprinting; the model gets a copy
     # without them, plus the guard line asking it not to drop one it rewrites.
@@ -451,7 +453,7 @@ async def list_models(principal: Principal = Depends(get_current_principal)) -> 
     except FacadeError as exc:
         return _facade_error_response(exc, route="models.list")
     policy = resolve_facade_policy(principal, cfg)
-    entries = translation.allowed_models(policy)
+    entries = translation.allowed_models(policy, principal.tenant_id)
     logger.info(
         "openai_compat_models_listed",
         count=len(entries),
@@ -484,7 +486,7 @@ async def retrieve_model(
         _reject_insecure_principal(principal)
         policy = resolve_facade_policy(principal, cfg)
         base, _ = _split_model_alias(model_id)
-        provider, registry_key, spec = translation.resolve_model(base, policy)
+        provider, registry_key, spec = translation.resolve_model(base, policy, principal.tenant_id)
     except FacadeError as exc:
         return _facade_error_response(exc, route="models.retrieve")
     return translation.model_card(provider, registry_key, spec)

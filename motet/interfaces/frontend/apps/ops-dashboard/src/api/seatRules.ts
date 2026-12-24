@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-24
+ * Last Modified: 2026-12-16
  *
  * Description:
  *     The shapes of GET /api/v1/seats/hosts and
@@ -28,7 +28,6 @@ export interface HostObservation {
   running_seat_ids?: string[];
   snapshot_count?: number;
   stale_snapshot_count?: number;
-  vault_mode?: string | null;
   admission?: Record<string, unknown> | null;
   pushed_snapshot_ids?: string[];
   links?: { routable?: boolean; address?: string; port_base?: number; port_span?: number } | null;

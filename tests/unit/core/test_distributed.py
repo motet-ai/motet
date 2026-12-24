@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-11
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for the distributed infrastructure: warm state type
@@ -240,13 +240,11 @@ class TestDistributedCommand:
         context = DistributedCommandContext(
             principal_id="user-123",
             task_id="task-456", 
-            priority=7,
             timeout_seconds=60.0
         )
         
         assert context.principal_id == "user-123"
         assert context.task_id == "task-456"
-        assert context.priority == 7
         assert context.timeout_seconds == 60.0
 
     @pytest.mark.unit

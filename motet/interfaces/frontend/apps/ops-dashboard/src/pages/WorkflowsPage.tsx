@@ -200,7 +200,7 @@ interface WorkflowStep {
   command_type: string;
   command_data?: Record<string, any>;
   dependencies?: string[];
-  execution_context?: Record<string, any>;
+  execution_context?: { timeout_seconds?: number };
 }
 
 interface WorkflowInfo {

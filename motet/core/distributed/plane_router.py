@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-23
 
 Description:
     A fleet process reaches two kinds of Valkey: the platform's
@@ -17,7 +17,9 @@ Description:
     all), and ``planes.wire_planes`` reads that line with the gateway's
     command table: its keys, search index, channels or SCAN pattern, each
     placed on a plane. A keyless command goes to the platform; ``SCRIPT
-    LOAD``, ``FUNCTION LOAD`` and ``FT._LIST`` go to every instance. A call
+    LOAD``, ``FUNCTION LOAD`` and ``FT._LIST`` go to every instance this
+    router has reached (``FT._LIST`` passes over one that sleeps; inside
+    ``covering`` it goes to those tenants' Valkeys, reached or not). A call
     whose keys cannot be read raises ``UnroutableCommand``; a method that is
     not a Valkey command raises ``AttributeError``.
 
@@ -54,6 +56,8 @@ Usage:
     pipe = client.pipeline()
     pipe.hset("acme:mem:m1", "f", "v").expire("acme:mem:m1", 60)
     pipe.execute()                                # one instance, one round trip; the pipeline can be reused
+    with covering("acme"):                        # work for one tenant: its passes and index listing are acme's alone
+        client.execute_command("FT._LIST")
 
 Notes:
     - ``tenant_valkey_url`` is the one place that maps a tenant to its
@@ -72,11 +76,13 @@ Notes:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import os
 import time
+from contextlib import contextmanager
 from urllib.parse import urlsplit
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, cast
 
 import redis
 import structlog
@@ -92,12 +98,15 @@ from motet.core.valkey_gateway.planes import (
     KEYED,
     KEYLESS,
     PLATFORM,
+    PLATFORM_PLANE,
+    TENANT,
     CrossPlaneOperation,
     Plane,
     UnroutableCommand,
     plane_of,
     plane_of_channel,
     plane_of_index,
+    tenant_segment,
     wire_planes,
 )
 
@@ -108,44 +117,84 @@ TEST_INSTANCE_ENV = "MOTET_TENANT_VALKEY_TEST_INSTANCE"
 STRICT_PLANES_ENV = "MOTET_VALKEY_PLANES_STRICT"
 
 
-def pipelined_by_valkey(client: Any, keys: Sequence[str], call: Callable[[Any, str], Any]) -> List[Any]:
+def pipelined_by_valkey(client: Any, keys: Sequence[str], call: Callable[[Any, str], Any], *,
+                        what: str = "") -> List[Any]:
     """``call(pipe, key)`` for every key, one pipeline per Valkey, replies in ``keys`` order.
 
     No pipeline spans planes: the platform's keys go in one, and the tenants' keys in one per tenant
     Valkey (tenants that share an instance share its pipeline). The keys of a
     sleeping tenant whose work this is not (``tenant_valkey_sleep.waking``)
-    are not sent: their replies are a ``TenantValkeyAsleepReply``, and so is
-    a reply its gateway answers ``ASLEEP``. Any other error reply raises, as
-    from a pipeline.
+    are not sent: their replies are a ``TenantNotRead``, and so is
+    a reply its gateway answers ``ASLEEP``. With ``what`` (the name of a
+    pass over every tenant), so are the keys of a tenant whose Valkey does
+    not answer (``skipped_tenant``). Any other error raises, as from a
+    pipeline: a read or write of named tenants must not take one it could
+    not reach for one with no keys.
     """
-    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, is_asleep_error, sleep_enabled
+    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, is_asleep_error, skipped_tenant
 
-    # Only where a tenant Valkey can sleep is an ASLEEP reply possible.
-    sweep = sleep_enabled()
-    asleep = asleep_not_woken() if sweep else frozenset()
+    asleep = asleep_not_woken()
     groups: Dict[Tuple[bool, str], List[int]] = {}
     replies: List[Any] = [None] * len(keys)
     for index, key in enumerate(keys):
         plane = plane_of(key)
         if plane.name != PLATFORM and plane.tenant_id in asleep:
-            replies[index] = TenantValkeyAsleepReply(f"ASLEEP tenant {plane.tenant_id!r}'s Valkey sleeps")
+            replies[index] = TenantNotRead(f"ASLEEP tenant {plane.tenant_id!r}'s Valkey sleeps")
             continue
         groups.setdefault((plane.name == PLATFORM, plane_url(plane)), []).append(index)
-    for indexes in groups.values():
-        pipe = client.pipeline(transaction=False)
-        for index in indexes:
-            call(pipe, keys[index])
-        for index, reply in zip(indexes, pipe.execute(raise_on_error=False) if sweep else pipe.execute()):
+    for (on_platform, _url), indexes in groups.items():
+        def _left_out(exc: Exception, index: int = indexes[0]) -> bool:
+            tenant_id = plane_of(keys[index]).tenant_id
+            return is_asleep_error(exc) or bool(
+                what and not on_platform and skipped_tenant(exc, what=what, tenant_id=tenant_id))
+
+        try:
+            pipe = client.pipeline(transaction=False)
+            for index in indexes:
+                call(pipe, keys[index])  # the first key picks the Valkey, and is refused if it does not answer
+            answers = pipe.execute(raise_on_error=False)
+        except Exception as exc:
+            if not _left_out(exc):
+                raise
+            answers = [exc] * len(indexes)
+        for index, reply in zip(indexes, answers):
             if isinstance(reply, Exception):
-                if not is_asleep_error(reply):
+                if not _left_out(reply):
                     raise reply
-                reply = TenantValkeyAsleepReply(str(reply))
+                reply = TenantNotRead(str(reply))
             replies[index] = reply
     return replies
 
 
-class TenantValkeyAsleepReply(ConnectionError):
-    """A sweep's reply for a key in a sleeping tenant Valkey: not read, and not an error to report."""
+class TenantNotRead(ConnectionError):
+    """A pass's reply for a key in a tenant Valkey that sleeps or does not answer: not read, so never "not there"."""
+
+
+# The tenants the work in this context is for (``covering``); None: no scope, a pass over every tenant.
+_COVERED: contextvars.ContextVar[Optional[Tuple[str, ...]]] = contextvars.ContextVar("tenants_covered", default=None)
+
+
+@contextmanager
+def covering(*tenant_ids: str) -> Iterator[None]:
+    """The work in the block is these tenants': its passes over tenants and its ``FT._LIST`` reach their Valkeys only.
+
+    Code written to work over every tenant (a stored-data migration) runs
+    for one this way: ``tenant_projection.for_each_tenant`` names these
+    tenants and no other, and a routing client lists the indexes on their
+    Valkeys, reached before or not. No other tenant's Valkey is asked, so one
+    that sleeps cannot fail this work. Threads the work starts do not
+    inherit it.
+    """
+    token = _COVERED.set(tuple(sorted({str(t) for t in tenant_ids if t})))
+    try:
+        yield
+    finally:
+        _COVERED.reset(token)
+
+
+def covered_tenants() -> Optional[Tuple[str, ...]]:
+    """The tenants ``covering`` names here, or None outside one."""
+    return _COVERED.get()
 
 
 def platform_valkey_url() -> str:
@@ -249,6 +298,12 @@ def resolves_tenants() -> bool:
     from motet.core.distributed.tenant_valkeys import ENV_SEAL_KEY
 
     return bool((os.getenv(ENV_SEAL_KEY) or "").strip()) or "tenant" in _RESOLVER
+
+
+def finds_tenants_by_map() -> bool:
+    """Whether this process reaches each tenant's Valkey at the address the map gives: not on a test instance, in a
+    seat or in a gateway."""
+    return not test_instance_url() and "tenant" not in _RESOLVER and resolves_tenants()
 
 
 def planes_are_split() -> bool:
@@ -375,21 +430,31 @@ class PlaneRouter:
 
     def __init__(self, platform: Any, tenant_client: Callable[[str], Any], *, is_async: bool,
                  platform_url: Optional[str] = None, url_for_tenant: Callable[[str], str] = tenant_valkey_url,
-                 strict: Optional[bool] = None) -> None:
+                 strict: Optional[bool] = None, on_use: Optional[Callable[[str], None]] = None) -> None:
         self.platform = platform
         self.platform_url = platform_url or platform_valkey_url()
         self._tenant_client = tenant_client
         self._url_for_tenant = url_for_tenant
         self._clients: Dict[str, Any] = {self.platform_url: platform}
+        self._on_use = on_use  # told of each use of a tenant Valkey's URL, before its client is looked up
         from motet.core.workers.concurrency_primitives import WorkerLock  # loaded at use: the workers package builds the event bus on import
         self._lock = WorkerLock()
         self.is_async = is_async
         self.strict = strict_planes() if strict is None else strict
 
     def url_of(self, plane: Plane) -> str:
-        return plane_url(plane, platform_url=self.platform_url, url_for_tenant=self._url_for_tenant)
+        """The URL ``plane`` is at. A tenant's that does not answer is refused at once, unless this is its own work
+        (``tenant_valkey_reach.require``): what reads it waits out no timeout."""
+        url = plane_url(plane, platform_url=self.platform_url, url_for_tenant=self._url_for_tenant)
+        if plane.name != PLATFORM and self._url_for_tenant is tenant_valkey_url:
+            from motet.core.distributed import tenant_valkey_reach
+
+            tenant_valkey_reach.require(plane.tenant_id, url, probe=not self.is_async)
+        return url
 
     def client_for_url(self, url: str) -> Any:
+        if self._on_use is not None and url != self.platform_url:
+            self._on_use(url)
         client = self._clients.get(url)
         if client is None:
             with self._lock:
@@ -398,12 +463,16 @@ class PlaneRouter:
                     client = self._clients[url] = self._tenant_client(url)
         return client
 
+    def forget(self, url: str) -> None:
+        """Drop the client of ``url``; the next use opens another. Takes no lock: its caller may hold the manager's."""
+        self._clients.pop(url, None)
+
     def known_clients(self) -> List[Any]:
         return list(self._clients.values())
 
     def every_url(self) -> List[str]:
-        """The platform's URL, each tenant Valkey this router has reached and a test stack's test instance:
-        what ``SCRIPT LOAD`` and ``FT._LIST`` reach.
+        """The platform's URL, each tenant Valkey this router has reached (and used lately) and a test stack's test
+        instance: what ``SCRIPT LOAD`` and ``FT._LIST`` reach.
 
         A URL that logs in to wake (``fleet:<T>``, reached earlier in ``T``'s
         work) is left out unless this is ``T``'s work: its client reconnecting
@@ -412,11 +481,17 @@ class PlaneRouter:
         from motet.core.distributed.tenant_valkey_sleep import usable_here
 
         test = test_instance_url()
-        reached = [url for url in self._clients if usable_here(url)]
+        reached = [url for url in list(self._clients) if usable_here(url)]
         return sorted({self.platform_url, *([test] if test else []), *reached})
 
-    def every_client(self) -> List[Any]:
-        return [self.client_for_url(url) for url in self.every_url()]
+    def covered_urls(self) -> Optional[List[str]]:
+        """The Valkeys of the tenants this work covers (``covering``), reached before or not; None outside one."""
+        tenants = covered_tenants()
+        if tenants is None:
+            return None
+        # The platform's own tenants keep their data on its Valkey.
+        planes = [Plane(TENANT, t) if tenant_segment(t) else PLATFORM_PLANE for t in tenants]
+        return list(dict.fromkeys(self.url_of(p) for p in planes))
 
     def place(self, what: str, planes: Sequence[Plane], held: Optional[Held] = None) -> Optional[str]:
         """The one URL ``planes`` (plus what a unit already ``held``) live on; raises when they span two."""
@@ -459,11 +534,11 @@ class RoutingClient:
 
     def __init__(self, platform: Any, tenant_client: Callable[[str], Any], *, is_async: Optional[bool] = None,
                  platform_url: Optional[str] = None, url_for_tenant: Callable[[str], str] = tenant_valkey_url,
-                 strict: Optional[bool] = None) -> None:
+                 strict: Optional[bool] = None, on_use: Optional[Callable[[str], None]] = None) -> None:
         if is_async is None:
             is_async = inspect.iscoroutinefunction(getattr(platform, "get", None))
         self._router = PlaneRouter(platform, tenant_client, is_async=is_async, platform_url=platform_url,
-                                   url_for_tenant=url_for_tenant, strict=strict)
+                                   url_for_tenant=url_for_tenant, strict=strict, on_use=on_use)
 
     @property
     def router(self) -> PlaneRouter:
@@ -485,8 +560,37 @@ class RoutingClient:
         return _call
 
     def _on_every(self, call: Callable[[Any], Any], *, listing: bool) -> Any:
-        """Run on every instance; the platform's answer is the answer (``SCRIPT LOAD``'s sha), or the merged list."""
-        results = [call(c) for c in self._router.every_client()]
+        """Run on every instance; the platform's answer is the answer (``SCRIPT LOAD``'s sha), or the merged list.
+
+        A listing inside ``covering`` asks those tenants' Valkeys, and fails if one does not answer. One over every
+        tenant passes over a Valkey that sleeps (logged): it was reached by a login that does not wake it.
+        """
+        covered = self._router.covered_urls() if listing else None
+        urls = self._router.every_url() if covered is None else covered
+
+        def _passed_over(url: str, exc: Exception) -> bool:
+            from motet.core.distributed.tenant_valkey_sleep import is_asleep_error, is_waking_login
+
+            if not listing or covered is not None or is_waking_login(url) or not is_asleep_error(exc):
+                return False
+            logger.info("search_index_listing_skipped_asleep", reply=str(exc))
+            return True
+
+        def _ask(url: str) -> Any:
+            try:
+                return call(self._router.client_for_url(url))
+            except Exception as exc:
+                if not _passed_over(url, exc):
+                    raise
+                return []
+
+        async def _ask_async(url: str) -> Any:
+            try:
+                return await call(self._router.client_for_url(url))
+            except Exception as exc:
+                if not _passed_over(url, exc):
+                    raise
+                return []
 
         def _merge(answers: List[Any]) -> Any:
             if not listing:
@@ -498,9 +602,9 @@ class RoutingClient:
 
         if self._router.is_async:
             async def _gather() -> Any:
-                return _merge([await r for r in results])
+                return _merge([await _ask_async(url) for url in urls])
             return _gather()
-        return _merge(results)
+        return _merge([_ask(url) for url in urls])
 
     def execute_command(self, *args: Any, **options: Any) -> Any:
         kind, planes = execute_planes(args)
@@ -995,6 +1099,8 @@ __all__ = [
     "UnroutableCommand",
     "call_planes",
     "call_wire",
+    "covered_tenants",
+    "covering",
     "execute_planes",
     "is_command",
     "plane_url",

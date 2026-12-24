@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for workflow step ownership and suspension (issue #149):
@@ -350,6 +350,107 @@ class TestWorkflowCheckpointStore:
             runs = list_paused_workflow_runs(tenant_id="tenant-a", project_id="default")
             assert [r["workflow_run_id"] for r in runs] == ["wfrun-good"]
             assert redis.zcard(paused) == 2  # an unreadable run is skipped, not pruned
+
+    def test_list_paused_for_one_person_is_their_own_runs_page_by_page(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Named a person, the list holds only their runs, and offset and limit count their runs: another
+        person's runs between them neither show nor shorten a page."""
+        from motet.core.workflow import checkpoint as store
+        from motet.core.workflow.checkpoint import list_paused_workflow_runs
+
+        monkeypatch.setattr(store, "_PAUSED_SCAN_BATCH", 2)  # several reads of the index
+        owners = ["dana", "eli", "dana", "eli", "eli", "dana", "dana"]  # oldest first
+        with _stack() as redis:
+            paused = "tenant-a:workflow_checkpoint:paused:default"
+            for n, owner in enumerate(owners):
+                store_workflow_checkpoint(_checkpoint(workflow_run_id=f"run-{n}", principal_id=owner,
+                                                      pending_interactions=[]))
+                redis.zadd(paused, {f"run-{n}": 1000.0 + n})
+            redis.zadd(paused, {"run-gone": 1003.5})  # its checkpoint expired: pruned on the way past
+
+            def ids(**kw: Any) -> List[str]:
+                return [r["workflow_run_id"] for r in list_paused_workflow_runs(
+                    tenant_id="tenant-a", project_id="default", **kw)]
+
+            assert ids(principal_id="dana") == ["run-6", "run-5", "run-2", "run-0"]
+            assert redis.zscore(paused, "run-gone") is None
+            assert ids(principal_id="dana", limit=2) == ["run-6", "run-5"]
+            assert ids(principal_id="dana", limit=2, offset=1) == ["run-5", "run-2"]
+            assert ids(principal_id="dana", limit=2, offset=3) == ["run-0"]
+            assert ids(principal_id="eli") == ["run-4", "run-3", "run-1"]
+            assert ids(principal_id="nobody") == []
+            assert {r["principal_id"] for r in list_paused_workflow_runs(
+                tenant_id="tenant-a", project_id="default", principal_id="eli")} == {"eli"}
+            # No person named: every run, the index's own order and paging.
+            assert ids() == [f"run-{n}" for n in (6, 5, 4, 3, 2, 1, 0)]
+            assert ids(limit=3, offset=2) == ["run-4", "run-3", "run-2"]
+
+
+# --- Whose runs a person lists and controls ------------------------------------
+
+
+class TestOwnRunsAndTheAdmins:
+    """``core.workflow_runs_list`` and ``core.workflow_run_control`` act on the caller's own runs; their
+    internal twins, which the API sends for the organization's admin, act on any person's."""
+
+    @staticmethod
+    def _as(person: str) -> Any:
+        from types import SimpleNamespace
+
+        return patch("motet.core.commands.builtin.workflow.get_motet_context",
+                     lambda: SimpleNamespace(tenant_id="tenant-a", project_id="default", principal_id=person))
+
+    @staticmethod
+    def _body(command: Any) -> Any:
+        return getattr(command, "_original_function", None) or command.__wrapped__
+
+    def _two_peoples_runs(self) -> None:
+        store_workflow_checkpoint(_checkpoint(workflow_run_id="run-dana", principal_id="dana", pending_interactions=[]))
+        store_workflow_checkpoint(_checkpoint(workflow_run_id="run-eli", principal_id="eli", pending_interactions=[]))
+
+    def test_a_member_lists_only_their_own_runs_and_the_admins_list_has_everyones(self) -> None:
+        from motet.core.commands.builtin.workflow import (
+            WorkflowRunsListData, workflow_runs_list, workflow_runs_list_all,
+        )
+
+        with _stack():
+            self._two_peoples_runs()
+            with self._as("dana"):
+                own = self._body(workflow_runs_list)(WorkflowRunsListData())
+                everyone = self._body(workflow_runs_list_all)(WorkflowRunsListData())
+            assert [r["workflow_run_id"] for r in own["runs"]] == ["run-dana"] and own["count"] == 1
+            assert {r["workflow_run_id"] for r in everyone["runs"]} == {"run-dana", "run-eli"}
+            with self._as(""), pytest.raises(PermissionError, match="need a caller"):
+                self._body(workflow_runs_list)(WorkflowRunsListData())
+
+    def test_a_member_cancels_only_their_own_run_and_the_admins_control_cancels_anyones(self) -> None:
+        from motet.core.commands.builtin.workflow import (
+            WorkflowRunControlData, workflow_run_control, workflow_run_control_any,
+        )
+
+        cancel = WorkflowRunControlData(workflow_run_id="run-eli", action="cancel", reason="runaway")
+        with _stack(), patch(f"{REDIS_MANAGER}.acquire_distributed_lock_sync", return_value=_lock_mock()):
+            self._two_peoples_runs()
+            with self._as("dana"):
+                with pytest.raises(PermissionError, match="different principal"):
+                    self._body(workflow_run_control)(cancel)
+                assert load_workflow_checkpoint(tenant_id="tenant-a", project_id="default",
+                                                workflow_run_id="run-eli").status == WorkflowRunStatus.PAUSED
+                done = self._body(workflow_run_control_any)(cancel)
+            assert done["status"] == "cancelled"
+            assert load_workflow_checkpoint(tenant_id="tenant-a", project_id="default",
+                                            workflow_run_id="run-eli").status == WorkflowRunStatus.CANCELLED
+
+    def test_only_the_runs_own_person_resumes_it(self) -> None:
+        """There is no resume for the admin: ``core.resume_workflow`` refuses another person's run, and no
+        internal twin skips that check."""
+        from motet.core.commands.builtin import workflow as commands
+        from motet.core.commands.builtin.workflow import ResumeWorkflowData, resume_workflow
+
+        with _stack():
+            self._two_peoples_runs()
+            with self._as("dana"), pytest.raises(PermissionError, match="different principal"):
+                self._body(resume_workflow)(ResumeWorkflowData(workflow_run_id="run-eli", kind="operator"))
+        assert not [name for name in vars(commands) if name.startswith("resume_workflow_")]
 
 
 # --- Ownership validation -----------------------------------------------------
@@ -911,6 +1012,42 @@ class TestAFiresRunAcrossAResume:
         run(SimpleNamespace(cancel_scopes=["task-9", "the-resume"]), None)
         assert seen == [["task-9", "the-resume", "schedule:s1:9f2c"],  # the fire's, before the run goes on
                         ["task-9", "the-resume"]]                      # a person's own run, as it was
+
+
+    def test_a_resumed_run_is_held_to_the_agent_whose_turn_started_it(self) -> None:
+        """A resume is a new root command; the run's steps are held to the same agent's oversight settings."""
+        from types import SimpleNamespace
+
+        from motet.core.commands.builtin.workflow import resume_workflow
+        from motet.core.commands.command_data_classes import ResumeWorkflowData
+
+        seen: List[Any] = []
+
+        def run(paused_under: Any, carried: Dict[str, Any]) -> None:
+            context = SimpleNamespace(cancel_scopes=["task-9"], metadata=dict(carried))
+            cp = _checkpoint(status=WorkflowRunStatus.RUNNING, task_id="task-1", oversight_agent_id=paused_under)
+            with _stack():
+                store_workflow_checkpoint(cp)
+                motet = _mock_motet(task_id="task-1")
+                motet.replaying = True
+                motet._command = SimpleNamespace(distributed_context=context)
+                data = ResumeWorkflowData(workflow_run_id=cp.workflow_run_id, kind="handback_tools",
+                                          observations=[{"tool_call_id": "call_1", "content": "x"}])
+
+                def resumed(*_a: Any, **_k: Any) -> Dict[str, Any]:
+                    seen.append(context.metadata.get("oversight_agent_id"))
+                    return {"status": "completed"}
+
+                with patch("motet.core.commands.builtin.workflow.get_motet_context", return_value=motet), \
+                        patch("motet.core.workflow.checkpoint.claim_workflow_run_for_resume"), \
+                        patch("motet.core.workflow.executor.WorkflowExecutor.resume_from_checkpoint",
+                              side_effect=resumed):
+                    assert resume_workflow.__wrapped__(data)["status"] == "completed"
+
+        run("finance.strict", {})
+        run("finance.strict", {"oversight_agent_id": "billing.reconciler"})
+        run(None, {"oversight_agent_id": "billing.reconciler"})  # a run no agent's turn started
+        assert seen == ["finance.strict", "finance.strict", None]
 
 
 def _lock_mock() -> MagicMock:

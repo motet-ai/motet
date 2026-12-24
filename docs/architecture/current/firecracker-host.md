@@ -13,11 +13,12 @@ chapter is the contract the platform holds it to.
 timeout_seconds, shelf (blank|tenant|mcp_server|workspace|bundle|media|device_broker|valkey), snapshot_id,
 snapshot_hint, tenant_id, service_id, instance_key, size_class, bundle, bundle_id,
 cpu_weight, vault_lease, stream_link, grant_jwks, grant_mode, seat_config, concurrency, volume_id, fresh_volume,
-valkey_password, shelf_key, volume_seal_gen, volume_seal_pending, hibernate, keep_volume, force_front`. `shelf_key` (`{key_id, key, wrapped}`:
+valkey_password, shelf_key, volume_local, volume_seal_gen, volume_seal_pending, hibernate, keep_volume, force_front`. `shelf_key` (`{key_id, key, wrapped}`:
 the seat's shelf key, base64 of 32 bytes, and its wrapped form) rides every start of a tenant's seat; the agent keeps it
 with the running seat in memory only (never in `seat.json`, `/shelf` or a log), and a malformed one refuses the start
 without naming its value. `volume_seal_gen` and `volume_seal_pending` (a workspace or tenant Valkey; 0 for none) are the
-volume's confirmed sealed generation and the one a push is going up at, which the platform keeps per volume. A release of a seat with a volume answers `volume_push` (`{state: queued |
+volume's confirmed sealed generation and the one a push is going up at, which the platform keeps per volume, and
+`volume_local` says that the volume's newest copy is this host's own file, not the bucket's. A release of a seat with a volume answers `volume_push` (`{state: queued |
 unchanged | no_key, volume_id, gen}`) (Sealed in the bucket, below). `stream_link` marks an MCP server seat's start: the seat
 serves its own link from Valkey streams, so its wake carries the host's Valkey gateway address under the seat's
 id and `vault_lease` (`stream_link.redis_url`) and its tenant, and its egress allows the gateway; the host refuses
@@ -51,18 +52,23 @@ a golden), which the control plane meters. `GET /shelf`:
 through a re-bake keeps its build, since the agent adopts running VMs at its restart), `stale_goldens`
 (the host goldens, `HOST_GOLDEN_KINDS`, whose newest version is not cut from the current disks: a
 re-bake under way; read from the same listing as `snapshots`, no second pass over the shelf), `volumes,
-bundles, vault_mode, cpu_shares, stamp, admission, hardware, substrate, offers, shelf_sync`
+bundles, cpu_shares, stamp, admission, hardware, substrate, offers, shelf_sync`
 (`shelf_sync.sealed`: since the agent started, the sealed pushes, the pushes skipped for no key, and the pulls refused
 as `unreadable` or `not_sealed`, and the plaintext volumes read)
 (`hardware`: the host's CPU model, logical CPUs, cores, sockets, memory,
 shelf disk and kernel, read once per agent process; `substrate`:
 `firecracker`; `offers`: what the host has for seats that need it,
-`MOTET_FC_HOST_OFFERS`, comma separated, e.g. `gpu`).
+`MOTET_FC_HOST_OFFERS`, comma separated, e.g. `gpu`)
+(`valkey_handoffs`: the tenants whose Valkey this host's gateway has a hand-off for, awake or asleep; empty after a reboot).
 `POST /shelf/gc`, `POST /shelf/forget` (`snapshot_id`, `volume_id`, and `fresh_volume`: the
 volume's bucket copy is dropped only when this host's sync marker says it pushed one), `POST /shelf/push`
 (`snapshot_id`, `volume_id`, `wait_seconds`, and the seat's `shelf_key` with the volume's `alias` and `volume_seal_gen`:
+the confirmed generation, with `volume_seal_pending` the one going up;
 without a key nothing is pushed and the answer says `no_key`; the volume named, or else the one the version pairs with,
-is planned before anything is queued, a version carries it at that generation, and the answer's `volume_push` names it),
+is planned before anything is queued, a version carries it at that generation, and the answer's `volume_push` names it;
+a push while that version is still queued with its key answers the version's generation and queues nothing more),
+`POST /tenant-valkey/handoff` (`tenant_id`, `asleep`, and `password` for an asleep one: a tenant Valkey sleeps
+here, moved here or missing since a reboot, or it left; refused while it runs here; the answer's `gateway` is this host's gateway address),
 `POST /shelf/drop-cache` (the page cache of the versions whose alias
 matches the given patterns: their next restore reads from disk; the latency
 bench's cold burst), `POST /bundles/build`. A linked role's start mints a link secret for the
@@ -244,9 +250,9 @@ first failure fails the publish (before its manifest and `current`)
 or the pull (before the next wave). Every host on the same stamp
 restores each other's snapshots. **The shelf beyond one host** (`shelf_sync.py`): with
 `MOTET_FC_RUNTIME_S3` set, the agent pushes each warm version after the
-hibernate answers, on its own thread and never on the release's path
+hibernate answers, on threads of its own and never on the release's path
 (and never against a start or a hibernate's memory write: while either
-runs, the push starts no new command, its running `zstd` / `aws` are stopped and continued after,
+runs, the pushes start no new command, their running `zstd` / `aws` are stopped and continued after,
 and the image delta waits between chunks),
 under `<prefix>/shelf/<alias>/<id>/` (the two files zstd-compressed,
 a manifest with the record and the host's stamp), the rootfs image the
@@ -254,6 +260,15 @@ version names once under `shelf/images/` as a delta over the role's
 base disk (keyed by the image and that disk's content id), and a workspace's volume under `shelf/volumes/<volume_id>/`;
 the bucket keeps the newest version per alias, and a workspace
 release, a `forget` and a retire drop from it what they drop locally.
+Up to `MOTET_FC_HOST_SHELF_PUSH_PARALLEL` pushes run at once (4; at
+least 1). A job holds its alias and the volume it reads or deletes while
+it runs, so one alias's or one volume's pushes and deletes run one at a
+time, in the order they were queued, and jobs of other aliases overlap. A
+push a request waits for (`POST /shelf/push` with `wait_seconds`: a move, a
+start on another host) runs before the queued ones no request waits for. A
+rootfs image several versions name is uploaded once: the other pushes
+wait for it and find it in the bucket. `/shelf` reports `running`,
+`parallel` and the running jobs in `busy`.
 The push queue holds one version per alias: a queued version whose
 alias has a newer one submitted is skipped, and a version the
 hibernate's gc collected before or during its push is skipped with no
@@ -263,9 +278,25 @@ A start carrying `snapshot_hint` restores that version, pulling it
 first when the shelf lacks it (image, volume, files, `metadata.json`
 last, every object verified, a foreign stamp refused); a hint that
 cannot be had, is stale, or pairs with another volume falls back to
-the alias. A volume the host lacks is pulled before one is made from
-the template (a `fresh_volume` is never pulled), and a volume written here since it was last synced is
-never overwritten (the golden restores with the local files). Each
+the alias; for a workspace or tenant Valkey it falls back to its class's
+golden with its volume, never to an older version on this shelf, whose
+memory is older than the volume. A start of a workspace or tenant Valkey says whether the volume's
+newest copy is this host's own (`volume_local`,
+[seat-registry.md](./seat-registry.md)), and the host settles its file before
+it opens anything (`ShelfSync.settle_volume`). Its own newest copy is opened as it is.
+Otherwise the file serves only as the bucket's newest copy, unwritten since
+its push or pull; any other file is deleted when the bucket has it, or set
+aside when it holds writes no push took (renamed `<volume>.aside-<time>`,
+logged at error as `shelf_volume_set_aside`, deleted after a day), and the
+bucket's is pulled. With no copy anywhere, one is made from the template
+(a `fresh_volume` always is, and is never pulled). A version's memory runs
+only on the volume it was written with: its directory keeps the file's time
+and size from then (`.volume`), and a version whose volume is another one now
+gives way to the golden with the volume. A version pushed after its seat ran
+again says so in its manifest (`paired`), so the host that pulls it takes the
+golden too. A push of a volume the platform confirmed at a later generation
+than this host's copy uploads nothing (`superseded`), and one a seat holds is
+refused (`volume_in_use`): its release pushes it. Each
 snapshot and volume on `/shelf` says whether it is `pushed`. A restore loads with dirty-page tracking on, and a
 hibernate of a tracked seat writes a `Diff` (the pages changed since the
 restore) and builds the version's memory file from its base and that
@@ -330,14 +361,34 @@ shelf and not the bucket holds ([seat-registry.md](./seat-registry.md)),
 and a start whose hint names a version the host no longer has resolves
 the alias and restores the golden.
 
+**A copy whose seat left.** A workspace or a tenant Valkey that moved to, or
+woke on, another host leaves its volume and versions here. The platform's
+reconcile names those volumes with the generation the bucket has confirmed
+(`POST /shelf/left`, `drop_left_volumes`). A copy not written since it was
+synced, at that generation or an older one, goes with every version saved on
+it. One written since is set aside for a day, as above: it lost to a newer
+copy. One a seat
+holds, a start is opening, or newer than the bucket's, stays. The bucket is not
+touched. A host that was down while the workspace or organization was deleted
+keeps its copy when it returns: nothing names the volume any more, so no pass
+judges it.
+
+**Deleted objects.** Every install turns the artifact bucket's versioning on
+and sets its one lifecycle rule (`s3_bootstrap.ensure_artifact_bucket`): a
+deleted or replaced object's old version stays for 7 days, when it can be
+restored, then goes.
+
 **The runtime bucket's retention** (`bucket_gc.py`, `motet-firecracker
 bucket-gc`). What the bucket gains outside any alias's push, no host's
 collector reaches: a bake set per publish, an image per version an
 alias's push pruned, a version whose push never finished, versions of a
 removed role, and bundle disks. One host per prefix removes them, the one
-that publishes the bake set (`MOTET_FC_HOST_BUCKET_GC`: `off`, the
-default; `dry_run`, which only reports; `on`), from the daily
-`motet-fc-gc.timer` after the shelf's own collect. It judges by two kinds
+that publishes the bake set (`MOTET_FC_HOST_BUCKET_GC`: `off`; `dry_run`,
+which only reports; `on`), from the daily `motet-fc-gc.timer` after the
+shelf's own collect. The deployer writes the setting
+(`firecracker_host._bucket_gc_mode`): `off` on every other host, and on that
+one what the env says, else `on` when the bucket's versioning is on and
+`dry_run` when it is not (a delete there would be final) or cannot be read. It judges by two kinds
 of record under `<prefix>/retention/`:
 
 - `hosts/<host>.json`, which every agent writes as it comes up and at each
@@ -579,7 +630,9 @@ keeps it.
   a version whose alias's `current` names a newer one, or a volume sealed
   above the push's generation, or at it under another key or from other
   bytes (another host took the confirmed copy and pushed since). This
-  host's copy stays as it is.
+  host's copy stays as it is. A version refused so still sends its volume,
+  which its own generation judges; `/shelf/push` answers
+  `version_note: superseded`.
 - **An orderly stop** (the unit's stop or restart) takes no further job and
   leaves the queue owed (`shelf_push_stop`, warning): a deploy does not
   wait on uploads. The push in progress dies with the agent and runs again

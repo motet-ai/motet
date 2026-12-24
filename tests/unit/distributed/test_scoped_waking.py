@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-12
+Last Modified: 2026-12-21
 
 Description:
     The deploy of 2026-11-06 on dev-ovh woke every sleeping tenant twice:
@@ -157,33 +157,14 @@ def test_commands_sent_to_every_instance_never_reach_another_tenants_waking_conn
     assert sleep.waking_login_tenant(GLOBEX_WAKES) == "globex" and sleep.waking_login_tenant(ACME_NOWAKE) == ""
 
 
-class _Manager:
-    def __init__(self, healthy: Any = True) -> None:
-        self.healthy = healthy
-        self.checked = 0
-
-    def health_check_sync(self, client_id: str) -> bool:
-        self.checked += 1
-        return bool(self.healthy)
-
-
-def test_the_health_check_never_reconnects_a_waking_connection_and_asleep_is_healthy(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """After a gateway restart the heartbeat reconnected every cached ``fleet:<T>`` pool and woke each sleeper."""
+def test_a_sleeping_valkeys_answer_is_a_healthy_one(monkeypatch: pytest.MonkeyPatch) -> None:
     from motet.core.distributed.redis_manager import UnifiedRedisManager
-
-    manager = UnifiedRedisManager.__new__(UnifiedRedisManager)
-    waking, nowake = _Manager(), _Manager()
-    manager._instance_managers = {ACME_WAKES: waking, ACME_NOWAKE: nowake}  # type: ignore[assignment]
-    monkeypatch.setattr(manager, "get_sync_client", lambda client_id: SimpleNamespace(ping=lambda: True))
-    assert manager.health_check_sync("worker_readiness") is True
-    assert waking.checked == 0 and nowake.checked == 1
 
     def _asleep_ping() -> None:
         raise ConnectionError("ASLEEP tenant 'acme''s Valkey is asleep")
 
+    manager = UnifiedRedisManager.__new__(UnifiedRedisManager)
     monkeypatch.setattr(manager, "get_sync_client", lambda client_id: SimpleNamespace(ping=_asleep_ping))
-    manager._instance_managers = {}  # type: ignore[assignment]
     assert manager.health_check_sync("worker_readiness") is True  # its gateway answered: up
 
 

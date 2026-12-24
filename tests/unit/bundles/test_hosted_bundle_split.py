@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-17
 
 Description:
     A bundle's code runs in its process on the bundle's own seat; every
@@ -204,16 +204,6 @@ def test_a_declared_data_class_still_drops_fields_it_does_not_declare() -> None:
 
     assert "not_a_field" not in stored.model_dump()
     assert stored.tool_name == "core.web_search"
-
-
-def test_a_command_proxy_routes_at_a_routing_priority(proxies) -> None:
-    """The decorated command's own default (60) is refused by the router (dev, 2026-09-28)."""
-    from motet.core.commands.command_type_registry import command_type_registry
-    from motet.core.workers.routing.strategies.base import RoutingPriority
-
-    impl = command_type_registry.get("calculator.calculate").implementation
-    command = impl(data=impl._get_data_class().model_validate({}), task_id="t1", conversation_id="c1")
-    assert RoutingPriority(command.distributed_context.priority) is RoutingPriority.NORMAL
 
 
 def test_turn_hook_payload_passes_through_a_proxy(proxies) -> None:

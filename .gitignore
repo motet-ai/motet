@@ -147,3 +147,6 @@ tests/bundles/**/*.py[cod]
 .tmp*
 # motet-resp's extension, built in place for local runs (setup.py build_ext --inplace)
 motet-resp/src/motet_resp/*.so
+
+# The operator's model endpoints: may hold sign-ins (config/model_endpoints.example.yaml)
+config/model_endpoints.yaml

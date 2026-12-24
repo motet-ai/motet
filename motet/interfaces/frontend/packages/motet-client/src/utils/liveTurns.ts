@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-19
  *
  * Description:
  *     Framework-agnostic map of in-flight chat turns keyed by conversation
@@ -26,6 +26,8 @@
  *
  * Notes:
  *     - start() resets only that conversation; other turns keep running
+ *     - start(id, from) continues a reply already shown (a turn an approval
+ *       resumed): its frames reduce into that message
  *     - end/error/stopped mark the turn inactive; clear() drops it after the owner
  *       has been shown the final message
  */
@@ -37,6 +39,7 @@ import {
   type ChatOutput,
   type ReduceResult,
 } from "../api/chat.ts";
+import { joinedMessagesOf } from "./joinedMessages.ts";
 import { asSpawnChildCards, resolveDisplayedLiveMessage } from "./assistantTurn.ts";
 
 export type LiveTurn = {
@@ -53,6 +56,7 @@ export function isRenderableLiveMessage(message: ChatMessage | null | undefined)
   const meta = message.meta;
   if (!meta || typeof meta !== "object") return false;
   if (Array.isArray(meta.spawn_children) && meta.spawn_children.length > 0) return true;
+  if (joinedMessagesOf(message).some((m) => !m.own)) return true;
   const streams = meta.agentStreams;
   if (!streams || typeof streams !== "object") return false;
   return Object.values(streams).some((slice) => {
@@ -69,6 +73,34 @@ export function isRenderableLiveMessage(message: ChatMessage | null | undefined)
       (Array.isArray(row.toolExecutions) && row.toolExecutions.length > 0)
     );
   });
+}
+
+/** Text that a continuation's first words start a new paragraph after. */
+function withParagraphBreak(text: unknown): unknown {
+  return typeof text === "string" && text.trim() && !/\s$/.test(text) ? `${text}\n\n` : text;
+}
+
+/**
+ * A reply a resumed turn continues: still updating, and its text (the
+ * message's and each agent's) ending in a paragraph break, as the steps of
+ * a turn that never paused are.
+ */
+export function continuedReply(from: ChatMessage): ChatMessage {
+  // The turn it paused before may have named the one after it; the resumed turn names its own.
+  const { nextTaskId: _next, ...meta } = (from.meta || {}) as Record<string, any>;
+  const streams = meta.agentStreams as Record<string, Record<string, unknown>> | undefined;
+  const nextStreams = streams
+    ? Object.fromEntries(
+        Object.entries(streams).map(([aid, slice]) => [aid, { ...slice, contentText: withParagraphBreak(slice?.contentText) }]),
+      )
+    : undefined;
+  return {
+    ...from,
+    role: "assistant",
+    status: "updating",
+    content: String(withParagraphBreak(from.content) ?? ""),
+    ...(from.meta ? { meta: { ...meta, ...(nextStreams ? { agentStreams: nextStreams } : {}) } } : {}),
+  };
 }
 
 export function chatOutputConversationId(chunk: unknown): string {
@@ -132,12 +164,19 @@ export class LiveTurnRegistry {
     this.listeners.forEach((listener) => listener());
   }
 
-  start(conversationId: string): void {
+  /**
+   * Begin a conversation's turn: an empty reply, or ``from`` when the turn continues a reply already shown.
+   * ``taskId`` when the turn's task is known before its first frame (a followed turn).
+   */
+  start(conversationId: string, from?: ChatMessage, taskId?: string): void {
     const id = String(conversationId || "").trim();
     if (!id) return;
     this.turns.set(id, {
       conversationId: id,
-      message: { role: "assistant", content: "", status: "loading" },
+      message: {
+        ...(from ? continuedReply(from) : { role: "assistant" as const, content: "", status: "loading" as const }),
+        ...(taskId ? { taskId } : {}),
+      },
       active: true,
     });
     this.emit();
@@ -203,7 +242,9 @@ export class LiveTurnRegistry {
   overlayFor(displayConversationId: string): ChatMessage | null {
     const display = String(displayConversationId || "").trim();
     if (!display) return null;
-    for (const turn of this.turns.values()) {
+    // Its own turn before a parent's: a finished sub-agent's conversation may run a follow-up while the parent works.
+    const own = this.turns.get(display);
+    for (const turn of own ? [own, ...this.turns.values()] : this.turns.values()) {
       const shown = resolveDisplayedLiveMessage(
         turn.message,
         display,

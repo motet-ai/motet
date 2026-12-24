@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     The three approval calls send what the API reads (the person's own
@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  approvalDetail, commandsOf, decideApproval, decidedSince, myApprovals,
+  approvalDetail, commandsOf, decideApproval, decidedSince, callsOf, summaryLineText, myApprovals,
 } from "./approvals.ts";
 import type { ApprovalView } from "../types/approvals.ts";
 
@@ -80,4 +80,20 @@ test("the card shows each waiting command with its folder, reasons and what alwa
   };
   assert.deepEqual(commandsOf(detail), [{ command: "docker compose run --rm test-runner", cwd: "/work/app", escalate: true,
     reason: "Docker needs its socket", asks: ["it runs outside the device's sandbox"], suggested: [] }]);
+});
+
+test("a call leads with its words and keeps its arguments whole", () => {
+  const summary = { title: "Schedule a task", lines: [{ label: "Runs", text: "Every day at 9:00 AM (UTC time)", time: "" }] };
+  const [described] = callsOf({ approval: waiting, calls: [{ tool_call_id: "c1", tool_name: "core.schedule_command",
+    gated: true, parameters: { command_data: { message: "x".repeat(400) } }, summary }] });
+  assert.deepEqual(described.summary, summary);
+  assert.ok(described.fields[0][1].includes("x".repeat(400)));
+});
+
+test("a line with an instant shows it in the reader's time, any other as written", () => {
+  assert.equal(summaryLineText({ label: "Runs", text: "Every minute", time: "" }), "Every minute");
+  assert.equal(summaryLineText({ label: "Runs once at", text: "written", time: "not a time" }), "written");
+  const local = summaryLineText({ label: "Runs once at", text: "written", time: "2026-12-24T15:00:00+00:00" });
+  assert.notEqual(local, "written");
+  assert.ok(local.includes("2026"));
 });

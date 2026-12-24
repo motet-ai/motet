@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-20
 
 Description:
     Readers and appliers for RegisteredTool.presentation keys that are not
@@ -125,12 +125,15 @@ def workflow_id_from_tool_name(name: str) -> str:
 
 
 def workflow_activity_label(tool_name: str) -> Optional[str]:
-    """A workflow tool's row label from its title (``Running the Bing Search workflow``); ``None`` without one."""
+    """A workflow tool's row label from its title (``Running the Bing Search workflow``); ``None`` without one.
+
+    The workflow is the one the running command's caller may run (a saved one read from the tenant's catalog).
+    """
     if not is_workflow_tool_name(tool_name):
         return None
-    from motet.core.workflow import WorkflowRegistry
+    from motet.core.workflow.user_catalog import find_visible_workflow
 
-    workflow = WorkflowRegistry.get(workflow_id_from_tool_name(tool_name))
+    workflow = find_visible_workflow(workflow_id_from_tool_name(tool_name))
     title = " ".join(str(getattr(workflow, "name", "") or "").split())
     if not title:
         return None

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-20
 
 Description:
     Unit tests for ``motet.core.workflow.builder`` — parse, allowlist, the
@@ -19,6 +19,8 @@ Dependencies:
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import pytest
 
@@ -69,12 +71,9 @@ def tool_registry() -> ToolRegistry:
 
 
 @pytest.fixture(autouse=True)
-def _clean_user_workflows():
-    """Remove any user.* workflows left by a test."""
-    yield
-    for wf in list(WorkflowRegistry.list_all()):
-        if wf.workflow_id.startswith("user."):
-            WorkflowRegistry.unregister(wf.workflow_id)
+def catalog(user_workflow_catalog: Any) -> Any:
+    """Every test's saved workflows are an in-memory catalog."""
+    return user_workflow_catalog
 
 
 def test_an_authors_handle_is_short_stable_and_their_own() -> None:
@@ -107,8 +106,6 @@ def test_the_wire_name_fits_a_providers_64_characters() -> None:
 
 
 def _run(**kwargs):
-    kwargs.setdefault("persist", False)
-    kwargs.setdefault("fan_out", False)
     kwargs.setdefault("principal_id", ADA)
     kwargs.setdefault("tenant_id", "acme")
     kwargs.setdefault("project_id", "default")
@@ -199,7 +196,7 @@ def test_validate_allows_foreach(tool_registry: ToolRegistry) -> None:
     assert result.ok, result.to_dict()
 
 
-def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
+def test_register_and_unregister(tool_registry: ToolRegistry, catalog: Any) -> None:
     reg = _run(
         mode="register",
         yaml_text=VALID_YAML,
@@ -209,7 +206,8 @@ def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
     )
     assert reg.ok, reg.to_dict()
     wid = reg.data["workflow_id"]
-    assert WorkflowRegistry.get(wid) is not None
+    assert wid in catalog.rows["acme"]
+    assert WorkflowRegistry.get(wid) is None  # saved workflows are never in a worker's registry
 
     # Second register without replace → conflict
     again = _run(
@@ -239,7 +237,7 @@ def test_register_and_unregister(tool_registry: ToolRegistry) -> None:
 
     unreg = _run(mode="unregister", workflow_id=wid, principal_id="user-1", tenant_id="acme")
     assert unreg.ok, unreg.to_dict()
-    assert WorkflowRegistry.get(wid) is None
+    assert unreg.data["unregistered"] is True and wid not in catalog.rows["acme"]
 
 
 def test_unregister_denies_core_namespace() -> None:
@@ -474,3 +472,26 @@ def test_tool_description_includes_template_and_docs_read_pointer() -> None:
     assert "mcp_text" in desc
     assert "LIST OF STRINGS" not in desc
     assert "http_get_browser" not in desc
+
+
+def test_a_step_may_run_another_saved_workflow_its_author_may_run(tool_registry: ToolRegistry) -> None:
+    """The nested workflow is read from the tenant's catalog for the author: their own passes, another
+    member's personal one does not exist for them."""
+    inner = _run(mode="register", yaml_text=VALID_YAML, tool_registry=tool_registry)
+    assert inner.ok, inner.to_dict()
+    outer_yaml = f"""
+workflow_id: weekly_digest
+name: Weekly digest
+required_inputs: [topic]
+steps:
+  brief:
+    step_id: brief
+    command_type: core.tool_execution
+    command_data:
+      tool_name: workflow_{inner.data["workflow_id"]}
+      parameters: {{topic: robots}}
+    dependencies: []
+"""
+    assert _run(mode="validate", yaml_text=outer_yaml, tool_registry=tool_registry).ok
+    refused = _run(mode="validate", yaml_text=outer_yaml, tool_registry=tool_registry, principal_id="user-2")
+    assert [e.code for e in refused.errors] == ["unknown_workflow"]

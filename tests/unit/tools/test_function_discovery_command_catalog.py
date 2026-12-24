@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-21
+Last Modified: 2026-12-20
 
 Description:
     Regression coverage for #194: every registered core command must carry a
@@ -78,7 +78,6 @@ _BUILTIN_COMMAND_MODULES = (
     "motet.core.commands.builtin.transform",
     "motet.core.commands.builtin.worker_lifecycle",
     "motet.core.commands.builtin.workflow",
-    "motet.core.commands.builtin.sync_user_workflow",
     "motet.core.commands.concurrency",
     "motet.core.orchestration.turn.phases",
     "motet.core.orchestration.turn.agent_turn",

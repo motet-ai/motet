@@ -5,16 +5,15 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-24
+ * Last Modified: 2026-12-16
  *
  * Description:
  *     Infrastructure › Hosts (platform admins): every seat host the
  *     platform knows, from GET /api/v1/seats/hosts. Each row is the host's
  *     state (active, draining, lost; fenced while a lost host is not back),
  *     how long it has been silent, its agent, the seats the registry means
- *     it to run against what it last reported (by size class on hover), its
- *     vault mode, the memory its seats may use against the host's limit, the
- *     memory they hold against the host's resident limit (its RAM where it
+ *     it to run against what it last reported (by size class on hover), the
+ *     memory its seats may use against the host's limit, the memory they hold against the host's resident limit (its RAM where it
  *     has none), snapshots, links, pushes to the
  *     bucket (queued, failed, and owed: queued and not in the bucket yet,
  *     across agent restarts), bake stamp, hardware and how fresh its observation is. A card
@@ -115,7 +114,6 @@ const HOST_COLUMNS = [
       return u ? <Tooltip title={classLine(u.by_class)}><span>{running}</span></Tooltip> : running;
     },
   },
-  { title: "Vault mode", key: "vault", render: (_: unknown, h: HostRow) => h.observation?.vault_mode ?? "—" },
   {
     title: <Tooltip title={COMMITTED_HELP}>Committed memory</Tooltip>,
     key: "committed",

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-22
 
 Description:
     The control plane's record of every Firecracker seat, whatever its role
@@ -126,11 +126,16 @@ from motet.core.distributed.seats.roles import (  # noqa: F401  (the role facts,
     BUNDLE_SEAT_ROLE,
     DEVICE_BROKER_SEAT_ROLE,
     MEDIA_SEAT_ROLE,
+    SHELF_KEY_FIELD,
     SIDE_SEAT_ROLES,
     TASKIQ_SEAT_ROLES,
+    VOLUME_SEAL_FIELD,
+    is_fresh_workspace,
+    keeps_volume,
     role_spec,
     snapshot_alias,
     snapshot_version_stamp,
+    volume_for,
     warm_snapshot_alias,
 )
 from motet.core.distributed.seats.usage import (
@@ -277,6 +282,10 @@ HOST_STATE_DRAINING = "draining"
 # elsewhere. It takes no seats until it answers again and is fenced.
 HOST_STATE_LOST = "lost"
 
+# The address of the host a Docker seat backend registers itself as. No other
+# backend can reach it, so under Firecracker it never answers.
+DOCKER_HOST_URL = "docker://local"
+
 
 def host_lost_after_seconds() -> float:
     """How long a host may stay silent before the reconcile declares it lost (MOTET_SEAT_HOST_LOST_AFTER_SECONDS, default 300)."""
@@ -364,6 +373,11 @@ class SeatRecord:
     # (conversation_id, bundle_id, skill_name, image_stack, volume_id, mode).
     fields: Dict[str, str] = field(default_factory=dict)
 
+    @property
+    def home_host(self) -> str:
+        """The host a released seat wakes on first: its snapshot's, else the one it ran on."""
+        return self.snapshot_host or self.host_id
+
     def public_dict(self) -> Dict[str, Any]:
         """The record without the lease hash or the wrapped shelf key (listing, reports)."""
         data = asdict(self)
@@ -386,10 +400,7 @@ class SeatLeaseSession:
     namespace: str = ""
 
 
-#: A record's wrapped shelf key (``shelf_keys.SHELF_KEY_FIELD``), kept across a re-start of the seat.
-SHELF_KEY_FIELD = "shelf_key"
-#: A volume role's last sealed push generation (``shelf_keys.VOLUME_SEAL_FIELD``), kept the same way.
-VOLUME_SEAL_FIELD = "volume_seal"
+#: A record's fields kept across a re-start of the seat.
 _KEPT_FIELDS = (SHELF_KEY_FIELD, VOLUME_SEAL_FIELD)
 #: What a ``stopped`` record no longer holds: the disk its last run bound. A stopped seat wakes from its role's
 #: golden, and its start names the disk it runs on (a workspace's: its stack's or bundle's current image), so a
@@ -680,6 +691,24 @@ class SeatRegistry:
         rows = self.store.mget([_key("host", host_id) for host_id in host_ids])
         return [SeatHost(**json.loads(raw)) for raw in rows if raw]
 
+    def forget_host(self, host_id: str) -> bool:
+        """Remove a host no seat record names; whether it was removed.
+
+        The durable row goes first, and a record that cannot be reached
+        raises with Valkey untouched: the other way round, the next rebuild
+        would put the host back.
+        """
+        if self.get_host(host_id) is None or self.list(host_id=host_id):
+            return False
+        from motet.core.distributed.seats.host_record import get_seat_host_record
+
+        (self._host_record or get_seat_host_record()).delete(host_id)
+        self.store.srem(_key("hosts"), host_id)
+        self.store.delete(_key("host", host_id))
+        self.store.delete(_key("host", host_id, "observation"))
+        logger.info("seat_host_forgotten", host_id=host_id)
+        return True
+
     def ensure_configured_hosts(self) -> List[SeatHost]:
         """Write the rows the environment names and return them; a row's state and stamp survive.
 
@@ -744,9 +773,10 @@ class SeatRegistry:
     def lose_host(self, host_id: str) -> Dict[str, List[str]]:
         """Declare a silent host lost: its running seats are retired and it is fenced until it answers.
 
-        Running and starting records on the host are retired as terminated
-        (their leases die); released records (hibernated or stopped) stay,
-        and one whose version is in the bucket wakes on another host. Returns the retired seat ids
+        Running and starting records on the host are retired (their leases
+        die): a workspace's or tenant Valkey's stays as ``stopped``, the
+        others go (``record_lost``). Released records (hibernated or stopped)
+        stay, and one whose version is in the bucket wakes on another host. Returns the retired seat ids
         and the running seats elsewhere they owned, for the caller to stop.
         """
         host = self.get_host(host_id)
@@ -758,7 +788,7 @@ class SeatRegistry:
         for record in self.list(host_id=host_id):
             if is_released(record.state):
                 continue
-            for seat_id in self.record_discard(record.seat_id, stop=STOP_ORPHANED):
+            for seat_id in self.record_lost(record, stop=STOP_ORPHANED):
                 other = self.get(seat_id)
                 if other is not None and other.host_id != host_id:
                     owned.append(seat_id)
@@ -977,6 +1007,21 @@ class SeatRegistry:
         self._drop_lease_key(previous)
         return self.issue_lease(seat_id) if role_has_vault_access(role) else None
 
+    def record_first(self, seat_id: str, *, role: str, tenant_id: str, host_id: str, owner: str = "", service_id: str = "",
+                     instance_key: str = "", fields: Optional[Dict[str, str]] = None) -> bool:
+        """Before the first start of a seat that keeps a volume: a ``stopped`` record on the host the start goes to.
+
+        A start whose answer is lost (the call timed out, the platform's
+        process died) may have run and written the volume. The record is
+        how that seat is found again: it names the host, the volume and the
+        shelf key the host's upload is asked for under. ``record_start``
+        makes it the running seat's. False when a record exists.
+        """
+        now = time.time()
+        record = SeatRecord(seat_id=seat_id, role=role, tenant_id=tenant_id, host_id=host_id, owner=owner, service_id=service_id,
+                            instance_key=instance_key, state=STATE_STOPPED, created_at=now, fields=seat_fields(fields))
+        return self._put(record, expected=None)
+
     def set_shelf_key(self, seat_id: str, stored: str) -> bool:
         """Record a seat's wrapped shelf key (a running seat's re-ensure minted it); False for an unknown seat."""
         return self.set_fields(seat_id, {SHELF_KEY_FIELD: stored}) is not None
@@ -1032,6 +1077,18 @@ class SeatRegistry:
         """
         return self._record_end(seat_id, "", stop=stop, usage=usage)
 
+    def record_lost(self, record: SeatRecord, *, stop: str = "") -> List[str]:
+        """The host no longer runs ``record``'s seat, and nobody released it.
+
+        Its record goes, unless its state is a volume: that is still on the
+        host, so the record stays ``stopped`` there and the seat's next start
+        finds it (a workspace made for one call has nothing to come back
+        for). Returns the running seats it owned, as ``record_discard`` does.
+        """
+        if keeps_volume(record):
+            return self.record_release(record.seat_id, STATE_STOPPED, stop=stop)
+        return self.record_discard(record.seat_id, stop=stop)
+
     def _record_end(
         self, seat_id: str, state: str, *, snapshot_id: str = "", fields: Optional[Dict[str, str]] = None, stop: str = "",
         usage: Optional[Mapping[str, int]] = None,
@@ -1065,7 +1122,7 @@ class SeatRegistry:
             return []
         if before.state == STATE_RUNNING and before.run_started_at:
             ended = {STATE_HIBERNATED: STOP_HIBERNATED, STATE_STOPPED: STOP_STOPPED}.get(state, "")
-            emit_stop(self.store, before, ended or stop or STOP_TERMINATED, usage=usage)
+            emit_stop(self.store, before, stop or ended or STOP_TERMINATED, usage=usage)
         self._drop_lease_key(before)
         owned = [sid for sid in self.store.smembers(_key("owner", seat_id)) if (r := self.get(sid)) and r.state == STATE_RUNNING]
         if state == STATE_HIBERNATED:
@@ -1166,12 +1223,13 @@ class SeatRegistry:
                 marked.append(listed.seat_id)
         return marked
 
-    def rehome(self, seat_id: str, host_id: str, *, pushed: Optional[bool] = None) -> Optional[SeatRecord]:
+    def rehome(self, seat_id: str, host_id: str, *, pushed: Optional[bool] = None,
+               fields: Optional[Mapping[str, str]] = None) -> Optional[SeatRecord]:
         """Name another host as where a released seat wakes: its next start goes there and pulls the version or volume.
 
         Only a released record moves, hibernated or stopped (a running seat is where it runs).
         ``pushed`` records that the version is in the bucket when the caller
-        waited for the push. None for an unknown or running seat.
+        waited for the push; ``fields`` are set in the same write. None for an unknown or running seat.
         """
         def change(record: SeatRecord) -> bool:
             if not is_released(record.state):
@@ -1180,6 +1238,7 @@ class SeatRegistry:
             record.snapshot_host = host_id if record.snapshot_id else ""
             if pushed is not None:
                 record.snapshot_pushed = bool(pushed)
+            record.fields = {**(record.fields or {}), **dict(fields or {})}
             return True
 
         _before, record, changed = self._update(seat_id, change)
@@ -1212,7 +1271,7 @@ class SeatRegistry:
     OBSERVATION_FRESH_SECONDS = 30.0
 
     def record_observation(self, host_id: str, observation: Dict[str, Any]) -> Dict[str, Any]:
-        """Store a host's shelf summary (running seat ids, vault mode, admission, ...) for the surfaces to read.
+        """Store a host's shelf summary (running seat ids, admission, ...) for the surfaces to read.
 
         The warm snapshot list is for the reconcile's inventory sync only: not cached.
         """
@@ -1679,8 +1738,8 @@ class SeatRegistry:
             report["leases_revoked"].sort()
         if act:
             # The registry owns intent (ADR-0154 §4): a running record the
-            # host does not run, past the grace, is retired as terminated
-            # (its owned seats come back for the caller to release). A
+            # host does not run, past the grace, is retired (``record_lost``;
+            # its owned seats come back for the caller to release). A
             # hibernated record is not intent to run and is left alone.
             now = time.time()
             retired: List[str] = []
@@ -1688,7 +1747,7 @@ class SeatRegistry:
             for record in running:
                 if record.seat_id in observed or now - record.updated_at < self.RECONCILE_GRACE_SECONDS:
                     continue
-                orphans.update(sid for sid in self.record_discard(record.seat_id, stop=STOP_ORPHANED) if sid in observed)
+                orphans.update(sid for sid in self.record_lost(record, stop=STOP_ORPHANED) if sid in observed)
                 retired.append(record.seat_id)
             report["retired"] = sorted(retired)
             report["orphans"] = sorted(orphans)
@@ -1714,7 +1773,7 @@ class SeatRegistry:
                     emit_start(self.store, started)
                     promoted.append(record.seat_id)
                 else:
-                    self.record_discard(record.seat_id)
+                    self.record_lost(record)
                     abandoned.append(record.seat_id)
             if promoted:
                 report["starting_promoted"] = sorted(promoted)
@@ -1784,7 +1843,7 @@ class SeatRegistry:
         for record in self.list(state=STATE_HIBERNATED):
             if not record.snapshot_id or record.snapshot_id in held or _volume_state(record):
                 continue
-            if (record.snapshot_host or record.host_id) not in on_shelf:
+            if record.home_host not in on_shelf:
                 continue
             if now - record.updated_at < self.RECONCILE_GRACE_SECONDS:
                 continue

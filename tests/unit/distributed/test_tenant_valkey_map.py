@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-21
 
 Description:
     The platform's map of tenant Valkeys: the password is minted once as a
@@ -64,10 +64,10 @@ class _Vault:
 
 
 class _Seal:
-    def encrypt_credential(self, data: Dict[str, Any]) -> str:
+    def encrypt_credential(self, data: Dict[str, Any], binding: str) -> str:
         return "sealed:" + data["password"]
 
-    def decrypt_credential(self, sealed: str) -> Dict[str, Any]:
+    def decrypt_credential(self, sealed: str, binding: str) -> Dict[str, Any]:
         return {"password": sealed[len("sealed:"):]}
 
 
@@ -119,7 +119,8 @@ def test_provisioning_starts_the_seat_with_its_password_and_maps_it(
     vault = _Vault()
     started: List[Dict[str, Any]] = []
 
-    def _ensure(*, tenant_id: str, password: str, size_class: str) -> Dict[str, Any]:
+    def _ensure(*, tenant_id: str, password: str, size_class: str, blank: bool = False) -> Dict[str, Any]:
+        assert not blank  # only the restart after the fence is blank
         started.append({"tenant_id": tenant_id, "password": password, "size_class": size_class})
         _put_record(platform, tenant_id, "h2", volume_id=valkey_seat_id(tenant_id), size_class=size_class,
                     service_host="10.77.6.2", service_port="6379", gateway_host="10.99.0.2", gateway_port="6390",
@@ -302,6 +303,8 @@ def test_the_answer_check_sends_one_ping_with_a_short_wait(monkeypatch: pytest.M
     monkeypatch.setattr(tv, "tenant_valkey_url", lambda tid: f"redis://gateway/{tid}")
     monkeypatch.setattr(redis.Redis, "from_url", classmethod(lambda cls, url, **kw: made.append((url, kw)) or _Client()))
     tv.ask(_entry("acme", "small"))
+    retry = made[0][1].pop("retry")
+    assert retry.get_retries() == 0  # the client's own three retries would wait it out four times over
     wait = {"socket_timeout": tv.ANSWER_TIMEOUT_S, "socket_connect_timeout": tv.ANSWER_TIMEOUT_S}
     assert made == [("redis://gateway/acme", wait), "ping", "close"]
 
@@ -369,8 +372,11 @@ def test_the_seal_is_its_own_key_never_the_vaults_master_key(monkeypatch: pytest
     with pytest.raises(RuntimeError, match="MOTET_TENANT_VALKEY_SEAL_KEY is not set"):
         tv._seal()
     monkeypatch.setenv(tv.ENV_SEAL_KEY, "a-seal-key")
-    sealed = tv._seal().encrypt_credential({"password": "pw"})
-    assert tv._seal().decrypt_credential(sealed) == {"password": "pw"}
+    sealed = tv._seal().encrypt_credential({"password": "pw"}, tv._binding("acme"))
+    entry = tv.TenantValkey(tenant_id="acme", seat_id="s", size_class="c", password_sealed=sealed)
+    assert tv._open_password(entry) == "pw"
+    with pytest.raises(RuntimeError):  # one tenant's password put in another tenant's entry
+        tv._open_password(tv.replace(entry, tenant_id="globex"))
     tv._SEAL.clear()
 
 

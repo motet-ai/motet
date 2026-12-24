@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-18
 
 Description:
     Indexes the evaluation corpus the way ``core.prepare_artifact_index``
@@ -21,14 +21,17 @@ Description:
 
     The report (``results/layer1-latest.json``) carries the run's settings,
     the headline metrics, each category's numbers and every question's
-    ranked chunks for both paths; it is compared with ``baseline_layer1.json``.
+    ranked chunks for both paths, and what embedded them (the server's
+    model, CPU architecture and text backbone); it is compared with the
+    baseline recorded on the same architecture and backbone
+    (``baseline_layer1.<machine>-<text_backbone>.json``).
 
 Dependencies:
     - motet.core.artifacts.preparation: ArtifactPrepSelector, ArtifactPrepExecutor, ArtifactPrepContext
     - motet.core.rag: ArtifactChunkRepository, ArtifactRagRetriever, ArtifactRetrievalScope
     - motet.core.embedding.client: HttpEmbeddingServiceClient (the sibling embedding server)
     - tests.evaluation.artifact_rag.corpus / scoring, tests.evaluation.common
-    - tests.evaluation.memory.layer1: the embedding server check (one definition)
+    - tests.evaluation.memory.layer1: the embedding server check and its health answer (one definition)
 
 Usage:
     # Docker test stack; the embedding server runs in the workers profile
@@ -60,11 +63,15 @@ Notes:
     - Platform records (the tenant keys the chunks are sealed under) are in
       memory for the run (``tests/fixtures/record_families.memory_records``),
       so the shared Postgres is never written.
+    - One baseline per embedding platform. The text backbone runs int8, and
+      int8 arithmetic differs by quantized engine (``int8-x86`` on x86 hosts,
+      ``int8-qnnpack`` on ARM), so the same corpus ranks differently on each:
+      a run is compared with the baseline its own server's ``/healthz`` names,
+      and a run on a platform with no baseline fails. Runs on one platform
+      repeat exactly.
     - The gate is on recall at 5 against the baseline, with a tolerance
-      (``RECALL_TOLERANCE``), not per question: the vector half's ranking
-      moves with the embedding of each run's distractor text, so a question
-      near the edge can pass in one run and fail in the next with no change
-      to the code.
+      (``RECALL_TOLERANCE``), not per question: a dependency upgrade can move
+      a question near the edge of the top 5 with no change to the code.
 """
 
 from __future__ import annotations
@@ -107,10 +114,15 @@ from tests.evaluation.common import (
     run_identity,
     write_report,
 )
-from tests.evaluation.memory.layer1 import EmbeddingUnavailable, check_embedding_server, embedding_endpoint
+from tests.evaluation.memory.layer1 import (
+    EmbeddingUnavailable,
+    check_embedding_server,
+    embedding_endpoint,
+    embedding_server_health,
+)
 
 HERE = Path(__file__).resolve().parent
-BASELINE_PATH = HERE / "baseline_layer1.json"
+BASELINE_PREFIX = "baseline_layer1."
 LATEST_PATH = HERE / "results" / "layer1-latest.json"
 DEFAULT_DISTRACTORS = 40
 
@@ -270,6 +282,7 @@ def run_layer1(
     """Index the corpus, ask every question both ways, and return the report."""
     endpoint = embedding_endpoint()
     check_embedding_server(endpoint)
+    health = embedding_server_health(endpoint)
     suite = suite or load_suite()
     from tests.fixtures.record_families import memory_records
 
@@ -319,7 +332,8 @@ def run_layer1(
                     "vector_candidates": SETTINGS["top_k"] * SETTINGS["candidate_multiplier"],
                     "lexical_candidates": SETTINGS["top_k"] * LEXICAL_CANDIDATES_PER_RESULT,
                     "embedding_dim": world.embedding_dim,
-                    "embedding_model": world.embedder.get_model_name() if hasattr(world.embedder, "get_model_name") else None,
+                    "embedding_model": health["model"],
+                    "embedding_platform": embedding_platform(health),
                 },
                 "metrics": summarize(results),
                 "categories": by_category(results),
@@ -339,6 +353,38 @@ def run_layer1(
 # of 46 and narrow enough to catch a change that loses the lexical half or the vector half.
 RECALL_TOLERANCE = 0.07
 GATED_METRICS = ("recall_at_5", "vector_only_recall_at_5")
+
+
+UNREPORTED_PLATFORM = "unreported"
+
+
+def embedding_platform(health: Dict[str, Any]) -> str:
+    """What computed a server's vectors, as the name its baseline is filed under: ``x86_64-int8-x86``;
+    ``unreported`` for a server whose ``/healthz`` names no ``machine`` or ``text_backbone`` (a build older than
+    those fields), under which no baseline is ever filed."""
+    machine, backbone = health.get("machine"), health.get("text_backbone")
+    return f"{machine}-{backbone}" if machine and backbone else UNREPORTED_PLATFORM
+
+
+def baseline_path(report: Dict[str, Any]) -> Path:
+    """The baseline a report is compared with: the one recorded on the same embedding platform."""
+    return HERE / f"{BASELINE_PREFIX}{report['settings']['embedding_platform']}.json"
+
+
+def baseline_paths() -> List[Path]:
+    """Every recorded baseline."""
+    return sorted(HERE.glob(f"{BASELINE_PREFIX}*.json"))
+
+
+def no_baseline_problem(report: Dict[str, Any]) -> str:
+    """What a run on an embedding platform with no baseline is told."""
+    if report["settings"]["embedding_platform"] == UNREPORTED_PLATFORM:
+        return ("the embedding server does not report its platform (machine and text_backbone in /healthz), so "
+                "there is no baseline to compare with; run against a server built from this tree")
+    recorded = ", ".join(path.name[len(BASELINE_PREFIX):-len(".json")] for path in baseline_paths()) or "none"
+    return (f"no baseline for embedding platform {report['settings']['embedding_platform']} (recorded: {recorded}). "
+            "If stacks ship this platform, record one with --write-baseline; if not, the embedding server is not "
+            "running what ships")
 
 
 def gate_problems(report: Dict[str, Any], baseline: Optional[Dict[str, Any]]) -> List[str]:
@@ -371,6 +417,7 @@ def render(report: Dict[str, Any], baseline: Optional[Dict[str, Any]]) -> str:
     diff = compare_to_baseline(report, baseline)
     lines = [
         f"artifact RAG layer 1: commit {report['commit']} on {report['date']}",
+        f"embedded by {settings['embedding_model']} on {settings['embedding_platform']}",
         f"{settings['documents']} documents ({settings['distractors']} distractors), {settings['chunks_total']} chunks; "
         f"{settings['vector_candidates']} vector candidates; the term index names up to {settings['lexical_candidates']} lexical candidates over the project",
         "",
@@ -412,17 +459,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except EmbeddingUnavailable as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    baseline = load_report(BASELINE_PATH)
+    baseline = load_report(baseline_path(report))
     write_report(LATEST_PATH, report)
     print(render(report, baseline))
     if args.write_baseline:
         if args.query:
             print("not writing a baseline from a partial run", file=sys.stderr)
             return 1
-        write_report(BASELINE_PATH, report)
-        print(f"baseline written: {BASELINE_PATH}")
+        if report["settings"]["embedding_platform"] == UNREPORTED_PLATFORM:
+            print("not writing a baseline for a server that does not report its platform", file=sys.stderr)
+            return 1
+        write_report(baseline_path(report), report)
+        print(f"baseline written: {baseline_path(report)}")
         return 0
-    problems = gate_problems(report, baseline)
+    problems = gate_problems(report, baseline) + ([] if baseline else [no_baseline_problem(report)])
     for problem in problems:
         print("FAIL: " + problem)
     return 1 if problems else 0

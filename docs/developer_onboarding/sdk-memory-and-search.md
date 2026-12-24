@@ -140,7 +140,7 @@ def boat_decision(data: BoatData, motet: MotetContext) -> Dict[str, Any]:
 
 | Method | Returns |
 |--------|---------|
-| `search(query, *, limit=5, since=None, until=None, include_current=False, include_older=False)` | A `ConversationSearchResult` (`motet_sdk.models`): `results`, best first; `date_range`, the window applied (`phrase`, `start`, `end`) or `None`; and `older`, an `OlderSearch` (`available`, `searched`, `refused`) or `None` |
+| `search(query, *, limit=5, since=None, until=None, include_current=False, include_older=False, conversation_id=None)` | A `ConversationSearchResult` (`motet_sdk.models`): `results`, best first; `date_range`, the window applied (`phrase`, `start`, `end`) or `None`; and `older`, an `OlderSearch` (`available`, `searched`, `refused`) or `None` |
 
 Each result is a `ConversationMatch`:
 
@@ -153,6 +153,7 @@ Each result is a `ConversationMatch`:
 
 - `since` / `until` take a `datetime` or an ISO 8601 string (UTC without an offset) and bound when it was said. Without them, date words in `query` ("last week", "in August", "three days ago") put what was said then first and fill from other dates; a query about what was said then ("what did we decide last week?") keeps to them.
 - The conversation the command runs in is left out unless `include_current=True`.
+- `conversation_id` searches that one conversation. Its best `limit` exchanges come back in the order they were said, each passage with the stored text of that side (up to 4,000 characters), not only the best sentence. An empty `results` means the conversation has nothing stored to search.
 - A conversation with no turn for 30 days is shelved. `include_older=True` also compares every exchange of the person's shelved conversations in the project with the query, one by one (a few seconds; the newest 20,000 at most). It runs on its own when nothing else matched. `older.available` says the person has shelved conversations, `older.searched` that it ran, and `older.refused` names the limit that stopped it: `person` (one already running for the person), `organization` (four running) or `hourly` (thirty this hour).
 - A refused manifest raises `PermissionError`; a transport or store failure raises `CommandExecutionError`; an empty `results` means nothing matched.
 

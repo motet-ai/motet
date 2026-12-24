@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Sticky Redis cancel control plane. Writes
@@ -768,13 +768,34 @@ def request_task_cancel(
     tid = _normalize_task_id(task_id)
     if not tid:
         raise ValueError("task_id is required for request_task_cancel")
-    return request_scope_cancel(
+    payload = request_scope_cancel(
         tid,
         reason=reason,
         principal_id=principal_id,
         source=source,
         tenant_id=tenant_id,
     )
+    _wake_waiting_turn(tid, tenant_id=_resolve_tenant(tenant_id))
+    return payload
+
+
+def _wake_waiting_turn(task_id: str, *, tenant_id: Optional[str]) -> None:
+    """A turn that waits on its conversation's inbox holds no worker: resume it, so it sees that it was stopped."""
+    row = get_live_task(task_id, tenant_id=tenant_id) or {}
+    conversation_id = str(row.get("conversation_id") or "")
+    if not conversation_id or not tenant_id:
+        return
+    try:
+        from motet.core.conversations.inbox import ConversationInbox
+        from motet.core.orchestration.turn.turn_inbox import wake_loop
+
+        marker = ConversationInbox(tenant_id, conversation_id).marker()
+        if marker is not None and marker.task_id == task_id and marker.wait:
+            wake_loop(tenant_id, marker.wait)
+    except Exception as exc:
+        # The stop itself is written; the turn sees it when its sub-agents' next result wakes it.
+        logger.error("stopped_turn_not_woken", task_id=task_id, conversation_id=conversation_id, error=str(exc),
+                     error_type=type(exc).__name__, exc_info=True)
 
 
 def _bridge_task_cancel_to_workflows(

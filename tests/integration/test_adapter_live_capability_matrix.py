@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-23
 
 Description:
     Opt-in live API suite that exercises Motet adapters against real provider
@@ -151,7 +151,7 @@ def _always_on_thinking(case: LiveAdapterCase) -> bool:
     if case.provider == "moonshot":
         name = case.model.lower()
         # K3 and K2.7 Code(+highspeed) reject thinking-off; K2.6 is toggleable.
-        return name == "kimi-k3" or name.startswith("kimi-k2.7-code")
+        return name.startswith(("kimi-k3", "kimi-k2.7-code"))
     return False
 
 

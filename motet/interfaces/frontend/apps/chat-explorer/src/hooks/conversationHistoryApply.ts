@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-28
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Predicates for when restored conversation history may be written into
@@ -34,6 +34,9 @@
  *       current. It updates only when useXChat swaps stores.
  *     - shouldClearLiveTurn is false while the owner stream is still
  *       active, including when the visible chat is a different thread.
+ *     - A reload the page asks for (``reloadAsked``: the approval card once
+ *       a resumed turn's reply lands) applies whenever no turn of that
+ *       conversation is in flight, over a never-loaded chat's local rows.
  */
 
 import { shouldClearLiveTurn, shouldKeepLiveStreamOverHistory } from "@motet/client";
@@ -75,6 +78,10 @@ export function isHistoryStoreReady(
  * A brand-new chat fetches GET /conversations/:id as soon as the id is
  * created. That GET can return after the user has already sent, and the
  * snapshot is often user-only. Applying it wipes the assistant bubble.
+ *
+ * ``reloadAsked``: the page asked for this history (a resumed turn's reply
+ * landed, or a failed read is retried); it replaces what the store shows
+ * unless a turn of that conversation is still in flight.
  */
 export function shouldApplyHistory(args: {
   pendingKey: string;
@@ -86,6 +93,7 @@ export function shouldApplyHistory(args: {
   streamingConversationKey?: string | null;
   liveStreamActive?: boolean;
   ownerLiveActive?: boolean;
+  reloadAsked?: boolean;
 }): boolean {
   if (!isHistoryStoreReady(args.pendingKey, args.activeKey, args.storeReadyKey)) {
     return false;
@@ -99,6 +107,9 @@ export function shouldApplyHistory(args: {
   if (ownerTurnInFlight) {
     return false;
   }
+  if (args.reloadAsked) {
+    return true;
+  }
   if (!args.alreadyHydrated && args.localMessageCount > 0) {
     const streaming = (args.streamingConversationKey || "").trim();
     if (streaming && streaming !== args.pendingKey) {
@@ -107,6 +118,40 @@ export function shouldApplyHistory(args: {
     return false;
   }
   return true;
+}
+
+type ShownRow = { message?: { role?: string; content?: unknown } };
+
+const rowText = (row: ShownRow): string =>
+  typeof row.message?.content === "string" ? row.message.content.trim() : "";
+
+/** The text written after the last request, with its spacing evened out. */
+function lastReplyText(infos: unknown[]): string {
+  const rows = infos as ShownRow[];
+  const from = rows.map((row) => row?.message?.role).lastIndexOf("user") + 1;
+  return rows.slice(from).map(rowText).join(" ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * True when the fetched history holds a turn, or the rest of one, that the
+ * thread does not show: a request this page did not stream (another chat asked
+ * it, a schedule fired, another tab sent), or a last reply that goes on past
+ * the one shown (the turn waited for an approval decided elsewhere).
+ */
+export function historyHasUnseenTurn(shown: unknown[], fetched: unknown[]): boolean {
+  const requests = (infos: unknown[]) =>
+    (infos as ShownRow[]).filter((row) => row?.message?.role === "user").map(rowText);
+  const theirs = requests(fetched);
+  const last = theirs[theirs.length - 1];
+  if (!last) return false;
+  const times = (all: string[]) => all.filter((text) => text === last).length;
+  if (times(requests(shown)) < times(theirs)) return true;
+  // Only where both end on the same request: a thread ahead of the stored one keeps what it shows.
+  const ours = requests(shown);
+  if (times(ours) > times(theirs) || ours[ours.length - 1] !== last) return false;
+  const mine = lastReplyText(shown);
+  const stored = lastReplyText(fetched);
+  return stored.length > mine.length && stored.startsWith(mine);
 }
 
 /** First user-message body in a useXChat store (or empty). */

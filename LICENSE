@@ -7,7 +7,8 @@ licenses them.
 
 This repository contains multiple packages, each with its own license:
 
-1. motet-sdk (everything under motet-sdk/)
+1. motet-sdk (everything under motet-sdk/), and motet-ai, the PyPI package
+   that only installs it (pypi-motet-ai/)
    Licensed under the Apache License, Version 2.0.
    See motet-sdk/LICENSE for the full text.
 

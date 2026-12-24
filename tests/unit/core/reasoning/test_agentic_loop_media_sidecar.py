@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-29
+Last Modified: 2026-12-22
 
 Description:
     The one media sidecar builder (``loop_skills.build_media_sidecar``):
@@ -161,7 +161,7 @@ def test_the_loop_attaches_images_or_the_note_by_the_models_vision(monkeypatch) 
                                              target_name="core.code_file_read")
         assert images is not None and images.label == "/scratch/slide-1.png"
         held = [images]
-        loop_execution._append_step_images(data, held, current_iteration=1)
+        loop_execution.append_step_images(data, held, current_iteration=1)
         [sidecar] = data.conversation_history
         assert held == []
         assert any(isinstance(p, MediaPart) for p in sidecar.content_parts) is has_image

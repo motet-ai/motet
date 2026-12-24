@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-16
 
 Description:
     Built-in tool that lists workflows visible in the current worker context.
@@ -99,7 +99,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
                         "command_type": step.command_type,
                         "command_data": step.command_data if hasattr(step, "command_data") else {},
                         "dependencies": step.dependencies or [],
-                        "execution_context": step.execution_context or {},
+                        "execution_context": step.run_options(),
                     }
                     for sid, step in (wf.steps or {}).items()
                 }

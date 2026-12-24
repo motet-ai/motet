@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-23
 
 Description:
     The `agent_turn` command: one complete turn of agent execution.
@@ -93,9 +93,13 @@ Notes:
     - Caller: a nested turn (started by a tool's ``motet.agents.turn``, a
       handoff or a workflow's agent step) puts the agent whose command
       started it on its metadata as ``calling_agent_id``; its stream frames
-      name that agent as ``parent_agent_id``. The tool policy and the audit
-      record read the metadata's own ``parent_agent_id`` (a spawned
-      sub-agent's), so a called agent keeps its own rules.
+      name that agent as ``parent_agent_id``. The turn writes its own agent
+      as the metadata's ``oversight_agent_id``
+      (``motet.core.oversight.oversight_agent``), which the tool policy, the
+      content checks, the provider-tool setting and the action record read:
+      a called agent keeps its own rules, and everything a turn starts
+      (tool calls, sub-agents, a workflow and its loop steps) is held to
+      the turn's agent.
     - History sent: the turn's ``history_sent`` record (``history_sent_record``:
       history tokens, history size and the limit that set it, turns sent and
       left out, prompt and cached tokens) goes on the ``end`` frame and the
@@ -119,6 +123,8 @@ import structlog
 
 from motet import motet
 from motet.core.commands.command_data_classes import AgentTurnData
+from motet.core.commands.open_to import OpenTo
+from motet.core.oversight.oversight_agent import OVERSIGHT_AGENT_KEY
 from motet.core.orchestration.turn.complete import (
     complete_agent_turn,
     extract_response_text,
@@ -134,6 +140,8 @@ from motet.core.orchestration.turn.complete import (
 )
 from motet.core.conversations.history_sent import history_sent_record
 from motet.core.conversations.trivial_message import last_user_message
+from motet.core.conversations.started import with_started_from_section
+from motet.core.conversations.transcript_replay import stamp_text_before_tools
 from motet.core.orchestration.turn.gate import resolve_turn_mode
 from motet.core.orchestration.turn.hooks import (
     persist_history_only,
@@ -160,7 +168,6 @@ from motet.core.reasoning.react.agent_data import (
 )
 from motet.core.config import get_config
 from motet.core.types import Message
-from motet.core.workers.observers import EventPriority
 
 logger = structlog.get_logger(__name__)
 
@@ -234,15 +241,19 @@ def _build_child_metadata(
     Preserves non-overlay keys from the parent (internal routing fields) and
     overlays the resolved effective_context values for ``keys`` (typically
     ``DELEGATED_CONTEXT_KEYS``: schedule/identity + artifact RAG auth).
-    Always stamps ``agent_id`` with the canonical qualified id (ADR-0083)
-    and, for root turns, sets ``conversation_primary_agent_id`` for
-    transcript replay ordering.
+    Always stamps ``agent_id`` with the canonical qualified id and, for
+    root turns, sets ``conversation_primary_agent_id`` for transcript replay
+    ordering. The turn's agent is also the oversight agent
+    (``OVERSIGHT_AGENT_KEY``) of the turn and of everything it starts,
+    whatever a caller's turn carried: a called agent works under its own
+    oversight settings.
     """
     child_meta = {
         **parent_metadata,
         **{k: effective_context[k] for k in keys
            if k in effective_context and effective_context[k] is not None},
         "agent_id": qualified_id,
+        OVERSIGHT_AGENT_KEY: qualified_id,
     }
     if is_root_turn:
         child_meta["conversation_primary_agent_id"] = qualified_id
@@ -255,9 +266,8 @@ def _build_child_metadata(
 
 # The agent whose command started a nested turn (a tool's ``motet.agents.turn``,
 # a handoff, a workflow's agent step). Stream frames name it as the turn's
-# ``parent_agent_id``; the tool policy and the audit record do not read it, so
-# the started agent keeps its own rules (``parent_agent_id`` in the metadata is
-# a spawned sub-agent's, held to its parent's rules).
+# ``parent_agent_id``; no oversight setting is read by it (the started agent
+# keeps its own rules: ``OVERSIGHT_AGENT_KEY``).
 CALLING_AGENT_KEY = "calling_agent_id"
 
 
@@ -551,9 +561,9 @@ def _suspended_turn_response(
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Execute a full agent turn with orchestration-owned lifecycle: prepare context, run the agent loop, finalize conversation and memory.",
     timeout_seconds=600,
-    priority=EventPriority.HIGH,
     streaming_enabled=True,
     # Journaled re-entry is always armed for turns; MOTET_TURN_SUSPEND_WAITS
     # flips the loop's model/tool waits from parked to suspended (ADR-0150).
@@ -571,16 +581,25 @@ def agent_turn(data: AgentTurnData) -> Dict[str, Any]:
     (``conversation_reads_once``).
     """
     from motet.core.memory.redis_store import conversation_reads_once
-    from motet.core.orchestration.turn.stopped_turn import StopSave
+    from motet.core.orchestration.turn import asks
+    from motet.core.orchestration.turn.stopped_turn import StopSave, end_stopped_stream
+    from motet.core.orchestration.turn.turn_inbox import turn_inbox
 
     stop = StopSave()
     with conversation_reads_once():
+        asks.as_own_turn(get_motet_context())
         try:
-            return _agent_turn(data, stop)
+            result = _agent_turn(data, stop)
         except Exception:
             # A stopped turn's commands are refused from the stop on: store its exchange here, then end as cancelled.
-            stop.save_if_stopped(get_motet_context())
+            motet = get_motet_context()
+            stored = stop.save_if_stopped(motet)
+            next_task_id = turn_inbox(motet).abandon(stored=stored)
+            end_stopped_stream(motet, next_task_id=next_task_id)
+            asks.settle(motet, {"_error": True, "message": "The turn there did not finish."})
             raise
+        asks.settle(get_motet_context(), result)
+        return result
 
 
 def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, Any]:
@@ -626,7 +645,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
     )
     from motet.core.reasoning.react import run_agent
     from motet.core.orchestration.turn.runtime import continue_after_budget
-    from motet.core.orchestration.turn.no_tools import answer_without_tools
+    from motet.core.orchestration.turn.no_tools import answer_messages_without_tools, with_first_reply
     from motet.core.tools.schema_exporter import ToolSchemaExporter
     from motet.core.commands.builtin.conversation import conversation_register
     from motet.core.commands.builtin.conversation_analysis import conversation_analysis, ConversationAnalysisData
@@ -656,6 +675,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
     _check_surface(effective_context, agent_config, qualified_id, str(getattr(motet, "tenant_id", None) or ""))
 
     spawn_contract = None
+    spawn_row = None
     try:
         from motet.core.conversations.children import spawn_contract_for_followup
         from motet.core.conversations.registry import get_conversation_sync
@@ -710,6 +730,12 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
     from motet.core.conversations.ownership import authorize_motet_conversation_access
 
     authorize_motet_conversation_access(motet, bind_if_unclaimed=True)
+
+    # One turn runs in a conversation at a time: this one holds it from here (waiting for another to end first)
+    # until its row is stored, and reads the messages people send meanwhile.
+    from motet.core.orchestration.turn.turn_inbox import enter_conversation, hold_reason
+
+    inbox = enter_conversation(motet, agent_id=qualified_id, surface_id=str(effective_context.get("surface_id") or ""))
 
     # The agent's declared handoffs, at this turn's depth and path, ride the
     # command metadata to core.handoff (the tool reads its grant there).
@@ -773,6 +799,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
     system_prompt = with_model_name(system_prompt, provider, model_name)
     memory_policy = _turn_memory_policy(motet, qualified_id)
     system_prompt = _with_memory_section(system_prompt, memory_policy)
+    system_prompt = with_started_from_section(system_prompt, spawn_row)
     prompt_policy = prompt_policy_from_agent(agent_config)
     history: List[Message] = assemble_turn_history(
         to_turn_messages(data.messages),
@@ -879,7 +906,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
             motet=motet,
             turn_hooks=turn_hooks,
             finalize_turn=finalize_turn,
-            history=history,
+            history=inbox.with_taken(history),
             assistant_response=assistant_response,
             qualified_id=qualified_id,
             finalize_root_turn=finalize_root_turn,
@@ -897,13 +924,16 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
         )
 
     def _save_stopped(reply: str) -> None:
+        inbox.drain()  # what the loop had not read is stored with the row, not answered
+        for said in (m.content for m in inbox.taken if m.role == "assistant"):
+            reply = reply.replace(said, "", 1).strip()  # the row has it in its own place
         from motet.core.orchestration.context.prompt_fit import TOKEN_CALIBRATION_KEY as calibration_key
         from motet.core.orchestration.context.prompt_fit import stored_calibration
         from motet.core.orchestration.turn.stopped_turn import store_stopped_exchange
         from motet.core.skills.turn_skills import active_skills_transcript_metadata
 
         store_stopped_exchange(
-            motet, history=history, reply=reply, agent_id=qualified_id, root_turn=finalize_root_turn,
+            motet, history=inbox.with_taken(history), reply=reply, agent_id=qualified_id, root_turn=finalize_root_turn,
             root_agent_id=finalize_root_agent_id, transcript_sequence=reserve_sequence,
             pending_action_carry=pending.carry,
             assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
@@ -980,6 +1010,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
     skill_catalog_messages = prep.skill_catalog_messages
     active_skill_messages = prep.active_skill_messages
     resolved_tools = prep.resolved_tools
+    history = inbox.with_unanswered(history)
 
     motet.stream_event("turn", state="THINKING")
 
@@ -1112,6 +1143,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
         # Forced mode + turn_gate. no_tools streams one reply; everything
         # else is run_agent on this worker. Resolved locally — no command
         # hop, and nothing predicts a strategy.
+        going_on: List[Message] = []  # the history of a loop that answers what arrived during a no-tools reply
         decision = resolve_turn_mode(
             context=effective_context,
             message=last_user_message(history),
@@ -1120,21 +1152,23 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
             after_auth_stop=finalize_root_turn and load_auth_stop(root_turn_tail) is not None,
         )
         if decision.mode == "no_tools":
-            turn_result = answer_without_tools(
+            turn_result, going_on = answer_messages_without_tools(
                 motet,
+                inbox,
                 messages=history,
                 reason=decision.no_tools_reason,
                 provider=provider or DEFAULT_MODEL_PROVIDER,
                 model_name=model_name or DEFAULT_MODEL_NAME,
                 output_contract=output_contract,
             )
-            no_tools_constrained = output_contract is not None
-        else:
+            no_tools_constrained = output_contract is not None and not going_on
+        if decision.mode != "no_tools" or going_on:
+            first_result = turn_result if going_on else None
             turn_result = run_agent(
                 motet,
                 _agent_data_for_turn(
                     query=input_text or "",
-                    history=history,
+                    history=going_on or history,
                     qualified_id=qualified_id,
                     agent_config=agent_config,
                     provider=provider,
@@ -1147,12 +1181,15 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
                     effective_context=effective_context,
                 ),
             )
+            if first_result is not None:
+                turn_result = with_first_reply(turn_result, first_result)
         suspended_response = _maybe_suspended_turn_response(turn_result)
         if suspended_response is not None:
             return suspended_response
         motet.stream_event("turn", state="RESPONDING")
         final_response = extract_response_text(turn_result)
 
+    history = inbox.with_taken(history)
     if output_contract is not None:
         final_response, turn_result = apply_output_contract(
             motet,
@@ -1164,6 +1201,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
             final_response=final_response,
             already_constrained=no_tools_constrained,
         )
+        stamp_text_before_tools(motet.metadata, ())  # the reply is read by a program: it reads back as written
 
     # A stop that cut the reply short ends here: finalize would be refused; agent_turn stores the exchange.
     from motet.core.orchestration.turn.runtime import raise_if_turn_cancelled
@@ -1194,6 +1232,8 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
     )
     if stop is not None:
         stop.disarm()  # finalize stored the turn: a stop from here on has nothing to add
+    # The next turn reads the row just stored.
+    next_task_id = inbox.settle(held=hold_reason(turn_result.get("stop_reason") if isinstance(turn_result, dict) else None))
     # Optional fail-soft export hooks (e.g. Langfuse generation push).
     run_after_finalize_hooks(
         motet=motet,
@@ -1218,6 +1258,7 @@ def _agent_turn(data: AgentTurnData, stop: Optional[Any] = None) -> Dict[str, An
         prepared_context_info,
         analysis_metadata,
         history_sent=_turn_history_sent(),
+        next_task_id=next_task_id,
     )
 
 

@@ -188,7 +188,7 @@ export function describe(imported: Imported): Record<string, unknown> {
     const s = r.spec as CommandSpec<z.ZodType>;
     return {
       kind: "command", name: r.name, description: s.description, schema: schemaOf(s.input),
-      timeout_seconds: s.timeout_seconds ?? null, priority: s.priority ?? null, resumable: Boolean(s.resumable),
+      timeout_seconds: s.timeout_seconds ?? null, resumable: Boolean(s.resumable),
       streaming_enabled: Boolean(s.streaming_enabled), stream_key: s.stream_key ?? null, activity: s.activity ?? null,
       scope_keys: SCOPE_KEYS,
     };

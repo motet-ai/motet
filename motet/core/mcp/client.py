@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-23
 
 Description:
     The synchronous MCP client Taskiq workers call a server with: tool
@@ -34,7 +34,7 @@ Notes:
     - A wait ends early when the seat stops reading its link: a seat that
       is gone will not answer, and the call says it may not have run.
     - Stream XADD / XREADGROUP / XACK / XGROUP / EXPIRE await the Taskiq loop
-      on a command portal (same pattern as local inference). Off-portal
+      on a command portal. Off-portal
       callers keep the sync Redis client.
     - A request's response consumer group is created once, before publishing
       (_prepare_response_group), and destroyed afterwards by a background

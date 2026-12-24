@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-04
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for ADR-0124 provider prompt caching policy:
@@ -61,14 +61,11 @@ def test_cap_prompt_caching_tagged_on_hosted_chat_models() -> None:
     assert CAP_PROMPT_CACHING in MODEL_REGISTRY["deepseek"]["deepseek-v4-flash"].capabilities
 
 
-def test_cap_prompt_caching_absent_on_image_only_and_local() -> None:
+def test_cap_prompt_caching_absent_on_image_only() -> None:
     image = MODEL_REGISTRY["openai"]["gpt-image-2"]
     assert CAP_IMAGE_GENERATION in image.capabilities
     assert CAP_STREAM not in image.capabilities
     assert CAP_PROMPT_CACHING not in image.capabilities
-
-    local = MODEL_REGISTRY["local"]["llama-3.1-8b-instruct"]
-    assert CAP_PROMPT_CACHING not in local.capabilities
 
 
 def test_prompt_caching_enabled_requires_flag_and_capability() -> None:
@@ -197,7 +194,7 @@ def test_anthropic_volatile_system_kept_out_of_cached_block() -> None:
     # The per-turn text leads the turn's user message, in order.
     assert msgs[-1]["content"][0]["text"] == (
         "A pending action awaits the user's decision.\n\n"
-        "Relevant context from memory:\n[Relevance: 0.57] foo\n\nhi"
+        "Relevant context from memory:\n[Relevance: 0.57] foo\n\n<user_message>\nhi\n</user_message>"
     )
 
 
@@ -215,7 +212,7 @@ def test_anthropic_volatile_only_system_has_no_system_field() -> None:
         enable_prompt_caching=True,
     )
     assert system is None
-    assert msgs[-1]["content"][0]["text"] == "Pending action text.\n\nhi"
+    assert msgs[-1]["content"][0]["text"] == "Pending action text.\n\n<user_message>\nhi\n</user_message>"
 
 
 def test_anthropic_system_string_join_when_caching_disabled() -> None:
@@ -338,8 +335,8 @@ def test_agentic_loop_defaults_prompt_caching_from_capability() -> None:
     assert (
         _resolve_enable_prompt_caching(
             enable_prompt_caching=None,
-            model_provider="local",
-            model_name="llama-3.1-8b-instruct",
+            model_provider="mock",
+            model_name="mock-small",
         )
         is False
     )
@@ -354,8 +351,8 @@ def test_agentic_loop_defaults_prompt_caching_from_capability() -> None:
     assert (
         _resolve_enable_prompt_caching(
             enable_prompt_caching=True,
-            model_provider="local",
-            model_name="llama-3.1-8b-instruct",
+            model_provider="mock",
+            model_name="mock-small",
         )
         is True
     )

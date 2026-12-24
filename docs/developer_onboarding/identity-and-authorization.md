@@ -91,8 +91,9 @@ A **user grant** is the platform's signed statement of which user a piece of wor
 
 | Action | Effect |
 |---|---|
-| `POST /api/v1/grants/principals/{principal_id}/disable` | The principal gets no new grant: no root command, no scheduled fire, no refresh, no resume, and no credential resolve on its behalf. Grants it already holds stop at their next refresh or resolve, within their 15-minute life |
-| `POST /api/v1/grants/principals/{principal_id}/enable` | Grants resume |
+| `POST /api/v1/grants/principals/{principal_id}/disable` | The principal gets no new grant: no root command, no scheduled fire, no refresh, no resume, and no credential resolve on its behalf. Grants it already holds stop at their next refresh or resolve, within their 15-minute life. The API also refuses the principal on every route within 5 seconds (`403`), whatever token it holds and however it signs in. You cannot disable yourself |
+| `POST /api/v1/grants/principals/{principal_id}/enable` | Grants resume and the API lets the principal in again. A token issued to it before this moment stays refused (`401` `token revoked`): the person signs in again |
+| `POST /api/v1/grants/principals/{principal_id}/sign-out` | For a lost device or a leaked token: every token issued to the person before now is refused within 5 seconds, and their sign-in sessions (each browser and CLI) are ended, in every organization they belong to. The person stays enabled and signs in again. Work already running as them is not stopped |
 | `GET /api/v1/grants/principals/disabled` | The tenant's disabled principals |
 | `POST /api/v1/grants/revoke` (`{"jti": …}`) | One grant, by the id the audit record carries, is refused at its next refresh or resolve |
 

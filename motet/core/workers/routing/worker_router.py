@@ -5,15 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-17
 
 Description:
     Central routing engine: reads the workers of a command's scope, keeps
     those that serve the command's component (or implement it, when the
     command is pinned), applies the placement filters, then picks one
     routing strategy from the routing context
-    (specific_worker, seat_spread, fastest_response, geographic_proximity,
-    cost_optimized, or the default least_loaded) to select the worker. An
+    (specific_worker, seat_spread, geographic_proximity, cost_optimized, or
+    the default least_loaded) to select the worker. An
     unpinned command that carries a tenant (or names a hosted bundle's
     component) takes seat_spread, so a tenant's several worker, media or
     bundle seats share its work.
@@ -67,7 +67,7 @@ from pydantic import BaseModel, Field
 
 import structlog
 
-from .strategies.base import RoutingStrategy, RoutingContext, RoutingPriority
+from .strategies.base import RoutingStrategy, RoutingContext
 from .strategies import get_strategy, list_strategies
 from ..worker_utils import PLATFORM_TARGET
 from ..components import CORE, PLATFORM, bundle_of_component
@@ -346,7 +346,6 @@ class WorkerRouter:
         context = RoutingContext(
             command_type="query",
             component=component,
-            priority=RoutingPriority.NORMAL,
             timeout_seconds=60,
             tenant_id=tenant_id
         )
@@ -612,7 +611,7 @@ class WorkerRouter:
         )
         logger.debug("worker_router_filter_after_pool_preference", workers_count=len(pool_type_preferred_workers))
         
-        # Apply worker targeting filters (ADR-0025)
+        # Leave out the workers the command must avoid
         targeted_workers = self._apply_worker_targeting_filters(pool_type_preferred_workers, context)
         filtered_ids = [w['worker_id'] for w in pool_type_preferred_workers if w not in targeted_workers]
         
@@ -648,10 +647,6 @@ class WorkerRouter:
         # seats that passed the filters, which hold only that tenant's.
         if context.tenant_id or bundle_of_component(context.component or ""):
             return "seat_spread"
-        
-        # High priority commands
-        if context.priority == RoutingPriority.CRITICAL:
-            return "fastest_response"
         
         # Geographic preference
         if context.preferred_region:
@@ -874,76 +869,16 @@ class WorkerRouter:
         # Return preferred workers first, then others (all workers included!)
         return preferred_workers + other_workers
     
-    def _apply_worker_targeting_filters(self, 
-                                       workers: List[Dict[str, Any]], 
-                                       context: RoutingContext) -> List[Dict[str, Any]]:
-        """
-        Apply worker targeting filters based on ADR-0025 worker targeting fields.
-        
-        This method handles:
-        - preferred_worker_ids: Prefer workers from this list
-        - avoid_worker_ids: Exclude workers from this list
-        - worker_affinity: Use consistent worker selection based on affinity key
-        
-        Args:
-            workers: List of available workers
-            context: Routing context with worker targeting preferences
-            
-        Returns:
-            Filtered list of workers respecting targeting preferences
-        """
-        if not workers:
+    def _apply_worker_targeting_filters(self,
+                                        workers: List[Dict[str, Any]],
+                                        context: RoutingContext) -> List[Dict[str, Any]]:
+        """The workers without those in ``context.avoid_worker_ids``."""
+        if not context.avoid_worker_ids:
             return workers
-        
-        filtered_workers = workers.copy()
-        
-        # Apply avoid_worker_ids filter (exclude these workers)
-        if context.avoid_worker_ids:
-            original_count = len(filtered_workers)
-            filtered_workers = [
-                worker for worker in filtered_workers 
-                if worker.get('worker_id') not in context.avoid_worker_ids
-            ]
-            excluded_count = original_count - len(filtered_workers)
-            if excluded_count > 0:
-                logger.debug(
-                    "worker_router_avoid_worker_ids_excluded",
-                    excluded_count=excluded_count,
-                )
-        
-        # Apply preferred_worker_ids filter (prefer these workers)
-        if context.preferred_worker_ids and filtered_workers:
-            # Separate preferred and non-preferred workers
-            preferred_workers = []
-            other_workers = []
-            
-            for worker in filtered_workers:
-                worker_id = worker.get('worker_id')
-                if worker_id in context.preferred_worker_ids:
-                    preferred_workers.append(worker)
-                else:
-                    other_workers.append(worker)
-            
-            # Return preferred workers first, then others
-            if preferred_workers:
-                logger.debug(
-                    "worker_router_preferred_workers_found",
-                    preferred_workers_count=len(preferred_workers),
-                )
-                filtered_workers = preferred_workers + other_workers
-        
-        # Apply worker_affinity (consistent worker selection)
-        if context.worker_affinity and filtered_workers:
-            # Use hash of affinity key to consistently select the same worker
-            import hashlib
-            affinity_hash = int(hashlib.md5(context.worker_affinity.encode()).hexdigest(), 16)
-            selected_index = affinity_hash % len(filtered_workers)
-            selected_worker = filtered_workers[selected_index]
-            
+        kept = [worker for worker in workers if worker.get('worker_id') not in context.avoid_worker_ids]
+        if len(kept) < len(workers):
             logger.debug(
-                "worker_router_worker_affinity_selected",
-                worker_id=selected_worker.get("worker_id"),
+                "worker_router_avoid_worker_ids_excluded",
+                excluded_count=len(workers) - len(kept),
             )
-            filtered_workers = [selected_worker]
-        
-        return filtered_workers
+        return kept

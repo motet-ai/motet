@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-16
 
 Description:
     How the deploy pipeline reads a bundle's source from git: resolve a ref to
@@ -80,7 +80,6 @@ from __future__ import annotations
 
 import hashlib
 import base64
-import os
 import socket
 import subprocess
 import tempfile
@@ -91,6 +90,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
+from motet.core.utils.tool_environment import tool_environment
 from motet.core.workers.concurrency_primitives import worker_run_subprocess
 from motet.core.bundles.deploy_models import BundleDeployError
 
@@ -346,7 +346,7 @@ def _git_env(credentials: Optional[str], repo_url: str, rules: Optional[TenantRe
     limited to ``https`` (``GIT_ALLOW_PROTOCOL``), dials only the pinned
     addresses (``http.curloptResolve``), follows no redirect and uses no proxy.
     """
-    env = dict(os.environ)
+    env = tool_environment()
     env["GIT_TERMINAL_PROMPT"] = "0"
     if credentials:
         _add_git_config(env, f"http.{_git_auth_origin(repo_url)}.extraHeader", f"Authorization: Basic {_git_basic_auth(credentials)}")

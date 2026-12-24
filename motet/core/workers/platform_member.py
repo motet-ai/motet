@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-17
 
 Description:
     Every platform member serves at once. Each has its own worker id and
@@ -22,10 +22,11 @@ Description:
     consumer had been delivered in an earlier life ("platform member lost"),
     so no caller waits those out. Every few seconds each member sweeps the
     members that are lost: what is left on a lost member's own stream is
-    failed (no one reads it again), the seat locks and change-log rebuild
-    leases it held are dropped (a lock taken on a platform member carries
-    the member's token, ``seat_lock_holder``, prefix ``platform/member/``),
-    and its row goes. The
+    failed (no one reads it again), the locks it held are dropped (seat
+    locks, change-log rebuild and stored-data migration leases, periodic
+    jobs' locks: ``member_lock_patterns``; a lock taken on a platform member
+    carries the member's token, ``member_lock_holder``, prefix
+    ``platform/member/``), and its row goes. The
     entries it held on the role's lane streams and the shared queues are
     reclaimed by the live members' listen loops, and run again or failed by
     the reclaim policy (``platform_lanes.reclaimed_disposition``): on the
@@ -96,6 +97,8 @@ MEMBERS_KEY = "motet:platform:members"
 # Each member's own lease: a member reads only while it holds one, so a
 # member whose key is gone is lost (never a guess from a heartbeat's age).
 MEMBER_LEASE_PREFIX = scoped_lock_key(None, "member:")
+# A periodic job's lock (``schedule_tasks.platform_job``).
+JOB_LOCK_PREFIX = scoped_lock_key(None, "job:")
 LOCK_CLIENT_ID = "platform_member"
 LEASE_LOST_EXIT_CODE = 75
 DEFAULT_LEASE_TTL_S = 6
@@ -109,12 +112,15 @@ LOST_MEMBER_DETAIL = "platform member {worker_id} was lost before the command fi
 TOKEN_PREFIX = "platform/member/"
 
 
-def seat_lock_patterns() -> Tuple[str, ...]:
-    """A tenant's seat lock, an MCP server or workspace seat's own lock, and a change-log rebuild lease."""
+def member_lock_patterns() -> Tuple[str, ...]:
+    """The locks a lost member's sweep drops: a tenant's seat lock, an MCP server or workspace seat's own lock, a
+    change-log rebuild lease, a tenant's migration lease and a periodic job's lock."""
+    from motet.core.data_migrations.catch_up import MIGRATE_LOCK_PREFIX
     from motet.core.distributed.seats.tenant import SEAT_ENSURE_LOCK_PREFIX, SEAT_LOCK_PREFIX
     from motet.core.records.rebuild import REBUILD_LOCK_PREFIX
 
-    return tuple(f"{prefix}*" for prefix in (SEAT_ENSURE_LOCK_PREFIX, SEAT_LOCK_PREFIX, REBUILD_LOCK_PREFIX))
+    return tuple(f"{prefix}*" for prefix in (SEAT_ENSURE_LOCK_PREFIX, SEAT_LOCK_PREFIX, REBUILD_LOCK_PREFIX,
+                                             MIGRATE_LOCK_PREFIX, JOB_LOCK_PREFIX))
 
 
 def lease_ttl_seconds() -> int:
@@ -286,13 +292,13 @@ class PlatformMember:
         for worker_id in dict.fromkeys(rows[m][0] for m in lost):
             if worker_id not in live_workers:
                 failed.extend(fail_worker_commands(worker_id, reason=LOST_MEMBER_DETAIL).get("failed") or [])
-        dropped = self._drop_lost_seat_locks(live)
+        dropped = self._drop_lost_locks()
         self._forget_rows(lost)
         if failed or dropped or lost:
             logger.warning("platform_members_swept", worker_id=self.worker_id, member=self.member, at_boot=at_boot,
-                           lost_members=lost, failed_commands=len(failed), dropped_seat_locks=dropped,
+                           lost_members=lost, failed_commands=len(failed), dropped_locks=dropped,
                            aged_role_entries=aged, live_members=sorted(live))
-        return {"failed": failed, "dropped_seat_locks": dropped, "lost_members": lost, "live_members": sorted(live),
+        return {"failed": failed, "dropped_locks": dropped, "lost_members": lost, "live_members": sorted(live),
                 "aged_role_entries": aged}
 
     def _member_rows(self) -> Dict[str, Tuple[str, str]]:
@@ -337,23 +343,26 @@ class PlatformMember:
         except Exception as exc:
             logger.warning("platform_member_rows_forget_failed", error=str(exc))
 
-    def _drop_lost_seat_locks(self, live: set) -> List[str]:
-        """Delete seat locks whose holder is another platform member that is not live."""
+    def _drop_lost_locks(self) -> List[str]:
+        """Delete the locks whose holder is a platform member that is lost: its own lease key is gone."""
         from motet.core.distributed.redis_manager import RELEASE_LOCK_SCRIPT
 
         client = _sync_client()
-        live_tokens = {f"{TOKEN_PREFIX}{m}" for m in live} | {self.token}
         dropped: List[str] = []
         try:
-            for pattern in seat_lock_patterns():
+            for pattern in member_lock_patterns():
                 for raw in client.scan_iter(match=pattern, count=1000):
                     key = redis_text(raw)
                     value = client.get(key)
                     holder = redis_text(value)
-                    if holder.startswith(TOKEN_PREFIX) and holder not in live_tokens and client.eval(RELEASE_LOCK_SCRIPT, 1, key, holder):
+                    if not holder.startswith(TOKEN_PREFIX) or holder == self.token:
+                        continue
+                    if client.exists(f"{MEMBER_LEASE_PREFIX}{holder[len(TOKEN_PREFIX):]}"):
+                        continue
+                    if client.eval(RELEASE_LOCK_SCRIPT, 1, key, holder):
                         dropped.append(key)
         except Exception as exc:
-            logger.warning("platform_member_seat_lock_sweep_failed", error=str(exc))
+            logger.warning("platform_member_lock_sweep_failed", error=str(exc))
         return dropped
 
     # --- status ---
@@ -409,8 +418,9 @@ class PlatformMember:
 _ACTIVE: Optional[PlatformMember] = None
 
 
-def seat_lock_holder() -> Optional[str]:
-    """The value a seat lock taken in this process carries: the member's token on a platform member, else None (the default)."""
+def member_lock_holder() -> Optional[str]:
+    """The value a lock taken in this process carries: the member's token on a platform member, else None (the
+    default). A lock of ``member_lock_patterns`` taken with it is dropped within seconds of the member's loss."""
     return _ACTIVE.token if _ACTIVE is not None else None
 
 
@@ -488,5 +498,5 @@ def platform_members_lacking(command_type: str, status: Dict[str, Any]) -> Optio
 
 __all__ = [
     "LEASE_LOST_EXIT_CODE", "LOST_MEMBER_DETAIL", "MEMBER_LEASE_PREFIX", "MEMBERS_KEY", "PlatformMember",
-    "STALE_HEARTBEAT_S", "lease_ttl_seconds", "platform_members_lacking", "platform_status", "seat_lock_holder",
+    "STALE_HEARTBEAT_S", "lease_ttl_seconds", "platform_members_lacking", "platform_status", "member_lock_holder",
 ]

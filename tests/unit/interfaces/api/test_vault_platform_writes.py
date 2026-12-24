@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     The JWT vault endpoints (``POST`` / ``DELETE /api/v1/vault/credentials``)
@@ -159,7 +159,7 @@ async def test_a_tenant_user_cannot_plant_the_grant_signing_key(stored_vault) ->
     assert _read(stored_vault, "platform:user_grant_signing_key", None) == {"api_key": "platform-pem"}
 
 
-@pytest.mark.parametrize("credential_id", ["encryption:tenant:acme", "encryption:tenant:acme:previous",
+@pytest.mark.parametrize("credential_id", ["encryption:tenant:acme", "encryption:tenant:acme:v1",
                                            "encryption:tenant:tenant-b"])
 @pytest.mark.parametrize("principal", [_tenant_user(), _tenant_user(roles=["tenant-admin"]), _platform_admin()],
                          ids=["tenant-user", "tenant-admin", "platform-admin"])

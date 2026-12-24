@@ -31,9 +31,6 @@ class TestDistributedCommand(DistributedCommand):
     def _get_default_timeout(self) -> int:
         return 60
     
-    def _get_default_priority(self) -> int:
-        return 5  # EventPriority.NORMAL
-    
     def _setup_command_specifics(self):
         pass
     
@@ -65,7 +62,6 @@ class TestDistributedCommand(DistributedCommand):
             conversation_id=envelope.get("conversation_id", ""),
             tenant_id=envelope.get("tenant_id", "default"),
             project_id=envelope.get("project_id", "default"),
-            priority=envelope.get("priority", 5),  # EventPriority.NORMAL
             timeout_seconds=envelope.get("timeout_seconds", 60),
         )
         return cmd

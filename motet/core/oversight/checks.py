@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     Three checks read content in the runtime and record only what they
@@ -66,7 +66,7 @@ Usage:
 
     check_tool_call(motet, "mcp.github.create_issue", {"body": "..."})   # raises CheckBlocked under block
     withheld = check_tool_result(motet, "mcp.web.fetch", result)          # a note to return instead, or None
-    check_reply(motet, final_response, agent_id="core.default")
+    check_reply(motet, final_response)
 
 Notes:
     - A check under ``flag`` or ``off`` never fails the call it guards: a
@@ -489,22 +489,22 @@ def forget_stored_settings() -> None:
     _stored_settings.clear()
 
 
-def effective_mode(motet: Any, check: Check, *, agent_id: Optional[str] = None) -> Optional[Mode]:
-    """The mode of ``check`` for the running command's tenant, project and agent; None when the settings cannot be
-    read."""
-    from motet.core.oversight.tool_policy import policy_agent_id
+def effective_mode(motet: Any, check: Check) -> Optional[Mode]:
+    """The mode of ``check`` for the running command's tenant, project and oversight agent; None when the settings
+    cannot be read."""
+    from motet.core.oversight.oversight_agent import oversight_agent_id
 
     settings = tenant_settings(getattr(motet, "tenant_id", None))
     if settings is None:
         return None
-    agent = agent_id if agent_id is not None else policy_agent_id(motet)
+    agent = oversight_agent_id(motet)
     return mode_for(settings, check, getattr(motet, "project_id", None), agent)
 
 
-def _mode_or_block(motet: Any, check: Check, *, agent_id: Optional[str] = None, where: str = "") -> Mode:
+def _mode_or_block(motet: Any, check: Check, *, where: str = "") -> Mode:
     """``effective_mode``, with a mode that cannot be read acting as ``block`` (logged at error)."""
     try:
-        mode = effective_mode(motet, check, agent_id=agent_id)
+        mode = effective_mode(motet, check)
     except Exception as exc:
         logger.error("check_mode_unreadable", check=check.value, where=where, error=str(exc),
                      error_type=type(exc).__name__)
@@ -532,9 +532,9 @@ def _client() -> Any:
 
 
 def record_outcome(motet: Any, check: Check, verdict: Mode, categories: Sequence[str], location: Location, *,
-                   tool_name: str = "", agent_id: Optional[str] = None) -> Optional[str]:
+                   tool_name: str = "") -> Optional[str]:
     """Append a hit (metadata only) and publish ``core.check_flagged``; the outcome id, or None (logged)."""
-    from motet.core.oversight.tool_policy import policy_agent_id
+    from motet.core.oversight.oversight_agent import oversight_agent_id
     from motet.core.workers.core_events import CHECK_FLAGGED, publish_core_event
 
     tenant_id = str(getattr(motet, "tenant_id", "") or "")
@@ -545,7 +545,7 @@ def record_outcome(motet: Any, check: Check, verdict: Mode, categories: Sequence
     fields = {
         "outcome_id": outcome_id, "tenant_id": tenant_id, "project_id": str(getattr(motet, "project_id", "") or ""),
         "principal_id": str(getattr(motet, "principal_id", "") or ""),
-        "agent_id": str((agent_id if agent_id is not None else policy_agent_id(motet)) or ""),
+        "agent_id": str(oversight_agent_id(motet) or ""),
         "conversation_id": str(getattr(motet, "conversation_id", "") or ""),
         "task_id": str(getattr(motet, "task_id", "") or ""), "command_id": str(getattr(motet, "command_id", "") or ""),
         "check_name": check.value, "verdict": verdict.value, "categories": ",".join(categories),
@@ -699,7 +699,7 @@ def check_tool_call(motet: Any, tool_name: str, parameters: Mapping[str, Any], *
         raise CheckBlocked(UNCHECKED_NOTE.format(tool=tool_name))
 
 
-def check_reply(motet: Any, reply: str, *, agent_id: Optional[str] = None) -> None:
+def check_reply(motet: Any, reply: str) -> None:
     """Run the pattern checks on the agent's reply; a hit is flagged (the reply has already streamed).
 
     A mode that cannot be read is scanned (and flagged), like ``block``.
@@ -708,11 +708,11 @@ def check_reply(motet: Any, reply: str, *, agent_id: Optional[str] = None) -> No
         return
     try:
         for check, scan in _SCANNERS.items():
-            if _mode_or_block(motet, check, agent_id=agent_id, where=Location.REPLY.value) is Mode.OFF:
+            if _mode_or_block(motet, check, where=Location.REPLY.value) is Mode.OFF:
                 continue
             found = scan(reply)
             if found:
-                record_outcome(motet, check, Mode.FLAG, found, Location.REPLY, agent_id=agent_id)
+                record_outcome(motet, check, Mode.FLAG, found, Location.REPLY)
     except Exception as exc:
         logger.warning("check_reply_failed", error=str(exc), error_type=type(exc).__name__)
 

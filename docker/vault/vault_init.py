@@ -6,7 +6,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-16
 
 Description:
     Seeds the platform credentials the stack's environment provides into
@@ -367,8 +367,10 @@ def main():
         load_dotenv(args.env_file)
         print(f"Loaded environment from: {args.env_file}")
     
-    # Set default environment variables
-    os.environ.setdefault("MOTET_VAULT_MASTER_KEY", "docker-dev-master-key-change-in-production")
+    if not (os.environ.get("MOTET_VAULT_MASTER_KEY") or "").strip():
+        # No built-in key: everything seeded under one would be sealed with a key anyone can read here.
+        print("❌ MOTET_VAULT_MASTER_KEY is not set: nothing can be stored in the vault")
+        sys.exit(1)
     os.environ.setdefault("MOTET_REDIS_URL", "redis://redis:6379/0")
     
     # Create initializer

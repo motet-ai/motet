@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-23
 
 Description:
     Models API for the Motet distributed framework.
@@ -32,13 +32,14 @@ Notes:
     - List responses never include secret values
 """
 
+import asyncio
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 import structlog
 
 from motet.core.types import Principal
-from motet.interfaces.api.shared.auth import get_authenticated_principal
+from motet.interfaces.api.shared.auth import get_authenticated_principal, require_tenant_admin
 from motet.core.distributed.tenant_keys import normalize_tenant_id
 
 logger = structlog.get_logger(__name__)
@@ -88,6 +89,11 @@ class ModelInfo(BaseModel):
         description="Whose key a call would use: 'tenant' (your organization's), 'platform', or null (no key, or none needed).",
         json_schema_extra={"example": "tenant"},
     )
+    available: bool = Field(
+        ...,
+        description="Whether a call to this model can be served: it has the key it needs.",
+        json_schema_extra={"example": True},
+    )
 
 
 class ModelProfileWrite(BaseModel):
@@ -136,7 +142,7 @@ async def list_models(
         from motet.core.config import get_config
         from motet.core.models.provider_keys import key_status, provider_requires_api_key
         from motet.core.security.auth import extract_principal
-        from ....core.models.registry import list_models_with_keys
+        from ....core.models.registry import MODEL_REGISTRY, list_models_with_keys
 
         cfg = get_config()
         principal = extract_principal(cfg, request)
@@ -152,6 +158,18 @@ async def list_models(
             principal_id = None
         tenant_id = asked or own_tenant
 
+        # Model endpoints are listed to a signed-in caller alone: they are one operator's or one
+        # organization's servers, not Motet's public catalog.
+        from motet.core.models.endpoint_store import visible_endpoints
+
+        endpoint_sources: Dict[str, str] = {}
+        if tenant_id:
+            try:
+                found = await asyncio.to_thread(visible_endpoints, tenant_id)
+                endpoint_sources = {f.endpoint.name: f.key_source.value for f in found}
+            except Exception as exc:
+                logger.warning("model_endpoints_unlisted", tenant_id=tenant_id, error=str(exc), exc_info=True)
+
         source_by_provider: Dict[str, Optional[str]] = {}
 
         def key_source_for(provider: str) -> Optional[str]:
@@ -162,9 +180,18 @@ async def list_models(
                 source_by_provider[provider] = source.value if source is not None else None
             return source_by_provider[provider]
 
+
         items = []
-        for prov, registry_key, spec in list_models_with_keys():
-            # Use registry_key as name so aliases (e.g. claude-sonnet-4.5) have unique ids for UI keys.
+        for prov, registry_key, spec in list_models_with_keys(tenant_id=tenant_id):
+            if prov in MODEL_REGISTRY:
+                needs_key = provider_requires_api_key(prov)
+                key_source = key_source_for(prov)
+            elif prov in endpoint_sources:
+                needs_key = False
+                key_source = endpoint_sources[prov]
+            else:
+                continue
+            # Use registry_key as name so aliases (e.g. claude-opus-4.8) have unique ids for UI keys.
             items.append({
                 "provider": prov,
                 "name": registry_key,
@@ -175,9 +202,10 @@ async def list_models(
                 "supported_adapters": list(getattr(spec, "supported_adapters", None) or []),
                 "default_adapter": str(getattr(spec, "default_adapter", "") or ""),
                 "supported_builtin_tools": list(getattr(spec, "supported_builtin_tools", None) or []),
-                "requires_api_key": provider_requires_api_key(prov),
-                "has_api_key": key_source_for(prov) is not None,
-                "key_source": key_source_for(prov),
+                "requires_api_key": needs_key,
+                "has_api_key": key_source is not None,
+                "key_source": key_source,
+                "available": not needs_key or key_source is not None,
             })
         return items
         
@@ -222,11 +250,12 @@ async def get_model_profile(
 @router.put(
     "/profiles/{profile_name}",
     summary="Create or update model profile for current tenant",
-    description="Store the Redis-backed model profile used for per-tenant/per-model routing and policy overrides.",
+    description="Store the model profile that routes the organization's model calls. Needs tenant-admin of the tenant.",
     response_description="Updated model profile document",
     responses={
         200: {"description": "Model profile updated"},
         401: {"description": "Authentication required"},
+        403: {"description": "Not the tenant's admin"},
     },
 )
 async def put_model_profile(
@@ -237,12 +266,15 @@ async def put_model_profile(
     """
     Create or update a model profile for the current tenant.
 
+    Needs ``tenant-admin`` of the tenant: the profile routes every member's
+    model calls.
+
     Notes:
         - ModelSpec gates what a model *can* do; profiles control what we *choose* to do for a tenant.
     """
     from motet.core.models.profiles import ModelProfile, ModelRouteOverride, store_model_profile
 
-    tenant_id = principal.tenant_id or ""
+    tenant_id = require_tenant_admin(principal, None)
 
     provider_defaults = {
         prov: ModelRouteOverride.model_validate(v) for prov, v in (body.provider_defaults or {}).items()

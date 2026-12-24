@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-22
 
 
 Description:
@@ -52,8 +52,13 @@ Usage:
 
 Notes:
     - A failed start releases a ``starting`` reservation and its lease;
-      ``already_running`` touches the record instead of restarting its
-      generation. The recorded ``link`` never carries the seat's ``secret``.
+      ``already_running`` touches a record that runs or starts instead of
+      restarting its generation. A released record whose seat this host kept
+      running is recorded as a start (a start whose answer the platform
+      never recorded), so its idle release follows, when the seat's volume
+      has its newest copy here (a seat with no volume: when it was released
+      here); any other is touched and logged at error. The recorded
+      ``link`` never carries the seat's ``secret``.
     - A start records what the host says it restored (size class, committed
       MiB, warm or cold, the wake's seconds), which the seat's usage entry
       carries; a release records what the run used (``usage.run_usage`` of
@@ -90,6 +95,7 @@ from motet.core.distributed.seats.registry import (
     is_released,
     get_seat_registry,
 )
+from motet.core.distributed.seats.shelf_keys import newest_copy_host
 from motet.core.distributed.seats.usage import WAKE_COLD, WAKE_WARM, run_usage
 
 # A hibernate the host could not finish: the guest never quiesced and the host terminated it.
@@ -155,9 +161,24 @@ class SeatRegistryHooks:
         try:
             registry = self._registry()
             host = self._registry_host(registry)
-            if result.get("note") == "already_running" and registry.get(seat_id) is not None:
-                registry.touch(seat_id)  # the record and any lease stand; the ensure is a new generation
-                return
+            if result.get("note") == "already_running":
+                known = registry.get(seat_id)
+                # A volume seat's is this host's when the volume's newest copy is, wherever it was last released.
+                here = known is None or newest_copy_host(registry, known) == host.host_id
+                if known is not None and not (is_released(known.state) and here):
+                    if is_released(known.state):
+                        # Released on another host, yet this host runs it: a copy no record follows. Recording
+                        # it here could take the seat from the host the record names; an operator decides.
+                        logger.error("seat_registry_running_unrecorded", seat_id=seat_id, role=role,
+                                     host_id=host.host_id, record_host=known.host_id, record_state=known.state)
+                    registry.touch(seat_id)  # the record and any lease stand; the ensure is a new generation
+                    return
+                # No record, or a released one of a seat this host runs (a start the platform sent and never
+                # recorded: it timed out, or its process was killed before the answer): the run is recorded
+                # as a start, so the idle release puts it to sleep and a volume it keeps is uploaded.
+                if known is not None:
+                    logger.warning("seat_registry_running_adopted", seat_id=seat_id, role=role,
+                                   host_id=host.host_id, record_state=known.state)
             # What the host says it restored: the size class and memory it
             # committed, whether the version was the tenant's own (warm) or a
             # golden (cold), and how long the wake took; for metering.
@@ -250,7 +271,7 @@ class SeatRegistryHooks:
         """What this host runs right now, or None when it cannot be asked.
 
         The dict carries at least ``running_seat_ids``; a backend adds what
-        its host reports (``seats``, ``vault_mode``, ``admission``, ...).
+        its host reports (``seats``, ``admission``, ...).
         None is "cannot tell", never "nothing is running".
         """
         return None
@@ -382,10 +403,10 @@ class SeatRegistryHooks:
                 if str(worker_id) not in removed:
                     removed.append(str(worker_id))
             except Exception as e:
-                from motet.core.distributed.tenant_valkey_sleep import skipped_asleep
+                from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
 
-                # Its tenant's Valkey went to sleep: the row goes on the reconcile after its wake.
-                if skipped_asleep(e, what="seat_ghost_rows", tenant_id=str(getattr(info, "assigned_tenant_id", "") or "")):
+                # Its tenant's Valkey sleeps or does not answer: the row goes on the reconcile that reads it again.
+                if skipped_tenant(e, what="seat_ghost_rows", tenant_id=str(getattr(info, "assigned_tenant_id", "") or "")):
                     continue
                 logger.warning("seat_ghost_row_remove_failed", worker_id=worker_id, error=str(e))
         return sorted(removed)

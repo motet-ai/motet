@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-23
 
 Description:
     The last stage of the context preparation pipeline: it holds a
@@ -28,9 +28,8 @@ Description:
     the setting (``agent_turn`` passes the agent's ``history_tokens``, else
     the organization's memory-policy default, else ``MOTET_HISTORY_TOKENS``,
     100,000, held to the organization's ceiling), half the model's context
-    window (``prompt_fit.context_window``: the catalog's, a local model's
-    ``n_ctx``, or a smaller window a provider's refusal named; 32,000 when
-    none is known), 80% of the model's first price step, half the turn's
+    window (``prompt_fit.context_window``: the catalog's, or a smaller window
+    a provider's refusal named; 32,000 when none is known), 80% of the model's first price step, half the turn's
     prompt-token rail, and what half the turn's cost rail buys at the model's
     input or cache-write rate.
 
@@ -82,7 +81,7 @@ import time
 from typing import Any, List, Optional, Tuple
 
 from ...models.adapters.providers.message_history_sanitizer import sanitize_orphan_tool_call_messages
-from ...types import AGENT_SKILL_CATALOG_CONTENT_KIND, AGENT_SKILL_CONTENT_KIND
+from ...types import AGENT_SKILL_CATALOG_CONTENT_KIND, AGENT_SKILL_CONTENT_KIND, is_inbox_message
 from .types import ContextPipelineState
 
 # Matches the renderer's per-request image cap (RequestContext.max_images).
@@ -203,10 +202,13 @@ def note_earlier_turns(messages: List[Any]) -> int:
 
 
 def _turns(messages: List[Any]) -> List[List[Any]]:
-    """Messages grouped into turns: a turn starts at each user message (earlier messages join the first)."""
+    """Messages grouped into turns: a turn starts at each user message but one that joined it while it ran.
+
+    Messages before the first user message join the first turn.
+    """
     turns: List[List[Any]] = []
     for msg in messages:
-        if getattr(msg, "role", None) == "user" or not turns:
+        if (getattr(msg, "role", None) == "user" and not is_inbox_message(msg)) or not turns:
             turns.append([])
         turns[-1].append(msg)
     return turns

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-22
 
 Description:
     A Firecracker host keeps each hibernated seat's warm snapshot on its own
@@ -48,8 +48,13 @@ Description:
     sends both (``volume_seal_gen``, ``volume_seal_pending``) and the host
     accepts a copy between them, so a push that never lands leaves the
     confirmed copy readable. A host's observation confirms a generation
-    (``confirm_volume_seal``); the seat's record keeps a copy for a Valkey
-    rebuild.
+    (``confirm_volume_seal``). Each changed generation is copied onto
+    the record of the seat the change names, when it names one, and onto the volume's live rows in
+    ``catalog.seat_snapshots``, which a lost Valkey's records are rebuilt
+    from. The same entry names the host whose own copy may be newer than the
+    bucket's (``VolumeCopy``): a start claims it (``claim_volume``) and the
+    confirm of its release's push clears it, so which copy of a volume is
+    the newest is read here, never judged by a host.
 
 Dependencies:
     - motet.core.security.encryption_service: wrap_key / unwrap_key under the tenant KEK
@@ -87,29 +92,30 @@ import json
 import os
 import secrets
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, Iterator, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, Mapping, NamedTuple, Optional, Tuple
 
 import structlog
 
 from motet.core.distributed.seats.roles import (
     MCP_SERVER_ROLE,
+    SHELF_KEY_FIELD,
     VALKEY_SEAT_ROLE,
+    VOLUME_SEAL_FIELD,
     WORKER_ROLE,
     WORKSPACE_ROLE,
+    volume_for,
 )
 
 logger = structlog.get_logger(__name__)
 
-#: Where a seat's registry record keeps its wrapped shelf key (a JSON string).
-SHELF_KEY_FIELD = "shelf_key"
 SEAL_VERSION = 1
 KEY_BYTES = 32
 #: The roles whose warm state is a volume: a key that does not open is never replaced for them.
 VOLUME_ROLES = frozenset({WORKSPACE_ROLE, VALKEY_SEAT_ROLE})
 _SHELF_ROLE = {"blank": WORKER_ROLE, "tenant": WORKER_ROLE}
 _WRAPPED_FIELDS = ("wrapped_key", "iv", "kek_fingerprint_sha256")
-#: A volume role's record: ``{"gen": N}``, the generation of the volume's last sealed push.
-VOLUME_SEAL_FIELD = "volume_seal"
+#: A host's answers for a volume push it will run, or that the bucket has already.
+PUSH_PLANNED = ("queued", "unchanged")
 #: How long a just-minted key stays in its alias's mint slot (two first starts at once share it).
 MINT_SLOT_TTL_SECONDS = 600
 
@@ -222,9 +228,7 @@ def open_stored(stored: Any, tenant_id: str, alias: str, *, service: Any = None)
     data = parse_stored(stored)
     key_id = str(data["key_id"])
     blob = {"wrapped_key": data["wrapped_key"], "iv": data["iv"], "tenant_id": tenant_id,
-            "encryption_version": "aes-256-gcm-v1"}
-    if data.get("kek_fingerprint_sha256"):
-        blob["kek_fingerprint_sha256"] = data["kek_fingerprint_sha256"]
+            "encryption_version": "aes-256-gcm-v1", "kek_fingerprint_sha256": data.get("kek_fingerprint_sha256")}
     svc = _service(service)
     try:
         key = svc.unwrap_key(blob, aad=_aad(tenant_id, alias, key_id))
@@ -382,27 +386,53 @@ def volume_seal_key(volume_id: str) -> str:
     return product_key("seats:volume_seal:" + hashlib.sha256(volume_id.encode("utf-8")).hexdigest()[:32])
 
 
-def _parse_seal(raw: Any) -> Tuple[int, int]:
+class VolumeCopy(NamedTuple):
+    """Where a volume's newest copy is: the platform's one statement of it (``volume_seal_key``).
+
+    ``gen`` is the bucket's confirmed sealed generation and ``pending`` one a
+    push is going up at (0: none). ``host`` is the host whose own copy may be
+    newer than the bucket's: a start names it, and it stays until that
+    host's release is confirmed in the bucket ("": the bucket's is the
+    newest). ``open`` while a seat started there has not planned its
+    release's push.
+    """
+
+    gen: int = 0
+    pending: int = 0
+    host: str = ""
+    open: bool = False
+
+    def newest_on(self, host_id: str) -> bool:
+        """Whether ``host_id``'s own copy is the newest: it is named, or no copy was ever pushed or claimed."""
+        return self.host == host_id or self == VolumeCopy()
+
+
+def _parse_seal(raw: Any) -> VolumeCopy:
     if not raw:
-        return 0, 0
+        return VolumeCopy()
     try:
         data = json.loads(raw)
-        return max(0, int(data.get("gen") or 0)), max(0, int(data.get("pending") or 0))
+        return VolumeCopy(max(0, int(data.get("gen") or 0)), max(0, int(data.get("pending") or 0)),
+                          str(data.get("host") or ""), bool(data.get("open")))
     except (TypeError, ValueError, AttributeError):
         logger.error("volume_seal_unreadable", raw=str(raw)[:80])
         raise
 
 
-def volume_seal_field(gen: int, pending: int = 0) -> str:
-    """The stored form of a volume's seal generations: ``{"gen": confirmed, "pending": going up}``."""
-    body: Dict[str, int] = {"gen": int(gen)}
+def volume_seal_field(gen: int, pending: int = 0, host: str = "", open_: bool = False) -> str:
+    """The stored form of a ``VolumeCopy``: ``{"gen": confirmed, "pending": going up, "host": ..., "open": true}``, the empty ones left out."""
+    body: Dict[str, Any] = {"gen": int(gen)}
     if pending > gen:
         body["pending"] = int(pending)
+    if host:
+        body["host"] = host
+        if open_:
+            body["open"] = True
     return json.dumps(body, separators=(",", ":"))
 
 
-def volume_seal_state(registry: Any, volume_id: str, record: Any = None) -> Tuple[int, int]:
-    """(confirmed, pending) for a volume: its own entry, else (Valkey lost it) the copy a seat record keeps; raises when unreadable."""
+def volume_copy(registry: Any, volume_id: str, record: Any = None) -> VolumeCopy:
+    """A volume's ``VolumeCopy``: its own entry, else (Valkey lost it) the one a seat record keeps; raises when unreadable."""
     store = _store(registry)
     raw = store.get(volume_seal_key(volume_id)) if store is not None and volume_id else None
     if not raw and record is not None:
@@ -410,49 +440,121 @@ def volume_seal_state(registry: Any, volume_id: str, record: Any = None) -> Tupl
     return _parse_seal(raw)
 
 
-def _change_volume_seal(registry: Any, volume_id: str, change: Callable[[int, int], Tuple[int, int]],
-                        seat_id: str = "") -> Tuple[int, int]:
-    """Apply ``change`` to a volume's (confirmed, pending) by compare-and-set; mirror it onto the seat's record."""
+def newest_copy_host(registry: Any, record: Any) -> str:
+    """The host a released seat's volume counts on: the one its ``VolumeCopy`` names, else the record's.
+
+    A start whose answer was lost is on the volume's entry alone: the record
+    still names the host the seat was last released on.
+    """
+    return volume_copy(registry, volume_for(record), record).host or str(record.host_id)
+
+
+def volume_seal_state(registry: Any, volume_id: str, record: Any = None) -> Tuple[int, int]:
+    """(confirmed, pending) of a volume's ``volume_copy``."""
+    copy = volume_copy(registry, volume_id, record)
+    return copy.gen, copy.pending
+
+
+def _change_volume_seal(registry: Any, volume_id: str, change: Callable[[VolumeCopy], VolumeCopy], seat_id: str = "",
+                        record: Any = None) -> Tuple[VolumeCopy, VolumeCopy]:
+    """Apply ``change`` to a volume's ``VolumeCopy`` by compare-and-set; ``(before, after)``.
+
+    A changed generation is mirrored onto the seat's record and the volume's
+    durable rows. ``record`` stands in for an entry the store lost.
+    """
     store = _store(registry)
     if store is None or not volume_id:
-        return 0, 0
+        return VolumeCopy(), VolumeCopy()
     key = volume_seal_key(volume_id)
     for _attempt in range(8):
         raw = store.get(key)
-        before = _parse_seal(raw)
-        after = change(*before)
-        after = (after[0], after[1] if after[1] > after[0] else 0)
+        before = _parse_seal(raw) if raw or record is None else volume_copy(registry, volume_id, record)
+        after = change(before)
+        after = after._replace(pending=after.pending if after.pending > after.gen else 0)
+        stored = volume_seal_field(after.gen, after.pending, after.host, after.open)
         if after == before:
-            return before
-        if store.cas(key, raw, volume_seal_field(*after)):
-            if seat_id:
-                # A durable copy: hibernated records reach catalog.seat_snapshots, which a lost Valkey is rebuilt from.
-                registry.set_fields(seat_id, {VOLUME_SEAL_FIELD: volume_seal_field(*after)})
-            logger.info("volume_seal_changed", volume_id=volume_id, before=list(before), after=list(after))
-            return after
+            return before, before
+        if store.cas(key, raw, stored):
+            if (after.gen, after.pending) != (before.gen, before.pending):
+                if seat_id:
+                    registry.set_fields(seat_id, {VOLUME_SEAL_FIELD: stored})
+                # The durable copy a lost Valkey is rebuilt from: the volume's rows in catalog.seat_snapshots.
+                from motet.core.distributed.seats.snapshot_record import record_volume_seal
+
+                record_volume_seal(volume_id, stored)
+            logger.info("volume_seal_changed", volume_id=volume_id, before=[before.gen, before.pending],
+                        after=[after.gen, after.pending], host=after.host or None, open=after.open or None)
+            return before, after
     raise RuntimeError(f"volume seal of {volume_id} changed under 8 writes")
 
 
-def note_volume_push(registry: Any, volume_id: str, state: str, gen: int, *, seat_id: str = "") -> Tuple[int, int]:
-    """A release's ``volume_push``: ``queued`` at ``gen`` is pending until a host confirms it; ``unchanged`` confirms it."""
+def claim_volume(registry: Any, volume_id: str, host_id: str, record: Any = None, *,
+                 holder_lost: bool = False) -> Tuple[VolumeCopy, VolumeCopy]:
+    """A start of the volume's seat is going to ``host_id``: its copy may be the newest from now; ``(before, after)``.
+
+    ``holder_lost``: it takes over from a host that was given up on. A
+    release there may have planned a push the platform never heard of, at
+    the next generation; that one is set aside as pending, so the new
+    seat's copy ranks above it whenever it lands.
+    """
+    def change(copy: VolumeCopy) -> VolumeCopy:
+        pending = max(copy.gen, copy.pending) + 1 if holder_lost else copy.pending
+        return copy._replace(host=host_id, open=True, pending=pending)
+
+    return _change_volume_seal(registry, volume_id, change, record=record)
+
+
+def unclaim_volume(registry: Any, volume_id: str, before: VolumeCopy, claimed: VolumeCopy) -> None:
+    """The start that made ``claimed`` did not run: the newest copy is where it was, unless the entry changed since."""
+    _change_volume_seal(registry, volume_id,
+                        lambda copy: copy._replace(host=before.host, open=before.open) if copy == claimed else copy)
+
+
+def drop_volume_claim(registry: Any, volume_id: str, host_id: str) -> None:
+    """``host_id`` holds nothing newer than the bucket's copy (it has no file, or the bucket's own): that one is the newest."""
+    _change_volume_seal(registry, volume_id,
+                        lambda copy: copy._replace(host="", open=False) if copy.host == host_id else copy)
+
+
+def note_volume_push(registry: Any, volume_id: str, state: str, gen: int, *, seat_id: str = "",
+                     host_id: str = "") -> None:
+    """A release's ``volume_push`` on ``host_id``.
+
+    ``queued`` at ``gen`` is pending until a host confirms it, and until
+    then the host's own copy is the newest. ``unchanged``, or a push that
+    was confirmed before this was noted: the host has nothing the bucket
+    lacks.
+    """
     gen = int(gen or 0)
-    if gen <= 0 or state not in ("queued", "unchanged"):
-        return volume_seal_state(registry, volume_id)
-    if state == "unchanged":
-        return confirm_volume_seal(registry, volume_id, gen, seat_id=seat_id)
-    return _change_volume_seal(registry, volume_id, lambda lo, hi: (lo, max(hi, gen) if gen > lo else hi), seat_id)
+    if gen <= 0 or state not in PUSH_PLANNED:
+        return
+
+    def change(copy: VolumeCopy) -> VolumeCopy:
+        if state == "unchanged" or gen <= copy.gen:
+            return _confirmed(copy, gen)._replace(host="" if copy.host == host_id else copy.host, open=False)
+        return copy._replace(pending=max(copy.pending, gen), host=host_id or copy.host, open=False)
+
+    _change_volume_seal(registry, volume_id, change, seat_id)
 
 
-def confirm_volume_seal(registry: Any, volume_id: str, gen: int, *, seat_id: str = "") -> Tuple[int, int]:
-    """A host has the bucket's sealed copy at ``gen`` (it pushed or pulled it and has not written since)."""
+def _confirmed(copy: VolumeCopy, gen: int) -> VolumeCopy:
+    return copy._replace(gen=max(copy.gen, gen), pending=0 if gen >= copy.pending else copy.pending)
+
+
+def confirm_volume_seal(registry: Any, volume_id: str, gen: int, *, seat_id: str = "") -> None:
+    """A host has the bucket's sealed copy at ``gen`` (it pushed or pulled it and has not written since).
+
+    Once nothing newer is going up and no seat of the volume runs, the
+    bucket's copy is the newest: ``host`` is cleared.
+    """
     gen = int(gen or 0)
 
-    def change(lo: int, hi: int) -> Tuple[int, int]:
-        if gen <= lo:
-            return lo, hi
-        return gen, 0 if gen >= hi else hi
+    def change(copy: VolumeCopy) -> VolumeCopy:
+        copy = _confirmed(copy, gen)
+        landed = gen >= copy.gen and not copy.pending and not copy.open
+        return copy._replace(host="") if landed else copy
 
-    return _change_volume_seal(registry, volume_id, change, seat_id)
+    _change_volume_seal(registry, volume_id, change, seat_id)
 
 
 def forget_volume_seal(registry: Any, volume_id: str) -> None:
@@ -507,9 +609,9 @@ def public_fields(fields: Mapping[str, str]) -> Dict[str, str]:
 
 
 __all__ = [
-    "KEY_BYTES", "MINT_SLOT_TTL_SECONDS", "SHELF_KEY_FIELD", "ShelfKeyGrant", "ShelfKeyMismatch", "VOLUME_ROLES",
+    "KEY_BYTES", "MINT_SLOT_TTL_SECONDS", "PUSH_PLANNED", "SHELF_KEY_FIELD", "ShelfKeyGrant", "ShelfKeyMismatch", "VOLUME_ROLES",
     "VOLUME_SEAL_FIELD", "alias_for_payload", "alias_for_record", "bucket_volume_seal", "key_for_record", "mint",
-    "mint_slot_key", "open_stored", "parse_stored", "public_fields", "resolve_for_start", "shelf_alias",
-    "stored_from_seal", "stored_from_wire", "confirm_volume_seal", "forget_volume_seal", "note_volume_push",
-    "volume_seal_field", "volume_seal_key", "volume_seal_state",
+    "mint_slot_key", "newest_copy_host", "open_stored", "parse_stored", "public_fields", "resolve_for_start", "shelf_alias",
+    "stored_from_seal", "stored_from_wire", "VolumeCopy", "claim_volume", "confirm_volume_seal", "drop_volume_claim", "forget_volume_seal",
+    "note_volume_push", "unclaim_volume", "volume_copy", "volume_seal_field", "volume_seal_key", "volume_seal_state",
 ]

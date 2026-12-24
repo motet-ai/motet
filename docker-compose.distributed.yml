@@ -1,13 +1,13 @@
 name: motet_dev
 
 # Motet-bearing services pin
-#   ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/<name>:${MOTET_IMAGE_TAG:-v0.5.0}
+#   ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/<name>:${MOTET_IMAGE_TAG:-v0.6.0}
 # The default tag is v<pyproject.toml version>, the tag `motet local up` sets.
 # Images are public. `local up` pulls an image that is not local
 # (`pull_policy: missing`) and builds it from this tree when the registry has
 # none (every image of a pre-release version).
 # `motet local up --build` rebuilds from this tree. vite-dev, vite-admin,
-# and local-inference stay build-only. Valkey, Postgres, and SeaweedFS stay
+# stay build-only. Valkey, Postgres, and SeaweedFS stay
 # upstream images.
 #
 # Application Valkey client defaults to redis-py. Set MOTET_VALKEY_CLIENT=glide
@@ -70,7 +70,7 @@ services:
 
   redis-tls:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/redis-tls:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/redis-tls:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: ./docker/redis/tls-proxy
@@ -140,6 +140,8 @@ services:
       - "${MOTET_DEPLOYER_BUILD_REGISTRY_PORT:-5050}:5000"
     environment:
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      # No layer cache: after a clean-up it would tell a push that a removed layer is still here.
+      REGISTRY_STORAGE_CACHE_BLOBDESCRIPTOR: ""
     volumes:
       - registry_data:/var/lib/registry
     networks:
@@ -171,7 +173,7 @@ services:
   # then the tenants `platform` and `operator` and their `default` projects in the catalog
   migrator:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/migrator:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/migrator:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -206,7 +208,7 @@ services:
   # builds use it from the host engine.
   bundle-base-node-26:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/bundle-base-node:26-${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/bundle-base-node:26-${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -221,7 +223,7 @@ services:
   # adds its own SDK and packages.
   bundle-base-py314:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/bundle-base:py3.14-${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/bundle-base:py3.14-${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -237,7 +239,7 @@ services:
   # workspace seats run it (MOTET_IMAGE_STACK_CODE on the services below).
   code-stack:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -250,7 +252,7 @@ services:
   # `up` builds it and runs its offline boot check.
   worker-base:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -263,7 +265,7 @@ services:
   # Keycloak Identity Provider (JWT Authentication)
   keycloak:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: ./docker/keycloak
@@ -317,7 +319,7 @@ services:
 
   keycloak-bootstrap:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak-bootstrap:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/keycloak-bootstrap:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -356,7 +358,7 @@ services:
   # Vault Initializer - Initialize distributed vault service
   vault-init:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/vault-init:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/vault-init:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -425,7 +427,7 @@ services:
   seat-runtime:
     profiles: ["seat-templates"]
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/seat-runtime:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/seat-runtime:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -436,89 +438,13 @@ services:
       - motet_dev
     restart: "no"
 
-  # Local Inference Manager — sibling deployment per ADR-0105 (LocalInferenceManager hoist).
-  #
-  # Workers no longer spawn a per-worker
-  # LocalInferenceManager subprocess. One shared manager runs as an independent
-  # supervised service ("Topology Shape A": sibling-per-compose-install) and serves all
-  # workers in the stack. It is decoupled from any single worker's lifecycle, so
-  # a worker seat's restart (or a worker upgrade) preserves the warm model
-  # cache — the manager container and its loaded models survive.
-  #
-  # Workers reach it on Redis Streams keyed by the shared MOTET_LOCAL_INFERENCE_MANAGER_ID.
-  # Uses its own small control-plane image (docker/images/local-inference), consistent with
-  # the embedding-server sibling pattern — NOT the heavy worker image. The
-  # image carries only the GGUF runtime (llama.cpp); GGUF weights are mounted read-only at
-  # /app/models.
-  local-inference:
-    logging: *default-logging
-    build:
-      context: .
-      dockerfile: docker/images/local-inference/Dockerfile
-    command: >
-      bash -c '
-        echo "Starting local-inference (sibling LocalInferenceManager, ADR-0105)...";
-        exec python -m motet.core.models.local.inference_manager \
-          --manager-id "$$MOTET_LOCAL_INFERENCE_MANAGER_ID"
-      '
-    environment:
-      # Identity (ADR-0105 §R2/§R3): manager_id is the bus routing prefix shared with the
-      # in-worker LocalInferenceClient. Must match MOTET_LOCAL_INFERENCE_MANAGER_ID on workers.
-      # The mounted SDK, as every service that runs the mounted Motet code (not the image's copy).
-      - PYTHONPATH=/app:/app/motet-sdk/src
-      - MOTET_LOCAL_INFERENCE_MANAGER_ID=local-inference-default
-      - MOTET_WORKER_ID=local-inference  # observability/status attribution only
-      - MOTET_LOCAL_INFERENCE_ENABLED=true
-      # Inference pool sizing (these now belong to the manager, not the worker)
-      - MOTET_GPU_WORKER_COUNT=1            # Inference worker subprocesses (conservative for CPU)
-      - MOTET_GPU_DEVICE_IDS=0              # Device ID (ignored for CPU/Apple Silicon)
-      # Cache memory budget (GB). Sized for the largest tier member, the Gemma 4
-      # 26B-A4B MoE (~17 GB GGUF), so the manager's accounting does not refuse it
-      # (ADR-0117). Must fit under the container mem_limit below and the Docker VM
-      # total — on macOS raise Docker Desktop's memory ceiling accordingly.
-      - MOTET_GPU_MAX_MEMORY_GB=24          # Max cache memory for the manager (GB)
-      - MOTET_MODEL_CACHE_SIZE=2            # Models to cache
-      - MOTET_BATCH_WAIT_MS=50              # Request batching window (ms)
-      - MOTET_MAX_BATCH_SIZE=8              # Max requests per batch
-      - MOTET_LOCAL_MODEL_DIR=/app/models   # GGUF model directory (DEFAULT_MODEL_PATHS base)
-      # Redis bus (TLS) — same transport the workers publish on
-      - MOTET_REDIS_URL=rediss://redis-tls:6380/1
-      - MOTET_TENANT_VALKEY_SEAL_KEY=${MOTET_TENANT_VALKEY_SEAL_KEY:-docker-dev-tenant-valkey-seal-key}
-      - MOTET_VALKEY_CLIENT=${MOTET_VALKEY_CLIENT:-redis}
-      - MOTET_REDIS_CA_CERT=/tls/ca.crt
-      - MOTET_REDIS_SSL_CERT_REQS=none
-      - HF_HOME=/opt/imf_hf_cache
-      - HF_TOKEN=${HF_TOKEN:-}
-    depends_on:
-      redis:
-        condition: service_healthy
-      redis-tls:
-        condition: service_healthy
-    volumes:
-      - .:/app
-      - ./tls:/tls:ro
-      - ./models:/app/models:ro  # GGUF weights (read-only)
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - motet_dev
-    restart: unless-stopped
-    # Container memory ceiling. The CPU-only container runs all local GGUFs; the
-    # largest, Gemma 4 26B-A4B (~17 GB), plus KV cache + Python overhead needs
-    # this headroom (ADR-0117). NOTE: on macOS, Docker Desktop's Linux VM has no
-    # Metal access, so this is CPU-only and bounded by the VM's total memory —
-    # raise Docker Desktop's memory ceiling above this limit (≥32 GB recommended)
-    # or the 26B will be OOM-killed (exit 137). For fast 26B inference, run the
-    # manager natively on the host (Metal); the small models run fine here.
-    mem_limit: 24g
-
   # ADR-0107: Sibling embedding server for text embeddings.
   #
   # Workers call this service over HTTP instead of loading the
   # SentenceTransformer model in each worker process.
   embedding-server:
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/embedding-server:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/embedding-server:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -556,7 +482,7 @@ services:
   motet-api:
     logging: *default-logging
     ulimits: *fleet-ulimits
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/motet-api:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/motet-api:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -668,6 +594,11 @@ services:
       # Review motet/core/media/README.md before enabling in distributed images.
       - MOTET_ENABLE_AVIF_CONVERSION=1
       # OpenAI-compatible facade (ADR-0125); off by default, enable via .env
+      # Your own model servers (config/model_endpoints.example.yaml). The private ranges are the
+      # only way a model endpoint reaches a private address; the API will not start with one that
+      # covers Motet's own servers.
+      - MOTET_MODEL_ENDPOINTS_FILE=${MOTET_MODEL_ENDPOINTS_FILE:-}
+      - MOTET_MODEL_ENDPOINT_PRIVATE_RANGES=${MOTET_MODEL_ENDPOINT_PRIVATE_RANGES:-}
       - MOTET_OPENAI_COMPAT_ENABLED=${MOTET_OPENAI_COMPAT_ENABLED:-false}
       - MOTET_OPENAI_COMPAT_PREFIX=${MOTET_OPENAI_COMPAT_PREFIX:-/v1}
       - MOTET_OPENAI_COMPAT_DEFAULT_MODE=${MOTET_OPENAI_COMPAT_DEFAULT_MODE:-passthrough}
@@ -683,7 +614,7 @@ services:
       - MOTET_META_API_KEY=${MOTET_META_API_KEY:-}
       - MOTET_MOONSHOT_API_KEY=${MOTET_MOONSHOT_API_KEY:-}
       - MOTET_DEEPSEEK_API_KEY=${MOTET_DEEPSEEK_API_KEY:-}
-      - MOTET_OPENAI_MODEL_NAME=gpt-4o-mini
+      - MOTET_OPENAI_MODEL_NAME=gpt-6-luna
       # ADR-0113: default image-generation model (text default cannot generate images)
       - MOTET_IMAGE_MODEL_PROVIDER=openai
       - MOTET_IMAGE_MODEL_NAME=gpt-image-2.6-sunburst
@@ -693,7 +624,7 @@ services:
       # Remote MCP servers: the API checks and lists http and private ones too (a local stack only).
       - MOTET_MCP_REMOTE_ALLOW_PRIVATE=${MOTET_MCP_REMOTE_ALLOW_PRIVATE:-true}
       - MOTET_IMAGE_STACK_PYTHON_OFFICE=${MOTET_IMAGE_STACK_PYTHON_OFFICE:-}
-      - MOTET_IMAGE_STACK_CODE=${MOTET_IMAGE_STACK_CODE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.5.0}}
+      - MOTET_IMAGE_STACK_CODE=${MOTET_IMAGE_STACK_CODE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.6.0}}
       # Dev-only Vite proxy for Ant Design X prototype (HMR via same-origin)
       # When using Docker, leave these unset so the API proxies to the vite-dev/vite-admin containers.
       - MOTET_DEV_VITE_PROXY=${MOTET_DEV_VITE_PROXY:-true}
@@ -817,7 +748,7 @@ services:
     logging: *default-logging
     ulimits: *fleet-ulimits
     # The slim worker profile: the gateway imports nothing outside the base group.
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -861,7 +792,7 @@ services:
   device-relay:
     logging: *default-logging
     ulimits: *fleet-ulimits
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -902,7 +833,7 @@ services:
   preview-relay:
     logging: *default-logging
     ulimits: *fleet-ulimits
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker-base:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -943,7 +874,7 @@ services:
   worker-1:
     profiles: ["seat-templates"]
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/worker:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -958,7 +889,7 @@ services:
       # The checkout's SDK, with the checkout's runtime mounted at /app (not the image's copy).
       PYTHONPATH: '/app/motet-sdk/src'
       # Through the Valkey gateway (valkey-gateway below). A leased seat
-      # connects as itself with its lease; a master_key seat claims its seat id.
+      # connects as itself with its lease.
       MOTET_REDIS_URL: 'redis://core_template:claim@valkey-gateway:6390/1'
       MOTET_VALKEY_CLIENT: '${MOTET_VALKEY_CLIENT:-redis}'
       MOTET_REDIS_CA_CERT: '/tls/ca.crt'
@@ -998,10 +929,9 @@ services:
       # sends audio to OpenAI), whisper_cli (on the media worker, requires a media
       # image built with INSTALL_WHISPER=1), or none. Skips to keyframes-only when unavailable.
       MOTET_VIDEO_TRANSCRIPTION_BACKEND: '${MOTET_VIDEO_TRANSCRIPTION_BACKEND:-openai_api}'
-      # ADR-0119: hosted model id. gpt-4o-transcribe-diarize adds free speaker
-      # labels (same ~$0.006/min) — best for field intake/provenance clips.
-      # whisper-1 / gpt-4o-transcribe drop diarization. Local (whisper_cli) uses
-      # model names like base/small/medium.
+      # ADR-0119: hosted model id. gpt-4o-transcribe-diarize adds speaker labels
+      # (OpenAI shuts it down on 2027-02-26; gpt-transcribe has none). Local
+      # (whisper_cli) uses model names like base/small/medium.
       MOTET_VIDEO_TRANSCRIPTION_MODEL: '${MOTET_VIDEO_TRANSCRIPTION_MODEL:-gpt-4o-transcribe-diarize}'
       # ADR-0107 sibling embedding server.
       MOTET_EMBEDDING_TOPOLOGY: 'sibling'
@@ -1034,13 +964,15 @@ services:
       # Prefer PDFium (more permissive license) with fallback to Poppler.
       MOTET_PDF_PAGE_IMAGE_RENDERER: 'pdfium'
       MOTET_OPENAI_API_KEY: '${MOTET_OPENAI_API_KEY:-}'
+      MOTET_MODEL_ENDPOINTS_FILE: '${MOTET_MODEL_ENDPOINTS_FILE:-}'
+      MOTET_MODEL_ENDPOINT_PRIVATE_RANGES: '${MOTET_MODEL_ENDPOINT_PRIVATE_RANGES:-}'
       MOTET_ANTHROPIC_API_KEY: '${MOTET_ANTHROPIC_API_KEY:-}'
       MOTET_GEMINI_API_KEY: '${MOTET_GEMINI_API_KEY:-}'
       MOTET_XAI_API_KEY: '${MOTET_XAI_API_KEY:-}'
       MOTET_META_API_KEY: '${MOTET_META_API_KEY:-}'
       MOTET_MOONSHOT_API_KEY: '${MOTET_MOONSHOT_API_KEY:-}'
       MOTET_DEEPSEEK_API_KEY: '${MOTET_DEEPSEEK_API_KEY:-}'
-      MOTET_OPENAI_MODEL_NAME: 'gpt-4o-mini'
+      MOTET_OPENAI_MODEL_NAME: 'gpt-6-luna'
       # ADR-0113: default image-generation model (text default cannot generate images)
       MOTET_IMAGE_MODEL_PROVIDER: 'openai'
       MOTET_IMAGE_MODEL_NAME: 'gpt-image-2.6-sunburst'
@@ -1056,13 +988,9 @@ services:
       # A seat gets its own MOTET_WORKER_ID and tenant (MOTET_WORKER_ASSIGNED_TENANT_ID).
       MOTET_WORKER_ID: 'core_template'
       MOTET_WORKER_POOL: 'asyncio'
-      # The local inference client: requests go to the local-inference
-      # service over Redis Streams keyed by this id.
-      MOTET_LOCAL_INFERENCE_ENABLED: 'true'
-      MOTET_LOCAL_INFERENCE_MANAGER_ID: 'local-inference-default'
       MOTET_WORKER_CONCURRENCY: '1000'
       MOTET_IMAGE_STACK_PYTHON_OFFICE: '${MOTET_IMAGE_STACK_PYTHON_OFFICE:-}'
-      MOTET_IMAGE_STACK_CODE: '${MOTET_IMAGE_STACK_CODE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.5.0}}'
+      MOTET_IMAGE_STACK_CODE: '${MOTET_IMAGE_STACK_CODE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.6.0}}'
       # Debug Mode Configuration for Task Flow Visualization
       MOTET_STACK_KIND: developer
       MOTET_DEBUG_MODE: 'true'
@@ -1070,9 +998,7 @@ services:
       MOTET_HTTP_TOOL_ALLOW_PRIVATE: '${MOTET_HTTP_TOOL_ALLOW_PRIVATE:-false}'
       # Vault Configuration
       MOTET_VAULT_ENABLED: 'true'
-      MOTET_VAULT_MASTER_KEY: 'docker-dev-master-key-change-in-production'
-      # Holds the master key but no database URL: the vault's record through the API.
-      MOTET_VAULT_RECORD_URL: 'http://motet-api:8010/api/v1/vault/record'
+      # No vault master key here: a seat minted from this template reads the vault with its own lease.
       # The operator's MCP server catalog: the source the platform worker publishes the operator's servers from
       MOTET_OPERATOR_MCP_SERVERS: '/app/config/operator_mcp_servers.yaml'
       # Legacy Hugging Face cache paths (mostly unused on workers after ADR-0107 M3).
@@ -1089,7 +1015,6 @@ services:
       # Text embedding model weights live in embedding-server; workers are slim after ADR-0107 M3.
       # Separate Playwright browser caches per service to avoid concurrent install races on a shared volume.
       - playwright_browsers_worker1:/tmp/playwright-browsers
-      - ./models:/app/models:ro  # Models for local inference (read-only)
       - ./tls:/tls:ro
       - ${MOTET_PLUGIN_HOST_ROOT:-./.motet/imf_bundles}/worker-1:/tmp/imf_bundles
       # Bundles under hot deploy: `motet bundle hot-deploy` mirrors them here on the host.
@@ -1109,7 +1034,7 @@ services:
   media-1:
     profiles: ["seat-templates"]
     logging: *default-logging
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/media:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/media:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -1129,7 +1054,6 @@ services:
       MOTET_REDIS_URL: 'redis://media_template:claim@valkey-gateway:6390/1'
       MOTET_PURE_DISTRIBUTED_INVOKER_REDIS_URL: 'redis://media_template:claim@valkey-gateway:6390/1'
       MOTET_WORKER_ID: 'media_template'
-      MOTET_LOCAL_INFERENCE_ENABLED: 'false'
       MOTET_WORKER_KIND: 'media'
       MOTET_WORKER_CONCURRENCY: '2'
     volumes:
@@ -1149,7 +1073,7 @@ services:
   platform: &platform-service
     logging: *default-logging
     ulimits: *fleet-ulimits
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/platform-worker:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/platform-worker:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .
@@ -1199,7 +1123,7 @@ services:
       - MOTET_META_API_KEY=${MOTET_META_API_KEY:-}
       - MOTET_MOONSHOT_API_KEY=${MOTET_MOONSHOT_API_KEY:-}
       - MOTET_DEEPSEEK_API_KEY=${MOTET_DEEPSEEK_API_KEY:-}
-      - MOTET_OPENAI_MODEL_NAME=gpt-4o-mini
+      - MOTET_OPENAI_MODEL_NAME=gpt-6-luna
       # ADR-0113: default image-generation model (text default cannot generate images)
       - MOTET_IMAGE_MODEL_PROVIDER=openai
       - MOTET_IMAGE_MODEL_NAME=gpt-image-2.6-sunburst
@@ -1226,6 +1150,8 @@ services:
       # digest-pinned images and push them to the local dev registry.
       - MOTET_DEPLOYER_BUILD_ENABLED=${MOTET_DEPLOYER_BUILD_ENABLED:-true}
       - MOTET_DEPLOYER_BUILD_REGISTRY=${MOTET_DEPLOYER_BUILD_REGISTRY:-localhost:5050}
+      # Where the registry above answers this container; empty leaves its unused images alone.
+      - MOTET_DEPLOYER_BUILD_REGISTRY_API=${MOTET_DEPLOYER_BUILD_REGISTRY_API-http://registry:5000}
       # Hosted bundles (config/exec.yaml worker_requirements_path) build their
       # image on its runtime's base and run on Docker bundle seats. On by default
       # locally: only the platform's bundles load in-process, so a tenant's
@@ -1233,9 +1159,9 @@ services:
       - MOTET_BUNDLE_HOSTING_ENABLED=${MOTET_BUNDLE_HOSTING_ENABLED:-true}
       # User grants (off | log | enforce), as on motet-api.
       - MOTET_USER_GRANT_MODE=${MOTET_USER_GRANT_MODE:-enforce}
-      - MOTET_BUNDLE_BASE_IMAGE=${MOTET_BUNDLE_BASE_IMAGE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/bundle-base:${MOTET_IMAGE_TAG:-v0.5.0}}
+      - MOTET_BUNDLE_BASE_IMAGE=${MOTET_BUNDLE_BASE_IMAGE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/bundle-base:${MOTET_IMAGE_TAG:-v0.6.0}}
       # A Docker workspace seat on the code stack runs the code-stack service's image.
-      - MOTET_IMAGE_STACK_CODE=${MOTET_IMAGE_STACK_CODE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.5.0}}
+      - MOTET_IMAGE_STACK_CODE=${MOTET_IMAGE_STACK_CODE:-${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/code-stack:${MOTET_IMAGE_TAG:-v0.6.0}}
       # Dev-only hot deploy guard for local bundle iteration
       - MOTET_ENABLE_HOT_DEPLOY=true
       - MOTET_STACK_KIND=developer
@@ -1246,6 +1172,9 @@ services:
       - MOTET_VAULT_DATABASE_URL=postgresql://motet_vault_service:motet_vault_dev@postgres:5432/motet_distributed
       - MOTET_CATALOG_DATABASE_URL=postgresql://motet_catalog_service:motet_catalog_dev@postgres:5432/motet_distributed
       - MOTET_ENABLE_MODEL_PROFILES=false
+      # The operator's model endpoints, read here as motet-api reads them.
+      - MOTET_MODEL_ENDPOINTS_FILE=${MOTET_MODEL_ENDPOINTS_FILE:-}
+      - MOTET_MODEL_ENDPOINT_PRIVATE_RANGES=${MOTET_MODEL_ENDPOINT_PRIVATE_RANGES:-}
       # Optional HF cache paths (lifecycle image no longer preloads ST weights after ADR-0107 M3).
       - HF_HOME=/opt/imf_hf_cache
       - TRANSFORMERS_CACHE=/opt/imf_hf_cache/transformers
@@ -1339,7 +1268,7 @@ services:
   scheduler:
     logging: *default-logging
     ulimits: *fleet-ulimits
-    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/scheduler:${MOTET_IMAGE_TAG:-v0.5.0}
+    image: ${MOTET_IMAGE_REGISTRY:-ghcr.io/motet-ai}/scheduler:${MOTET_IMAGE_TAG:-v0.6.0}
     pull_policy: missing
     build:
       context: .

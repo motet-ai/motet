@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-22
 
 Description:
     One builder for every stream a client reads: the chat route's SSE and
@@ -96,6 +96,9 @@ _ORCHESTRATOR_FLAT_EVENTS = frozenset(
         "mcp_not_installed",
         "seat_budget_full",
         "keep_awake_offer",
+        "conversation_offer",
+        "steered",
+        "steer_taken",
         "agent_turn_start",
         "agent_turn_complete",
     }

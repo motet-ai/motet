@@ -5,11 +5,13 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     One conversation for a chat component: its messages, the reply as it
- *     streams, whether a turn is running, and send, retry and stop. It is
+ *     streams, whether a turn is running, the person's queued messages, and
+ *     send, enqueue, retry, stop and reading the stored conversation again.
+ *     It is
  *     the client's ``ChatSession`` read through ``useSyncExternalStore``, so
  *     the component re-renders when what it shows changes and at no other
  *     time.
@@ -26,7 +28,7 @@
  *       resume: true,                       // show the stored conversation when the component opens
  *     });
  *     messages.map((m) => <Bubble role={m.role} text={m.content} error={turnErrorOf(m)} />)
- *     <button onClick={() => send(draft)} disabled={busy}>Send</button>
+ *     <button onClick={() => send(draft)}>{busy ? "Send to the running turn" : "Send"}</button>
  *
  * Notes:
  *     - ``agentId``, ``surfaceId``, ``overrides`` and ``context`` are read
@@ -64,8 +66,16 @@ export type UseChatOptions = {
 
 export type UseChatResult = ChatSessionState & {
   send: ChatSession["send"];
+  enqueue: ChatSession["enqueue"];
+  editQueued: ChatSession["editQueued"];
+  removeQueued: ChatSession["removeQueued"];
+  sendQueued: ChatSession["sendQueued"];
   retry: ChatSession["retry"];
   stop: ChatSession["stop"];
+  /** Read the stored conversation again. */
+  load: ChatSession["load"];
+  /** Show the turn an approval resumed (``useApprovals``' ``follow``). */
+  followResumed: ChatSession["followResumed"];
   /** Why the stored conversation could not be read (``resume``); null otherwise. */
   loadError: unknown;
 };
@@ -108,7 +118,11 @@ export function useChat(options: UseChatOptions): UseChatResult {
     };
   }, [session, options.resume]);
   return useMemo(
-    () => ({ ...state, send: session.send, retry: session.retry, stop: session.stop, loadError }),
+    () => ({
+      ...state, send: session.send, enqueue: session.enqueue, editQueued: session.editQueued,
+      removeQueued: session.removeQueued, sendQueued: session.sendQueued, retry: session.retry, stop: session.stop,
+      load: session.load, followResumed: session.followResumed, loadError,
+    }),
     [state, session, loadError],
   );
 }

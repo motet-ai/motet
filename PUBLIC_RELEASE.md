@@ -1,13 +1,13 @@
-# Motet Evaluation Release v0.5.0
+# Motet Evaluation Release v0.6.0
 
-Release version: 0.5.0
-Release tag: v0.5.0
-Release date: 2026-12-15
+Release version: 0.6.0
+Release tag: v0.6.0
+Release date: 2026-12-24
 Repository: motet-ai/motet-eval
 Runtime license: FSL-1.1-ALv2 or commercial license
 SDK and client packages license: Apache License 2.0
-FSL conversion date for this runtime release: 2028-12-15
-Source commit: b311ffa6ed27790ea75e4cc3c926025ad85e56b5
+FSL conversion date for this runtime release: 2028-12-24
+Source commit: 23f1d11c8fe22785d7b4b804f5fac9f0c7f22e2c
 Source tree state: clean
 Source: Clean snapshot generated from the private canonical repository
 

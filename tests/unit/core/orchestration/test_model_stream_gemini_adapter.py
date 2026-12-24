@@ -73,7 +73,7 @@ def test_model_stream_uses_gemini_adapter_without_network_calls() -> None:
         stream_key=fake_motet.stream_key,
         model_settings={
             "provider": "gemini",
-            "model_name": "gemini-2.5-flash",
+            "model_name": "gemini-3.5-flash-lite",
             "temperature": 0.2,
             "max_tokens": 50,
         },
@@ -81,7 +81,7 @@ def test_model_stream_uses_gemini_adapter_without_network_calls() -> None:
 
     selection = AdapterSelection(
         provider="gemini",
-        model_name="gemini-2.5-flash",
+        model_name="gemini-3.5-flash-lite",
         adapter_name="generate_content",
         source="request_override",
     )
@@ -107,7 +107,7 @@ def test_model_stream_uses_gemini_adapter_without_network_calls() -> None:
 
     assert out["inference_backend"] == "adapter"
     assert out["provider"] == "gemini"
-    assert out["model_name"] == "gemini-2.5-flash"
+    assert out["model_name"] == "gemini-3.5-flash-lite"
     assert out["adapter"] == "gemini:generate_content"
     assert out["adapter_selection_source"] == "request_override"
     assert out["finish_reason"] == "stop"

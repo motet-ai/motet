@@ -5,14 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-12
+Last Modified: 2026-12-20
 
 Description:
     Validate, register, export, unregister and share run the workflow builder
-    in a worker thread, never on the API's event loop. Register and
-    unregister wait on every live core seat (``core.sync_user_workflow``),
-    and a seat answering may first ask the API for the tenant's key; on the
-    loop, the API answered nothing until each seat timed out.
+    in a worker thread, never on the API's event loop: the builder reads and
+    writes the tenant's workflow catalog with the blocking Valkey client.
 
 Dependencies:
     - fastapi TestClient over the workflows router, the builder replaced by a recorder

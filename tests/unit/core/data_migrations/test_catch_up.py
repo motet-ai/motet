@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-18
 
 Description:
     Unit tests for ``motet.core.data_migrations.catch_up`` over an
@@ -69,6 +69,16 @@ class _Valkey:
     def zrem(self, key: str, *members: str) -> None:
         for member in members:
             self.zsets.get(key, {}).pop(member, None)
+
+    def hset(self, key: str, field: str, value: str) -> None:
+        self.data.setdefault(key, {})[field] = value
+
+    def hgetall(self, key: str) -> Dict[str, str]:
+        return dict(self.data.get(key) or {})
+
+    def hdel(self, key: str, *fields: str) -> None:
+        for name in fields:
+            self.data.get(key, {}).pop(name, None)
 
 
 class _World:
@@ -188,6 +198,20 @@ def test_an_awake_tenant_with_pending_rows_is_caught_up_and_left_awake(monkeypat
                                       check_indexes=_indexes([]))
     assert result.caught_up and not result.was_asleep and result.reslept is None
     assert world.woken == [] and world.parked == [] and record.pending() == {}
+
+
+def test_only_runs_the_named_pending_rows_and_leaves_the_rest_unstamped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An emergency key rotation runs its own step and leaves the tenant's other rows to its wake."""
+    world = _World(monkeypatch, asleep=set())
+    record = MemoryDataMigrationRecord()
+    record.add_pending("0001_a", ["acme"])
+    record.add_pending("0002_b", ["acme"])
+    first, second = _Migration("0001_a"), _Migration("0002_b")
+
+    result = catch_up.catch_up_tenant(_ctx(), record, "acme", check_indexes=_indexes([]), only=["0002_b"],
+                                      registry=[first.as_migration(), second.as_migration()])
+    assert first.tenants == [] and second.tenants == [["acme"]]
+    assert record.pending() == {"acme": ["0001_a"]} and not result.caught_up and world.stamped == []
 
 
 def test_a_failure_keeps_the_rows_not_run_stamps_nothing_and_raises_the_alarm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,34 +350,71 @@ def test_the_behind_report_lists_pending_tenants_and_whether_the_pass_will_reach
 
     from motet.core.data_migrations import __main__ as cli
 
-    record = MemoryDataMigrationRecord()
+    record, redis = MemoryDataMigrationRecord(), _Valkey()
     noon = datetime(2026, 11, 6, 12, tzinfo=timezone.utc)
     monkeypatch.setenv("MOTET_TENANT_VALKEY_SLEEP", "1")
     monkeypatch.delenv(catch_up.ENV_ON, raising=False)
     monkeypatch.delenv(catch_up.ENV_HOURS, raising=False)
-    assert catch_up.behind_report(record, now=noon) == {
-        "tenants": {}, "pass_runs": True, "pass_will_run": True, "pass_reason": ""}
+    assert catch_up.behind_report(record, redis, now=noon) == {
+        "tenants": {}, "pass_runs": True, "pass_will_run": True, "pass_reason": "", "failed": {}}
     record.add_pending("0001_a", ["globex", "acme"])
     record.add_pending(catch_up.INDEX_CHECK_ID, ["acme"])
-    report = catch_up.behind_report(record, now=noon)
+    report = catch_up.behind_report(record, redis, now=noon)
     assert report["tenants"] == {"acme": ["0001_a", "search_index_schema"], "globex": ["0001_a"]}
 
     monkeypatch.setenv(catch_up.ENV_HOURS, "1-6")  # it runs later today
-    later = catch_up.behind_report(record, now=noon)
+    later = catch_up.behind_report(record, redis, now=noon)
     assert (later["pass_runs"], later["pass_will_run"]) == (False, True)
     assert later["pass_reason"] == "outside its hours (1-6 UTC)"
     monkeypatch.setenv(catch_up.ENV_HOURS, "noon")  # malformed: never
-    assert catch_up.behind_report(record, now=noon)["pass_will_run"] is False
+    assert catch_up.behind_report(record, redis, now=noon)["pass_will_run"] is False
     monkeypatch.delenv(catch_up.ENV_HOURS)
     monkeypatch.setenv(catch_up.ENV_ON, "0")
-    assert catch_up.behind_report(record, now=noon)["pass_will_run"] is False
+    assert catch_up.behind_report(record, redis, now=noon)["pass_will_run"] is False
     monkeypatch.delenv(catch_up.ENV_ON)
     monkeypatch.setenv("MOTET_TENANT_VALKEY_SLEEP", "0")  # only the catch-up command clears the rows
-    off = catch_up.behind_report(record, now=noon)
+    off = catch_up.behind_report(record, redis, now=noon)
     assert off["pass_will_run"] is False and "do not sleep" in off["pass_reason"]
 
     monkeypatch.setattr("motet.core.data_migrations.record.PostgresDataMigrationRecord", lambda: record)
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_sync_redis_client", lambda _name: redis)
     assert cli.main(["behind"]) == 0
     line = capsys.readouterr().out.strip().splitlines()[-1]
     assert line.startswith(catch_up.BEHIND_MARKER + " ")
     assert json.loads(line[len(catch_up.BEHIND_MARKER) + 1:])["tenants"]["globex"] == ["0001_a"]
+
+
+def test_why_a_tenants_catch_up_failed_is_reported_until_it_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    _World(monkeypatch)
+    redis, record = _Valkey(), MemoryDataMigrationRecord()
+    record.add_pending("0001_a", ["acme", "globex"])
+    ctx = MigrationContext(redis=redis, encryption_service=object())
+
+    def _run(one: MigrationContext, apply: bool) -> List[Dict[str, Any]]:
+        if one.tenants == ["acme"]:
+            raise RuntimeError("no room " + "x" * 400)
+        return [dict(CURRENT)]
+
+    failing = DataMigration(id="0001_a", description="a", run=_run)
+    for tenant in ("acme", "globex"):
+        catch_up.catch_up_tenant(ctx, record, tenant, registry=[failing])
+    report = catch_up.behind_report(record, redis)
+    assert list(report["failed"]) == ["acme"] and len(report["failed"]["acme"]) == catch_up.FAILURE_CHARS
+    assert report["failed"]["acme"].startswith("0001_a: RuntimeError: no room")
+
+    working = DataMigration(id="0001_a", description="a", run=lambda _ctx, _apply: [dict(CURRENT)])
+    assert catch_up.catch_up_tenant(ctx, record, "acme", registry=[working]).caught_up
+    assert redis.hgetall(catch_up.FAILED_KEY) == {} and catch_up.behind_report(record, redis)["failed"] == {}
+
+
+def test_a_platform_members_migration_lease_names_the_member(monkeypatch: pytest.MonkeyPatch) -> None:
+    """So the other members drop it within seconds of its loss (``test_platform_member``), at a pass and at a wake."""
+    from motet.core.data_migrations import at_wake
+
+    holders: List[Any] = []
+    monkeypatch.setattr("motet.core.workers.platform_member.member_lock_holder", lambda: "platform/member/a")
+    monkeypatch.setattr("motet.core.distributed.redis_manager.acquire_distributed_lock_sync",
+                        lambda **kw: holders.append((kw["lock_key"], kw["lock_value"])) or object())
+    catch_up.take_lease("acme")
+    at_wake._take_lease("acme", 1.0)
+    assert holders == [("lock:platform:tenant_migrate:acme", "platform/member/a")] * 2

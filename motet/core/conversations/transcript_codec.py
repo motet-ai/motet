@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-26
+Last Modified: 2026-12-21
 
 Description:
     Utilities for serializing and deserializing canonical conversation transcripts for
@@ -43,12 +43,12 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import structlog
 from pydantic import ValidationError
 
-from ..types import Message, ToolCallRequest, ToolCallResult, TranscriptItem
+from ..types import INBOX_METADATA_KEY, Message, ToolCallRequest, ToolCallResult, TranscriptItem
 from ..tools.tool_transcripts import ToolInvocation, ToolInvocationStatus
 
 logger = structlog.get_logger(__name__)
@@ -124,6 +124,7 @@ def build_transcript_items_for_turn(
     agent_id: Optional[str] = None,
     pending_action: Optional[Dict[str, Any]] = None,
     assistant_metadata: Optional[Mapping[str, Any]] = None,
+    joined: Sequence[Message] = (),
 ) -> List[TranscriptItem]:
     """
     Build the ordered list of TranscriptItems for one turn (messages + tool calls + assistant reply).
@@ -142,8 +143,15 @@ def build_transcript_items_for_turn(
     ``assistant_metadata`` is copied onto the same message's metadata first,
     for state the next turn reads from the latest root turn (the active
     skill ids).
+
+    ``joined`` are the messages people sent while the turn ran and the replies
+    before the last one, in the order the loop had them. Each goes between the
+    tool calls by the time the loop read it; one the turn never answered goes
+    after the reply.
     """
     items: List[TranscriptItem] = []
+    placed = [msg for msg in joined if msg.metadata[INBOX_METADATA_KEY].get("answered") is not False]
+    unanswered = [msg for msg in joined if msg.metadata[INBOX_METADATA_KEY].get("answered") is False]
     for msg in (messages or []):
         if isinstance(msg, Message):
             items.append(msg)
@@ -159,6 +167,9 @@ def build_transcript_items_for_turn(
             key=lambda i: (i.started_at.timestamp() if i.started_at else 0.0, i.tool_call_index or 0),
         )
         for inv in invocations:
+            started = inv.started_at.timestamp() if inv.started_at else 0.0
+            while placed and float(placed[0].metadata[INBOX_METADATA_KEY].get("at") or 0.0) <= started:
+                items.append(placed.pop(0))
             items.append(
                 ToolCallRequest(
                     call_id=inv.tool_call_id,
@@ -207,6 +218,7 @@ def build_transcript_items_for_turn(
                     )
                 )
 
+    items.extend(placed)
     if assistant_response:
         stored_metadata: Dict[str, Any] = dict(assistant_metadata or {})
         if pending_action:
@@ -219,6 +231,7 @@ def build_transcript_items_for_turn(
                 metadata=stored_metadata,
             )
         )
+    items.extend(unanswered)
     return items
 
 

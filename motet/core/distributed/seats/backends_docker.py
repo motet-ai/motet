@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-20
 
 Description:
     The seat lifecycle backend for a host whose platform container shares a
@@ -119,11 +119,12 @@ Notes:
       secret a Firecracker seat's wake never carries: model provider keys
       (both spellings), database and Keycloak credentials, the host agent
       token, ``HF_TOKEN``, the Google OAuth client secret, and for a bundle
-      seat the GitHub tokens too (``_seat_secret_drop``); in lease mode
-      also the vault master key.
+      seat the GitHub tokens too (``_seat_secret_drop``), and the vault
+      master key. A seat that reads the vault does it with its own lease.
     - A seat's env carries its tenant's user grant mode and, with grants
       on, the grant public keys (``_grant_env``), never the template's. A
-      stopped seat whose mode or keys differ from today's is minted again.
+      stopped worker, media, bundle or device broker seat is minted again at
+      its next start, with a new lease and today's image, mode and keys.
     - Seat ids, and so seat container and volume names, are the same in
       every stack on one Docker daemon. Every seat container and volume
       carries ``motet.seat.stack`` (the Compose project); a backend lists,
@@ -161,10 +162,10 @@ from motet.core.distributed.seats.backends import (
     OUTCOME_BUSY,
     OUTCOME_DISCARDED,
     OUTCOME_STOPPED,
-    VAULT_MODES,
     Capability,
     unsupported,
 )
+from motet.core.distributed.seats.registry import DOCKER_HOST_URL
 from motet.core.distributed.seats.registry_hooks import SeatRegistryHooks
 from motet.core.distributed.seats.roles import (
     BUNDLE_SEAT_ROLE,
@@ -286,16 +287,14 @@ _SEAT_ENV_DROP = frozenset({
     # A seat's user grant mode is its tenant's and its keys are today's, set at its start.
     GRANT_MODE_ENV,
     GRANT_JWKS_ENV,
-})
-# Also left out of a seat that holds a vault lease: the platform's vault key.
-_LEASE_MODE_DROP = frozenset({
+    # A seat reads the vault with its own lease; the platform's key and another seat's lease are never its.
     "MOTET_VAULT_MASTER_KEY",
     "MOTET_ALLOW_EPHEMERAL_MASTER_KEY",
     "MOTET_VAULT_AUTH_TOKEN",
     "MOTET_VAULT_RESOLVE_URL",
 })
 DEFAULT_VAULT_RESOLVE_URL = "http://motet-api:8000/api/v1/vault/resolve"
-# Never in any Docker seat, in either vault mode: what a Firecracker seat's
+# Never in any Docker seat: what a Firecracker seat's
 # wake never carries. Database and Keycloak credentials, the host agent
 # token, Hugging Face and Google OAuth client secrets. Model provider keys
 # are added from the provider list (``_seat_secret_drop``).
@@ -339,12 +338,6 @@ def _seat_secret_drop(role: str) -> frozenset:
     provider |= {"GOOGLE_API_KEY", "MODEL_API_KEY"}
     extra = _BUNDLE_SEAT_SECRET_DROP if role == BUNDLE_SEAT_ROLE else frozenset()
     return _SEAT_SECRET_DROP | frozenset(provider) | extra
-
-
-def docker_seat_vault_mode() -> str:
-    """``lease`` (default: a seat gets a tenant-scoped lease, never the master key) or ``master_key``."""
-    mode = (os.getenv("MOTET_DOCKER_SEAT_VAULT_MODE") or "lease").strip().lower()
-    return mode if mode in VAULT_MODES else "lease"
 
 
 def docker_seat_device_relays() -> str:
@@ -878,13 +871,13 @@ def _seat_env(
     tenant-snapshot restore: it advertises its tenant on first registration
     and needs no second claim or bundle reload.
 
-    With a vault ``lease`` (lease mode) the template's vault master key is
-    left out: the seat reads the vault through ``vault_resolve_url`` with
-    its lease, and reaches Valkey through the gateway as itself. In either
-    mode the template's model provider keys, database credentials and the
-    other secrets of ``_seat_secret_drop`` are left out.
+    With a vault ``lease`` the seat reads the vault through
+    ``vault_resolve_url`` and reaches Valkey through the gateway as itself.
+    The template's vault master key, model provider keys, database
+    credentials and the other secrets of ``_seat_secret_drop`` are always
+    left out.
     """
-    drop = _SEAT_ENV_DROP | _seat_secret_drop(role) | (_LEASE_MODE_DROP if lease else frozenset())
+    drop = _SEAT_ENV_DROP | _seat_secret_drop(role)
     if lease:
         # Every leased seat reaches Valkey through the gateway as itself,
         # whatever its template used.
@@ -1042,7 +1035,8 @@ class DockerSeatBackend(SeatRegistryHooks):
     """
 
     registry_host_id = "docker-local"
-    registry_agent_url = "docker://local"
+    registry_agent_url = DOCKER_HOST_URL
+
     @property
     def capabilities(self) -> frozenset:  # type: ignore[override]
         """Host observation, and Valkey sleep when the gateway can hold a stopped tenant Valkey's clients."""
@@ -1386,7 +1380,6 @@ class DockerSeatBackend(SeatRegistryHooks):
             # A replacement runs the image Compose has now: nothing to recut.
             "stale_goldens": [],
             "seats": seats,
-            "vault_mode": "compose",  # a Docker seat inherits the Compose worker's vault access
         }
 
     def _start_container(self, worker_id: str) -> Dict[str, Any]:
@@ -1493,34 +1486,6 @@ class DockerSeatBackend(SeatRegistryHooks):
         spec = _docker_inspect(template) if template else None
         return str((spec or {}).get("Image") or "")
 
-    def _stopped_seat_is_stale(self, container: str, role: str) -> bool:
-        """Was this seat minted from an image the role's template no longer runs?
-
-        Compared by image id, not tag: EC2 tags every deploy with the commit
-        and the local stack keeps ``:local``. Unknown on either side is not
-        stale, so a template that cannot be inspected still wakes the seat.
-        """
-        wanted = self._template_image(role)
-        have = str((_docker_inspect(container) or {}).get("Image") or "")
-        return bool(wanted and have and wanted != have)
-
-    @staticmethod
-    def _stopped_seat_grant_settings_changed(container: str, tenant: str) -> bool:
-        """Does this stopped seat hold another user grant mode or other keys than its tenant's now?
-
-        A seat without a mode in its environment runs with grants off. A
-        container that cannot be inspected is not counted as changed, so it
-        still wakes.
-        """
-        spec = _docker_inspect(container)
-        if spec is None:
-            return False
-        have = _container_env(spec)
-        wanted = dict(entry.split("=", 1) for entry in _grant_env(tenant))
-        if (have.get(GRANT_MODE_ENV) or "off") != wanted[GRANT_MODE_ENV]:
-            return True
-        return have.get(GRANT_JWKS_ENV, "") != wanted.get(GRANT_JWKS_ENV, "")
-
     def _stale_running_seats(self, seats: List[Dict[str, Any]]) -> List[str]:
         """Running seats whose image is not their role's template image now.
 
@@ -1572,12 +1537,6 @@ class DockerSeatBackend(SeatRegistryHooks):
         names = [r[0].strip() for r in rows
                  if not r[0].strip().endswith(BUNDLE_CONTAINER_SUFFIX) and _stack_is_ours(r[1] if len(r) > 1 else "", project)]
         return names[0] if names else None
-
-    @staticmethod
-    def _bundle_container(container: str) -> Optional[str]:
-        """The bundle container paired with a bundle seat's runtime container, when it exists."""
-        name = f"{container}{BUNDLE_CONTAINER_SUFFIX}"
-        return name if _docker_inspect(name) is not None else None
 
     @staticmethod
     def _paired_container(container: str) -> Optional[str]:
@@ -1676,11 +1635,12 @@ class DockerSeatBackend(SeatRegistryHooks):
         self._release(seat_id, outcome, OUTCOME_STOPPED, fields={"container": container})
         return outcome
 
-    def discard_seat(self, seat_id: str, volume_id: str = "") -> Dict[str, Any]:
+    def discard_seat(self, seat_id: str, volume_id: str = "", *, keep_volume_history: bool = False) -> Dict[str, Any]:
         """Remove a seat for good: its container (running or stopped), its pair and run volume, and its named volume; the record goes.
 
         The volume is the record's (``volume_for``) unless ``volume_id`` names
-        it. When the volume cannot be removed the record stays, stopped on
+        it. A Docker volume has no bucket copy or generation, so
+        ``keep_volume_history`` changes nothing: it goes. When the volume cannot be removed the record stays, stopped on
         its container, so a later discard can finish. A seat with no
         container is already gone (``discarded``).
         """
@@ -1742,15 +1702,6 @@ class DockerSeatBackend(SeatRegistryHooks):
     # hibernate here: a container is running or it is not, so a released
     # Docker seat is discarded, or stopped and woken as itself when it keeps
     # a named volume (``stop_seat``); never snapshotted.
-
-    def vault_mode(self) -> str:
-        """How this backend's seats reach the vault: ``lease`` or ``master_key``."""
-        return docker_seat_vault_mode()
-
-    def _lease_mode_for(self, role: str) -> bool:
-        from motet.core.distributed.seats.registry import role_has_vault_access
-
-        return self.vault_mode() == "lease" and role_has_vault_access(role)
 
     def _mint(
         self,
@@ -1827,15 +1778,12 @@ class DockerSeatBackend(SeatRegistryHooks):
         host_config = spec.get("HostConfig") or {}
         container_name = f"motet-seat-{seat_id}"
 
-        lease = ""
-        if self._lease_mode_for(role):
-            # Lease mode: the seat gets a tenant-scoped lease (never the
-            # master key); the start fails closed without one.
-            registry = self._registry()
-            lease = registry.reserve(seat_id, role=role, tenant_id=tenant,
-                                     host_id=self._registry_host(registry).host_id, fields=bundle_fields) or ""
-            if not lease:
-                return {"success": False, "error": f"no vault lease for seat {seat_id!r} (role {role!r})"}
+        # The seat gets a tenant-scoped lease; the start fails closed without one.
+        registry = self._registry()
+        lease = registry.reserve(seat_id, role=role, tenant_id=tenant,
+                                 host_id=self._registry_host(registry).host_id, fields=bundle_fields) or ""
+        if not lease:
+            return {"success": False, "error": f"no vault lease for seat {seat_id!r} (role {role!r})"}
 
         network = str(host_config.get("NetworkMode") or "").strip()
         drop_binds = _BUNDLE_SEAT_BIND_DROP if role == BUNDLE_SEAT_ROLE else frozenset()
@@ -1889,16 +1837,11 @@ class DockerSeatBackend(SeatRegistryHooks):
 
     def _wake_minted(self, seat_id: str, tenant: str, *, role: str, image_ref: str,
                      size_class: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
-        """Use the seat's existing container if it can serve; (its answer, "") or (None, why a mint must replace it).
+        """Use the seat's running container if it can serve; (its answer, "") or (None, why a mint must replace it).
 
-        A stopped container still carries its tenant in its environment, so
-        waking one is a restart, not a re-claim; its pair starts with it. It
-        is re-minted instead when a publish pinned another image, when a
-        bundle seat's start names another size class than it was minted at
-        (running or not, as a Firecracker bundle seat is), when it
-        would wake with a lease the stop revoked (lease mode), when a deploy
-        replaced its template's image, when its tenant's user grant mode or
-        the grant keys changed since it was minted, or when it will not start. No
+        A running seat is minted again when a publish pinned another image
+        or a bundle seat's start names another size class. A stopped one
+        always is: its environment holds a lease its stop revoked. No
         container answers (None, "").
         """
         existing = self._get_seat_container(seat_id)
@@ -1919,43 +1862,13 @@ class DockerSeatBackend(SeatRegistryHooks):
             return None, "class_changed"
         if self._is_container_running(existing):
             return {"success": True, "method": "docker_running", "container": existing, "note": "already_running"}, ""
-        if self._lease_mode_for(role):
-            # The stopped container's environment holds the lease it was
-            # minted with, revoked when it stopped: mint it again with a
-            # fresh one rather than wake it with a dead credential.
-            logger.info("docker_seat_reminting_for_lease", seat_id=seat_id, tenant_id=tenant, role=role)
-            self._remove_containers(existing, seat_id=seat_id, run_volume=run_volume)
-            return None, "lease"
-        if not image_ref and self._stopped_seat_is_stale(existing, role):
-            # A deploy replaced the image the seat was minted from. A stopped
-            # seat woken as itself would serve the old code for as long as it
-            # lived (a Firecracker seat has the guest code stamp for this: a
-            # stale tenant snapshot falls back to the golden). Re-mint it
-            # from today's template instead.
-            logger.info("docker_seat_stale_reminting", seat_id=seat_id, tenant_id=tenant, container=existing, role=role)
-            self._remove_containers(existing, seat_id=seat_id, run_volume=run_volume)
-            return None, "stale_image"
-        if self._stopped_seat_grant_settings_changed(existing, tenant):
-            # The container's environment holds the grant mode and keys it was
-            # minted with. A Firecracker seat gets today's on every wake; a
-            # stopped container cannot, so it is minted again with them.
-            logger.info("docker_seat_grant_settings_changed_reminting", seat_id=seat_id, tenant_id=tenant, role=role)
-            self._remove_containers(existing, seat_id=seat_id, run_volume=run_volume)
-            return None, "grant_settings"
-        result = _run_docker_cli(["docker", "start", existing], timeout=60)
-        if result.returncode == 0:
-            paired = self._bundle_container(existing)
-            if paired:
-                started = _run_docker_cli(["docker", "start", paired], timeout=60)
-                if started.returncode != 0:
-                    logger.warning("docker_bundle_container_start_failed", seat_id=seat_id, container=paired,
-                                   error=_cli_error(started, "docker start"))
-            logger.info("docker_seat_resumed", seat_id=seat_id, tenant_id=tenant, container=existing)
-            return {"success": True, "method": "docker_start", "container": existing, "resumed": True}, ""
-        logger.warning("docker_seat_resume_failed_reminting", seat_id=seat_id, container=existing,
-                       error=_cli_error(result, "docker start"))
+        # The stopped container's environment holds the lease it was minted
+        # with, revoked when it stopped: mint it again with a fresh one (and
+        # today's image, grant mode and keys) rather than wake it with a
+        # dead credential.
+        logger.info("docker_seat_reminting_for_lease", seat_id=seat_id, tenant_id=tenant, role=role)
         self._remove_containers(existing, seat_id=seat_id, run_volume=run_volume)
-        return None, "start_failed"
+        return None, "lease"
 
     def _clone_run_args(
         self,

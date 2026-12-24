@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-18
 
 Description:
     Every embedding of tenant text (memory facts, transcript records,
     artifact chunks, the tools a person's own MCP server lists) is stored,
     logged and queried as ``E(x) = s·R·x``: a secret orthogonal map ``R`` and a scale ``s`` derived from the tenant's
-    key for the project and surface. Cosine similarity between two vectors
+    derivation version of its key (``EncryptionService.derivation_key``) for the project and surface. Cosine similarity between two vectors
     is the same before and after the map (``R`` is orthogonal, ``s`` is one
     scale for the whole space), so Valkey Search ranks transformed vectors
     exactly as it would the model's, while a vector read from the index or
@@ -45,11 +45,17 @@ Usage:
     knn_vector = t.apply(query_vector)   # the same map on the question
 
 Notes:
+    - A vector row names the key version its vector is under (``dv``,
+      ``DV_FIELD``) beside ``vt``. An emergency rotation moves the
+      derivation version; the re-key step (``motet.core.retrieval.rekey``)
+      moves every row whose ``dv`` is not the new version with ``remap``
+      (``invert`` under the old key, ``apply`` under the new), exact because
+      the map is orthogonal and ``BETA`` is 0.
     - ``VECTOR_TRANSFORM_VERSION`` is stored format: a vector row carries it
       (``vt``), and a change to the layers, the stream, the salt or ``BETA``
       is a new version and a re-embed migration. There is no untransformed
       mode: a stack without a key cannot index or query.
-    - A transform is built once per (key, dimension) and cached in-process.
+    - A transform is built once per (key, dimension, derivation version) and cached in-process.
     - Surfaces: ``memory`` (every memory vector row, facts and transcript
       records in one index), ``chunk`` (artifact chunks) and ``tool`` (the
       tools a person's own MCP server lists beyond its service's stored
@@ -73,6 +79,8 @@ SURFACE_CHUNK = "chunk"
 SURFACE_TOOL = "tool"
 #: The vector row field that names the transform version a stored vector was written under.
 VT_FIELD = "vt"
+#: The vector row field that names the key version (the derivation version) a stored vector was written under.
+DV_FIELD = "dv"
 
 
 def transform_key(tenant_key: bytes, *, project_id: str, surface: str) -> bytes:
@@ -122,6 +130,8 @@ class VectorTransform:
         self.dim = dim
         self.block = _block_size(dim)
         self.version = VECTOR_TRANSFORM_VERSION
+        #: The tenant's key version the key was derived from (set by ``transform_for``; 0 for a bare transform).
+        self.derivation_version = 0
         stream = _Stream(key, dim)
         self._signs: List[List[float]] = []
         self._perms: List[List[int]] = []
@@ -166,21 +176,52 @@ class VectorTransform:
         return [v * scale for v in x]
 
 
+    def invert(self, stored: Sequence[float]) -> List[float]:
+        """The model's vector a stored one was made from: every layer undone, last first."""
+        if len(stored) != self.dim:
+            raise ValueError(f"vector of dimension {len(stored)} for a transform of dimension {self.dim}")
+        inverse_scale = 1.0 / self.scale
+        x = [float(v) * inverse_scale for v in stored]
+        for signs, perm in zip(reversed(self._signs), reversed(self._perms)):
+            unpermuted = [0.0] * self.dim
+            for position, source in enumerate(perm):
+                unpermuted[source] = x[position]
+            x = unpermuted
+            self._hadamard(x)  # the normalised Walsh-Hadamard transform is its own inverse
+            x = [v * s for v, s in zip(x, signs)]
+        return x
+
+
 @lru_cache(maxsize=64)
-def _cached(key: bytes, dim: int) -> VectorTransform:
-    return VectorTransform(key, dim)
+def _cached(key: bytes, dim: int, derivation_version: int) -> VectorTransform:
+    transform = VectorTransform(key, dim)
+    transform.derivation_version = derivation_version
+    return transform
+
+
+def transform_under(tenant_secret: bytes, *, project_id: str, surface: str, dim: int,
+                    derivation_version: int) -> VectorTransform:
+    """The transform of one project's surface under a given version of the tenant's key (the re-key step)."""
+    return _cached(transform_key(tenant_secret, project_id=project_id, surface=surface), dim, derivation_version)
 
 
 def transform_for(encryption_service: Any, tenant_id: str, *, project_id: str, surface: str,
                   dim: int) -> VectorTransform:
-    """The transform of one project's surface under the tenant's key (``EncryptionService.get_tenant_key``)."""
+    """The transform of one project's surface under the tenant's derivation version
+    (``EncryptionService.derivation_key``); ``derivation_version`` names that version."""
     if encryption_service is None:
         from motet.core.security.encryption_service import get_encryption_service
 
         encryption_service = get_encryption_service()
-    tenant_secret = encryption_service.get_tenant_key(tenant_id)
-    return _cached(transform_key(tenant_secret, project_id=project_id, surface=surface), dim)
+    version, tenant_secret = encryption_service.derivation_key(tenant_id)
+    return transform_under(tenant_secret, project_id=project_id, surface=surface, dim=dim,
+                           derivation_version=version)
 
 
-__all__ = ["BETA", "ROUNDS", "SURFACE_CHUNK", "SURFACE_MEMORY", "SURFACE_TOOL", "VECTOR_TRANSFORM_VERSION", "VT_FIELD",
-           "VectorTransform", "transform_for", "transform_key"]
+def remap(stored: Sequence[float], old: VectorTransform, new: VectorTransform) -> List[float]:
+    """A stored vector moved from ``old``'s key to ``new``'s: no model call (``BETA = 0``, the map is exact)."""
+    return new.apply(old.invert(stored))
+
+
+__all__ = ["BETA", "DV_FIELD", "ROUNDS", "SURFACE_CHUNK", "SURFACE_MEMORY", "SURFACE_TOOL", "VECTOR_TRANSFORM_VERSION",
+           "VT_FIELD", "VectorTransform", "remap", "transform_for", "transform_key", "transform_under"]

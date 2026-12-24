@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     What the vault API does with a person's lockbox token entry
@@ -400,6 +400,7 @@ class _Entries:
     def __init__(self, removed: Optional[str] = "organization", error: Optional[Exception] = None) -> None:
         self.asked: List[Any] = []
         self.removed, self.error = removed, error
+        self.reached: Any = None
 
     async def describe(self, entry: str, tenant_id: str, project_id: Optional[str], principal_id: str) -> Any:
         self.asked.append(("describe", entry, tenant_id, project_id, principal_id))
@@ -416,7 +417,12 @@ class _Entries:
         return self.removed
 
 
-@pytest.mark.parametrize("op", ["describe", "remove"])
+    async def reach(self, entry: str, tenant_id: str, project_id: Optional[str], principal_id: str) -> Any:
+        self.asked.append(("reach", entry, tenant_id, project_id, principal_id))
+        return self.reached
+
+
+@pytest.mark.parametrize("op", ["describe", "remove", "reach"])
 def test_only_a_worker_seat_asks_about_a_persons_entry_under_their_grant(
         monkeypatch: pytest.MonkeyPatch, grants: List[Dict[str, Any]], op: str) -> None:
     entries = _Entries()
@@ -447,6 +453,23 @@ def test_a_worker_seat_gets_what_the_lockbox_view_shows_and_no_value(
     assert set(answer) == {"entry", "title", "state", "kind", "scope", "project_id", "account", "last4",
                            "expires_at", "checked_at", "reconnect_reason", "uses"}  # no field could hold a value
     assert set(vault_api.VaultEntryDescribeResponse.model_fields) == set(lb.EntryDescription.__dataclass_fields__)
+
+
+def test_a_worker_seat_learns_where_an_app_sign_in_reaches(
+        monkeypatch: pytest.MonkeyPatch, grants: List[Dict[str, Any]]) -> None:
+    entries = _Entries()
+    monkeypatch.setattr("motet.core.security.lockbox.get_lockbox", lambda: entries)
+    unknown = _about("reach", _lease("worker"))
+    assert unknown.status_code == 200 and unknown.json() == {"known": False, "title": "", "installations": [],
+                                                              "install_url": ""}
+    assert entries.asked == [("reach", "github", "acme", "research", "ada")]
+    entries.reached = lb.SignInReach(title="GitHub", installations=(lb.Installation("acme-corp", "selected"),),
+                                     install_url="https://github.com/apps/motet-acme/installations/new")
+    assert _about("reach", _lease("worker")).json() == {
+        "known": True, "title": "GitHub", "installations": [{"account": "acme-corp", "repositories": "selected"}],
+        "install_url": "https://github.com/apps/motet-acme/installations/new"}
+    entries.reached = lb.SignInReach(title="GitHub")  # installed nowhere is known, and not the same as unknown
+    assert _about("reach", _lease("worker")).json()["known"] is True
 
 
 def test_a_worker_seat_has_the_entry_in_use_removed(monkeypatch: pytest.MonkeyPatch,

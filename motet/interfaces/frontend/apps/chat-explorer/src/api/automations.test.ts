@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     How a schedule is named and how its timing and runs read, and the order
@@ -32,18 +32,13 @@ test("statuses read in plain words", () => {
   assert.equal(statusLabel("odd"), "odd");
 });
 
-test("timing reads as how often it fires", () => {
-  const base = { cron_expression: null, scheduled_at: null };
-  assert.equal(whenText({ ...base, schedule_type: "recurring", interval_seconds: 86400 }), "Every day");
-  assert.equal(whenText({ ...base, schedule_type: "recurring", interval_seconds: 7200 }), "Every 2 hours");
-  assert.equal(whenText({ ...base, schedule_type: "recurring", interval_seconds: 90 }), "Every 90 seconds");
-  assert.equal(
-    whenText({ schedule_type: "recurring", interval_seconds: null, cron_expression: "0 9 * * 1-5", scheduled_at: null }),
-    "Repeats on cron 0 9 * * 1-5",
-  );
-  assert.equal(whenText({ ...base, schedule_type: "immediate", interval_seconds: null }), "Once");
+test("a recurring schedule reads in the server's words, a one-time one by its time", () => {
+  const words = "Weekdays at 9:00 AM (UTC time)";
+  assert.equal(whenText({ schedule_type: "recurring", repeats: words, scheduled_at: null }), words);
+  assert.equal(whenText({ schedule_type: "recurring", repeats: null, scheduled_at: null }), "Repeats");
+  assert.equal(whenText({ schedule_type: "immediate", repeats: null, scheduled_at: null }), "Once");
   assert.match(
-    whenText({ ...base, schedule_type: "delayed", interval_seconds: null, scheduled_at: "2026-11-03T14:00:00" }, "en-GB"),
+    whenText({ schedule_type: "delayed", repeats: null, scheduled_at: "2026-11-03T14:00:00" }, "en-GB"),
     /^Once, Tue 3 Nov/,
   );
 });

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-23
 
 Description:
     With sleep on (``MOTET_TENANT_VALKEY_SLEEP``), a tenant's own Valkey
@@ -47,8 +47,8 @@ Description:
     schedule's fire, a preview relay request (the preview's tenant), a
     device's connection, a migration of that tenant. So a pass over other
     tenants wakes none of them whatever runs it, and a waking connection
-    pool is used only inside its tenant's work (``usable_here``: the health
-    check and the commands sent to every instance leave the others alone).
+    pool is used only inside its tenant's work (``usable_here``: the
+    commands sent to every instance leave the others alone).
     Platform work that must reach a sleeping tenant on purpose says so and
     names why: ``wake_if_asleep``, ``wake_asleep`` or ``held_awake`` under
     ``wake_cause``.
@@ -99,7 +99,7 @@ Notes:
       that reaches a sleeping Valkey anyway (the set was a pass behind) is
       answered ``ASLEEP`` and wakes nothing. A pass with its own list of
       tenants drops the sleeping ones with ``awake_only`` and treats an
-      ``ASLEEP`` answer as a skip with ``skipped_asleep``, never as a
+      ``ASLEEP`` answer as a skip with ``skipped_tenant``, never as a
       failure. Tenant work that records sleeping tenants instead of waking
       them (a stored-data migration run) names them with ``leaving_asleep``,
       and ``for_each_tenant`` leaves them out as it does in a sweep.
@@ -564,16 +564,26 @@ def awake_only(tenant_ids: Iterable[str]) -> List[str]:
     return [t for t in tenants if normalize_tenant_id(t) not in asleep] if asleep else tenants
 
 
-def skipped_asleep(exc: BaseException, *, what: str, tenant_id: str) -> bool:
-    """True (logged at info) when ``exc`` says ``tenant_id``'s Valkey sleeps: the pass ``what`` skips that tenant.
+def skipped_tenant(exc: BaseException, *, what: str, tenant_id: str) -> bool:
+    """True (logged) when ``exc`` is ``tenant_id``'s Valkey sleeping or not answering: the pass ``what`` goes on without it.
 
     A tenant can fall asleep after ``awake_only`` read the set; its Valkey
-    answers ``ASLEEP`` and stays asleep, which is not a failure of the pass.
-    False for any other failure, which the caller reports as one.
+    answers ``ASLEEP`` and stays asleep. One that does not answer (its host
+    or its Valkey is down, ``tenant_valkey_reach``) is left out too, unless
+    this is its own work: then the failure is its own to report. Neither is
+    a failure of the pass. A tenant left out for not answering may still
+    run workers, so the pass removes nothing on its account. False for any
+    other failure, which the caller reports as one.
     """
-    if not is_asleep_error(exc):
+    from motet.core.distributed import tenant_valkey_reach
+
+    tid = normalize_tenant_id(tenant_id)
+    if is_asleep_error(exc):
+        logger.info("tenant_pass_skipped_asleep", what=what, tenant_id=tid)
+        return True
+    if not tenant_valkey_reach.unreachable(exc, tid):
         return False
-    logger.info("tenant_pass_skipped_asleep", what=what, tenant_id=normalize_tenant_id(tenant_id))
+    tenant_valkey_reach.log_skip(what, tid, exc)
     return True
 
 

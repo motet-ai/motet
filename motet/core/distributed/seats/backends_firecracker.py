@@ -5,23 +5,21 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Lifecycle backend for the hibernated Firecracker worker inventory on
     self-hosted KVM. Delegates seat operations to the host agent
     (hosting/firecracker, `motet-firecracker serve`): start restores or
     CoW-clones a seat from a shelf snapshot, stop terminates or hibernates
-    into a per-tenant snapshot, restart is terminate + restore. Shelf
-    handles (which tenant has a snapshot, which worker ids it has seated)
-    are recorded in Redis and on the tenant domain record so stop/restart
-    is never a guess.
+    into a per-tenant snapshot, restart is terminate + restore. The seat
+    registry's records say which seats and snapshots a tenant has.
 
 Dependencies:
     - httpx: HTTP status errors
     - motet.core.tools.portal_http: portal_request so a command portal
       awaits the POST instead of blocking with httpx.Client
-    - motet.core.distributed.redis_manager: shelf handle bookkeeping
+    - motet.core.distributed.seats.registry: the seats' records
     - motet.core.distributed.seats.shelf_keys: the shelf key every start of a tenant's seat carries
 
 Usage:
@@ -53,10 +51,14 @@ Notes:
       copy of the seat's warm snapshot under; the wrapped form goes onto
       the seat's record. A start whose key cannot be had goes out without
       one. The host never holds a tenant KEK. A workspace's or tenant
-      Valkey's start also carries its volume's seal generations, kept per
-      volume (``shelf_keys.volume_seal_state``): the confirmed one and a
-      pending one (``volume_seal_gen``, ``volume_seal_pending``), which the
-      host holds the bucket's copy between. A release's ``volume_push``
+      Valkey's start also carries what the platform records of its volume
+      (``shelf_keys.VolumeCopy``): the bucket's generations, confirmed and
+      pending (``volume_seal_gen``, ``volume_seal_pending``), which the host
+      holds the bucket's copy between, and whether the newest copy is that
+      host's own (``volume_local``). A start on another host than the one
+      with the newest copy is refused (``volume_elsewhere``) until that copy
+      is in the bucket or its host is lost; one that is sent records its
+      host as the newest copy's (``claim_volume``). A release's ``volume_push``
       makes its generation pending; a host's ``/shelf`` reporting the copy
       sealed at it (``sealed_gen``) confirms it. A release that could not
       push for want of a key is pushed again here under the record's key.
@@ -83,9 +85,16 @@ Notes:
       the platform's artifact RAG settings and, with a seat artifact role,
       its artifact store settings with lease credentials; the guest applies
       them on every wake.
+    - ``take_back`` records a seat the host runs under a record released
+      there, from the host's ``describe`` (never a start), through the
+      start's own recording.
     - ``discard_seat`` is one stop then one ``/shelf/forget``; the host keeps
       goldens and refuses to drop a volume a running seat holds, so the stop
       comes first.
+    - ``hand_off_tenant_valkey`` is ``/tenant-valkey/handoff``: a tenant
+      Valkey moved here, or that slept here when the host rebooted, sleeps
+      on this host (its password in the body), or left it; the answer names
+      this host's gateway.
     - ``running_link`` asks the host's ``GET /seats/{seat_id}/link`` (the
       agent token, a 5 s bound): a running workspace seat's link with its
       secret, None for anything else or a host that does not answer.
@@ -102,7 +111,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import httpx
 import structlog
@@ -112,12 +121,12 @@ from motet.core.distributed.seats.backends import (
     OUTCOME_DISCARDED,
     OUTCOME_HIBERNATED,
     OUTCOME_STOPPED,
-    VAULT_MODES,
     Capability,
     unsupported,
 )
 from motet.core.distributed.seats.registry import (
     DEFAULT_HOST_ID,
+    HOST_STATE_LOST,
     STATE_HIBERNATED,
     STATE_RUNNING,
     STATE_STARTING,
@@ -147,13 +156,20 @@ from motet.core.distributed.seats.registry_hooks import (
     SeatRegistryHooks,
 )
 from motet.core.distributed.seats.shelf_keys import (
+    PUSH_PLANNED,
     SHELF_KEY_FIELD,
     VOLUME_ROLES,
+    VolumeCopy,
+    claim_volume,
     confirm_volume_seal,
+    drop_volume_claim,
     forget_volume_seal,
+    newest_copy_host,
     note_volume_push,
     resolve_for_start,
     stored_from_wire,
+    unclaim_volume,
+    volume_copy,
     volume_seal_state,
 )
 from motet.core.tools.portal_http import portal_request
@@ -180,6 +196,30 @@ _CONFIRMED: Dict[str, int] = {}
 OWED_PER_OBSERVATION = 20
 
 
+#: A start the host did not run: it had no room, or the call never reached it.
+NOTHING_RAN_NOTES = ("no_capacity", "host_unreachable")
+
+#: A start refused because another host (``volume_host``) has the volume's newest copy, not yet in the bucket.
+VOLUME_ELSEWHERE = "volume_elsewhere"
+
+
+class _Claim(NamedTuple):
+    """A start's claim of its volume, as ``unclaim_volume`` undoes it."""
+
+    registry: Any
+    volume_id: str
+    before: VolumeCopy
+    claimed: VolumeCopy
+    recorded: bool = False  # the start wrote the seat's first record
+    stray: bool = False  # the seat was released elsewhere and its newest copy is not here: one found running is an older copy's
+
+    def undo(self, seat_id: str) -> None:
+        """The start opened nothing here: the volume's newest copy is where it was, and a seat that never ran has no record."""
+        unclaim_volume(self.registry, self.volume_id, self.before, self.claimed)
+        if self.recorded:
+            self.registry.record_discard(seat_id)
+
+
 def _owed_sent(answer: Dict[str, Any], kind: str, ident: str) -> bool:
     """Whether a ``/shelf/push`` answer took an owed push: queued now or already, or found in the bucket."""
     job = ident if kind == "version" else f"volume:{ident}"
@@ -188,7 +228,7 @@ def _owed_sent(answer: Dict[str, Any], kind: str, ident: str) -> bool:
     if kind == "version":
         return bool(answer.get("pushed"))
     planned = answer.get("volume_push")
-    return isinstance(planned, dict) and planned.get("state") == "unchanged"
+    return isinstance(planned, dict) and planned.get("state") in ("unchanged", "superseded")
 
 
 def _shelf_sync_summary(sync: Any) -> Any:
@@ -232,8 +272,6 @@ def _describe(exc: BaseException) -> str:
         root = nxt
         seen.add(id(nxt))
     return _one(exc) if root is exc else f"{_one(exc)} (from {_one(root)})"
-
-# Redis bookkeeping: one hash per tenant with its shelf handle
 
 
 def _grant_settings_into(payload: Dict[str, Any], tenant_id: str = "") -> None:
@@ -441,6 +479,24 @@ def stop_mcp_server_on_another_disk(
     return {"success": True, "stopped": "disk_changed", "held": held, "wanted": disk}
 
 
+#: The record's fields for the gateway a tenant Valkey is reached through.
+GATEWAY_FIELDS = ("gateway_host", "gateway_port", "gateway_db")
+
+
+def gateway_fields(gateway: Dict[str, Any]) -> Dict[str, str]:
+    """A host's answer of where its gateway listens (``host``, ``port``, ``db``), as a Valkey's record keeps it."""
+    return dict(zip(GATEWAY_FIELDS, (str(gateway.get("host") or ""), str(gateway.get("port") or ""), str(gateway.get("db") or 0))))
+
+
+def _service_fields(result: Dict[str, Any]) -> Dict[str, str]:
+    """A seat's service addresses from a host's start answer, as its record keeps them; {} when it has none."""
+    service = result.get("service") or {}
+    if not service:
+        return {}
+    return {"service_host": str(service.get("host") or ""), "service_port": str(service.get("port") or ""),
+            **gateway_fields(service.get("gateway") or {})}
+
+
 class FirecrackerSeatBackend(SeatRegistryHooks):
     """
     Lifecycle backend that delegates to the Firecracker host agent.
@@ -541,15 +597,15 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
                 return
             state, gen = str(push.get("state") or ""), int(push.get("gen") or 0)
             volume_id = str(push.get("volume_id") or volume_for(record))
-            if state in ("queued", "unchanged") and gen > 0:
-                note_volume_push(registry, volume_id, state, gen, seat_id=seat_id)
+            if state in PUSH_PLANNED and gen > 0:
+                note_volume_push(registry, volume_id, state, gen, seat_id=seat_id, host_id=self.registry_host_id)
                 return
             if state != "no_key":
                 return
             answer = self.push_snapshot("", volume_id=volume_id, record=record)
             found = answer.get("volume_push")
             again: Dict[str, Any] = found if isinstance(found, dict) else {}
-            if not answer.get("success") or again.get("state") not in ("queued", "unchanged"):
+            if not answer.get("success") or again.get("state") not in PUSH_PLANNED:
                 logger.error("shelf_volume_push_no_key", seat_id=seat_id, volume_id=volume_id,
                              note=answer.get("note") or again.get("state"), error=answer.get("error"))
         except Exception as exc:
@@ -797,15 +853,13 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
         }
         if start.snapshot_hint and released is None:
             payload["snapshot_hint"] = start.snapshot_hint
-        result = self._request(payload)
+        # The owner is the worker seat dispatching into the workspace.
+        record: Dict[str, Any] = {"role": WORKSPACE.name, "owner": str(start.option("owner_seat_id")), "service_id": image_stack,
+                                  "instance_key": workspace_key, "fields": workspace_record_fields(start.options)}
+        result = self._request(payload, first=record)
         if released is not None and result.get("success"):
             result["reminted"] = "image_changed"
-        self._registry_start(
-            start.seat_id, result, role=WORKSPACE.name, tenant_id=start.tenant_id,
-            # The owner is the worker seat dispatching into the workspace.
-            owner=str(start.option("owner_seat_id")), service_id=image_stack, instance_key=workspace_key,
-            fields=workspace_record_fields(start.options),
-        )
+        self._registry_start(start.seat_id, result, tenant_id=start.tenant_id, **record)
         return result
 
     def _start_valkey(self, start: SeatStart) -> Dict[str, Any]:
@@ -822,18 +876,15 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             "volume_id": str(start.option("volume_id")), "size_class": size_class,
             "valkey_password": str(start.option("valkey_password")),
         }
-        if start.snapshot_hint:
+        if start.option("fresh_volume"):
+            # Blank and never pulled from the bucket; a warm version names its own volume, so it starts from the golden.
+            payload["fresh_volume"] = True
+        elif start.snapshot_hint:
             payload["snapshot_hint"] = start.snapshot_hint
-        result = self._request(payload)
-        service = result.get("service") or {}
-        gateway = service.get("gateway") or {}
-        self._registry_start(
-            start.seat_id, result, role=VALKEY.name, tenant_id=start.tenant_id,
-            fields={"volume_id": payload["volume_id"], "size_class": size_class,
-                    "service_host": str(service.get("host") or ""), "service_port": str(service.get("port") or ""),
-                    "gateway_host": str(gateway.get("host") or ""), "gateway_port": str(gateway.get("port") or ""),
-                    "gateway_db": str(gateway.get("db") or 0)},
-        )
+        fields = {"volume_id": payload["volume_id"], "size_class": size_class}
+        result = self._request(payload, first={"role": VALKEY.name, "fields": fields})
+        self._registry_start(start.seat_id, result, role=VALKEY.name, tenant_id=start.tenant_id,
+                             fields={**fields, **_service_fields(result)})
         return result
 
     def hibernate_seat(
@@ -898,8 +949,8 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
         """Stop a seat this host runs that no record of this host names, and write nothing to the registry.
 
         The fleet's reconcile calls it for a role that keeps no state of its
-        own, and the fence for every seat a returning lost host runs that no
-        record knows. ``stop_seat`` would settle the stop on the seat's
+        own, and the fence for such a seat a returning lost host runs that no
+        running record names. ``stop_seat`` would settle the stop on the seat's
         record, and a record under this id (a version rebuilt as hibernated,
         a replacement on another host) is not this VM's: it must stay as it
         is. ``keep_volume``: the host holds the seat's named volume and
@@ -911,11 +962,32 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             payload["keep_volume"] = True
         return self._request(payload)
 
+    def take_back(self, record: Any) -> Dict[str, Any]:
+        """Record a seat this host still runs under a record released here (a start whose answer went unrecorded).
+
+        The host's ``describe`` answers as a start of a running seat would
+        (``already_running``, its link and service) and never starts one, so
+        a seat that stopped since answers ``not_running`` and nothing is
+        recorded. The answer goes through the start's own recording
+        (``_registry_start``), which takes a record released on this host
+        back as running: the seat's idle release then hibernates it, memory
+        matched to its volume, and uploads the volume.
+        """
+        result = self._request({"seat_id": record.seat_id, "action": "describe"})
+        if result.get("success"):
+            if volume_for(record):
+                claim_volume(self._registry(), volume_for(record), self.registry_host_id, record)  # it writes here
+            self._registry_start(record.seat_id, result, role=record.role, tenant_id=record.tenant_id,
+                                 owner=record.owner, service_id=record.service_id, instance_key=record.instance_key,
+                                 size_class=record.size_class or str((record.fields or {}).get("size_class") or ""),
+                                 fields={**(record.fields or {}), **_service_fields(result)})
+        return result
+
     def restart_seat(self, seat_id: str) -> Dict[str, Any]:
         """Terminate and restore the seat from its own shelf entry."""
         return self._request({"seat_id": seat_id, "action": "restart"})
 
-    def discard_seat(self, seat_id: str, volume_id: str = "") -> Dict[str, Any]:
+    def discard_seat(self, seat_id: str, volume_id: str = "", *, keep_volume_history: bool = False) -> Dict[str, Any]:
         """Stop a seat, then forget every snapshot of it and its volume; the record goes (``discarded``).
 
         Two steps because the host refuses to forget a volume a running seat
@@ -923,6 +995,14 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
         one drops only its volume. The volume is the record's
         (``volume_for``) unless ``volume_id`` names it. When the volume is
         not forgotten the record stays so a later discard can finish.
+
+        ``keep_volume_history`` forgets the snapshots only: the volume's
+        bucket copy and its seal's generation stay for the next push of a
+        seat started on a blank volume (``fresh_volume``), which goes up at
+        the next generation and replaces the copy. Deleting the copy instead
+        is queued behind the host's uploads, so a start before the delete
+        would pull it, and a delete after another host's push would remove
+        the newer copy. The local file is left to the host's shelf gc.
         """
         snapshot_id = ""
         fresh = False
@@ -938,6 +1018,8 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             return {"success": False, "error": str(result.get("error") or result.get("note") or "stop failed"),
                     "stop": result}
         forgotten: Dict[str, Any] = {"success": True, "note": "no_snapshot"}
+        if keep_volume_history:
+            volume_id = ""
         if snapshot_id or volume_id:
             forgotten = self.forget_snapshot(snapshot_id, volume_id=volume_id, fresh_volume=fresh)
             if not forgotten.get("success"):
@@ -998,6 +1080,18 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             return None
         return max(records, key=lambda r: r.updated_at).snapshot_id
 
+    def _agent_answer(self, path: str, body: Dict[str, Any], *, timeout: float = 30.0, event: str, **facts: Any) -> Dict[str, Any]:
+        """The host's answer to one POST; ``success: False`` with why when it gave none (logged as ``event`` with ``facts``)."""
+        try:
+            resp = self._agent("POST", path, timeout=timeout, json=body)
+            resp.raise_for_status()
+            answer = resp.json() or {}
+            return answer if isinstance(answer, dict) else {"success": False, "error": "unreadable answer"}
+        except Exception as exc:
+            error, note = _describe(exc), _failure_note(exc)
+            logger.warning(event, **facts, error=error)
+            return {"success": False, "error": error, **({"note": note} if note else {})}
+
     def build_bundle_disk(self, oci_image_ref: str, *, size_class: str = "", packages_only: bool = False) -> Dict[str, Any]:
         """Ask the host to export a pinned bundle image into its disk and push it, then sign its manifest (a publish's last step).
 
@@ -1007,16 +1101,9 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
         ref = (oci_image_ref or "").strip()
         if not ref:
             return {"success": False, "error": "no image ref"}
-        try:
-            resp = self._agent("POST", "/bundles/build", timeout=1800.0,
-                               json={"image_ref": ref, "size_class": size_class, "push": True, "packages_only": packages_only})
-            resp.raise_for_status()
-            body = resp.json() or {}
-            if not isinstance(body, dict):
-                return {"success": False, "error": "unreadable answer"}
-        except Exception as exc:
-            logger.warning("lifecycle_firecracker_bundle_build_failed", image_ref=ref, error=str(exc))
-            return {"success": False, "error": str(exc)}
+        body = self._agent_answer(
+            "/bundles/build", {"image_ref": ref, "size_class": size_class, "push": True, "packages_only": packages_only},
+            timeout=1800.0, event="lifecycle_firecracker_bundle_build_failed", image_ref=ref)
         pushed = body.get("pushed") or {}
         if body.get("success") and pushed.get("manifest_key"):
             # Hosts boot it from the bucket only once the platform has signed the manifest there.
@@ -1038,15 +1125,22 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
         """
         if not snapshot_id and not volume_id:
             return {"success": False, "error": "no snapshot_id or volume_id"}
-        try:
-            resp = self._agent("POST", "/shelf/forget", timeout=30.0,
-                               json={"snapshot_id": snapshot_id, "volume_id": volume_id, "fresh_volume": fresh_volume})
-            resp.raise_for_status()
-            body = resp.json() or {}
-            return body if isinstance(body, dict) else {"success": False, "error": "unreadable answer"}
-        except Exception as exc:
-            logger.warning("lifecycle_firecracker_forget_failed", snapshot_id=snapshot_id, error=str(exc))
-            return {"success": False, "error": str(exc)}
+        return self._agent_answer(
+            "/shelf/forget", {"snapshot_id": snapshot_id, "volume_id": volume_id, "fresh_volume": fresh_volume},
+            event="lifecycle_firecracker_forget_failed", snapshot_id=snapshot_id)
+
+    def drop_left_volumes(self, volumes: Dict[str, int]) -> Dict[str, Any]:
+        """Have the host drop its copies of volumes that live on another host now; each with the generation confirmed in the bucket."""
+        return self._agent_answer("/shelf/left", {"volumes": volumes}, event="lifecycle_firecracker_left_volumes_failed",
+                                  volumes=sorted(volumes))
+
+    def hand_off_tenant_valkey(self, tenant_id: str, *, asleep: bool, password: str = "") -> Dict[str, Any]:
+        """Tell this host's gateway a released tenant Valkey sleeps here (``asleep``: it holds logins and asks for the wake) or left.
+
+        The answer's ``gateway`` is where the platform's processes reach this host's gateway.
+        """
+        return self._agent_answer("/tenant-valkey/handoff", {"tenant_id": tenant_id, "asleep": asleep, "password": password},
+                                  event="lifecycle_firecracker_valkey_handoff_failed", tenant_id=tenant_id, asleep=asleep)
 
     def backends(self) -> Dict[str, Any]:
         unsupported(self, Capability.MULTI_HOST, "backends")
@@ -1087,38 +1181,22 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
 
     # --- Seat registry (vault note §6a): every start, stop and hibernate is recorded ---
 
-    def vault_mode(self) -> str:
-        """How this host's guests reach the vault: ``lease`` or ``master_key``, the host's one flag.
-
-        Read from the host's last observation (``imf.seats.observe`` reads
-        every host's /shelf every few seconds), so a start asks the agent
-        nothing. A host no observation reports it for yet reads as ``lease``
-        (the host default): the start carries a lease, which a
-        ``master_key`` host ignores.
-        """
-        try:
-            observed = (self._registry().host_observation(self.registry_host_id) or {}).get("vault_mode")
-        except Exception as exc:
-            logger.warning("lifecycle_firecracker_vault_mode_observation_unreadable", error=str(exc))
-            return "lease"
-        return str(observed) if observed in VAULT_MODES else "lease"
-
     def _lease_into(self, payload: Dict[str, Any], seat_id: str, *, role: str, tenant_id: str,
                     fields: Optional[Dict[str, str]] = None) -> bool:
-        """Lease mode: reserve the seat's record and put its lease in the start request.
+        """Reserve the seat's record and put its lease in the start request.
 
         The lease must exist before the seat does (the guest reads its tenant
-        KEK with it while waking). Fails closed: a lease-mode host refuses a
+        KEK with it while waking). Fails closed: the host refuses a
         worker start without one, so a registry error here is the
         start's error. A blank woken for nobody gets none and is refused by
-        the host — in lease mode every seat is woken for a tenant.
+        the host: every seat is woken for a tenant.
 
         A seat this host already runs under a live lease is not reserved
         again: a reserve drops that lease, and the running guest (the host
         answers ``already_running`` and keeps it as it is) would lose its
         vault. Returns True when the reservation was skipped for that reason.
         """
-        if self.vault_mode() != "lease" or not tenant_id:
+        if not tenant_id:
             return False
         registry = self._registry()
         existing = registry.get(seat_id)
@@ -1198,12 +1276,15 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
                       record: Any = None) -> Dict[str, Any]:
         """Ask the host to push a version (and a volume) to the bucket now: ``POST /shelf/push``.
 
-        With ``wait_seconds`` the call returns once the host's push queue is
-        empty (or the time is up, ``note=still_pushing``); the answer says
+        With ``wait_seconds`` the call returns once the pushes it asked for
+        have run, whatever else the host has queued (or the time is up,
+        ``note=still_pushing``); the answer says
         whether the version (``pushed``) and volume (``volume_pushed``) are
         in the bucket. ``record`` is the released seat's record: the push is
         sealed under its shelf key, and a record without one pushes nothing
-        (``note=no_key``).
+        (``note=no_key``). What the answer says of the volume goes onto its
+        ``VolumeCopy``: a push that landed, or a host that holds no file of
+        it or an older copy than the bucket's, leaves the bucket's the newest.
         """
         body: Dict[str, Any] = {"snapshot_id": snapshot_id, "volume_id": volume_id, "wait_seconds": float(wait_seconds)}
         if record is not None:
@@ -1218,23 +1299,27 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             if seal_volume:
                 body["alias"] = f"{record.role}-{seal_volume}"  # the host's alias for the volume's workspace or Valkey
                 confirmed, pending = volume_seal_state(self._registry(), seal_volume, record)
-                body["volume_seal_gen"] = max(confirmed, pending)  # the push goes up above both
+                body.update(volume_seal_gen=confirmed, volume_seal_pending=pending)  # the push goes up above both
+        data = self._agent_answer("/shelf/push", body, timeout=float(wait_seconds) + 30.0,
+                                  event="lifecycle_firecracker_push_failed", snapshot_id=snapshot_id, volume_id=volume_id)
+        answered = data.get("volume_push")
+        planned: Dict[str, Any] = answered if isinstance(answered, dict) else {}
+        gen = int(planned.get("gen") or 0)
         try:
-            resp = self._agent("POST", "/shelf/push", timeout=float(wait_seconds) + 30.0, json=body)
-            resp.raise_for_status()
-            data = resp.json() if resp.content else {}
-            if not isinstance(data, dict):
-                return {"success": False, "error": "unexpected body"}
-            answered = data.get("volume_push")
-            planned: Dict[str, Any] = answered if isinstance(answered, dict) else {}
-            if record is not None and planned.get("state") in ("queued", "unchanged") and int(planned.get("gen") or 0) > 0:
+            if record is not None and planned.get("state") in PUSH_PLANNED and gen > 0:
                 # Pending until a host confirms the upload; the copy before it stays readable meanwhile.
-                note_volume_push(self._registry(), str(planned.get("volume_id") or volume_id), str(planned["state"]),
-                                 int(planned["gen"]), seat_id=record.seat_id)
-            return data
+                ident = str(planned.get("volume_id") or volume_id)
+                note_volume_push(self._registry(), ident, str(planned["state"]), gen, seat_id=record.seat_id,
+                                 host_id=self.registry_host_id)
+                landed = int(data.get("volume_sealed_gen") or 0)
+                if ident == volume_id and landed:
+                    confirm_volume_seal(self._registry(), ident, landed, seat_id=record.seat_id)
+            elif volume_id and data.get("volume_note"):
+                drop_volume_claim(self._registry(), volume_id, self.registry_host_id)  # no file of it here, or an older one
         except Exception as exc:
-            logger.warning("lifecycle_firecracker_push_failed", snapshot_id=snapshot_id, volume_id=volume_id, error=str(exc))
-            return {"success": False, "error": str(exc), "note": "host_unreachable"}
+            logger.error("shelf_push_unrecorded", snapshot_id=snapshot_id, volume_id=volume_id, error=_describe(exc))
+            return {"success": False, "error": f"the host took the push and it could not be recorded: {_describe(exc)}"}
+        return data
 
     def seat_log_tail(self, seat_ids: List[str], *, after: float = 0.0, limit: int = 500) -> List[Dict[str, Any]]:
         """The newest tenant log lines of ``seat_ids`` on this host written after ``after`` (oldest first).
@@ -1316,6 +1401,8 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             "shelf_sync": _shelf_sync_summary(shelf.get("shelf_sync")),
             # Whether linked seats here are reachable from other hosts.
             "links": shelf.get("links"),
+            # The tenants whose Valkey the host's gateway knows: the fleet hands off again a sleeping one that is missing.
+            "valkey_handoffs": shelf.get("valkey_handoffs"),
             # The goldens on the host by kind and size class (Infrastructure › Snapshots groups them):
             # a snapshot of no tenant.
             "goldens": sorted(
@@ -1326,7 +1413,6 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             # What a hibernated record can still come back from: reconcile
             # retires records naming a snapshot the shelf no longer has.
             "snapshot_ids": sorted({str(s.get("snapshot_id")) for s in snapshots if s.get("snapshot_id")}),
-            "vault_mode": shelf.get("vault_mode"),
             "cpu_shares": shelf.get("cpu_shares"),
             "admission": shelf.get("admission"),
             "stamp": shelf.get("stamp"),
@@ -1399,8 +1485,8 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
         if not is_released(record.state):
             # Its seat runs again (here or elsewhere): that seat's release queues its own push.
             return f"the seat is {record.state}"
-        if (record.snapshot_host or record.host_id) != self.registry_host_id:
-            return f"the seat lives on {record.snapshot_host or record.host_id}"
+        if record.home_host != self.registry_host_id:
+            return f"the seat lives on {record.home_host}"
         if kind == "version" and record.snapshot_id != ident:
             return f"the record names version {record.snapshot_id or '(none)'}"
         if kind == "volume" and volume_for(record) != ident:
@@ -1439,42 +1525,89 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
 
     # --- Wire ---
 
-    def _shelf_key_into(self, payload: Dict[str, Any]) -> str:
-        """A start of a tenant's seat carries its shelf key; one that cannot be had now goes without (logged).
-
-        Returns an error when a volume role's recorded seal generation cannot
-        be read: that start is not sent.
-        """
+    def _shelf_key_into(self, payload: Dict[str, Any]) -> None:
+        """A start of a tenant's seat carries its shelf key; one that cannot be had now goes without (logged)."""
         if payload.get("action") != "start" or payload.get("shelf_key"):
-            return ""
+            return
         try:
             registry = self._registry()
         except Exception as exc:
             logger.error("shelf_key_unavailable", seat_id=payload.get("seat_id"), stage="registry", error=str(exc))
-            return "the seat registry could not be read" if payload.get("shelf") in VOLUME_ROLES else ""
+            return
         grant = resolve_for_start(registry, payload)
         if grant is not None:
             payload["shelf_key"] = grant.wire()
-        if payload.get("shelf") in VOLUME_ROLES and "volume_seal_gen" not in payload and payload.get("volume_id"):
-            try:
-                confirmed, pending = volume_seal_state(registry, str(payload["volume_id"]),
-                                                       registry.get(str(payload.get("seat_id") or "")))
-            except Exception as exc:
-                # Without it the host would take any sealed generation and a plaintext copy: fail the start instead.
-                logger.error("volume_seal_unavailable", seat_id=payload.get("seat_id"), error=str(exc))
-                return f"the volume's recorded seal could not be read: {exc}"
-            if confirmed:
-                payload["volume_seal_gen"] = confirmed
-            if pending:
-                payload["volume_seal_pending"] = pending
-        return ""
 
-    def _request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _claim_volume_into(self, payload: Dict[str, Any], first: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]], Optional[_Claim]]:
+        """Decide which copy of its volume a start opens, and claim the volume for this host: ``(refusal, claim)``.
+
+        The payload names the generations the bucket's copy may be at and
+        whether the newest copy is this host's own (``volume_local``). A
+        newest copy on another host refuses the start (``volume_elsewhere``,
+        ``volume_host``) until that host has pushed it, unless that host is
+        lost: then the bucket's is the newest there is (logged at error). A
+        blank start (``fresh_volume``) opens no copy, so none holds it back.
+
+        ``first``: what a seat's record says when it has none yet. It is
+        written here, before the start is sent (``record_first``).
+        """
+        volume_id = str(payload.get("volume_id") or "")
+        if payload.get("action") != "start" or payload.get("shelf") not in VOLUME_ROLES or not volume_id:
+            return None, None
+        blank = bool(payload.get("fresh_volume"))
+        try:
+            registry = self._registry()
+            record = registry.get(str(payload.get("seat_id") or ""))
+            copy = volume_copy(registry, volume_id, record)
+            holder = registry.get_host(copy.host) if copy.host and copy.host != self.registry_host_id else None
+            lost = copy.host not in ("", self.registry_host_id) and (holder is None or holder.state == HOST_STATE_LOST)
+            if not blank and holder is not None and not lost:
+                return {"success": False, "method": "firecracker", "note": VOLUME_ELSEWHERE, "volume_host": copy.host,
+                        "error": f"the newest copy of volume {volume_id} is on host {copy.host} and not in the bucket yet"}, None
+            if not blank and lost:
+                logger.error("volume_newest_copy_lost", volume_id=volume_id, seat_id=payload.get("seat_id"),
+                             lost_host=copy.host, host_id=self.registry_host_id, gen=copy.gen, pending=copy.pending,
+                             reason="its host is lost: the start opens the bucket's copy, without what was written since")
+            payload["volume_local"] = copy.newest_on(self.registry_host_id)
+            if blank and copy == VolumeCopy():
+                return None, None  # made for one call: no copy of it is ever looked for
+            recorded = False
+            if record is None and first is not None:
+                wire = payload.get("shelf_key")
+                key = {SHELF_KEY_FIELD: stored_from_wire(wire)} if wire else {}
+                recorded = registry.record_first(
+                    str(payload["seat_id"]), tenant_id=str(payload.get("tenant_id") or ""), host_id=self.registry_host_id,
+                    **{**first, "fields": {**first["fields"], **key}})
+            stray = record is not None and is_released(record.state) and newest_copy_host(registry, record) != self.registry_host_id
+            claim = _Claim(registry, volume_id, *claim_volume(registry, volume_id, self.registry_host_id, record, holder_lost=lost),
+                           recorded, stray)
+            if claim.claimed.gen:
+                payload["volume_seal_gen"] = claim.claimed.gen
+            if claim.claimed.pending:
+                payload["volume_seal_pending"] = claim.claimed.pending
+            return None, claim
+        except Exception as exc:
+            # Without it the host could open an older copy than the newest: fail the start instead.
+            logger.error("volume_seal_unavailable", seat_id=payload.get("seat_id"), volume_id=volume_id, error=str(exc),
+                         error_type=type(exc).__name__)
+            return {"success": False, "method": "firecracker", "note": "volume_seal_unavailable",
+                    "error": f"the volume's recorded copy could not be read: {exc}"}, None
+
+    def _request(self, payload: Dict[str, Any], first: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """One lifecycle call to the host; a volume seat's start with its volume settled first (``_claim_volume_into``)."""
+        self._shelf_key_into(payload)
+        elsewhere, claim = self._claim_volume_into(payload, first)
+        if elsewhere is not None:
+            return elsewhere
+        result = self._send(payload)
+        if claim is not None and (result.get("note") in NOTHING_RAN_NOTES
+                                  or (claim.stray and result.get("note") == "already_running")):
+            claim.undo(str(payload["seat_id"]))
+        return result
+
+    def _send(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         worker_id = payload.get("seat_id")
         action = payload.get("action")
-        refused = self._shelf_key_into(payload)
-        if refused:
-            return {"success": False, "method": "firecracker", "note": "volume_seal_unavailable", "error": refused}
         # The record's copy of the key, taken before the payload leaves (a caller may reuse or change it).
         stored = stored_from_wire(payload["shelf_key"]) if action == "start" and payload.get("shelf_key") else ""
         began = time.monotonic()

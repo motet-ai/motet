@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-26
+Last Modified: 2026-12-17
 
 Description:
     Focused unit tests for extracted agent_turn hook helpers, including
@@ -23,6 +23,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 
+from motet.core.commands.open_to import OpenTo
 from motet.core.orchestration.turn.hooks import (
     _leading_system_insert_at,
     resolve_analysis_routing,
@@ -263,7 +264,9 @@ def test_run_after_finalize_hooks_invokes_registered_command(monkeypatch) -> Non
             return {"ok": True}
 
     class _Reg:
+        command_type = "langfuse-cms.record_turn_to_langfuse"
         implementation = _Impl()
+        open_to = OpenTo.MEMBERS  # as every registered bundle command is
 
     def _fake_create(name: str, **kwargs: Any) -> Any:
         seen["name"] = name

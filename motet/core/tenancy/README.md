@@ -52,6 +52,9 @@ Compute domains are managed by the control-plane commands `provision_tenant`,
 (`motet/core/commands/builtin/tenancy.py`). `provision_tenant` also creates the
 tenant's catalog record and its `default` project when absent (`ensure_tenant_catalog`,
 which mints the tenant's encryption key) and leaves an existing one as it is.
+It creates the tenant's artifact and memory search indexes too (`create_tenant_indexes`
+in `search_indexes.py`, which the platform worker's boot also runs for every tenant),
+and fails when it cannot: without its memory index a tenant saves no facts.
 A tenant listing is the catalog rows; the index also keeps a tenant that has
 only a compute domain. Local compose seeds `acme` via
 `seed_product_domain` (`MOTET_SEED_TENANT_DOMAINS`, at the platform worker's boot, which starts the tenant's Valkey first and leaves a tenant whose Valkey sleeps as it is) and assigns

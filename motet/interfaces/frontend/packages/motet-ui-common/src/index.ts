@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Shared UI components, hooks, types, and utilities for Motet applications.
@@ -130,6 +130,8 @@ export type {
   NotInOrganizationPageProps,
 } from "./components";
 export { MermaidBlock, renderMarkdownWithMermaid } from "./components";
+export { CallSummaryView, LabelledLine } from "./components";
+export type { CallSummaryViewProps } from "./components";
 export { RenameModal } from "./components";
 export type { RenameModalProps } from "./components";
 export { MediaRenderer, TurnSources } from "./components";

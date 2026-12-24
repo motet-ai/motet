@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-18
 
 Description:
     A workspace that holds a person's credential reaches the credential's
@@ -59,9 +59,11 @@ Notes:
     - Validity starts five minutes back, for a guest whose clock trails.
     - A derived authority cannot be discarded with its workspace: nothing
       trusts it once the workspace is gone, and its id is never used
-      again. A tenant key rotation changes every derived key; a process
-      that loaded the old certificate then fails closed on a credentialed
-      host until it is restarted.
+      again. The key it derives from is the tenant's derivation version
+      (``EncryptionService.derivation_key``): a routine rotation of the
+      tenant's key leaves it, an emergency rotation moves it and restarts
+      the tenant's workspaces at the wake it makes; a process that kept the
+      old certificate fails closed on a credentialed host until it restarts.
     - Two certificates of one derived key differ in their serial, their
       dates and their signature, and are the same authority to a client.
 """

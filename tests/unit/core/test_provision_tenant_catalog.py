@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-10
+Last Modified: 2026-12-17
 
 Description:
     ``core.provision_tenant`` creates the tenant's catalog record and ``prod``
@@ -80,7 +80,8 @@ def test_provision_tenant_creates_the_catalog_record_before_the_domain(stores: L
 
     monkeypatch.setattr(tenancy, "require_platform_caller", lambda *a, **k: None)
     monkeypatch.setattr("motet.core.tools.tenant_catalog.materialize_tenant_catalog", lambda tid: {"copied": 0})
-    monkeypatch.setattr("motet.core.rag.ensure_tenant_artifact_indexes", lambda tids, **k: {t: "ready" for t in tids})
+    monkeypatch.setattr("motet.core.tenancy.search_indexes.create_tenant_indexes",
+                        lambda tids, **k: {t: {"artifact_index": "ready", "memory_index": "ready"} for t in tids})
     impl = getattr(tenancy.provision_tenant, "__wrapped__", tenancy.provision_tenant)
     out = impl(data=ProvisionTenantData(tenant_id="globex", desired_workers=1), motet=MagicMock())
     assert out["domain"]["tenant_id"] == "globex" and out["domain"]["status"] == "ready"
@@ -111,7 +112,8 @@ def test_a_tenants_own_valkey_comes_first(stores: List[str], monkeypatch: pytest
                         lambda tid: order.append(f"valkey:{tid}") or MagicMock(tenant_id=tid, seat_id="valkey_x", host_id="h1"))
     monkeypatch.setattr("motet.core.tools.tenant_catalog.materialize_tenant_catalog",
                         lambda tid: order.append("catalog") or {"copied": 0})
-    monkeypatch.setattr("motet.core.rag.ensure_tenant_artifact_indexes", lambda tids, **k: {t: "ready" for t in tids})
+    monkeypatch.setattr("motet.core.tenancy.search_indexes.create_tenant_indexes",
+                        lambda tids, **k: {t: {"artifact_index": "ready", "memory_index": "ready"} for t in tids})
     impl = getattr(tenancy.provision_tenant, "__wrapped__", tenancy.provision_tenant)
     impl(data=ProvisionTenantData(tenant_id="globex", desired_workers=1), motet=MagicMock())
     assert order == ["valkey:globex", "catalog"]

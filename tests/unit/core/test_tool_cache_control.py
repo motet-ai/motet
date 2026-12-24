@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-22
 
 Description:
     Unit tests for response-level tool freshness: parse/default directives,
@@ -367,7 +367,7 @@ def test_spawn_meta_is_inherited_so_the_parent_304s_the_same_call() -> None:
     notice = result.tool_results[0]["result"]
     assert result.tool_results[0]["cached"] is True
     assert notice.startswith(CACHE_NOTICE_PREFIX)
-    assert "core.spawn_agents observation" in notice
+    assert "sub-agent's result" in notice
     assert "artifact_id=child-browser-1" in notice
     assert "Use that observation" not in notice
     assert data.conversation_history[-1].content == notice

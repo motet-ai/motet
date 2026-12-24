@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-16
 
 Description:
     How WorkflowExecutor ends a run when steps fail: an agent turn that ended
@@ -27,6 +27,7 @@ Notes:
 from typing import Any, Callable, Dict, List
 from unittest.mock import Mock, patch
 
+from motet.core.commands.open_to import OpenTo
 from motet.core.workflow import Workflow, WorkflowExecutor, WorkflowStep
 from motet.core.workflow.executor_steps import WorkflowStepsFailed
 
@@ -45,7 +46,7 @@ def _step(step_id: str, deps: List[str] = (), **kwargs: Any) -> WorkflowStep:
 def _run(steps: List[WorkflowStep], answer: Callable[[str], Any]) -> tuple:
     """Run the steps; ``answer(name)`` is each step's result (or raises). Returns (result or error, calls)."""
     calls: List[str] = []
-    registration = Mock()
+    registration = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
     registration.implementation = Mock()
     registration.data_class = lambda **kw: dict(kw)
 

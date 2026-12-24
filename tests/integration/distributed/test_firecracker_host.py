@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-16
 
 Description:
     The restore contract asserted against a *serving*
@@ -34,10 +34,15 @@ Usage:
     #   MOTET_FC_TEST_MAX_START_S  restore budget per start (default 60; reflink
     #                              hosts do it in 2-4 s, sparse-copy hosts ~50 s)
     #   MOTET_FC_TEST_TIMEOUT_S    per-call and per-test ceiling (default 900)
+    #   MOTET_FC_TEST_LEASE        the vault lease each start carries (default sl_fctest)
 
 Notes:
     - Skips as a module unless ``MOTET_FC_AGENT_URL`` is set and the agent
       answers ``/healthz``. Never collected into the unit lane.
+    - The agent refuses a worker start with no vault lease, and no control
+      plane issues one here, so the starts carry a made-up one. The vault and
+      the Valkey gateway refuse it: serve the agent without
+      ``MOTET_FC_GUEST_REDIS_GATEWAY_URL`` so a seat can reach Valkey.
     - Seat ids are ``core_fc_test_*`` and are
       stopped before and after the module so a failed run leaves no VM.
     - Hibernates write ``tenant-{tenant}-{ts}``
@@ -68,6 +73,7 @@ AGENT_TOKEN = os.environ.get("MOTET_FC_HOST_TOKEN") or os.environ.get(
     "MOTET_LIFECYCLE_FC_TOKEN", ""
 )
 TENANT = os.environ.get("MOTET_FC_TEST_TENANT", "fctest")
+LEASE = os.environ.get("MOTET_FC_TEST_LEASE", "sl_fctest")
 MAX_START_S = float(os.environ.get("MOTET_FC_TEST_MAX_START_S", "60"))
 CALL_TIMEOUT_S = int(os.environ.get("MOTET_FC_TEST_TIMEOUT_S", "900"))
 
@@ -130,6 +136,7 @@ class Agent:
             shelf=shelf,
             tenant_id=tenant_id,
             snapshot_id=snapshot_id,
+            vault_lease=LEASE,
             timeout_seconds=300,
         )
 
@@ -208,10 +215,8 @@ def _assert_ok(result: Dict[str, Any], what: str) -> None:
 
 
 @long_running
-def test_healthz_reports_wake_secrets(agent: Agent) -> None:
-    health = agent.healthz()
-    assert health["status"] == "ok"
-    assert "vault_key" in health and "provider_keys" in health
+def test_healthz_says_only_that_the_agent_is_up(agent: Agent) -> None:
+    assert agent.healthz() == {"status": "ok"}
 
 
 @long_running

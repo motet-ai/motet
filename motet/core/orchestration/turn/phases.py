@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-17
 
 Description:
     The distributed commands that surround an agent turn, each a phase the turn
@@ -31,7 +31,6 @@ Description:
 
 Dependencies:
     - motet.core.commands: @motet.command, capabilities, payload models
-    - motet.core.workers.observers: EventPriority for stream event ordering
 
 Usage:
     from motet.core.orchestration.turn.phases import prepare_context
@@ -66,7 +65,7 @@ from motet.core.commands.command_data_classes import (
     PageContextData,
     PrepareContextData,
 )
-from motet.core.workers.observers import EventPriority
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
@@ -89,10 +88,10 @@ def _extract_analysis_metadata(analysis_data: Any) -> Dict[str, Any]:
 # ==================== DECORATOR-BASED COMMANDS (NEW) ====================
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Prepare model context for a turn: assemble messages, memories, artifacts, and provider-pipeline context before inference.",
     # Room for the earlier-turns summary's calls to the extraction model (at most two a turn).
     timeout_seconds=120,
-    priority=EventPriority.HIGH,
 )
 def prepare_context(data: PrepareContextData) -> Dict[str, Any]:
     """
@@ -146,9 +145,9 @@ def prepare_context(data: PrepareContextData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Finalize a completed turn: persist conversation transcript, update memory, and close turn bookkeeping.",
     timeout_seconds=30,
-    priority=EventPriority.NORMAL,
 )
 def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
     """
@@ -165,7 +164,6 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
     for conversation search, dispatches background fact extraction and
     schedules the conversation's summary, under the organization's memory
     policy.
-    Normal priority for post-execution finalization.
     
     Args:
         data: Turn finalization configuration
@@ -245,7 +243,6 @@ MANAGE_PAGE_READS: Dict[str, str] = {
     "infrastructure/seats": "motet_admin.get_worker_summary",
     "infrastructure/hosts": "motet_admin.get_worker_summary",
     "infrastructure/snapshots": "motet_admin.get_worker_summary",
-    "infrastructure/instance-managers": "motet_admin.get_worker_summary",
     "infrastructure/workspaces": "motet_admin.get_worker_summary",
     # Activity
     "activity/runs": "motet_admin.get_task_history",
@@ -269,6 +266,7 @@ MANAGE_PAGE_READS: Dict[str, str] = {
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Resolve manage-app page context into a compact system message for UI-aware agent turns.",
     timeout_seconds=30,
 )

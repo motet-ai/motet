@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-18
 
 Description:
     A process's vault client caches credentials for five minutes. Another
@@ -114,6 +114,36 @@ def test_a_seats_vault_client_cache_is_evicted_too(monkeypatch: pytest.MonkeyPat
         "credential_id": key, "tenant_id": "acme", "action": "deleted",
     }))
     assert hv.reset_http_vault_cache() == 0
+
+
+def _key_service(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
+    from motet.core.security import encryption_service
+
+    cleared: List[Any] = []
+    monkeypatch.setattr(encryption_service, "_encryption_service",
+                        type("Keys", (), {"clear_key_cache": lambda self, tenant_id=None: cleared.append(tenant_id)})())
+    return cleared
+
+
+@pytest.mark.parametrize("credential_id", ["encryption:tenant:acme", "encryption:tenant:acme:v1"])
+def test_a_changed_key_row_current_or_kept_drops_the_tenants_cached_keys(
+        monkeypatch: pytest.MonkeyPatch, credential_id: str) -> None:
+    cleared = _key_service(monkeypatch)
+    monkeypatch.setattr(vault_client_module, "get_vault_client",
+                        lambda config=None: type("Client", (), {"evict_credential": lambda self, key: 0})())
+    VaultCacheObserver().on_event(Event(event_type=VAULT_CHANGED_EVENT, source="vault_service", data={
+        "credential_id": credential_id, "tenant_id": "acme", "action": "stored",
+    }))
+    assert cleared == ["acme"]
+
+
+def test_a_process_that_missed_events_reads_its_key_rows_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rotation it did not hear must not be served from the key cache for the rest of its bound."""
+    cleared = _key_service(monkeypatch)
+    monkeypatch.setattr(vault_client_module, "existing_vault_client", lambda: None)
+    VaultCacheObserver().on_events_missed("acme")
+    VaultCacheObserver().on_events_missed(None)
+    assert cleared == ["acme", None]
 
 
 @pytest.mark.parametrize("home, credential_id, channels", [

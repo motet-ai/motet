@@ -12,8 +12,8 @@
  *     ``(tenant_id, conversation_id)``, skill workspace (with
  *     ``bundle_id`` and ``skill_name``) or fresh workspace still alive, each
  *     a seat with a persistent volume, running, hibernated or stopped.
- *     Mirrors the InstanceManagersPage shape (header card with counts and
- *     the retirement TTL, table with expandable details). Each row shows
+ *     A header card with counts and the retirement TTL, and a table with
+ *     expandable details. Each row shows
  *     the disk use its workspace reported at its last call (used of its
  *     limit), when that call was, and when the idle pass discards it, and
  *     what its volume takes on its host. Accounts names the Lockbox

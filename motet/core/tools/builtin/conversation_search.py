@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-23
 
 Description:
     Agent-facing search over the user's own past conversations in this
@@ -32,6 +32,9 @@ Usage:
     result["results"][0]["passages"]   # [{"speaker": "you", "text": ...}, {"speaker": "agent", "text": ...}]
 
 Notes:
+    - With ``conversation_id`` only that conversation is searched, and the
+      observation carries the text of both sides of its best exchanges (up
+      to 24,000 characters).
     - A result from outside the query's dates is marked so in the
       observation; the model reads its date beside the others.
     - The conversation the call is made from is left out (its recent turns
@@ -61,6 +64,10 @@ from ..registry import ToolRegistry
 from motet.core.commands.context import get_motet_context_optional
 
 
+#: What the model reads of a search of one conversation, at most.
+_ONE_CONVERSATION_CHARS = 24_000
+
+
 class Params(BaseModel):
     """Parameters for searching the user's past conversations."""
 
@@ -86,6 +93,14 @@ class Params(BaseModel):
             "and the chat is older than a month"
         ),
     )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Search only this conversation, such as the one this chat was started from: its best exchanges come "
+            "back with the text of both sides, in the order they were said. query is still needed: say what you are "
+            "looking for there. Leave out to search all of the user's conversations"
+        ),
+    )
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -103,15 +118,38 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "query is required and cannot be empty"}
     try:
         found = motet.conversations.search(query, limit=parsed.limit, include_current=parsed.include_current,
-                                           include_older=parsed.include_older)
+                                           include_older=parsed.include_older,
+                                           conversation_id=parsed.conversation_id)
     except Exception as exc:
         return {"error": str(exc)}
-    return {"status": "success", **found.model_dump(mode="json"), "count": len(found.results)}
+    result = {"status": "success", **found.model_dump(mode="json"), "count": len(found.results)}
+    if parsed.conversation_id:
+        result["searched_conversation"] = parsed.conversation_id
+    return result
+
+
+def _fmt_one(res: Dict[str, Any]) -> str:
+    """One conversation's exchanges, with the text of both sides."""
+    cid = res["searched_conversation"]
+    results = res.get("results") or []
+    if not results:
+        return (f"conversation_search(n=0, conversation {cid})\nNothing of that conversation can be searched: it "
+                "has no stored exchanges (it may be set not to be remembered, or deleted).")
+    title = results[0].get("title") or "untitled"
+    lines: List[str] = [f"conversation_search(n={len(results)}, conversation {cid} \"{title}\")"]
+    for result in results:
+        lines.append(f"[{result.get('date')}]")
+        for passage in result.get("passages") or []:
+            who = "user" if passage.get("speaker") == "you" else "you (agent)"
+            lines.append(f"  {who}: {passage.get('text')}")
+    return "\n".join(lines)[:_ONE_CONVERSATION_CHARS]
 
 
 def _fmt(res: Dict[str, Any]) -> str:
     if "error" in res:
         return f"conversation_search(error={res['error']})"
+    if res.get("searched_conversation"):
+        return _fmt_one(res)
     results = res.get("results") or []
     window = res.get("date_range")
     head = f"conversation_search(n={len(results)}"
@@ -162,7 +200,9 @@ def register(registry: ToolRegistry) -> None:
             "with who said them (the user or you), the date and the conversation. Put date words in the query "
             "('last week', 'in August', 'before I moved'): matches from then come first, and a result from other "
             "dates is marked. For facts the user asked you to remember, use what you know from memory or "
-            "core.memory_recall instead."
+            "core.memory_recall instead. To look into one conversation whose id you know, pass conversation_id: "
+            "its best exchanges come back in full. This reads what was stored and runs no agent: when the answer "
+            "needs thinking or doing in that conversation, ask its agent with core.ask_agent."
         ),
         func=run,
         tool_schema=Params,

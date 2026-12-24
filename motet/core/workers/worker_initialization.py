@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-16
+Last Modified: 2026-12-20
 
 Description:
     Worker context initialization with pool-aware strategy.
@@ -31,8 +31,10 @@ Notes:
     - Provides unified worker context initialization
     - Reuses a usable cached context (parent coordination already built it);
       only clears and rebuilds a fallback/empty cache
-    - Blank checkout-pool workers skip bundle catch-up, user-workflow
-      hydrate, and discovery reconcile (claim runs those)
+    - Blank checkout-pool workers skip bundle catch-up and discovery
+      reconcile (claim runs those)
+    - A person's saved workflows are not loaded: every lookup reads them
+      from the tenant's catalog
     - Rewrites the row's serves list after a successful rebuild; a reused
       usable cache keeps the parent registration
     - Integrates with distributed architecture
@@ -145,24 +147,6 @@ def initialize_worker_context(pool_type: Literal["fork", "threads", "asyncio"]) 
             except Exception as e:
                 logger.warning(
                     "Failed to sync bundles on startup",
-                    error=str(e),
-                    worker_id=worker_id,
-                    exc_info=True,
-                )
-
-            try:
-                from motet.core.commands.builtin import sync_user_workflow as _sync_user_workflow  # noqa: F401
-                from motet.core.workflow.user_catalog import load_user_workflows_into_registry
-
-                user_wf_count = load_user_workflows_into_registry()
-                logger.info(
-                    "User workflow startup hydrate complete",
-                    count=user_wf_count,
-                    worker_id=worker_id,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to load user workflows on startup",
                     error=str(e),
                     worker_id=worker_id,
                     exc_info=True,

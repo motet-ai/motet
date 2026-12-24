@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-16
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for distributed command classes, serialization, and execution.
@@ -80,7 +80,6 @@ def sample_context():
         tenant_id="tenant-789",
         principal_id="user-abc",
         timeout_seconds=60,
-        priority=5,
         trace_id="trace-xyz"
     )
 
@@ -98,7 +97,6 @@ class TestDistributedCommandContext:
         assert context.principal_id == ""
         assert not hasattr(context, "required_capabilities")
         assert context.timeout_seconds == 60
-        assert context.priority == 5
         assert context.max_retries == 3
         assert context.tenant_isolation_required is True
     
@@ -110,7 +108,6 @@ class TestDistributedCommandContext:
             tenant_id="tenant-456",
             principal_id="user-789",
             timeout_seconds=120,
-            priority=8,
             max_retries=5,
             tenant_isolation_required=False,
         )
@@ -120,7 +117,6 @@ class TestDistributedCommandContext:
         assert context.tenant_id == "tenant-456"
         assert context.principal_id == "user-789"
         assert context.timeout_seconds == 120
-        assert context.priority == 8
         assert context.max_retries == 5
         assert context.tenant_isolation_required is False
 

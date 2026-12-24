@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-23
 
 Description:
     Each row of ``GET /api/v1/schedules`` says enough for a person to tell
@@ -61,6 +61,13 @@ def _schedule(schedule_id: str, metadata: Dict[str, Any], last_error: str | None
         made_by=created_by or "",
         created_at=datetime.now(timezone.utc), metadata=metadata, last_error=last_error, status=status,
     )
+
+
+def test_a_recurring_schedule_says_how_often_in_words() -> None:
+    hourly = _schedule("s1", {})
+    assert schedules_module._schedule_view(hourly)["repeats"] == "Every hour"
+    once = hourly.model_copy(update={"schedule_type": ScheduleType.DELAYED, "interval_seconds": None})
+    assert schedules_module._schedule_view(once)["repeats"] is None
 
 
 class _Lockbox:

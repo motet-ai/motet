@@ -68,15 +68,16 @@ Start at [Home](./home.md), which sends each reader to their own way in, or with
 2. **[A tour of Manage](./tour-of-manage.md)** — the admin console, group by group
 3. **[People and roles](./people-and-roles.md)** — invite, give roles and duties, remove
 4. **[Model keys](./model-keys.md)** — whose key each provider's calls use
-5. **[Integrations and packages](./integrations-and-packages.md)** — MCP servers and bundles, reviewed before they are on
-6. **[Add an MCP server](./add-an-mcp-server.md)** — connect a server at a URL, from an image, a package or the gallery, with no code
-7. **[Tool policy and approvals](./tool-policy-and-approvals.md)** — allow, needs approval, deny; approvers; automatic checks
-8. **[What agents did](./what-agents-did.md)** — the record of what ran, the action record and its reviewers
-9. **[Spend and budgets](./spend-and-budgets.md)** — what drives cost, who spent it, four limits
-10. **[Your people's data](./your-peoples-data.md)** — what is private, the privacy setting, deleting a person's data, retention, who read what
-11. **[Cases and support requests](./cases-and-support-requests.md)** — reading a person's data: a case, a reason, or what they sent to support
-12. **[Credentials](./credentials.md)** — where secrets live and who can use them
-13. **[When something goes wrong](./when-something-goes-wrong.md)** — where to look, what you can stop, who to reach
+5. **[Model endpoints](./model-endpoints.md)** — your own model server or gateway
+6. **[Integrations and packages](./integrations-and-packages.md)** — MCP servers and bundles, reviewed before they are on
+7. **[Add an MCP server](./add-an-mcp-server.md)** — connect a server at a URL, from an image, a package or the gallery, with no code
+8. **[Tool policy and approvals](./tool-policy-and-approvals.md)** — allow, needs approval, deny; approvers; automatic checks
+9. **[What agents did](./what-agents-did.md)** — the record of what ran, the action record and its reviewers
+10. **[Spend and budgets](./spend-and-budgets.md)** — what drives cost, who spent it, four limits
+11. **[Your people's data](./your-peoples-data.md)** — what is private, the privacy setting, deleting a person's data, retention, who read what
+12. **[Cases and support requests](./cases-and-support-requests.md)** — reading a person's data: a case, a reason, or what they sent to support
+13. **[Credentials](./credentials.md)** — where secrets live and who can use them
+14. **[When something goes wrong](./when-something-goes-wrong.md)** — where to look, what you can stop, who to reach
 
 ## Security and trust
 
@@ -152,7 +153,7 @@ The whole stack runs on your machine with Docker (`motet local up`) for developm
 | Commands | [Command system](./distributed-command-system.md), [First command](./building-your-first-command.md), [Composition](./command-composition-patterns.md) |
 | Agents and chat | [Agent Loop](./agent-loop.md), [Agents reference](./agents-reference.md), [Conversations](./conversations.md), [Chat Explorer](./chat-explorer.md), [Add an agent to your app](./add-an-agent-to-your-app.md) |
 | Tools and MCP | [Tools reference](./tool-ecosystem.md), [Add an MCP server](./add-an-mcp-server.md), [MCP servers reference](./mcp-servers-reference.md), [MCP credentials](./mcp-oauth-credentials.md), [the Lockbox](./lockbox.md) |
-| Models and streaming | [Supported models](./supported-models.md), [Canonical protocol](./canonical-llm-protocol.md), [Streaming](./streaming-responses.md) |
+| Models and streaming | [Supported models](./supported-models.md), [Model endpoints](./model-endpoints.md), [Canonical protocol](./canonical-llm-protocol.md), [Streaming](./streaming-responses.md) |
 | Memory and artifacts | [Memory](./memory-management.md), [Artifacts](./artifacts-and-multimodal-context.md), [Workspaces](./workspaces.md) |
 | Workers and routing | [Worker system](./worker-system-routing.md), [Targeting](./worker-targeting-guide.md) |
 | Extending without forking | [First bundle](./your-first-bundle.md), [Publish and install](./bundle-scoping-and-visibility.md), [To production](./from-your-machine-to-production.md), [SDK](./sdk-reference.md) |

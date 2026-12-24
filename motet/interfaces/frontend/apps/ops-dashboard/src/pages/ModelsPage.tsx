@@ -4,7 +4,7 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-10-27
+ * Last Modified: 2026-12-23
  * Notes: Model Specs has a Key column (your key, platform key, no key) from
  *        the provider key resolver for the selected organization, so the
  *        catalog matches what a call would do. The Providers tab manages the
@@ -22,6 +22,7 @@ import type { Scope } from "../hooks/useScope";
 import type { Authority } from "@motet/ui-common";
 import { ALL_TENANTS } from "../api/tenants";
 import { ProvidersTab, sourceTag } from "./providers/ProvidersTab";
+import { ModelEndpointsCard } from "./providers/ModelEndpointsCard";
 
 const { Title, Text } = Typography;
 
@@ -285,7 +286,12 @@ export function ModelsPage({ tab, scope, authority }: ModelsPageProps) {
       ),
     providers: scope.tenantId === ALL_TENANTS
         ? <Alert type="info" showIcon title="Select one organization to see and set its provider keys" />
-        : <ProvidersTab tenantId={orgId} />,
+        : (
+          <>
+            <ProvidersTab tenantId={orgId} />
+            {orgId === "platform" ? null : <ModelEndpointsCard tenantId={orgId} />}
+          </>
+        ),
     profile: (
         <div>
           <div style={{ marginBottom: 16, display: "flex", gap: 8, alignItems: "center" }}>

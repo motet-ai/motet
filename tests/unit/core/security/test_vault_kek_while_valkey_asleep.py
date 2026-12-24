@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-19
 
 Description:
     A tenant's KEK row is cached in that tenant's own Valkey. When that
@@ -14,7 +14,9 @@ Description:
     fill, no access count, no write to the sleeping Valkey. The record is
     never older than the copy, so the read never returns an older key than
     the live cache would. Every other row of a sleeping tenant, and any
-    other Valkey failure, still raises ``VaultUnavailable``.
+    other Valkey failure, still raises ``VaultUnavailable``. The same holds
+    while the Valkey has no seat record or no map entry (a main host rebuilt
+    from its backups starts with an empty map).
 
 Dependencies:
     - tests.fixtures.memory_vault: the vault on a MemoryRedis and the in-memory record
@@ -99,6 +101,34 @@ def test_a_tenant_kek_is_read_from_the_record_while_its_valkey_sleeps(vault, _me
     assert all("pipeline" in refused for refused in asleep.refused)  # only the one read was tried, and refused
 
 
+def _down_with(error: Exception) -> type:
+    class _Down:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def pipeline(self, *args: Any, **kwargs: Any) -> Any:
+            raise error
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    return _Down
+
+
+def test_a_tenant_kek_is_read_from_the_record_while_its_valkey_is_unmapped(vault, _memory_vault_record) -> None:
+    """A main host rebuilt from its backups has an empty map: each Valkey's start needs the KEK before it is mapped."""
+    from motet.core.distributed.plane_router import TenantValkeyUnmapped
+
+    _store(vault, KEK_ID, _key(9))
+    _store(vault, "service:token", {"value": "x"})
+    vault.redis = _down_with(TenantValkeyUnmapped("tenant 'acme' has no Valkey of its own (it is not provisioned)"))(vault.redis)
+    answer = _read(vault, KEK_ID)
+    assert answer.success and answer.credential_data == _key(9) and answer.row_source == RECORD_ASLEEP_SOURCE
+    # Any other row of the tenant waits for its Valkey.
+    with pytest.raises(Exception, match="not provisioned"):
+        _read(vault, "service:token")
+
+
 def test_a_tenant_kek_is_read_from_the_record_while_its_valkey_has_no_seat_record(vault, _memory_vault_record) -> None:
     """The start that brings a lost Valkey back opens its volume under this KEK, so the read cannot need the Valkey."""
     from motet.core.distributed.tenant_valkeys import TenantValkeyNotRecorded
@@ -124,10 +154,10 @@ def test_a_tenant_kek_is_read_from_the_record_while_its_valkey_has_no_seat_recor
         _read(vault, "service:token")
 
 
-def test_the_previous_kek_is_read_the_same_way(vault) -> None:
-    _store(vault, KEK_ID + ":previous", _key(3))
+def test_a_kept_kek_version_is_read_the_same_way(vault) -> None:
+    _store(vault, KEK_ID + ":v1", _key(3))
     _sleep(vault, "acme")
-    assert _read(vault, KEK_ID + ":previous").credential_data == _key(3)
+    assert _read(vault, KEK_ID + ":v1").credential_data == _key(3)
 
 
 def test_the_encryption_service_gets_a_sleeping_tenants_kek_and_mints_none(vault, _memory_vault_record) -> None:
@@ -181,7 +211,7 @@ def test_the_record_read_never_returns_an_older_kek_than_the_copy(vault) -> None
     stale: Dict[str, Dict[str, Any]] = {
         k: dict(vault.redis.hgetall(k)) for k in ("acme:vault:credential:" + KEK_ID, "acme:vault:metadata:" + KEK_ID)
     }
-    _store(vault, KEK_ID + ":previous", _key(1))
+    _store(vault, KEK_ID + ":v1", _key(1))
     _store(vault, KEK_ID, _key(2))  # the rotation: record first, then the copy goes
     assert not vault.redis.exists("acme:vault:credential:" + KEK_ID)
     assert _read(vault, KEK_ID).credential_data == _key(2)  # awake: the copy is filled from the record

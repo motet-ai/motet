@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-21
 
 Description:
     Stores and reads a command's sealed data (``cmd:data``), its outcome
@@ -221,10 +221,11 @@ class RedisCommandDataManager:
         from motet.core.tenancy.tenant_projection import for_each_tenant
 
         # A fleet process with no tenant reads each tenant's key (one pipeline per Valkey), never a scan; a sweep,
-        # so a tenant whose Valkey sleeps (it runs no command) is passed over.
+        # so a tenant whose Valkey sleeps (it runs no command) or does not answer is passed over.
         with sweeping():
             keys = [command_key(owner, "meta", command_id) for owner in for_each_tenant(self.redis, platform=True)]
-            found = pipelined_by_valkey(self.redis, keys, lambda pipe, key: pipe.hgetall(key))
+            found = pipelined_by_valkey(self.redis, keys, lambda pipe, key: pipe.hgetall(key),
+                                        what="command_meta_lookup")
         for key, existing in zip(keys, found):
             if existing and not isinstance(existing, Exception):
                 return key, cast(Dict[Any, Any], existing)

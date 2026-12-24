@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     Every helper is an upcall over the session (``motet_sdk.process.host``),
@@ -396,7 +396,7 @@ class RemoteSchedulesHelper(_Helper):
                name: Optional[str] = None, scheduled_at: Any = None, delay_seconds: Optional[int] = None,
                cron_expression: Optional[str] = None, interval_seconds: Optional[int] = None,
                timezone: Optional[str] = None,
-               timeout_seconds: Optional[int] = None, priority: Optional[int] = None, max_retries: Optional[int] = None,
+               timeout_seconds: Optional[int] = None, max_retries: Optional[int] = None,
                schedule_context: Optional[Dict[str, Any]] = None) -> Any:
         return self._up("schedules.create", target_command_type=target_command_type,
                         target_command_data=_jsonable(target_command_data or {}), schedule_type=schedule_type,
@@ -404,7 +404,6 @@ class RemoteSchedulesHelper(_Helper):
                             max_executions=max_executions, recurring_until=recurring_until, name=name,
                             scheduled_at=scheduled_at, delay_seconds=delay_seconds, cron_expression=cron_expression,
                             interval_seconds=interval_seconds, timezone=timezone, timeout_seconds=timeout_seconds,
-                            priority=priority,
                             max_retries=max_retries, schedule_context=schedule_context))["result"]
 
     def list(self, *, run_as: Optional[str] = None, status: Optional[str] = None) -> List[Any]:
@@ -436,10 +435,10 @@ class RemoteCommandsHelper(_Helper):
         row = self._up("commands.get", command_type=command_type)["command"]
         return RemoteCommandHandle(row) if row else None
 
-    def run(self, command_type: str, data: Any, *, timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+    def run(self, command_type: str, data: Any, *, timeout_seconds: Optional[int] = None,
             max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> Any:
         result = self._up("commands.run", command_type=command_type, data=_data(data),
-                          kwargs=options(timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, metadata=metadata))
+                          kwargs=options(timeout_seconds=timeout_seconds, max_retries=max_retries, metadata=metadata))
         self._motet._note_metadata(result.get("metadata"))
         return result["result"]
 
@@ -466,10 +465,11 @@ class RemoteConversationsHelper(_Helper):
         return dict(self._up("conversations.rename", conversation_id=conversation_id, title=title)["result"])
 
     def search(self, query: str, *, limit: int = 5, since: Any = None, until: Any = None,
-               include_current: bool = False, include_older: bool = False) -> ConversationSearchResult:
+               include_current: bool = False, include_older: bool = False,
+               conversation_id: Optional[str] = None) -> ConversationSearchResult:
         row = self._up("conversations.search", query=query, limit=limit, since=_jsonable(since),
                        until=_jsonable(until), include_current=include_current,
-                       include_older=include_older)["result"]
+                       include_older=include_older, conversation_id=conversation_id)["result"]
         return ConversationSearchResult.model_validate(row)
 
 
@@ -863,18 +863,18 @@ class RemoteMotetContext:
     # --- composition ---
 
     def do(self, command: Any, data: Any = None, *, suspend: bool = False,
-           command_template: Optional[Dict[str, Any]] = None, timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+           command_template: Optional[Dict[str, Any]] = None, timeout_seconds: Optional[int] = None,
            max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> Any:
         result = self._upcall("compose.do", {
             "command": command_name(command), "data": _data(data), "suspend": bool(suspend),
             "command_template": _jsonable(command_template),
-            "kwargs": options(timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, metadata=metadata),
+            "kwargs": options(timeout_seconds=timeout_seconds, max_retries=max_retries, metadata=metadata),
         })
         self._note_metadata(result.get("metadata"))
         return result["data"]
 
     def join(self, command_data_pairs: List[Any], *, raise_on_first_error: Optional[bool] = None,
-             suspend: bool = False, fail_fast: bool = False, timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+             suspend: bool = False, fail_fast: bool = False, timeout_seconds: Optional[int] = None,
              max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> List[Any]:
         children = []
         for item in command_data_pairs:
@@ -886,35 +886,35 @@ class RemoteMotetContext:
             fail_fast = bool(raise_on_first_error)
         result = self._upcall("compose.join", {
             "commands": children, "fail_fast": bool(fail_fast), "suspend": bool(suspend),
-            "kwargs": options(timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, metadata=metadata),
+            "kwargs": options(timeout_seconds=timeout_seconds, max_retries=max_retries, metadata=metadata),
         })
         self._note_metadata(result.get("metadata"))
         return list(result["results"])
 
     def apply(self, command: Any, inputs: List[Any], *, command_template: Optional[Dict[str, Any]] = None,
-              batch_size: Optional[int] = None, suspend: bool = False, timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+              batch_size: Optional[int] = None, suspend: bool = False, timeout_seconds: Optional[int] = None,
               max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> List[Any]:
         result = self._upcall("compose.apply", {
             "command": command_name(command), "inputs": [_data(i) for i in (inputs or [])],
             "command_template": _jsonable(command_template), "batch_size": batch_size, "suspend": bool(suspend),
-            "kwargs": options(timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, metadata=metadata),
+            "kwargs": options(timeout_seconds=timeout_seconds, max_retries=max_retries, metadata=metadata),
         })
         self._note_metadata(result.get("metadata"))
         return list(result["results"])
 
     def maybe(self, command: Any, data: Any = None, *, suspend: bool = False,
-              command_template: Optional[Dict[str, Any]] = None, timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+              command_template: Optional[Dict[str, Any]] = None, timeout_seconds: Optional[int] = None,
               max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
         result = self._upcall("compose.maybe", {
             "command": command_name(command), "data": _data(data), "suspend": bool(suspend),
             "command_template": _jsonable(command_template),
-            "kwargs": options(timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, metadata=metadata),
+            "kwargs": options(timeout_seconds=timeout_seconds, max_retries=max_retries, metadata=metadata),
         })
         self._note_metadata(result.get("metadata"))
         return result.get("data"), result.get("error")
 
     def dispatch(self, commands: List[Any], max_parallel: Optional[int] = None, *,
-                 timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+                 timeout_seconds: Optional[int] = None,
                  max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> List[str]:
         children = []
         for item in commands:
@@ -923,7 +923,7 @@ class RemoteMotetContext:
             else:
                 raise ValueError("dispatch takes (command, data) tuples; a command is a function, a handle or a name")
         return list(self._upcall("compose.dispatch", {
-            "commands": children, "max_parallel": max_parallel, "kwargs": options(timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, metadata=metadata),
+            "commands": children, "max_parallel": max_parallel, "kwargs": options(timeout_seconds=timeout_seconds, max_retries=max_retries, metadata=metadata),
         })["command_ids"])
 
 

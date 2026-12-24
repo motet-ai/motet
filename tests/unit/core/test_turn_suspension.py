@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-26
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for the turn suspension/resume primitive (ADR-0127):
@@ -116,6 +116,15 @@ def _payload(result: Any) -> Dict[str, Any]:
     if isinstance(result, TurnResult):
         return result.payload
     return result
+
+
+@pytest.fixture(autouse=True)
+def _no_conversation_marker() -> Iterator[None]:
+    """These turns run on mock contexts; claiming the conversation has its own tests (test_turn_inbox)."""
+    from motet.core.orchestration.turn.turn_inbox import TurnInbox
+
+    with patch("motet.core.orchestration.turn.turn_inbox.enter_conversation", return_value=TurnInbox()):
+        yield
 
 
 def _mock_motet(**overrides: Any) -> MagicMock:
@@ -805,6 +814,33 @@ class TestExecuteAtResume:
             **overrides,
         )
 
+    def test_calls_run_at_resume_are_among_the_turns_tool_steps(self) -> None:
+        """The reply's row, and the records it holds, follow from these steps (reload, and the next turn's model)."""
+        from motet.core.reasoning.react.loop_execution import ExecuteToolsResult
+
+        cp = self._mixed_checkpoint(
+            turn_task_ids=["task-first"], tool_summaries=[{"tool_name": "core.current_time", "status": "success"}],
+        )
+        picture = {"type": "media", "artifact_id": "art-1", "media_type": "image/png", "filename": "a.png"}
+
+        def fake_execute(calls, _esc, loop_data, *_args, **_kwargs):
+            loop_data.conversation_history.append(
+                Message(role="tool", tool_call_id="call_2", name="core.web_search", content="found"))
+            return ExecuteToolsResult(
+                tool_results=[{"tool_call_id": "call_2", "tool_name": "core.web_search", "status": "success",
+                               "result": {"result": "found", "media": [picture]}}],
+                auth_response=None, early_return=None)
+
+        motet = _mock_motet(command=MagicMock())
+        motet._command.distributed_context.metadata = {}
+        _result, loop_calls = self._resume(cp, fake_execute, [{"tool_call_id": "call_1", "content": "72F"}],
+                                           motet=motet)
+
+        assert [row["tool_name"] for row in loop_calls[0].tool_summaries] == ["core.current_time", "core.web_search"]
+        assert [part["artifact_id"] for part in loop_calls[0].media_accumulator] == ["art-1"]
+        # The row's records are read under the earlier slice's task too.
+        assert motet._command.distributed_context.metadata["earlier_task_ids"] == ["task-first"]
+
     def test_validation_requires_client_ids_only(self) -> None:
         cp = self._mixed_checkpoint()
         by_id = _validate_observations(
@@ -960,6 +996,34 @@ class TestExecuteAtResume:
         self._resume(self._mixed_checkpoint(), fake_execute, [{"tool_call_id": "call_1", "content": "72F"}],
                      motet=_mock_motet(command=SimpleNamespace(distributed_context=own)))
         assert own.cancel_scopes == ["task-9", "the-resume"]
+
+    def test_a_resumed_turn_is_held_to_the_agent_it_paused_under(self) -> None:
+        """A resume is a new root command; its calls are held to the same agent's oversight settings, whatever
+        the resuming command carried."""
+        from types import SimpleNamespace
+
+        from motet.core.reasoning.react.loop_execution import ExecuteToolsResult
+
+        seen: List[Any] = []
+
+        def resume(paused_under: Any, carried: Dict[str, Any]) -> None:
+            context = SimpleNamespace(metadata=dict(carried), cancel_scopes=["task-9", "the-resume"])
+
+            def fake_execute(_calls, _esc, loop_data, *_args, **_kwargs):
+                seen.append(context.metadata.get("oversight_agent_id"))
+                loop_data.conversation_history.append(
+                    Message(role="tool", tool_call_id="call_2", name="core.web_search", content="r")
+                )
+                return ExecuteToolsResult(tool_results=[], auth_response=None, early_return=None)
+
+            self._resume(self._mixed_checkpoint(oversight_agent_id=paused_under), fake_execute,
+                         [{"tool_call_id": "call_1", "content": "72F"}],
+                         motet=_mock_motet(command=SimpleNamespace(distributed_context=context)))
+
+        resume("finance.strict", {})                                         # the approver's decision, the API
+        resume("finance.strict", {"oversight_agent_id": "billing.reconciler"})  # sent from inside another turn
+        resume(None, {"oversight_agent_id": "billing.reconciler"})           # a loop no agent's turn started
+        assert seen == ["finance.strict", "finance.strict", None]  # before the Motet-owned calls run
 
     def test_pure_client_resume_omits_motet_owned_tool_observations(self) -> None:
         """Pure externally-owned turns must not ship an empty finalize field."""

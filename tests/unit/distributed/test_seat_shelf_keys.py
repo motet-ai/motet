@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-21
 
 Description:
     The platform's half of sealing a seat's warm snapshot in the bucket: one
@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
@@ -48,6 +49,7 @@ import motet.core.distributed.seats.backends_firecracker as fc_mod
 from motet.core.distributed.seats import shelf_keys as sk
 from motet.core.distributed.seats.backends_firecracker import FirecrackerSeatBackend
 from motet.core.distributed.seats.roles import SeatStart
+from motet.core.security.tenant_key_versions import KeyRow, fingerprint
 
 KEK = bytes(range(100, 132))
 OTHER_KEK = bytes(range(1, 33))
@@ -67,10 +69,17 @@ class _Response:
 def _service(keks: Dict[str, bytes]) -> Any:
     from motet.core.security.encryption_service import EncryptionService
 
-    service = EncryptionService(vault_service=MagicMock())
+    from motet.core.security.vault_service import CredentialAccessResponse
+
+    rows = {f"encryption:tenant:{tenant_id}": KeyRow(key=kek).to_data() for tenant_id, kek in keks.items()}
+    vault = MagicMock()
+    # A wrap under a key no version of the row records makes the service read the row again once.
+    vault.retrieve_credential.side_effect = lambda request: CredentialAccessResponse(
+        success=request.credential_key in rows, credential_data=rows.get(request.credential_key),
+        error_message=None if request.credential_key in rows else "Credential not found")
+    service = EncryptionService(vault_service=vault)
     for tenant_id, kek in keks.items():
-        service._key_cache[tenant_id] = kek
-        service._previous_key_cache[tenant_id] = None
+        service._key_cache[tenant_id] = (KeyRow(key=kek), time.monotonic())
     return service
 
 
@@ -131,8 +140,10 @@ def test_a_minted_key_opens_only_for_its_tenant_and_alias(service: Any) -> None:
 
 def test_a_key_opens_after_its_tenant_kek_is_rotated(service: Any) -> None:
     grant = sk.mint("acme", "worker|acme", service=service)
-    service._key_cache["acme"] = bytes(range(200, 232))  # the new KEK
-    service._previous_key_cache["acme"] = KEK  # the rotation keeps the old one
+    new_kek = bytes(range(200, 232))
+    service._key_cache["acme"] = (KeyRow(key=new_kek, version=2, derivation_version=1,
+                                         versions={1: fingerprint(KEK)}), time.monotonic())
+    service._version_cache[("acme", 1)] = (KEK, time.monotonic())  # the rotation keeps the old one
     assert sk.open_stored(grant.stored(), "acme", "worker|acme", service=service).key == grant.key
 
 
@@ -313,16 +324,21 @@ def test_a_key_survives_two_kek_rotations_because_each_start_rewraps_it(
     backend.start_seat(start)
     first = wire["bodies"][-1]["shelf_key"]
     keks = [KEK, bytes(range(40, 72)), bytes(range(150, 182))]
-    for old, new in zip(keks, keks[1:]):
-        service._key_cache["acme"] = new  # a rotation: the new KEK, the one before kept as previous
-        service._previous_key_cache["acme"] = old
+    for version, (old, new) in enumerate(zip(keks, keks[1:]), start=1):
+        # A rotation: the new KEK current, the one before kept as a version (the older ones not read here).
+        service._key_cache["acme"] = (KeyRow(key=new, version=version + 1, derivation_version=1,
+                                             versions={n + 1: fingerprint(k) for n, k in enumerate(keks[:version])}),
+                                      time.monotonic())
+        service._version_cache.clear()
+        service._version_cache[("acme", version)] = (old, time.monotonic())
         backend.start_seat(start)
         sent = wire["bodies"][-1]["shelf_key"]
         assert sent["key_id"] == first["key_id"] and sent["key"] == first["key"]  # the same key
         stored = json.loads(registry.get("valkey_acme").fields[sk.SHELF_KEY_FIELD])
         assert stored["kek_fingerprint_sha256"] == hashlib.sha256(new).hexdigest()  # wrapped again under the new KEK
         assert sent["wrapped"]["kek_fingerprint_sha256"] == stored["kek_fingerprint_sha256"]  # and so the next manifests
-    # The original KEK is gone (two rotations back): the key still opens from the record.
+    # Only the current KEK is read: the key opens from the record, wrapped again under it.
+    service._version_cache.clear()
     assert sk.key_for_record(registry.get("valkey_acme"), service=service).key == base64.b64decode(first["key"])
 
 
@@ -393,6 +409,31 @@ def test_a_discard_that_drops_the_volume_forgets_its_generations(service: Any, r
     wire["response"] = {"success": True, "volume_deleted": True}
     FirecrackerSeatBackend("http://kvm:9400").discard_seat("ws_1")
     assert sk.volume_seal_state(registry, "ws-1") == (0, 0)
+
+
+def test_the_fences_discard_keeps_the_volumes_copy_and_generations_for_a_blank_restart(
+    service: Any, registry: Any, wire: Dict[str, Any],
+) -> None:
+    """A tenant Valkey refused as stale: its snapshot goes, its volume's bucket copy and generation stay, and the
+    restart is blank, never pulled, and pushes above the copy it replaces."""
+    backend = FirecrackerSeatBackend("http://kvm:9400")
+    sk.confirm_volume_seal(registry, "valkey_acme", 31)
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="fc-host-1",
+                          snapshot_id="valkey-valkey_acme-1797783150", fields={"volume_id": "valkey_acme"})
+    wire["response"] = {"success": True}
+    backend.discard_seat("valkey_acme", "valkey_acme", keep_volume_history=True)
+    forget = wire["bodies"][-1]
+    assert forget["snapshot_id"] == "valkey-valkey_acme-1797783150" and not forget.get("volume_id")
+    assert sk.volume_seal_state(registry, "valkey_acme") == (31, 0) and registry.get("valkey_acme") is None
+    backend.start_seat(SeatStart(role="valkey", seat_id="valkey_acme", tenant_id="acme", snapshot_hint="valkey-old",
+                                 options={"volume_id": "valkey_acme", "valkey_password": "pw", "fresh_volume": True}))
+    start = wire["bodies"][-1]
+    assert start["fresh_volume"] is True and "snapshot_hint" not in start and start["volume_seal_gen"] == 31
+    # A discard without it drops the volume and its generations, as before.
+    sk.confirm_volume_seal(registry, "valkey_acme", 31)
+    wire["response"] = {"success": True, "volume_deleted": True}
+    backend.discard_seat("valkey_acme", "valkey_acme")
+    assert wire["bodies"][-1]["volume_id"] == "valkey_acme" and sk.volume_seal_state(registry, "valkey_acme") == (0, 0)
 
 
 def test_a_release_that_pushed_nothing_for_want_of_a_key_is_pushed_under_the_records_key(
@@ -564,7 +605,8 @@ def test_an_owed_push_gets_its_records_key_and_one_no_record_can_key_is_dropped(
     sent = [(url.rsplit(":9400", 1)[-1], body) for url, body in zip(wire["urls"], wire["bodies"])]
     pushes = [body for path, body in sent if path == "/shelf/push"]
     assert len(pushes) == 1 and pushes[0]["volume_id"] == "ws-1" and pushes[0]["seat_id"] == "workspace_1"
-    assert pushes[0]["shelf_key"]["key_id"] == grant.key_id and pushes[0]["volume_seal_gen"] == 2
+    assert pushes[0]["shelf_key"]["key_id"] == grant.key_id
+    assert (pushes[0]["volume_seal_gen"], pushes[0]["volume_seal_pending"]) == (0, 2)
     assert sk.volume_seal_state(registry, "ws-1")[1] == 3  # the retry's generation is pending until a host confirms it
     drops = {body["ident"]: (body["reason"], body["submitted_at"]) for path, body in sent if path == "/shelf/owed/drop"}
     assert drops == {"ws-2": ("no record", 12.5), "ws-3": ("the seat lives on fc-host-2", 13.5),
@@ -594,3 +636,132 @@ def test_an_owed_push_the_host_did_not_take_is_not_counted_as_sent(
         wire["by_path"] = {"/shelf": shelf, "/shelf/push": push_answer}
         FirecrackerSeatBackend("http://kvm:9400").observe_host()
         assert expected in events, (push_answer, events)
+
+
+# --- which host's copy of a volume is the newest (``VolumeCopy``) ---
+
+
+def _hosts(registry: Any, **states: str) -> None:
+    from motet.core.distributed.seats.registry import SeatHost
+
+    for name, state in states.items():
+        registry.upsert_host(SeatHost(host_id=name.replace("_", "-"), agent_url=f"http://{name}:9400", state=state))
+
+
+def test_the_entry_says_which_hosts_copy_is_the_newest(registry: Any) -> None:
+    assert sk.volume_copy(registry, "vk").newest_on("h1")  # nothing was ever recorded: whoever has a file
+    before, claimed = sk.claim_volume(registry, "vk", "h1")
+    assert claimed == sk.VolumeCopy(host="h1", open=True) and claimed.newest_on("h1") and not claimed.newest_on("h2")
+    sk.unclaim_volume(registry, "vk", before, claimed)
+    assert sk.volume_copy(registry, "vk") == before
+    # A release: the host's copy is the newest until its upload is confirmed, then the bucket's is.
+    sk.claim_volume(registry, "vk", "h1")
+    sk.note_volume_push(registry, "vk", "queued", 1, host_id="h1")
+    assert sk.volume_copy(registry, "vk") == sk.VolumeCopy(gen=0, pending=1, host="h1")
+    sk.confirm_volume_seal(registry, "vk", 1)
+    assert sk.volume_copy(registry, "vk") == sk.VolumeCopy(gen=1) and not sk.volume_copy(registry, "vk").newest_on("h1")
+    # A confirmation while the seat runs again leaves the claim; a release that wrote nothing gives it up.
+    sk.claim_volume(registry, "vk", "h2")
+    sk.confirm_volume_seal(registry, "vk", 1)
+    assert sk.volume_copy(registry, "vk") == sk.VolumeCopy(gen=1, host="h2", open=True)
+    sk.note_volume_push(registry, "vk", "unchanged", 1, host_id="h2")
+    assert sk.volume_copy(registry, "vk") == sk.VolumeCopy(gen=1)
+    # An answer noted after the push it names was confirmed changes nothing newer.
+    sk.claim_volume(registry, "vk", "h2")
+    sk.confirm_volume_seal(registry, "vk", 2)
+    sk.note_volume_push(registry, "vk", "queued", 2, host_id="h2")
+    assert sk.volume_copy(registry, "vk") == sk.VolumeCopy(gen=2)
+    # Only the host that holds the claim can drop it, and an entry changed since is not put back.
+    before, claimed = sk.claim_volume(registry, "vk", "h1")
+    sk.drop_volume_claim(registry, "vk", "h2")
+    assert sk.volume_copy(registry, "vk") == claimed
+    sk.claim_volume(registry, "vk", "h2")
+    sk.unclaim_volume(registry, "vk", before, claimed)
+    assert sk.volume_copy(registry, "vk").host == "h2"
+    sk.drop_volume_claim(registry, "vk", "h2")
+    assert sk.volume_copy(registry, "vk") == sk.VolumeCopy(gen=2)
+
+
+def test_a_start_is_refused_where_the_newest_copy_is_not_unless_its_host_is_lost(
+        service: Any, registry: Any, wire: Dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    _hosts(registry, fc_host_1="active", h2="active")
+    sk.confirm_volume_seal(registry, "vk-acme", 3)
+    sk.claim_volume(registry, "vk-acme", "h2")
+    backend = FirecrackerSeatBackend("http://kvm:9400")
+    answer = backend.start_seat(_valkey_start())
+    assert (answer["success"], answer["note"], answer["volume_host"]) == (False, "volume_elsewhere", "h2")
+    assert wire["bodies"] == [] and sk.volume_copy(registry, "vk-acme").host == "h2"  # nothing was asked of the host
+    # Its host given up on: the bucket's copy, and what the lost host may still upload ranks below this seat's.
+    errors: list = []
+    monkeypatch.setattr(fc_mod.logger, "error", lambda event, **kw: errors.append((event, kw)))
+    _hosts(registry, h2="lost")
+    assert backend.start_seat(_valkey_start())["success"]
+    body = wire["bodies"][-1]
+    assert (body["volume_seal_gen"], body["volume_seal_pending"], body["volume_local"]) == (3, 4, False)
+    assert sk.volume_copy(registry, "vk-acme") == sk.VolumeCopy(gen=3, pending=4, host="fc-host-1", open=True)
+    assert [(e, kw["lost_host"]) for e, kw in errors] == [("volume_newest_copy_lost", "h2")]
+
+
+@pytest.mark.parametrize("note, stays", [("no_capacity", False), ("host_unreachable", False), ("timed_out", True)])
+def test_a_start_that_never_ran_leaves_the_newest_copy_where_it_was(
+        service: Any, registry: Any, wire: Dict[str, Any], note: str, stays: bool) -> None:
+    sk.confirm_volume_seal(registry, "vk-acme", 3)
+    wire["response"] = {"success": False, "note": note, "error": note}
+    assert not FirecrackerSeatBackend("http://kvm:9400").start_seat(_valkey_start())["success"]
+    assert (sk.volume_copy(registry, "vk-acme").host == "fc-host-1") is stays  # an unanswered start may have run
+
+
+@pytest.mark.parametrize("note, found", [("no_capacity", False), ("timed_out", True)])
+def test_a_volume_seats_first_start_is_recorded_before_it_is_sent(
+        service: Any, registry: Any, wire: Dict[str, Any], note: str, found: bool) -> None:
+    """Its answer may be lost and the seat run on: the record is where its host, volume and shelf key are found again."""
+    wire["response"] = {"success": False, "note": note, "error": note}
+    FirecrackerSeatBackend("http://kvm:9400").start_seat(_valkey_start())
+    record = registry.get("valkey_acme")
+    assert (record is not None) is found
+    if record is not None:
+        assert (record.state, record.host_id, record.fields["volume_id"]) == ("stopped", "fc-host-1", "vk-acme")
+        grant = sk.key_for_record(record, service=service)  # what a push of the volume is asked for under
+        assert grant is not None and grant.key_id == wire["bodies"][0]["shelf_key"]["key_id"]
+
+
+def test_a_volume_seat_running_where_its_last_start_went_is_recorded_there(
+        service: Any, registry: Any, wire: Dict[str, Any]) -> None:
+    """Released on a host since lost, then started here by a call that was never answered: the next start finds it running."""
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="fc-host-9", fields={"volume_id": "vk-acme"})
+    registry.record_release("valkey_acme", "stopped")
+    sk.claim_volume(registry, "vk-acme", "fc-host-1")
+    wire["response"] = {"success": True, "note": "already_running"}
+    FirecrackerSeatBackend("http://kvm:9400").start_seat(_valkey_start())
+    record = registry.get("valkey_acme")
+    assert (record.state, record.host_id) == ("running", "fc-host-1")
+
+
+def test_a_volume_entry_that_cannot_be_read_fails_the_start(
+        service: Any, registry: Any, wire: Dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fc_mod, "volume_copy", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("valkey down")))
+    answer = FirecrackerSeatBackend("http://kvm:9400").start_seat(_valkey_start())
+    assert not answer["success"] and answer["note"] == "volume_seal_unavailable" and wire["bodies"] == []
+
+
+def test_a_push_that_finds_nothing_newer_on_the_host_leaves_the_buckets_copy_the_newest(
+        service: Any, registry: Any, wire: Dict[str, Any]) -> None:
+    grant = sk.mint("acme", "workspace|acme|ws-1", service=service)
+    registry.record_start("workspace_1", role="workspace", tenant_id="acme", host_id="fc-host-1",
+                          fields={"volume_id": "ws-1", sk.SHELF_KEY_FIELD: grant.stored()})
+    registry.record_release("workspace_1", "stopped")
+    record, backend = registry.get("workspace_1"), FirecrackerSeatBackend("http://kvm:9400")
+    for answer in ({"volume_pushed": True, "volume_note": "in_bucket"},
+                   {"volume_pushed": True, "volume_note": "superseded",
+                    "volume_push": {"state": "superseded", "volume_id": "ws-1", "gen": 1}}):
+        sk.confirm_volume_seal(registry, "ws-1", 2)
+        sk.claim_volume(registry, "ws-1", "fc-host-1")
+        wire["response"] = {"success": True, **answer}
+        backend.push_snapshot("", volume_id="ws-1", record=record)
+        assert sk.volume_copy(registry, "ws-1") == sk.VolumeCopy(gen=2)
+    # One that landed while it waited is confirmed at the generation the host says is in the bucket, not the planned one.
+    sk.claim_volume(registry, "ws-1", "fc-host-1")
+    wire["response"] = {"success": True, "volume_pushed": True, "volume_sealed_gen": 3,
+                        "volume_push": {"state": "queued", "volume_id": "ws-1", "gen": 3}}
+    backend.push_snapshot("", volume_id="ws-1", record=record, wait_seconds=5)
+    assert sk.volume_copy(registry, "ws-1") == sk.VolumeCopy(gen=3)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-18
 
 Description:
     Pins POST /api/v1/grants/exchange: only a seat lease authenticates; a
@@ -27,6 +27,7 @@ Usage:
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Optional
 
@@ -174,6 +175,92 @@ async def test_an_admin_disables_a_principal_and_its_grants_stop_renewing(ring, 
     assert err.value.status_code == 403 and "principal_disabled" in err.value.detail
     await grants_api.enable_principal("u1", tenant_id=None, principal=admin)
     assert (await _exchange(registry, "core_w1", held)).grant
+
+
+@pytest.mark.asyncio
+async def test_disabling_and_enabling_write_the_cut_off_the_api_reads_for_a_providers_token(
+        _revocations, memory_records) -> None:
+    from motet.core.records.postgres import RecordError
+    from motet.core.security.principal_cutoffs import REFUSAL_DISABLED, REFUSAL_REVOKED, token_refusal
+    from motet.core.types import Principal
+
+    admin = Principal(id="admin-1", roles=["tenant-admin"], tenant_id="acme")
+    person = "idp:portal:user-1"
+    await grants_api.disable_principal(person, tenant_id=None, principal=admin)
+    assert token_refusal("acme", person, issued_at=time.time()) == REFUSAL_DISABLED
+    await grants_api.enable_principal(person, tenant_id=None, principal=admin)
+    assert token_refusal("acme", person, issued_at=time.time() - 60) == REFUSAL_REVOKED
+    # A record that cannot be written is the caller's to retry; commands have stopped by then.
+    memory_records["principal_cutoffs"].fail = RecordError("catalog down")
+    with pytest.raises(HTTPException) as err:
+        await grants_api.disable_principal(person, tenant_id=None, principal=admin)
+    assert err.value.status_code == 503
+    assert (await grants_api.list_disabled_principals(tenant_id=None, principal=admin)).principals == [person]
+    # Nobody disables themself: an admin who did could not sign in to undo it.
+    memory_records["principal_cutoffs"].fail = None
+    with pytest.raises(HTTPException) as err:
+        await grants_api.disable_principal("admin-1", tenant_id=None, principal=admin)
+    assert err.value.status_code == 400 and "yourself" in err.value.detail
+    assert token_refusal("acme", "admin-1", issued_at=time.time()) is None
+
+
+@pytest.mark.asyncio
+async def test_signing_a_person_out_revokes_their_tokens_and_ends_the_sign_ins_the_stack_holds(
+        _revocations, memory_records, monkeypatch) -> None:
+    from motet.core.records.postgres import RecordError
+    from motet.core.security import sign_in_sessions
+    from motet.core.security.principal_cutoffs import REFUSAL_REVOKED, token_refusal
+    from motet.core.types import Principal
+    from motet.interfaces.api.v1 import auth as auth_api
+    from tests.fixtures.memory_redis import MemoryRedis
+
+    monkeypatch.setenv("MOTET_VAULT_MASTER_KEY", "unit-test-master-key-0123456789abcdef")
+    sign_ins = MemoryRedis()
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_sync_redis_client", lambda *_a, **_k: sign_ins)
+    known = {"u1": True, "idp:portal:user-1": True, "typo": False}
+    monkeypatch.setattr(grants_api, "_seen", lambda tenant_id, principal_id: known.get(principal_id))
+    ended_at_provider: list = []
+
+    async def _end(cfg, refresh_tokens):
+        ended_at_provider.append(sorted(refresh_tokens))
+
+    monkeypatch.setattr(auth_api, "_end_at_identity_provider", _end)
+    browser = sign_in_sessions.start(sign_ins, "u1", "sid-1", "rt-browser", ttl_seconds=1800)
+    cli = sign_in_sessions.start(sign_ins, "u1", "sid-2", "rt-cli", ttl_seconds=1800)
+    other = sign_in_sessions.start(sign_ins, "u2", "sid-9", "rt-other", ttl_seconds=1800)
+    admin = Principal(id="admin-1", roles=["tenant-admin"], tenant_id="acme")
+    with pytest.raises(HTTPException) as err:
+        await grants_api.sign_out_principal("u1", tenant_id=None, principal=Principal(id="u9", roles=["user"],
+                                                                                      tenant_id="acme"))
+    assert err.value.status_code == 403
+
+    out = await grants_api.sign_out_principal("u1", tenant_id=None, principal=admin)
+    assert (out.tenant_id, out.principal_id, out.signed_out, out.sessions_ended, out.seen) == (
+        "acme", "u1", True, 2, True)
+    assert token_refusal("acme", "u1", issued_at=time.time() - 60) == REFUSAL_REVOKED
+    assert (await grants_api.list_disabled_principals(tenant_id=None, principal=admin)).principals == []
+    for handle in (browser, cli):
+        with pytest.raises(sign_in_sessions.SignInEnded):
+            sign_in_sessions.claim(sign_ins, handle)
+    assert sign_in_sessions.claim(sign_ins, other).idp_refresh_token == "rt-other"
+    assert ended_at_provider == [["rt-browser", "rt-cli"]]
+
+    # A person an identity provider of the organization signs in has no sign-in here: their tokens are revoked.
+    theirs = await grants_api.sign_out_principal("idp:portal:user-1", tenant_id=None, principal=admin)
+    assert (theirs.signed_out, theirs.sessions_ended) == (True, 0)
+    assert token_refusal("acme", "idp:portal:user-1", issued_at=time.time() - 60) == REFUSAL_REVOKED
+    # An id the organization has never seen ends nobody's sign-in, whoever holds that id elsewhere.
+    sign_in_sessions.start(sign_ins, "typo", "sid-3", "rt-elsewhere", ttl_seconds=1800)
+    unknown = await grants_api.sign_out_principal("typo", tenant_id=None, principal=admin)
+    assert (unknown.signed_out, unknown.sessions_ended, unknown.seen) == (True, 0, False)
+    assert len(ended_at_provider) == 2 and ended_at_provider[1] == []
+    # A stamp that cannot be written ends nothing.
+    again = sign_in_sessions.start(sign_ins, "u1", "sid-4", "rt-again", ttl_seconds=1800)
+    memory_records["principal_cutoffs"].fail = RecordError("catalog down")
+    with pytest.raises(HTTPException) as err:
+        await grants_api.sign_out_principal("u1", tenant_id=None, principal=admin)
+    assert err.value.status_code == 503
+    assert sign_in_sessions.claim(sign_ins, again).idp_refresh_token == "rt-again"
 
 
 @pytest.mark.asyncio

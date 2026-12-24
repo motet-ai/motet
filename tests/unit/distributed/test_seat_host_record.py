@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-20
+Last Modified: 2026-12-17
 
 Description:
     The seat hosts' durable record (``catalog.seat_hosts``) beside the live
@@ -14,7 +14,8 @@ Description:
     when the record cannot take it and the registry's own writes go on;
     the rebuild puts back the hosts Valkey lost and records the ones the
     record lacks, once per lost sentinel; the agent's hardware reaches the
-    host's row through the observation.
+    host's row through the observation; a forgotten host leaves the record
+    first, and stays everywhere when the record cannot take it.
 
 Dependencies:
     - pytest; the unit tests' autouse in-memory records (``seat_hosts``)
@@ -85,6 +86,9 @@ class _Down(hr.SeatHostRecord):
     def put(self, row: hr.SeatHostRow) -> None:
         raise self.exc
 
+    def delete(self, host_id: str) -> None:
+        raise self.exc
+
 
 @pytest.mark.parametrize("exc", [CatalogUnavailable("no catalog URL"), RuntimeError("connection refused")])
 def test_an_operators_write_fails_without_the_record_and_the_registrys_own_go_on(exc: Exception) -> None:
@@ -120,6 +124,27 @@ def test_the_rebuild_puts_back_what_valkey_lost_and_records_what_the_record_lack
     assert hr.rebuild_seat_hosts(redis, fresh, record) == {"status": "current"}
     # A second rebuild finds nothing to do.
     assert hr.rebuild_seat_hosts(redis, fresh, record, force=True) == {"status": "rebuilt", "restored": [], "recorded": []}
+
+
+def test_a_forgotten_host_is_not_brought_back_by_a_rebuild(record: Any) -> None:
+    registry = SeatRegistry(MemorySeatStore())
+    registry.upsert_host(_seat2(), required=True)
+    registry.record_observation("dev-ovh-seat-2", {"running_seat_ids": []})
+    registry.record_start("core_1", role="worker", tenant_id="acme", host_id="dev-ovh-seat-2")
+    assert registry.forget_host("dev-ovh-seat-2") is False and record.get("dev-ovh-seat-2") is not None
+    registry.record_discard("core_1")
+    assert registry.forget_host("dev-ovh-seat-2") is True
+    assert registry.list_hosts() == [] and registry.host_observation("dev-ovh-seat-2") is None
+    assert hr.rebuild_seat_hosts(MemoryRedis(), registry, record, force=True) == {"status": "rebuilt", "restored": [], "recorded": []}
+    assert registry.forget_host("dev-ovh-seat-2") is False  # already gone
+
+
+def test_a_host_the_record_cannot_drop_stays_listed() -> None:
+    registry = SeatRegistry(MemorySeatStore(), host_record=_Down(RuntimeError("connection refused")))
+    registry.upsert_host(_seat2())
+    with pytest.raises(RuntimeError):
+        registry.forget_host("dev-ovh-seat-2")
+    assert [h.host_id for h in registry.list_hosts()] == ["dev-ovh-seat-2"]
 
 
 def test_the_agents_hardware_reaches_the_hosts_row_through_the_observation() -> None:

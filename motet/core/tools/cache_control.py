@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-22
 
 Description:
     Response-level freshness for tool observations, shaped like HTTP
@@ -40,7 +40,7 @@ Usage:
     - This is freshness, not a stall rail. A cache hit is cheap; shopping
       new URLs is unchanged.
     - ``inherit_snapshot_cache`` copies child snapshot-tool *keys* onto
-      a parent after ``core.spawn_agents``. The parent does not get the
+      a parent after ``core.spawn_agents`` or ``core.ask_agent``. The parent does not get the
       child's page body — that lives in the child's loop. An inherited
       hit is a refetch veto that points at the spawn observation. When
       the child offloaded the fetch, the entry also carries
@@ -250,7 +250,7 @@ def cached_observation_text(
 
     A local hit assumes the earlier tool observation is still in this
     transcript. An inherited spawn hit does not — the child loop held
-    the page. Point at the spawn_agents observation, and at the child's
+    the page. Point at the sub-agent's result, and at the child's
     tool artifact when one was stored, instead of a missing body.
     """
     aid = (artifact_id or "").strip()
@@ -264,7 +264,7 @@ def cached_observation_text(
         return (
             f"{CACHE_NOTICE_PREFIX} A sub-agent already fetched this "
             f"{tool_name} call with these arguments. Use the "
-            f"core.spawn_agents observation.{pointer} Do not refetch."
+            f"sub-agent's result.{pointer} Do not refetch."
         )
     return (
         f"{CACHE_NOTICE_PREFIX} Fresh. Same result as the earlier {tool_name} "

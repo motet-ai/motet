@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     A schedule fires its target through the invoker's ``execute_command``,
@@ -89,8 +89,7 @@ class _Storage:
         self.due.append(when)
 
 
-def _immediate(monkeypatch: pytest.MonkeyPatch, decision: Any, *, tenant_id: str = "acme",
-               target_worker_id: Any = None) -> Dict[str, Any]:
+def _immediate(monkeypatch: pytest.MonkeyPatch, decision: Any, *, tenant_id: str = "acme") -> Dict[str, Any]:
     """An immediate schedule for ``tenant_id`` stored due now, routing answering ``decision``."""
     now = datetime.now(timezone.utc)
     schedule = ScheduleMetadata(schedule_id="s1", command_id="c1", command_type="core.agent_turn",
@@ -113,7 +112,6 @@ def _immediate(monkeypatch: pytest.MonkeyPatch, decision: Any, *, tenant_id: str
     monkeypatch.setattr(ScheduleCommand, "_mark_immediate_schedule_dispatched",
                         lambda self, sid: world["marked"].append(sid))
     command = ScheduleCommand.__new__(ScheduleCommand)
-    command.data = SimpleNamespace(target_worker_id=target_worker_id)
     world["target"] = SimpleNamespace(
         command_id="target-1", get_command_type=lambda: "core.agent_turn",
         distributed_context=SimpleNamespace(tenant_id=tenant_id, timeout_seconds=60),
@@ -159,10 +157,8 @@ def test_an_immediate_target_the_check_already_fired_is_not_fired_twice(monkeypa
     assert world["fires"] == [] and world["enqueued"] == []
 
 
-@pytest.mark.parametrize("tenant_id,target_worker_id", [("platform", None), ("acme", "acme_seat_9")])
-def test_an_immediate_target_no_wake_can_help_still_fails_the_call(monkeypatch, wakes, tenant_id,
-                                                                    target_worker_id) -> None:
-    world = _immediate(monkeypatch, _NO_ROUTE, tenant_id=tenant_id, target_worker_id=target_worker_id)
+def test_an_immediate_target_no_wake_can_help_still_fails_the_call(monkeypatch, wakes) -> None:
+    world = _immediate(monkeypatch, _NO_ROUTE, tenant_id="platform")
     with pytest.raises(RuntimeError, match="no eligible worker for core.agent_turn"):
         world["dispatch"]()
     assert world["fires"] == [] and world["enqueued"] == [] and wakes == []

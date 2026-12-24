@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for ``motet.core.data_migrations.runner`` over an in-memory
@@ -321,6 +321,47 @@ def test_a_run_for_named_tenants_wakes_them_and_records_no_pending(monkeypatch: 
     assert record.pending() == {} and record.rows == {} and sleep.stamped == []
 
 
+def test_a_plan_leaves_sleeping_tenants_out_names_them_and_records_nothing(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """A dry run reaches the tenants a deploy would: reading a sleeping one fails it on that Valkey's ASLEEP."""
+    from motet.core.data_migrations.__main__ import _print_result
+
+    sleep = _Sleep(monkeypatch, asleep={"globex"}, mapped={"acme", "globex"})
+    record = MemoryDataMigrationRecord()
+    tenant_data, platform_data = _Seen("0001_tenant"), _Seen("0002_platform", reaches=False)
+    checked: List[Any] = []
+    ctx = MigrationContext(redis=_Valkey(), encryption_service=object())
+
+    result = run_migrations(ctx, record, apply=False, registry=[tenant_data.as_migration(record),
+                                                                 platform_data.as_migration(record)],
+                            check_indexes=lambda _r, apply, tenants: checked.append((apply, tenants)) or [],
+                            index_fingerprint=lambda: "fp1")
+
+    awake = ["acme", "discovery-tenant", "platform"]
+    assert result.ok and result.asleep == ["globex"] and sleep.woken == []
+    assert tenant_data.tenants == [awake] and tenant_data.left_asleep == [["globex"]]
+    assert platform_data.tenants == [None] and checked == [(False, awake)]
+    assert record.rows == {} and record.pending() == {} and result.pending == {} and sleep.stamped == []
+    assert ctx.redis.get("motet:data_migrations:generation") is None
+    _print_result(result, limited=False)
+    assert "1 tenant(s) slept through this run and were not looked at (--tenant wakes and plans one): globex" in (
+        capsys.readouterr().out)
+
+
+def test_a_plan_for_named_tenants_wakes_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.distributed.tenant_valkey_sleep import waking_scope
+
+    sleep = _Sleep(monkeypatch, asleep={"globex"}, mapped={"acme", "globex"})
+    scopes: List[Any] = []
+    migration = DataMigration(id="0001_tenant", description="", reaches_tenant_valkeys=True,
+                              run=lambda ctx, apply: scopes.append((ctx.tenants, apply, waking_scope())) or [])
+    record = MemoryDataMigrationRecord()
+    result = run_migrations(MigrationContext(redis=_Valkey(), encryption_service=object(), tenants=["globex"]), record,
+                            apply=False, registry=[migration], check_indexes=_indexes([]))
+    assert result.ok and result.asleep == [] and sleep.woken == [["globex"]]
+    assert scopes == [(["globex"], False, frozenset({"globex"}))] and record.rows == {}
+
+
 def test_a_stamp_the_gateway_refuses_does_not_fail_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Host gateways on the previous build refuse the stamp key: the migrations are still recorded."""
     import motet.core.data_migrations.tenant_level as tenant_level
@@ -338,3 +379,13 @@ def test_a_stamp_the_gateway_refuses_does_not_fail_the_run(monkeypatch: pytest.M
     assert result.ok and result.applied == ["0001_tenant"] and "0001_tenant" in record.rows
     # Written all the same: a tenant that slept through this run must not find its older stamp equal to it.
     assert ctx.redis.get("motet:data_migrations:generation")
+
+
+def test_the_index_check_names_every_tenant_when_none_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unnamed check lists the Valkeys the process has reached: a deploy's new process has reached none."""
+    _Sleep(monkeypatch, asleep=set(), mapped={"acme", "globex"})
+    checked: List[Any] = []
+    run_migrations(MigrationContext(redis=_Valkey(), encryption_service=object()), MemoryDataMigrationRecord(),
+                   apply=True, registry=[], check_indexes=lambda _r, _a, tenants: checked.append(tenants) or [],
+                   index_fingerprint=lambda: "fp1")
+    assert checked == [["acme", "discovery-tenant", "globex", "platform"]]

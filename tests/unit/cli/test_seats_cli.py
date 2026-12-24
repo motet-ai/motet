@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-16
 
 Description:
     ``motet seats``: each verb calls the matching admin endpoint, the
@@ -61,7 +61,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> List[Dict[str, Any]]:
     calls: List[Dict[str, Any]] = []
     responses = {
         ("GET", f"{API}/api/v1/seats"): {"seats": [_seat("core_w1", "worker"), _seat("mcp_1", "mcp_server", service_id="weather"), _seat("workspace_1", "workspace", owner="core_w1")], "count": 3},
-        ("GET", f"{API}/api/v1/seats/hosts"): {"hosts": [{"host_id": "fc-host-1", "state": "active", "agent_url": "http://fc:9400", "intended_running": 2, "observation": {"running_seat_ids": ["core_w1"], "vault_mode": "lease", "admission": {"committed_ratio": 1.5}}, "observation_age_seconds": 40, "observation_fresh": True}]},
+        ("GET", f"{API}/api/v1/seats/hosts"): {"hosts": [{"host_id": "fc-host-1", "state": "active", "agent_url": "http://fc:9400", "intended_running": 2, "observation": {"running_seat_ids": ["core_w1"], "admission": {"committed_ratio": 1.5}}, "observation_age_seconds": 40, "observation_fresh": True}]},
         ("GET", f"{API}/api/v1/seats/core_w1"): {"seat": _seat("core_w1", "worker")},
         ("GET", f"{API}/api/v1/tenants/acme/seats"): {"tenant_id": "acme", "desired_workers": 2, "ready_workers": ["core_w1"], "idle_ttl_seconds": None, "idle_for_seconds": None, "by_role": {"worker": [_seat("core_w1", "worker")]}},
         ("POST", f"{API}/api/v1/tenants/acme/seats/release"): {"status": "success", "result": {"hibernated": "core_w1"}},
@@ -116,7 +116,7 @@ def test_list_prints_a_line_per_seat_and_passes_filters(api: List[Dict[str, Any]
 def test_hosts_and_get_and_tenant(api: List[Dict[str, Any]]) -> None:
     runner = CliRunner()
     hosts = runner.invoke(seats_group, ["hosts", "--api-url", API])
-    assert hosts.exit_code == 0 and "fc-host-1" in hosts.output and "vault=lease" in hosts.output and "40s ago" in hosts.output
+    assert hosts.exit_code == 0 and "fc-host-1" in hosts.output and "40s ago" in hosts.output
     got = runner.invoke(seats_group, ["get", "core_w1", "--api-url", API])
     assert got.exit_code == 0 and '"seat_id": "core_w1"' in got.output
     tenant = runner.invoke(seats_group, ["tenant", "acme", "--api-url", API])

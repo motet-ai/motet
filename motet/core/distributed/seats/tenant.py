@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-21
 
 Description:
     Scale-from-zero seat orchestration for a provisioned tenant compute
@@ -553,46 +553,6 @@ def _retire_blank_stream(seat_id: str, tenant_id: str) -> None:
                        error=str(exc), error_type=type(exc).__name__)
 
 
-def _find_blank_to_claim(worker_id: Optional[str]) -> Optional[str]:
-    from motet.core.distributed.worker_readiness import get_readiness_service
-
-    readiness = get_readiness_service()
-    running = _UNSET  # host shelf, fetched once and only if a candidate needs it
-
-    def _alive(info: Any) -> bool:
-        nonlocal running
-        if running is _UNSET:
-            running = _running_seat_ids()
-        if str(getattr(info, "lifecycle_backend", "") or "") != "firecracker":
-            # On a Firecracker deployment a claimable blank is a seat the
-            # host is running. An unstamped row it is not running (a golden
-            # boot's registration, a seat started outside the lifecycle
-            # service) is skipped, not removed: it may be a worker this
-            # backend does not own.
-            if running is not None and str(info.worker_id) not in running:
-                logger.warning("ensure_tenant_seat_blank_not_on_host", worker_id=info.worker_id)
-                return False
-            return True
-        if _is_ghost_seat(info, running=running):
-            # A claim sent to a seat the host is not running waits out the
-            # whole command timeout (8 minutes on dev-ec2).
-            logger.warning("ensure_tenant_seat_ghost_row_removed", worker_id=info.worker_id)
-            readiness.remove_worker(info.worker_id)
-            return False
-        return True
-
-    if worker_id:
-        info = readiness.get_worker_info(worker_id)
-        if info is not None and _assignment_of(info) == "unassigned" and _alive(info):
-            return worker_id
-        return None
-    # A blank is no tenant's yet: its row is among the unprefixed ones.
-    for wid, info in readiness.get_tenant_workers(None).items():
-        if _assignment_of(info) == "unassigned" and _alive(info):
-            return wid
-    return None
-
-
 _UNSET: Any = object()
 
 
@@ -690,12 +650,12 @@ _LINKED_SEAT_LOCK_TTL_S = 300
 
 def _acquire_seat_lock(tenant_id: str, ttl_seconds: int) -> Any:
     from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
-    from motet.core.workers.platform_member import seat_lock_holder
+    from motet.core.workers.platform_member import member_lock_holder
 
     # On a platform member the lock names the member, so a member taking
     # over can drop the locks a lost one held.
     return acquire_distributed_lock_sync(
-        SEAT_LOCK_CLIENT_ID, tenant_seat_lock_key(tenant_id), lock_value=seat_lock_holder(), ttl_seconds=ttl_seconds
+        SEAT_LOCK_CLIENT_ID, tenant_seat_lock_key(tenant_id), lock_value=member_lock_holder(), ttl_seconds=ttl_seconds
     )
 
 
@@ -711,10 +671,10 @@ def seat_lock_key(seat_id: str) -> str:
 
 def _acquire_one_seat_lock(seat_id: str, ttl_seconds: int) -> Any:
     from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
-    from motet.core.workers.platform_member import seat_lock_holder
+    from motet.core.workers.platform_member import member_lock_holder
 
     return acquire_distributed_lock_sync(
-        SEAT_LOCK_CLIENT_ID, seat_lock_key(seat_id), lock_value=seat_lock_holder(), ttl_seconds=ttl_seconds
+        SEAT_LOCK_CLIENT_ID, seat_lock_key(seat_id), lock_value=member_lock_holder(), ttl_seconds=ttl_seconds
     )
 
 
@@ -1395,55 +1355,8 @@ def _ensure_tenant_seat_locked(
     lifecycle = get_lifecycle_service()
     backend = lifecycle._backend
 
-    # Lease mode (vault note §6a, D5): an already-running blank woke for
-    # nobody and holds no lease, so it cannot read a tenant KEK. Always
-    # wake one for the tenant instead — a restore is ~0.1 s, so a
-    # pre-warmed pool buys nothing, and there is one delivery path.
-    lease_mode = backend.vault_mode() == "lease"
-    blank_id = None if lease_mode else _find_blank_to_claim(worker_id)
-    if blank_id:
-        _wait_for_ready(blank_id, timeout_seconds=wait_timeout_seconds)
-        if claim_blank is None:
-            raise RuntimeError(
-                "claim_blank callback is required to claim a blank worker"
-            )
-        # Routing trusts the registry's tenant, not the roster the claim
-        # makes the worker write; record it first.
-        from motet.core.distributed.seats.registry import get_seat_registry
-
-        get_seat_registry().set_tenant(blank_id, tid)
-        claim_result: Optional[Dict[str, Any]] = claim_blank(blank_id, tid)
-        _wait_for_assignment(blank_id, tid, timeout_seconds=wait_timeout_seconds)
-        _retire_blank_stream(blank_id, tid)
-        hibernate_result = _maybe_hibernate_after_claim(
-            backend, worker_id=blank_id, tenant_id=tid
-        )
-        path = (
-            "claim_and_hibernate"
-            if hibernate_result is not None
-            else "claim_running_blank"
-        )
-        logger.info(
-            "ensure_tenant_seat_claimed_running_blank",
-            tenant_id=tid,
-            worker_id=blank_id,
-            path=path,
-            requested_by=requested_by,
-        )
-        out: Dict[str, Any] = {
-            "tenant_id": tid,
-            "worker_id": blank_id,
-            "path": path,
-            "backend": "firecracker",
-            "claimed": True,
-            "claim": claim_result,
-        }
-        if hibernate_result is not None:
-            out["hibernate"] = hibernate_result
-            out["snapshot_id"] = hibernate_result.get("snapshot_id")
-            out["shelf"] = "tenant"
-        return out
-
+    # A seat is always woken for its tenant: one already running for nobody
+    # holds no vault lease and could not read the tenant's key.
     # A released worker is discarded or hibernated; a tenant snapshot restores under any id.
     seat_id = (worker_id or "").strip() or mint_tenant_seat_id()
 
@@ -3088,23 +3001,29 @@ def ensure_device_broker_seat(
 _VALKEY_SEAT_LOCK_WAIT_S = 60.0
 
 
-def ensure_tenant_valkey_seat(*, tenant_id: str, password: str, size_class: str = VALKEY_DEFAULT_CLASS) -> Dict[str, Any]:
+def ensure_tenant_valkey_seat(
+    *, tenant_id: str, password: str, size_class: str = VALKEY_DEFAULT_CLASS, blank: bool = False,
+) -> Dict[str, Any]:
     """Start or wake ``tenant_id``'s Valkey and wait until it serves; where the host's gateway reaches it (``service``).
 
     Under the seat's own lock, through ``start_gated``, which waits on no
     record restore for this seat: it is where they are restored to. Its volume is named after the seat, so
     every start finds the tenant's AOF; a warm version resumes Valkey, the
-    class's golden starts it cold on the volume. Raises when the start fails.
+    class's golden starts it cold on the volume. ``blank`` starts it cold on
+    an empty volume that is never pulled from the bucket (the restart after
+    the fence refused a stale copy). Raises when the start fails.
     """
     from motet.core.distributed.seats.lifecycle import get_lifecycle_service
 
     tid = normalize_tenant_id(tenant_id)
     seat_id = valkey_seat_id(tid)
-    start = SeatStart(role=VALKEY_SEAT_ROLE, seat_id=seat_id, tenant_id=tid,
-                      options={"volume_id": seat_id, "size_class": size_class, "valkey_password": password})
+    options: Dict[str, Any] = {"volume_id": seat_id, "size_class": size_class, "valkey_password": password}
+    if blank:
+        options["fresh_volume"] = True
+    start = SeatStart(role=VALKEY_SEAT_ROLE, seat_id=seat_id, tenant_id=tid, options=options)
     asked = time.monotonic()
-    with _TenantSeatLock(tid, seat_id=seat_id, wait_seconds=_VALKEY_SEAT_LOCK_WAIT_S,
-                         ttl_seconds=int(_VALKEY_SEAT_LOCK_WAIT_S * 3)):
+    # Held long enough for a start that first waits for another host to upload the volume (``VOLUME_WAIT_S``).
+    with _TenantSeatLock(tid, seat_id=seat_id, wait_seconds=_VALKEY_SEAT_LOCK_WAIT_S, ttl_seconds=_LINKED_SEAT_LOCK_TTL_S):
         locked = time.monotonic()
         answer = start_gated(get_lifecycle_service()._backend, start)
         started = time.monotonic()
@@ -3138,14 +3057,21 @@ def sleep_tenant_valkey_seat(
 
 
 def discard_tenant_valkey_seat(*, tenant_id: str) -> Dict[str, Any]:
-    """Stop ``tenant_id``'s Valkey and forget its volume and warm versions: a deleted tenant's data goes with it."""
+    """Stop ``tenant_id``'s Valkey and forget it and its warm versions, for a blank restart (the fence's).
+
+    Its volume's bucket copy and generation stay (``keep_volume_history``):
+    the blank restart's first push goes up at the next generation and
+    replaces that copy, so no delete still queued on a host can remove it,
+    and a pull of the old copy before then is refused by the fence again.
+    """
     from motet.core.distributed.seats.lifecycle import get_lifecycle_service
 
     tid = normalize_tenant_id(tenant_id)
     seat_id = valkey_seat_id(tid)
     with _TenantSeatLock(tid, seat_id=seat_id, wait_seconds=_VALKEY_SEAT_LOCK_WAIT_S,
                          ttl_seconds=int(_VALKEY_SEAT_LOCK_WAIT_S * 3)):
-        return {**get_lifecycle_service()._backend.discard_seat(seat_id, seat_id), "seat_id": seat_id}
+        answer = get_lifecycle_service()._backend.discard_seat(seat_id, seat_id, keep_volume_history=True)
+        return {**answer, "seat_id": seat_id}
 
 
 # --- the roll after a deploy: one seat out of service without cutting its work ---

@@ -9,6 +9,8 @@ For a developer who runs the whole Motet stack on their own machine, to evaluate
 Before you begin, ensure you have:
 
 - **Python 3.14** installed (the repo's `.python-version`; `uv sync` uses an installed 3.14 or downloads one)
+- **A C compiler** (`uv sync` builds one small package from source): the Xcode Command Line Tools on macOS
+  (`xcode-select --install`), `build-essential` on Debian and Ubuntu
 - **[uv](https://docs.astral.sh/uv/)** installed
 - **Docker** and **Docker Compose** installed
 - **Git** installed
@@ -81,7 +83,7 @@ MOTET_ANTHROPIC_API_KEY=your-anthropic-key-here
 # MOTET_MOONSHOT_API_KEY=your-moonshot-key-here
 # Optional: DeepSeek V4.1 Flash (deepseek-v4.1-flash / deepseek-flash; also deepseek-v4-flash / deepseek-v4-pro)
 # MOTET_DEEPSEEK_API_KEY=your-deepseek-key-here
-# Optional: Meta Muse Spark (muse-spark-1.2)
+# Optional: Meta Muse Spark (muse-spark-1.3)
 # MOTET_META_API_KEY=your-meta-model-api-key-here
 # Optional: Gemini
 # MOTET_GEMINI_API_KEY=your-gemini-key-here

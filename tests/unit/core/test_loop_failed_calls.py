@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-17
 
 Description:
     Every tool call the model makes gets a tool message, including a
@@ -82,7 +82,8 @@ def test_the_tool_batch_carries_the_loop_round_that_issued_it() -> None:
             {"call_id": "c_http", "tool_name": "core.http_get", "arguments_json": "{}"}]),
     ])
     motet = MagicMock()
-    motet.metadata = {"agentic_loop_iteration": 3, "agent_id": "core.default", "not_delegated": "x"}
+    motet.metadata = {"agentic_loop_iteration": 3, "agent_id": "core.default.spawn-1", "not_delegated": "x",
+                      "oversight_agent_id": "core.default"}
     motet.join.return_value = [{"result": {"text": "page"}, "tool_outcome": {"status": "success"}}]
     with patch("motet.core.reasoning.react.loop_execution.emit_reasoning_event"):
         execute_tools_and_append_results(
@@ -93,7 +94,9 @@ def test_the_tool_batch_carries_the_loop_round_that_issued_it() -> None:
 
     metadata = motet.join.call_args.kwargs["metadata"]
     assert metadata["agentic_loop_iteration"] == 3  # the tool command's audit row names its round
-    assert metadata["agent_id"] == "core.default" and metadata["model_name"] == "gpt-4o-mini"
+    assert metadata["agent_id"] == "core.default.spawn-1" and metadata["model_name"] == "gpt-4o-mini"
+    # The tool command is held to the oversight settings of the agent whose turn the loop is part of.
+    assert metadata["oversight_agent_id"] == "core.default"
     assert "not_delegated" not in metadata
 
 

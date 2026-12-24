@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-15
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Unit tests for reduceChatEvent: cost handling on usage and end frames,
@@ -20,6 +20,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  backgroundCallCount,
   chatErrorOutput,
   LIVE_OUTPUT_KEEP_CHARS,
   reduceChatEvent,
@@ -29,7 +30,7 @@ import {
 } from "./chat.ts";
 import { chatTurnErrorFrom } from "./errors.ts";
 import { DEFAULT_STREAM_AGENT_KEY, type ActivityRow } from "../types/index.ts";
-import { toolExecutionsToSummaries } from "../utils/formatting.ts";
+import { toolExecutionsToSummaries, toolRowStatus } from "../utils/formatting.ts";
 
 test("usage: stamps running cost_usd onto the agent slice", () => {
   const first = reduceChatEvent(
@@ -668,4 +669,41 @@ test("keep_awake_offer: the turn goes on and the message keeps one card per work
   const offers = third.message.meta?.keep_awake_offer as Record<string, { cap_seconds: number }>;
   assert.deepEqual(Object.keys(offers).sort(), ["/", "acme/pdf"]);
   assert.equal(offers["/"].cap_seconds, 7200);
+});
+
+test("cards of sub-agents that finish one by one add up", () => {
+  const card = (n: number, more = {}) => ({ child_conversation_id: `c${n}`, agent_id: `core.default.spawn-${n}`, title: `Task ${n}`, ...more });
+  let message: Parameters<typeof reduceChatEvent>[0];
+  for (const spawn_children of [[card(1), card(2)], [card(2, { preview: "done" })], [card(3)]]) {
+    ({ message } = reduceChatEvent(message, { event: "reasoning_step", data: { agent_id: "core.default", spawn_children } }));
+  }
+  const shown = message?.meta?.spawn_children as { child_conversation_id: string; preview?: string }[];
+  assert.deepEqual(shown.map((c) => [c.child_conversation_id, c.preview]), [["c1", undefined], ["c2", "done"], ["c3", undefined]]);
+});
+
+const BACKGROUND = { tool_name: "core.web_search", tool_call_id: "call_1", agent_id: "core.default", background: true };
+const rowOf = (message: { meta?: Record<string, any> }) => message.meta?.agentStreams["core.default"].toolExecutions[0];
+
+test("a background call runs past the reply until its result, and is counted while it does", () => {
+  const { message } = reduceChatEvent({ role: "assistant", content: "" }, { event: "tool_execution_started", data: BACKGROUND });
+  assert.equal(backgroundCallCount([message]), 1);
+  assert.equal(toolRowStatus(rowOf(message)), "background");
+  const suspended = reduceChatEvent(message, { event: "suspended", data: { content: "needs approval" } }).message;
+  assert.equal(backgroundCallCount([suspended]), 1);
+  const done = reduceChatEvent(message, { event: "tool_execution_completed", data: { tool_call_id: "call_1", status: "success", agent_id: "core.default" } }).message;
+  assert.deepEqual([rowOf(done).status, backgroundCallCount([done])], ["completed", 0]);
+  const over = reduceChatEvent(done, { event: "end", data: { content: "done", agent_id: "core.default" } }).message;
+  assert.equal(rowOf(over).status, "completed");
+});
+
+test("a turn that ends without a background call's result says so", () => {
+  const { message } = reduceChatEvent({ role: "assistant", content: "" }, { event: "tool_execution_started", data: BACKGROUND });
+  for (const last of [
+    { event: "end", data: { content: "limit", stop_reason: "max_cost", agent_id: "core.default" } },
+    { event: "end", data: { content: "", stop_reason: "cancelled", agent_id: "core.default" } },
+    { event: STOPPED_CHAT_EVENT, data: {} },
+  ]) {
+    const over = reduceChatEvent(message, last).message;
+    assert.deepEqual([rowOf(over).status, backgroundCallCount([over])], ["no_result", 0], last.event);
+  }
 });

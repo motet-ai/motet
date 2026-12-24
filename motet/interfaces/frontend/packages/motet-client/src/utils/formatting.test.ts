@@ -16,6 +16,7 @@ import {
   stepsFromAgentStreamSlice,
   sumKnownCostUsd,
   toolExecutionsToSummaries,
+  toolHint,
   toolSummaryStatusLines,
 } from "./formatting.ts";
 
@@ -207,7 +208,7 @@ test("formatThinkingTitle: seconds, minutes, and unknown time", () => {
 test("toolSummaryStatusLines: a labelled row reads as it did live, an unlabelled one by name", () => {
   assert.deepEqual(
     toolSummaryStatusLines({ tool_name: "core.http_get_browser", label: "Reading a web page", status: "success", duration_ms: 10441 }),
-    [{ text: "✅ Reading a web page (10.4s)" }],
+    [{ text: "✅ Reading a web page (10.4s)", hint: { term: "Reading a web page", title: "core.http_get_browser" } }],
   );
   assert.deepEqual(
     toolSummaryStatusLines({ tool_name: "core.http_get_browser", status: "success", duration_ms: 10441 }),
@@ -249,4 +250,25 @@ test("stepsFromAgentStreamSlice: stored model calls read as live, ahead of their
 test("stepsFromAgentStreamSlice: a turn with only a model call still has its step", () => {
   const steps = stepsFromAgentStreamSlice({ modelCalls: [{ label: "Calling the model", status: "failed" }] });
   assert.deepEqual(steps.map((s) => [s.step, s.lines.map((l) => l.text)]), [[1, ["❌ Calling the model failed"]]]);
+});
+
+test("a background call's row says it runs in the background, then that it had no result", () => {
+  const lines = (status: string, label?: string) => stepsFromAgentStreamSlice({
+    toolExecutions: [{ toolName: "core.web_search", label, background: true, status, step: 1 }],
+  })[0].lines.map((l) => l.text);
+  assert.deepEqual(lines("running", "Searching the web"), ["⏳ Searching the web: running in background"]);
+  assert.deepEqual(lines("running"), ["⏳ core.web_search: running in background"]);
+  assert.deepEqual(lines("no_result", "Searching the web"), ["⏹️ Searching the web: no result"]);
+  assert.deepEqual(toolSummaryStatusLines({ tool_name: "core.web_search", status: "no_result" }), [{ text: "⏹️ core.web_search: no result" }]);
+});
+
+test("toolSummaryStatusLines: hovering a labelled tool's label shows its name; an unlabelled line already does", () => {
+  const [labelled] = toolSummaryStatusLines({ tool_name: "mcp.google_workspace.send_gmail_message", label: "Sending email", status: "success" });
+  assert.deepEqual(labelled.hint, { term: "Sending email", title: "mcp.google_workspace.send_gmail_message" });
+  assert.ok(labelled.text.includes("Sending email"));
+  const [workflow] = toolSummaryStatusLines({ tool_name: "workflow_web_research", label: "Researching", status: "error" });
+  assert.equal(workflow.hint?.title, "workflow_web_research");
+  const [plain] = toolSummaryStatusLines({ tool_name: "core.web_search", status: "success" });
+  assert.equal(plain.hint, undefined);
+  assert.deepEqual(toolHint("Sending email", ""), {});
 });

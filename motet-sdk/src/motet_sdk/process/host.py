@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-17
 
 Description:
     ``python -m motet_sdk.process.host serve`` imports the bundle once (its
@@ -271,7 +271,6 @@ def describe(bundle_id: str, namespace: str) -> Dict[str, Any]:
             "description": spec.description,
             "schema": _schema_of(spec.data_class),
             "timeout_seconds": spec.timeout_seconds,
-            "priority": spec.priority,
             "resumable": spec.resumable,
             "streaming_enabled": spec.streaming_enabled,
             "stream_key": spec.stream_key,

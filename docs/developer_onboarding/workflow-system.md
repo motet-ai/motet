@@ -48,10 +48,10 @@ A bundle's workflows are YAML files in `workflows/` at the root of an `app` bund
 |-------|----------|-------------|
 | `step_id` | No | Same id as the map key. Omit it in YAML; the loader copies the key. |
 | `name` or `description` | Recommended | Step name, shown in run views and logs. |
-| `command_type` | Yes | The command to run: `core.tool_execution`, `core.agent_turn` for a full chat turn, `core.agent_loop` for a loop step (see [Agent Loop](./agent-loop.md)), `core.workflow_execution` for another workflow, or a bundle command like `my-bundle.calculate`. |
+| `command_type` | Yes | The command to run: `core.tool_execution`, `core.agent_turn` for a full chat turn, `core.agent_loop` for a loop step (see [Agent Loop](./agent-loop.md)), `core.workflow_execution` for another workflow, or a bundle command like `my-bundle.calculate`. Motet's internal commands (seats, deployment, `core.gather`, `core.map`) are refused; `GET /api/v1/commands/{command_type}` answers `open_to`: `members` and `authors` are the ones a step may name. |
 | `command_data` | Yes | The command's data. `parameters` is a synonym, used when `command_data` is omitted. |
 | `dependencies` | No | List of step ids that must complete before this step runs. |
-| `execution_context` | No | Execution settings such as `timeout_seconds`, `max_retries`, `priority`, or worker targeting (`target_worker_id`, `preferred_worker_ids`, `avoid_worker_ids`). Where the step runs follows from its command: a bundle's command runs where the bundle runs, an MCP tool call on the organization's workers. |
+| `execution_context` | No | `timeout_seconds`, the longest the step's command may take. It is the only key; any other is an error. Where the step runs follows from its command: a bundle's command runs where the bundle runs, an MCP tool call on the organization's workers. |
 | `continue_on_failure` | No | If true, this step's failure does not fail the run, and the steps that depend on it still run. |
 | `fallback_step_id` | No | Step to run if this step fails. |
 | `skip_condition` | No | A [condition](#conditions) that skips this step when it holds. |
@@ -315,13 +315,15 @@ A run is one execution of a workflow, identified by `workflow_run_id`.
 
 | Action | Endpoint | CLI |
 |--------|----------|-----|
-| List paused runs | `GET /api/v1/workflows/runs?status=paused` | `motet workflows runs list` |
+| List your paused runs | `GET /api/v1/workflows/runs?status=paused` | `motet workflows runs list` |
 | Get run summary | `GET /api/v1/workflows/runs/{workflow_run_id}` | `motet workflows runs get <id>` |
 | Resume | `POST /api/v1/workflows/runs/{workflow_run_id}/resume` | `motet workflows runs resume <id> --kind …` |
 | Operator pause | `POST /api/v1/workflows/runs/{workflow_run_id}/pause` | `motet workflows runs pause <id>` |
 | Cancel | `POST /api/v1/workflows/runs/{workflow_run_id}/cancel` | `motet workflows runs cancel <id>` |
 
 `--kind` is one of `handback_tools`, `elicitation`, `confirmation`, `oauth` or `operator`. The other workflow routes are in the [API reference](./api-reference.md#workflows-http).
+
+These act on your own runs: the list holds the runs you started, and another person's run is refused with 403. An organization's admin lists every person's paused runs in the project and can read, watch, pause and cancel any of them. Only the person a run belongs to resumes it, because a resume answers for them and the run goes on as them.
 
 ## Runtime-authored workflows (`user.*`)
 
@@ -350,9 +352,8 @@ Motet can validate and register a workflow definition from YAML or JSON without 
 
 **Durability**
 
-- Register stores the full definition and updates live workers, so any of the organization's workers can run the new `workflow_*` tool
-- Workers also reload registered `user.*` workflows when they start
-- Unregister removes the stored definition and the registry entry (subject to ownership checks)
+- Register stores the full definition in the organization's workflow catalog, the only copy: every worker reads it from there when the workflow is called, so the new `workflow_*` tool runs on any of the organization's workers at once
+- Share and unregister change that stored definition, so every worker sees the change on the next call (unregister is subject to ownership checks)
 
 **Constraints**
 

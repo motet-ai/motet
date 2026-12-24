@@ -25,7 +25,7 @@ Most work with no further setup. The rest need a connected device, a provider ke
 
 - `core.http_get`: GET requests for APIs and simple static content
 - `core.http_post`: POST requests with JSON/form data
-- `core.http_get_browser`: Browser-based GET with JavaScript execution (recommended for web pages). `main_content` is the page's whole extract (up to 5,000,000 characters); `content_length` is its size and `truncated` is set when that bound cut it. The live observation keeps a 48k head (`presentation.observation_clip=head`); the rest stays on the tool artifact. `screenshot=true` stores a PNG artifact and attaches it as a vision sidecar; a text fetch does not.
+- `core.http_get_browser`: Browser-based GET with JavaScript execution (recommended for web pages). `main_content` is the whole page's text, menus and footer included (up to 5,000,000 characters); `content_length` is its size and `truncated` is set when that bound cut it. The live observation keeps a 48k head (`presentation.observation_clip=head`); the rest stays on the tool artifact. `include_links=true` adds the page's links (up to 200, each with its text and URL); the model reads them, and the images and script result when asked for, ahead of the page text. `screenshot=true` stores a PNG artifact and attaches it as a vision sidecar; a text fetch does not.
 
 A successful fetch from `core.http_get`, `core.http_get_browser`, or `core.web_search` may return `cache_control` (`same-turn` when the page or results are usable, `no-store` on errors and empty shells). If the model asks for the same tool with the same arguments while that result is still fresh, Motet replays a short cached notice instead of fetching again. Other tools default to `no-store` (a file read after an edit still runs). Bundle tools can opt in with `ok(..., cache_control="same-turn")`.
 
@@ -83,7 +83,7 @@ result = motet.tools.execute(
 
 - `core.artifact_list`: List the files the person uploaded in this project and the files shared with the project, newest first
 - `core.artifact_read`: Read a file's text by `artifact_id`: a page or a few pages, a section by its heading, or the whole text
-- `core.artifact_view`: Look at an image artifact, or at a video artifact's poster and keyframes
+- `core.artifact_view`: Look at an image artifact, or at a video artifact's poster and keyframes; with `show: true` the person sees it under the reply too
 - `core.search_artifacts`: Search those files for passages that answer a question, files from earlier conversations included
 - `core.image_generation`: Generate one or more images from a text prompt, or edit existing images
 
@@ -152,6 +152,7 @@ result = motet.tools.execute("core.device_file_read", {"path": "/Users/me/projec
 
 - `core.handoff`: Delegate the turn to one configured teammate agent
 - `core.spawn_agents`: Run several pieces of work at the same time, each in a sub-agent
+- `core.message_agent`: Tell a sub-agent started with `core.spawn_agents` and `wait: false` something while it works
 - `core.agents_list`: List the configured agents
 - `core.activate_skill`: Load the full instructions of one skill from the turn's skill list
 
@@ -160,7 +161,7 @@ result = motet.tools.execute("core.device_file_read", {"path": "/Users/me/projec
 - `core.help`: Answer "how do I ...?" questions about Motet by searching its tools, commands and workflows. Returns recommendations and next steps, no schemas
 - `core.tools_list`: List available tools one page at a time (`offset` / `limit`, result carries `total` and `next_offset`; `fields` for a compact listing)
 - `core.tools_search`: Search the live catalog by task intent. Always searches tools, workflows and the turn's agent skills; returns top matching tools (best first, with schemas; `include_x_imf` adds planner hints) plus up to 3 workflows (left out when they have no signal versus the tools, or when the agent's tool filter disables workflows) and up to 3 skills (`type: skill`, with `skill_id` and no schema: load one with `core.activate_skill`). Pair it with `core.tool_call` — see [How an agent finds a tool](./how-an-agent-finds-a-tool.md).
-- `core.tool_call`: Invoke any tool or workflow by canonical name, whether or not it was sent with the request. Takes `tool_name` and `parameters`.
+- `core.tool_call`: Invoke any tool or workflow by canonical name, whether or not it was sent with the request. Takes `tool_name` and `parameters`. With `wait: false` it answers with a call id at once and the agent goes on: the result comes to it in a later message, and the turn stays open until then. At most 4 such calls run at once, each with the time limit it has when the agent waits. An agent in a workflow step, one another agent handed over to, and the OpenAI-compatible endpoint cannot use `wait: false`.
 - `core.tool_describe`: Get detailed tool information
 - `core.docs_read`: Read Motet's developer documentation (these pages). Omit `doc_id` to list the catalog by section; pass `query`, a question in your own words or a few words (`"how do I invite a teammate"`, `"monthly_limit"`), to find the pages that answer it; pass a `doc_id` (`memory-management`) and an optional heading (`Memory layers`) to read a page; `offset_chars` pages a long one.
 - `core.commands_list`, `core.command_describe`: List command types, or describe one with its schema and an example
@@ -371,7 +372,7 @@ if result.get("status") == "timeout":
 # One-shot model inference can propose tool calls
 response = motet.models.infer(
     "openai",
-    "gpt-4o-mini",
+    "gpt-6-luna",
     [{"role": "user", "content": "Navigate to example.com and take a screenshot"}],
     tools=tool_schemas,
 )

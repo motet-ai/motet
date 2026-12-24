@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-18
 
 Description:
     Unit tests for /api/v1/tenants covering the authorization matrix (the
@@ -38,7 +38,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Iterator
+from typing import Any, Dict, Iterator, List
 
 import pytest
 from fastapi import FastAPI
@@ -584,4 +584,59 @@ def test_a_purge_left_part_way_says_so_and_an_unrecorded_delete_deletes_nothing(
     audit_rows.append("fail")
     before = len(platform_calls)
     assert admin_client.delete("/api/v1/tenants/acme/projects/quiet").status_code == 503
+    assert len(platform_calls) == before
+
+
+def test_a_key_rotation_is_the_platforms_and_a_refusal_is_a_conflict(seeded: TestClient, platform_calls,
+                                                                      monkeypatch) -> None:
+    """Only the platform role rotates an organization's key; the platform worker's refusal answers 409."""
+    from motet.interfaces.api.shared import lifecycle_dispatch
+
+    rows: List[Dict[str, Any]] = []
+    monkeypatch.setattr("motet.core.audit.events.record_api_action",
+                        lambda envelope, strict=False: rows.append({**envelope, "strict": strict}))
+    body = {"reason": "yearly rotation"}
+    assert _client(ACME_ADMIN).post("/api/v1/tenants/acme/key/rotate", json=body).status_code == 403
+    assert seeded.post("/api/v1/tenants/acme/key/rotate", json={}).status_code == 422  # a reason is required
+
+    async def _rotated(command_type, payload, principal, *, timeout_seconds, action, as_platform=False):
+        platform_calls.append((command_type, dict(payload)))
+        return {"status": "rotated", "tenant_id": payload["tenant_id"], "emergency": payload["emergency"],
+                "previous_version": 1, "version": 2, "derivation_version": 1, "seconds": 0.1}
+
+    monkeypatch.setattr(lifecycle_dispatch, "run_lifecycle_command", _rotated)
+    answer = seeded.post("/api/v1/tenants/acme/key/rotate", json=body)
+    assert answer.status_code == 200 and answer.json()["version"] == 2 and answer.json()["derivation_version"] == 1
+    assert platform_calls[-1] == ("core.rotate_tenant_key",
+                                  {"tenant_id": "acme", "emergency": False, "reason": "yearly rotation"})
+    # The organization's Audit record carries the kind and the reason, written before the rotation runs.
+    assert [(r["command_type"], r["tenant_id"], r["detail"], r["strict"]) for r in rows] == [
+        ("api.tenant_key_rotate", "acme", "routine: yearly rotation", True)]
+
+    async def _refused(command_type, payload, principal, *, timeout_seconds, action, as_platform=False):
+        return {"status": "refused", "reason": "a re-key of version 1 has not finished"}
+
+    monkeypatch.setattr(lifecycle_dispatch, "run_lifecycle_command", _refused)
+    refused = seeded.post("/api/v1/tenants/acme/key/rotate", json={**body, "emergency": True})
+    assert refused.status_code == 409 and "re-key" in refused.json()["detail"]
+    assert seeded.post("/api/v1/tenants/nobody/key/rotate", json=body).status_code == 404
+
+
+def test_a_key_rotation_whose_audit_row_cannot_be_written_does_not_run(seeded: TestClient, platform_calls,
+                                                                         monkeypatch) -> None:
+    """No Audit row, no rotation: the route answers 503 and the platform worker is never asked."""
+    from motet.interfaces.api.shared import lifecycle_dispatch
+
+    def _down(envelope: Dict[str, Any], *, strict: bool = False) -> None:
+        raise ConnectionError("Valkey down")
+
+    async def _rotated(*_a: Any, **_kw: Any) -> Dict[str, Any]:
+        platform_calls.append(("core.rotate_tenant_key", {}))
+        return {"status": "rotated"}
+
+    monkeypatch.setattr("motet.core.audit.events.record_api_action", _down)
+    monkeypatch.setattr(lifecycle_dispatch, "run_lifecycle_command", _rotated)
+    before = len(platform_calls)
+    answer = seeded.post("/api/v1/tenants/acme/key/rotate", json={"reason": "suspected leak", "emergency": True})
+    assert answer.status_code == 503 and "nothing rotated" in answer.json()["detail"]
     assert len(platform_calls) == before

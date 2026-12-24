@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-23
 
 Description:
     Helpers for replaying canonical conversation_transcript memories into
@@ -25,6 +25,10 @@ Description:
     content or extra tool messages. Parent conversation GET skips ``core.subagent`` transcript
     rows (spawn-child briefs/replies). Isolated-child GET keeps those rows.
     Parentage comes from the lineage index, not the conversation id string.
+    A reply's row also holds what the agent wrote before its tool calls
+    (``text_before_tools``); conversation GET shows it above the reply and
+    replay never sends it to the model.
+
     message_to_history_item returns only user and assistant messages: system
     prompts and skill text, and tool results (raw tool output, error text,
     internal meta), never reach a client. A turn's tools show as the
@@ -89,7 +93,10 @@ from __future__ import annotations
 
 from motet.core.distributed.tenant_keys import normalize_tenant_id
 import structlog
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, MutableMapping, NamedTuple, Optional, Sequence, Tuple
+
+from motet.core.conversations.started import BRIEF_METADATA_KEY, without_note
+from motet.core.types import INBOX_METADATA_KEY, SENDER_AGENT, SENDER_PARENT, SENDER_RUNTIME, is_inbox_message
 
 logger = structlog.get_logger(__name__)
 
@@ -286,7 +293,8 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
             i += 1
             continue
 
-        user_content = (getattr(out[i][1], "content", "") or "").strip()
+        user_message = out[i][1]
+        user_content = (getattr(user_message, "content", "") or "").strip()
         result.append(out[i])
         i += 1
 
@@ -310,7 +318,8 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
                         i += 1
                 bucket = root_entries if assistant_entry[2] else non_root_entries
                 bucket.append((assistant_entry, attached_tools))
-            elif erole == "user" and (getattr(out[i][1], "content", "") or "").strip() == user_content:
+            elif (erole == "user" and not is_inbox_message(out[i][1]) and not is_inbox_message(user_message)
+                  and (getattr(out[i][1], "content", "") or "").strip() == user_content):
                 # Nested rows can repeat the same user text inside one logical turn.
                 i += 1
             else:
@@ -625,15 +634,38 @@ def merge_conversation_history(
     return list(history_messages) + new_turn
 
 
+#: What the agent wrote before its tool calls, on the reply's row: the person
+#: saw it streamed, so conversation GET shows it above the reply. The model is
+#: sent the reply without it.
+TEXT_BEFORE_TOOLS_KEY = "text_before_tools"
+
+
+def stamp_text_before_tools(metadata: MutableMapping[str, Any], texts: Sequence[str]) -> None:
+    """Record on the turn's command ``metadata`` what its reply's row shows above the reply."""
+    if texts:
+        metadata[TEXT_BEFORE_TOOLS_KEY] = list(texts)
+    else:
+        metadata.pop(TEXT_BEFORE_TOOLS_KEY, None)
+
+
+def text_before_tools_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The stamp as the transcript's assistant metadata; empty when nothing was written before a tool call."""
+    texts = (metadata or {}).get(TEXT_BEFORE_TOOLS_KEY)
+    return {TEXT_BEFORE_TOOLS_KEY: list(texts)} if isinstance(texts, list) and texts else {}
+
+
 def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     """
-    Convert a Message and created_at to the API history item dict (content, role, created_at, attachments, agent_id, parent_agent_id, thinking_text, thinking_ms, model_calls, tool_summaries, media, cost_usd, history_sent, spawn_children, stopped).
+    Convert a Message and created_at to the API history item dict (content, role, created_at, attachments, agent_id, parent_agent_id, thinking_text, thinking_ms, model_calls, tool_summaries, media, cost_usd, history_sent, spawn_children, inbox, stopped).
     Returns None for anything but user and assistant messages (system prompts, skill text and
     tool results never reach a client) and for assistant messages that are only tool-call
     placeholders (empty content + tool_calls) with no display thinking, so the UI can skip them.
     """
     if getattr(msg, "role", None) not in HISTORY_ROLES:
         return None
+    sent = (getattr(msg, "metadata", None) or {}).get(INBOX_METADATA_KEY) or {}
+    if sent.get("sender") == SENDER_RUNTIME:
+        return None  # the result of work the turn had started: its card shows it
     created_str = (
         created_at.isoformat()
         if hasattr(created_at, "isoformat")
@@ -644,6 +676,18 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
         "role": getattr(msg, "role"),
         "created_at": created_str,
     }
+    if item["role"] == "user":
+        from motet.core.orchestration.turn.asks import without_mention_note
+
+        item["content"] = without_mention_note(str(item["content"]))
+    else:
+        earlier = text_before_tools_metadata(getattr(msg, "metadata", None)).get(TEXT_BEFORE_TOOLS_KEY)
+        if earlier:  # paragraphs, as the stream showed them
+            item["content"] = "\n\n".join(t for t in (*earlier, str(item["content"])) if str(t).strip())
+    brief = (getattr(msg, "metadata", None) or {}).get(BRIEF_METADATA_KEY)
+    if isinstance(brief, dict):
+        item["content"] = without_note(item["content"])
+        item["brief"] = {"from_conversation_id": str(brief.get("from_conversation_id") or "")}
     attachments = []
     seen_ids: set = set()
     # Add from content_parts first, but skip image parts so we don't double-show the same
@@ -755,6 +799,20 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     spawn_children = coerce_spawn_children(meta.get("spawn_children") if isinstance(meta, dict) else None)
     if spawn_children:
         item["spawn_children"] = spawn_children
+    joined = meta.get(INBOX_METADATA_KEY) if isinstance(meta, dict) and item["role"] == "user" else None
+    if isinstance(joined, dict):
+        # Sent while the turn ran (or to one that ended before it could answer: ``answered`` false).
+        if joined.get("sender") == SENDER_PARENT:
+            from motet.core.orchestration.turn.turn_inbox import PARENT_NOTE
+
+            item["content"] = str(item["content"]).removeprefix(PARENT_NOTE).lstrip()  # for the model: the UI labels it
+        item["inbox"] = {"sender": joined.get("sender"), "message_id": joined.get("message_id"),
+                         "sent_at": joined.get("sent_at"), "answered": joined.get("answered") is not False}
+        if joined.get("sender") == SENDER_AGENT:
+            # Another conversation's ask: what it asked, and which one, without what was written for the model.
+            item["content"] = str(joined.get("text") or item["content"])
+            item["inbox"]["from_conversation_id"] = str(joined.get("from_conversation_id") or "")
+            item["inbox"]["from_title"] = str(joined.get("from_title") or "")
     if item["role"] == "assistant" and isinstance(meta, dict) and meta.get("stopped") is True:
         item["stopped"] = True  # the person stopped the turn; the reply is what had streamed
     if (

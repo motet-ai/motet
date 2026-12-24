@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     localStorage helpers for composer overrides (model provider/name and
@@ -49,8 +49,8 @@ export type OverridesByConversation = Record<string, Overrides>;
 export type OverrideCatalogModel = {
   provider: string;
   name: string;
-  requires_api_key?: boolean;
-  has_api_key?: boolean;
+  /** False when a call could not be served (no key, or no service for a local model). */
+  available?: boolean;
 };
 
 export function defaultRequestOverrides(extra?: Partial<Overrides>): Overrides {
@@ -229,13 +229,13 @@ export function isSavedOverrideModelUsable(
   if (!Array.isArray(models) || models.length === 0) return true;
   const match = models.find((m) => m.provider === provider && m.name === name);
   if (!match) return false;
-  if (match.requires_api_key && match.has_api_key === false) return false;
+  if (match.available === false) return false;
   return true;
 }
 
 /**
  * Display/send view of stored overrides: Auto when the saved model is gone
- * or uncredentialed. Thinking fields stay as stored.
+ * or unavailable. Thinking fields stay as stored.
  */
 export function effectiveOverridesForRequest(
   overrides: Overrides,

@@ -5,14 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-20
 
 Description:
     Shared author → validate → (execute | register | unregister | export |
     share) pipeline for LLM- and API-authored workflow definitions. Used by
     ``core.workflow_builder`` and the HTTP twins under ``/api/v1/workflows``.
-    Reuses ``Workflow.from_dict``, ``validate_workflow``, and
-    ``WorkflowRegistry``, but fails closed on malformed steps (unlike bare
+    Reuses ``Workflow.from_dict`` and ``validate_workflow``, but fails closed on malformed steps (unlike bare
     ``from_dict``) and enforces command/tool allowlists plus the ``user.`` id
     namespace (user/agent/API-authored, not core/bundle). Execute mode
     surfaces step-level failures (not only a generic message).
@@ -24,8 +23,9 @@ Description:
 
 Dependencies:
     - yaml: Safe load of workflow documents
-    - motet.core.workflow: Workflow models, validate_workflow, WorkflowRegistry
-    - motet.core.workflow.user_catalog: the catalog, finding a tenant's workflow, the share record
+    - motet.core.workflow: Workflow models, validate_workflow
+    - motet.core.workflow.user_catalog: the catalog (the one record of a saved workflow), finding a
+      tenant's workflow, the workflows a caller may run, the share record
     - motet.core.tenancy.project_sharing: the project's workflow_sharing setting and who may share
     - motet.core.audit.events: the share and unshare rows
     - motet.core.tools.meta_tool_policy: ToolFilter disclosure checks
@@ -45,11 +45,14 @@ Notes:
       name ``workflow_user__<handle>__<local>`` fits a provider's 64
       characters (local names up to ``MAX_LOCAL_NAME_LEN``). A full id
       naming another handle is refused.
-    - Register stamps the author, tenant and project, persists to Redis
-      (``{tenant}:user_wf:{id}``) and fans out via ``core.sync_user_workflow``;
-      workers also hydrate on startup. Its conflict check counts every row of
-      the tenant, visible to the caller or not. A shared workflow is not
-      replaced until it is unshared.
+    - Register stamps the author, tenant and project and writes the tenant's
+      catalog (``{tenant}:user_wf:{id}``); share and unregister write it too.
+      Nothing goes to a worker: every lookup reads the catalog. Its conflict
+      check counts every row of the tenant, visible to the caller or not. A
+      shared workflow is not replaced until it is unshared.
+    - A step that runs a ``workflow_<id>`` names one the caller may run
+      (``find_visible_workflow``): a core or bundle workflow, or a saved one
+      of theirs or their project's.
     - Unregister and export act only for the author (unregister also for a
       tenant admin, ``is_admin``); to anyone else a personal workflow is
       ``not_found``. Core/bundle namespaces are denied.
@@ -556,8 +559,10 @@ def validate_builder_constraints(
     motet: Any = None,
     tool_registry: Any = None,
     check_tools: bool = True,
+    caller: Optional["WorkflowCaller"] = None,
 ) -> List[BuilderError]:
-    """Allowlist, size, and ToolFilter checks beyond structural validate_workflow."""
+    """Allowlist, size, and ToolFilter checks beyond structural validate_workflow. A nested workflow is
+    looked up for *caller* (default: *motet*'s, else the running command's)."""
     from motet.core.workflow.utils import validate_workflow
     from motet.core.tools.meta_tool_policy import (
         tool_filter_metadata_from_context,
@@ -631,15 +636,15 @@ def validate_builder_constraints(
                 continue
 
             if tool_name.startswith("workflow_"):
-                from motet.core.workflow import WorkflowRegistry
+                from motet.core.workflow.user_catalog import caller_of, find_visible_workflow
 
                 nested_id = tool_name.replace("workflow_", "", 1)
-                if WorkflowRegistry.get(nested_id) is None:
+                if find_visible_workflow(nested_id, caller if caller is not None else caller_of(motet)) is None:
                     errors.append(
                         _error(
                             f"steps.{step_id}.command_data.tool_name",
                             "unknown_workflow",
-                            f"nested workflow {tool_name!r} is not registered",
+                            f"nested workflow {tool_name!r} is not one the author may run",
                         )
                     )
                     continue
@@ -901,8 +906,6 @@ def run_workflow_builder(
     principal_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
     project_id: Optional[str] = None,
-    persist: bool = True,
-    fan_out: bool = True,
     shared: bool = True,
     sharer_name: Optional[str] = None,
     is_admin: bool = False,
@@ -954,7 +957,7 @@ def run_workflow_builder(
         owned = check_ownership(existing, principal_id=caller_principal, tenant_id=caller_tenant)[0]
         if mode_norm == "share":
             return _share(existing, caller, owned=owned, shared=shared, sharer_name=sharer_name, is_admin=is_admin,
-                          sharing_for=sharing_for, motet=motet, persist=persist, fan_out=fan_out, side=side)
+                          sharing_for=sharing_for, motet=motet, side=side)
         if not owned and not (mode_norm == "unregister" and is_admin):
             return _not_yours(existing, caller, mode=mode_norm, workflow_id=target_id)
         if mode_norm == "export":
@@ -963,7 +966,7 @@ def run_workflow_builder(
                 "yaml": export_workflow_bundle_yaml(existing),
                 "tool_name": f"workflow_{existing.workflow_id}",
             })
-        return _unregister(target_id, caller, motet=motet, persist=persist, fan_out=fan_out)
+        return _unregister(target_id, caller)
 
     raw, parse_errors = parse_workflow_document(
         yaml_text=yaml_text, workflow_dict=workflow_dict
@@ -984,7 +987,7 @@ def run_workflow_builder(
         return BuilderResult(ok=False, mode=mode_norm, errors=strict_errors)
 
     constraint_errors = validate_builder_constraints(
-        workflow, motet=motet, tool_registry=tool_registry
+        workflow, motet=motet, tool_registry=tool_registry, caller=caller
     )
     if constraint_errors:
         return BuilderResult(ok=False, mode=mode_norm, errors=constraint_errors)
@@ -1135,16 +1138,10 @@ def run_workflow_builder(
                 )
             ],
         )
-    from motet.core.workflow import WorkflowRegistry
-    from motet.core.workflow.user_catalog import (
-        fan_out_user_workflow_sync,
-        find_user_workflow,
-        persist_user_workflow,
-        share_of,
-    )
+    from motet.core.workflow.user_catalog import find_user_workflow, persist_user_workflow, share_of
 
     # Every row of the tenant counts, visible to the caller or not: nothing is overwritten unseen.
-    existing = find_user_workflow(namespaced_id, caller_tenant, allow_catalog=persist)
+    existing = find_user_workflow(namespaced_id, caller_tenant)
 
     if existing is not None and not replace:
         return BuilderResult(
@@ -1176,7 +1173,6 @@ def run_workflow_builder(
             return BuilderResult(ok=False, mode=mode_norm, errors=[_error(
                 "workflow_id", "replace_denied",
                 f"workflow {namespaced_id!r} is shared with its project: stop sharing it before replacing it")])
-        WorkflowRegistry.unregister(namespaced_id)
 
     stamp_ownership_metadata(
         workflow,
@@ -1184,24 +1180,12 @@ def run_workflow_builder(
         tenant_id=caller_tenant,
         project_id=caller.project_id,
     )
-    if persist:
-        persist_user_workflow(workflow)
-    WorkflowRegistry.register(workflow)
-    fanout_result = {}
-    if fan_out and persist:
-        fanout_result = fan_out_user_workflow_sync(
-            op="register",
-            workflow_id=namespaced_id,
-            motet=motet,
-            tenant_id=caller_tenant or "",
-            principal_id=caller_principal or "",
-        )
+    persist_user_workflow(workflow)
     logger.info(
         "workflow_builder_registered",
         workflow_id=namespaced_id,
         replace=bool(replace and existing is not None),
         step_count=len(workflow.steps or {}),
-        persisted=persist,
     )
     return BuilderResult(
         ok=True,
@@ -1212,27 +1196,17 @@ def run_workflow_builder(
             "tool_name": f"workflow_{namespaced_id}",
             "replaced": bool(replace and existing is not None),
             "shared": False,
-            "fan_out": fanout_result,
         },
     )
 
 
-def _unregister(workflow_id: str, caller: "WorkflowCaller", *, motet: Any, persist: bool,
-                fan_out: bool) -> BuilderResult:
-    """Remove a workflow from this worker, the tenant's catalog and every live worker."""
-    from motet.core.workflow import WorkflowRegistry
-    from motet.core.workflow.user_catalog import delete_user_workflow, fan_out_user_workflow_sync
+def _unregister(workflow_id: str, caller: "WorkflowCaller") -> BuilderResult:
+    """Remove a workflow from the tenant's catalog (and so from every lookup and from discovery)."""
+    from motet.core.workflow.user_catalog import delete_user_workflow
 
-    removed = WorkflowRegistry.unregister(workflow_id)
-    if persist:
-        delete_user_workflow(workflow_id, tenant_id=caller.tenant_id or None)
-    fanout_result: Dict[str, Any] = {}
-    if fan_out:
-        fanout_result = fan_out_user_workflow_sync(op="unregister", workflow_id=workflow_id, motet=motet,
-                                                   tenant_id=caller.tenant_id, principal_id=caller.principal_id)
+    removed = delete_user_workflow(workflow_id, tenant_id=caller.tenant_id or None)
     logger.info("workflow_builder_unregistered", workflow_id=workflow_id, removed=removed)
-    return BuilderResult(ok=True, mode="unregister", data={
-        "workflow_id": workflow_id, "unregistered": bool(removed), "fan_out": fanout_result})
+    return BuilderResult(ok=True, mode="unregister", data={"workflow_id": workflow_id, "unregistered": removed})
 
 
 def _projected_workflow_sharing(tenant_id: str, project_id: str) -> Optional["ProjectSharing"]:
@@ -1243,7 +1217,7 @@ def _projected_workflow_sharing(tenant_id: str, project_id: str) -> Optional["Pr
 
 def _share(existing: Any, caller: "WorkflowCaller", *, owned: bool, shared: bool, sharer_name: Optional[str],
            is_admin: bool, sharing_for: Optional[Callable[[str, str], Optional["ProjectSharing"]]], motet: Any,
-           persist: bool, fan_out: bool, side: str) -> BuilderResult:
+           side: str) -> BuilderResult:
     """
     Share a workflow with the project it was registered in, or stop sharing it.
 
@@ -1255,10 +1229,7 @@ def _share(existing: Any, caller: "WorkflowCaller", *, owned: bool, shared: bool
     """
     from motet.core.audit.events import WORKFLOW_SHARED, WORKFLOW_UNSHARED, record_share_action
     from motet.core.tenancy.project_sharing import may_share, may_unshare
-    from motet.core.workflow import WorkflowRegistry
-    from motet.core.workflow.user_catalog import (
-        SHARE_KEY, author_of, fan_out_user_workflow_sync, persist_user_workflow, project_of, share_of,
-    )
+    from motet.core.workflow.user_catalog import SHARE_KEY, author_of, persist_user_workflow, project_of, share_of
 
     workflow_id = str(existing.workflow_id)
     mode = "share"
@@ -1302,17 +1273,10 @@ def _share(existing: Any, caller: "WorkflowCaller", *, owned: bool, shared: bool
     else:
         meta.pop(SHARE_KEY, None)
     existing.metadata = meta
-    if persist:
-        persist_user_workflow(existing)
-    WorkflowRegistry.register(existing)
-    fanout_result: Dict[str, Any] = {}
-    if fan_out and persist:
-        fanout_result = fan_out_user_workflow_sync(op="register", workflow_id=workflow_id, motet=motet,
-                                                   tenant_id=caller.tenant_id, principal_id=caller.principal_id)
+    persist_user_workflow(existing)
     logger.info("workflow_builder_shared", workflow_id=workflow_id, shared=shared, project_id=project)
     return BuilderResult(ok=True, mode=mode, data={
-        "workflow_id": workflow_id, "shared": shared, "project_id": project, "changed": True,
-        "fan_out": fanout_result})
+        "workflow_id": workflow_id, "shared": shared, "project_id": project, "changed": True})
 
 
 __all__ = [

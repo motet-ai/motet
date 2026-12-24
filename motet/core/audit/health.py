@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-22
 
 Description:
     The audit record's answers to an organization admin's "is it working
@@ -64,7 +64,8 @@ from motet.core.audit.reader import ROOT_PREDICATE, read_url, scoped_cursor, tab
 AGENT_TURN = "core.agent_turn"
 #: Core commands that start a run of people's work. Any bundle command does too.
 WORK_ROOTS = frozenset({
-    "core.agent_turn", "core.resume_agent_turn", "core.resume_subagent", "core.workflow_execution",
+    "core.agent_turn", "core.resume_agent_turn", "core.resume_subagent", "core.background_call",
+    "core.workflow_execution",
     "core.resume_workflow", "core.tool_execution", "core.event_handler_invoke", "core.prepare_artifact_index",
 })
 #: A seat wake: its failure means an agent (or its tools) could not start.

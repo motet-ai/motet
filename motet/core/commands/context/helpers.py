@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-22
 
 Description:
         Resource helpers on MotetContext: tools, memory, agents, models,
@@ -862,13 +862,7 @@ class MotetWorkflowsHelper:
     def get(self, workflow_id: str) -> Optional[Dict[str, Any]]:
         """The workflow as a descriptor. None when it is absent or is an authored workflow the caller may not see."""
         from motet.core.commands.context.descriptors import workflow_descriptor
-        from motet.core.workflow import WorkflowRegistry
-        from motet.core.workflow.user_catalog import (
-            caller_of,
-            is_user_workflow_id,
-            resolve_user_workflow_for_tenant,
-            user_workflow_visible,
-        )
+        from motet.core.workflow.user_catalog import caller_of, find_visible_workflow
 
         if _on_bundle_worker() and getattr(self._motet, "task_id", None):
             for row in self._rows_from_standard_worker():
@@ -876,13 +870,7 @@ class MotetWorkflowsHelper:
                     return row
             return None
         try:
-            if is_user_workflow_id(workflow_id):
-                caller = caller_of(self._motet)
-                workflow = resolve_user_workflow_for_tenant(workflow_id, caller.tenant_id)
-                if workflow is not None and not user_workflow_visible(workflow, caller):
-                    workflow = None
-            else:
-                workflow = WorkflowRegistry.get(workflow_id)
+            workflow = find_visible_workflow(workflow_id, caller_of(self._motet))
         except Exception as exc:
             if _is_lookup_miss(exc):
                 return None
@@ -1048,7 +1036,6 @@ class MotetSchedulesHelper:
         interval_seconds: Optional[int] = None,
         timezone: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
-        priority: Optional[int] = None,
         max_retries: Optional[int] = None,
         schedule_context: Optional[Dict[str, Any]] = None,
     ) -> Any:
@@ -1058,7 +1045,7 @@ class MotetSchedulesHelper:
         ``recurring_until`` (a datetime or ISO 8601 string) after that time;
         the other options are the schedule's ``ScheduleData`` fields
         (``cron_expression``, ``interval_seconds``, ``timezone``, ``scheduled_at``,
-        ``delay_seconds``, ``name``, ``timeout_seconds``, ``priority``,
+        ``delay_seconds``, ``name``, ``timeout_seconds``,
         ``max_retries``, ``schedule_context``); None keeps the default.
 
         The schedule runs as the caller. ``run_as`` names a service principal
@@ -1076,7 +1063,7 @@ class MotetSchedulesHelper:
         options = child_options(
             max_executions=max_executions, recurring_until=recurring_until, name=name, scheduled_at=scheduled_at,
             delay_seconds=delay_seconds, cron_expression=cron_expression, interval_seconds=interval_seconds,
-            timezone=timezone, timeout_seconds=timeout_seconds, priority=priority, max_retries=max_retries, schedule_context=schedule_context,
+            timezone=timezone, timeout_seconds=timeout_seconds, max_retries=max_retries, schedule_context=schedule_context,
         )
         data = ScheduleData(target_command_type=target_command_type, target_command_data=target_command_data,
                             schedule_type=schedule_type, owner_bundle=self._owner(), **options)
@@ -1317,7 +1304,7 @@ class MotetCommandsHelper:
             bundle_id=getattr(reg, "bundle_id", None),
         )
 
-    def run(self, command_type: str, data: Any, *, timeout_seconds: Optional[int] = None, priority: Optional[int] = None,
+    def run(self, command_type: str, data: Any, *, timeout_seconds: Optional[int] = None,
             max_retries: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> Any:
         """Execute a command by type: ``motet.do(handle, data=...)`` with the child's options. Requires task context."""
         if not getattr(self._motet, "task_id", None):
@@ -1326,7 +1313,7 @@ class MotetCommandsHelper:
         if handle is None:
             available = self.list()
             raise ValueError(f"Unknown command type: {command_type}. Available: {available[:20]}{'...' if len(available) > 20 else ''}")
-        return self._motet.do(handle, data=data, **child_options(timeout_seconds=timeout_seconds, priority=priority,
+        return self._motet.do(handle, data=data, **child_options(timeout_seconds=timeout_seconds,
                                                                  max_retries=max_retries, metadata=metadata))
 
 
@@ -1456,6 +1443,7 @@ class MotetConversationsHelper:
         until: Optional[Any] = None,
         include_current: bool = False,
         include_older: bool = False,
+        conversation_id: Optional[str] = None,
     ) -> ConversationSearchResult:
         """Passages from the person's own conversations in this project (``core.conversation_search``).
 
@@ -1463,7 +1451,8 @@ class MotetConversationsHelper:
         bound when it was said; without them, date words in ``query`` do.
         The conversation the call comes from is left out unless
         ``include_current``; ``include_older`` also runs the detailed search
-        over the person's shelved conversations. Returns a
+        over the person's shelved conversations. ``conversation_id`` searches
+        that one conversation and returns its best exchanges in full. Returns a
         ``ConversationSearchResult`` (matches best first, the window
         applied, whether the detailed search ran), mapped by
         ``public_conversation_search`` on both paths. Bundle code needs
@@ -1474,7 +1463,8 @@ class MotetConversationsHelper:
         from motet.core.commands.command_data_classes import ConversationSearchData
 
         data = ConversationSearchData(query=query, limit=limit, since=since, until=until,
-                                      include_current=include_current, include_older=include_older)
+                                      include_current=include_current, include_older=include_older,
+                                      conversation_id=conversation_id)
         if getattr(self._motet, "task_id", None):
             from motet.core.commands.builtin.memory import conversation_search
 
@@ -1488,7 +1478,7 @@ class MotetConversationsHelper:
         exclude = None if include_current else (getattr(self._motet, "conversation_id", None) or None)
         return public_conversation_search(manager.search_conversations(
             data.query, limit=data.limit, since=data.since, until=data.until, exclude_conversation=exclude,
-            motet_context=self._motet, include_older=data.include_older,
+            motet_context=self._motet, include_older=data.include_older, conversation_id=data.conversation_id,
         ))
 
 

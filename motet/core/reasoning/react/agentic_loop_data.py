@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-23
 
 Description:
     In-process loop state for the `agentic_loop` executor. A single Pydantic
@@ -240,6 +240,13 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
         default="",
         description="Unified task-level stream key (task:{task_id}:response)"
     )
+    text_shown: bool = Field(
+        default=False,
+        description=(
+            "An earlier model call of this run streamed reply text to stream_key, so the next call's text "
+            "starts a new paragraph. Goes with the stream, like stream_key: not kept in a checkpoint."
+        ),
+    )
     
     # Shortlist size for meta-tool progressive disclosure (ADR-0128).
     # Permanent members and the turn's keyword pins are always sent; this bounds what is
@@ -330,6 +337,13 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
             "loop snapshot and put on the terminal result as thinking_ms."
         ),
     )
+    text_before_tools: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Text the model wrote in calls that then ran tools, not yet put on a reply's row. "
+            "The finished turn stores it with the reply, for the history a person reads."
+        ),
+    )
     model_calls: List[Dict[str, Any]] = Field(
         default_factory=list,
         description=(
@@ -345,6 +359,13 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
             "conversation reload. Carried across iterations on the loop snapshot. "
             "Optional step is the loop iteration so chat reload can rebuild "
             "Step N. Not tool-call / tool-result replay items."
+        ),
+    )
+    sign_in: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "The sign-in card a tool call in the background needs, with its tool_name and "
+            "tool_call_id. The turn goes on and ends with the card once the loop has replied."
         ),
     )
     spawn_children: List[Dict[str, Any]] = Field(
@@ -367,6 +388,13 @@ class AgenticLoopData(MessageFieldMixin, BaseCommandData):
         ),
     )
     # ADR-0093 / ADR-0128: Filter metadata for discovery mode; applied when tools is None
+    mentions: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Conversations mentioned by messages that joined this turn while it ran, each with the message's text "
+            "(core.ask_agent may ask them without a confirmation)."
+        ),
+    )
     tool_filter_metadata: Optional[Dict[str, Any]] = Field(
         default=None,
         description=(

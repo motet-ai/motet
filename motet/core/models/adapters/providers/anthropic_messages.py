@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-23
 
 Description:
     Anthropic provider adapter that targets the Anthropic **Messages API** and translates
@@ -20,9 +20,10 @@ Description:
     system prompt, the last tool schema, the end of the history carried from earlier turns
     (the message before the turn's user message) and the newest message. Per-turn system
     text (pending action, memory recall, hook output: ``cache_volatile`` in message
-    metadata) is rendered at the start of the turn's user message, after the history, so
-    neither it nor its changes reach the cached prefix; without caching it follows the
-    stable system text in ``system``.
+    metadata) is rendered at the start of the turn's user message, ahead of the person's words,
+    which are then marked ``<user_message>``. It comes after the history, so neither it nor its
+    changes reach the cached prefix; without caching it follows the stable system text in
+    ``system``.
     ``anthropic_cache_diagnostics`` (optional ``anthropic_previous_message_id``) opts into
     Anthropic cache diagnostics so a miss returns ``cache_miss_reason``.
 
@@ -66,14 +67,20 @@ Notes:
       ahead of the assistant turn's text/tool_use blocks for chain-of-thought continuity.
     - Thinking off: Opus 5, Sonnet 5+ and Haiku 5+ think by default, so when Motet
       `enable_thinking` is false the adapter sends `thinking.type=disabled`, or
-      `thinking.type=between_tools` on Sonnet 5.5+ (which rejects `disabled`). Opus 5,
+      `thinking.type=between_tools` on Sonnet 5.5 (which rejects `disabled`). Opus 5,
       Haiku 5.5 and Sonnet 5.5 reject those shapes above `high` effort, so effort is
-      clamped there (Sonnet 5 accepts disabled at `max`). Fable, Mythos and Opus 5.5+
-      cannot turn thinking off: `thinking` is omitted and only an explicit
+      clamped there (Sonnet 5 accepts disabled at `max`). Fable, Mythos, Opus 5.5+ and
+      Sonnet 5.6+ cannot turn thinking off: `thinking` is omitted and only an explicit
       `reasoning_effort` is sent.
     - Effort default when the caller sets none: Anthropic's own default — `medium` on
-      Opus 5.5+ and Haiku 5.5+, `high` on the other adaptive-thinking families, `medium`
+      Opus 5.5+, Sonnet 5.6+ and Haiku 5.5+, `high` on the other adaptive-thinking families, `medium`
       on fixed-budget models.
+    - Preserved thinking: on Opus and Sonnet 5.6+, Fable 5.2+ and Mythos 5.1+, a request
+      with thinking on sends `thinking.block_binding.prefix_mismatch_behavior=drop_block`
+      (beta `thinking-binding-controls-2026-08-01`), so replayed thinking that no longer
+      matches the history is dropped rather than refused.
+    - Schema failures: `stop_reason: schema_enforcement_failed` maps to `StopReason.ERROR`
+      and its tool calls are dropped.
     - Sampling: `temperature` (default 0.2) is sent only to models that still accept it
       (the pre-adaptive-thinking line: Opus 4.5, Sonnet 4.5, Haiku 4.5 and older)
       and only with thinking off; adaptive-thinking models reject it with a 400. The
@@ -151,7 +158,7 @@ from ....observability.metrics import increment_model_errors, observe_model_late
 from ..provider_errors import provider_error_event, provider_error_from
 from ..async_sdk import await_sdk, build_async_anthropic, iter_sdk_stream, sdk_stream_scope
 from ..base import CapabilityDescriptor, require_model_name
-from ..prompt_caching import move_turn_notes_into_user_message, prompt_caching_enabled
+from ..prompt_caching import move_turn_notes_into_user_message, prompt_caching_enabled, turn_message_index
 from ...registry import get_model_spec
 from ....utils.env import parse_flag
 from ...specs import (
@@ -175,6 +182,7 @@ logger = structlog.get_logger(__name__)
 
 # Interleaved thinking (thinking between tool calls) for fixed-budget thinking.
 # Adaptive thinking enables it without a header.
+_ANTHROPIC_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _ANTHROPIC_INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 
 # Anthropic prompt-cache divergence reporting (beta). Opt in via
@@ -425,7 +433,8 @@ def _format_messages_for_anthropic(
     if enable_prompt_caching:
         messages = move_turn_notes_into_user_message(messages)
     system, remaining = _extract_system_and_messages(messages, enable_prompt_caching=enable_prompt_caching)
-    turn_message = next((m for m in reversed(remaining) if m.role == "user"), None)
+    turn_at = turn_message_index(remaining)
+    turn_message = remaining[turn_at] if turn_at is not None else None
     turn_index: Optional[int] = None
 
     out: List[Dict[str, Any]] = []
@@ -592,6 +601,9 @@ def _stop_reason_to_canonical(stop_reason: Optional[str], *, has_tool_calls: boo
     # partial and must not run.
     if stop_reason == "refusal":
         return StopReason.SAFETY_FILTER
+    # Output that never matched the schema: discard it and run none of its tool calls.
+    if stop_reason == "schema_enforcement_failed":
+        return StopReason.ERROR
     if has_tool_calls:
         return StopReason.TOOL_CALLS
     mapped = {
@@ -951,12 +963,28 @@ class _ClaudeModel:
         """
         Models whose thinking cannot be turned off.
 
-        Fable/Mythos and Opus 5.5+ reject ``thinking.type=disabled`` (and fixed budgets)
-        at every effort level; effort is the only control.
+        Fable/Mythos, Opus 5.5+ and Sonnet 5.6+ reject ``thinking.type=disabled`` (and
+        fixed budgets) at every effort level; effort is the only control.
         """
         if self.family in {"fable", "mythos"}:
             return True
+        if self.family == "sonnet":
+            return self.at_least(5, 6)
         return self.family == "opus" and self.at_least(5, 5)
+
+    @property
+    def rejects_changed_thinking_prefix(self) -> bool:
+        """
+        Models that return a 400 by default when replayed thinking no longer matches
+        the ``system``, ``tools`` or messages it was produced against.
+
+        Opus and Sonnet 5.6+, Fable 5.2+ and Mythos 5.1+.
+        """
+        if self.family in {"opus", "sonnet"}:
+            return self.at_least(5, 6)
+        if self.family == "fable":
+            return self.at_least(5, 2)
+        return self.family == "mythos" and self.at_least(5, 1)
 
     @property
     def rejects_forced_tool_choice(self) -> bool:
@@ -1030,6 +1058,8 @@ def _default_anthropic_effort(model_name: str) -> ReasoningEffort:
     """
     model = _parse_claude_model(model_name)
     if model.family in {"opus", "haiku"} and model.at_least(5, 5):
+        return "medium"
+    if model.family == "sonnet" and model.at_least(5, 6):
         return "medium"
     return "high" if _anthropic_model_prefers_adaptive_thinking(model_name) else "medium"
 
@@ -1413,7 +1443,8 @@ class AnthropicMessagesAdapter:
         if beta_features:
             extra_headers = {"anthropic-beta": ",".join(beta_features)}
 
-        client = build_async_anthropic(api_key=api_key, default_headers=extra_headers, base_url=(self.credentials or {}).get("base_url"))
+        client = build_async_anthropic(api_key=api_key, default_headers=extra_headers, base_url=(self.credentials or {}).get("base_url"),
+                                       endpoint_ranges=(self.credentials or {}).get("endpoint_ranges"))
         params: Dict[str, Any] = {
             "model": model_name,
             "max_tokens": max_tokens,
@@ -1457,6 +1488,12 @@ class AnthropicMessagesAdapter:
 
         diagnostics = _anthropic_cache_diagnostics_param(settings)
         use_beta_messages = diagnostics is not None
+        # History is trimmed and system text rebuilt between calls, so ask the API to
+        # drop thinking that no longer matches instead of refusing the request.
+        if enable_thinking and _parse_claude_model(str(model_name)).rejects_changed_thinking_prefix:
+            params["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+            beta_features.append(_ANTHROPIC_THINKING_BINDING_BETA)
+            use_beta_messages = True
         if diagnostics is not None:
             params["diagnostics"] = diagnostics
             if _ANTHROPIC_CACHE_DIAGNOSIS_BETA not in beta_features:
@@ -1464,7 +1501,8 @@ class AnthropicMessagesAdapter:
 
         if beta_features:
             extra_headers = {"anthropic-beta": ",".join(beta_features)}
-            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers, base_url=(self.credentials or {}).get("base_url"))
+            client = build_async_anthropic(api_key=api_key, default_headers=extra_headers, base_url=(self.credentials or {}).get("base_url"),
+                                       endpoint_ranges=(self.credentials or {}).get("endpoint_ranges"))
 
         return _PreparedCall(
             client=client,
@@ -1502,7 +1540,7 @@ class AnthropicMessagesAdapter:
         raw = _as_dict(result)
 
         output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw)
-        if raw.get("stop_reason") == "refusal":
+        if raw.get("stop_reason") in ("refusal", "schema_enforcement_failed"):
             # A declined turn's tool_use blocks are partial; never hand them to execution.
             tool_calls = []
         if enable_thinking:
@@ -1711,7 +1749,7 @@ class AnthropicMessagesAdapter:
 
                 raw_final = _as_dict(final_msg) if final_msg is not None else {}
                 output_text, tool_calls, server_tool_calls, thinking_text = _parse_content_blocks(raw_final)
-                if raw_final.get("stop_reason") == "refusal":
+                if raw_final.get("stop_reason") in ("refusal", "schema_enforcement_failed"):
                     # A declined turn's tool_use blocks are partial; never hand them to execution.
                     tool_calls = []
                 if enable_thinking:

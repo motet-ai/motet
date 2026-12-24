@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-23
 
 Description:
     Every key family the runtime uses, with what a seat of each role may do
@@ -179,6 +179,11 @@ FAMILIES: Tuple[Family, ...] = (
     _tenant("cmd:continuation:*", note="a suspended resumable command's node"),
     _tenant("cmd:journal:*", note="a resumable command's journal of its children"),
     _tenant("cmd:*", note="the other command keys: once marks, spawn and workflow isolates, workflow runs"),
+    *(_tenant(f"conversation:*:{name}", bundle=DENY,
+              note="a conversation's running turn, the messages sent to it and its queue: not a bundle's")
+      for name in ("active_turn", "inbox", "waiting", "queue", "queue_held", "message_turns", "suspended_turns",
+                   "unanswered", "taken:*", "work:*")),
+    _tenant("conversation:waiting_index", bundle=DENY, note="conversations with waiting turns or queued messages"),
     _tenant("conversation:*", prefix="conversation:"),
     _tenant("conv:*"),
     _tenant("turn_checkpoint:*", prefix="turn_checkpoint:"),
@@ -271,8 +276,6 @@ FAMILIES: Tuple[Family, ...] = (
     Family("worker:metrics:{S}:*", "seat", _all(RW)),
     Family("{T}:discovery:mcp:{S}:*", "seat", {"worker": RW}, prefix="discovery:",
            note="discovery streams of services the worker runs itself; a bundle seat runs none"),
-    _tenant("manager:*", prefix="manager:",
-            note="a local-inference manager's status keys (``tenant_keys.manager_key``); no seat runs one"),
     # --- Platform data a seat reads ---
     Family("motet:roster:_platform", "shared", _all(READ), note="a blank-pool process's view; a claimed seat reads its copy"),
     Family("motet:roster:ver:_platform", "shared", _all(READ)),
@@ -315,6 +318,8 @@ FAMILIES: Tuple[Family, ...] = (
            note="the stored-data migration generation the stack has applied: what a waking tenant compares with"),
     Family("motet:data_migrations:catch_up_tried", "shared", _all(DENY),
            note="when the platform's pass last tried to catch up each tenant with pending stored-data migrations"),
+    Family("motet:data_migrations:catch_up_failed", "shared", _all(DENY),
+           note="why each tenant's last catch-up failed: what finish-deploy prints"),
     Family("motet:artifacts:reindex_*", "shared", _all(DENY),
            note="the tenants whose reindex queue holds work (a hint) and when it was last checked"),
     Family("motet:catalog:*", "shared", _all(DENY), prefix="motet:catalog:",
@@ -348,6 +353,8 @@ FAMILIES: Tuple[Family, ...] = (
     Family("motet:bundle_installs:*", "shared", _all(DENY), note="every tenant's bundle installs, for the platform"),
     Family("motet:bundle_publishers", "shared", _all(DENY)),
     Family("motet:bundle_image_owners", "shared", _all(DENY)),
+    Family("motet:build_registry:*", "shared", _all(DENY),
+           note="the build registry's pushes under way, unused images and clean-up lock: platform workers only"),
     Family("platform:*", "shared", _all(DENY),
            note="the platform tenant's own keys (its commands, wakes, counters): platform plane"),
     Family("discovery-tenant:*", "shared", _all(DENY),

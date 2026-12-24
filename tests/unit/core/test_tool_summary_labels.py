@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-20
 
 Description:
     A tool's plain-word row label (``presentation.activity``) is stored on
@@ -100,10 +100,12 @@ def test_rows_without_a_label_lookup_have_no_label() -> None:
 
 def test_a_workflow_row_reads_by_its_title_direct_or_dispatched(monkeypatch: Any) -> None:
     """Live (``tool_execution_started`` for ``core.tool_call``) and stored rows name the workflow, not its id."""
-    from motet.core.workflow import WorkflowRegistry
+    from motet.core.workflow import user_catalog
 
     titles = {"user.acme.bing_search": "Bing Search", "user.acme.untitled": ""}
-    monkeypatch.setattr(WorkflowRegistry, "get", classmethod(lambda cls, wid: SimpleNamespace(name=titles[wid]) if wid in titles else None))
+    # The one lookup: a saved workflow the running command's caller may run, read from the catalog.
+    monkeypatch.setattr(user_catalog, "find_visible_workflow",
+                        lambda wid, caller=None: SimpleNamespace(name=titles[wid]) if wid in titles else None)
     registry = _Registry()
     assert tool_activity_label(registry, "workflow_user.acme.bing_search") == "Running the Bing Search workflow"
     dispatched = {"tool_name": "workflow_user.acme.bing_search", "parameters": {"query": "motet"}}

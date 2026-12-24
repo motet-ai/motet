@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-18
+Last Modified: 2026-12-16
 
 Description:
     Unit tests for scale-from-zero seat orchestration: already-seated
@@ -255,9 +255,6 @@ class _FakeFirecracker:
         )
         self.starts: list = []
 
-    def vault_mode(self) -> str:
-        return "master_key"
-
     def seat_capabilities(self, seat_id: str) -> frozenset:
         return self.capabilities
 
@@ -284,7 +281,7 @@ class _FakeFirecracker:
 def _plain_backend() -> SimpleNamespace:
     """A backend with no shelf and nothing to say (Docker-shaped), for paths that never start a seat."""
     return SimpleNamespace(capabilities=frozenset(), seat_capabilities=lambda seat_id: frozenset(),
-                           vault_mode=lambda: "master_key", running_seat_ids=lambda: None,
+                           running_seat_ids=lambda: None,
                            registry_host_id="docker-local",
                            start_seat=lambda start: {"success": False, "error": f"no {start.role} seat here"})
 
@@ -402,76 +399,6 @@ def test_firecracker_tenant_snapshot_skips_claim(monkeypatch: pytest.MonkeyPatch
     claim.assert_not_called()
     backend.start_tenant_seat.assert_called_once_with("core_deadbeef", "acme", cpu_weight=100)
     lifecycle.start_worker.assert_not_called()
-
-
-def test_firecracker_reuses_running_blank(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_domain(monkeypatch)
-    backend = _FakeFirecracker()
-    _as_firecracker(backend, monkeypatch)
-    lifecycle = Mock()
-    lifecycle._backend = backend
-    monkeypatch.setattr(
-        "motet.core.distributed.seats.lifecycle.get_lifecycle_service",
-        lambda: lifecycle,
-    )
-    blank = _Info("core_7140fd62", "unassigned")
-    claimed = _Info("core_7140fd62", "acme")
-    claims: list[tuple[str, str]] = []
-
-    def _get_info(worker_id: str) -> Optional[_Info]:
-        if worker_id != "core_7140fd62":
-            return None
-        return claimed if claims else blank
-
-    readiness = fleet_readiness()
-    readiness.get_worker_info.side_effect = _get_info
-    readiness.get_all_workers.return_value = {"core_7140fd62": blank}
-    monkeypatch.setattr(
-        "motet.core.distributed.worker_readiness.get_readiness_service",
-        lambda: readiness,
-    )
-    monkeypatch.setattr(
-        "motet.core.distributed.seats.tenant.worker_sleep",
-        lambda _s: None,
-    )
-
-    def _claim(worker_id: str, tenant_id: str) -> Dict[str, Any]:
-        claims.append((worker_id, tenant_id))
-        return {"worker_id": worker_id, "claimed": True}
-
-    result = ensure_tenant_seat(tenant_id="acme", claim_blank=_claim)
-    assert result["path"] == "claim_running_blank"
-    assert result["worker_id"] == "core_7140fd62"
-    assert claims == [("core_7140fd62", "acme")]
-    lifecycle.start_worker.assert_not_called()
-    assert backend.starts == [] and "manager" not in result
-
-
-def test_docker_claims_running_blank(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A running blank is claimed, never minted over: the ensure waits for its row, claims it and waits for the assignment."""
-    _patch_domain(monkeypatch)
-    blank = _Info("core_worker1", "unassigned")
-    readiness = fleet_readiness()
-    readiness.get_worker_info.side_effect = lambda wid: blank if wid == "core_worker1" else None
-    readiness.get_all_workers.return_value = {"core_worker1": blank}
-    monkeypatch.setattr(
-        "motet.core.distributed.worker_readiness.get_readiness_service",
-        lambda: readiness,
-    )
-    lifecycle = Mock()
-    lifecycle._backend = _plain_backend()  # no shelf: Docker-shaped
-    monkeypatch.setattr(
-        "motet.core.distributed.seats.lifecycle.get_lifecycle_service",
-        lambda: lifecycle,
-    )
-    claim = Mock(side_effect=lambda wid, tid: setattr(blank, "assigned_tenant_id", tid) or {"ok": True})
-
-    result = ensure_tenant_seat(tenant_id="acme", claim_blank=claim, wait_timeout_seconds=2)
-    assert result["path"] == "claim_running_blank"
-    assert result["worker_id"] == "core_worker1"
-    claim.assert_called_once_with("core_worker1", "acme")
-    lifecycle._backend.start_seat = Mock()
-    assert not lifecycle.start_worker.called
 
 
 def _seated_firecracker(monkeypatch: pytest.MonkeyPatch) -> _FakeFirecracker:
@@ -650,50 +577,6 @@ def test_hibernate_on_claim_after_blank_restore(
     backend.hibernate_worker.assert_called_once_with("core_deadbeef", "acme")
 
 
-def test_hibernate_on_claim_after_running_blank(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MOTET_FC_HIBERNATE_ON_CLAIM", "1")
-    _patch_domain(monkeypatch)
-    backend = _FakeFirecracker()
-    _as_firecracker(backend, monkeypatch)
-    lifecycle = Mock()
-    lifecycle._backend = backend
-    monkeypatch.setattr(
-        "motet.core.distributed.seats.lifecycle.get_lifecycle_service",
-        lambda: lifecycle,
-    )
-    blank = _Info("core_7140fd62", "unassigned")
-    claimed = _Info("core_7140fd62", "acme")
-    claims: list[tuple[str, str]] = []
-
-    def _get_info(worker_id: str) -> Optional[_Info]:
-        if worker_id != "core_7140fd62":
-            return None
-        return claimed if claims else blank
-
-    readiness = fleet_readiness()
-    readiness.get_worker_info.side_effect = _get_info
-    readiness.get_all_workers.return_value = {"core_7140fd62": blank}
-    monkeypatch.setattr(
-        "motet.core.distributed.worker_readiness.get_readiness_service",
-        lambda: readiness,
-    )
-    monkeypatch.setattr(
-        "motet.core.distributed.seats.tenant.worker_sleep",
-        lambda _s: None,
-    )
-
-    def _claim(worker_id: str, tenant_id: str) -> Dict[str, Any]:
-        claims.append((worker_id, tenant_id))
-        return {"worker_id": worker_id, "claimed": True}
-
-    result = ensure_tenant_seat(tenant_id="acme", claim_blank=_claim)
-    assert result["path"] == "claim_and_hibernate"
-    assert result["snapshot_id"] == "tenant-acme"
-    backend.hibernate_worker.assert_called_once_with("core_7140fd62", "acme")
-
-
 def test_hibernate_on_claim_skipped_for_tenant_restore(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -785,58 +668,10 @@ def test_already_seated_on_a_ghost_row_removes_it_and_reseats(monkeypatch: pytes
         raise _Reseat()
 
     # Anything after the already-seated branch proves the ghost was not trusted.
-    monkeypatch.setattr(tenant_seat, "_find_blank_to_claim", _past_the_guard)
+    monkeypatch.setattr(tenant_seat, "mint_tenant_seat_id", _past_the_guard)
     with pytest.raises(_Reseat):
         ensure_tenant_seat(tenant_id="acme", claim_blank=Mock())
     readiness.remove_worker.assert_called_once_with("core_aaaaaaaa")
-
-
-def test_blank_picker_skips_and_removes_ghost_rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stopped test seat's unassigned row must not be claimed: the claim waits 8 minutes."""
-    tenant_seat, _row = _ghost_setup(monkeypatch, running={"core_live"})
-    ghost = _Info("core_fc_test_2", "unassigned")
-    ghost.lifecycle_backend = "firecracker"
-    live = _Info("core_live", "unassigned")
-    live.lifecycle_backend = "firecracker"
-    docker_row = _Info("core_docker", "acme")
-    readiness = fleet_readiness()
-    readiness.get_all_workers.return_value = {
-        "core_fc_test_2": ghost, "core_docker": docker_row, "core_live": live,
-    }
-    monkeypatch.setattr(
-        "motet.core.distributed.worker_readiness.get_readiness_service", lambda: readiness
-    )
-    assert tenant_seat._find_blank_to_claim(None) == "core_live"
-    readiness.remove_worker.assert_called_once_with("core_fc_test_2")
-    from motet.core.distributed.seats.lifecycle import get_lifecycle_service
-
-    assert get_lifecycle_service()._backend.running_seat_ids.call_count == 1
-
-
-def test_blank_picker_skips_unstamped_rows_the_host_is_not_running(monkeypatch: pytest.MonkeyPatch) -> None:
-    """core_fc_golden_blank: registered by the golden boot, never stamped, never running."""
-    tenant_seat, _row = _ghost_setup(monkeypatch, running={"core_live"})
-    golden = _Info("core_fc_golden_blank", "unassigned")  # no lifecycle_backend stamp
-    live = _Info("core_live", "unassigned")
-    live.lifecycle_backend = "firecracker"
-    readiness = fleet_readiness()
-    readiness.get_all_workers.return_value = {"core_fc_golden_blank": golden, "core_live": live}
-    monkeypatch.setattr(
-        "motet.core.distributed.worker_readiness.get_readiness_service", lambda: readiness
-    )
-    assert tenant_seat._find_blank_to_claim(None) == "core_live"
-    readiness.remove_worker.assert_not_called()  # not ours to delete
-
-
-def test_blank_picker_trusts_the_roster_when_the_host_cannot_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    tenant_seat, _row = _ghost_setup(monkeypatch, running=None)
-    blank = _Info("core_any", "unassigned")
-    readiness = fleet_readiness()
-    readiness.get_all_workers.return_value = {"core_any": blank}
-    monkeypatch.setattr(
-        "motet.core.distributed.worker_readiness.get_readiness_service", lambda: readiness
-    )
-    assert tenant_seat._find_blank_to_claim(None) == "core_any"
 
 
 @pytest.mark.parametrize("has_snapshot", [True, False])

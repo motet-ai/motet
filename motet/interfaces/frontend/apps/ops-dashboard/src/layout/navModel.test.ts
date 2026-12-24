@@ -72,7 +72,7 @@ test("the platform role also gets the Platform operator group", () => {
   assert.deepEqual(groups.map((g) => g.label), [null, "Platform operator"]);
   assert.deepEqual(groups[1].entries.map((e) => e.key), ["infrastructure", "organizations"]);
   assert.deepEqual(tabs(operator, "infrastructure"), [
-    "/infrastructure/seats", "/infrastructure/hosts", "/infrastructure/snapshots", "/infrastructure/instance-managers",
+    "/infrastructure/seats", "/infrastructure/hosts", "/infrastructure/snapshots",
     "/infrastructure/workspaces",
     "/infrastructure/model-profile",
   ]);
@@ -115,7 +115,7 @@ test("routes from before the tabs go to their tab, with their query", () => {
 
 test("every route Manage had before the tabs still has a home", () => {
   const before = [
-    "/agents", "/seats", "/instance-managers", "/mcp-servers", "/workspaces", "/tasks", "/schedules", "/handlers",
+    "/agents", "/seats", "/mcp-servers", "/workspaces", "/tasks", "/schedules", "/handlers",
     "/audit", "/cases", "/support", "/approvals", "/agent-actions", "/logs", "/memory", "/vault", "/artifacts",
     "/conversations", "/organization", "/privacy", "/tool-policy", "/checks", "/organizations", "/bundles",
     "/commands", "/tools", "/skills", "/surfaces", "/workflows", "/models", "/cost", "/home", "/task-flow",

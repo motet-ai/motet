@@ -91,7 +91,7 @@ After deploy, this agent is available as `my-bundle.support` (assuming the bundl
 
 ## Turn hooks
 
-**Turn hooks** are optional orchestration phases that run around each chat turn. They are configured per agent (e.g. in `agents/agents.yaml` under `turn_hooks`). Each hook is a **registered command name**; when set, that command is looked up and run at a specific point in the turn. When a hook is omitted or null, that phase is skipped. An unknown name is rejected when the agent is loaded, and at turn time it warns and skips — except `finalize`, which falls back to `core.finalize_turn` so a typo cannot drop the transcript.
+**Turn hooks** are optional orchestration phases that run around each chat turn. They are configured per agent (e.g. in `agents/agents.yaml` under `turn_hooks`). Each hook is a **registered command name**; when set, that command is looked up and run at a specific point in the turn. When a hook is omitted or null, that phase is skipped. An unknown name is rejected when the agent is loaded, and at turn time it warns and skips — except `finalize`, which falls back to `core.finalize_turn` so a typo cannot drop the transcript. A core command that only Motet sends (`open_to` is null on `GET /api/v1/commands/{command_type}`) is refused in any slot.
 
 ### Execution order
 
@@ -165,13 +165,14 @@ Your context-inject commands should accept the turn’s messages and context and
 
 When an agent should return JSON (or any schema-constrained shape) instead of free prose, set `output_contract` on the agent. After the loop stops, Motet makes **one** constrained model call against that contract. A per-call `output_contract` on `AgentTurnData` wins if you pass one. A turn with no contract makes no extra call.
 
+A contract with a `json_schema` asks for JSON in that shape. `format: json` alone asks for JSON of any shape. `format: text` asks for free text, and a schema beside it is not used.
+
 If the result does not validate, the turn **errors** — it does not silently fall back to prose. One retry is allowed, with the validation error in context. A `no_tools` turn attaches the contract to its single model call so it does not pay a second hop.
 
 Put the contract on the agent when that agent always returns that shape. Put it on the call when a workflow step or test needs a one-off override without editing YAML.
 
 ```yaml
 output_contract:
-  name: ticket_triage
   json_schema:
     type: object
     required: [priority, summary]
@@ -220,7 +221,6 @@ Defined in `motet/core/reasoning/react/agent_data.py`. Key fields:
 `core.agent_loop` is registered as a distributed command with:
 
 - **Timeout**: 300 seconds
-- **Priority**: High (`EventPriority.HIGH`)
 - **Component**: `core`
 - **Streaming**: Enabled (`streaming_enabled=True`)
 

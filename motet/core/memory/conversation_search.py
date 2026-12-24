@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     "What did we decide about the boat?" is answered from the person's own
@@ -52,6 +52,10 @@ Description:
        conversation, its title, the date, and the best sentence of what
        the person said and of what the agent said, each labelled with its
        speaker.
+    A search limited to one conversation (``search_one_conversation``) ranks
+    that conversation's exchanges the same way and returns the best ones with
+    the stored text of each side, in the order they were said.
+
     5. The detailed search (``add_older``) reaches the person's shelved
        conversations: when they have one in the project and the caller
        asks (``include_older``) or nothing else matched, the platform
@@ -123,6 +127,8 @@ SUMMARY_EXPANSION = 20
 SHELVED_EXPANSION = 3
 #: Facts whose evidence turn is brought in.
 FACT_KEYS = 8
+#: Exchanges of one conversation scored when a search is limited to it.
+ONE_CONVERSATION_SCAN = 200
 #: Results returned by default, and at most.
 SEARCH_RESULTS = 5
 SEARCH_MAX_RESULTS = 20
@@ -625,6 +631,67 @@ def select_exchanges(exchanges: List[ScoredExchange], *, strict: bool) -> List[S
     return selected
 
 
+def search_one_conversation(manager: Any, identity: Any, question: str, conversation_id: str, *,
+                            limit: int = SEARCH_RESULTS, since: Optional[datetime] = None,
+                            until: Optional[datetime] = None) -> Dict[str, Any]:
+    """The exchanges of one of the person's conversations that best answer ``question``, each side in full.
+
+    Every exchange is ranked and none is left out by a floor: the caller chose
+    the conversation and wants what it holds. The ``limit`` best come in the
+    order they were said, with the stored text of each side (up to
+    ``EXCHANGE_PART_CHARS``). No results means the conversation has nothing
+    stored to search (or nothing between ``since`` and ``until``).
+    """
+    mem = manager._scoped_kv_store(identity)
+    if mem is None:
+        raise RuntimeError("Memory store not available for conversation search")
+    question = (question or "").strip()
+    if not question:
+        raise ValueError("question must not be empty")
+    principal = str(identity.principal_id)
+    limit = max(1, min(int(limit or SEARCH_RESULTS), SEARCH_MAX_RESULTS))
+    terms, entities = _terms(question), query_entities(question)
+    window = ({"start": _epoch(since), "end": _epoch(until), "phrase": None}
+              if since is not None or until is not None else None)
+    vector = manager._vector_store("conversation_search")
+    rows: Dict[str, MemoryItem] = {}
+    sims: Dict[str, float] = {}
+    if _shelved(mem, [conversation_id]):
+        # Its exchanges are in Postgres: the platform scores them against the question.
+        if vector is not None:
+            query_vector = vector.query_vector(question, tenant_id=identity.tenant_id, project_id=identity.project_id)
+            for row, cosine in mem.shelved_exchanges([conversation_id], query_vector,
+                                                     per_conversation=ONE_CONVERSATION_SCAN):
+                rows[row.id], sims[row.id] = row, cosine
+    else:
+        # Read from the conversation itself, so an exchange whose embedding is still queued is found too.
+        for row in mem.by_conversation(conversation_id, limit=ONE_CONVERSATION_SCAN, types=[EXCHANGE_TYPE]):
+            rows[row.id] = row
+        if vector is not None:
+            for hit in vector.query(question, top_k=SEARCH_CANDIDATES, tenant_id=identity.tenant_id,
+                                    principal_id=principal, project_id=identity.project_id,
+                                    conversation_id=conversation_id, memory_types=[EXCHANGE_TYPE]):
+                sims[hit.id] = float((hit.metadata or {}).get("search_score") or 0.0)
+    held = [_scored(row, sims.get(row.id, 0.0), terms, entities, window) for row in rows.values()
+            if row.type == EXCHANGE_TYPE and row.principal_id == principal]
+    held = [entry for entry in held if entry.inside]
+    best = sorted(held, key=lambda entry: (entry.fused, _row_at(entry.row)), reverse=True)[:limit]
+    title = _title(identity, conversation_id)
+    results = []
+    for entry in sorted(best, key=lambda entry: _row_at(entry.row)):
+        user, agent = exchange_sides(entry.row)
+        at = _row_at(entry.row)
+        results.append({"memory_id": entry.row.id, "conversation_id": conversation_id, "title": title,
+                        "at": _iso(at), "date": _iso(at)[:10], "score": round(entry.fused, 3),
+                        "similarity": round(entry.similarity, 3), "via": ["conversation"],
+                        "passages": [{"speaker": speaker, "text": text}
+                                     for speaker, text in (("you", user), ("agent", agent)) if text]})
+    logger.info("memory_conversation_search_one", tenant_id=identity.tenant_id, project_id=identity.project_id,
+                principal_id=principal, conversation_id=conversation_id, indexed=len(held), results=len(results))
+    return {"results": results, "date_range": _window_view(window), "searched": {"candidates": len(held)},
+            "older": {"available": False, "searched": False, "refused": None}}
+
+
 def search_conversations(manager: Any, identity: Any, question: str, *, limit: int = SEARCH_RESULTS,
                          since: Optional[datetime] = None, until: Optional[datetime] = None,
                          exclude_conversation: Optional[str] = None, now: Optional[datetime] = None,
@@ -735,5 +802,6 @@ def _title(identity: Any, conversation_id: str) -> Optional[str]:
 __all__ = [
     "Candidates", "EXCHANGE_TYPE", "SEARCH_RESULTS", "ScoredExchange", "asks_when_said", "best_passage",
     "entity_overlap", "exchange_content", "exchange_id", "exchange_sides", "keyword_coverage", "parse_date_range",
-    "query_entities", "score_candidates", "search_conversations", "select_exchanges", "write_exchange",
+    "query_entities", "score_candidates", "search_conversations", "search_one_conversation", "select_exchanges",
+    "write_exchange",
 ]

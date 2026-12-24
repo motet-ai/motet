@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-17
 
 Description:
         MotetContext identity, resource properties, init, and WorkerLocal
@@ -504,7 +504,7 @@ class MotetContext(MotetStreamingMixin, MotetCompositionMixin):
         Full distributed context (advanced use only).
         
         Provides access to the complete DistributedCommandContext including
-        routing, priority, retry settings, and tracing information.
+        routing, retry settings, and tracing information.
         
         For most use cases, prefer the convenience properties like motet.task_id,
         motet.conversation_id, etc.
@@ -515,7 +515,6 @@ class MotetContext(MotetStreamingMixin, MotetCompositionMixin):
         Example:
             # Advanced: Access routing hints
             target_worker = motet.distributed_context.target_worker_id
-            priority = motet.distributed_context.priority
             
             # Advanced: Access retry settings
             max_retries = motet.distributed_context.max_retries

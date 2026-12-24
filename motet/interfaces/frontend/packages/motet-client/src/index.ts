@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Everything an app needs to put Motet's agents in its own pages, with
@@ -48,14 +48,17 @@ export {
 } from "./api/access.ts";
 export type { AccessSource, ApiAccess, BearerAccessOptions } from "./api/access.ts";
 export { ChatTurns } from "./utils/chatTurns.ts";
-export type { ChatTurnsOptions, RunTurnOptions } from "./utils/chatTurns.ts";
+export type { ChatTurnsOptions, FollowTurnOptions, RunTurnOptions } from "./utils/chatTurns.ts";
 export { ChatSession } from "./utils/chatSession.ts";
-export type { ChatSessionOptions, ChatSessionState, ChatTurnSettings, SendOptions } from "./utils/chatSession.ts";
+export type { ChatSessionOptions, ChatSessionState, ChatTurnSettings, SendOptions, SendOutcome } from "./utils/chatSession.ts";
+export { joinedMessagesOf, replyParts } from "./utils/joinedMessages.ts";
+export type { InboxMark, JoinedMessage, ReplyMark } from "./utils/joinedMessages.ts";
 export { DEFAULT_STREAM_AGENT_KEY } from "./types/index.ts";
 export type {
   ActivityRow,
   AgentReasoningPanel,
   AgentStreamSlice,
+  ConversationOffer,
   ReasoningStepEvent,
   SSEvent,
   ServerQuestion,
@@ -71,6 +74,7 @@ export type {
   ApprovalDetail,
   ApprovalShell,
   ApprovalStatus,
+  ApprovalSummary,
   ApprovalView,
 } from "./types/approvals.ts";
 export {
@@ -94,6 +98,7 @@ export {
   LIVE_OUTPUT_KEEP_CHARS,
   STOPPED_CHAT_EVENT,
   asTurnCitations,
+  backgroundCallCount,
   chatErrorOutput,
   isBudgetStopReason,
   isLinkCitation,
@@ -113,8 +118,8 @@ export type {
   TurnCitation,
 } from "./api/chat.ts";
 export { consumeChatSse, parseSseBuffer } from "./utils/chatSse.ts";
-export { REATTACH_DELAYS_MS, TURN_TERMINAL_EVENTS, streamChatTurn, taskIdOf } from "./utils/chatStream.ts";
-export type { ChatStreamOutcome, ReattachInfo, StreamChatTurnOptions } from "./utils/chatStream.ts";
+export { REATTACH_DELAYS_MS, TURN_TERMINAL_EVENTS, deliverChatMessage, followTaskTurn, streamChatTurn, taskIdOf } from "./utils/chatStream.ts";
+export type { ChatStreamOutcome, DeliveredMessage, FollowTaskTurnOptions, ReattachInfo, StreamChatTurnOptions } from "./utils/chatStream.ts";
 export {
   LiveTurnRegistry,
   chatOutputConversationId,
@@ -159,10 +164,12 @@ export {
   knownCostUsd,
   knownThinkingMs,
   modelHint,
+  toolHint,
   positiveLoopStep,
   stepsFromAgentStreamSlice,
   sumKnownCostUsd,
   toolExecutionsToSummaries,
+  toolRowStatus,
   toolSummaryStatusLines,
   workflowStepKey,
 } from "./utils/formatting.ts";
@@ -180,10 +187,15 @@ export {
   CONVERSATION_NOT_FOUND_CODE,
   CONVERSATION_PAGE_TURNS,
   deleteConversation,
+  deleteQueuedMessage,
+  editQueuedMessage,
   getConversation,
   getConversationPages,
+  getConversationQueue,
   listConversations,
   mapHistoryToMessages,
+  sendQueuedMessage,
+  startConversationFrom,
   updateConversationTitle,
 } from "./api/conversations.ts";
 export type {
@@ -193,9 +205,17 @@ export type {
   ConversationItem,
   ConversationListResponse,
   ConversationPageParams,
+  ConversationQueue,
   ConversationSummary,
   DeleteConversationOptions,
   ListConversationsParams,
+  QueueHold,
+  QueuedConversationMessage,
+  SentQueuedMessage,
+  ConversationStartedChat,
+  ConversationStartedFrom,
+  StartConversationRequest,
+  StartConversationResponse,
 } from "./api/conversations.ts";
 export {
   getConversationCost,
@@ -249,9 +269,15 @@ export {
   decidedSince,
   myApprovals,
   resumedTasks,
+  summaryLineText,
+  approvalLine,
   youDecide,
 } from "./api/approvals.ts";
 export type { WaitingCall, WaitingCommand } from "./api/approvals.ts";
+export { ApprovalWatcher } from "./utils/approvalWatcher.ts";
+export type {
+  ApprovalDecision, ApprovalItem, ApprovalWatcherOptions, ApprovalWatcherState,
+} from "./utils/approvalWatcher.ts";
 export {
   answerContent,
   answerProblem,

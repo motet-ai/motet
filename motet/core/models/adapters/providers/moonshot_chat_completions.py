@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-23
 
 Description:
     Moonshot/Kimi provider adapter that extends the OpenAI Chat Completions adapter
@@ -247,8 +247,9 @@ def _build_kimi_thinking_params(enable_thinking: bool, web_search_in_use: bool) 
 
 
 def _is_kimi_k3(model_name: str) -> bool:
-    """True for Kimi K3 model IDs (always-on reasoning_effort path)."""
-    return (model_name or "").strip().lower() == "kimi-k3"
+    """True for the K3 series, K3.1 Pro included (always-on reasoning_effort path)."""
+    name = (model_name or "").strip().lower()
+    return name == "kimi-k3" or name.startswith("kimi-k3.")
 
 
 def _is_kimi_k26(model_name: str) -> bool:
@@ -539,6 +540,7 @@ def _build_moonshot_client(credentials: Optional[Dict[str, Any]]) -> Any:
     return build_async_openai(
         api_key=creds.get("moonshot_api_key") or creds.get("api_key"),
         base_url=creds.get("base_url") or "https://api.moonshot.ai/v1",
+        endpoint_ranges=creds.get("endpoint_ranges"),
     )
 
 

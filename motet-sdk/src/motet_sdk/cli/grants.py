@@ -5,15 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-18
 
 Description:
     ``motet grants`` is the tenant admin's incident surface for user
     grants (``/api/v1/grants``): disable a principal so no new grant is
-    issued and no credential is resolved on their behalf, enable them
-    again, list the disabled principals, and revoke one grant by its jti
-    before it expires. A tenant admin works on their own tenant; a
-    platform admin names one with ``--tenant-id``.
+    issued, no credential is resolved on their behalf and the API refuses
+    them, enable them again, sign a person out everywhere, list the
+    disabled principals, and revoke one grant by its jti before it
+    expires. A tenant admin works on their own tenant; a platform admin
+    names one with ``--tenant-id``.
 
 Dependencies:
     - click: CLI framework
@@ -23,12 +24,16 @@ Dependencies:
 Usage:
     motet grants disable user-1 [--tenant-id acme]
     motet grants enable user-1
+    motet grants sign-out user-1
     motet grants disabled [--json]
     motet grants revoke <jti>
 
 Notes:
     - Grants a disabled principal already holds stop at their next refresh
-      or resolve, within a grant's 15-minute life.
+      or resolve, within a grant's 15-minute life; the API refuses the
+      principal's own requests within 5 seconds.
+    - ``sign-out`` leaves the person enabled: the tokens they hold stop
+      working and they sign in again.
     - A grant's jti is in the audit record (``grant_jti`` on its command
       rows); ``revoke`` denies it for a full grant life.
     - ``disable`` takes any id (someone already removed can be cut off)
@@ -61,7 +66,7 @@ def _params(tenant_id: Optional[str]) -> Optional[Dict[str, str]]:
 
 @click.group("grants")
 def grants_group() -> None:
-    """Grants: disable, enable and revoke a tenant's user grants (tenant or platform admin)."""
+    """Grants: disable, enable or sign out a principal, and revoke user grants (tenant or platform admin)."""
 
 
 def _set_disabled(principal_id: str, tenant_id: Optional[str], api_url: str, disabled: bool) -> None:
@@ -92,7 +97,7 @@ def _set_disabled(principal_id: str, tenant_id: Optional[str], api_url: str, dis
 @click.option("--tenant-id", default=None, help="Tenant (platform admins); default your own")
 @api_url_option()
 def disable_principal(principal_id: str, tenant_id: Optional[str], api_url: str) -> None:
-    """Stop issuing grants and resolving credentials for a principal."""
+    """Stop a principal: no grants, no credentials resolved, and the API refuses its tokens."""
     _set_disabled(principal_id, tenant_id, api_url, True)
 
 
@@ -101,8 +106,33 @@ def disable_principal(principal_id: str, tenant_id: Optional[str], api_url: str)
 @click.option("--tenant-id", default=None, help="Tenant (platform admins); default your own")
 @api_url_option()
 def enable_principal(principal_id: str, tenant_id: Optional[str], api_url: str) -> None:
-    """Let a disabled principal get grants and credential resolves again."""
+    """Let a disabled principal work again; tokens it held before stay refused."""
     _set_disabled(principal_id, tenant_id, api_url, False)
+
+
+@grants_group.command("sign-out")
+@click.argument("principal_id")
+@click.option("--tenant-id", default=None, help="Tenant (platform admins); default your own")
+@api_url_option()
+def sign_out_principal(principal_id: str, tenant_id: Optional[str], api_url: str) -> None:
+    """Sign a person out everywhere: the tokens they hold stop working and they sign in again."""
+    payload = api_request(
+        "POST",
+        _url(api_url, f"/principals/{principal_id}/sign-out"),
+        headers=get_api_headers(),
+        params=_params(tenant_id),
+        timeout=API_TIMEOUT,
+    ).json()
+    who, organization = payload.get("principal_id"), payload.get("tenant_id")
+    ended = int(payload.get("sessions_ended") or 0)
+    click.echo(f"{who} in {organization}: signed out; every token issued before now is refused "
+               f"({ended} sign-in session(s) ended)")
+    if payload.get("seen") is False:
+        click.echo(
+            f"Warning: no one with the id {who} has signed in to {organization} or called its API, so no sign-in "
+            "session was ended. Check the id with 'motet people list'.",
+            err=True,
+        )
 
 
 @grants_group.command("disabled")

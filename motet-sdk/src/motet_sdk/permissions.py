@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-22
 
 Description:
     The one policy for what a bundle's code may reach through
@@ -302,6 +302,7 @@ TOOL_AREAS: Dict[str, Tuple[ToolReach, ...]] = {
                         ToolReach("models", INFER, when_param="model_name")),
     "core.handoff": (ToolReach("agents", name_param="agent_id"),),
     "core.spawn_agents": (ToolReach("agents", name="core.subagent"),),
+    "core.ask_agent": (ToolReach("agents", name="core.subagent"),),
     "core.lockbox_ask": (ToolReach("credentials", name_param="service_id"),),
     "core.lockbox_list": (ToolReach("credentials", name="*"),),
 }

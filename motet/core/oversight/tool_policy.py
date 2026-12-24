@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     An organization's rules for its agents' tools (``catalog.tool_rules``).
@@ -89,6 +89,7 @@ from motet.core.distributed.tenant_keys import normalize_tenant_id, product_key,
 from motet.core.records.slot import RecordSlot
 from motet_sdk.link.device import device_tool_name
 # One effect for the tool policy and the command rules (allow < ask < approve < deny); ask is a command pattern's only.
+from motet.core.oversight.oversight_agent import oversight_agent_id
 from motet_sdk.shell_rules import Effect, stricter
 
 logger = structlog.get_logger(__name__)
@@ -281,17 +282,6 @@ def denied_tools(rules: Iterable[ToolRule], tool_names: Iterable[str], *, projec
             if effect_for(kept, n, project_id=project_id, agent_id=agent_id) is Effect.DENY]
 
 
-def policy_agent_id(motet: Any) -> Optional[str]:
-    """The agent the tool policy names for a command context: a sub-agent's call is held to its parent agent's rules."""
-    command = getattr(motet, "_command", None)
-    metadata = getattr(getattr(command, "distributed_context", None), "metadata", None) or {}
-    if not isinstance(metadata, dict):
-        return None
-    # A sub-agent is held to its parent agent's rules.
-    agent_id = metadata.get("parent_agent_id") or metadata.get("agent_id")
-    return str(agent_id) if agent_id else None
-
-
 def mark_blocked(items: List[Dict[str, Any]], motet: Any) -> List[Dict[str, Any]]:
     """``items`` (dicts with a ``name``) with each tool the tenant denies cut to its name and ``BLOCKED_NOTE``.
 
@@ -310,7 +300,7 @@ def mark_blocked(items: List[Dict[str, Any]], motet: Any) -> List[Dict[str, Any]
 
     names = [str(i.get("name") or "") for i in items if is_tool(i)]
     denied = set(denied_tools(rules, names, project_id=getattr(motet, "project_id", None),
-                              agent_id=policy_agent_id(motet)))
+                              agent_id=oversight_agent_id(motet)))
     if not denied:
         return items
     return [{"name": item["name"], "blocked": True, "note": BLOCKED_NOTE}
@@ -661,5 +651,5 @@ __all__ = [
     "get_tool_rule_record", "never_reviewed",
     "OversightNotice", "REVIEW_TEXT", "mark_blocked", "oversight_notice",
     "policy_key", "project_tool_policy", "reconcile_tool_policy_projection", "record_slot", "remove_rule",
-    "policy_agent_id", "revision_key", "tenant_rules", "tool_matches", "validate_command", "validate_pattern",
+    "revision_key", "tenant_rules", "tool_matches", "validate_command", "validate_pattern",
 ]

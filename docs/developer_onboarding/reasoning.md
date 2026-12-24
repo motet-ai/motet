@@ -28,7 +28,8 @@ graph LR
   [Agent Loop](./agent-loop.md).
 - **Fan-out**: the loop calls `core.spawn_agents` with a list of tasks. Each
   runs as a sub-agent on its own worker, and the results come back as a single
-  observation the loop reads like any other tool result.
+  observation the loop reads like any other tool result. With `wait: false` the
+  loop goes on meanwhile and reads each result when it is ready.
 - **Turn gate**: greetings and acknowledgements skip tools entirely. Always
   on, local, not a hook. A confirmation answering a pending proposal
   (`"ok"` after `"Should I send it?"`) re-enters the loop.
@@ -51,6 +52,28 @@ core.spawn_agents(tasks=[
 Each task becomes one sub-agent. All three results return together, in task
 order, and the loop synthesizes them holding everything else it knows about the
 turn.
+
+A task may also be an object with the tools it needs and a `title`, a few words
+that name its chat in the person's list: `{"instruction": "...", "title": "Acme
+pricing", "tools": ["core.web_search"]}`. Without a title the chat is named after
+the instruction's first words.
+
+**Going on while they work.** With `wait: false` the call returns the sub-agents'
+conversation ids at once, and one task is enough. The loop keeps working and
+reads each result as soon as that sub-agent is done. It can tell a running one
+something with `core.message_agent` (a correction, or what another one found).
+If it has nothing else to do it ends its message, and the turn waits, without
+holding a worker, until a result or a message from the person arrives.
+
+```python
+core.spawn_agents(wait=False, tasks=["Find current pricing for the Acme enterprise tier"])
+core.message_agent(conversation_id="<the id it returned>", message="Only the EU price list matters")
+```
+
+Each result costs the loop another model call, so wait for all of them together
+(the default) when there is nothing to do in between. A loop can have 8
+sub-agents at work this way. When the turn is stopped, fails or reaches a limit,
+they are stopped too and their results are lost.
 
 A sub-agent is a conversation of its own, titled from its instruction and listed
 beside the parent. What it spends counts toward the root conversation's spend.
@@ -151,6 +174,7 @@ Fan-out has these:
 | Scope | Sub-agents inherit the parent agent's tool filter, so they can never reach a tool the parent was denied. |
 | Failure | One failed branch comes back marked as an error; the others still return. |
 | Child limits | Each sub-agent has the default agent's limits: 100 rounds, the turn cost and prompt-token limits, no tool-time limit. A spawn of eight can spend up to eight times one turn's cost limit. |
+| Your messages | A person can write to a sub-agent while it works, in the conversation its card opens. The sub-agent reads the message before its next step, and the parent sees it with the sub-agent's result. |
 | Workspace | Sub-agents work in the parent conversation's workspace at the same time. Two that change the same file overwrite each other; give each a task that names its own files. |
 
 Fan-out is available to agents that use tool **discovery**. An agent pinned to an explicit tool list or a prefix has a fixed grant that cannot be handed down faithfully, so the call is refused rather than guessed at.

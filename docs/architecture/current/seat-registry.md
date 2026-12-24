@@ -114,7 +114,10 @@ seat's identity (seat id, owner, service, instance key, fields, size class),
 `gone_at`. `fields` carry the seat's wrapped shelf key (`shelf_key`, from
 the record, or for a bucket copy from the version's manifest `sealed`
 block) and, for a workspace or tenant Valkey, a copy of its volume's seal
-generations (`volume_seal`; the live ones are per volume), so a record rebuilt from a row opens its sealed versions; the
+generations (`volume_seal`; the live ones are per volume), so a record rebuilt from a row opens its sealed versions. Every
+change of a volume's generations (a release's push, a host's confirm, both after the release wrote its row) is set on each
+of the volume's live rows that holds an earlier one, and a rebuilt record takes the latest any of the volume's live rows
+holds, so a rebuilt registry expects the copy the bucket has (G542); the
 inventory's listings leave it out ([auth-oauth.md](./auth-oauth.md), Seat
 shelf keys). `record_release(seat, "hibernated")` records the host's new version
 with the seat's identity; a failure is logged, never raised. The fleet
@@ -145,7 +148,9 @@ stops such seats as strays (below).
 any platform member has in flight (`motet:seats:inflight:{host}`), that no
 record of that host names unless released, and that the same pass did not
 stop as an orphan: a seat left running after the platform Valkey was lost,
-or a start the platform abandoned that the host finished late. The fleet's
+a start the platform abandoned that the host finished late, or a start whose
+answer the platform never recorded (its process killed while the start was
+in flight). The fleet's
 reconcile (`FirecrackerSeatFleet._stop_strays`, every pass of
 `imf.seats.reconcile`) notes each stray's first sighting in
 `motet:seats:strays:{host}` (seat id to epoch, kept a day) and stops it on a
@@ -153,16 +158,38 @@ pass at least `RECONCILE_GRACE_SECONDS` (120) after that sighting; a stray
 gone by then is forgotten, so a seat released between the observation and
 the registry read is never stopped.
 
-- **What is stopped.** Only a role that keeps no state of its own: a
-  worker, an MCP server, a bundle, media or device broker seat. A
-  workspace, a tenant Valkey or a seat id whose role cannot be told is
-  reported (`kept`) and left running.
-- **How.** The seat's record is read again first, and a record that names
-  it running on this host keeps it (the host index can lag a record). The
-  stop is the host's alone (`FirecrackerSeatBackend.stop_stray`): a record
-  under the same id, such as a version rebuilt as hibernated or a
-  replacement on another host, is left as it is, and so is the roster
-  (the ghost-row pass removes a row once the host no longer runs its seat).
+- **What is done.** A seat id whose role cannot be told is left running,
+  reported (`unknown_role`) and logged at error
+  (`seat_fleet_strays_unknown_role`). Every other stray is settled; the
+  seat's record is read again first, and a record that names it running
+  on this host keeps it (the host index can lag a record).
+- **A workspace or tenant Valkey** keeps state on its volume, so how it is
+  settled follows where the volume's newest copy is: the host its
+  `VolumeCopy` names, else the host its released record names
+  (`shelf_keys.newest_copy_host`). The record alone does not say: a start
+  whose answer was lost left it on the host of the last release.
+  - On this host (a start whose answer the platform never
+    recorded, a record rebuilt after the platform Valkey was lost): taken
+    back (`FirecrackerSeatBackend.take_back`, `taken_back`). The host's
+    `describe` answers as a start of a running seat would and never starts
+    one; the answer is recorded as that start is (below), so the seat's idle
+    release hibernates it, memory matched to its volume, and uploads the
+    volume. Nothing it wrote is lost. A seat gone since answers
+    `not_running` and nothing is recorded.
+  - No record: stopped as the fence stops one (below), its volume held
+    and uploaded and the upload noted on its seal (`kept`).
+  - On another host: a fork, stopped without a hold or an upload
+    and logged at error (`forked`).
+- **Any other role** is stopped by its host alone
+  (`FirecrackerSeatBackend.stop_stray`): a record under the same id, such
+  as a version rebuilt as hibernated or a replacement on another host, is
+  left as it is, and so is the roster (the ghost-row pass removes a row
+  once the host no longer runs its seat).
+- **A stop that keeps a volume drops the seat's memory.** Only a hibernate
+  writes memory that matches the volume. A seat with a volume that ends
+  any other way (a stop with `keep_volume`, a VMM that exited) loses its
+  warm versions on the host and in the bucket, and its next start is its
+  class's golden with the volume.
 - **How many.** At most `STRAYS_STOPS_PER_PASS` (4) a host each pass. When
   `STRAYS_HOLD_AT` (3) or more strays are most of what a host runs, none
   is stopped and `seat_fleet_strays_held` is logged at error: a lost
@@ -171,13 +198,26 @@ the registry read is never stopped.
 - **When it cannot tell.** A registry, in-flight set or strays store that
   cannot be read stops nothing. A fenced host is handled by the fence
   instead (below).
-- **Not covered.** A stray with a stable id (an MCP server, bundle, media
-  or device broker seat) that a tenant's next start adopts on the same
-  host (the host answers `already_running`) becomes a known seat and is
-  not stopped; it keeps the lease it started with.
+- **Taken back by a start.** A start the host answers `already_running`
+  (or a `describe` it answers so) for a seat whose record is released on
+  that host (a volume seat: whose newest copy was there before the start),
+  or that has no record, records a start there (`seat_registry_running_adopted` at warning when a
+  record existed), so the seat's idle release puts it to sleep and uploads
+  its volume. A seat that reserves its record before the start (a worker,
+  an MCP server) keeps its `starting` reservation, which the reconcile
+  promotes. A record released on another host is only touched, and logged
+  at error (`seat_registry_running_unrecorded`), and a volume's entry stays
+  as it was before that start. A stray with a stable id
+  taken back this way keeps the lease it started with.
 
-The report is the host's `strays` (`seen`, `kept`, `stopped`, `failed`,
-and `held` when held), logged as `seat_fleet_strays`.
+Every start of every role is in the in-flight set before the host is
+asked, so a start the platform's process did not live to record is never
+taken for a stray while it is in flight, and is settled here once it is
+not.
+
+The report is the host's `strays` (`seen`, `stopped`, `kept`, `forked`,
+`taken_back`, `failed`, `unknown_role`, and `held` when held), logged as
+`seat_fleet_strays`.
 
 Seat usage is metered per run (`seats/usage.py`; the record and its reads
 are `cost.md`'s). A run is one seat serving one tenant; a record carries its
@@ -261,7 +301,7 @@ retires the record and removes the row later.
 Every surface reads the seat registry joined with the **host
 observation** the observer and the reconcile cache (`SeatRegistry.record_observation`,
 key `motet:seats:host:{host}:observation`: running seat ids, per-seat
-shelf/slot/class, snapshot counts, `vault_mode`, `cpu_shares`,
+shelf/slot/class, snapshot counts, `cpu_shares`,
 `admission`, `observed_at`). `motet/core/distributed/seats/views.py` is the
 read side. A seat's `observed` is `running` / `missing` / `unknown` when
 the registry says it is up, and its state (`hibernated`, `stopped`) when
@@ -269,9 +309,7 @@ it says it is released;
 `unknown` means no observation or one older than
 `OBSERVATION_FRESH_SECONDS` (30; hosts are observed every few seconds)
 and is never read as missing. No
-surface calls a host. A start reads the host's `vault_mode` from its
-observation too (`lease`, the host default, until one reports it; a
-`master_key` host ignores the lease).
+surface calls a host.
 
 API (`motet/interfaces/api/v1/seats.py`), every route for a platform
 admin and two for a tenant admin of the tenant (below). Each seat row
@@ -314,13 +352,34 @@ tenant's seats (`GET /api/v1/tenants/{id}/seats`, another tenant's is
 itself: naming a seat is 403. Release, move and every
 other route need the platform role.
 
-A move (`tenant_idle.move_tenant`) releases the tenant, has each seat's
+A move (`tenant_idle.move_tenant`) releases the tenant, puts its own
+Valkey to sleep last under the same lock (waiting up to 60 seconds for
+the release's trailing work), has each seat's
 host push the version it names and a volume role's volume
-(`POST /shelf/push`, waiting for it), and re-homes the released
+(`POST /shelf/push`, all of the tenant's at once, up to eight calls open;
+each host waits for the pushes asked of it, not for other tenants'
+queued there), and re-homes the released
 (hibernated or stopped) records to the target (`SeatRegistry.rehome`: `host_id` and
 `snapshot_host` become the target, `snapshot_pushed` is set); the next
 ensure wakes there with the version as its `snapshot_hint` and the host
-pulls it. A record's `snapshot_pushed` is also set by the reconcile from
+pulls it. A move is all or nothing: a push not in the bucket within the
+move's wait (`push_wait_seconds`), a seat whose host is not
+registered, a Valkey that does not sleep (kept awake by its plan, a hold,
+undrained streams) or any other seat still running re-homes no record (`note: not_moved`, `not_moved` and
+`errors` name the seats), so a tenant's workers never wake on one host
+while its Valkey is on another. A seat that wakes during the move leaves
+the records already re-homed put back; one retired during it (a worker's
+record whose version a later one replaced) is left out. Running the move again re-homes
+what is in the bucket by then. A moved tenant Valkey is handed off
+before any record names the target: the target's gateway is told it
+sleeps there (`POST /tenant-valkey/handoff`, its password in the body),
+so it holds the tenant's logins and asks for the wake as for one that
+hibernated there; a target that refuses moves nothing. Once re-homed, the
+record's `gateway_host`, `gateway_port` and `gateway_db` are the target's
+gateway (from that answer), and the host it left drops its hand-off, so
+its gateway refuses the tenant's logins at once. A Valkey that wakes on
+another host than the one it slept on (the fall-through below) has the
+host it left told the same. A record's `snapshot_pushed` is also set by the reconcile from
 the host's `pushed_snapshot_ids`; the fleet then lets a wake fall
 through to every other active host, by load and with the hint, when the
 snapshot's host refuses for capacity, does not answer (every call to a
@@ -349,12 +408,51 @@ both decisions and a workspace's owner once for placement and its link. A tenant
 pushes the volume of every role whose state is its volume (a workspace, a
 tenant Valkey).
 
+**Where a volume's newest copy is.** The state of a workspace or tenant
+Valkey is a volume, which several hosts and the bucket can hold copies of.
+The registry store keeps one entry per volume (`shelf_keys.VolumeCopy`): the
+bucket's confirmed generation, a pending one, and `host`, the host whose own
+copy may be newer than the bucket's. A start writes its host there before it
+is sent (`claim_volume`); a release's queued push leaves it, and the host's
+confirmation that the push landed clears it. A start that ran nothing (no
+room, host unreachable) puts back what the entry said. A seat's first start
+also writes its record before it is sent (`record_first`: `stopped`, with its
+volume and shelf key), so a start whose answer is lost can still be found and
+its volume asked for.
+
+- **On the host it names**, a start opens that host's own file.
+- **On another host** the start is refused (`volume_elsewhere`) while the named
+  host is known and not lost. The fleet then has that host upload the volume
+  (and the version that pairs with it), waits up to 120 seconds
+  (`VOLUME_WAIT_S`) and asks once more. So a wake on another host can wait,
+  usually seconds; one whose newest copy is on a host that does not answer
+  fails until that host is declared lost.
+- **When the named host is lost** the start opens the bucket's copy, logged at
+  error as `volume_newest_copy_lost`: what that host had not uploaded is not
+  in it. The claim reserves a higher generation, so an upload the lost host
+  still lands ranks below what the new seat writes.
+- **An entry that cannot be read** fails the start
+  (`volume_seal_unavailable`).
+
+What the host does with a file of its own that is not the newest copy is in
+[firecracker-host.md](./firecracker-host.md). The reconcile also asks for the
+upload of up to eight released volumes a pass whose copy is on one host only
+(`_push_unreleased`), and finishes a move that was cut off between its
+records and its hand-off (`left_host` on the Valkey's record). It has each
+host drop the copies it still holds of volumes that live on another host now
+(`_drop_left_copies`, `POST /shelf/left`): a volume no record on that host
+names, whose newest copy is not that host's, that no start there is opening,
+and that the bucket has a confirmed copy of
+([firecracker-host.md](./firecracker-host.md)).
+
 A host that stops answering is noticed by the reconcile (every two
 minutes) and by a start that could not reach it; its row keeps
 `silent_since`. Silent past `MOTET_SEAT_HOST_LOST_AFTER_SECONDS` (300)
 while another active host answered the same pass, it is declared
-`lost`: its running and starting records are retired as terminated,
-their roster rows removed, and running seats elsewhere that they owned
+`lost`: its running and starting records are retired as terminated
+(a workspace's or tenant Valkey's stays, as `stopped` on that host: its
+volume is there, `SeatRegistry.record_lost`; so it does when a host answers
+again without the seat, after a reboot), their roster rows removed, and running seats elsewhere that they owned
 (a worker seat's workspaces) stopped; its released records stay, a
 version in the bucket wakes on another host and one that never left the
 lost host's disk leaves its tenant waking from a blank. A lost host
@@ -365,25 +463,23 @@ names that host: seat ids are stable, so after a fail-over the record
 under an id may be the replacement's. Its row carries `fence`: when it answers again, every seat it
 runs that the registry does not know is stopped (`FirecrackerSeatFleet._fence`),
 and only then does it go back to `active`; a stop that fails keeps the
-fence up. A seat whose role keeps no state of its own is terminated. A
-workspace or tenant Valkey is stopped by the host alone
-(`FirecrackerSeatBackend.stop_stray`, no record written), and its volume
-goes to the volume's next owner:
+fence up. Each is stopped by the host alone
+(`FirecrackerSeatBackend.stop_stray`): no record is written, so a saved
+version's record under the same id stays. A workspace's or tenant Valkey's
+volume goes to the volume's next owner:
 
-- **No record under the id, or one released on this host** (`kept`):
-  nothing has woken the seat since the loss, so this host's copy is the
-  newest. The stop sends `keep_volume`: the host holds the volume and
+- **No record under the id, or the newest copy is this host's**
+  (`newest_copy_host`, `kept`): nothing has woken the seat elsewhere since
+  the loss. The stop sends `keep_volume`: the host holds the volume and
   queues its push, and the push is noted on the volume's seal. The
   seat's next wake opens this copy, from this host's disk or pulled from
   the bucket on another host. A push the host could not queue (no key)
   leaves the copy held on this host only, logged at error as
-  `seat_fleet_fence_volume_not_pushed`: a wake elsewhere opens the
-  bucket's older copy.
-- **A record on another host** (`forked`): a replacement woke from the
+  `seat_fleet_fence_volume_not_pushed`, and records this host as the
+  newest copy's: a wake elsewhere waits until it is uploaded.
+- **The newest copy is another host's** (`forked`): a replacement woke from the
   bucket's copy and owns the volume. This copy is a fork, stopped
-  without a hold or a push: a held copy could be opened by a later wake
-  on this host, and its push could take the generation the
-  replacement's release pushes at. It is logged at error as
+  without a hold or a push, and no start opens it. It is logged at error as
   `seat_fleet_fence_volume_forked` with the volume id, and the host's
   volume gc drops it after `MOTET_FC_VOLUME_ORPHAN_GRACE_S` (a day)
   unless an operator takes it first.
@@ -395,6 +491,16 @@ goes to the volume's next owner:
 The fence's report is the host's `fenced` (`stopped`, `failed`, `kept`,
 `forked`, `lifted`), logged as `seat_fleet_host_fenced`. With no other
 active host answering, a silent host is never declared lost.
+
+A stack that ran its seats in Docker and was switched to Firecracker has a
+host row for the Docker daemon (`docker-local`, `DOCKER_HOST_URL`), which
+nothing answers for. It is declared lost like any other, and the same
+reconcile then removes it once no seat record names it
+(`FirecrackerSeatFleet._forget_docker_host`, `SeatRegistry.forget_host`: the
+`catalog.seat_hosts` row first, then Valkey's). A stopped workspace or tenant
+Valkey that ran there keeps it listed: its data is in a Docker volume on that
+host, and no Firecracker host can open it. No other host is ever removed: a
+Firecracker host taken out of service stays listed as `lost` (G510).
 
 Every seat of a tenant with its own Valkey, a workspace included, starts
 on that Valkey's host (above), so one tenant's workspaces do not spread

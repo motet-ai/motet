@@ -21,6 +21,10 @@
 
 **`env_flag(name, default=False)`** is true for `1` / `true` / `yes` / `on` and false for `0` / `false` / `no` / `off` (trimmed, any case); unset, blank or anything else is `default`. **`parse_flag(value, default=False)`** applies the same rule to any value (a stored hash field, a JWT claim, a request extra): a `bool` is itself, bytes decode, `0` / `1` are false / true, and any other number or type is `default`; pass `default=None` to keep "not given" apart from false. **`env_int`** and **`env_float`** return the default for an unset or blank value, and log `env_value_invalid` and return it for one that does not parse. Every read is live, so tests can flip a variable with `monkeypatch`.
 
+#### `tool_environment.py`
+
+**`tool_environment(extra=None)`** is the environment for a program that is not Motet's (git, docker, cosign): this process's, without Motet's own variables, database and identity-provider settings or provider keys. A platform process holds the vault master key; pass this as `env=` to any such child process.
+
 #### `timestamps.py`
 
 **`utcnow_iso()`** is the current UTC time in ISO 8601 with whole seconds and an explicit offset (`2026-10-05T18:41:24+00:00`). The tenant, tenant-domain and surface registries stamp `created_at` / `updated_at` with it. The module is named `timestamps` so it never shadows the stdlib `time` module in an import.

@@ -143,7 +143,7 @@ for event_type, data in stream_chat([{"role": "user", "content": "Hello"}]):
 {"event": "token", "data": {"t": "Hello", "agent_id": "core.default"}}
 ```
 
-Each message the client sends is one turn's request: the `POST /api/v1/chat` body, every field of it (`agent_id`, `conversation_id`, `surface_id`, `context`, `overrides`, ...). The socket always streams, so `stream` is ignored. The handshake authenticates the same way as a request, and `X-Role` on the handshake selects one of the caller's own roles for every turn. A request the REST route would refuse (an unknown agent, another principal's conversation, a body that does not validate) gets one `error` message, and the socket stays open for the next one. A socket that closes before a turn's `end` or `suspended` cancels that turn, as a dropped SSE stream does.
+A message sent while a turn runs in its conversation joins that turn, or does what its `if_running` says, as on the REST route. Each message the client sends is one turn's request: the `POST /api/v1/chat` body, every field of it (`agent_id`, `conversation_id`, `surface_id`, `context`, `overrides`, ...). The socket always streams, so `stream` is ignored. The handshake authenticates the same way as a request, and `X-Role` on the handshake selects one of the caller's own roles for every turn. A request the REST route would refuse (an unknown agent, another principal's conversation, a body that does not validate) gets one `error` message, and the socket stays open for the next one. A socket that closes before a turn's `end` or `suspended` cancels that turn, as a dropped SSE stream does.
 
 ### curl
 

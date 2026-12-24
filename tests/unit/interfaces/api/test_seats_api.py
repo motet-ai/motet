@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-16
 
 Description:
     The seat endpoints read the registry joined with the cached
@@ -87,7 +87,7 @@ def registry(monkeypatch: pytest.MonkeyPatch) -> SeatRegistry:
     reg.upsert_host(SeatHost(host_id="fc-host-1", agent_url="http://fc:9400"))
     reg.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1", snapshot_id="tenant-acme-1")
     reg.record_start("media_acme", role="media", tenant_id="acme", host_id="fc-host-1")
-    reg.record_observation("fc-host-1", {"running_seat_ids": ["core_w1"], "vault_mode": "lease"})
+    reg.record_observation("fc-host-1", {"running_seat_ids": ["core_w1"]})
     domain = TenantDomainRecord(tenant_id="acme", status="ready", desired_workers=1, idle_ttl_seconds=120)
     monkeypatch.setattr("motet.core.tenancy.tenant_domains.TenantDomainRegistry", lambda: SimpleNamespace(get_domain=lambda tid: domain if tid == "acme" else None))
     monkeypatch.setattr("motet.core.distributed.seats.tenant.tenant_ready_seats", lambda tid: ["core_w1"])

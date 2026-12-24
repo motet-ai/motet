@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-16
 
 Description:
     Unit tests for the Firecracker guest entry and the worker runtime:
@@ -438,16 +438,14 @@ def test_apply_wake_secrets_sets_the_vault_and_never_a_provider_key(
     monkeypatch.delenv("XAI_API_KEY", raising=False)
     _apply_wake_secrets(
         {
-            "vault_master_key": "docker-dev-master-key-change-in-production",
-            "vault_enabled": "true",
+            "vault_auth_token": "sl_lease",
+            "vault_resolve_url": "http://10.0.0.1:8000/api/v1/vault/resolve",
+            "vault_master_key": "must-not-apply",
             "xai_api_key": "xai-from-resume",
         }
     )
-    assert (
-        os.environ["MOTET_VAULT_MASTER_KEY"]
-        == "docker-dev-master-key-change-in-production"
-    )
-    assert os.environ["MOTET_VAULT_ENABLED"] == "true"
+    assert os.environ["MOTET_VAULT_AUTH_TOKEN"] == "sl_lease" and os.environ["MOTET_VAULT_ENABLED"] == "true"
+    assert "MOTET_VAULT_MASTER_KEY" not in os.environ
     assert "MOTET_XAI_API_KEY" not in os.environ and "XAI_API_KEY" not in os.environ
 
 
@@ -570,15 +568,16 @@ def test_scrub_wake_secrets_clears_env_and_resume_reapplies(
 ) -> None:
     """Snapshots hold no secrets; the next resume payload restores them."""
     payload = {
-        "vault_master_key": "docker-dev-master-key-change-in-production",
-        "vault_enabled": "true",
+        "vault_auth_token": "sl_lease",
+        "vault_resolve_url": "http://10.0.0.1:8000/api/v1/vault/resolve",
         "github_personal_access_token": "ghp-from-resume",
     }
     _apply_wake_secrets(payload)
-    assert os.environ["MOTET_VAULT_MASTER_KEY"]
+    assert os.environ["MOTET_VAULT_AUTH_TOKEN"]
     _scrub_wake_secrets()
     for name in (
-        "MOTET_VAULT_MASTER_KEY",
+        "MOTET_VAULT_AUTH_TOKEN",
+        "MOTET_VAULT_RESOLVE_URL",
         "MOTET_VAULT_ENABLED",
         "GITHUB_PERSONAL_ACCESS_TOKEN",
     ):
@@ -587,7 +586,7 @@ def test_scrub_wake_secrets_clears_env_and_resume_reapplies(
 
     assert vault_mod._vault_client is None
     _apply_wake_secrets(payload)
-    assert os.environ["MOTET_VAULT_MASTER_KEY"] == payload["vault_master_key"]
+    assert os.environ["MOTET_VAULT_AUTH_TOKEN"] == payload["vault_auth_token"]
     assert os.environ["GITHUB_PERSONAL_ACCESS_TOKEN"] == "ghp-from-resume"
     _scrub_wake_secrets()
 
@@ -951,7 +950,7 @@ def test_apply_seat_ignores_concurrency_on_a_wake_with_no_worker_id(monkeypatch:
     assert "MOTET_WORKER_CONCURRENCY" not in os.environ
 
 
-def test_a_lease_wake_sets_local_vault_mode_and_never_the_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_wake_sets_the_lease_and_never_the_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """Vault note §6a: the seat reads the vault through the API as its tenant."""
     from motet.core.security import seat_vault_client as hv
     from motet.core.security import encryption_service as enc_mod
@@ -968,7 +967,7 @@ def test_a_lease_wake_sets_local_vault_mode_and_never_the_master_key(monkeypatch
         "vault_auth_token": "sl_lease",
         "vault_resolve_url": "http://10.0.0.1:8000/api/v1/vault/resolve",
         "vault_enabled": "true",
-        "vault_master_key": "must-not-apply-when-a-lease-is-present",
+        "vault_master_key": "must-not-apply",
     })
     assert os.environ["MOTET_VAULT_AUTH_TOKEN"] == "sl_lease"
     assert os.environ["MOTET_VAULT_RESOLVE_URL"].endswith("/vault/resolve")

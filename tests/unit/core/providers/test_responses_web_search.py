@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-25
+Last Modified: 2026-12-24
 
 Description:
     Unit tests for Responses-host web_search wire mapping and citation parse.
@@ -32,7 +32,7 @@ from motet.core.models.adapters.providers.openai_responses import (
 )
 from motet.core.models.adapters.providers.meta_responses import MetaResponsesAdapter
 from motet.core.models.adapters.providers.xai_responses import XAIResponsesAdapter
-from motet.core.types import CanonicalToolSchema, LLMRequest, Message
+from motet.core.types import CanonicalToolSchema, LLMRequest, Message, ThinkingEvent
 
 
 def _web_search_schema(name: str = "web_search") -> CanonicalToolSchema:
@@ -187,3 +187,46 @@ def test_parse_merges_top_level_citation_urls() -> None:
     assert len(events) == 1
     assert events[0].kind == "provider"
     assert events[0].tool_name == "xai.web_search"
+
+
+@pytest.mark.parametrize(
+    "model,wire", [("deepseek-flash", "deepseek_web_search"), ("deepseek-v4-pro", "web_search")]
+)
+def test_deepseek_names_its_search_tool_as_the_model_takes_it(model: str, wire: str) -> None:
+    adapter = DeepSeekResponsesAdapter(provider="deepseek", adapter_name="responses", credentials={"api_key": "k"})
+    params = {"model": model, "tools": [{"type": "web_search"}, {"type": "function", "name": "add"}]}
+    request = LLMRequest(messages=[], model_settings={"model_name": model})
+    assert adapter._finalize_responses_params(params, request)["tools"] == [
+        {"type": wire},
+        {"type": "function", "name": "add"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "settings,effort",
+    [({}, "none"), ({"reasoning_effort": "max"}, "none"), ({"enable_thinking": True, "reasoning_effort": "low"}, "low")],
+)
+def test_deepseek_says_when_thinking_is_off(settings: dict, effort: str) -> None:
+    adapter = DeepSeekResponsesAdapter(provider="deepseek", adapter_name="responses", credentials={"api_key": "k"})
+    request = LLMRequest(messages=[], model_settings=settings)
+    assert adapter._finalize_responses_params({"model": "deepseek-flash"}, request)["reasoning"] == {"effort": effort}
+
+
+def test_deepseek_keeps_thinking_on_for_built_in_search() -> None:
+    adapter = DeepSeekResponsesAdapter(provider="deepseek", adapter_name="responses", credentials={"api_key": "k"})
+    params = {"model": "deepseek-flash", "tools": [{"type": "web_search"}]}
+    assert adapter._finalize_responses_params(params, LLMRequest(messages=[]))["reasoning"] == {"effort": "low"}
+
+
+def test_parse_reads_raw_reasoning_text() -> None:
+    raw = {"output": [{"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "why"}]}]}
+    assert _parse_response_to_canonical(raw)[5] == "why"
+
+
+@pytest.mark.parametrize(("thinking", "texts"), [(True, ["why"]), (False, [])])
+def test_deepseek_shows_reasoning_only_when_thinking_is_on(monkeypatch, thinking: bool, texts: list) -> None:
+    events = [ThinkingEvent(text="why", is_complete=False)]
+    monkeypatch.setattr(OpenAIResponsesAdapter, "stream", lambda self, request: iter(events))
+    adapter = DeepSeekResponsesAdapter(provider="deepseek", adapter_name="responses", credentials={"api_key": "k"})
+    request = LLMRequest(messages=[], model_settings={"enable_thinking": thinking})
+    assert [event.text for event in adapter.stream(request)] == texts

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-30
+Last Modified: 2026-12-17
 
 Description:
     Unified registry for all command types in the Motet distributed framework.
@@ -17,7 +17,8 @@ Description:
     ``RegisteredTool.description``) used by function discovery / ``core.help`` (#194).
     Callers may pass it explicitly; otherwise ``register_command`` derives it from the
     implementation docstring (decorator ``_original_function`` or command class) and
-    falls back to the data-class docstring.
+    falls back to the data-class docstring. It also carries the command's ``open_to``
+    level (``motet.core.commands.open_to``): who can use it.
 
 Dependencies:
     - motet.core.registry: ScopedRegistry, RegistryScope, ScopeFilter, RegistryEntry
@@ -65,6 +66,7 @@ from ..registry import (
     namespace_to_bundle_id,
 )
 from ..workers.concurrency_primitives import WorkerRLock
+from .open_to import CORE_PREFIX, OpenTo
 
 logger = structlog.get_logger(__name__)
 
@@ -140,6 +142,7 @@ class CommandRegistration(BaseModel):
     version: str = "1.0.0"
     bundle_id: Optional[str] = None  # Bundle that contributed this command (manifest name)
     hot_loadable: bool = False  # True if dynamically loadable/unloadable (e.g. from bundle deploy)
+    open_to: OpenTo = OpenTo.INTERNAL  # Who can use it (motet.core.commands.open_to)
 
     model_config = {"arbitrary_types_allowed": True}  # Allow Type and Callable types
 
@@ -152,6 +155,9 @@ class CommandRegistration(BaseModel):
             raise ValueError("implementation is required")
         if not isinstance(self.implementation_type, CommandImplementationType):
             raise ValueError("implementation_type must be CommandImplementationType enum")
+        if not self.command_type.startswith(CORE_PREFIX):
+            # A bundle's command is open: its targeting, the tenant's install and the caller's manifest decide.
+            self.open_to = OpenTo.MEMBERS
         return self
 
 
@@ -258,6 +264,7 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
         hot_loadable: bool = False,
         overwrite: bool = False,
         scope: Optional[RegistryScope] = None,
+        open_to: OpenTo = OpenTo.INTERNAL,
     ) -> None:
         """
         Register a command implementation.
@@ -275,6 +282,8 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
             hot_loadable: True if this command can be dynamically loaded/unloaded (e.g. via bundle deploy)
             overwrite: Allow overwriting existing registration (used when reloading a bundle)
             scope: Optional RegistryScope; derived from the qualified name when omitted
+            open_to: Who can use a core command (``motet.core.commands.open_to``);
+                a command outside ``core.`` is stored as ``MEMBERS``
 
         Raises:
             ValueError: If command_type already registered and overwrite=False
@@ -295,6 +304,7 @@ class CommandTypeRegistry(ScopedRegistry[CommandRegistration]):
             version=version,
             bundle_id=bundle_id,
             hot_loadable=hot_loadable,
+            open_to=open_to,
         )
         resolved_scope = self._resolve_scope(command_type, bundle_id, scope)
 

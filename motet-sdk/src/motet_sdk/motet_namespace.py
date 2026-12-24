@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-30
+Last Modified: 2026-12-17
 
 Description:
     Bundle authors use @motet.command and @motet.tool, event handlers with
@@ -82,7 +82,6 @@ class CommandSpec:
     data_class: Optional[type]
     description: str
     timeout_seconds: Optional[int]
-    priority: Optional[int]
     streaming_enabled: bool
     stream_key: Optional[str]
     resumable: bool
@@ -203,7 +202,6 @@ def _first_line(text: Optional[str]) -> str:
 
 def _command_register(
     timeout_seconds: Optional[int] = None,
-    priority: Optional[int] = None,
     streaming_enabled: bool = False,
     stream_key: Optional[str] = None,
     resumable: bool = False,
@@ -225,7 +223,6 @@ def _command_register(
 
     Args:
         timeout_seconds: Command timeout in seconds.
-        priority: Execution priority.
         streaming_enabled: Enable streaming support.
         stream_key: The stream a streaming command writes to: ``"auto"`` for
             its own stream, a key (``{task_id}`` is filled in), or None for
@@ -261,7 +258,6 @@ def _command_register(
             data_class=_data_class_of(fn),
             description=(description or "").strip() or _first_line(getattr(fn, "__doc__", "")),
             timeout_seconds=timeout_seconds,
-            priority=int(getattr(priority, "value", priority)) if priority is not None else None,
             streaming_enabled=bool(streaming_enabled),
             stream_key=stream_key,
             resumable=bool(resumable),

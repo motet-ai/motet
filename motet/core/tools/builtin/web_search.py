@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-23
 
 Description:
     Web search tool for the Motet distributed framework.
@@ -39,7 +39,7 @@ Usage:
         "query": "latest AI news",
         "max_results": 5,
         "provider": "openai",
-        "model_name": "gpt-4o-mini",
+        "model_name": "gpt-6-luna",
     })
 
 Notes:

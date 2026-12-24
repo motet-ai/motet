@@ -204,6 +204,7 @@ def test_platform_worker_runs_with_only_the_core_group() -> None:
         "motet.core.workers.worker_boot",
         "motet.core.commands.builtin.worker_lifecycle",
         "motet.core.distributed.seats.backends_fleet",
+        "motet.core.models.endpoint_store",
     )) + "import jwt\n")
 
 
@@ -223,7 +224,10 @@ def test_the_platform_builds_its_boot_signing_client_with_only_the_core_group() 
 @pytest.mark.timeout(180)
 def test_api_starts_with_only_the_api_group() -> None:
     """A package the API gets only through another's dependencies fails here (cryptography via pdfminer)."""
-    _assert_runs("api", _imports(("motet.interfaces.http",)) + (
+    _assert_runs("api", _imports(("motet.interfaces.http", "motet.core.models.registry")) + (
+        # Run at startup, inside a function: importing the app does not reach it.
+        "from motet.core.models.endpoint_store import check_operator_settings\n"
+        "check_operator_settings()\n"
         "from motet.core.artifacts.preparation.strategies import ensure_builtin_prep_tools_registered\n"
         "ensure_builtin_prep_tools_registered()\n"
     ))

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-21
 
 Description:
     The background half of memory, after a turn has answered:
@@ -100,7 +100,8 @@ from motet.core.commands.command_data_classes import (
     MemorySummarizeData,
 )
 from motet.core.commands.decorator import get_motet_context
-from motet.core.types import Message, OutputContract
+from motet.core.commands.open_to import OpenTo
+from motet.core.types import INBOX_METADATA_KEY, Message, OutputContract
 
 logger = structlog.get_logger(__name__)
 
@@ -227,6 +228,7 @@ def _gate(motet: Any, policy: Any, conversation_id: Optional[str], *, summaries:
 
 
 @motet_ns.command(
+    open_to=OpenTo.AUTHORS,
     description="Extract facts from a finished turn's user message and consolidate them with the person's stored facts.",
     timeout_seconds=120,
 )
@@ -275,6 +277,7 @@ def extract_turn(motet: Any, data: MemoryExtractData, *, call_model: Any = None)
 
 
 @motet_ns.command(
+    open_to=OpenTo.AUTHORS,
     description="Write or refresh the short summary of a conversation that has gone quiet.",
     timeout_seconds=120,
 )
@@ -315,6 +318,7 @@ def memory_summarize(data: MemorySummarizeData) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # After a turn
 @motet_ns.command(
+    open_to=OpenTo.AUTHORS,
     description="Index a finished turn's exchange (the person's message and the agent's reply) for conversation search.",
     timeout_seconds=60,
 )
@@ -362,21 +366,39 @@ def _text_of(msg: Any) -> Tuple[Optional[str], str]:
 
 
 def turn_texts(messages: List[Any]) -> Tuple[List[str], Optional[str]]:
-    """The turn's user message(s) (after the agent's last message) and that agent message, from the history."""
+    """What the person said in the turn, and the agent's message before it, from the history.
+
+    The person's words are the message that started the turn, with any just
+    before it, and those they sent while it ran. A message another agent sent
+    is not theirs.
+    """
     user: List[str] = []
-    context: Optional[str] = None
+    started = False
     for msg in reversed(messages or []):
         role, text = _text_of(msg)
+        joined = _inbox_of(msg)
         if role == "user":
-            if text.strip():
+            started = started or joined is None
+            if text.strip() and (joined is None or (joined.get("sender") == "person" and not _stored_before(msg))):
                 user.insert(0, text)
-        elif role == "assistant":
-            if user:
-                context = text or None
-                break
-        elif role == "system":
-            continue
-    return user, context
+        elif role == "assistant" and started:
+            return user, text or None
+    return user, None
+
+
+def _stored_before(msg: Any) -> bool:
+    """Whether the message was read back from an earlier turn's row."""
+    from motet.core.conversations.transcript_replay import TURN_SEQUENCE_KEY
+
+    metadata = msg.get("metadata") if isinstance(msg, dict) else getattr(msg, "metadata", None)
+    return TURN_SEQUENCE_KEY in (metadata or {})
+
+
+def _inbox_of(msg: Any) -> Optional[Dict[str, Any]]:
+    """What a message that joined a running turn carries about itself; None for any other message."""
+    metadata = msg.get("metadata") if isinstance(msg, dict) else getattr(msg, "metadata", None)
+    found = (metadata or {}).get(INBOX_METADATA_KEY)
+    return found if isinstance(found, dict) else None
 
 
 def tool_evidence(tool_summaries: Optional[List[Any]]) -> List[Dict[str, str]]:
@@ -434,6 +456,7 @@ def after_turn(motet: Any, *, messages: List[Any], agent_id: Optional[str], root
 
 
 @motet_ns.command(
+    open_to=OpenTo.AUTHORS,
     description="Background memory work after a turn: index its exchange, extract its facts, schedule summaries.",
     timeout_seconds=60,
 )

@@ -62,7 +62,7 @@ from motet.interfaces.api.shared.projects import forget_project_status
 #: Routers outside a project, as current/auth-oauth.md lists them.
 OUTSIDE_A_PROJECT = {
     "audit", "auth", "bundles", "cost", "devices", "grants", "handlers", "health", "identity", "identity_providers",
-    "image_stacks", "logs", "mcp", "models", "people", "providers", "seats", "services", "skills", "surfaces", "tenants", "version",
+    "image_stacks", "logs", "mcp", "model_endpoints", "models", "people", "providers", "seats", "services", "skills", "surfaces", "tenants", "version",
     "webhooks", "workspaces",
 }
 #: Routers whose principal routes work in the request's project.

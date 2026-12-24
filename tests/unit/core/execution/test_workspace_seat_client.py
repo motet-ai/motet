@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-18
 
 Description:
     The worker's calls into a workspace seat over the seat link. Against a
@@ -48,7 +48,8 @@ import socket
 import socketserver
 import ssl
 import threading
-from typing import Any, Dict, List
+import time
+from typing import Any, Callable, Dict, List
 
 import pytest
 
@@ -275,6 +276,13 @@ def test_a_read_asks_for_paths_and_returns_bytes_under_the_paths_asked_for(seat,
     assert len(refused) == 1 and refused[0][:2] == ("/etc/passwd", None) and "not under" in refused[0][2]
 
 
+def _eventually(check: Callable[[], bool], timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return check()
+
+
 def test_a_refused_or_broken_link_is_reported_and_forgotten(seat, linked) -> None:
     server = seat(lambda h: {"type": "result", "exit_code": 0}, secret="another life")
     forgotten = linked(server)
@@ -283,7 +291,8 @@ def test_a_refused_or_broken_link_is_reported_and_forgotten(seat, linked) -> Non
     # A seat that does not hold the link's secret is a stale link (a reused address, a new life): nothing is sent,
     # and it is forgotten and tried once more against a fresh ensure (still refused here).
     assert result.exit_code == -1 and "did not prove its link" in result.error and forgotten == ["k1", "k1"]
-    assert server.seen == [] and server.refused == 2
+    # The server thread counts a refused handshake after the client has given up on it.
+    assert server.seen == [] and _eventually(lambda: server.refused == 2)
 
     silent = seat(lambda h: None)  # closes without a word
     forgotten = linked(silent)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-10
+Last Modified: 2026-12-24
 
 Description:
     The workflow routes on the HTTP app: executing a workflow given inline
@@ -37,7 +37,14 @@ from contextlib import contextmanager
 from motet.interfaces.http import create_app
 from motet.core.distributed.redis_manager import get_sync_redis_client
 from motet.core.security.service_accounts import ServiceAccountManager
+from motet.core.commands.distributed import DistributedCommand
 from tests.fixtures.catalog_projects import create_catalogued_service_account
+
+
+@pytest.fixture(autouse=True)
+def core_commands():
+    """The API registers core commands at startup, which the in-process ASGI client does not run."""
+    DistributedCommand._ensure_commands_registered()
 
 
 @contextmanager
@@ -254,29 +261,26 @@ steps:
 @pytest.mark.integration
 def test_validate_register_unregister_export_workflow(test_headers, monkeypatch):
     """ADR-0129 builder HTTP surface with Redis/fan-out stubbed."""
-    import motet.core.commands.builtin.tool  # noqa: F401
-    import motet.core.commands.builtin.transform  # noqa: F401
     from motet.core.tools.builtin.math_eval import register as register_math
     from motet.core.tools import registry as tool_registry
     from motet.core.workflow import WorkflowRegistry
 
     register_math(tool_registry)
 
-    monkeypatch.setattr(
-        "motet.core.workflow.user_catalog.persist_user_workflow",
-        lambda wf, **kwargs: None,
-    )
+    saved: dict = {}
+
+    def persist(workflow, **kwargs):
+        saved[workflow.workflow_id] = workflow.to_dict()
+        return workflow.workflow_id
+
+    monkeypatch.setattr("motet.core.workflow.user_catalog.persist_user_workflow", persist)
     monkeypatch.setattr(
         "motet.core.workflow.user_catalog.delete_user_workflow",
-        lambda wid, **kwargs: True,
-    )
-    monkeypatch.setattr(
-        "motet.core.workflow.user_catalog.fan_out_user_workflow_sync",
-        lambda **kwargs: {"acked": [], "failed": [], "skipped": True},
+        lambda wid, **kwargs: saved.pop(wid, None) is not None,
     )
     monkeypatch.setattr(
         "motet.core.workflow.user_catalog.fetch_user_workflow_dict",
-        lambda wid, **kwargs: None,
+        lambda wid, **kwargs: saved.get(wid),
     )
 
     with with_env({

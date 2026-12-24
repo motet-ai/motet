@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-21
 
 Description:
     Complete-phase helpers for `agent_turn` (GitHub issue #147 factorization).
@@ -451,13 +451,15 @@ def complete_agent_turn(
     analysis_metadata: Dict[str, Any],
     *,
     history_sent: Optional[Dict[str, Any]] = None,
+    next_task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Emit terminal stream events and build the agent_turn success return dict.
 
     Covers generated-media collection through the ``end`` /
     ``agent_turn_complete`` stream event and the response payload. Callers that
     already finalized (or skipped finalize on suspend) pass the post-reasoning
-    ``final_response`` and ``turn_result`` as-is.
+    ``final_response`` and ``turn_result`` as-is. ``next_task_id`` is the task
+    of the turn that runs next in the conversation (a message that waited).
     """
     # ADR-0113: surface artifact-backed media (e.g. generated images) produced during the
     # turn, so the surface/UI can render it alongside the text response. Merges structured
@@ -485,6 +487,8 @@ def complete_agent_turn(
         terminal_fields["cost_usd"] = turn_cost
     if history_sent:
         terminal_fields["history_sent"] = history_sent
+    if next_task_id:
+        terminal_fields["next_task_id"] = next_task_id
     turn_stop_reason = None
     if isinstance(turn_result, dict):
         turn_stop_reason = turn_result.get("stop_reason")
@@ -496,10 +500,11 @@ def complete_agent_turn(
     ):
         final_response = BUDGET_STOP_FALLBACK_MESSAGE
 
-    # The organization's machine checks on the reply (flagged only: the reply has streamed).
+    # The organization's machine checks on the reply (flagged only: the reply has streamed), under the
+    # settings of the command's oversight agent: the turn's own agent, or a resumed turn's from its checkpoint.
     from motet.core.oversight.checks import check_reply
 
-    check_reply(motet, final_response, agent_id=qualified_id)
+    check_reply(motet, final_response)
 
     if parent_command_id:
         motet.stream_event(

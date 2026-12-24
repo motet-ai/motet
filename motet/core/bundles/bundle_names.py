@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-21
 
 Description:
     Which installed bundle serves a qualified name. A name says only its
@@ -152,7 +152,7 @@ def publish_indexes(redis_client: Any, owners: Iterable[str]) -> Dict[str, int]:
     from motet.core.bundles import bundle_registry as registry
     from motet.core.bundles import registry_views
     from motet.core.distributed.tenant_keys import PLATFORM_TENANT_ID
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
 
     wanted = list(dict.fromkeys(registry.normalize_owner(o) for o in owners))
     if PLATFORM_TENANT_ID in wanted:
@@ -164,7 +164,7 @@ def publish_indexes(redis_client: Any, owners: Iterable[str]) -> Dict[str, int]:
         try:
             written[owner] = publish_index(redis_client, owner)
         except Exception as exc:
-            if skipped_asleep(exc, what="bundle_names_index", tenant_id=owner):
+            if skipped_tenant(exc, what="bundle_names_index", tenant_id=owner):
                 continue
             logger.error("bundle_names_index_write_failed", owner=owner, error=str(exc),
                          error_type=type(exc).__name__, exc_info=True)
@@ -174,7 +174,7 @@ def publish_indexes(redis_client: Any, owners: Iterable[str]) -> Dict[str, int]:
             if changed or removed:
                 mcp_installs.announce_installed(owner, changed, removed)
         except Exception as exc:
-            if skipped_asleep(exc, what="mcp_installed_projection", tenant_id=owner):
+            if skipped_tenant(exc, what="mcp_installed_projection", tenant_id=owner):
                 continue
             logger.error("mcp_installed_projection_write_failed", owner=owner, error=str(exc),
                          error_type=type(exc).__name__, exc_info=True)

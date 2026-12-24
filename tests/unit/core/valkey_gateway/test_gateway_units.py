@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-22
 
 Description:
     RESP framing (partial reads, inline commands, pushes); key extraction
@@ -29,6 +29,9 @@ Usage:
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -352,6 +355,45 @@ def test_a_seat_may_reclaim_only_on_its_own_tenants_worker_streams(table) -> Non
     # Another allowlisted script is not a reclaim: it gets no dispatch-stream pass.
     lock_sha = next(iter(default_script_allowlist() - {RECLAIM_UNDELIVERED_SHA}))
     assert not _decide(table, SEAT, "EVALSHA", lock_sha, "1", "acme:worker.acme_other", "x", engine=engine).allowed
+
+
+def test_the_gateway_opens_no_valkey_client_before_it_can_reach_tenants() -> None:
+    """A client opened while the settings load reads the platform's Valkey alone, for as long as the process runs.
+
+    The dispatch check then finds no tenant's worker and refuses every call from a worker to another or to a
+    bundle's seat. A process of its own, as the gateway starts, with the Valkey URL its container has.
+    """
+    program = """
+import motet.core.distributed.redis_manager as redis_manager
+from motet.core.valkey_gateway import __main__, processes
+from motet.core.valkey_gateway.server import Gateway, GatewayConfig
+gateway = Gateway(GatewayConfig.from_env())
+assert redis_manager._redis_manager is None, "a Valkey client was opened before the tenant resolver was set"
+from motet.core.distributed.plane_router import RoutingClient, set_tenant_url_resolver
+set_tenant_url_resolver(gateway.tenant_url)
+assert isinstance(redis_manager.get_sync_redis_client("worker_readiness"), RoutingClient)
+"""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("MOTET_")}
+    ran = subprocess.run([sys.executable, "-c", program], env={**env, "MOTET_REDIS_URL": "redis://127.0.0.1:1/0"},
+                         capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr[-2000:]
+
+
+def test_the_conversation_inbox_is_the_workers_and_not_a_bundles(table) -> None:
+    """Its scripts pass on the tenant's own keys; a bundle's code can neither read a person's inbox nor write to it."""
+    from motet.core.distributed.inbox_scripts import SCRIPTS
+    from motet.core.valkey_gateway.server import default_script_allowlist
+
+    engine = _engine(script_allowlist=default_script_allowlist())
+    bundle = Identity(seat_id="bundle_ab12cd34", tenant_id="acme", role="bundle", bundle_id="sales", namespace="sales")
+    names = ("active_turn", "inbox", "waiting", "queue", "queue_held", "message_turns", "taken:l1")
+    keys = [f"acme:conversation:c1:{name}" for name in names]
+    for script in SCRIPTS:
+        assert _decide(table, SEAT, "EVAL", script, str(len(keys)), *keys, "x", engine=engine).allowed
+        assert not _decide(table, SEAT, "EVAL", script, "1", "globex:conversation:c1:inbox", engine=engine).allowed
+        assert not _decide(table, bundle, "EVAL", script, str(len(keys)), *keys, "x", engine=engine).allowed
+    for key in (*keys, "acme:conversation:waiting_index"):
+        assert not _decide(table, bundle, "DEL", key, engine=engine).allowed, key
 
 
 def test_a_seat_reads_its_tenants_bundle_registry_and_never_writes_it(table) -> None:

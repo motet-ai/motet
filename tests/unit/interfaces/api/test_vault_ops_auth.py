@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     Proves vault list/stats do not fabricate a principal for
@@ -97,7 +97,7 @@ def test_a_tenant_admin_lists_its_own_tenant_only() -> None:
 _ROWS = [
     ("acme", "zoom_oauth"),
     ("acme", "encryption:tenant:acme"),
-    ("acme", "encryption:tenant:acme:previous"),
+    ("acme", "encryption:tenant:acme:v1"),
     ("acme", "provider:openai"),
     ("acme", "webhook:github"),
     ("acme", "bundle:sales:crm_token"),

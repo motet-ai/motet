@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-23
 
 Description:
     Before a turn's step or a workflow's level runs, ``gate_calls`` says
@@ -61,7 +61,7 @@ Notes:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from motet.core.oversight.approvals import Deciders, call_target
 
@@ -77,6 +77,8 @@ class CallContext:
     agent_id: Optional[str]
     #: False where nobody is there to ask (a schedule's fire): a call that asks the person does not wait.
     person_can_wait: bool = True
+    #: The conversations the person's messages of this turn mention.
+    mentioned: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

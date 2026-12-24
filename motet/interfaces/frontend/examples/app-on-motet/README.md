@@ -2,8 +2,8 @@
 
 A small app with its own sign-in that puts a Motet agent in its page. It uses
 `@motet/client` and `@motet/react` and no UI library: an agent picker, a
-conversation list, a chat with Stop and retry, and the card for an account a
-turn needs from the person.
+conversation list, a chat with Stop and retry, the card for a tool that waits
+for approval, and the card for an account a turn needs from the person.
 
 The app has two halves, as a real one does:
 

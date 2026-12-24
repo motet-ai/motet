@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-21
 
 Description:
     Covers the firecracker lifecycle backend: factory selection via
@@ -49,11 +49,12 @@ import pytest
 
 import motet.core.distributed.seats.backends_docker as docker_mod
 import motet.core.distributed.seats.backends_firecracker as fc_mod
-from motet.core.distributed.seats.backends import VAULT_MODES, get_lifecycle_backend
+from motet.core.distributed.seats.backends import get_lifecycle_backend
 from motet.core.distributed.seats.backends_firecracker import (
     FirecrackerSeatBackend,
 )
 from motet.core.distributed.seats.backends import SeatStart
+from motet.core.distributed.seats.shelf_keys import volume_copy
 
 
 class _FakeResponse:
@@ -310,7 +311,7 @@ class TestShelfOperations:
         result = backend.start_seat(SeatStart(role="worker", seat_id="fc_acme_2", tenant_id="acme"))
         assert result["success"] is True
         assert result["shelf"] == "tenant"
-        # The host default is lease mode: the start carries the seat's lease.
+        # The start carries the seat's lease.
         assert seat_registry.verify_lease(capture["payload"].pop("vault_lease")).tenant_id == "acme"
         assert capture["payload"] == {
             "seat_id": "fc_acme_2",
@@ -548,7 +549,7 @@ class TestSeatRegistryHooks:
         ]
         assert seat_registry.list(tenant_id="acme") == []
 
-    def test_a_registry_failure_fails_only_a_leased_start(self, capture, monkeypatch) -> None:
+    def test_a_registry_failure_fails_a_start_and_never_a_stop(self, capture, monkeypatch) -> None:
         from motet.core.distributed.seats import registry as sr
 
         class _Broken:
@@ -557,15 +558,10 @@ class TestSeatRegistryHooks:
 
         sr.set_seat_registry(_Broken())
         backend = FirecrackerSeatBackend("http://kvm:9400")
-        backend.vault_mode = lambda: "master_key"  # type: ignore[method-assign]
-        capture["response"] = {"success": True, "snapshot_id": "blank-9"}
-        assert backend.start_seat(SeatStart(role="worker", seat_id="core_w1", blank=True, tenant_id="acme"))["success"] is True
         assert backend.stop_seat("core_w1")["success"] is True
-        # In lease mode the registry issues the lease, so its failure is the start's.
-        leased = FirecrackerSeatBackend("http://kvm:9400")
-        leased.vault_mode = lambda: "lease"  # type: ignore[method-assign]
+        # The registry issues the lease, so its failure is the start's.
         with pytest.raises(RuntimeError, match="redis down"):
-            leased.start_seat(SeatStart(role="worker", seat_id="core_w2", blank=True, tenant_id="acme"))
+            backend.start_seat(SeatStart(role="worker", seat_id="core_w2", blank=True, tenant_id="acme"))
 
     def test_reconcile_reports_drift_between_registry_and_host(self, capture, seat_registry, monkeypatch) -> None:
         backend = FirecrackerSeatBackend("http://kvm:9400")
@@ -579,7 +575,7 @@ class TestSeatRegistryHooks:
                 {"seat_id": "core_old", "running": False},
             ],
             "snapshots": [{"snapshot_id": "blank-1", "bake_stale": False}, {"snapshot_id": "tenant-acme-1", "bake_stale": True}],
-            "vault_mode": "lease", "cpu_shares": {"core_w1": 100}, "admission": {"committed_ratio": 1.4},
+            "cpu_shares": {"core_w1": 100}, "admission": {"committed_ratio": 1.4},
         }
         monkeypatch.setattr(backend, "shelf_status", lambda: shelf)
         assert backend.reconcile_seat_registry(act=False) == {
@@ -591,7 +587,7 @@ class TestSeatRegistryHooks:
         assert seat_registry.get("core_w2") is not None  # report only when asked not to act
         # ADR-0154 §10: the shelf summary is cached on the host for the seat surfaces.
         observation = seat_registry.host_observation("fc-host-1")
-        assert observation["running_seat_ids"] == ["core_stray", "core_w1"] and observation["vault_mode"] == "lease"
+        assert observation["running_seat_ids"] == ["core_stray", "core_w1"]
         assert observation["snapshot_count"] == 2 and observation["stale_snapshot_count"] == 1
         assert observation["snapshot_ids"] == ["blank-1", "tenant-acme-1"]
         assert observation["admission"] == {"committed_ratio": 1.4} and [s["seat_id"] for s in observation["seats"]] == ["core_w1", "core_stray"]
@@ -648,13 +644,11 @@ class TestLeaseDelivery:
     """Vault note §6a, phase 2: the lease exists before the seat does and rides its start."""
 
     @staticmethod
-    def _backend(monkeypatch, mode: str) -> FirecrackerSeatBackend:
-        backend = FirecrackerSeatBackend("http://kvm:9400")
-        monkeypatch.setattr(backend, "vault_mode", lambda: mode)
-        return backend
+    def _backend() -> FirecrackerSeatBackend:
+        return FirecrackerSeatBackend("http://kvm:9400")
 
-    def test_worker_and_side_seat_starts_carry_a_live_lease_in_lease_mode(self, capture, seat_registry, monkeypatch) -> None:
-        backend = self._backend(monkeypatch, "lease")
+    def test_worker_and_side_seat_starts_carry_a_live_lease(self, capture, seat_registry, monkeypatch) -> None:
+        backend = self._backend()
         capture["response"] = {"success": True, "snapshot_id": "blank-9"}
         backend.start_seat(SeatStart(role="worker", seat_id="core_w1", blank=True, tenant_id="acme", concurrency=100))
         token = capture["payload"]["vault_lease"]
@@ -666,14 +660,8 @@ class TestLeaseDelivery:
         backend.start_seat(SeatStart(role="media", seat_id="media_1", tenant_id="acme"))
         assert seat_registry.verify_lease(capture["payload"]["vault_lease"]).role == "media"
 
-    def test_a_worker_start_in_master_key_mode_carries_none(self, capture, seat_registry, monkeypatch) -> None:
-        keyed = self._backend(monkeypatch, "master_key")
-        capture["response"] = {"success": True, "snapshot_id": "blank-9"}
-        keyed.start_seat(SeatStart(role="worker", seat_id="core_w1", blank=True, tenant_id="acme"))
-        assert "vault_lease" not in capture["payload"] and seat_registry.get("core_w1").lease_hash == ""
-
     def test_an_mcp_server_seats_start_carries_a_lease_the_seat_reads_its_streams_with(self, capture, seat_registry, monkeypatch) -> None:
-        backend = self._backend(monkeypatch, "lease")
+        backend = self._backend()
         capture["response"] = {"success": True, "snapshot_id": "mcp-server-github-3",
                                "link": {"host": "h", "port": 7788, "secret": "s"}}
         start = SeatStart(role="mcp_server", seat_id="mcp_1", tenant_id="acme",
@@ -698,7 +686,7 @@ class TestLeaseDelivery:
 
     def test_an_mcp_server_seat_that_died_is_started_again_with_a_fresh_lease(self, capture, seat_registry, monkeypatch) -> None:
         """Found on dev-ovh: the VM was killed, the record still said running under a live lease, and every start was refused."""
-        backend = self._backend(monkeypatch, "lease")
+        backend = self._backend()
         capture["response"] = {"success": True, "snapshot_id": "mcp-server.small-1", "link": {"host": "h", "port": 7788, "secret": "s"}}
         start = SeatStart(role="mcp_server", seat_id="mcp_1", tenant_id="acme",
                           options={"service_id": "github", "instance_key": "k", "stream_link": True})
@@ -721,26 +709,11 @@ class TestLeaseDelivery:
         assert seat_registry.get("mcp_1").lease_hash != first
 
     def test_a_failed_start_kills_the_reserved_lease(self, capture, seat_registry, monkeypatch) -> None:
-        backend = self._backend(monkeypatch, "lease")
+        backend = self._backend()
         capture["response"] = {"success": False, "error": "no golden"}
         backend.start_seat(SeatStart(role="worker", seat_id="core_w1", blank=True, tenant_id="acme"))
         assert seat_registry.verify_lease(capture["payload"]["vault_lease"]) is None
         assert seat_registry.get("core_w1") is None
-
-    def test_vault_mode_comes_from_the_hosts_observation_and_defaults_to_lease(self, seat_registry, monkeypatch) -> None:
-        """dev-ovh 2026-10-15: a 30-tenant wake burst sent 30 /shelf reads for it; a start asks the agent nothing."""
-        asked: list = []
-        monkeypatch.setattr(fc_mod, "portal_request", lambda *a, **k: asked.append(a) or _FakeResponse({}))
-        backend = FirecrackerSeatBackend("http://kvm:9400")
-        seat_registry.record_observation(backend.registry_host_id, {"running_seat_ids": [], "vault_mode": "master_key"})
-        assert backend.vault_mode() == "master_key"
-        seat_registry.record_observation(backend.registry_host_id, {"running_seat_ids": [], "vault_mode": "lease"})
-        assert backend.vault_mode() == "lease"
-        # Not reported yet, or a value no host sends: the host default, so the start carries a lease.
-        seat_registry.record_observation(backend.registry_host_id, {"running_seat_ids": [], "vault_mode": None})
-        assert backend.vault_mode() == "lease"
-        assert FirecrackerSeatBackend("http://other:9400").vault_mode() in VAULT_MODES
-        assert asked == []
 
 
 class TestShelfBeyondOneHost:
@@ -829,10 +802,12 @@ class TestShelfBeyondOneHost:
                 {"snapshot_id": "blank-1", "pushed": False},
             ],
             "shelf_sync": {"configured": True, "queued": 1, "busy": "version:tenant-acme-2", "done": 4, "errors": {}},
+            "valkey_handoffs": ["acme"],
         }
         observation = FirecrackerSeatBackend.shelf_observation(shelf)
         assert observation["pushed_snapshot_ids"] == ["tenant-acme-1"] and observation["stale_snapshot_ids"] == ["tenant-acme-2"]
         assert observation["shelf_sync"]["queued"] == 1
+        assert observation["valkey_handoffs"] == ["acme"]  # the fleet hands off again a sleeping Valkey missing from it
         # An agent that does not list its goldens says nothing of them: None, not "all recut".
         assert observation["stale_goldens"] is None
         assert FirecrackerSeatBackend.shelf_observation({**shelf, "stale_goldens": ["blank"]})["stale_goldens"] == ["blank"]
@@ -860,7 +835,6 @@ class TestLeaseSurvivesAReEnsure:
     def _backend(self, seat_registry):
         backend = FirecrackerSeatBackend(base_url="http://kvm:9400")
         backend.registry_host_id = "fc-host-1"
-        backend.vault_mode = lambda: "lease"  # type: ignore[method-assign]
         return backend
 
     def test_an_ensure_of_a_running_seat_keeps_its_lease_and_its_record(self, capture, seat_registry) -> None:
@@ -895,6 +869,55 @@ class TestLeaseSurvivesAReEnsure:
         assert record.state == "running" and record.lease_hash and record.lease_hash != old_hash
 
 
+class TestAValkeyRunningUnderAReleasedRecordIsTakenBack:
+    """G543: the platform was killed while a tenant Valkey's start was in flight. The host finished the start,
+    the record stayed hibernated, and the next ensure's ``already_running`` only touched it: the Valkey ran
+    for days with no idle release, so its volume was never uploaded. The answer now records the start."""
+
+    _OPTIONS = {"volume_id": "valkey_ab12", "size_class": "small", "valkey_password": "p"}
+    _SERVICE = {"host": "10.77.0.9", "port": 6379, "gateway": {"host": "10.40.0.1", "port": 6390, "db": 0}}
+
+    def _hibernated(self, capture, seat_registry, host_id: str = "fc-host-1") -> FirecrackerSeatBackend:
+        backend = FirecrackerSeatBackend("http://kvm:9400")
+        backend.registry_host_id = "fc-host-1"
+        seat_registry.record_start("valkey_ab12", role="valkey", tenant_id="acme", host_id=host_id,
+                                   fields={"volume_id": "valkey_ab12", "size_class": "small"})
+        seat_registry.record_release("valkey_ab12", "hibernated", snapshot_id="valkey-valkey_ab12-1797523928")
+        return backend
+
+    def test_an_already_running_answer_for_a_record_released_here_records_the_start(self, capture, seat_registry) -> None:
+        backend = self._hibernated(capture, seat_registry)
+        capture["response"] = {"success": True, "note": "already_running", "snapshot_id": "valkey-valkey_ab12-1797523928",
+                               "service": self._SERVICE}
+        backend.start_seat(SeatStart(role="valkey", seat_id="valkey_ab12", tenant_id="acme", options=self._OPTIONS))
+        record = seat_registry.get("valkey_ab12")
+        assert (record.state, record.host_id) == ("running", "fc-host-1")
+        assert record.fields["volume_id"] == "valkey_ab12" and record.fields["service_host"] == "10.77.0.9"
+        assert record.fields["gateway_port"] == "6390"
+
+    def test_an_already_running_answer_for_a_record_released_on_another_host_only_touches_it(self, capture, seat_registry) -> None:
+        backend = self._hibernated(capture, seat_registry, host_id="fc-host-2")
+        before = seat_registry.get("valkey_ab12")
+        capture["response"] = {"success": True, "note": "already_running", "service": self._SERVICE}
+        backend.start_seat(SeatStart(role="valkey", seat_id="valkey_ab12", tenant_id="acme", options=self._OPTIONS))
+        after = seat_registry.get("valkey_ab12")
+        assert (after.state, after.host_id, after.snapshot_id) == ("hibernated", "fc-host-2", before.snapshot_id)
+        assert volume_copy(seat_registry, "valkey_ab12").host == ""  # what runs here never becomes the volume's newest copy
+        assert after.generation == before.generation + 1
+
+    def test_an_already_running_answer_for_a_running_record_only_touches_it(self, capture, seat_registry) -> None:
+        backend = FirecrackerSeatBackend("http://kvm:9400")
+        backend.registry_host_id = "fc-host-1"
+        capture["response"] = {"success": True, "snapshot_id": "valkey.small-1", "service": self._SERVICE}
+        backend.start_seat(SeatStart(role="valkey", seat_id="valkey_ab12", tenant_id="acme", options=self._OPTIONS))
+        before = seat_registry.get("valkey_ab12")
+        capture["response"] = {"success": True, "note": "already_running", "service": self._SERVICE}
+        backend.start_seat(SeatStart(role="valkey", seat_id="valkey_ab12", tenant_id="acme", options=self._OPTIONS))
+        after = seat_registry.get("valkey_ab12")
+        assert (after.state, after.run_started_at) == ("running", before.run_started_at)
+        assert after.generation == before.generation + 1
+
+
 class TestATimedOutStartIsNotAnUnreachableHost:
     """Review item 20: a read timeout was reported as host_unreachable, so a fleet started the
     same seat on the next host while the first finished it, and the reservation was deleted."""
@@ -903,7 +926,6 @@ class TestATimedOutStartIsNotAnUnreachableHost:
         import httpx
 
         backend = FirecrackerSeatBackend(base_url="http://kvm:9400")
-        backend.vault_mode = lambda: "master_key"  # type: ignore[method-assign]
         for exc, note in ((httpx.ConnectError("refused"), "host_unreachable"), (httpx.ConnectTimeout("slow connect"), "host_unreachable"),
                           (httpx.ReadTimeout("slow restore"), "timed_out"), (ValueError("odd"), None)):
             def _raise(*_a, _exc=exc, **_k):
@@ -916,7 +938,6 @@ class TestATimedOutStartIsNotAnUnreachableHost:
 
         backend = FirecrackerSeatBackend(base_url="http://kvm:9400")
         backend.registry_host_id = "fc-host-1"
-        backend.vault_mode = lambda: "lease"  # type: ignore[method-assign]
 
         def _slow(*_a, **_k):
             raise httpx.ReadTimeout("slow restore")
@@ -1070,7 +1091,7 @@ class TestTenantValkeySeats:
         result = backend.start_seat(start)
         assert capture["payload"] == {
             "seat_id": seat_id, "action": "start", "shelf": "valkey", "tenant_id": "acme", "volume_id": seat_id,
-            "size_class": "small", "valkey_password": "pw-acme",
+            "size_class": "small", "valkey_password": "pw-acme", "volume_local": True,
         }
         assert result["service"] == {"host": "10.77.6.2", "port": 6379}
         record = seat_registry.get(seat_id)
@@ -1108,7 +1129,6 @@ class TestAResetCallNamesItsCause:
 
         monkeypatch.setattr(fc_mod, "portal_request", self._reset)
         backend = FirecrackerSeatBackend("http://kvm:9400")
-        backend.vault_mode = lambda: "master_key"  # type: ignore[method-assign]
         with capture_logs() as logs:
             result = backend.start_seat(SeatStart(role="worker", seat_id="core_w1", tenant_id="acme"))
         assert result["success"] is False and "note" not in result
@@ -1139,7 +1159,6 @@ class TestAgentKeepAlive:
 
         monkeypatch.setattr(fc_mod, "portal_request", _fake)
         backend = FirecrackerSeatBackend("http://kvm:9400")
-        backend.vault_mode = lambda: "master_key"  # type: ignore[method-assign]
         backend.start_seat(SeatStart(role="worker", seat_id="core_w1", tenant_id="acme"))
         backend.running_seat_ids()
         assert seen and all(limits is fc_mod.AGENT_LIMITS for limits in seen)

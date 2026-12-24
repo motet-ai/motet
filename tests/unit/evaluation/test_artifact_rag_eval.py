@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-21
+Last Modified: 2026-12-18
 
 Description:
     Checks the parts of the artifact RAG evaluation that need no stack: the
@@ -14,8 +14,8 @@ Description:
     the distractor generator (deterministic, free of the corpus's
     identifiers, long enough to chunk), scoring (hit ranks, recall@K, MRR,
     isolation, errors), the expected-chunk resolution against real chunks,
-    the gate and the committed baseline, which must cover exactly the
-    question ids.
+    the gate and the committed baselines (one per embedding platform that
+    ships), each of which must cover exactly the question ids.
 
 Dependencies:
     - tests.evaluation.artifact_rag: corpus, scoring, layer1 (gate and expected keys)
@@ -184,10 +184,38 @@ def test_the_gate_names_leaks_errors_and_recall_that_fell_past_the_tolerance() -
     assert layer1.gate_problems(clean, baseline) == [] and layer1.gate_problems(clean, None) == []
 
 
-def test_the_baseline_covers_exactly_the_questions() -> None:
-    baseline = json.loads(layer1.BASELINE_PATH.read_text(encoding="utf-8"))
-    assert set(baseline["cases"]) == {q.id for q in load_suite().queries}, (
-        "baseline_layer1.json does not match queries.yaml; run layer 1 with --write-baseline"
-    )
-    assert baseline["metrics"]["isolation_violations"] == 0 and baseline["metrics"]["errors"] == 0
-    assert baseline["settings"]["distractors"] == layer1.DEFAULT_DISTRACTORS
+# What ships: x86 hosts run the int8 text backbone on torch's x86 engine, ARM (Apple silicon stacks) on qnnpack.
+SHIPPED_PLATFORMS = {"x86_64-int8-x86", "aarch64-int8-qnnpack"}
+
+
+def test_each_shipped_embedding_platform_has_a_baseline_that_covers_exactly_the_questions() -> None:
+    baselines = {path.name[len(layer1.BASELINE_PREFIX):-len(".json")]: json.loads(path.read_text(encoding="utf-8"))
+                 for path in layer1.baseline_paths()}
+    # No float32 baseline: no stack embeds text in float32, so a run that matches one measures nothing that ships.
+    assert set(baselines) == SHIPPED_PLATFORMS
+    for platform, baseline in baselines.items():
+        assert baseline["settings"]["embedding_platform"] == platform
+        assert layer1.baseline_path(baseline).name == f"baseline_layer1.{platform}.json"
+        assert set(baseline["cases"]) == {q.id for q in load_suite().queries}, (
+            f"the {platform} baseline does not match queries.yaml; run layer 1 with --write-baseline on that platform"
+        )
+        assert baseline["metrics"]["isolation_violations"] == 0 and baseline["metrics"]["errors"] == 0
+        assert baseline["settings"]["distractors"] == layer1.DEFAULT_DISTRACTORS
+
+
+def test_a_run_is_compared_with_its_own_platforms_baseline_and_one_without_is_told_so() -> None:
+    assert layer1.embedding_platform({"machine": "x86_64", "text_backbone": "int8-x86"}) == "x86_64-int8-x86"
+    report = {"settings": {"embedding_platform": "aarch64-float32"}}
+    assert layer1.baseline_path(report).name == "baseline_layer1.aarch64-float32.json"
+    assert not layer1.baseline_path(report).exists()
+    problem = layer1.no_baseline_problem(report)
+    assert "aarch64-float32" in problem and "x86_64-int8-x86" in problem and "aarch64-int8-qnnpack" in problem
+
+
+
+def test_a_server_that_does_not_report_its_platform_is_told_so_and_has_no_baseline() -> None:
+    platform = layer1.embedding_platform({"ready": True, "model": "google/embeddinggemma-2"})
+    assert platform == layer1.UNREPORTED_PLATFORM
+    report = {"settings": {"embedding_platform": platform}}
+    assert not layer1.baseline_path(report).exists()
+    assert "does not report its platform" in layer1.no_baseline_problem(report)

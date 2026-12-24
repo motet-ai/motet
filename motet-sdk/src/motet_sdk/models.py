@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Bundle authors subclass BaseCommandData for command inputs, use
@@ -201,7 +201,8 @@ class ConversationMatch(BaseModel):
     at: datetime = Field(..., description="When it was said (UTC)")
     date: _dt.date = Field(..., description="The day it was said (UTC)")
     passages: List[ConversationPassage] = Field(default_factory=list, description=(
-        "What the person and the agent said, the best sentence each, or the summary's"))
+        "What the person and the agent said, the best sentence each, or the summary's; the stored text of each "
+        "side when one conversation was searched"))
     relevance: float = Field(..., ge=0.0, le=1.0, description=(
         "How well it matched the query, 0 to 1, for ordering only: compare it within one result, never "
         "across calls or against a fixed threshold"))

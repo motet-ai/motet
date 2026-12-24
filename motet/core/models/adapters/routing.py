@@ -69,8 +69,6 @@ def _provider_default_adapter(provider: str) -> Optional[str]:
         # Test/dev provider: only one adapter. Needed when MOTET_MODEL_PROVIDER=mock
         # but model_name still defaults to an OpenAI id (no ModelSpec for that pair).
         return "mock"
-    if provider == "local":
-        return "local"
     return None
 
 

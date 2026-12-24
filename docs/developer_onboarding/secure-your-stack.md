@@ -164,14 +164,16 @@ Secret Manager. It is configured with:
 
 ```bash
 export MOTET_VAULT_ENABLED=true
-export MOTET_VAULT_MASTER_KEY=<32-byte base64 key>   # required; never auto-generated
+export MOTET_VAULT_MASTER_KEY=$(openssl rand -hex 32)   # required; make it once and keep it
 export MOTET_VAULT_SALT=<salt>
 export MOTET_VAULT_TIMEOUT_SECONDS=10
 ```
 
 Motet refuses to start the vault service without `MOTET_VAULT_MASTER_KEY`
 rather than generating one, so that credentials never become unreadable after
-a restart. To source that key from an external secret manager, inject it as an
+a restart. Make the key with a random generator, keep a copy where you keep
+your other recovery secrets, and do not change it once the stack holds
+credentials: nothing sealed under the old key opens under a new one. To source that key from an external secret manager, inject it as an
 environment variable at deploy time.
 
 ## Environment Variable Security
@@ -293,8 +295,6 @@ them on a stack assembled by hand):
       seat gateway on (`MOTET_SEAT_REDIS_GATEWAY` not `0`)
 - [ ] `MOTET_FC_EGRESS_POLICY=enforce` on every Firecracker host
 - [ ] `MOTET_USER_GRANT_MODE=enforce` as the platform default
-- [ ] `MOTET_FC_GUEST_VAULT_MODE=lease` (the default); `master_key` puts the
-      platform master key in every worker seat
 - [ ] Tenant workers run as seats, not as plain Compose containers, for every
       tenant you do not trust with the others' process
 
@@ -303,8 +303,9 @@ them on a stack assembled by hand):
 - [ ] `MOTET_VAULT_MASTER_KEY` supplied and secured
 - [ ] `MOTET_ALLOW_EPHEMERAL_MASTER_KEY` **not** set in production
 - [ ] Tenant keys resolvable for every tenant you serve
-- [ ] Rotation plan owned **outside** Motet — there is no rotation support, so
-      rotating means re-encrypting that tenant's data yourself
+- [ ] Rotation plan owned by you: `motet tenants rotate-key` replaces a
+      tenant's key ([Key Rotation](./isolation-and-encryption.md#key-rotation)),
+      and nothing schedules it
 
 > The vault refuses to auto-generate a master key: without
 > `MOTET_VAULT_MASTER_KEY` it raises unless `MOTET_ALLOW_EPHEMERAL_MASTER_KEY=true`.

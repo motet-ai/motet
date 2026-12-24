@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-23
 
 Description:
     Core type definitions for the Motet distributed framework.
@@ -68,7 +68,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Protocol, Callable, Tuple, TypeVar, Union, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Role(str, Enum):
@@ -136,6 +136,34 @@ class Message(BaseModel):
         default=None,
         description="Opaque reasoning blocks for exact replay (e.g. Anthropic thinking blocks with signature).",
     )
+
+
+#: ``Message.metadata``: the message arrived while a turn was running (who sent it, its id, when the loop read it).
+INBOX_METADATA_KEY = "inbox"
+#: Who sent it: a person, the agent that started this sub-agent, Motet, with the result of work the loop started, or
+#: the agent of another of the person's conversations, asking this one.
+SENDER_PERSON, SENDER_PARENT, SENDER_RUNTIME, SENDER_AGENT = "person", "parent", "runtime", "agent"
+
+
+def is_from_agent(message: Any) -> bool:
+    """True for a user message no person wrote: a parent agent's or another agent's, or the result of work the loop
+    had started."""
+    metadata = message.get("metadata") if isinstance(message, dict) else getattr(message, "metadata", None)
+    joined = (metadata or {}).get(INBOX_METADATA_KEY)
+    return isinstance(joined, dict) and joined.get("sender") in (SENDER_PARENT, SENDER_RUNTIME, SENDER_AGENT)
+
+
+def speaker(message: Any) -> str:
+    """Who a user or assistant message is from, as a transcript written for a model names them."""
+    role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+    if role != "user":
+        return "Assistant"
+    return "Another agent" if is_from_agent(message) else "User"
+
+
+def is_inbox_message(message: Any) -> bool:
+    """True for a message that joined a running turn, as opposed to the one that started it."""
+    return INBOX_METADATA_KEY in (getattr(message, "metadata", None) or {})
 
 
 class TextPart(BaseModel):
@@ -300,7 +328,7 @@ DEFAULT_MODEL_NAME = "claude-haiku-5-5"
 # Verified against live APIs / provider docs (2026-07-27; OpenAI ``none`` 2026-10-23):
 #   anthropic  low|medium|high|xhigh|max   (Opus 5 caps at high when thinking is disabled)
 #   openai     low|medium|high|xhigh       (+ max on gpt-5.6 / gpt-6 Responses; else clamp to xhigh;
-#                                           + none on gpt-5.1 and later and gpt-6-luna)
+#                                           + none on gpt-5.1 and later, gpt-6-luna and gpt-6.1-terra)
 #   xai        low|medium|high|xhigh       (no max)
 #   meta       minimal|low|medium|high|xhigh  (no none/max; thinking-off → minimal)
 #   deepseek   high|max                    (low/medium collapse up to high)
@@ -343,13 +371,23 @@ def normalize_reasoning_effort(
 class OutputContract(BaseModel):
     """Canonical structured output contract."""
 
-    format: Literal["text", "json"] = Field(default="text", description="Requested output format.")
-    json_schema: Optional[Dict[str, Any]] = Field(default=None, description="JSON Schema when format=json.")
+    format: Literal["text", "json"] = Field(
+        default="text",
+        description="Requested output format. A contract that gives a json_schema and no format is json.",
+    )
+    json_schema: Optional[Dict[str, Any]] = Field(default=None, description="JSON Schema of a json reply.")
     strict: bool = Field(default=False, description="Request strict schema enforcement when supported.")
     fallback_policy: FallbackPolicy = Field(
         default=FallbackPolicy.REPAIR_AND_VALIDATE,
         description="Fallback behavior on schema validation failure.",
     )
+
+    @model_validator(mode="after")
+    def _schema_means_json(self) -> "OutputContract":
+        """A schema given without a format asks for JSON: every provider drops one on a text contract."""
+        if self.json_schema is not None and "format" not in self.model_fields_set:
+            self.format = "json"
+        return self
 
 
 class ToolCallRequest(BaseModel):
@@ -1065,6 +1103,14 @@ class MemoryScopeType(str, Enum):
 
 
 __all__ = [
+    "INBOX_METADATA_KEY",
+    "SENDER_AGENT",
+    "SENDER_PARENT",
+    "SENDER_PERSON",
+    "SENDER_RUNTIME",
+    "is_from_agent",
+    "is_inbox_message",
+    "speaker",
     "Role",
     "Message",
     "ContentPart",

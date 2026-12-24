@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     Resume half of Turn Runtime. Lives in ``turn/runtime/resume.py``
@@ -79,6 +79,8 @@ Notes:
     - Observations must cover ALL handed-back tool_call_ids — strict providers
       (Anthropic) reject an assistant tool_calls message without a result for
       every call; partial resumes would wedge the transcript.
+    - A turn that waited on a workflow gets the workflow's media (its
+      steps' images and files) in its reply when it resumes.
     - A resume is a new root command. A turn a schedule fired carries the
       fire's cancel scope again from its checkpoint (``fired_by``,
       ``task_control.carry_schedule_fire``), so what the resumed turn
@@ -108,7 +110,10 @@ from pydantic import Field
 from motet.core.commands.base_command_data import BaseCommandData
 from motet.core.commands.decorator import get_motet_context
 from motet.core.distributed.task_control import carry_schedule_fire
+from motet.core.oversight.oversight_agent import carry_oversight_agent
+from motet.core.tools.tool_transcripts import carry_earlier_task_ids
 from motet.core.distributed.tenant_keys import task_response_stream_for
+from motet.core.tools.observation_media import latest_media
 from motet.core.types import Message
 from motet.core.reasoning.react.loop_driver import run_agentic_loop, stamp_agentic_loop_iteration
 from motet.core.reasoning.react.loop_execution import derive_executed_signatures
@@ -122,6 +127,12 @@ from motet.core.orchestration.turn.runtime.result import TurnResult, coerce_turn
 from motet.core.skills.turn_skills import stamp_skill_checkpoint_fields
 
 logger = structlog.get_logger(__name__)
+
+
+def _workflow_media(wf_result: Any) -> List[Dict[str, Any]]:
+    """The media a finished workflow's result hands to the reply (its steps' images and files)."""
+    media = wf_result.get("media") if isinstance(wf_result, dict) else None
+    return [part for part in media if isinstance(part, dict)] if isinstance(media, list) else []
 
 
 class ResumeTurnData(BaseCommandData):
@@ -329,6 +340,7 @@ def _execute_motet_owned_calls_at_resume(
         motet_calls = [with_target_parameters(c, parameter_overrides[str(c.get("tool_call_id") or "")])
                        if str(c.get("tool_call_id") or "") in parameter_overrides else c for c in motet_calls]
 
+    from motet.core.reasoning.react.agentic_loop import record_step_results
     from motet.core.reasoning.react.loop_execution import execute_tools_and_append_results
 
     hist_before = len(loop_data.conversation_history)
@@ -344,6 +356,7 @@ def _execute_motet_owned_calls_at_resume(
             dict(checkpoint.usage_accumulator or {}),
             timings,
         )
+        record_step_results(loop_data, motet, exec_result.tool_results, motet_calls, loop_data.media_accumulator)
         if exec_result.auth_response is not None or exec_result.early_return is not None:
             # POC open question: auth flows have no clean surface mid-resume;
             # uncovered calls fall through to the error-observation backstop.
@@ -414,6 +427,8 @@ def _finish_spawn_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint) -
     from motet.core.tools.builtin.spawn_agents import SpawnTask, finish_fan_in
 
     state = load_wait(motet, str(checkpoint.spawn_wait_id))
+    if state.get("ask"):
+        return _finish_ask_wait(motet, loop_data, checkpoint, state)
     waiting = list(state.get("waiting") or [])
     found = child_results(motet, [str(w.get("child_conversation_id") or "") for w in waiting])
     results = list(state.get("results") or [])
@@ -425,7 +440,8 @@ def _finish_spawn_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint) -
         results[index] = found.get(cid, {"_error": True, "message": "the sub-agent's result was not kept"})
     envelope = finish_fan_in(
         motet, tasks=[SpawnTask(**t) for t in state.get("tasks") or []], results=results,
-        child_cids=list(state.get("child_cids") or []), brief_written=set(state.get("brief_written") or []),
+        child_cids=list(state.get("child_cids") or []), child_ids=list(state.get("child_ids") or []),
+        brief_written=set(state.get("brief_written") or []),
         parent_agent_id=str(state.get("parent_agent_id") or "agent"), undeclared=int(state.get("undeclared") or 0),
         stream_key=getattr(loop_data, "stream_key", None),
     )
@@ -435,12 +451,63 @@ def _finish_spawn_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint) -
     pointers = (envelope.get("meta") or {}).get("spawn_children") or []
     if pointers:
         loop_data.spawn_children.extend(pointers)
-    call_id = str(checkpoint.spawn_tool_call_id or "")
-    loop_data.conversation_history.append(Message(role="tool", tool_call_id=call_id, name="core.spawn_agents",
-                                                  content=text))
     logger.info("resume_turn_subagents_finished", checkpoint_id=checkpoint.checkpoint_id,
                 waited=len(waiting), found=len(found))
-    return [{"role": "tool", "tool_call_id": call_id, "name": "core.spawn_agents", "content": text}]
+    return _answer_call(motet, loop_data, checkpoint, text, status=str(envelope.get("status") or "success"))
+
+
+def _finish_ask_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint,
+                     state: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Append the answer of the conversation a turn waited on as its ``core.ask_agent`` call's result."""
+    from motet.core.orchestration.turn import asks
+    from motet.core.orchestration.turn.subagent_wait import child_results
+    from motet.core.reasoning.react.loop_results import add_background_cost
+
+    ask = dict(state["ask"])
+    found = child_results(motet, [str(ask["ask_id"])]).get(str(ask["ask_id"]))
+    answer = asks.answer_of(found or {"_error": True, "message": "the answer was not kept"})
+    # The turn's cost up to the approval came back with the call; the rest of it is added here.
+    later = float(answer.cost_usd or 0.0) - float(ask.get("counted_usd") or 0.0)
+    if later > 0:
+        loop_data.usage_accumulator = add_background_cost(loop_data.usage_accumulator, later, by_subagents=0.0)
+    logger.info("resume_turn_ask_finished", checkpoint_id=checkpoint.checkpoint_id, status=answer.status)
+    return _answer_call(motet, loop_data, checkpoint,
+                        asks.answer_notice(str(ask.get("title") or ""), str(ask.get("conversation_id") or ""), answer),
+                        status="success" if answer.status == "success" else "error")
+
+
+def _answer_call(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint, text: str, *,
+                 status: str) -> List[Dict[str, str]]:
+    """``text`` as the result of the call the turn waited on, with the display row its step did not write.
+
+    The row has no preview, as such a call's row has none when nothing was waited for; ``text`` is the model's.
+    """
+    from motet.core.reasoning.react.loop_results import extend_tool_summaries
+    from motet.core.tools.presentation import tool_activity_label
+
+    call_id = str(checkpoint.spawn_tool_call_id or "")
+    # The result answers the call the model made: core.spawn_agents, core.ask_agent or core.tool_call.
+    call = next((call for message in loop_data.conversation_history
+                 for call in message.tool_calls_canonical or [] if call.call_id == call_id), None)
+    name = call.tool_name if call else "core.spawn_agents"
+    loop_data.conversation_history.append(Message(role="tool", tool_call_id=call_id, name=name, content=text))
+    extend_tool_summaries(
+        loop_data.tool_summaries, [{"tool_name": name, "tool_call_id": call_id, "status": status}],
+        step=loop_data.current_iteration,
+        tool_calls=[{"tool_call_id": call_id, "parameters": _arguments(call)}],
+        label_for=lambda tool: tool_activity_label(getattr(motet, "tools", None), tool),
+    )
+    return [{"role": "tool", "tool_call_id": call_id, "name": name, "content": text}]
+
+
+def _arguments(call: Any) -> Dict[str, Any]:
+    """A model call's arguments as a dict; {} for no call or arguments that are not one."""
+    try:
+        loaded = json.loads(call.arguments_json or "{}") if call else {}
+    except ValueError:
+        logger.warning("resume_turn_call_arguments_unreadable", tool_call_id=call.call_id)
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def resume_turn(data: ResumeTurnData) -> TurnResult:
@@ -509,8 +576,18 @@ def resume_turn(data: ResumeTurnData) -> TurnResult:
     stamp_skill_checkpoint_fields(motet.metadata, checkpoint)
     # A resume is a new root command. A turn a schedule fired stays that schedule's: the commands this
     # resume dispatches inherit the fire's scope, as the ones before the suspension did.
-    carry_schedule_fire(getattr(getattr(motet, "_command", None), "distributed_context", None), checkpoint.fired_by)
+    resumed_context = getattr(getattr(motet, "_command", None), "distributed_context", None)
+    carry_schedule_fire(resumed_context, checkpoint.fired_by)
+    # The resumed calls are held to the same agent's oversight settings as the ones before the suspension.
+    carry_oversight_agent(resumed_context, checkpoint.oversight_agent_id)
+    # The row this turn ends with reads the tool records of its earlier slices, each a task of its own.
+    carry_earlier_task_ids(resumed_context, checkpoint.turn_task_ids)
     caller_owns_history = bool(data.conversation_history)
+
+    # What the turn had started in the background goes on: its loop reads those results from here.
+    from motet.core.orchestration.turn.turn_inbox import turn_inbox
+
+    turn_inbox(motet).adopt(checkpoint.background_work)
 
     # Nested workflow resume (issue #149): apply observations to the workflow
     # graph before re-entering the agentic loop.
@@ -784,7 +861,8 @@ def _resume_nested_workflow_turn(
         max_model_calls=resume_max_model_calls,
         model_calls_used=max(int(checkpoint.model_calls_used or 0), 0),
         used_tool_names=list(checkpoint.used_tool_names),
-        media_accumulator=list(checkpoint.media_accumulator),
+        # The workflow's media (a screenshot a step took) joins the reply like a tool's.
+        media_accumulator=latest_media([*checkpoint.media_accumulator, *_workflow_media(wf_result)]),
     ).to_loop_data(
         conversation_history=history,
         stream_key=task_response_stream_for(motet),

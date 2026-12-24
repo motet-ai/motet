@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     The one place Motet calls Keycloak's Admin REST API about an
@@ -429,6 +429,11 @@ class KeycloakOrganizations:
             if exc.status != 400:  # not in the group
                 raise
 
+
+    def end_every_session(self) -> None:
+        """Sign out everyone in the realm: no refresh token given out before this works again."""
+        self._request("POST", "/logout-all")
+        logger.warning("keycloak_every_session_ended", realm=self._realm)
 
     # --- invitations -----------------------------------------------------
 

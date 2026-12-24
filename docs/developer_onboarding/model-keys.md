@@ -2,7 +2,7 @@
 
 Every model call is paid for by someone's key with the provider. This page is where you decide whose: **Manage › Credentials › Model keys**.
 
-![The Model keys page: one row per provider, showing whose key its calls use, your organization's own key, and whether Motet's key is allowed](../images/manage-model-keys.png)
+![The Model keys page: one row per provider, showing whose key its calls use, your organization's own key, and whether Motet's key is allowed, with your organization's own model endpoints below](../images/manage-model-keys.png)
 
 ## What each column means
 
@@ -32,6 +32,10 @@ The key is never shown again, to you or anyone: the page shows its last four cha
 **Cost › Spend** has a **Who paid** card: what ran on your own keys, which your provider bills you for, and what ran on Motet's ([Spend and budgets](./spend-and-budgets.md)). Every model call records which it was.
 
 The line above the table states the terms for calls on Motet's keys: any allowance and any markup.
+
+## Your own model servers
+
+Below the providers, **Model endpoints** adds a model server or gateway of your own, with its own sign-in ([Model endpoints](./model-endpoints.md)).
 
 ## Which models agents use
 

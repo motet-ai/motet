@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-17
 
 Description:
     Every platform member serves at once, on one shared clock: each holds
@@ -82,7 +82,7 @@ def test_every_member_joins_at_once_under_its_own_lease(world) -> None:
     assert world.redis.get(_lease("a")) == a.token and world.redis.get(_lease("b")) == b.token
     rows = world.redis.hgetall(pm.MEMBERS_KEY)
     assert json.loads(rows["a"])["worker_id"] == "platform_a" and json.loads(rows["b"])["worker_id"] == "platform_b"
-    assert pm.seat_lock_holder() == b.token  # the last to join in this process
+    assert pm.member_lock_holder() == b.token  # the last to join in this process
 
 
 def test_a_member_reads_only_while_its_lease_is_safe_and_exits_before_it_lapses(world) -> None:
@@ -168,6 +168,12 @@ def test_a_sweep_clears_a_lost_member_and_never_touches_a_live_one(world, monkey
     world.redis.set("lock:platform:seats:ensure:acme", a.token)
     world.redis.set("lock:platform:seats:lock:mcp_1", a.token)
     world.redis.set("lock:platform:kv_rebuild:acme", a.token)
+    world.redis.set("lock:platform:tenant_migrate:acme", a.token)
+    world.redis.set("lock:platform:job:imf.tenant_valkeys.migrate_asleep", a.token)
+    world.redis.set("lock:platform:job:imf.seats.roll", c.token)
+    # Held by a member that has its lease and not yet its row: live, so its lock stands.
+    world.redis.set(_lease("new"), "platform/member/new")
+    world.redis.set("lock:platform:job:imf.audit.retention", "platform/member/new")
     world.redis.set("lock:platform:seats:ensure:hooli", c.token)
     world.redis.set("lock:platform:seats:lock:workspace_2", c.token)
     world.redis.set("lock:platform:seats:ensure:initech", "4242")  # another process (a pid)
@@ -182,8 +188,11 @@ def test_a_sweep_clears_a_lost_member_and_never_touches_a_live_one(world, monkey
     assert report["aged_role_entries"] == 4
     # Nothing reads a lost member's own stream again; its role entries are the reclaim's.
     assert swept == ["platform_a"] and failed_on == []
-    assert sorted(report["dropped_seat_locks"]) == [
-        "lock:platform:kv_rebuild:acme", "lock:platform:seats:ensure:acme", "lock:platform:seats:lock:mcp_1"]
+    assert sorted(report["dropped_locks"]) == [
+        "lock:platform:job:imf.tenant_valkeys.migrate_asleep", "lock:platform:kv_rebuild:acme",
+        "lock:platform:seats:ensure:acme", "lock:platform:seats:lock:mcp_1", "lock:platform:tenant_migrate:acme"]
+    assert world.redis.get("lock:platform:job:imf.seats.roll") == c.token
+    assert world.redis.get("lock:platform:job:imf.audit.retention") == "platform/member/new"
     assert world.redis.get("lock:platform:seats:ensure:hooli") == c.token and world.redis.get("lock:platform:seats:lock:workspace_2") == c.token
     assert world.redis.get("lock:platform:seats:ensure:initech") == "4242"
     assert "a" not in world.redis.hgetall(pm.MEMBERS_KEY)  # swept once

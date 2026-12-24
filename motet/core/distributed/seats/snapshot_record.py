@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-22
 
 Description:
     ``catalog.seat_snapshots`` holds one row per copy of a warm snapshot
@@ -17,7 +17,7 @@ Description:
     every wake reads; this is what it is rebuilt from, and what reports
     query.
 
-    Three writers:
+    Four writers:
     - ``SeatRegistry.record_release(seat, "hibernated")`` records the host's new
       version with the seat's identity (``record_hibernated``).
     - The reconcile (every 2 minutes) brings the inventory to what the
@@ -25,10 +25,15 @@ Description:
       shelf or in the bucket without a row gets one; a host that answered
       and no longer has a copy, or a bucket without it, marks it gone;
       pushed versions get ``pushed_at``; gone rows past the retention go.
+    - Every change of a volume's seal generations (``shelf_keys``) is set on
+      the volume's live rows that hold an earlier one
+      (``record_volume_seal``): a release's push and a host's confirm come
+      after the release recorded its version.
     - ``rebuild_hibernated`` (the platform worker's ``imf.catalog.project``),
       when the sentinel ``motet:catalog:projected:seat_snapshots`` is
       missing, writes a hibernated record for the newest live version of
-      each snapshot alias Valkey has none for.
+      each snapshot alias Valkey has none for, with its volume's latest
+      seal generations across all the volume's live rows.
 
 Dependencies:
     - motet.core.records: the catalog pool, ``jsonb``, ``RecordSlot``, ``rebuild_once``
@@ -62,6 +67,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import structlog
 
+from motet.core.distributed.seats.roles import VOLUME_SEAL_FIELD
 from motet.core.distributed.tenant_keys import product_key
 from motet.core.records.catalog import CatalogTable
 from motet.core.records.postgres import jsonb, string_fields
@@ -116,6 +122,23 @@ class SeatSnapshotRecord:
     def mark_gone(self, keys: Iterable[Tuple[str, str]], at: float) -> int: raise NotImplementedError
     def mark_pushed(self, snapshot_ids: Iterable[str], at: float) -> int: raise NotImplementedError
     def purge_gone(self, before: float) -> int: raise NotImplementedError
+    def raise_volume_seal(self, volume_id: str, seal: str) -> int: raise NotImplementedError
+
+
+def seal_order(raw: Any) -> Tuple[int, int]:
+    """A stored volume seal (``{"gen": confirmed, "pending": going up}``) as a sortable (confirmed, pending).
+
+    Both only rise while a volume lives (a confirm raises the confirmed one,
+    a push the pending one), so the larger pair is the later state. An
+    unreadable value sorts below every readable one.
+    """
+    if not raw:
+        return 0, 0
+    try:
+        data = json.loads(raw)
+        return max(0, int(data.get("gen") or 0)), max(0, int(data.get("pending") or 0))
+    except (TypeError, ValueError, AttributeError):
+        return -1, -1
 
 
 _COLUMNS = ("snapshot_id, host_id, alias, tenant_id, role, seat_id, owner, service_id, instance_key, fields, size_class, "
@@ -224,6 +247,27 @@ class PostgresSeatSnapshotRecord(CatalogTable, SeatSnapshotRecord):
 
         return self.pool.run("seat_snapshot_purge", _fn)
 
+    def raise_volume_seal(self, volume_id: str, seal: str) -> int:
+        """Set ``seal`` on each live row of the volume that holds an earlier one; rows locked while compared."""
+        target = seal_order(seal)
+
+        def _fn(cur: Any) -> int:
+            cur.execute(
+                "SELECT snapshot_id, host_id, fields->>'volume_seal' FROM catalog.seat_snapshots "
+                "WHERE gone_at IS NULL AND fields->>'volume_id' = %s FOR UPDATE",
+                (volume_id,),
+            )
+            behind = [(snapshot_id, host_id) for snapshot_id, host_id, held in cur.fetchall() if seal_order(held) < target]
+            if behind:
+                cur.executemany(
+                    "UPDATE catalog.seat_snapshots SET fields = fields || jsonb_build_object('volume_seal', %s::text), "
+                    "updated_at = now() WHERE snapshot_id = %s AND host_id = %s",
+                    [(seal, snapshot_id, host_id) for snapshot_id, host_id in behind],
+                )
+            return len(behind)
+
+        return self.pool.run("seat_snapshot_volume_seal", _fn)
+
 
 record_slot: RecordSlot[SeatSnapshotRecord] = RecordSlot(PostgresSeatSnapshotRecord)
 get_seat_snapshot_record = record_slot.get
@@ -254,6 +298,29 @@ def record_hibernated(record: Any, *, snapshot_record: Optional[SeatSnapshotReco
         logger.warning("seat_snapshot_record_write_failed", seat_id=record.seat_id, snapshot_id=record.snapshot_id,
                        error=str(exc), error_type=type(exc).__name__)
     return False
+
+
+def record_volume_seal(volume_id: str, seal: str, *, snapshot_record: Optional[SeatSnapshotRecord] = None) -> int:
+    """Bring the volume's live rows up to its seal generations (``raise_volume_seal``); never raises.
+
+    A release records its version before its push raises the volume's
+    generation, and a host confirms a generation later still: without this
+    the rows a rebuilt registry reads would expect a copy older than the
+    bucket's, and the volume would not start.
+    """
+    from motet.core.records.catalog import CatalogUnavailable
+
+    if not volume_id or not seal:
+        return 0
+    try:
+        return (snapshot_record or get_seat_snapshot_record()).raise_volume_seal(volume_id, seal)
+    except CatalogUnavailable:
+        logger.debug("seat_snapshot_record_unavailable", volume_id=volume_id)
+    except Exception as exc:
+        # A rebuild from these rows would refuse the volume's bucket copy until a host confirms it.
+        logger.error("volume_seal_record_failed", volume_id=volume_id, seal=seal, error=str(exc),
+                     error_type=type(exc).__name__)
+    return 0
 
 
 def warm_snapshots(shelf: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -467,6 +534,15 @@ def _neg(text: str) -> tuple:
     return tuple(-ord(c) for c in text)
 
 
+def _with_seal(row: SeatSnapshotRow, seals: Dict[str, str]) -> Dict[str, str]:
+    """The row's fields with its volume's latest seal generations."""
+    fields = dict(row.fields)
+    latest = seals.get(fields.get("volume_id", ""))
+    if latest:
+        fields[VOLUME_SEAL_FIELD] = latest
+    return fields
+
+
 def _rebuild(registry: Any, record: SeatSnapshotRecord) -> Dict[str, Any]:
     from motet.core.distributed.seats.registry import (
         HOST_STATE_LOST,
@@ -495,6 +571,13 @@ def _rebuild(registry: Any, record: SeatSnapshotRecord) -> Dict[str, Any]:
         # with the seat's recorded identity, then by host id (deterministic).
         if best is None or _rank(row) > _rank(best):
             newest[key] = row
+    # A volume's seal generations: the latest any of its live rows holds (a row written before a later push or
+    # confirm keeps an earlier one).
+    seals: Dict[str, str] = {}
+    for row in rows:
+        volume_id, held = row.fields.get("volume_id", ""), row.fields.get(VOLUME_SEAL_FIELD, "")
+        if volume_id and held and seal_order(held) > seal_order(seals.get(volume_id)):
+            seals[volume_id] = held
     restored: List[str] = []
     skipped: List[str] = []
     for key, row in sorted(newest.items(), key=lambda kv: kv[1].snapshot_id):
@@ -510,7 +593,7 @@ def _rebuild(registry: Any, record: SeatSnapshotRecord) -> Dict[str, Any]:
             seat_id=seat_id, role=row.role, tenant_id=row.tenant_id, host_id=host_id, owner=row.owner,
             service_id=row.service_id, instance_key=row.instance_key, snapshot_host=host_id,
             snapshot_id=row.snapshot_id, snapshot_pushed=row.snapshot_id in pushed_ids, size_class=row.size_class,
-            state=STATE_HIBERNATED, created_at=row.created_at or now, updated_at=now, fields=dict(row.fields),
+            state=STATE_HIBERNATED, created_at=row.created_at or now, updated_at=now, fields=_with_seal(row, seals),
         ))
         restored.append(row.snapshot_id)
     if restored:

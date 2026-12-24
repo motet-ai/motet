@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-21
 
 Description:
     Worker parent coordinator for the Motet distributed framework.
@@ -243,21 +243,6 @@ def publish_worker_readiness_from_context(
             served,
             tool_count,
         )
-
-    # ADR-0105 §R3: republish local-inference binding after register_worker,
-    # which otherwise drops bindings when recreating the Redis entry.
-    local_inference_client = worker_context.get("local_inference_client")
-    if local_inference_client is not None:
-        try:
-            readiness_service.update_worker_local_inference_manager_binding(
-                worker_id=worker_id,
-                local_inference_manager_id=local_inference_client.manager_id,
-            )
-        except Exception as bind_err:
-            logger.debug(
-                "local_inference_manager_binding_republish_failed: %s",
-                bind_err,
-            )
 
     return {
         "registered": True,
@@ -770,13 +755,8 @@ def _parent_cleanup_loop(worker_id: str, stop_event: threading.Event) -> None:
             # Get stats
             all_workers = readiness_service.get_all_workers()
             
-            from ..distributed.redis_manager import get_sync_redis_client
-            sync_redis = get_sync_redis_client("worker_readiness_cleanup")
             # The fleet set's size is a fleet statistic: seats do not read it.
-            ready_set_size = (
-                sum(int(sync_redis.scard(readiness_service.ready_set(scope)) or 0) for scope in readiness_service.fleet_scopes())
-                if fleet else len(all_workers)
-            )
+            ready_set_size = len(readiness_service.get_ready_workers()) if fleet else len(all_workers)
             
             cleanup_duration_ms = int((time.time() - start_time) * 1000)
             

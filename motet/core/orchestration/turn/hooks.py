@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     Turn-hook helpers for `agent_turn`. Owns pre-reasoning hooks
@@ -99,7 +99,7 @@ from motet.core.conversations.auth_stop import (
     build_auth_stop_system_message,
     load_auth_stop,
 )
-from motet.core.conversations.transcript_replay import RootTurnTail
+from motet.core.conversations.transcript_replay import RootTurnTail, text_before_tools_metadata
 from motet.core.orchestration.context.prompt_fit import TOKEN_CALIBRATION_KEY, stored_calibration
 from motet.core.skills.turn_skills import (
     ACTIVATE_SKILL_TOOL,
@@ -583,6 +583,7 @@ def persist_history_only(
         # An outcome stored this way may be an authorization stop: its marker goes with the exchange.
         assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
                             **auth_stop_transcript_metadata(motet.metadata),
+                            **text_before_tools_metadata(motet.metadata),
                             **stored_calibration(motet.metadata.get(TOKEN_CALIBRATION_KEY))},
         thinking_text=thinking_text,
         thinking_ms=thinking_ms,
@@ -653,6 +654,7 @@ def run_finalize_hook(
         transcript_sequence=reserve_sequence,
         pending_action_carry=pending_action_carry,
         assistant_metadata={**active_skills_transcript_metadata(motet.metadata),
+                            **text_before_tools_metadata(motet.metadata),
                             **stored_calibration(motet.metadata.get(TOKEN_CALIBRATION_KEY))},
         thinking_text=thinking_text,
         thinking_ms=thinking_ms,

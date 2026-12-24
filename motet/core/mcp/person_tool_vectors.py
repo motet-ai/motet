@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     A person's own MCP server can list a tool its service's stored list
@@ -30,14 +30,18 @@ Description:
     - ``load_vectors`` reads stored vectors back for the search.
 
     One hash per tenant and project, ``{tenant}:mcp:tool_vectors:{project}``:
-    field the content hash, value the transform version, ``:`` and the
-    base64 of the transformed vector's FLOAT32 bytes. A vendor's tool has
+    field the content hash, value ``{vt}:{dv}:{base64}``: the transform
+    version, the tenant's key version the transform derives from (the
+    derivation version) and the base64 of the transformed vector's FLOAT32
+    bytes. A vendor's tool has
     the same text for everyone, so the first person in a project whose
     server lists it pays for the embedding and everyone after reuses it.
     Sharing stops at the project because the transform's key is derived per
     project and surface: a vector stored for one project is not comparable
-    in another. A value written under another transform version is a miss
-    and is embedded and written again.
+    in another. A value written under another transform version or another
+    derivation version is a miss and is embedded and written again; an
+    emergency rotation's re-key step (``motet.core.retrieval.rekey``) moves
+    every value to the new derivation version first.
 
 Dependencies:
     - motet.core.tools.fd_indexing: tool_embedded_text, a tool's embedded text
@@ -70,10 +74,11 @@ Notes:
 from __future__ import annotations
 
 import base64
-from array import array
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import structlog
+
+from motet.core.distributed.valkey_search import float32_bytes, float32_values
 
 logger = structlog.get_logger(__name__)
 
@@ -153,32 +158,45 @@ def transformed_query(vector: Sequence[float], *, tenant_id: str, project_id: Op
     return list(_transform(tenant_id, project_id, len(vector), encryption_service).apply(vector))
 
 
-def _encoded(vector: Sequence[float]) -> str:
+def encode_value(vector: Sequence[float], derivation_version: int) -> str:
+    """A stored value: ``{vt}:{dv}:{base64 of the FLOAT32 bytes}``."""
     from motet.core.retrieval.vector_transform import VECTOR_TRANSFORM_VERSION
 
-    packed = array("f", [float(v) for v in vector]).tobytes()
-    return f"{VECTOR_TRANSFORM_VERSION}:{base64.b64encode(packed).decode('ascii')}"
+    packed = float32_bytes(vector)
+    return f"{VECTOR_TRANSFORM_VERSION}:{int(derivation_version)}:{base64.b64encode(packed).decode('ascii')}"
 
 
-def _decoded(raw: Any, dim: int) -> Optional[List[float]]:
-    """A stored value as a vector; None for a missing one, another transform version or another dimension."""
+def decode_value(raw: Any) -> Optional[Tuple[int, List[float]]]:
+    """``(derivation version, vector)`` of a stored value; None for a missing one or another transform version."""
     from motet.core.retrieval.vector_transform import VECTOR_TRANSFORM_VERSION
 
     if raw is None:
         return None
     text = raw.decode("ascii", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-    version, _, packed = text.partition(":")
-    if version != str(VECTOR_TRANSFORM_VERSION) or not packed:
+    parts = text.split(":", 2)
+    if len(parts) != 3 or parts[0] != str(VECTOR_TRANSFORM_VERSION) or not parts[1].isdigit() or not parts[2]:
         return None
     try:
-        data = base64.b64decode(packed, validate=True)
+        return int(parts[1]), float32_values(base64.b64decode(parts[2], validate=True))
     except ValueError:
         return None
-    if len(data) != dim * 4:
+
+
+def _decoded(raw: Any, dim: int, derivation_version: int) -> Optional[List[float]]:
+    """A stored value as a vector; None for a missing one, another transform or derivation version, or another
+    dimension."""
+    found = decode_value(raw)
+    if found is None or found[0] != derivation_version or len(found[1]) != dim:
         return None
-    values = array("f")
-    values.frombytes(data)
-    return list(values)
+    return found[1]
+
+
+def _derivation_version(tenant_id: str, encryption_service: Any) -> int:
+    if encryption_service is None:
+        from motet.core.security.encryption_service import get_encryption_service
+
+        encryption_service = get_encryption_service()
+    return int(encryption_service.derivation_key(tenant_id)[0])
 
 
 def _client(redis_client: Any) -> Any:
@@ -190,15 +208,17 @@ def _client(redis_client: Any) -> Any:
 
 
 def load_vectors(tenant_id: str, project_id: Optional[str], hashes: Iterable[str], *, dim: int,
-                 redis_client: Any = None) -> Dict[str, List[float]]:
-    """The stored (transformed) vectors of ``hashes`` in this project, one read; a hash with none is left out."""
+                 redis_client: Any = None, encryption_service: Any = None) -> Dict[str, List[float]]:
+    """The stored (transformed) vectors of ``hashes`` in this project under the tenant's derivation version, one
+    read; a hash with none is left out."""
     wanted = [h for h in dict.fromkeys(str(h) for h in hashes) if h]
     if not wanted:
         return {}
+    version = _derivation_version(tenant_id, encryption_service)
     found = _client(redis_client).hmget(tool_vectors_key(tenant_id, project_id), *wanted)
     out: Dict[str, List[float]] = {}
     for digest, raw in zip(wanted, found or []):
-        vector = _decoded(raw, dim)
+        vector = _decoded(raw, dim, version)
         if vector is not None:
             out[digest] = vector
     return out
@@ -218,7 +238,8 @@ def ensure_vectors(tenant_id: str, project_id: Optional[str], texts_by_hash: Dic
         return 0
     client = _client(redis_client)
     key = tool_vectors_key(tenant_id, project_id)
-    held = load_vectors(tenant_id, project_id, texts_by_hash, dim=dim, redis_client=client)
+    held = load_vectors(tenant_id, project_id, texts_by_hash, dim=dim, redis_client=client,
+                        encryption_service=encryption_service)
     missing = [digest for digest in texts_by_hash if digest not in held]
     if not missing:
         return 0
@@ -231,11 +252,11 @@ def ensure_vectors(tenant_id: str, project_id: Optional[str], texts_by_hash: Dic
             raise RuntimeError(f"the embedding service answered {len(vectors)} vectors for {len(batch)} texts")
         for digest, vector in zip(batch, vectors):
             values = vector.tolist() if hasattr(vector, "tolist") else list(vector)
-            stored[digest] = _encoded(transform.apply(values))
+            stored[digest] = encode_value(transform.apply(values), transform.derivation_version)
     client.hset(key, mapping=stored)
     logger.info("mcp_tool_vectors_stored", key=key, embedded=len(stored), reused=len(held))
     return len(stored)
 
 
-__all__ = ["EMBED_BATCH", "added_tool_keywords", "added_tool_text", "content_hash", "ensure_vectors", "load_vectors",
-           "tool_vectors_key", "transformed_query", "worker_embedding"]
+__all__ = ["EMBED_BATCH", "added_tool_keywords", "added_tool_text", "content_hash", "decode_value", "encode_value",
+           "ensure_vectors", "load_vectors", "tool_vectors_key", "transformed_query", "worker_embedding"]

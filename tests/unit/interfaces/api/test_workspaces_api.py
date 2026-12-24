@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-16
 
 Description:
     Pins the GET /api/v1/workspaces contract the WorkspacesPage UI
@@ -61,6 +61,7 @@ from tests.fixtures.memory_redis import MemoryRedis
 
 ADMIN = Principal(id="admin-user", roles=["motet-admin"], tenant_id="operator")
 ACME_USER = Principal(id="acme-user", roles=["user"], tenant_id="tenant-a")
+ACME_ADMIN = Principal(id="acme-admin", roles=["tenant-admin"], tenant_id="tenant-a")
 
 client = TestClient(app)
 
@@ -172,8 +173,8 @@ def test_the_operator_sees_each_hosts_held_volumes_and_each_tenants_storage(regi
     assert rows["workspace_bbbb"]["held_bytes"] is None  # the host holds no volume of that name
     assert body["hosts"] == {"local": {"volumes": 2, "held_bytes": (700 << 20) + (1 << 20)}}
     assert body["storage"]["tenant-a"] == {"used_bytes": 4 << 30, "storage_bytes": 10 << 30}
-    # A tenant user sees its own storage and no host.
-    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_USER
+    # A tenant admin sees its own storage and no host.
+    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_ADMIN
     own = client.get("/api/v1/workspaces").json()
     assert own["hosts"] == {} and set(own["storage"]) == {"tenant-a"}
 
@@ -217,16 +218,22 @@ def test_endpoint_requires_auth(registry) -> None:
     assert r.status_code in (401, 403)
 
 
-def test_non_admin_cannot_name_another_tenant(registry) -> None:
-    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_USER
+def test_a_tenant_admin_cannot_name_another_tenant(registry) -> None:
+    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_ADMIN
     r = client.get("/api/v1/workspaces", params={"tenant_id": "tenant-b"})
     assert r.status_code == 403
 
 
-def test_non_admin_sees_only_own_tenant(registry) -> None:
-    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_USER
+def test_a_tenant_admin_sees_only_its_own_tenant(registry) -> None:
+    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_ADMIN
     body = client.get("/api/v1/workspaces").json()
     assert {row["tenant_id"] for row in body["workspaces"]} == {"tenant-a"} and body["tenants"] == {"tenant-a": 2}
+
+
+def test_a_member_does_not_list_the_organizations_workspaces(registry) -> None:
+    app.dependency_overrides[get_authenticated_principal] = lambda: ACME_USER
+    r = client.get("/api/v1/workspaces")
+    assert r.status_code == 403, r.text
 
 
 # --- one conversation's workspaces, and the person's reset ---

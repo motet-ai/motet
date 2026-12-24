@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-22
 
 Description:
     One short summary per conversation, written (or refreshed) after the
@@ -94,7 +94,7 @@ import structlog
 
 from motet.core.distributed.tenant_keys import tenant_key
 
-from ..types import MemoryItem, MemoryScopeType, Message, OutputContract
+from ..types import MemoryItem, MemoryScopeType, Message, OutputContract, is_from_agent, speaker
 from .facts import as_person_reads, require_fact
 
 logger = structlog.get_logger(__name__)
@@ -275,7 +275,7 @@ def transcript_text(history: Sequence[Any]) -> str:
         text = " ".join(content.split())
         if len(text) > MESSAGE_CHARS:
             text = text[: MESSAGE_CHARS - 1] + "…"
-        lines.append(f"{'User' if role == 'user' else 'Assistant'}: {text}")
+        lines.append(f"{speaker(msg)}: {text}")
     out: List[str] = []
     used = 0
     for line in reversed(lines):
@@ -317,9 +317,9 @@ def exchanges(turns: Sequence[Tuple[Any, Any]]) -> List[Exchange]:
 
     out: List[Exchange] = []
     for at, msg in turns:
-        if getattr(msg, "role", None) == "user":
+        if getattr(msg, "role", None) == "user" and not is_from_agent(msg):
             out.append(Exchange(at=_turn_time(at), trivial=is_trivial_message(msg), chars=_line_chars(msg)))
-        elif out and getattr(msg, "role", None) == "assistant":
+        elif out and getattr(msg, "role", None) in ("user", "assistant"):
             last = out[-1]
             out[-1] = Exchange(at=last.at, trivial=last.trivial, chars=last.chars + _line_chars(msg))
     return out
@@ -617,7 +617,7 @@ def summarize_overdue(redis: Any, tenants: Sequence[str], *, now: Optional[float
     A failed summary is logged and not retried (the conversation's next
     quiet spell schedules it again).
     """
-    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, is_asleep_error
+    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_tenant
     from motet.core.tenancy.tenant_status import tenant_disabled
     from motet.core.workers.concurrency_primitives import WorkerExecutor, WorkerLock
 
@@ -633,9 +633,8 @@ def summarize_overdue(redis: Any, tenants: Sequence[str], *, now: Optional[float
         try:
             due_now = take_due(redis, tenant_id, limit=PER_TENANT_PER_PASS, now=now, grace_seconds=FALLBACK_GRACE_SECONDS)
         except Exception as exc:
-            if not is_asleep_error(exc):
+            if not skipped_tenant(exc, what="memory_summaries", tenant_id=tenant_id):
                 raise
-            logger.info("memory_summary_tenant_asleep", tenant_id=tenant_id)  # it fell asleep since the set was read
             continue
         for due in due_now:
             work.append((tenant_id, due))

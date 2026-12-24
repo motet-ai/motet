@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-18
 
 Description:
     The organization's tool catalog holds one list per MCP service. A
@@ -108,7 +108,7 @@ class PersonToolPool:
             from motet.core.mcp.person_tool_vectors import load_vectors
 
             by_hash = load_vectors(self.tenant_id, self.project_id, self._hashes.values(), dim=dim,
-                                   redis_client=self._redis_client)
+                                   redis_client=self._redis_client, encryption_service=self._encryption_service)
             self._vectors = {doc_id: by_hash[digest] for doc_id, digest in self._hashes.items() if digest in by_hash}
         return self._vectors
 

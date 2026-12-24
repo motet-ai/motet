@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     One sign-in lists every organization the person belongs to; each
@@ -35,6 +35,7 @@ Notes:
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 from unittest.mock import Mock, patch
@@ -98,6 +99,83 @@ def test_the_named_membership_is_the_tenant_with_its_roles(client: TestClient) -
     assert acme.json() == {"tenant_id": "acme", "roles": ["tenant-admin"]}
     demo = _get(client, "/whoami", "Demo-Org")
     assert demo.json() == {"tenant_id": "demo-org", "roles": []}
+
+
+@pytest.fixture
+def grant_store(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The user-grant store in memory: disabling a person writes it before the cut-off record."""
+    from tests.fixtures.memory_redis import MemoryRedis, mark_records_whole
+
+    store = mark_records_whole(MemoryRedis())
+    monkeypatch.setattr("motet.core.security.user_grant_revocations._redis", lambda: store)
+    return store
+
+
+def test_a_disabled_member_is_refused_in_that_organization_with_a_token_that_verifies(
+        client: TestClient, grant_store: Any) -> None:
+    from motet.core.security.principal_cutoffs import disable_person, enable_person
+
+    now = int(time.time())
+    held = {**CLAIMS, "iat": now - 60}
+    assert _get(client, "/whoami", "acme", claims=held).status_code == 200
+    disable_person("acme", "person-1", actor="admin-9")
+    for _ in range(4):  # a genuine credential: refused, never counted as a failed sign-in
+        refused = _get(client, "/whoami", "acme", claims=held)
+        assert refused.status_code == 403 and "disabled" in refused.json()["detail"]
+    assert _get(client, "/whoami", "acme", claims={**CLAIMS, "iat": now + 5}).status_code == 403  # a renewed token too
+    assert _get(client, "/whoami", "demo-org", claims=held).status_code == 200  # their other organization
+    assert _get(client, "/whoami", "acme", claims={**held, "sub": "person-2"}).status_code == 200
+    # Enabled again: what they held stays refused, and the token a renewal gives them works.
+    enable_person("acme", "person-1", actor="admin-9")
+    revoked = _get(client, "/whoami", "acme", claims=held)
+    assert revoked.status_code == 401 and revoked.json()["detail"] == "token revoked"
+    assert 'error_description="token revoked"' in revoked.headers["www-authenticate"]
+    assert _get(client, "/whoami", "acme", claims={**CLAIMS, "iat": now + 5}).status_code == 200
+
+
+def test_a_member_signed_out_everywhere_needs_a_token_issued_since(client: TestClient) -> None:
+    from motet.core.security.principal_cutoffs import sign_out_person
+
+    now = int(time.time())
+    sign_out_person("acme", "person-1", actor="admin-9")
+    assert _get(client, "/whoami", "acme", claims={**CLAIMS, "iat": now - 60}).status_code == 401
+    assert _get(client, "/whoami", "acme", claims=CLAIMS).status_code == 401  # no issue time: older than anything
+    assert _get(client, "/whoami", "acme", claims={**CLAIMS, "iat": now + 5}).status_code == 200
+    assert _get(client, "/whoami", "demo-org", claims={**CLAIMS, "iat": now - 60}).status_code == 200
+
+
+def test_a_cut_off_record_that_cannot_be_read_refuses_everyone_with_503(
+        client: TestClient, memory_records: Dict[str, Any]) -> None:
+    memory_records["principal_cutoffs"].fail = RuntimeError("catalog down")
+    for _ in range(4):
+        answer = _get(client, "/whoami", "acme")
+        assert answer.status_code == 503 and "could not be read" in answer.json()["detail"]
+
+
+def test_a_disabled_service_account_is_refused_and_signing_it_out_does_nothing(
+        client: TestClient, grant_store: Any) -> None:
+    from motet.core.security.principal_cutoffs import disable_person, sign_out_person
+    from motet.core.security.service_accounts import ServiceAccountToken
+
+    account = ServiceAccountToken(
+        id="sa_20261218_abc123_ci", name="ci", principal_id="service-account:ci", tenant_id="acme",
+        project_id="default", roles=["user"], scope="api", created_at=datetime.utcnow(),
+        expires_at=datetime.utcnow() + timedelta(days=30), created_by="admin-9",
+    )
+
+    def call() -> Any:
+        manager = Mock()
+        manager.verify_service_account.return_value = account
+        with patch("motet.core.security.service_accounts.ServiceAccountManager", return_value=manager), \
+                patch("motet.core.distributed.redis_manager.get_sync_redis_client", return_value=Mock()):
+            return client.get("/whoami", headers={"Authorization": f"Bearer {account.id}"})
+
+    assert call().status_code == 200
+    sign_out_person("acme", "service-account:ci", actor="admin-9")
+    assert call().status_code == 200  # its key has no issue time; delete the key to end it
+    disable_person("acme", "service-account:ci", actor="admin-9")
+    refused = call()
+    assert refused.status_code == 403 and "disabled" in refused.json()["detail"]
 
 
 def test_an_organization_that_removed_the_person_is_not_a_membership(client: TestClient) -> None:

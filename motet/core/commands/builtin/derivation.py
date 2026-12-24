@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-04
+Last Modified: 2026-12-23
 
 Description:
     Distributed commands for artifact derivation.
@@ -85,7 +85,9 @@ from motet.core.commands.command_data_classes import (
     PrepareArtifactIndexData,
     OCRImagePageData,
 )
+from motet.core.commands.open_to import OpenTo
 from motet.core.media.derivation_service import DerivationError, derive_text_artifact, derive_image_artifacts
+from motet.core.models.provider_keys import KNOWN_PROVIDERS
 from motet.core.media.video_processing import (
     KeyframeStrategy,
     derive_video_transcript_artifact,
@@ -233,6 +235,7 @@ PDF_OCR_SECONDS_PER_PAGE = 4
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Extract text from an uploaded file artifact and store it as a derived text artifact for RAG and reading.",
     timeout_seconds=DERIVE_UPLOAD_TEXT_TIMEOUT_SECONDS,
 )
@@ -486,6 +489,7 @@ def derive_upload_text(data: DeriveUploadTextData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Derive image variants (thumb, base, detail) from an uploaded image and store them as derived artifacts.",
     timeout_seconds=300,
 )
@@ -570,6 +574,7 @@ def derive_upload_image(data: DeriveUploadImageData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Extract poster and keyframe images from an uploaded video for visual preview and inspection.",
     timeout_seconds=600,
 )
@@ -658,6 +663,7 @@ def derive_video_visuals(data: DeriveVideoVisualsData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Transcribe an uploaded video into a text transcript artifact for search and summarization.",
     timeout_seconds=900,
 )
@@ -754,6 +760,7 @@ def derive_video_transcript(data: DeriveVideoTranscriptData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Extract embedded images from DOCX/PPTX uploads and store them as derived artifacts.",
     timeout_seconds=300,
 )
@@ -954,6 +961,7 @@ def derive_office_embedded_images(data: DeriveOfficeEmbeddedImagesData) -> Dict[
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="OCR one embedded office image, store DERIVED_OCR text, and queue artifact RAG indexing.",
     timeout_seconds=300,
 )
@@ -1149,6 +1157,7 @@ def _pdf_page_count(source_bytes: bytes) -> int:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Convert a PDF into per-page PNG images stored as derived artifacts for viewing and OCR.",
     timeout_seconds=300,
 )
@@ -1347,6 +1356,7 @@ def derive_pdf_page_images(data: DerivePdfPageImagesData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="OCR an image page with a vision model and store extracted text for search and citation.",
     timeout_seconds=60,
 )
@@ -1484,7 +1494,9 @@ def ocr_image_page(data: OCRImagePageData) -> Dict[str, Any]:
         attempts: list[dict[str, Any]] = []
 
         provider = str(getattr(data, "model_provider", None) or "openai").strip().lower()
-        if provider not in {"openai", "anthropic", "moonshot"}:
+        # A built-in provider without OCR support reads with OpenAI. A model endpoint is kept: the
+        # organization chose where its documents go.
+        if provider in KNOWN_PROVIDERS and provider not in {"openai", "anthropic", "moonshot"}:
             provider = "openai"
         base_model = str(getattr(data, "model_name", None) or "").strip()
         if not base_model:

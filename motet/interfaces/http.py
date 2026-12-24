@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-23
 
 Description:
     FastAPI-based HTTP interface for the Motet distributed framework.
@@ -89,7 +89,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.websockets import WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, HTMLResponse, Response, FileResponse
+from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse, Response, FileResponse
 from pathlib import Path
 
 from .._version import get_version
@@ -200,6 +200,10 @@ async def _lifespan(app: FastAPI):
     from ..core.utils.env import enforce_stack_policy
 
     enforce_stack_policy("api")  # a production stack never runs in debug mode
+    # A faulty endpoints file, or a private range that would reach Motet's own servers, stops the start.
+    from ..core.models.endpoint_store import check_operator_settings
+
+    await asyncio.to_thread(check_operator_settings)
     # Register core command types in this process. Workers do the same at init
     # (worker_initialization.py); without it the API's local registry is empty on
     # a cold start and /commands endpoints 404 on core types the workers can run.
@@ -309,6 +313,10 @@ def create_app() -> FastAPI:
             {
                 "name": "providers",
                 "description": "An organization's model provider keys and provider policy",
+            },
+            {
+                "name": "model-endpoints",
+                "description": "Model servers an organization adds, called over Chat Completions or Responses",
             },
             {
                 "name": "debug",
@@ -829,9 +837,16 @@ def create_app() -> FastAPI:
             include_in_schema=False,
         )
 
+    # A browser at the bare address goes to Chat Explorer, where this process serves it (built
+    # or through the dev proxy); anything else is told which API answers.
+    serves_chat = any(getattr(route, "path", None) == "/chat" for route in app.router.routes)
+
     @app.get("/", include_in_schema=False)
-    async def root():
-        return JSONResponse({"name": "Motet API", "version": app.version})
+    async def root(request: Request):
+        vary = {"Vary": "Accept"}
+        if serves_chat and "text/html" in request.headers.get("accept", ""):
+            return RedirectResponse("/chat", status_code=302, headers=vary)
+        return JSONResponse({"name": "Motet API", "version": app.version}, headers=vary)
 
     # API v1 endpoints (ADR-0053). Load each router individually so one failure doesn't drop all.
     _API_V1_PACKAGE = "motet.interfaces.api.v1"
@@ -840,7 +855,7 @@ def create_app() -> FastAPI:
         "tools", "memories", "conversations", "models", "chat",
         "service_accounts", "events", "identity", "oauth", "auth",
         "artifacts", "cost", "developer_docs", "deploy", "agents", "devices",
-        "image_stacks", "workspaces", "previews", "skills", "tenants", "surfaces", "bundles", "providers",
+        "image_stacks", "workspaces", "previews", "skills", "tenants", "surfaces", "bundles", "providers", "model_endpoints",
         "tasks", "mcp", "version", "seats", "audit", "grants", "logs",
         "handlers", "webhooks", "cases", "privacy", "support", "tool_policy", "approvals",
         "action_record", "checks", "health", "people", "lockbox", "lockbox_organization", "services",

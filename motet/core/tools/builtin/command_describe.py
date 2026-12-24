@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-17
 
 Description:
     Command describe tool for the Motet distributed framework.
@@ -35,7 +35,7 @@ Usage:
 Notes:
     - Provides comprehensive command description and schema information
     - Includes full Pydantic model schema with field descriptions
-    - Shows command metadata (capabilities, timeout, priority, etc.)
+    - Shows command metadata (timeout, streaming, etc.)
     - Returns example command_data structure
     - Integrates with command type and data registries
     - Includes comprehensive error handling and validation

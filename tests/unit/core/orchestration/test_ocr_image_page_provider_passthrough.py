@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-10
+Last Modified: 2026-12-23
 
 Description:
 Unit tests that verify `ocr_image_page` keeps supported OCR providers when invoking
@@ -80,23 +80,21 @@ def test_ocr_image_page_preserves_moonshot_provider(monkeypatch: pytest.MonkeyPa
     assert result["attempts"][0]["provider"] == "moonshot"
 
 
-def test_ocr_image_page_unknown_provider_falls_back_to_openai(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unknown providers should still use openai fallback behavior."""
+def test_ocr_image_page_never_moves_an_endpoints_pages_to_openai(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name that is not built in is a model endpoint: the organization chose where its documents go."""
     fake_motet = _FakeMotet()
     monkeypatch.setattr(derivation_mod, "get_motet_context", lambda: fake_motet)
 
-    derivation_mod.ocr_image_page.__wrapped__(
-        OCRImagePageData(
-            image_artifact_id="artifact-img-2",
-            content_type="image/png",
-            page_num=2,
-            source_artifact_id="artifact-pdf-2",
-            model_provider="unknown-provider",
-            model_name="some-model",
+    for name, expected in (("acme-gpu", "acme-gpu"), ("gemini", "openai")):
+        fake_motet.calls.clear()
+        derivation_mod.ocr_image_page.__wrapped__(
+            OCRImagePageData(
+                image_artifact_id="artifact-img-2",
+                content_type="image/png",
+                page_num=2,
+                source_artifact_id="artifact-pdf-2",
+                model_provider=name,
+                model_name="some-model",
+            )
         )
-    )
-
-    assert fake_motet.calls
-    assert fake_motet.calls[0]["provider"] == "openai"
+        assert fake_motet.calls[0]["provider"] == expected

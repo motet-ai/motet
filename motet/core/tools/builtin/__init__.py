@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-18
+Last Modified: 2026-12-22
 
 Description:
     Single source of truth for registering all built-in agent tools onto a
@@ -82,6 +82,9 @@ _BUILTIN_TOOL_SPECS: List[Tuple[str, str, str]] = [
     ("image_generation", "image_generation", "register"),
     ("web_search", "web_search", "register"),
     ("spawn_agents", "spawn_agents", "register"),
+    ("message_agent", "message_agent", "register"),
+    ("ask_agent", "ask_agent", "register"),
+    ("start_conversation", "start_conversation", "register"),
     ("handoff", "handoff", "register"),
     ("lockbox_ask", "lockbox_ask", "register"),
     ("lockbox_list", "lockbox_list", "register"),

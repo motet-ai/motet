@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     Every schedule fires at most once a minute, and a person and an
@@ -127,8 +127,7 @@ def _command(*, interval: int = 3600, cron: Any = None) -> Any:
     context = SimpleNamespace(
         schedule_type=ScheduleType.RECURRING, cron_expression=cron, schedule_timezone=None, interval_seconds=interval,
         scheduled_at=None, schedule_name="n", recurring_until=None, max_executions=None, tenant_id="acme",
-        project_id="default", principal_id="ada", target_worker_id=None, preferred_worker_ids=[],
-        worker_affinity=None, avoid_worker_ids=[], schedule_id=None,
+        project_id="default", principal_id="ada", schedule_id=None,
         model_dump=lambda **_k: {"tenant_id": "acme", "principal_id": "ada"})
     return SimpleNamespace(command_id="c1", distributed_context=context, data={"messages": []},
                            get_command_type=lambda: "core.agent_turn")

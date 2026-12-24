@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-17
 
 Description:
     Pins the tenant compute domain contract:
@@ -40,9 +40,10 @@ Notes:
     - No Redis, Valkey, embedding service, or Taskiq worker is required; the
       fakes implement only GET/SET/SCAN/COPY and the pipeline subset the
       materializer uses.
-    - The provision success test stubs ensure_tenant_artifact_indexes: the
-      tenant chunk index is a RediSearch FT.CREATE, which no in-memory fake
-      covers; the test asserts the command asks for the tenant's index.
+    - The provision tests stub create_tenant_indexes: an index is a Valkey
+      Search FT.CREATE, which no in-memory fake covers. They assert the
+      command asks for the tenant's indexes and never marks ready a tenant
+      that lacks one.
 """
 
 from __future__ import annotations
@@ -544,7 +545,7 @@ class _FakeDomainRegistry:
 
 class TestProvisionTenantCommand:
     def test_provision_writes_record_and_materializes_catalog(self, monkeypatch):
-        import motet.core.rag as rag
+        import motet.core.tenancy.search_indexes as search_indexes
         import motet.core.tenancy.tenant_domains as td
         import motet.core.tools.tenant_catalog as tc
         from motet.core.commands.builtin.tenancy import provision_tenant
@@ -562,11 +563,11 @@ class TestProvisionTenantCommand:
         monkeypatch.setattr(tc, "materialize_tenant_catalog", _fake_materialize)
         indexed: List[str] = []
 
-        def _fake_ensure_indexes(tenant_ids: Any, **kwargs: Any) -> Dict[str, str]:
+        def _fake_create_indexes(tenant_ids: Any, **kwargs: Any) -> Dict[str, Dict[str, str]]:
             indexed.extend(tenant_ids)
-            return {tid: "ready" for tid in tenant_ids}
+            return {tid: {"artifact_index": "ready", "memory_index": "ready"} for tid in tenant_ids}
 
-        monkeypatch.setattr(rag, "ensure_tenant_artifact_indexes", _fake_ensure_indexes)
+        monkeypatch.setattr(search_indexes, "create_tenant_indexes", _fake_create_indexes)
 
         result = provision_tenant.__wrapped__(
             data=ProvisionTenantData(tenant_id="acme", requested_by="admin"),
@@ -578,6 +579,27 @@ class TestProvisionTenantCommand:
         assert _FakeDomainRegistry.statuses["acme"] == "ready"
         assert result["catalog"]["blob_version"] == "v1"
         assert result["catalog"]["artifact_index"] == "ready"
+        assert result["catalog"]["memory_index"] == "ready"
+
+    @pytest.mark.parametrize("failed", ["artifact_index", "memory_index"])
+    def test_a_tenant_without_one_of_its_indexes_is_never_ready(self, monkeypatch, failed):
+        import motet.core.tenancy.search_indexes as search_indexes
+        import motet.core.tenancy.tenant_domains as td
+        import motet.core.tools.tenant_catalog as tc
+        from motet.core.commands.builtin.tenancy import provision_tenant
+        from motet.core.commands.command_data_classes import ProvisionTenantData
+
+        _FakeDomainRegistry.records = {}
+        _FakeDomainRegistry.statuses = {}
+        monkeypatch.setattr(td, "TenantDomainRegistry", _FakeDomainRegistry)
+        monkeypatch.setattr(tc, "materialize_tenant_catalog", lambda _tid, **_k: {})
+        outcome = {"artifact_index": "ready", "memory_index": "ready", failed: "failed: ConnectionError"}
+        monkeypatch.setattr(search_indexes, "create_tenant_indexes", lambda tids, **_k: {t: outcome for t in tids})
+
+        with pytest.raises(RuntimeError, match=f"{failed}.*ConnectionError"):
+            provision_tenant.__wrapped__(data=ProvisionTenantData(tenant_id="acme"),
+                                         motet=SimpleNamespace(tenant_id="platform"))
+        assert "acme" not in _FakeDomainRegistry.statuses
 
     def test_provision_fails_loudly_when_catalog_copy_fails(self, monkeypatch):
         import motet.core.tenancy.tenant_domains as td

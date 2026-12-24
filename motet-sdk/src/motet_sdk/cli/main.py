@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-23
 
 Description:
     Main entry point for the Motet CLI.
@@ -70,6 +70,7 @@ from .identity import identity_group
 from .org import org_group
 from .cost import cost_group
 from .providers import providers_group
+from .model_endpoints import model_endpoints_group
 from .auth import auth_group
 from .setup import setup_group
 from .debug import debug_group
@@ -133,6 +134,7 @@ main_group.add_command(identity_group)
 main_group.add_command(org_group)
 main_group.add_command(cost_group)
 main_group.add_command(providers_group)
+main_group.add_command(model_endpoints_group)
 main_group.add_command(auth_group)
 main_group.add_command(setup_group)
 main_group.add_command(debug_group)

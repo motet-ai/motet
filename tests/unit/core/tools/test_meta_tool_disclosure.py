@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-19
 
 Description:
     Unit tests for progressive capability disclosure:
@@ -475,6 +475,38 @@ class TestToolsSearchDisclosure:
             out = tools_search_mod.run(reg, {"query": "echo", "mode": "semantic"})
         assert out["status"] == "error"
         assert "unavailable" in out["error"]
+
+
+# --- whether a workflow exists for core.tool_call ---------------------------
+
+
+def test_a_saved_workflow_exists_for_whoever_may_run_it(user_workflow_catalog: Any) -> None:
+    """A saved workflow is read from the tenant's catalog, so a seat claimed or woken after the save finds it;
+    to someone who may not see it, it does not exist."""
+    from types import SimpleNamespace
+
+    wid = "user.abc12345.bing_search"
+    user_workflow_catalog.rows["acme"] = {wid: {
+        "workflow_id": wid, "name": "Bing search", "description": "Search Bing", "steps": {},
+        "metadata": {"tenant_id": "acme", "authored_by_principal_id": "ada", "project_id": "research"},
+    }}
+    ada = SimpleNamespace(tenant_id="acme", project_id="research", principal_id="ada")
+    bob = SimpleNamespace(tenant_id="acme", project_id="research", principal_id="bob")
+    assert call_checks_mod._workflow_exists(f"workflow_{wid}", ada) is True
+    assert call_checks_mod._workflow_exists(f"workflow_{wid}", bob) is False
+    assert call_checks_mod._workflow_exists("workflow_user.abc12345.gone", ada) is False
+
+
+def test_a_core_or_bundle_workflow_exists_through_the_registry_without_reading_the_catalog() -> None:
+    from motet.core.workflow import WorkflowRegistry
+    from motet.core.workflow import user_catalog
+
+    def _no_catalog(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("only a saved (user.*) workflow is read from the catalog")
+
+    with patch.object(WorkflowRegistry, "get", return_value=object()), \
+            patch.object(user_catalog, "fetch_user_workflow_dict", _no_catalog):
+        assert call_checks_mod._workflow_exists("workflow_web_research", None) is True
 
 
 # --- tool_call --------------------------------------------------------------

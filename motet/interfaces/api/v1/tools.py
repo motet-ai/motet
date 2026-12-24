@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-17
 
 Description:
     Tool management API for the Motet distributed framework.
@@ -224,7 +224,6 @@ async def list_tools(
             principal_id=principal_id,
             trace_id=None,
             timeout_seconds=30,
-            priority=5,
             max_retries=2
         )
         

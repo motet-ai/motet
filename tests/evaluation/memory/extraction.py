@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-23
 
 Description:
     Runs the labelled turns of ``extraction_cases.yaml`` through background
@@ -79,8 +79,7 @@ HERE = Path(__file__).resolve().parent
 CASES_PATH = HERE / "extraction_cases.yaml"
 LATEST_PATH = HERE / "results" / "extraction-latest.json"
 LIVE_FLAG = "MOTET_MEMORY_EVAL_LIVE"
-DEFAULT_MODELS = ("anthropic:claude-haiku-5-5", "openai:gpt-4o-mini", "openai:gpt-5.4-nano", "openai:gpt-5.4-mini",
-                  "local:gemma-4-e4b")
+DEFAULT_MODELS = ("anthropic:claude-haiku-5-5", "openai:gpt-4o-mini", "openai:gpt-5.4-nano", "openai:gpt-5.4-mini")
 EST_PROMPT_TOKENS = 1600
 EST_COMPLETION_TOKENS = 150
 PRECISION_BAR = 0.9

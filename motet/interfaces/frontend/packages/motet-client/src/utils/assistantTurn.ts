@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-15
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Pure helpers that turn per-agent stream buckets into one assistant-turn
@@ -47,6 +47,7 @@
 import type { ModelCallRow, SpawnChildCard, ToolSummaryRow } from "../types/index.ts";
 import type { TurnCitation } from "../api/chat.ts";
 import { resolveAgentDisplayName, isSpawnAgentId, type AgentRegistryEntry } from "./agents.ts";
+import { joinedOfChild } from "./joinedMessages.ts";
 import { asModelCalls, knownCostUsd, knownThinkingMs } from "./formatting.ts";
 
 export type AssistantTurnSlice = {
@@ -167,12 +168,14 @@ export function projectLiveSpawnChildMessage(
   const streams = (meta.agentStreams || {}) as Record<string, AgentStreamView>;
   const stream = { ...(streams[agentKey] || {}), childConversationId: childId };
   const parentStatus = String(parentMessage.status || "");
+  const joined = joinedOfChild(meta, agentKey, childId);
   return {
     role: "assistant",
     content: String(stream.contentText || ""),
     status: parentStatus === "success" || parentStatus === "error" ? "success" : "updating",
     meta: {
       agentStreams: { [agentKey]: stream },
+      ...(joined.length ? { joined, childConversationId: childId } : {}),
     },
   };
 }
@@ -469,6 +472,8 @@ function mergeAssistantGroup(
   const media = mergeMedia(group);
   const citations = mergeCitations(group);
   const spawnChildren = group.flatMap((msg) => asSpawnChildCards(msg.meta?.spawn_children));
+  const offers: Record<string, unknown> = Object.assign(
+    {}, ...group.map((msg) => (msg.meta?.conversation_offer as Record<string, unknown>) || {}));
   applySpawnChildrenToStreams(streams, spawnChildren);
   // The turn's history record is the primary agent's (its newest row that has one).
   const historySent = [...group]
@@ -485,6 +490,7 @@ function mergeAssistantGroup(
       ...(historySent ? { historySent } : {}),
       ...(stopped ? { stopped: true } : {}),
       ...(spawnChildren.length ? { spawn_children: spawnChildren } : {}),
+      ...(Object.keys(offers).length ? { conversation_offer: offers } : {}),
     },
     ...(attachments ? { attachments } : {}),
     ...(media ? { media } : {}),

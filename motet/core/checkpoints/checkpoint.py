@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     Redis-backed checkpoint store for turn lifecycle snapshots. Two writers share
@@ -93,6 +93,10 @@ Notes:
       cancel scopes when the checkpoint is made; ``resume_turn`` puts the
       fire's scope on the resuming command, so a turn a schedule started
       stays that schedule's across a suspension.
+    - ``oversight_agent_id`` is the agent whose oversight settings the
+      suspended turn is held to, read from the running command's metadata
+      when the checkpoint is made; ``resume_turn`` puts it on the resuming
+      command, so the resumed calls are held to the same agent's settings.
     - store_turn_checkpoint raises on failure: a suspension without a durable
       checkpoint cannot be resumed, so it must fail loudly (no silent loss).
       Budget-continue writers may catch and soft-fail; handback must not.
@@ -121,6 +125,7 @@ from .redis_store import (
     scoped_key,
     to_nested_blob,
 )
+from motet.core.oversight.oversight_agent import current_oversight_agent
 from motet.core.security.record_errors import unreadable_record
 from motet.core.utils.env import env_int
 
@@ -159,6 +164,9 @@ _IDENTITY_FIELDS = (
     "turn_skill_catalog_listed",
     "active_skill_ids",
     "fired_by",
+    "oversight_agent_id",
+    "ask_context",
+    "turn_task_ids",
 )
 _HANDBACK_FIELDS = (
     "handed_back_tool_calls",
@@ -172,12 +180,14 @@ _HANDBACK_FIELDS = (
     "approval_tool_call_ids",
     "spawn_wait_id",
     "spawn_tool_call_id",
+    "background_work",
 )
 # Loop-state storage keys (agent_id lives under identity; still flat on the model).
 _LOOP_STATE_FIELDS = (
     "input",
     "tools",
     "tool_filter_metadata",
+    "mentions",
     "executed_signatures",
     "stalled_iterations",
     "observation_cache",
@@ -201,9 +211,11 @@ _LOOP_STATE_FIELDS = (
     "media_accumulator",
     "thinking_parts",
     "thinking_ms",
+    "text_before_tools",
     "model_calls",
     "tool_summaries",
     "spawn_children",
+    "sign_in",
     "skill_refs",
     "inject_meta_tools",
 )
@@ -214,6 +226,25 @@ _STORAGE_SECTIONS = (
     (_HANDBACK_FIELDS, "handback"),
 )
 
+
+# Fields whose default is read from the command that makes a checkpoint. A stored checkpoint keeps what it
+def _turn_task_ids() -> List[str]:
+    from motet.core.commands.context import get_motet_context_optional
+    from motet.core.tools.tool_transcripts import earlier_task_ids  # the tools package registers tools that import this
+
+    context = get_motet_context_optional()
+    current = str(getattr(context, "task_id", None) or "")
+    return [*earlier_task_ids(context), *([current] if current else [])]
+
+
+def _ask_context() -> Optional[Dict[str, Any]]:
+    from motet.core.orchestration.turn.asks import checkpoint_context  # the turn package imports this module
+
+    return checkpoint_context()
+
+
+# was made with, an empty value included: loading never reads them from the command that resumes it.
+MADE_IN_COMMAND_FIELDS = ("fired_by", "oversight_agent_id", "ask_context", "turn_task_ids")
 
 _CHECKPOINT_EXTRAS = (
     "conversation_history",
@@ -267,6 +298,16 @@ class TurnCheckpoint(BaseModel):
     # no place that builds one can leave it out; a resume, which is a new
     # root command, carries it on (``resume_turn``).
     fired_by: Optional[str] = Field(default_factory=lambda: current_fire())
+    # The agent whose oversight settings the suspended turn is held to (the
+    # running command's ``oversight_agent_id``), None for a loop no agent's
+    # turn started. Read and carried on like ``fired_by``.
+    oversight_agent_id: Optional[str] = Field(default_factory=lambda: current_oversight_agent())
+    # Who asked the suspended turn (``core.ask_agent``) and which conversations its person mentioned
+    # (``asks.checkpoint_context``), None for most. Read and carried on like ``fired_by``.
+    ask_context: Optional[Dict[str, Any]] = Field(default_factory=lambda: _ask_context())
+    #: The task ids the turn ran under up to this suspension (each resume is a new task): the row the finished
+    #: turn stores reads their tool records.
+    turn_task_ids: List[str] = Field(default_factory=lambda: _turn_task_ids())
 
     # Handback record: the turn's tool calls, in assistant-message order.
     # Each entry: {tool_call_id, tool_name, parameters}.
@@ -281,6 +322,7 @@ class TurnCheckpoint(BaseModel):
     input: str = ""
     tools: Optional[List[Dict[str, Any]]] = None
     tool_filter_metadata: Optional[Dict[str, Any]] = None
+    mentions: Optional[Dict[str, str]] = None  # from messages that joined the turn (``core.ask_agent``)
     executed_signatures: List[str] = Field(default_factory=list)
     stalled_iterations: int = 0
     observation_cache: Dict[str, Any] = Field(default_factory=dict)
@@ -305,9 +347,11 @@ class TurnCheckpoint(BaseModel):
     media_accumulator: List[Dict[str, Any]] = Field(default_factory=list)
     thinking_parts: List[str] = Field(default_factory=list)
     thinking_ms: int = 0
+    text_before_tools: List[str] = Field(default_factory=list)
     model_calls: List[Dict[str, Any]] = Field(default_factory=list)
     tool_summaries: List[Dict[str, Any]] = Field(default_factory=list)
     spawn_children: List[Dict[str, Any]] = Field(default_factory=list)
+    sign_in: Optional[Dict[str, Any]] = None
     skill_refs: Optional[List[Dict[str, Any]]] = None
     handback_tool_names: Optional[List[str]] = None
     # Externally-owned tool schemas (ADR-0125 §5c.1): restored so a resumed
@@ -334,6 +378,8 @@ class TurnCheckpoint(BaseModel):
     # A turn waiting on its sub-agents' approvals: the sealed fan-in so far, and the spawn call it answers.
     spawn_wait_id: Optional[str] = None
     spawn_tool_call_id: Optional[str] = None
+    # The work record of the sub-agents the turn started in the background: the resumed loop reads their results.
+    background_work: str = ""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -348,6 +394,7 @@ class TurnCheckpoint(BaseModel):
                 schema_version=CHECKPOINT_SCHEMA_VERSION,
                 extras=_CHECKPOINT_EXTRAS,
                 required_extras=("checkpoint_kind",),
+                keep_none=MADE_IN_COMMAND_FIELDS,
             )
         )
 

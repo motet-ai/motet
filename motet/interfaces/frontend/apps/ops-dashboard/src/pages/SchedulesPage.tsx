@@ -4,7 +4,7 @@
  * Copyright (c) 2024-2026 Motet Contributors
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Automations › Schedules: each row says when it runs, what it runs
@@ -12,10 +12,6 @@
  *     its last run went, whom it runs as (its creator), and whether it is
  *     paused, with suspend, resume and delete. Resume also starts a
  *     schedule that ended failed again.
- *
- * Notes:
- *     Worker targeting on a new schedule shows to the platform role only
- *     (``platformOnly``); the API refuses it from anyone else.
  */
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -30,8 +26,6 @@ import { lastRunText, scheduleTarget } from "../api/automationRules";
 import { principalText } from "../api/principals";
 import { fetchSchedules, schedulesKey } from "../api/schedules";
 import { PrincipalName } from "../components/PrincipalName";
-import type { Authority } from "@motet/ui-common";
-import { forReader } from "../components/controlRules";
 import type { Scope } from "../hooks/useScope";
 import { useRecordsRefetch } from "../hooks/useRecordsRefetch";
 
@@ -39,7 +33,6 @@ const { Title, Text } = Typography;
 
 interface SchedulesPageProps {
   scope: Scope;
-  authority: Authority;
 }
 
 interface ScheduleStats {
@@ -69,6 +62,9 @@ interface Schedule {
   status: string; // active, paused, completed, failed
   cron_expression?: string;
   interval_seconds?: number;
+  /** How often a recurring schedule fires, in the server's words. */
+  repeats?: string | null;
+  scheduled_at?: string | null;
   next_execution_at?: string;
   last_execution_at?: string;
   execution_count: number;
@@ -191,7 +187,7 @@ async function resumeSchedule(scheduleId: string): Promise<boolean> {
   }
 }
 
-export function SchedulesPage({ scope, authority }: SchedulesPageProps) {
+export function SchedulesPage({ scope }: SchedulesPageProps) {
   const { token: themeToken } = theme.useToken();
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -299,10 +295,6 @@ export function SchedulesPage({ scope, authority }: SchedulesPageProps) {
             }),
       };
 
-      if (values.target_worker_id?.trim()) scheduleData.target_worker_id = values.target_worker_id.trim();
-      if (values.preferred_worker_ids?.length) scheduleData.preferred_worker_ids = values.preferred_worker_ids;
-      if (values.worker_affinity?.trim()) scheduleData.worker_affinity = values.worker_affinity.trim();
-      if (values.avoid_worker_ids?.length) scheduleData.avoid_worker_ids = values.avoid_worker_ids;
       if (values.timeout_seconds != null && values.timeout_seconds > 0) scheduleData.timeout_seconds = values.timeout_seconds;
       if (values.max_retries != null && values.max_retries >= 0) scheduleData.max_retries = values.max_retries;
       if (scheduleType !== "delayed") {
@@ -371,17 +363,18 @@ export function SchedulesPage({ scope, authority }: SchedulesPageProps) {
     {
       title: "When",
       key: "schedule",
+      width: 200,
       sorter: (a: Schedule, b: Schedule) => (a.interval_seconds || 0) - (b.interval_seconds || 0),
       render: (_: any, record: Schedule) => {
-        if (record.cron_expression) {
-          return <Text code style={{ fontSize: 11 }}>{record.cron_expression}</Text>;
+        if (record.repeats) {
+          return (
+            <div>
+              <Text>{record.repeats}</Text>
+              {record.cron_expression ? <div><Text code style={{ fontSize: 11 }}>{record.cron_expression}</Text></div> : null}
+            </div>
+          );
         }
-        if (record.interval_seconds) {
-          const mins = Math.floor(record.interval_seconds / 60);
-          const secs = record.interval_seconds % 60;
-          return <Text>Every {mins > 0 ? `${mins}m ` : ""}{secs > 0 ? `${secs}s` : ""}</Text>;
-        }
-        return "—";
+        return record.scheduled_at ? <Text>Once, {new Date(record.scheduled_at).toLocaleString()}</Text> : "—";
       },
     },
     {
@@ -682,7 +675,7 @@ export function SchedulesPage({ scope, authority }: SchedulesPageProps) {
           </Form.Item>
 
           <Collapse
-            items={forReader([
+            items={[
               ...(scheduleType !== "delayed"
                 ? [
                     {
@@ -731,28 +724,7 @@ export function SchedulesPage({ scope, authority }: SchedulesPageProps) {
                   </>
                 ),
               },
-              {
-                key: "worker_targeting",
-                platformOnly: true,
-                label: "Worker targeting (optional)",
-                children: (
-                  <>
-                    <Form.Item name="target_worker_id" label="Target worker ID" extra="Force execution on this worker only">
-                      <Input placeholder="e.g., worker-1" allowClear />
-                    </Form.Item>
-                    <Form.Item name="preferred_worker_ids" label="Preferred worker IDs" extra="Prefer these workers if available">
-                      <Select mode="tags" placeholder="Add worker IDs" tokenSeparators={[","]} allowClear />
-                    </Form.Item>
-                    <Form.Item name="worker_affinity" label="Worker affinity" extra="Affinity key for consistent worker selection">
-                      <Input placeholder="e.g., region-us-east" allowClear />
-                    </Form.Item>
-                    <Form.Item name="avoid_worker_ids" label="Avoid worker IDs" extra="Do not run on these workers">
-                      <Select mode="tags" placeholder="Add worker IDs to avoid" tokenSeparators={[","]} allowClear />
-                    </Form.Item>
-                  </>
-                ),
-              },
-            ], authority)}
+            ]}
           />
 
           <Form.Item style={{ marginTop: 24 }}>

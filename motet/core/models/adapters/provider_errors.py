@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     A model provider's refusal as plain data. Provider SDKs (anthropic,
@@ -90,6 +90,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from ...types import ErrorEvent
+from ..endpoint_addresses import AddressRefused
 
 
 class ProviderErrorCode(str, Enum):
@@ -272,6 +273,16 @@ def _is_sdk_error(exc: BaseException) -> bool:
     return False
 
 
+def _address_refused(exc: Optional[BaseException]) -> bool:
+    for _ in range(8):
+        if exc is None:
+            return False
+        if isinstance(exc, AddressRefused):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _status_of(exc: BaseException) -> Optional[int]:
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
@@ -403,6 +414,9 @@ def provider_error_from(exc: BaseException, provider: str) -> Optional[ProviderE
     if retry_after is None:
         retry_after = _retry_delay(body)
     code = _classify(status, kinds, f"{message} {error_type or ''} {error_code or ''} {_quota_ids(body)}", names)
+    if _address_refused(exc):
+        # The SDK reports only "Connection error."; the address is in the worker's log, not here.
+        message = "The endpoint's address is not one Motet may connect to; the worker's log names it."
     if status is None and code == ProviderErrorCode.TIMEOUT and message == str(exc):
         message = "The request to the provider timed out."
     return ProviderError(

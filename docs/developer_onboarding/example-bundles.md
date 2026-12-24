@@ -200,7 +200,7 @@ class PlanQueriesData(BaseCommandData):
     topic: str = Field(..., description="Research topic to investigate")
     num_queries: int = Field(default=5, ge=2, le=10)
     provider: str = Field(default="openai")
-    model_name: str = Field(default="gpt-4o-mini")
+    model_name: str = Field(default="gpt-6-luna")
 
 @motet.command(
     timeout_seconds=60,

@@ -10,9 +10,7 @@
 
 **Devices:** All work runs on workers in your deployment. Device tools reach a person's own machine through the organization's device broker seat. See [Worker System & Routing — Devices](./worker-system-routing.md#devices) and [Connect your machine as a device](./connect-your-machine-as-a-device.md).
 
-This guide describes how routing follows from commands and bundles. For **scheduled** commands (e.g. `target_worker_id`, `avoid_worker_ids` when creating a schedule), see [Schedules reference: worker targeting](schedules-reference.md#worker-targeting).
-
-**Note:** The execute API (`POST /api/v1/commands/{command_type}/execute`) and `motet command run` do **not** currently accept targeting parameters (e.g. `target_worker_id`) in the request. Where a command runs follows from its component, and a **schedule** can add a worker ID, an avoid list and the like.
+This guide describes how routing follows from commands and bundles. Where a command runs follows from its component. No caller chooses a worker: the execute API (`POST /api/v1/commands/{command_type}/execute`), `motet command run`, a schedule, a workflow step and a bundle's code take no worker option.
 
 ---
 
@@ -109,27 +107,14 @@ The bundle's manifest names the tool in its permissions (`tools: ["core.device_s
 
 ---
 
-## Scheduling and Caller-Controlled Targeting
-
-When a user or system **schedules** a command (rather than running it immediately), they can pass targeting options on the schedule:
-
-- **target_worker_id** – Run on this worker.
-- **preferred_worker_ids** – Prefer these workers, in order.
-- **avoid_worker_ids** – Do not use these workers.
-- **worker_affinity** – Affinity key for stable worker selection.
-
-That flow is documented in [Schedules reference: worker targeting](schedules-reference.md#worker-targeting). The execute API and `motet command run` do **not** currently accept these parameters; they only apply when creating or updating schedules.
-
----
-
 ## Routing Strategies (Internal)
 
-Once the router has a set of workers that serve the command's component (and any schedule-level targeting), it uses one of six **routing strategies** to choose one:
+Once the router has a set of workers that serve the command's component, it uses one of five **routing strategies** to choose one:
 
 - **least_loaded** – Prefer worker with lowest load (default).
-- **specific_worker** – The command names a target worker.
+- **specific_worker** – Motet's own code pinned the command to a worker.
 - **seat_spread** – The command carries a tenant; the least loaded of that tenant's seats, taken in turn when they tie, so several seats share the work.
-- **fastest_response**, **geographic_proximity**, **cost_optimized** – Critical priority, a preferred region, or a cost ceiling on the routing context.
+- **geographic_proximity**, **cost_optimized** – A preferred region, or a cost ceiling on the routing context.
 
 The router picks the strategy from the routing context; the public API does not take a strategy per request. For more detail, see [Worker System & Routing](worker-system-routing.md).
 
@@ -142,13 +127,12 @@ The router picks the strategy from the routing context; the public API does not 
 | **Runtime command authors** | Nothing on the decorator: the command's name places it in a component, and a new core command is `core`. Media, platform and device commands go in the name tables in `motet/core/workers/components.py`. |
 | **Tool developers** | Nothing on registration: `mcp.*` tools are `mcp`, device tools are `core.device`, the rest are `core`. |
 | **Bundle developers** | Use **BundleTargeting** (worker_ids, project_ids, tenant_ids) to control which workers load the bundle and who sees it. Its commands run on its own seat; call core tools (e.g. `core.device_shell`) for work elsewhere. |
-| **Scheduling** | Use **target_worker_id**, **avoid_worker_ids**, etc. when creating schedules – see [Schedules reference: worker targeting](schedules-reference.md#worker-targeting). |
+| **Scheduling** | Nothing: a run goes to a worker that serves the target command's component. |
 
 ---
 
 ## Related Documentation
 
-- [Schedules reference: worker targeting](schedules-reference.md#worker-targeting) – Schedule-level targeting options.
 - [Worker System & Routing](worker-system-routing.md) – Worker architecture and routing overview.
 - [Building Your First Command](building-your-first-command.md) – Command development tutorial.
 - [Your First Bundle](your-first-bundle.md) – Bundle development tutorial.

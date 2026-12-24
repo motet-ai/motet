@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-19
+Last Modified: 2026-12-17
 
 Description:
     Command execution system for the Motet distributed framework.
@@ -394,7 +394,6 @@ class CommandExecutor:
             'metadata': {
                 'tenant_id': getattr(command, 'tenant_id', None),
                 'session_id': getattr(command, 'session_id', None),
-                'priority': getattr(command.distributed_context, 'priority', None),
                 'timestamp': datetime.now().isoformat()
             }
         }
@@ -421,7 +420,6 @@ class CommandExecutor:
             'metadata': {
                 'tenant_id': getattr(command, 'tenant_id', None),
                 'session_id': getattr(command, 'session_id', None),
-                'priority': getattr(command.distributed_context, 'priority', None),
                 'timestamp': datetime.now().isoformat()
             }
         }

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-31
+Last Modified: 2026-12-16
 
 Description:
     Transform command for result transformation.
@@ -59,6 +59,7 @@ import structlog
 from motet import motet
 from motet.core.commands.decorator import MotetContext
 from motet.core.commands.base_command_data import BaseCommandData
+from motet.core.commands.open_to import OpenTo
 from motet.core.tools.result_formatting import extract_text_from_mcp_result
 
 
@@ -159,6 +160,7 @@ class TransformData(BaseCommandData):
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Apply declarative transforms to step or command output data (map fields, reshape payloads) inside workflows.",
     timeout_seconds=5)
 def transform(data: TransformData, motet: MotetContext) -> Dict[str, Any]:

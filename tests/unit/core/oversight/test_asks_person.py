@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-23
 
 Description:
     A tool registered with ``asks_person`` (``core.schedule_command``):
@@ -17,7 +17,9 @@ Description:
     - in a schedule's fire nobody is asked: the call does not wait, and
       ``core.tool_execution`` refuses it, even with an approval;
     - elsewhere ``core.tool_execution`` runs it only with the person's
-      approval of those very arguments in its task;
+      approval of those very arguments in its task, read as the tool's
+      schema reads them, so a call approved as the model wrote it runs
+      when ``core.tool_call`` hands it over validated;
     - the card's notice for it is not a device command's.
 
 Dependencies:
@@ -128,7 +130,7 @@ def test_only_a_rule_naming_the_tool_turns_the_ask_off(redis: MemoryRedis) -> No
 def test_in_a_fire_the_call_does_not_wait(redis: MemoryRedis) -> None:
     assert gate_calls(_calls(), _ctx(person_can_wait=False), approved=lambda *_a: False).ids == []
     agentic_loop = importlib.import_module("motet.core.reasoning.react.agentic_loop")
-    chat = SimpleNamespace(agent_id="core.default", parent_agent_id=None, handback_tools=None, inject_meta_tools=True)
+    chat = SimpleNamespace(agent_id="core.default", parent_agent_id=None, handback_tools=None, inject_meta_tools=True, mentions=None)
     assert agentic_loop._approval_gate(_motet(), chat, _calls()).ids == ["a"]
     assert agentic_loop._approval_gate(_motet(fire=True), chat, _calls()).ids == []
 
@@ -149,6 +151,31 @@ def test_tool_execution_runs_it_only_with_the_persons_approval_and_never_in_a_fi
     _rules(redis, _rule(TOOL, Effect.DENY))
     with pytest.raises(ToolPolicyRefused, match="does not allow"):
         enforce_tool_policy(_motet(), TOOL, PARAMS)
+
+
+def test_a_call_approved_as_written_runs_through_core_tool_call(redis: MemoryRedis) -> None:
+    """``core.tool_call`` hands its target the arguments its schema validated (defaults filled in); the person
+    approved the ones the model wrote. Both are bound to the same hash, so the approved call runs."""
+    import motet.core.tools  # noqa: F401  (registers the built-ins on the shared registry)
+    from motet.core.commands.builtin.tool import ToolPolicyRefused, enforce_tool_policy
+    from motet.core.tools.call_checks import schema_arguments
+    from motet.core.tools.registry import registry
+
+    tool = "core.workflow_builder"
+    written = {"mode": "register", "workflow_id": "bing_search", "yaml": "workflow_id: bing_search\n",
+               "replace": False, "shared": False}
+    validated = schema_arguments(registry, tool, written)
+    assert set(validated) > set(written)  # the schema fills in what the model left out
+    approved, outer = approvals.call_target({"tool_name": "core.tool_call",
+                                             "parameters": {"tool_name": tool, "parameters": written}})
+    assert approved == tool
+    redis.set(approvals.decided_key("acme", "t1"), json.dumps([
+        {"tool_name": tool, "arguments_hash": approvals.approval_arguments_hash(tool, outer), "approval_id": "ap1"}]))
+
+    enforce_tool_policy(_motet(), tool, validated)  # through core.tool_call
+    enforce_tool_policy(_motet(), tool, written)  # called directly
+    with pytest.raises(ToolPolicyRefused, match="asks the person"):
+        enforce_tool_policy(_motet(), tool, {**validated, "workflow_id": "other"})  # other arguments
 
 
 def test_the_card_does_not_call_it_a_command_on_the_device() -> None:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for ``motet.core.bundles.tenant_proxies`` and the command
@@ -64,7 +64,6 @@ def _command(name: str, **extra: Any) -> Dict[str, Any]:
         "description": f"{name} description",
         "schema": {"type": "object", "properties": {"topic": {"type": "string"}}},
         "timeout_seconds": 45,
-        "priority": None,
         **extra,
     }
 

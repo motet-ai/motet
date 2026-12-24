@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-21
 
 Description:
     Comprehensive worker readiness service for the Motet distributed framework.
@@ -108,14 +108,16 @@ import os
 import time
 import json
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 from pydantic import BaseModel, field_validator
 
 import structlog
 
 from ..._version import get_version
 from .redis_manager import get_sync_redis_client
+from .plane_router import TenantNotRead
 from .tenant_keys import seat_key, seat_scope, worker_registration_key, worker_utilization_key
+from .tenant_valkey_reach import TenantValkeyUnreachable
 from ..workers.concurrency_primitives import worker_sleep
 from motet.core.utils.env import parse_flag
 from motet.core.utils.redis_decode import decode_bytes, redis_text
@@ -169,7 +171,6 @@ class WorkerInfo(BaseModel):
     # multi-KB roster per worker. This field stays for API shape; it is empty
     # in stored registrations.
     tools: List[Dict[str, Any]] = []
-    instance_managers: Dict[str, Any] = {}  # Manager telemetry keyed by manager type
     startup_time: float = 0
     warmup_duration_ms: int = 0
     
@@ -183,11 +184,6 @@ class WorkerInfo(BaseModel):
     # (a worker with no assignment refuses to boot).
     assigned_tenant_id: Optional[str] = None
 
-    # The sibling LocalInferenceManager this worker routes to, via
-    # MOTET_LOCAL_INFERENCE_MANAGER_ID. Populated when the worker initializes its
-    # LocalInferenceClient: the manager itself does not know which workers send to
-    # its (anonymous) Redis Streams.
-    local_inference_manager_id: Optional[str] = None
 
     # Motet product version of the process that last registered this worker.
     motet_version: Optional[str] = None
@@ -203,7 +199,6 @@ class WorkerInfo(BaseModel):
     @field_validator(
         "pool_type",
         "assigned_tenant_id",
-        "local_inference_manager_id",
         "motet_version",
         "lifecycle_backend",
         "lifecycle_shelf",
@@ -251,11 +246,6 @@ class WorkerInfo(BaseModel):
                 data['tools'] = json.loads(data['tools'])
             except (json.JSONDecodeError, TypeError):
                 data['tools'] = []
-        if 'instance_managers' in data and isinstance(data['instance_managers'], str):
-            try:
-                data['instance_managers'] = json.loads(data['instance_managers'])
-            except (json.JSONDecodeError, TypeError):
-                data['instance_managers'] = {}
         if "lifecycle_slot" in data:
             data["lifecycle_slot"] = _optional_stamp_slot(data.get("lifecycle_slot"))
         for stamp_key in (
@@ -437,7 +427,7 @@ class WorkerReadinessService:
         """Register a new worker in STARTING state with stale entry cleanup (ADR-0033: added pool_type)
 
         Preserves out-of-band binding fields
-        (``local_inference_manager_id`` and the lifecycle seat stamp) when
+        (the lifecycle seat stamp) when
         an entry already exists, so a later re-registration in the same
         process boot doesn't clobber them. Firecracker guests re-register
         after resume with the same seat stamp.
@@ -473,9 +463,6 @@ class WorkerReadinessService:
 
         scope = seat_scope(assigned_tenant_id)
         existing = self._read_registration(worker_id, scope)
-        preserved_local_inference_manager_id: Optional[str] = None
-        if existing and existing.local_inference_manager_id:
-            preserved_local_inference_manager_id = existing.local_inference_manager_id
         env_stamp = _seat_lifecycle_from_environ()
         stamp_backend = env_stamp["lifecycle_backend"] or _optional_stamp_text(
             getattr(existing, "lifecycle_backend", None) if existing else None
@@ -501,7 +488,6 @@ class WorkerReadinessService:
             pool_type=pool_type,  # ADR-0033: Track worker concurrency model
             startup_time=time.time(),
             assigned_tenant_id=assigned_tenant_id,
-            local_inference_manager_id=preserved_local_inference_manager_id,
             motet_version=get_version(),
             lifecycle_backend=stamp_backend,
             lifecycle_shelf=stamp_shelf,
@@ -815,40 +801,6 @@ class WorkerReadinessService:
         logger.info("worker_moved_to_tenant", worker_id=worker_id, tenant_id=scope, ready=was_ready)
         return True
 
-    def update_worker_local_inference_manager_binding(
-        self,
-        worker_id: str,
-        local_inference_manager_id: Optional[str],
-    ) -> bool:
-        """
-        Record which sibling LocalInferenceManager this worker routes to (ADR-0105).
-
-        Called when the worker initializes its ``LocalInferenceClient`` and has
-        resolved ``MOTET_LOCAL_INFERENCE_MANAGER_ID``. The binding names each
-        local_inference manager's served workers: the sibling manager itself
-        cannot derive this (workers post anonymously to its Redis Streams).
-        """
-        scope, worker_info = self._locate(worker_id)
-        if not worker_info:
-            logger.warning(
-                "worker_local_inference_manager_binding_unknown_worker",
-                worker_id=worker_id,
-                local_inference_manager_id=local_inference_manager_id,
-            )
-            return False
-
-        if worker_info.local_inference_manager_id == local_inference_manager_id:
-            return True  # No-op; avoid spurious Redis writes on every reconnect.
-
-        worker_info.local_inference_manager_id = local_inference_manager_id
-        worker_info.last_heartbeat = time.time()
-        self._store_worker_info(worker_info, scope=scope, fields=("local_inference_manager_id", "last_heartbeat"))
-        logger.info(
-            "worker_local_inference_manager_binding_updated",
-            worker_id=worker_id,
-            local_inference_manager_id=local_inference_manager_id,
-        )
-        return True
 
     def update_worker_capacity(self, 
                                 worker_id: str,
@@ -1058,11 +1010,15 @@ class WorkerReadinessService:
         if published is not None:
             return published[0], True
         cached = _SEAT_STATE["fleet"]
-        if cached is not None and time.monotonic() - cached[0] < _FLEET_COPY_SECONDS:
-            return dict(cached[1]), False
-        workers = self.get_all_workers()
-        _SEAT_STATE["fleet"] = (time.monotonic(), workers)
-        return dict(workers), False
+        if cached is None or time.monotonic() - cached[0] >= _FLEET_COPY_SECONDS:
+            unread: Set[str] = set()
+            cached = (time.monotonic(), self.get_all_workers(unread=unread), unread)
+            _SEAT_STATE["fleet"] = cached
+        scope = seat_scope(tenant_id)
+        if scope and scope in cached[2]:
+            # Its workers were not read, which is not the same as having none.
+            raise TenantValkeyUnreachable(f"tenant {scope!r}'s Valkey does not answer: its workers could not be read")
+        return dict(cached[1]), False
 
     def _with_own_row(self, workers: Dict[str, WorkerInfo], ready: Any) -> tuple:
         """Add this seat's own registration to its roster view.
@@ -1114,19 +1070,19 @@ class WorkerReadinessService:
 
             mark_roster_changed(self.redis_client)
 
-    def get_ready_workers(self) -> List[str]:
-        """The ready workers' ids."""
-        return self._ready_workers_in(None)
+    def get_ready_workers(self, *, unread: Optional[Set[str]] = None) -> List[str]:
+        """The ready workers' ids (``unread``: as for ``get_all_workers``)."""
+        return self._ready_workers_in(None, unread)
 
     def get_tenant_ready_workers(self, tenant_id: Optional[str]) -> List[str]:
         """The ready ids among ``get_tenant_workers(tenant_id)``."""
         return self._ready_workers_in(self.tenant_scopes(tenant_id))
 
-    def _ready_workers_in(self, scopes: Optional[List[str]]) -> List[str]:
+    def _ready_workers_in(self, scopes: Optional[List[str]], unread: Optional[Set[str]] = None) -> List[str]:
         view = self._seat_view()
         if view is not None:
             return sorted(view[1])
-        return [worker_id for _scope, ids in self._fleet_sets(self.ready_set, "ready_listing", scopes)
+        return [worker_id for _scope, ids in self._fleet_sets(self.ready_set, "ready_listing", scopes, unread)
                 for worker_id in ids]
 
     def tenant_scopes(self, tenant_id: Optional[str]) -> List[str]:
@@ -1148,15 +1104,21 @@ class WorkerReadinessService:
             scope = ""
         return fleet_seat_scopes([scope])
 
-    def _fleet_sets(self, set_key: Any, what: str, scopes: Optional[List[str]] = None) -> List[tuple]:
+    def _fleet_sets(self, set_key: Any, what: str, scopes: Optional[List[str]] = None,
+                    unread: Optional[Set[str]] = None) -> List[tuple]:
         """(scope, worker ids) of the set ``set_key(scope)`` names in ``scopes``, every fleet scope when None.
 
         A tenant whose Valkey sleeps runs no worker: the listing is a sweep
         (``sweeping``), whatever work asks for it (a platform command's
         publish lists the fleet), so a sleeping one, in the asleep set or
-        not, answers ``ASLEEP`` and is left out (``skipped_asleep``).
+        not, answers ``ASLEEP`` and is left out (``skipped_tenant``).
+
+        One whose Valkey does not answer is left out of a fleet listing too
+        and added to ``unread``: it may run workers this could not read. A
+        listing of named ``scopes`` raises for it, since its caller asks
+        about that tenant.
         """
-        from motet.core.distributed.tenant_valkey_sleep import skipped_asleep, sweeping
+        from motet.core.distributed.tenant_valkey_sleep import is_asleep_error, skipped_tenant, sweeping
 
         found: List[tuple] = []
         with sweeping():
@@ -1164,7 +1126,9 @@ class WorkerReadinessService:
                 try:
                     listed = self.redis_client.smembers(set_key(scope))
                 except Exception as exc:
-                    if skipped_asleep(exc, what=what, tenant_id=scope):
+                    if (scopes is None or is_asleep_error(exc)) and skipped_tenant(exc, what=what, tenant_id=scope):
+                        if unread is not None and not is_asleep_error(exc):
+                            unread.add(scope)
                         continue
                     logger.error("worker_readiness_scope_unreadable", scope=scope, what=what, error=str(exc))
                     raise
@@ -1289,7 +1253,7 @@ class WorkerReadinessService:
         )
     
     
-    def get_all_workers(self) -> Dict[str, WorkerInfo]:
+    def get_all_workers(self, *, unread: Optional[Set[str]] = None) -> Dict[str, WorkerInfo]:
         """Get information about all registered workers.
 
         Lists each scope's registered set (the unprefixed one, then every
@@ -1297,8 +1261,13 @@ class WorkerReadinessService:
         hashes are skipped and dropped from their membership set. Does not
         scan the keyspace. A seat gets its tenant's and the platform's
         workers from the published rosters instead.
+
+        A tenant whose Valkey does not answer is left out, so one failed
+        host does not stop the listing for the rest. Its workers may still
+        run: pass a set as ``unread`` to be told which tenants those are
+        before acting on what is missing here.
         """
-        return self._workers_in(None)
+        return self._workers_in(None, unread)
 
     def get_tenant_workers(self, tenant_id: Optional[str]) -> Dict[str, WorkerInfo]:
         """The registered workers routing may use for ``tenant_id``: its own and the platform's (``tenant_scopes``).
@@ -1310,31 +1279,45 @@ class WorkerReadinessService:
         """
         return self._workers_in(self.tenant_scopes(tenant_id))
 
-    def _workers_in(self, scopes: Optional[List[str]]) -> Dict[str, WorkerInfo]:
+    def _workers_in(self, scopes: Optional[List[str]], unread: Optional[Set[str]] = None) -> Dict[str, WorkerInfo]:
         view = self._seat_view()
         if view is not None:
             return dict(view[0])
-        return {worker_id: info for rows in self._all_workers_by_scope(scopes).values()
+        return {worker_id: info for rows in self._all_workers_by_scope(scopes, unread).values()
                 for worker_id, info in rows.items()}
 
-    def _all_workers_by_scope(self, scopes: Optional[List[str]] = None) -> Dict[str, Dict[str, WorkerInfo]]:
+    def _all_workers_by_scope(self, scopes: Optional[List[str]] = None,
+                              unread: Optional[Set[str]] = None) -> Dict[str, Dict[str, WorkerInfo]]:
         """Every registered worker in ``scopes`` (every fleet scope when None), by the scope its row was listed from
-        (fleet maintenance acts in that scope)."""
-        members = [(scope, worker_id)
-                   for scope, ids in self._fleet_sets(self.registered_set, "worker_listing", scopes)
-                   for worker_id in ids]
+        (fleet maintenance acts in that scope).
+
+        Every scope that was read is there, one with no worker as an empty
+        dict; one that was not read (its Valkey sleeps or does not answer)
+        is not, so maintenance that acts on what is missing takes its
+        scopes from here.
+        """
+        sets = self._fleet_sets(self.registered_set, "worker_listing", scopes, unread)
+        members = [(scope, worker_id) for scope, ids in sets for worker_id in ids]
         logger.debug(
             "worker_readiness_get_all_workers_members",
             members_count=len(members),
             members_preview=[worker_id for _scope, worker_id in members[:50]],
         )
 
-        keys = [self.registration_key(worker_id, scope) for scope, worker_id in members]
-        hashes = self._hgetall_many(keys)
+        from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
 
-        by_scope: Dict[str, Dict[str, WorkerInfo]] = {}
+        keys = [self.registration_key(worker_id, scope) for scope, worker_id in members]
+        hashes = self._hgetall_many(keys, what="worker_listing" if scopes is None else "")
+
+        by_scope: Dict[str, Dict[str, WorkerInfo]] = {scope: {} for scope, _ids in sets}
         stale: Dict[str, List[str]] = {}
         for (scope, worker_id), key, data in zip(members, keys, hashes):
+            if isinstance(data, TenantNotRead):
+                # Its Valkey went between the two reads: nothing is known of this scope.
+                by_scope.pop(scope, None)
+                if unread is not None and not is_asleep_error(data):
+                    unread.add(scope)
+                continue
             try:
                 if not data:
                     stale.setdefault(scope, []).append(worker_id)
@@ -1566,11 +1549,14 @@ class WorkerReadinessService:
         self.redis_client.delete(self.registration_key(worker_id, scope), self.tools_key(worker_id, scope))
         self._forget_worker_membership(scope, worker_id)
 
-    def _hgetall_many(self, keys: List[str]) -> List[Any]:
-        """Fetch many hashes, one non-transactional pipeline per Valkey (seat scopes span planes)."""
+    def _hgetall_many(self, keys: List[str], *, what: str = "") -> List[Any]:
+        """Fetch many hashes, one non-transactional pipeline per Valkey (seat scopes span planes; ``what`` names a
+        listing of every tenant, which goes on without one whose Valkey does not answer)."""
         from motet.core.distributed.plane_router import pipelined_by_valkey
 
-        return pipelined_by_valkey(self.redis_client, keys, lambda pipe, key: pipe.hgetall(key)) if keys else []
+        if not keys:
+            return []
+        return pipelined_by_valkey(self.redis_client, keys, lambda pipe, key: pipe.hgetall(key), what=what)
 
     def _forget_worker_membership(self, scope: str, *worker_ids: str) -> None:
         """Drop worker ids from their scope's ready and registered sets."""
@@ -1616,10 +1602,16 @@ class WorkerReadinessService:
         Remove worker IDs from ready and registered sets that have no
         corresponding registration hash.
         """
+        from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
+
         try:
             for scope in self.fleet_scopes():
-                self._prune_set_missing_hashes(self.ready_set(scope), scope)
-                self._prune_set_missing_hashes(self.registered_set(scope), scope)
+                try:
+                    self._prune_set_missing_hashes(self.ready_set(scope), scope)
+                    self._prune_set_missing_hashes(self.registered_set(scope), scope)
+                except Exception as exc:
+                    if not skipped_tenant(exc, what="stale_worker_cleanup", tenant_id=scope):
+                        raise
         except Exception as e:
             logger.warning("worker_readiness_stale_worker_cleanup_failed", error=str(e), exc_info=True)
     
@@ -1633,13 +1625,14 @@ class WorkerReadinessService:
             by_scope = self._all_workers_by_scope()
             totals = {"ready_set_size": 0, "should_be_ready": 0, "missing_from_set": 0, "stale_in_set": 0}
             skipped = False
-            for scope in self.fleet_scopes():
+            # The scopes the listing read, never one it could not: that one's ready workers would all look stale.
+            for scope in by_scope:
                 # Read operations - no lock needed (Redis operations are atomic)
                 ready_set_workers = set(
                     self._decode_worker_ids(self.redis_client.smembers(self.ready_set(scope)))
                 )
                 should_be_ready = {
-                    worker_id for worker_id, worker_info in by_scope.get(scope, {}).items()
+                    worker_id for worker_id, worker_info in by_scope[scope].items()
                     if worker_info.state in [WorkerState.READY, WorkerState.ACCEPTING]
                 }
                 missing_from_set = should_be_ready - ready_set_workers

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-16
 
 Description:
     CLI commands for listing available AI models and their capabilities.
@@ -87,7 +87,7 @@ def profile_get(name: str, api_url: str) -> None:
 @json_flag()
 @api_url_option()
 def profile_set(name: str, document: str, api_url: str) -> None:
-    """Create or replace a model profile (PUT /api/v1/models/profiles/{name})."""
+    """Create or replace a model profile, as the organization's admin (PUT /api/v1/models/profiles/{name})."""
     text = document.strip()
     if text == "-":
         text = sys.stdin.read()

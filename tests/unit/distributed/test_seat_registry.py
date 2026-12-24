@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-19
+Last Modified: 2026-12-21
 
 Description:
     One record per seat whatever its role; a lease only where the role has
@@ -366,8 +366,8 @@ def test_host_observation_is_cached_and_read_back_with_a_freshness_rule() -> Non
     registry.record_start("core_w2", role="worker", tenant_id="acme", host_id="h1")
     record = registry.get("core_w1")
     assert registry.observed_state(record) == "unknown"  # nothing cached yet
-    stored = registry.record_observation("h1", {"running_seat_ids": ["core_w1"], "vault_mode": "lease", "observed_at": 1000.0})
-    assert stored["host_id"] == "h1" and registry.host_observation("h1")["vault_mode"] == "lease"
+    stored = registry.record_observation("h1", {"running_seat_ids": ["core_w1"], "observed_at": 1000.0})
+    assert stored["host_id"] == "h1" and registry.host_observation("h1")["running_seat_ids"] == ["core_w1"]
     assert registry.observed_state(record, now=1030.0) == "running"
     assert registry.observed_state(registry.get("core_w2"), now=1030.0) == "missing"
     assert registry.observed_state(record, now=1000.0 + registry.OBSERVATION_FRESH_SECONDS + 1) == "unknown"
@@ -791,3 +791,17 @@ def test_the_lease_script_on_valkey_moves_only_the_records_own_expiry() -> None:
         assert not store.extend_lease(key, "ab12", 1600.0, 9999.0)
     finally:
         client.delete(key)
+
+
+def test_a_seat_that_ends_without_a_release_keeps_its_record_when_its_state_is_a_volume(registry: SeatRegistry) -> None:
+    from motet.core.distributed.seats.registry import SeatHost
+
+    registry.upsert_host(SeatHost(host_id="h1", agent_url="http://a:9400"))
+    registry.record_start("workspace_1", role="workspace", tenant_id="acme", host_id="h1", fields={"volume_id": "ws-1"})
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="h1", fields={"volume_id": "valkey_acme"})
+    registry.record_start("core_w", role="worker", tenant_id="acme", host_id="h1")
+    assert registry.lose_host("h1")["retired"] == ["core_w", "valkey_acme", "workspace_1"]
+    for seat_id in ("workspace_1", "valkey_acme"):
+        record = registry.get(seat_id)
+        assert (record.state, record.host_id, record.lease_hash) == ("stopped", "h1", "")
+    assert registry.get("core_w") is None

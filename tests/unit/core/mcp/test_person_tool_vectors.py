@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     A person's own MCP server can list a tool its service's stored list
@@ -128,6 +128,15 @@ def test_a_text_is_embedded_once_for_a_project_in_requests_of_at_most_eight(redi
     assert set(redis.hkeys("acme:mcp:tool_vectors:sales")) == set(more)
 
 
+def test_float32_values_reads_what_float32_bytes_wrote_and_refuses_a_cut_value() -> None:
+    from motet.core.distributed.valkey_search import float32_bytes, float32_values
+
+    assert float32_values(float32_bytes([0.5, -2.0, 0.0])) == [0.5, -2.0, 0.0]
+    assert float32_values(b"") == []
+    with pytest.raises(ValueError):
+        float32_values(float32_bytes([0.5]) + b"\x00")
+
+
 def test_a_stored_vector_is_the_keyed_transform_of_the_models(redis: MemoryRedis) -> None:
     digest = person_tool_vectors.content_hash("list my repositories", model=MODEL, dim=DIM)
     person_tool_vectors.ensure_vectors("acme", "sales", {digest: "list my repositories"}, embed_batch=Embedder(),
@@ -153,13 +162,29 @@ def test_a_value_under_another_transform_version_is_a_miss_and_is_written_again(
     person_tool_vectors.ensure_vectors("acme", "sales", {digest: "a tool"}, embed_batch=embed, dim=DIM)
     key = person_tool_vectors.tool_vectors_key("acme", "sales")
     current = redis.hget(key, digest)
-    version, _, packed = current.partition(":")
-    redis.hset(key, digest, f"{int(version) + 1}:{packed}")
+    version, derivation, packed = current.split(":", 2)
+    assert derivation == "1"
+    redis.hset(key, digest, f"{int(version) + 1}:{derivation}:{packed}")
 
     assert person_tool_vectors.load_vectors("acme", "sales", [digest], dim=DIM) == {}
     assert person_tool_vectors.load_vectors("acme", "sales", [digest], dim=DIM * 2) == {}
     assert person_tool_vectors.ensure_vectors("acme", "sales", {digest: "a tool"}, embed_batch=embed, dim=DIM) == 1
     assert redis.hget(key, digest) == current
+
+
+def test_a_value_under_another_derivation_version_is_a_miss_and_the_rekey_codec_reads_it(redis: MemoryRedis) -> None:
+    digest = person_tool_vectors.content_hash("a tool", model=MODEL, dim=DIM)
+    embed = Embedder()
+    person_tool_vectors.ensure_vectors("acme", "sales", {digest: "a tool"}, embed_batch=embed, dim=DIM)
+    key = person_tool_vectors.tool_vectors_key("acme", "sales")
+    version, vector = person_tool_vectors.decode_value(redis.hget(key, digest))
+    assert version == 1 and len(vector) == DIM
+    redis.hset(key, digest, person_tool_vectors.encode_value(vector, 2))
+
+    assert person_tool_vectors.load_vectors("acme", "sales", [digest], dim=DIM) == {}
+    assert person_tool_vectors.decode_value(redis.hget(key, digest))[0] == 2
+    assert person_tool_vectors.decode_value("1:not-a-number:abcd") is None
+    assert person_tool_vectors.decode_value(None) is None
 
 
 def test_a_failed_embedding_stores_nothing(redis: MemoryRedis) -> None:

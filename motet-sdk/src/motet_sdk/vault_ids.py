@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-18
 
 Description:
     The vault ids no command or bundle code reads or changes through
@@ -16,8 +16,8 @@ Description:
       ``openai_api_key``);
     - platform-private credentials (``platform:…``, such as the user grant
       signing key);
-    - tenant key-encryption keys (``encryption:tenant:{tid}`` and its
-      ``:previous``);
+    - tenant key-encryption keys (``encryption:tenant:{tid}`` and its kept
+      versions ``:v{n}``);
     - a tenant's own provider keys (``provider:{provider}``, such as
       ``provider:openai``): only runtime model inference reads them, so no
       bundle, the tenant's own included, receives one;
@@ -106,7 +106,7 @@ PLATFORM_VAULT_CREDENTIAL_IDS: frozenset[str] = frozenset(
 # worker read in-process, such as the user grant signing key.
 PLATFORM_PRIVATE_CREDENTIAL_PREFIX = "platform:"
 
-# Tenant key-encryption keys: ``encryption:tenant:{tid}`` and ``…:previous``.
+# Tenant key-encryption keys: ``encryption:tenant:{tid}`` and its kept versions ``…:v{n}``.
 TENANT_KEK_CREDENTIAL_PREFIX = "encryption:tenant:"
 
 # A tenant's own provider keys: ``provider:{provider}`` in the tenant's home.
@@ -159,7 +159,7 @@ def is_platform_only_credential(credential_id: str) -> bool:
 
 
 def is_tenant_kek_credential(credential_id: str) -> bool:
-    """True for a tenant key-encryption key (``encryption:tenant:{tid}`` and its ``:previous``)."""
+    """True for a tenant key-encryption key (``encryption:tenant:{tid}`` and its kept versions ``:v{n}``)."""
     return (credential_id or "").strip().startswith(TENANT_KEK_CREDENTIAL_PREFIX)
 
 

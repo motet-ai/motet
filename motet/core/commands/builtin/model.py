@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-23
 
 Description:
     Distributed model inference command system for the Motet distributed framework.
@@ -62,7 +62,7 @@ Usage:
         model_inference,
         data=ModelInferenceData(
             messages=[Message(role="user", content="Hello")],
-            model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.7},
+            model_settings={"provider": "openai", "model_name": "gpt-6-luna", "temperature": 0.7},
             request_context=RequestContext(tenant_id="acme", principal_id="user-123"),
         ),
     )
@@ -84,7 +84,7 @@ Usage:
         data=ModelStreamData(
             messages=[Message(role="user", content="Hello")],
             stream_key="task:task-123:response",
-            model_settings={"provider": "openai", "model_name": "gpt-4o-mini", "temperature": 0.2},
+            model_settings={"provider": "openai", "model_name": "gpt-6-luna", "temperature": 0.2},
             request_context=RequestContext(tenant_id="acme", principal_id="user-123"),
         ),
     )
@@ -160,6 +160,7 @@ from motet.core.commands.command_data_classes import (
     ModelStreamData,
     ProviderKeyCheckData,
 )
+from motet.core.commands.open_to import OpenTo
 from motet.core.types import Message, RequestContext, tool_schema_name
 from motet.core.models.adapters.provider_builtin_tools import (
     tool_canonical_to_wire,
@@ -178,6 +179,8 @@ class StreamEventResult:
     should_break: bool = False
     tokens_streamed: int = 0
     final_content: str = ""
+    # The reply already shows text: a blank line goes out before this call's first visible text.
+    new_paragraph: bool = False
     tool_calls_canonical: Optional[List[Dict[str, Any]]] = None
     citations: Optional[List[Dict[str, Any]]] = None
     finish_reason: str = "stop"
@@ -610,8 +613,10 @@ def _resolve_provider_key(*, motet: Any, provider: Optional[str]) -> Optional["R
     if key.key_source.value != "platform":
         # Its SDK clients go when the tenant's key row changes.
         from motet.core.models.adapters.async_sdk import note_key_owner
+        from motet.core.models.provider_keys import KNOWN_PROVIDERS
 
-        note_key_owner(key.api_key, f"{getattr(motet, 'tenant_id', '')}:{provider}")
+        row = provider if provider in KNOWN_PROVIDERS else "_endpoints"
+        note_key_owner(key.api_key, f"{getattr(motet, 'tenant_id', '')}:{row}")
     return key
 
 
@@ -675,6 +680,22 @@ def _load_route_override_if_enabled(
     return resolve_route_override(profile, provider=provider, model_name=model_name)
 
 
+def _require_endpoint_model(provider: str, model_name: str, spec: Any, selection: Any) -> None:
+    """A model endpoint serves only the models it declares, over its own protocol; say why otherwise."""
+    from motet.core.models.adapters import adapter_registry
+
+    if not provider or not adapter_registry.is_endpoint(provider):
+        return
+    if spec is None:
+        from motet.core.models.endpoint_store import resolve_endpoint_call
+        from motet.core.models.registry import command_tenant
+
+        resolve_endpoint_call(provider, command_tenant())  # raises when there is no such endpoint to use
+        raise ValueError(f"The model endpoint {provider!r} has no model {model_name!r}.")
+    if selection.adapter_name not in spec.supported_adapters:
+        raise ValueError(f"The model endpoint {provider!r} is called over {spec.default_adapter} only.")
+
+
 def _select_adapter_and_effective_model_settings(
     *,
     provider: str,
@@ -707,8 +728,8 @@ def _select_adapter_and_effective_model_settings(
         effective_model_settings.update(getattr(route_override, "model_settings", None) or {})
     effective_model_settings.update(model_settings or {})
 
-    # Resolve model_name from ModelSpec so alias registry keys (e.g. "claude-sonnet-4.5")
-    # are mapped to the real API model name (e.g. "claude-sonnet-4-5-20250929").
+    # Resolve model_name from ModelSpec so alias registry keys (e.g. "claude-opus-4.8")
+    # are mapped to the real API model name (e.g. "claude-opus-4-8").
     if spec and spec.name:
         effective_model_settings["model_name"] = spec.name
 
@@ -757,6 +778,7 @@ def _select_adapter_and_effective_model_settings(
         model_settings=effective_model_settings,
         profile_override=profile_override_obj,
     )
+    _require_endpoint_model(provider, model_name, spec, selection)
     return selection, effective_model_settings, route_override, spec
 
 
@@ -912,12 +934,12 @@ def _resolve_builtin_tools_policy(
 
 def _oversight_scope(motet: Any, request_context: Any) -> Dict[str, Optional[str]]:
     """The tenant, project and agent the organization's provider-tool setting is read for."""
-    from motet.core.oversight.tool_policy import policy_agent_id
+    from motet.core.oversight.oversight_agent import oversight_agent_id
 
     return {
         "tenant_id": getattr(request_context, "tenant_id", None) or getattr(motet, "tenant_id", None),
         "project_id": getattr(request_context, "project_id", None) or getattr(motet, "project_id", None),
-        "agent_id": policy_agent_id(motet) if motet is not None else None,
+        "agent_id": oversight_agent_id(motet) if motet is not None else None,
     }
 
 
@@ -1197,9 +1219,14 @@ def _handle_stream_event(
 
     if isinstance(ev, TextDeltaEvent):
         token = ev.text
-        motet.stream_token(token, stream_key=stream_key)
         state.tokens_streamed += 1
         state.final_content += token
+        if state.new_paragraph:
+            if not token.strip():
+                return state
+            token = "\n\n" + token.lstrip("\n")
+            state.new_paragraph = False
+        motet.stream_token(token, stream_key=stream_key)
         return state
     
     if allow_citations and isinstance(ev, CitationsEvent):
@@ -1426,6 +1453,7 @@ def _check_budget_before_inference(motet, provider: str, model_name: str) -> Non
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Generate text embeddings for one or more strings via the distributed embedding service.",
     timeout_seconds=30,
 )
@@ -1464,6 +1492,7 @@ def embedding_generation(data: EmbeddingData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="List the configured models as descriptors (provider, name, capabilities, limits).",
     timeout_seconds=30,
 )
@@ -1481,6 +1510,7 @@ def model_list(data: ModelListData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Run non-streaming LLM inference via the model registry (chat completion, structured output, embeddings-adjacent text generation).",
     timeout_seconds=300,
     activity=MODEL_CALL_ACTIVITY,
@@ -1493,7 +1523,6 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
     
     Supports:
     - API-based inference (OpenAI, Anthropic, etc.) via model registry
-    - Local inference (ADR-0042) with GPU support
     - Native function calling (ADR-0045) via tools parameter
     - Automatic credential management via vault
     
@@ -1520,7 +1549,6 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
     motet = get_motet_context()
     time.time()
     
-    # Check if local inference is requested via provider="local" in model_settings (ADR-0042)
     model_settings = data.model_settings or {}
     request_context = data.request_context
     provider = model_settings.get("provider")
@@ -1606,7 +1634,7 @@ def model_inference(data: ModelInferenceData) -> Dict[str, Any]:
         canonical_tools, wire_messages = _apply_wire_names_to_request(
             canonical_tools, data.messages
         )
-        # Use spec.name as provider model ID so alias registry keys (e.g. claude-sonnet-4.5)
+        # Use spec.name as provider model ID so alias registry keys (e.g. claude-opus-4.8)
         # still send the correct model ID to the API.
         provider_model_id = spec.name if spec else model_name
         llm_req = LLMRequest(
@@ -1709,6 +1737,7 @@ def _fetch_image_bytes(image: Any) -> tuple[bytes, str]:
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=(
         "Generate image(s) from a text prompt, or redraw source images following the prompt, and store "
         "them as artifacts for later use in the conversation."
@@ -1987,6 +2016,7 @@ def _stream_cancel_probe(motet: Any, interval: float = _STREAM_CANCEL_PROBE_SECO
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Run streaming LLM inference with real-time token events on the task stream for interactive replies.",
     timeout_seconds=300,
     activity=MODEL_CALL_ACTIVITY,
@@ -2055,7 +2085,7 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
     response_stream_key = (_requested_stream_key and str(_requested_stream_key).strip()) or stream_key
 
     # Stream state (uses dataclass for cleaner event handling)
-    stream_state = StreamEventResult()
+    stream_state = StreamEventResult(new_paragraph=bool(getattr(data, "new_paragraph", False)))
     inference_backend = "model_registry"
     adapter_used: Optional[str] = None
     adapter_selection_source: Optional[str] = None
@@ -2159,7 +2189,7 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
                 canonical_tools, wire_messages = _apply_wire_names_to_request(
                     canonical_tools, data.messages
                 )
-                # Use spec.name as provider model ID so alias registry keys (e.g. claude-sonnet-4.5)
+                # Use spec.name as provider model ID so alias registry keys (e.g. claude-opus-4.8)
                 # still send the correct model ID to the API.
                 provider_model_id = spec.name if spec else model_name
                 llm_req = LLMRequest(
@@ -2306,6 +2336,7 @@ def model_stream(data: ModelStreamData) -> Dict[str, Any]:
 
 
 @motet.command(
+    open_to=OpenTo.INTERNAL,
     description=(
         "Check the organization's staged provider key (one with its own endpoint) with one call to its endpoint, "
         "from the organization's own seat. Returns ok and a message; never the key."

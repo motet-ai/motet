@@ -17,7 +17,7 @@ Use the Compose files at the repository root (`docker-compose*.yml`) as the cano
 
 ## Python base images
 
-Every image that runs Motet's own Python builds `FROM ${PYTHON_IMAGE}`, declared before the first `FROM` with the default `python:3.14-slim`: the worker chain (`images/worker`), `api`, `scheduler`, `seat-runtime`, `embedding-server`, `migrator`, `vault-init`, `test-runner`, `local-inference`, `openapi-adapter-mcp` and `keycloak/bootstrap.Dockerfile`. `--build-arg PYTHON_IMAGE=...` builds one on another base. The `code` and `python-office` stacks default to `python:3.14-slim-bookworm`. `google-workspace-mcp` defaults to `python:3.11-slim`: it installs the workspace-mcp fork's own lockfile, whose pins have no CPython 3.14 wheels.
+Every image that runs Motet's own Python builds `FROM ${PYTHON_IMAGE}`, declared before the first `FROM` with the default `python:3.14-slim`: the worker chain (`images/worker`), `api`, `scheduler`, `seat-runtime`, `embedding-server`, `migrator`, `vault-init`, `test-runner`, `openapi-adapter-mcp` and `keycloak/bootstrap.Dockerfile`. `--build-arg PYTHON_IMAGE=...` builds one on another base. The `code` and `python-office` stacks default to `python:3.14-slim-bookworm`. `google-workspace-mcp` defaults to `python:3.11-slim`: it installs the workspace-mcp fork's own lockfile, whose pins have no CPython 3.14 wheels.
 
 The `media` target of `images/worker/Dockerfile` ends its build with `python -m motet.core.media.smoke`: a generated video goes through the media commands' ffmpeg functions (probe, poster, keyframes, audio), offline. In a built image, `python -m motet.core.media.smoke --transcribe` also runs the Whisper CLI (an image built with `INSTALL_WHISPER=1`; the first run downloads the model).
 

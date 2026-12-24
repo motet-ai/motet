@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     A vault read that cannot reach its store raises ``VaultUnavailable``;
@@ -42,7 +42,7 @@ import pytest
 from motet.core.commands.base import CommandContext
 from motet.core.security.record_errors import RecordUnreadable, VaultUnavailable
 from motet.core.security.vault_client import VaultClient, VaultClientConfig
-from motet.core.security.vault_service import CredentialAccessResponse, DistributedVaultService
+from motet.core.security.vault_service import CredentialAccessResponse, DistributedVaultService, StoredRow
 from motet.core.security.lockbox_templates import TemplateSignIn
 
 TOKEN_KEY = "oauth:tokens:google_workspace:acme:default:u1"
@@ -139,7 +139,7 @@ def _listing_service(rows: Dict[str, Dict[str, Any]], *, down: bool = False) -> 
         return [("acme", cid) for cid in rows]
 
     service._record = SimpleNamespace(list_ids=_list_ids)  # type: ignore[assignment]
-    service._read_row = lambda home, cid, stats=None: (rows[cid], "cipher")  # type: ignore[method-assign]
+    service._read_row = lambda home, cid, stats=None: StoredRow(rows[cid], "cipher", "binding")  # type: ignore[method-assign]
     service._access_fields = lambda home, cid: {}  # type: ignore[method-assign]
     return service
 
@@ -343,20 +343,27 @@ def test_the_mcp_environment_raises_instead_of_answering_empty() -> None:
         integration.get_mcp_environment_variables("github", _context())
 
 
-def test_a_previous_kek_that_cannot_be_fetched_raises_and_is_not_cached() -> None:
-    from motet.core.security.encryption_service import EncryptionService
+def test_a_kept_key_version_that_cannot_be_fetched_raises_and_is_not_cached() -> None:
+    import time
+
+    from motet.core.security.encryption_service import EncryptionError, EncryptionService
+    from motet.core.security.tenant_key_versions import KeyRow
 
     service = EncryptionService.__new__(EncryptionService)
-    service._previous_key_cache = {}
+    service._key_cache = {"acme": (KeyRow(key=b"\x02" * 32, version=2), time.monotonic())}
+    service._version_cache = {}
+    service._cache_seconds = 3600
     service._lease_mode = False
     service._system_principal_id = "system"
-    service.vault = _Service(error=VaultUnavailable("encryption:tenant:acme:previous", "acme", "down"))
+    service.vault = _Service(error=VaultUnavailable("encryption:tenant:acme:v1", "acme", "down"))
     with pytest.raises(VaultUnavailable):
-        service._previous_tenant_keys("acme")
-    assert "acme" not in service._previous_key_cache
+        service.version_key("acme", 1)
+    assert ("acme", 1) not in service._version_cache
 
     service.vault = _Service(response=CredentialAccessResponse(success=False, error_message="Credential not found"))
-    assert service._previous_tenant_keys("acme") == [] and service._previous_key_cache["acme"] is None
+    with pytest.raises(EncryptionError, match="no row keeps it"):
+        service.version_key("acme", 1)
+    assert ("acme", 1) not in service._version_cache
 
 
 def test_the_grant_signing_key_is_never_minted_over_an_outage() -> None:

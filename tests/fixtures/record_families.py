@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-18
 
 Description:
     One table of the platform's record families: the module whose
@@ -62,6 +62,8 @@ RECORD_FAMILIES: Dict[str, Tuple[str, str]] = {
                                "tests.fixtures.memory_catalog:MemoryProviderToolSettingRecord"),
     "identity_providers": ("motet.core.security.identity_providers",
                            "tests.fixtures.identity_providers:MemoryProviderRecord"),
+    "principal_cutoffs": ("motet.core.security.principal_cutoffs",
+                          "tests.fixtures.identity_providers:MemoryCutoffRecord"),
 }
 
 

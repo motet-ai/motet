@@ -25,6 +25,7 @@ from motet.core.commands.builtin.schedule import ScheduleCommand, ScheduleData
 from motet.core.orchestration.scheduling import (
     ScheduledCommandManager, ScheduleMetadata, ScheduleStatus, ScheduleFilter
 )
+from motet.core.orchestration.scheduling.storage import RunRecorded
 
 
 class _ScheduleTestCommand(DistributedCommand):
@@ -257,41 +258,6 @@ class TestScheduledCommandManager:
         assert call_args.schedule_type == ScheduleType.DELAYED
         assert call_args.scheduled_at == scheduled_time
 
-    def test_schedule_command_with_worker_targeting(self, mock_storage):
-        """Test scheduling a command with worker targeting"""
-        manager = ScheduledCommandManager()
-        
-        scheduled_time = datetime.utcnow() + timedelta(hours=1)
-        command = _ScheduleTestCommand(
-            task_id="test",
-            data={"test": "data"}
-        )
-        
-        # Set schedule type and worker targeting on the context
-        command.distributed_context.schedule_type = ScheduleType.DELAYED
-        command.distributed_context.scheduled_at = scheduled_time
-        command.distributed_context.target_worker_id = "worker-123"
-        command.distributed_context.preferred_worker_ids = ["worker-456", "worker-789"]
-        command.distributed_context.worker_affinity = "user-session-abc"
-        command.distributed_context.avoid_worker_ids = ["worker-999"]
-        
-        # Mock storage methods
-        mock_storage._store_mock.return_value = True
-        
-        schedule_id = manager.schedule_command(command, made_by="test-user")
-        
-        assert schedule_id is not None
-        assert command.distributed_context.schedule_id == schedule_id
-        
-        # Verify schedule metadata was created correctly with worker targeting
-        call_args = mock_storage._store_mock.call_args[0][0]
-        assert call_args.schedule_type == ScheduleType.DELAYED
-        assert call_args.scheduled_at == scheduled_time
-        assert call_args.target_worker_id == "worker-123"
-        assert call_args.preferred_worker_ids == ["worker-456", "worker-789"]
-        assert call_args.worker_affinity == "user-session-abc"
-        assert call_args.avoid_worker_ids == ["worker-999"]
-    
     def test_cancel_schedule(self, mock_storage):
         """Test cancelling a schedule"""
         manager = ScheduledCommandManager()
@@ -391,7 +357,6 @@ class TestScheduleCommandContextPropagation:
             schedule_type="recurring",
             interval_seconds=30,
             timeout_seconds=300,
-            priority=5,
             max_retries=3,
             schedule_context={
                 "agent_id": "core.default",
@@ -480,7 +445,6 @@ class TestImmediateScheduleFireAndForget:
             },
             schedule_type="immediate",
             timeout_seconds=900,
-            target_worker_id="core_builder_smoke",
         )
         data_kwargs.update(data_overrides)
         return ScheduleCommand(
@@ -536,14 +500,11 @@ class TestImmediateScheduleFireAndForget:
         assert execution["time_limit"] == 900
 
         mock_enqueue.assert_called_once()
-        # The pinned seat serves the schedule's tenant: its stream is under that tenant.
+        # The seat serves the schedule's tenant: its stream is under that tenant.
         assert mock_enqueue.call_args.kwargs["queue_name"] == "tenant-1:worker.core_builder_smoke"
 
-        # Router honored the schedule's target_worker_id pin.
-        assert (
-            mock_router.route_command.call_args.kwargs["target_worker_id"]
-            == "core_builder_smoke"
-        )
+        # A schedule never pins its target: the router picks the worker.
+        assert mock_router.route_command.call_args.kwargs.get("target_worker_id") is None
 
         # One-shot bookkeeping ran and the per-schedule lock was released.
         mock_mark.assert_called_once_with("sched-imm-1")
@@ -598,7 +559,6 @@ class TestImmediateScheduleFireAndForget:
         result = self._make_schedule_command(
             schedule_type="recurring",
             interval_seconds=3600,
-            target_worker_id=None,
         )._do_execute({})
 
         assert result["status"] == "success"
@@ -969,7 +929,7 @@ class TestCronRecurringScheduling:
         
         # Mock storage operations
         mock_storage.retrieve_schedule.return_value = schedule
-        mock_storage.record_run.return_value = True
+        mock_storage.record_run.return_value = RunRecorded(written=True)
         
         # Record a successful execution
         execution_result = ScheduleExecutionResult(
@@ -1080,7 +1040,7 @@ class TestScheduleExecutionIntegration:
         
         # Mock storage operations
         mock_storage.retrieve_schedule.return_value = schedule
-        mock_storage.record_run.return_value = True
+        mock_storage.record_run.return_value = RunRecorded(written=True)
         
         # Record a failed execution
         execution_result = ScheduleExecutionResult(
@@ -1107,13 +1067,17 @@ class TestScheduleExecutionIntegration:
         # Test multiple failures leading to schedule being marked as FAILED
         schedule.consecutive_failures = 2  # Already had 2 failures
         execution_result.execution_id = "exec-fail-3"
-        
-        manager.record_execution_result("retry-123", execution_result)
-        
+        mock_storage.record_run.return_value = RunRecorded(written=True, ended=True)
+
+        with patch("motet.core.orchestration.scheduling.stop_notices.announce_stop") as announce_stop:
+            manager.record_execution_result("retry-123", execution_result)
+
         # After 3rd consecutive failure, schedule should be marked as FAILED
         updated_schedule = mock_storage.record_run.call_args[0][0]
         assert updated_schedule.consecutive_failures == 3
         assert mock_storage.record_run.call_args.kwargs["status"] == ScheduleStatus.FAILED
+        # The run that ends the schedule tells people, once
+        announce_stop.assert_called_once_with(schedule)
 
 
 if __name__ == "__main__":

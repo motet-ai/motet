@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-10
+Last Modified: 2026-12-18
 
 Description:
     Integration tests covering identity plumbing from FastAPI down into the
@@ -23,6 +23,8 @@ Usage:
 Notes:
     - The autouse fixture replaces the lifespan's event observer start and
       stop with no-ops so the app starts without the bus.
+    - The stand-in command is open to members, as core.tool_list is, so the
+      route's who-can-use check lets the member principal through.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from motet.interfaces.api.shared.auth import get_current_principal
 from motet.core.commands.command_type_registry import (
     command_type_registry,
 )
+from motet.core.commands.open_to import OpenTo
 import motet.core.workers as workers_module
 import motet.core.workers.event_observer_manager as observer_manager
 @pytest.fixture(autouse=True)
@@ -85,6 +88,7 @@ def test_run_command_uses_verified_principal_identity(monkeypatch: pytest.Monkey
             implementation=capturing_impl,
             data_class=None,
             metadata=None,
+            open_to=OpenTo.MEMBERS,
         )
 
     class DummyInvoker:
@@ -134,6 +138,7 @@ def test_run_command_honors_service_account_principal(monkeypatch: pytest.Monkey
             implementation=capturing_impl,
             data_class=None,
             metadata=None,
+            open_to=OpenTo.MEMBERS,
         )
 
     class DummyInvoker:

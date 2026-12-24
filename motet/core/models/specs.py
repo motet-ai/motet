@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-24
 
 Description:
     Model specifications, capability definitions, and model registry.
@@ -68,11 +68,10 @@ CAP_REASONING = "reasoning"
 # ADR-0113: model can generate/return images (image output), not just accept them as input
 CAP_IMAGE_GENERATION = "image_generation"
 # ADR-0114: model supports grammar/schema-constrained (guaranteed-parseable) structured
-# output. On the local path this is GBNF-constrained decoding (compiled from JSON Schema);
-# cloud analogs are response_format: json_schema / strict tools / responseSchema.
+# output: response_format json_schema, strict tools or responseSchema.
 CAP_STRUCTURED_OUTPUT = "structured_output"
 # ADR-0124: model participates in provider-side prompt caching (explicit breakpoints
-# and/or automatic cache + optional prompt_cache_key affinity). Local / image-only
+# and/or automatic cache + optional prompt_cache_key affinity). Image-only
 # models omit this; absence means caching policy is a no-op.
 CAP_PROMPT_CACHING = "prompt_caching"
 
@@ -336,7 +335,116 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 cache_read_discount_pct=Decimal("50.0"),
             ),
         ),
-        # GPT-6 Astra — current OpenAI flagship (GA September 3, 2026).
+        # Current OpenAI models: 1.05M context, 128k max output, text+image in / text out.
+        # Tool calling is Responses-only on 6.3 Astra and 6.2 Sol. reasoning.effort is
+        # low..max; 6.1 Terra also takes none. Pricing per 1M (input / cached / output):
+        # 6.3 Astra $8 / $0.40 / $40, 6.2 Sol $2 / $0.10 / $10, 6.1 Terra $1 / $0.05 / $5.
+        "gpt-6.3-astra": ModelSpec(
+            provider="openai",
+            name="gpt-6.3-astra",
+            display_name="GPT-6.3 Astra",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_050_000,
+            released_at=date(2026, 12, 11),
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            supported_builtin_tools=["openai.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.008"),
+                output_per_1k=Decimal("0.04"),
+                cache_read_discount_pct=Decimal("95.0"),
+                cache_write_per_1k=Decimal("0.01"),
+                reasoning_per_1k=Decimal("0.04"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.016"),
+                        output_per_1k=Decimal("0.06"),
+                        cache_write_per_1k=Decimal("0.02"),
+                    ),
+                ),
+            ),
+        ),
+        "gpt-6.2-sol": ModelSpec(
+            provider="openai",
+            name="gpt-6.2-sol",
+            display_name="GPT-6.2 Sol",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_050_000,
+            released_at=date(2026, 11, 17),
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            supported_builtin_tools=["openai.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.002"),
+                output_per_1k=Decimal("0.01"),
+                cache_read_discount_pct=Decimal("95.0"),
+                cache_write_per_1k=Decimal("0.0025"),
+                reasoning_per_1k=Decimal("0.01"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.004"),
+                        output_per_1k=Decimal("0.015"),
+                        cache_write_per_1k=Decimal("0.005"),
+                    ),
+                ),
+            ),
+        ),
+        "gpt-6.1-terra": ModelSpec(
+            provider="openai",
+            name="gpt-6.1-terra",
+            display_name="GPT-6.1 Terra",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_050_000,
+            released_at=date(2026, 10, 26),
+            supported_adapters=["responses", "chat_completions"],
+            default_adapter="responses",
+            supported_builtin_tools=["openai.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.001"),
+                output_per_1k=Decimal("0.005"),
+                cache_read_discount_pct=Decimal("95.0"),
+                cache_write_per_1k=Decimal("0.00125"),
+                reasoning_per_1k=Decimal("0.005"),
+                # Above 272K prompt tokens OpenAI prices the whole request at 2x input and 1.5x output.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=272_000,
+                        input_per_1k=Decimal("0.002"),
+                        output_per_1k=Decimal("0.0075"),
+                        cache_write_per_1k=Decimal("0.0025"),
+                    ),
+                ),
+            ),
+        ),
+        # GPT-6 Astra — earlier flagship (GA September 3, 2026).
         # 1.05M context, 128k max output, text+image in / text out.
         # Responses default (tool calling is Responses-only); Chat Completions fallback
         # for non-tool calls. reasoning.effort: low|medium|high|xhigh|max (Responses).
@@ -927,6 +1035,94 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             ),
         ),
 
+        # ── 5.6 / 5.2 generation ──────────────────────────────────────────────────
+        # All three: 1M context, 128k output, thinking always on (disabled,
+        # between_tools and budget_tokens → 400), forced tool_choice any/tool → 400,
+        # and a failed thinking prefix check is a 400 unless the request says otherwise.
+        # Effort default: high on Fable 5.2, medium on Opus 5.6 and Sonnet 5.6.
+        # Pricing per 1M: Fable $8/$40 (cache reads $0.20), Opus $4/$20 ($0.20),
+        # Sonnet $2/$10 ($0.10).
+        "claude-fable-5-2": ModelSpec(
+            provider="anthropic",
+            name="claude-fable-5-2",
+            display_name="Claude Fable 5.2",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 11, 9),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.008"),
+                output_per_1k=Decimal("0.04"),
+                cache_read_discount_pct=Decimal("97.5"),
+                cache_write_per_1k=Decimal("0.01"),
+                cache_write_1h_per_1k=Decimal("0.016"),
+                reasoning_per_1k=Decimal("0.04"),
+            ),
+        ),
+        "claude-opus-5-6": ModelSpec(
+            provider="anthropic",
+            name="claude-opus-5-6",
+            display_name="Claude Opus 5.6",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 12, 21),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.004"),
+                output_per_1k=Decimal("0.02"),
+                cache_read_discount_pct=Decimal("95.0"),
+                cache_write_per_1k=Decimal("0.005"),
+                cache_write_1h_per_1k=Decimal("0.008"),
+                reasoning_per_1k=Decimal("0.02"),
+            ),
+        ),
+        "claude-sonnet-5-6": ModelSpec(
+            provider="anthropic",
+            name="claude-sonnet-5-6",
+            display_name="Claude Sonnet 5.6",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_REASONING,
+                CAP_VISION,
+            },
+            max_output_tokens=128000,
+            context_window_tokens=1_000_000,
+            released_at=date(2026, 12, 21),
+            supported_adapters=["messages"],
+            default_adapter="messages",
+            supported_builtin_tools=["anthropic.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.002"),
+                output_per_1k=Decimal("0.01"),
+                cache_read_discount_pct=Decimal("95.0"),
+                cache_write_per_1k=Decimal("0.0025"),
+                cache_write_1h_per_1k=Decimal("0.004"),
+                reasoning_per_1k=Decimal("0.01"),
+            ),
+        ),
         # ── 5.5 / 5.1 generation ──────────────────────────────────────────────────
         # All four: 1M context, 128k output, adaptive thinking on by default, no
         # temperature/top_p/top_k, no assistant prefill, `refusal` stop reason.
@@ -1211,32 +1407,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             ),
         ),
 
-        "claude-sonnet-4-5-20250929": ModelSpec(
-            provider="anthropic",
-            name="claude-sonnet-4-5-20250929",
-            display_name="Claude Sonnet 4.5",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_REASONING,
-                CAP_VISION,
-            },
-            max_output_tokens=8192,
-            context_window_tokens=200_000,
-            supported_adapters=["messages"],
-            default_adapter="messages",
-            supported_builtin_tools=["anthropic.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.003"),
-                output_per_1k=Decimal("0.015"),
-                cache_read_discount_pct=Decimal("90.0"),
-                cache_write_per_1k=Decimal("0.00375"),
-                cache_write_1h_per_1k=Decimal("0.006"),
-                reasoning_per_1k=Decimal("0.015"),
-            ),
-        ),
         "claude-haiku-4-5-20251001": ModelSpec(
             provider="anthropic",
             name="claude-haiku-4-5-20251001",
@@ -1285,33 +1455,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 cache_write_per_1k=Decimal("0.01875"),
                 cache_write_1h_per_1k=Decimal("0.03"),
                 reasoning_per_1k=Decimal("0.075"),
-            ),
-        ),
-        # Convenience alias: "claude-sonnet-4.5" → resolves to versioned API model name
-        "claude-sonnet-4.5": ModelSpec(
-            provider="anthropic", 
-            name="claude-sonnet-4-5-20250929",
-            display_name="Claude Sonnet 4.5",
-            capabilities={
-                CAP_STREAM, 
-                CAP_SYSTEM_PROMPT, 
-                CAP_TOOL_USE, 
-                CAP_JSON_MODE, 
-                CAP_REASONING,
-                CAP_VISION,
-            }, 
-            max_output_tokens=8192,
-            context_window_tokens=200_000,
-            supported_adapters=["messages"],
-            default_adapter="messages",
-            supported_builtin_tools=["anthropic.web_search"],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.003"),
-                output_per_1k=Decimal("0.015"),
-                cache_read_discount_pct=Decimal("90.0"),
-                cache_write_per_1k=Decimal("0.00375"),
-                cache_write_1h_per_1k=Decimal("0.006"),
-                reasoning_per_1k=Decimal("0.015"),
             ),
         ),
     },
@@ -1423,6 +1566,56 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             ),
             base_url="https://api.moonshot.ai/v1",
         ),
+        # Kimi K3.1 Pro: the K3 request shape. $2 / $0.20 cached / $10 per 1M;
+        # Highspeed is $4 / $0.20 cached / $20.
+        "kimi-k3.1-pro": ModelSpec(
+            provider="moonshot",
+            name="kimi-k3.1-pro",
+            display_name="Kimi K3.1 Pro",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=131072,
+            context_window_tokens=1_000_000,
+            supported_adapters=["chat_completions"],
+            default_adapter="chat_completions",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.002"),
+                output_per_1k=Decimal("0.01"),
+                cache_read_discount_pct=Decimal("90.0"),
+            ),
+            base_url="https://api.moonshot.ai/v1",
+        ),
+        "kimi-k3.1-pro-highspeed": ModelSpec(
+            provider="moonshot",
+            name="kimi-k3.1-pro-highspeed",
+            display_name="Kimi K3.1 Pro Highspeed",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=131072,
+            context_window_tokens=1_000_000,
+            supported_adapters=["chat_completions"],
+            default_adapter="chat_completions",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.004"),
+                output_per_1k=Decimal("0.02"),
+                cache_read_discount_pct=Decimal("95.0"),
+            ),
+            base_url="https://api.moonshot.ai/v1",
+        ),
     },
     "xai": {
         # SpaceXAI / xAI Grok via OpenAI-compatible Responses API (ADR-0122).
@@ -1440,14 +1633,14 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 CAP_REASONING,
             },
             max_output_tokens=131072,
-            context_window_tokens=1_000_000,
+            context_window_tokens=500_000,
             supported_adapters=["responses"],
             default_adapter="responses",
             supported_builtin_tools=["xai.web_search"],
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.002"),
                 output_per_1k=Decimal("0.006"),
-                cache_read_discount_pct=Decimal("75.0"),
+                cache_read_discount_pct=Decimal("85.0"),
                 # From 200K prompt tokens xAI bills every token of the request at the higher rate.
                 prompt_tiers=(
                     PricingTier(
@@ -1495,6 +1688,40 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             ),
             base_url="https://api.x.ai/v1",
             released_at=date(2026, 8, 12),
+        ),
+        # Grok 4.7: same context, prices and reasoning rungs as 4.6, on the same path.
+        "grok-4.7": ModelSpec(
+            provider="xai",
+            name="grok-4.7",
+            display_name="Grok 4.7",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=131072,
+            context_window_tokens=500_000,
+            supported_adapters=["responses"],
+            default_adapter="responses",
+            supported_builtin_tools=["xai.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.002"),
+                output_per_1k=Decimal("0.006"),
+                cache_read_discount_pct=Decimal("75.0"),
+                # From 200K prompt tokens xAI bills every token of the request at the higher rate.
+                prompt_tiers=(
+                    PricingTier(
+                        above_prompt_tokens=199_999,
+                        input_per_1k=Decimal("0.004"),
+                        output_per_1k=Decimal("0.012"),
+                    ),
+                ),
+            ),
+            base_url="https://api.x.ai/v1",
+            released_at=date(2026, 9, 1),
         ),
     },
     "meta": {
@@ -1552,6 +1779,31 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             ),
             base_url="https://api.meta.ai/v1",
             released_at=date(2026, 8, 5),
+        ),
+        "muse-spark-1.3": ModelSpec(
+            provider="meta",
+            name="muse-spark-1.3",
+            display_name="Muse Spark 1.3",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=131072,
+            context_window_tokens=1_048_576,
+            supported_adapters=["responses"],
+            default_adapter="responses",
+            supported_builtin_tools=["meta.web_search"],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.00125"),
+                output_per_1k=Decimal("0.00425"),
+                cache_read_discount_pct=Decimal("88.0"),
+            ),
+            base_url="https://api.meta.ai/v1",
+            released_at=date(2026, 9, 2),
         ),
     },
     "deepseek": {
@@ -1677,8 +1929,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 notes="Compatibility id; wire name deepseek-flash (V4.1-Flash).",
             ),
         ),
-        # V4 Pro id — DeepSeek routes to V4.1-Flash at Flash rates from 2026-09-14.
-        # Keep wire name until that cutover; estimate spend at Flash off-peak rates.
+        # V4 Pro. Off-peak per 1M: $0.66 / $0.022 cached / $1.98 (peak is 2×).
         "deepseek-v4-pro": ModelSpec(
             provider="deepseek",
             name="deepseek-v4-pro",
@@ -1697,9 +1948,9 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             default_adapter="responses",
             supported_builtin_tools=["deepseek.web_search"],
             pricing=ModelPricing(
-                input_per_1k=Decimal("0.00015"),
-                output_per_1k=Decimal("0.0006"),
-                cache_read_discount_pct=Decimal("98.0"),
+                input_per_1k=Decimal("0.00066"),
+                output_per_1k=Decimal("0.00198"),
+                cache_read_discount_pct=Decimal("96.67"),
             ),
             base_url="https://api.deepseek.com",
             provenance=ModelProvenance(
@@ -1713,7 +1964,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                     RestrictionTag.NON_US_ORIGIN,
                     RestrictionTag.DATA_EGRESS,
                 }),
-                notes="Compatibility id; billed as V4.1-Flash after 2026-09-14.",
+                notes="DeepSeek-V4-Pro; MIT open weights.",
             ),
         ),
     },
@@ -1721,16 +1972,156 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
         # Native generateContent API via GeminiGenerateContentAdapter (google-genai).
         # Model IDs match Google AI Studio / Gemini API (see https://ai.google.dev/gemini-api/docs/models).
         # Preview IDs change over time; update `name` when Google renames or promotes models.
-        "gemini-2.5-flash": ModelSpec(
+        "gemini-4-carbon": ModelSpec(
             provider="gemini",
-            name="gemini-2.5-flash",
-            display_name="Gemini 2.5 Flash",
+            name="gemini-4-carbon",
+            display_name="Gemini 4 Carbon",
             capabilities={
                 CAP_STREAM,
                 CAP_SYSTEM_PROMPT,
                 CAP_TOOL_USE,
                 CAP_JSON_MODE,
                 CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.004"),
+                output_per_1k=Decimal("0.02"),
+                cache_read_discount_pct=Decimal("95.0"),
+            ),
+        ),
+        "gemini-4-neon": ModelSpec(
+            provider="gemini",
+            name="gemini-4-neon",
+            display_name="Gemini 4 Neon",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.003"),
+                output_per_1k=Decimal("0.015"),
+                cache_read_discount_pct=Decimal("95.0"),
+            ),
+        ),
+        "gemini-4-hydrogen": ModelSpec(
+            provider="gemini",
+            name="gemini-4-hydrogen",
+            display_name="Gemini 4 Hydrogen",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0015"),
+                output_per_1k=Decimal("0.0075"),
+                cache_read_discount_pct=Decimal("95.0"),
+            ),
+        ),
+        "gemini-helium": ModelSpec(
+            provider="gemini",
+            name="gemini-helium",
+            display_name="Gemini Helium",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0015"),
+                output_per_1k=Decimal("0.0075"),
+                cache_read_discount_pct=Decimal("95.0"),
+            ),
+        ),
+        # Flash list price from 2027-01-01.
+        "gemini-3.8-flash": ModelSpec(
+            provider="gemini",
+            name="gemini-3.8-flash",
+            display_name="Gemini 3.8 Flash",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0015"),
+                output_per_1k=Decimal("0.0075"),
+                cache_read_discount_pct=Decimal("90.0"),
+            ),
+        ),
+        "gemini-3.6-flash": ModelSpec(
+            provider="gemini",
+            name="gemini-3.6-flash",
+            display_name="Gemini 3.6 Flash",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.0015"),
+                output_per_1k=Decimal("0.0075"),
+                cache_read_discount_pct=Decimal("90.0"),
+            ),
+        ),
+        "gemini-3.5-flash-lite": ModelSpec(
+            provider="gemini",
+            name="gemini-3.5-flash-lite",
+            display_name="Gemini 3.5 Flash-Lite",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
             },
             max_output_tokens=65536,
             context_window_tokens=1_048_576,
@@ -1740,6 +2131,30 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0003"),
                 output_per_1k=Decimal("0.0025"),
+                cache_read_discount_pct=Decimal("90.0"),
+            ),
+        ),
+        "gemini-3.1-flash-lite": ModelSpec(
+            provider="gemini",
+            name="gemini-3.1-flash-lite",
+            display_name="Gemini 3.1 Flash-Lite",
+            capabilities={
+                CAP_STREAM,
+                CAP_SYSTEM_PROMPT,
+                CAP_TOOL_USE,
+                CAP_JSON_MODE,
+                CAP_VISION,
+                CAP_REASONING,
+            },
+            max_output_tokens=65536,
+            context_window_tokens=1_048_576,
+            supported_adapters=["generate_content"],
+            default_adapter="generate_content",
+            supported_builtin_tools=[],
+            pricing=ModelPricing(
+                input_per_1k=Decimal("0.00025"),
+                output_per_1k=Decimal("0.0015"),
+                cache_read_discount_pct=Decimal("90.0"),
             ),
         ),
         "gemini-2.5-flash-lite": ModelSpec(
@@ -1761,28 +2176,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
             pricing=ModelPricing(
                 input_per_1k=Decimal("0.0001"),
                 output_per_1k=Decimal("0.0004"),
-            ),
-        ),
-        "gemini-2.5-pro": ModelSpec(
-            provider="gemini",
-            name="gemini-2.5-pro",
-            display_name="Gemini 2.5 Pro",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_VISION,
-                CAP_REASONING,
-            },
-            max_output_tokens=65536,
-            context_window_tokens=1_048_576,
-            supported_adapters=["generate_content"],
-            default_adapter="generate_content",
-            supported_builtin_tools=[],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.00125"),
-                output_per_1k=Decimal("0.01"),
             ),
         ),
         "gemini-3-flash-preview": ModelSpec(
@@ -1837,226 +2230,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
                 ),
             ),
         ),
-        "gemini-3.1-flash-lite-preview": ModelSpec(
-            provider="gemini",
-            name="gemini-3.1-flash-lite-preview",
-            display_name="Gemini 3.1 Flash-Lite (Preview)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_TOOL_USE,
-                CAP_JSON_MODE,
-                CAP_VISION,
-            },
-            max_output_tokens=65536,
-            context_window_tokens=1_048_576,
-            supported_adapters=["generate_content"],
-            default_adapter="generate_content",
-            supported_builtin_tools=[],
-            pricing=ModelPricing(
-                input_per_1k=Decimal("0.0001"),
-                output_per_1k=Decimal("0.0005"),
-            ),
-        ),
-    },
-    "local": {
-        # Newer local models (GGUF/HuggingFace format). Paths resolved via inference_manager DEFAULT_MODEL_PATHS
-        # or MOTET_LOCAL_MODEL_PATHS env. Streaming via Redis Streams.
-        # Local models have pricing=None (free - run on local hardware).
-        # Refreshed local tier (ADR-0117): current open-weight generations. Small
-        # dense models for the day-to-day generative-UI tier plus one mid-size MoE
-        # ("large" option) that stays interactive on 64GB Apple Silicon. GGUFs carry
-        # embedded Jinja chat templates, used as the primary formatting path
-        # (ADR-0117); the per-family pinned handler + stop tokens remain as a
-        # fallback/safety net (ADR-0114).
-        "gemma-4-e4b": ModelSpec(
-            provider="local",
-            name="gemma-4-e4b",
-            display_name="Gemma 4 E4B Instruct",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_STRUCTURED_OUTPUT,
-                CAP_TOOL_USE,
-                CAP_REASONING,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="us",
-                vendor="Google",
-                open_weights=True,
-                license="Apache-2.0",
-                hosting=ModelHosting.LOCAL,
-            ),
-        ),
-        "gemma-4-26b-a4b": ModelSpec(
-            provider="local",
-            name="gemma-4-26b-a4b",
-            display_name="Gemma 4 26B-A4B (MoE)",
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_STRUCTURED_OUTPUT,
-                CAP_TOOL_USE,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="us",
-                vendor="Google",
-                open_weights=True,
-                license="Apache-2.0",
-                hosting=ModelHosting.LOCAL,
-                notes="Mixture-of-experts (~26B total, ~3.8B active): big-model "
-                "quality at small-model speed; the 'large' local option.",
-            ),
-        ),
-        "hermes-4-14b": ModelSpec(
-            provider="local",
-            name="hermes-4-14b",
-            display_name="Hermes 4 14B",
-            # Hermes 4 has hybrid reasoning with <think> blocks and Hermes-style
-            # <tool_call> markup, both handled by the local profile/parser.
-            capabilities={
-                CAP_STREAM,
-                CAP_SYSTEM_PROMPT,
-                CAP_STRUCTURED_OUTPUT,
-                CAP_TOOL_USE,
-                CAP_REASONING,
-            },
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="us",
-                vendor="Nous Research",
-                open_weights=True,
-                license="Apache-2.0",
-                hosting=ModelHosting.LOCAL,
-                notes="Hybrid reasoning and tool-focused finetune based on Qwen 3 14B.",
-            ),
-        ),
-        "llama-3.1-8b-instruct": ModelSpec(
-            provider="local",
-            name="llama-3.1-8b-instruct",
-            display_name="Llama 3.1 8B Instruct",
-            # CAP_TOOL_USE: Llama 3.1 has native function calling (ADR-0115 Path B).
-            capabilities={CAP_STREAM, CAP_SYSTEM_PROMPT, CAP_STRUCTURED_OUTPUT, CAP_TOOL_USE},
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="us",
-                vendor="Meta",
-                open_weights=True,
-                license="Llama 3.1 Community",
-                hosting=ModelHosting.LOCAL,
-            ),
-        ),
-        "ministral-3-8b-instruct": ModelSpec(
-            provider="local",
-            name="ministral-3-8b-instruct",
-            display_name="Ministral 3 8B Instruct",
-            # CAP_TOOL_USE: Ministral 3 has native function calling (ADR-0115 Path B).
-            capabilities={CAP_STREAM, CAP_SYSTEM_PROMPT, CAP_STRUCTURED_OUTPUT, CAP_TOOL_USE},
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="eu",
-                vendor="Mistral AI",
-                open_weights=True,
-                license="Apache-2.0",
-                hosting=ModelHosting.LOCAL,
-                restrictions=frozenset({RestrictionTag.NON_US_ORIGIN}),
-                notes="EU-origin (France). Native function calling / JSON output.",
-            ),
-        ),
-        # US-origin generative-UI tier (ADR-0114): small, fast, provenance-clean
-        # models that emit a compact DSL via grammar-constrained decoding. GGUFs
-        # carry chat-template metadata, so create_chat_completion applies the
-        # correct per-model format on the local path.
-        "phi-4-mini": ModelSpec(
-            provider="local",
-            name="phi-4-mini",
-            display_name="Phi-4 Mini Instruct",
-            # Tool use via ADR-0115 (system-message injection): phi-4's template
-            # reads tools from the system message, not the native tools= channel.
-            capabilities={CAP_STREAM, CAP_SYSTEM_PROMPT, CAP_STRUCTURED_OUTPUT, CAP_TOOL_USE},
-            max_output_tokens=4096,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="us",
-                vendor="Microsoft",
-                open_weights=True,
-                license="MIT",
-                hosting=ModelHosting.LOCAL,
-            ),
-        ),
-        "gemma-3-4b": ModelSpec(
-            provider="local",
-            name="gemma-3-4b",
-            display_name="Gemma 3 4B Instruct",
-            capabilities={CAP_STREAM, CAP_SYSTEM_PROMPT, CAP_STRUCTURED_OUTPUT},
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="us",
-                vendor="Google",
-                open_weights=True,
-                license="Gemma",
-                hosting=ModelHosting.LOCAL,
-            ),
-        ),
-        # CN-origin (Alibaba), open-weight. Strong instruction-following and
-        # structured output; runs locally (no egress). Provenance-gated for
-        # restricted deployments via its restriction tags (ADR-0115/0116).
-        "qwen3-8b-instruct": ModelSpec(
-            provider="local",
-            name="qwen3-8b-instruct",
-            display_name="Qwen3 8B Instruct",
-            # CAP_REASONING: Qwen3 emits <think> chain-of-thought (separated by the
-            # local adapter). CAP_TOOL_USE: Qwen3 has native function calling
-            # (ADR-0115 Path B). Both are capability-gated with graceful degradation.
-            capabilities={CAP_STREAM, CAP_SYSTEM_PROMPT, CAP_STRUCTURED_OUTPUT, CAP_TOOL_USE, CAP_REASONING},
-            max_output_tokens=8192,
-            supported_adapters=["local"],
-            default_adapter="local",
-            supported_builtin_tools=[],
-            pricing=None,
-            provenance=ModelProvenance(
-                origin="cn",
-                vendor="Alibaba",
-                open_weights=True,
-                license="Apache-2.0",
-                hosting=ModelHosting.LOCAL,
-                restrictions=frozenset({
-                    RestrictionTag.FOREIGN_ADVERSARY_ORIGIN,
-                    RestrictionTag.NON_US_ORIGIN,
-                }),
-                notes="Chinese-origin (Alibaba). Runs locally so no data egress; "
-                "gated from provenance-restricted deployments by origin.",
-            ),
-        ),
     },
 }
 
@@ -2064,15 +2237,14 @@ MODEL_REGISTRY: Dict[str, Dict[str, ModelSpec]] = {
 # ADR-0116: Provider-default provenance for hosted/cloud models.
 #
 # Cloud provenance is uniform per provider (every OpenAI model is US/OpenAI, etc.),
-# unlike the heterogeneous local tier (Meta/Microsoft/Google/Mistral), which is
-# annotated explicitly per model above. We therefore record cloud provenance once
+# so we record cloud provenance once
 # per provider and apply it to any spec that does not already declare its own,
 # which also auto-covers future cloud models.
 #
 # Important: for hosted APIs, acceptability in a provenance-restricted deployment
 # is dominated by *data egress* (your data leaves the trust boundary to a third
 # party), not just model origin. So US-origin cloud models are NOT marked
-# restricted_ok=True the way US-origin *local* models are; they are left undecided
+# restricted_ok=True; they are left undecided
 # (None) for a future deployment policy/operator to resolve. The actual gate is a
 # follow-on (ADR-0116); this is storage only.
 _PROVIDER_DEFAULT_PROVENANCE: Dict[str, ModelProvenance] = {
@@ -2155,7 +2327,7 @@ _PROVIDER_DEFAULT_PROVENANCE: Dict[str, ModelProvenance] = {
 def _apply_default_provenance(registry: Dict[str, Dict[str, "ModelSpec"]]) -> None:
     """Fill provider-default provenance for any spec that lacks its own (ADR-0116).
 
-    Explicit per-model provenance (e.g. the local tier) is preserved; only specs
+    Explicit per-model provenance is preserved; only specs
     with ``provenance is None`` whose provider has a default are updated. Specs are
     frozen, so we rebuild them via ``model_copy``.
     """
@@ -2191,8 +2363,6 @@ _MODEL_RELEASED_AT: Dict[Tuple[str, str], date] = {
     # openai — image
     ("openai", "gpt-image-2"): date(2026, 4, 21),
     # anthropic — dates from GET /v1/models `released_at` (2026-07-23)
-    ("anthropic", "claude-sonnet-4-5-20250929"): date(2025, 9, 29),
-    ("anthropic", "claude-sonnet-4.5"): date(2025, 9, 29),
     ("anthropic", "claude-haiku-4-5-20251001"): date(2025, 10, 15),
     ("anthropic", "claude-opus-4-5-20251101"): date(2025, 11, 24),
     ("anthropic", "claude-sonnet-4-6"): date(2026, 2, 17),
@@ -2205,33 +2375,33 @@ _MODEL_RELEASED_AT: Dict[Tuple[str, str], date] = {
     ("moonshot", "kimi-k2.7-code"): date(2026, 6, 1),
     ("moonshot", "kimi-k2.7-code-highspeed"): date(2026, 6, 1),
     ("moonshot", "kimi-k3"): date(2026, 7, 1),
+    ("moonshot", "kimi-k3.1-pro"): date(2026, 10, 23),
+    ("moonshot", "kimi-k3.1-pro-highspeed"): date(2026, 10, 23),
     # xai
     ("xai", "grok-4.5"): date(2026, 6, 1),
     ("xai", "grok-4.6"): date(2026, 8, 12),
+    ("xai", "grok-4.7"): date(2026, 9, 1),
     # meta — Muse Spark 1.2 announced 2026-08-05; 1.1 is the earlier checkpoint
     ("meta", "muse-spark-1.1"): date(2026, 7, 1),
     ("meta", "muse-spark-1.2"): date(2026, 8, 5),
+    ("meta", "muse-spark-1.3"): date(2026, 9, 2),
     # deepseek — V4.1-Flash shipped 2026-09-10; floating deepseek-flash tracks current
     ("deepseek", "deepseek-v4.1-flash"): date(2026, 9, 10),
     ("deepseek", "deepseek-flash"): date(2026, 9, 10),
     ("deepseek", "deepseek-v4-flash"): date(2026, 9, 10),
     ("deepseek", "deepseek-v4-pro"): date(2026, 7, 1),
     # gemini
-    ("gemini", "gemini-2.5-flash"): date(2025, 5, 20),
-    ("gemini", "gemini-2.5-pro"): date(2025, 5, 20),
     ("gemini", "gemini-2.5-flash-lite"): date(2025, 7, 22),
     ("gemini", "gemini-3-flash-preview"): date(2025, 12, 1),
     ("gemini", "gemini-3.1-pro-preview"): date(2026, 2, 1),
-    ("gemini", "gemini-3.1-flash-lite-preview"): date(2026, 3, 1),
-    # local (open-weight publish / Motet registry add — approximate)
-    ("local", "llama-3.1-8b-instruct"): date(2024, 7, 23),
-    ("local", "phi-4-mini"): date(2025, 2, 26),
-    ("local", "gemma-3-4b"): date(2025, 3, 12),
-    ("local", "qwen3-8b-instruct"): date(2025, 4, 29),
-    ("local", "ministral-3-8b-instruct"): date(2025, 12, 2),
-    ("local", "hermes-4-14b"): date(2025, 8, 25),
-    ("local", "gemma-4-e4b"): date(2026, 4, 1),
-    ("local", "gemma-4-26b-a4b"): date(2026, 4, 1),
+    ("gemini", "gemini-3.1-flash-lite"): date(2026, 5, 7),
+    ("gemini", "gemini-3.5-flash-lite"): date(2026, 7, 21),
+    ("gemini", "gemini-3.6-flash"): date(2026, 7, 21),
+    ("gemini", "gemini-3.8-flash"): date(2026, 9, 2),
+    ("gemini", "gemini-4-carbon"): date(2026, 11, 10),
+    ("gemini", "gemini-4-hydrogen"): date(2026, 11, 12),
+    ("gemini", "gemini-4-neon"): date(2026, 11, 18),
+    ("gemini", "gemini-helium"): date(2026, 12, 18),
 }
 
 

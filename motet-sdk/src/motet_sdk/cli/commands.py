@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-17
 
 Description:
     CLI for the commands API (/api/v1/commands): list, info, run. One-to-one
@@ -41,6 +41,13 @@ from ._auth import get_api_headers
 from ._output import CliError, emit_json, json_option
 
 _LIST_DESCRIPTION_MAX = 120
+
+# What each ``open_to`` level of a command row means, for ``command info``.
+_OPEN_TO_MEANS = {
+    "members": "anywhere: the API, a schedule, a workflow step, a turn hook, bundle code",
+    "authors": "a workflow step, a turn hook or bundle code",
+    "internal": "only Motet itself sends it",
+}
 
 
 def _format_description(description: Any, *, max_len: Optional[int] = None) -> str:
@@ -111,6 +118,7 @@ def list_commands(
         click.echo(f"  • {cmd_type}")
         if description:
             click.echo(f"    Description: {description}")
+        click.echo(f"    Open to: {cmd.get('open_to', 'N/A')}")
         click.echo(f"    Schema: {'yes' if has_schema else 'no'}")
         click.echo(f"    Version: {version}")
         click.echo(f"    Bundle: {bundle}")
@@ -140,6 +148,9 @@ def info_command(command_name: str, as_json: bool, api_url: str) -> None:
         click.echo(f"  Description: {description}")
     else:
         click.echo("  Description: —")
+    open_to = str(result.get("open_to", "N/A"))
+    meaning = _OPEN_TO_MEANS.get(open_to)
+    click.echo(f"  Open to: {open_to} ({meaning})" if meaning else f"  Open to: {open_to}")
     click.echo(f"  Version: {result.get('version', 'N/A')}")
     click.echo(f"  Bundle: {result.get('bundle_id', 'N/A')}")
     targeted_projects = _targeted_projects(result)
@@ -155,9 +166,6 @@ def info_command(command_name: str, as_json: bool, api_url: str) -> None:
         timeout = cmd_metadata.get('timeout')
         if timeout:
             click.echo(f"  Timeout: {timeout}s")
-        priority = cmd_metadata.get('priority')
-        if priority:
-            click.echo(f"  Priority: {priority}")
     created_at = result.get('created_at')
     if created_at:
         click.echo(f"  Created: {created_at}")

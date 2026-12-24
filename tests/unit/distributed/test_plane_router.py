@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-21
 
 Description:
     Two in-memory Valkeys, the platform's and a tenant Valkey, behind one
@@ -235,9 +235,9 @@ def test_a_roster_publish_puts_each_tenants_roster_and_platform_copy_in_its_valk
         return WorkerInfo(worker_id=worker_id, state=WorkerState.READY, serves=["core"], implements=["core"],
                           assigned_tenant_id=assigned, last_heartbeat=0.0, warmup_completed=True, tools=[])
 
-    fleet = SimpleNamespace(get_all_workers=lambda: {"core_acme_1": _info("core_acme_1", "acme"),
-                                                     "platform_a": _info("platform_a", "platform")},
-                            get_ready_workers=lambda: ["core_acme_1", "platform_a"])
+    fleet = SimpleNamespace(get_all_workers=lambda unread: {"core_acme_1": _info("core_acme_1", "acme"),
+                                                            "platform_a": _info("platform_a", "platform")},
+                            get_ready_workers=lambda unread: ["core_acme_1", "platform_a"])
     tenant_roster.publish_rosters(routed, fleet)
     assert tenant.exists("acme:roster") and tenant.exists("acme:roster:platform")
     assert platform.exists("motet:roster:_platform")
@@ -277,8 +277,9 @@ def test_a_scan_across_tenants_reads_each_tenant_in_its_valkey(planes) -> None:
 def test_script_load_reaches_every_instance(planes) -> None:
     _platform, _tenant, routed = planes
     loaded: Dict[str, int] = {}
-    routed.router.every_client = lambda: [SimpleNamespace(script_load=lambda s, n=n: loaded.update({n: 1}) or "sha")
-                                          for n in ("platform", "tenant")]
+    routed.router.every_url = lambda: ["platform", "tenant"]
+    routed.router.client_for_url = lambda url: SimpleNamespace(
+        script_load=lambda _script: loaded.update({url: 1}) or "sha")
     assert routed.script_load("return 1") == "sha"
     assert loaded == {"platform": 1, "tenant": 1}
 
@@ -316,7 +317,7 @@ def split_broker(monkeypatch):
         from redis.asyncio import BlockingConnectionPool
 
         monkeypatch.setattr(broker, "connection_pool", BlockingConnectionPool.from_url(PLATFORM_URL, max_connections=8))
-    for attribute in ("_routes", "_other_pools", "_stream_urls"):
+    for attribute in ("_routes", "_other_pools", "_addresses"):
         monkeypatch.setattr(broker, attribute, None)
     monkeypatch.setattr(broker, "queue_name", broker.queue_name)
     monkeypatch.setattr(broker, "additional_streams", {})
@@ -558,23 +559,6 @@ def test_the_manager_builds_one_router_and_one_instance_manager_under_racing_thr
     assert len({id(m) for m in instances}) == 1 and list(manager._instance_managers) == [TENANT_URL]
 
 
-def test_a_failed_health_check_on_another_plane_drops_the_routers_and_that_valkeys_pools(monkeypatch) -> None:
-    """A tenant Valkey that moved fails at its old URL: its pools go, so the next check reaches only live ones."""
-    from motet.core.distributed.redis_manager import RedisConfig, UnifiedRedisManager
-
-    monkeypatch.setenv("MOTET_REDIS_URL", PLATFORM_URL)
-    monkeypatch.setenv("MOTET_TENANT_VALKEY_TEST_INSTANCE", TENANT_URL)
-    manager = UnifiedRedisManager(RedisConfig(url=PLATFORM_URL))
-    manager._sync_clients["h"] = MemoryRedis()
-    manager.get_sync_client("h")
-    assert manager._routed
-    tenant_manager = manager._instance_manager(TENANT_URL)
-    monkeypatch.setattr(tenant_manager, "health_check_sync", lambda client_id="default": False)
-    assert manager.health_check_sync("h") is False
-    assert not [k for k in manager._routed if k[1] == "h"]
-    assert TENANT_URL not in manager._instance_managers
-
-
 def test_loading_the_router_first_leaves_the_event_bus_its_redis_client() -> None:
     """The router loads the workers package's primitives at use, so importing it first is no import cycle."""
     import subprocess
@@ -603,7 +587,7 @@ def test_a_read_across_planes_is_one_pipeline_per_valkey_in_key_order() -> None:
         def get(self, key):
             self.keys.append(key)
 
-        def execute(self):
+        def execute(self, raise_on_error=True):
             return [f"v:{k}" for k in self.keys]
 
     class _Client:
@@ -692,3 +676,62 @@ def test_each_valkeys_pools_take_tls_from_their_own_url(monkeypatch) -> None:
     assert tenant._get_ssl_params() == {}
     platform = UnifiedRedisManager(RedisConfig(url="rediss://redis-tls:6380/1"), route_planes=False)
     assert platform._get_ssl_params()["ssl_ca_certs"] == "/tls/ca.crt"
+
+
+class _Lists:
+    """One instance's ``FT._LIST``: its indexes, or what its gateway answers."""
+
+    def __init__(self, answer: Any, is_async: bool = False) -> None:
+        self.answer, self.is_async = answer, is_async
+
+    def execute_command(self, *_args: Any) -> Any:
+        async def _awaited() -> Any:
+            return self._reply()
+
+        return _awaited() if self.is_async else self._reply()
+
+    def _reply(self) -> Any:
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def _listing(answers: Dict[str, Any], *, is_async: bool = False) -> Any:
+    routed = RoutingClient(_Lists(answers["platform"], is_async), lambda url: _Lists(answers[url], is_async),
+                           is_async=is_async, platform_url="platform", url_for_tenant=lambda tenant: f"redis://{tenant}/0")
+    for url in answers:
+        if url != "platform":
+            routed.router.client_for_url(url)
+    return routed
+
+
+ASLEEP = "ASLEEP tenant 'globex's Valkey is asleep"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_listing_over_every_tenant_passes_over_a_sleeping_one(monkeypatch, is_async: bool) -> None:
+    import asyncio
+
+    import redis as redis_lib
+
+    monkeypatch.delenv("MOTET_TENANT_VALKEY_TEST_INSTANCE", raising=False)
+    routed = _listing({"platform": ["fd"], "redis://acme/0": ["i:acme"],
+                       "redis://globex/0": redis_lib.ResponseError(ASLEEP)}, is_async=is_async)
+    listed = routed.execute_command("FT._LIST")
+    assert sorted(asyncio.run(listed) if is_async else listed) == ["fd", "i:acme"]
+
+
+def test_a_listing_still_fails_on_any_other_error_and_for_the_tenants_it_covers(monkeypatch) -> None:
+    import redis as redis_lib
+
+    from motet.core.distributed.plane_router import covering
+
+    monkeypatch.delenv("MOTET_TENANT_VALKEY_TEST_INSTANCE", raising=False)
+    down = _listing({"platform": [], "redis://acme/0": redis_lib.ConnectionError("down")})
+    with pytest.raises(redis_lib.ConnectionError):
+        down.execute_command("FT._LIST")
+    asleep = _listing({"platform": [], "redis://acme/0": ["i:acme"], "redis://globex/0": redis_lib.ResponseError(ASLEEP)})
+    with covering("globex"), pytest.raises(redis_lib.ResponseError, match="ASLEEP"):
+        asleep.execute_command("FT._LIST")
+    with covering("acme"):
+        assert asleep.execute_command("FT._LIST") == ["i:acme"]

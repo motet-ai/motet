@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-22
 
 Description:
     Holds ``motet`` to the API's route table. Every ``@router.<verb>``
@@ -58,10 +58,17 @@ _PARAM = re.compile(r"\{[^}]*\}")
 Route = Tuple[str, str]
 Strs = Set[str]
 
+_QUEUED = "a person changes a message they queued behind a running turn, in the chat that shows the queue"
+
 # Routes a person at a terminal never calls: the reason is the entry.
 NOT_FOR_A_TERMINAL: Dict[Route, str] = {
     ("POST", "/api/v1/mcp/asks/{}"): "a person answers an MCP server's question on the running call, in the chat "
                                      "that shows it",
+    ("PUT", "/api/v1/conversations/{}/queue/{}"): _QUEUED,
+    ("DELETE", "/api/v1/conversations/{}/queue/{}"): _QUEUED,
+    ("POST", "/api/v1/conversations/{}/queue/{}/send"): _QUEUED,
+    ("POST", "/api/v1/conversations/{}/start"): "a person clicks the card an agent offered, in the chat that shows "
+                                                "it",
     ("POST", "/api/v1/vault/resolve"): "a seat reads the vault with its lease",
     ("POST", "/api/v1/services/{}/preview"): "Manage's Change dialog asks it as the admin types; `motet services "
                                              "change` says the revision the save gives",
@@ -75,6 +82,7 @@ NOT_FOR_A_TERMINAL: Dict[Route, str] = {
     ("POST", "/api/v1/vault/entry-check"): "a worker seat has a person's lockbox entry checked with its lease",
     ("POST", "/api/v1/vault/entry-state"): "a seat asks whether a tool could use a person's lockbox entry",
     ("POST", "/api/v1/vault/entry-describe"): "a worker seat asks what a person's Lockbox view shows for an entry",
+    ("POST", "/api/v1/vault/entry-reach"): "a worker seat asks where a person's app sign-in reaches",
     ("POST", "/api/v1/vault/entry-remove"): "a worker seat has the entry a person's project uses removed",
     ("POST", "/api/v1/vault/entry-use"): "a bundle seat is given a person's lockbox entry for its bundle's code, "
                                          "with its lease and that person's grant",

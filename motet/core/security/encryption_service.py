@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
-    Application-level encryption service for Redis data at rest.
-    Uses AES-256-GCM with tenant-specific keys stored in Vault.
-    Implements Phase 1B of Tenant-Specific Encryption.
+    The tenant key service: each tenant's key-encryption key (KEK), read
+    from the vault, and the wrap and unwrap of record keys (DEKs) under it
+    with AES-256-GCM. The stores that seal data (memory, artifacts, command
+    data, seat shelf keys) make a DEK per record and keep it wrapped here.
 
     Lease mode (a seat): when MOTET_VAULT_RESOLVE_URL is set the service
     fetches tenant KEKs via the cloud vault HTTPS endpoint with the seat's
@@ -21,6 +22,7 @@ Dependencies:
     - cryptography: AES-GCM encryption primitives
     - motet.core.security.vault_service: Vault service for key management (cloud mode)
     - motet.core.security.seat_vault_client: the seat's vault client (lease mode)
+    - motet.core.security.tenant_key_versions: key row names and the current row's fields
     - base64: Encoding/decoding of binary data
     - os: Random IV generation
 
@@ -28,8 +30,8 @@ Usage:
     from motet.core.security.encryption_service import get_encryption_service
 
     svc = get_encryption_service()
-    encrypted_blob = svc.encrypt(data_bytes, tenant_id="tenant-123")
-    plaintext_bytes = svc.decrypt(encrypted_blob)
+    wrapped = svc.wrap_key(dek, "acme", aad=aad)     # under the tenant's current key
+    dek = svc.unwrap_key(wrapped, aad=aad)           # under the version the wrap names
 
 Notes:
     - Uses AES-256-GCM for authenticated encryption
@@ -40,26 +42,33 @@ Notes:
       processes cannot both mint one; the loser reads the winner's. A
       retrieve miss when a row is already present fails instead of minting
       a second key.
-    - The in-process KEK caches are dropped for a tenant when its
-      ``encryption:tenant:{tid}`` (or ``:previous``) row changes
-      (``VaultCacheObserver`` on ``vault.credential_changed``).
-    - ``wrap_key`` / ``unwrap_key`` take an optional ``aad``: a key wrapped
-      under one AAD (a seat's shelf key, bound to its tenant, alias and key
-      id) opens only under the same bytes, so it cannot be moved to another
-      record.
-    - Unwrap tries the current tenant KEK, then ``encryption:tenant:{tid}:previous``
-      so ciphertext written before a rotation still opens; the previous KEK
-      is fetched only when the current one does not match or does not open
-      the DEK, so a first unwrap costs one fetch. A previous-KEK fetch that
-      fails (the vault unreachable) raises and is not cached: an outage never
-      reads as "no previous KEK", which would make older records look
-      undecryptable.
+    - Key versions (``motet.core.security.tenant_key_versions``): the
+      current row ``encryption:tenant:{tid}`` and one row per key a
+      rotation replaced, ``encryption:tenant:{tid}:v{n}``. New wraps are
+      made under the current key; an unwrap reads the version whose
+      fingerprint the wrap records (``kek_fingerprint_sha256``), reading
+      the current row again once when no version it holds has that
+      fingerprint (another process rotated since). A wrap that names no
+      fingerprint, or one no version has, is a record that does not open
+      (``SealedDataMismatch``).
+    - ``derivation_key`` is the version search and workspace authorities
+      derive from (``derivation_version``); it moves only in an emergency
+      rotation (``motet.core.security.tenant_key_rotation``).
+    - Cache bound: a key row and a kept version are read again after
+      ``MOTET_TENANT_KEY_CACHE_SECONDS`` (3600 by default) in every process,
+      seats included, so a process that missed the change event follows a
+      rotation within it. The caches of a tenant are dropped when any of
+      its key rows changes (``VaultCacheObserver`` on
+      ``vault.credential_changed``, announced on the tenant's channel and on
+      the platform channel).
+    - A version row that cannot be fetched raises and is not cached: an
+      outage never reads as "no such version".
     - A tenant KEK row (``encryption:tenant:{tid}``) is stored with its
       ``tenant_id``, so it lives in that tenant's home in the vault record,
       never among the platform's rows
     - Lease mode (a seat): KEK generation is disabled; KEKs are
       fetched from the cloud vault resolve endpoint over HTTPS
-    - A KEK row (current or previous) that does not decrypt raises
+    - A key row (current or kept) that does not decrypt raises
       ``RecordUnreadable``; it is never "no KEK", so nothing mints over it.
     - ``SealedDataMismatch`` (an ``EncryptionError``) is a fact about the
       record: an AES-GCM tag that fails (wrong key or AAD, named with the
@@ -75,9 +84,10 @@ Notes:
 
 import os
 import base64
+import time
 import structlog
-import hashlib
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Optional, Tuple
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .vault_service import (
@@ -86,9 +96,23 @@ from .vault_service import (
     CredentialScope,
     CredentialAccessRequest
 )
-from motet.core.security.record_errors import RecordUnreadable, VaultUnavailable
+from motet.core.security.record_errors import VaultUnavailable
+from motet.core.security.tenant_key_versions import (
+    KeyRow,
+    current_credential_id,
+    decode_key,
+    encode_key,
+    fingerprint,
+    version_credential_id,
+)
+from motet.core.utils.env import env_int
 
 logger = structlog.get_logger(__name__)
+
+#: How long a process keeps a tenant's key row and kept versions before reading them again.
+ENV_KEY_CACHE_SECONDS = "MOTET_TENANT_KEY_CACHE_SECONDS"
+DEFAULT_KEY_CACHE_SECONDS = 3600
+
 
 class EncryptionError(Exception):
     """Exception raised for encryption/decryption errors."""
@@ -139,44 +163,101 @@ class EncryptionService:
             else:
                 self.vault = vault_service
         
-        self._key_cache: Dict[str, bytes] = {}
-        self._previous_key_cache: Dict[str, Optional[bytes]] = {}
+        # tenant -> (current key row, monotonic time read); (tenant, version) -> (kept key, time read).
+        self._key_cache: Dict[str, Tuple[KeyRow, float]] = {}
+        self._version_cache: Dict[Tuple[str, int], Tuple[bytes, float]] = {}
+        self._cache_seconds = float(env_int(ENV_KEY_CACHE_SECONDS, DEFAULT_KEY_CACHE_SECONDS))
         self._system_principal_id = "system"
-    
-    def get_tenant_key(self, tenant_id: str) -> bytes:
-        """
-        Get tenant encryption key from vault (with caching).
 
-        In lease mode (a seat) the KEK is fetched from the cloud vault
-        resolve endpoint over HTTPS instead of directly from
-        Valkey (which would require the master key).
-        
-        Args:
-            tenant_id: Tenant identifier
-            
-        Returns:
-            Encryption key as bytes (32 bytes for AES-256)
-            
+    @property
+    def holds_the_vault(self) -> bool:
+        """Whether this process reads and writes key rows itself (the platform), not through a seat's lease."""
+        return not self._lease_mode and self.vault is not None
+
+    def store_key_row(self, credential_id: str, tenant_id: str, data: Dict[str, Any], *, if_absent: bool,
+                      description: str) -> bool:
+        """Store one key row (the current one or a kept version) in the tenant's home in the vault; False when
+        the vault did not store it (``if_absent``: a row was there)."""
+        assert self.vault is not None
+        return bool(self.vault.store_credential(
+            credential_id=credential_id, credential_data=data, credential_type=CredentialType.CUSTOM,
+            scope=CredentialScope.GLOBAL,  # read by the key service as the system, never by a person
+            principal_id=self._system_principal_id, tenant_id=tenant_id, description=description,
+            if_absent=if_absent,
+        ))
+
+    def _cached(self, at: float) -> bool:
+        """Whether an entry read at ``at`` is inside the cache bound."""
+        return time.monotonic() - at < self._cache_seconds
+
+    def tenant_key_row(self, tenant_id: str, *, fresh: bool = False) -> KeyRow:
+        """The tenant's current key row, cached for at most the cache bound (``fresh``: read it now).
+
+        Cloud mode mints and stores a key for a tenant the vault holds no row
+        for; lease mode (a seat) reads it through the resolve endpoint.
+
         Raises:
-            EncryptionError: If key retrieval or generation fails
+            EncryptionError: the row could not be read, or it holds no valid key
         """
-        if tenant_id in self._key_cache:
-            logger.debug("Tenant key retrieved from cache", tenant_id=tenant_id)
-            return self._key_cache[tenant_id]
+        cached = self._key_cache.get(tenant_id)
+        if cached is not None and not fresh and self._cached(cached[1]):
+            return cached[0]
+        if fresh and self._http_vault is not None:
+            # A seat's resolve answers are cached too: a fresh read asks the vault, not that copy.
+            self._http_vault.evict_credential(current_credential_id(tenant_id))
+        row = self._read_row_http(tenant_id) if self._lease_mode else self._read_row_vault(tenant_id)
+        self._key_cache[tenant_id] = (row, time.monotonic())
+        return row
 
-        if self._lease_mode:
-            return self._get_tenant_key_http(tenant_id)
+    def get_tenant_key(self, tenant_id: str) -> bytes:
+        """The tenant's current key (32 bytes): new wraps are made under it."""
+        return self.tenant_key_row(tenant_id).key
 
-        return self._get_tenant_key_vault(tenant_id)
+    def version_key(self, tenant_id: str, version: int) -> bytes:
+        """Version ``version`` of the tenant's key: the current key, or the row a rotation kept for it.
 
-    def _fetch_kek(self, credential_id: str, tenant_id: str) -> Optional[bytes]:
-        """The 32-byte KEK stored as ``credential_id``; None when the vault holds no row for it.
+        Raises:
+            EncryptionError: the current row names a version no row keeps, or
+                the kept row's key does not have the fingerprint the current
+                row records for it
+        """
+        row = self.tenant_key_row(tenant_id)
+        if version == row.version:
+            return row.key
+        cached = self._version_cache.get((tenant_id, version))
+        if cached is not None and self._cached(cached[1]):
+            return cached[0]
+        credential_id = version_credential_id(tenant_id, version)
+        data = self.fetch_key_row(credential_id, tenant_id)
+        if data is None:
+            raise EncryptionError(f"Tenant {tenant_id} names key version {version} but no row keeps it "
+                                  f"({credential_id})")
+        try:
+            key = decode_key(data.get("key"), credential_id)
+        except ValueError as exc:
+            raise EncryptionError(str(exc)) from exc
+        expected = row.versions.get(version)
+        if expected and fingerprint(key) != expected:
+            raise EncryptionError(f"Key row {credential_id} does not hold the key tenant {tenant_id} "
+                                  f"records for version {version}")
+        self._version_cache[(tenant_id, version)] = (key, time.monotonic())
+        logger.info("tenant_key_version_retrieved", tenant_id=tenant_id, version=version)
+        return key
+
+    def derivation_key(self, tenant_id: str) -> Tuple[int, bytes]:
+        """``(version, key)`` of the derivation version: what search and workspace authorities derive from."""
+        row = self.tenant_key_row(tenant_id)
+        return row.derivation_version, self.version_key(tenant_id, row.derivation_version)
+
+    def fetch_key_row(self, credential_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
+        """The data of key row ``credential_id``; None when the vault holds no row for it.
 
         Lease mode (a seat) reads it through the resolve endpoint, cloud mode
         from the vault service. Raises ``EncryptionError`` when the resolve
-        call failed (an unreachable API, a dead lease) or was refused, or
-        the row holds no valid key; ``VaultUnavailable`` when the vault
-        service in this process could not read its store.
+        call failed (an unreachable API, a dead lease) or was refused;
+        ``VaultUnavailable`` when the vault service in this process could
+        not read its store; ``RecordUnreadable`` when the row does not
+        decrypt.
         """
         if self._lease_mode:
             assert self._http_vault is not None
@@ -195,30 +276,26 @@ class EncryptionService:
                 principal_id=self._system_principal_id, credential_key=credential_id, tenant_id=tenant_id,
             ))
             data = response.credential_data if response.success else None
-        if not data:
-            return None
-        key_b64 = data.get("key")
-        if not key_b64:
-            raise EncryptionError(f"Tenant key missing 'key' field: {credential_id}")
-        key = base64.b64decode(key_b64)
-        if len(key) != 32:
-            raise EncryptionError(f"Invalid tenant key length: {len(key)} bytes (expected 32)")
-        return key
+        return dict(data) if data else None
 
-    def _get_tenant_key_http(self, tenant_id: str) -> bytes:
-        """Fetch tenant KEK via the cloud vault resolve endpoint (lease mode)."""
+    def _parse_row(self, data: Dict[str, Any], tenant_id: str) -> KeyRow:
         try:
-            key = self._fetch_kek(f"encryption:tenant:{tenant_id}", tenant_id)
-            if key is None:
+            return KeyRow.from_data(data, credential_id=current_credential_id(tenant_id))
+        except ValueError as exc:
+            raise EncryptionError(str(exc)) from exc
+
+    def _read_row_http(self, tenant_id: str) -> KeyRow:
+        """The current key row through the cloud vault resolve endpoint (lease mode)."""
+        try:
+            data = self.fetch_key_row(current_credential_id(tenant_id), tenant_id)
+            if data is None:
                 raise EncryptionError(
                     f"Tenant KEK not found via vault resolve (tenant may not "
                     f"be provisioned on the cloud): {tenant_id}"
                 )
-            self._key_cache[tenant_id] = key
-            logger.info("tenant_kek_retrieved_via_http",
-                        tenant_id=tenant_id)
-            return key
-
+            row = self._parse_row(data, tenant_id)
+            logger.info("tenant_kek_retrieved_via_http", tenant_id=tenant_id, version=row.version)
+            return row
         except EncryptionError:
             raise
         except Exception as e:
@@ -233,40 +310,42 @@ class EncryptionService:
     def _tenant_kek_row_exists(self, tenant_id: str) -> bool:
         """True when the vault record already holds this tenant's KEK row (expired or not)."""
         assert self.vault is not None
-        return bool(self.vault.credential_exists(f"encryption:tenant:{tenant_id}", tenant_id=tenant_id))
+        return bool(self.vault.credential_exists(current_credential_id(tenant_id), tenant_id=tenant_id))
 
-    def _get_tenant_key_vault(self, tenant_id: str) -> bytes:
-        """Fetch tenant KEK from DistributedVaultService (cloud mode)."""
+    def _read_row_vault(self, tenant_id: str) -> KeyRow:
+        """The current key row from DistributedVaultService (cloud mode), minted when the vault holds none."""
         try:
-            key = self._fetch_kek(f"encryption:tenant:{tenant_id}", tenant_id)
-            if key is not None:
-                self._key_cache[tenant_id] = key
-                logger.info("Tenant encryption key retrieved from vault", tenant_id=tenant_id)
-                return key
+            data = self.fetch_key_row(current_credential_id(tenant_id), tenant_id)
+            if data is not None:
+                row = self._parse_row(data, tenant_id)
+                logger.info("Tenant encryption key retrieved from vault", tenant_id=tenant_id, version=row.version)
+                return row
             if self._tenant_kek_row_exists(tenant_id):
                 raise EncryptionError(
                     f"Tenant KEK vault row exists but could not be retrieved for {tenant_id}"
                 )
             logger.info("Generating new tenant encryption key", tenant_id=tenant_id)
-            return self._generate_and_store_tenant_key(tenant_id)
-                
+            return KeyRow(key=self._generate_and_store_tenant_key(tenant_id))
+
         except Exception as e:
             logger.error("Failed to get tenant encryption key",
                         tenant_id=tenant_id,
                         error=str(e),
                         exc_info=True)
             raise EncryptionError(f"Failed to get tenant encryption key: {e}") from e
-    
+
     def _generate_and_store_tenant_key(self, tenant_id: str) -> bytes:
         """
         Generate a new tenant encryption key and store it in vault.
-        
+
+        The row holds ``key`` alone: version 1, the derivation version too.
+
         Args:
             tenant_id: Tenant identifier
-            
+
         Returns:
             Encryption key as bytes (32 bytes for AES-256)
-            
+
         Raises:
             EncryptionError: If key generation or storage fails, or if called
                 in lease mode (KEK generation is cloud-only).
@@ -283,159 +362,36 @@ class EncryptionService:
                 raise EncryptionError(
                     f"Refusing to overwrite an existing tenant KEK for {tenant_id}"
                 )
-            # Generate new AES-256 key (32 bytes)
             key = AESGCM.generate_key(bit_length=256)
-            
-            # Encode key as base64 for storage
-            key_b64 = base64.b64encode(key).decode('utf-8')
-            
-            # Store in vault
-            credential_id = f"encryption:tenant:{tenant_id}"
-            success = self.vault.store_credential(
-                credential_id=credential_id,
-                credential_data={"key": key_b64},
-                credential_type=CredentialType.CUSTOM,
-                scope=CredentialScope.GLOBAL,  # Global scope for system access
-                principal_id=self._system_principal_id,
-                tenant_id=tenant_id,
+            success = self.store_key_row(
+                current_credential_id(tenant_id), tenant_id, {"key": encode_key(key)}, if_absent=True,
                 description=f"Encryption key for tenant {tenant_id} (AES-256-GCM)",
-                if_absent=True,
             )
-            
+
             if not success:
                 if self._tenant_kek_row_exists(tenant_id):
                     # Another process minted it between our check and our insert: use theirs.
                     logger.info("tenant_kek_minted_elsewhere", tenant_id=tenant_id)
-                    return self._get_tenant_key_vault(tenant_id)
+                    return self._read_row_vault(tenant_id).key
                 raise EncryptionError(f"Failed to store tenant encryption key in vault: {tenant_id}")
-            
-            # Cache for performance
-            self._key_cache[tenant_id] = key
-            
+
             logger.info("Generated and stored new tenant encryption key", tenant_id=tenant_id)
             return key
-            
+
         except Exception as e:
             logger.error("Failed to generate and store tenant encryption key",
                         tenant_id=tenant_id,
                         error=str(e),
                         exc_info=True)
             raise EncryptionError(f"Failed to generate tenant encryption key: {e}") from e
-    
-    def encrypt(self, data: bytes, tenant_id: str) -> Dict[str, Any]:
-        """
-        Encrypt data with tenant key using AES-256-GCM.
-        
-        Args:
-            data: Plaintext data to encrypt (bytes)
-            tenant_id: Tenant identifier for key selection
-            
-        Returns:
-            Dictionary with encrypted_data, iv, tenant_id, and encryption_version
-            Format matches ADR-0056 Phase 1B specification
-            
-        Raises:
-            EncryptionError: If encryption fails
-        """
-        try:
-            # Get tenant encryption key
-            key = self.get_tenant_key(tenant_id)
-            
-            # Create AES-GCM cipher
-            aesgcm = AESGCM(key)
-            
-            # Generate random IV (nonce) - 96 bits (12 bytes) for GCM
-            iv = os.urandom(12)
-            
-            # Encrypt and authenticate
-            # Associated data is None (no additional authenticated data)
-            encrypted_data = aesgcm.encrypt(iv, data, None)
-            
-            # Return encrypted blob as dict (for Redis hash storage)
-            encrypted_blob = {
-                "encrypted_data": base64.b64encode(encrypted_data).decode('utf-8'),
-                "iv": base64.b64encode(iv).decode('utf-8'),
-                "tenant_id": tenant_id,
-                "encryption_version": "aes-256-gcm-v1"
-            }
-            
-            logger.debug("Data encrypted successfully",
-                        tenant_id=tenant_id,
-                        data_size_bytes=len(data),
-                        encrypted_size_bytes=len(encrypted_data))
-            
-            return encrypted_blob
-            
-        except Exception as e:
-            logger.error("Failed to encrypt data",
-                        tenant_id=tenant_id,
-                        error=str(e),
-                        exc_info=True)
-            raise EncryptionError(f"Encryption failed: {e}") from e
-    
-    def decrypt(self, encrypted_blob: Dict[str, Any]) -> bytes:
-        """
-        Decrypt data with tenant key.
-        
-        Args:
-            encrypted_blob: Dictionary with encrypted_data, iv, tenant_id, encryption_version
-            
-        Returns:
-            Plaintext data as bytes
-            
-        Raises:
-            EncryptionError: If decryption fails (invalid key, corrupted data, etc.)
-        """
-        try:
-            # Extract fields from encrypted blob
-            tenant_id = encrypted_blob.get("tenant_id")
-            if not tenant_id:
-                raise EncryptionError("Missing tenant_id in encrypted blob")
-            
-            encryption_version = encrypted_blob.get("encryption_version")
-            if encryption_version != "aes-256-gcm-v1":
-                raise EncryptionError(f"Unsupported encryption version: {encryption_version}")
-            
-            encrypted_data_b64 = encrypted_blob.get("encrypted_data")
-            iv_b64 = encrypted_blob.get("iv")
-            
-            if not encrypted_data_b64 or not iv_b64:
-                raise EncryptionError("Missing encrypted_data or iv in encrypted blob")
-            
-            # Decode base64
-            encrypted_data = base64.b64decode(encrypted_data_b64)
-            iv = base64.b64decode(iv_b64)
-            
-            # Get tenant encryption key
-            key = self.get_tenant_key(tenant_id)
-            
-            # Create AES-GCM cipher
-            aesgcm = AESGCM(key)
-            
-            # Decrypt and verify authentication tag
-            # Associated data is None (no additional authenticated data)
-            plaintext = aesgcm.decrypt(iv, encrypted_data, None)
-            
-            logger.debug("Data decrypted successfully",
-                        tenant_id=tenant_id,
-                        plaintext_size_bytes=len(plaintext))
-            
-            return plaintext
-            
-        except Exception as e:
-            logger.error("Failed to decrypt data",
-                        tenant_id=encrypted_blob.get("tenant_id"),
-                        error=str(e),
-                        exc_info=True)
-            raise EncryptionError(f"Decryption failed: {e}") from e
-    
+
     def wrap_key(self, dek: bytes, tenant_id: str, *, aad: Optional[bytes] = None) -> Dict[str, Any]:
         """
         Wrap (encrypt) a data encryption key (DEK) with tenant key encryption key (KEK).
         
-        Used for envelope encryption (Phase 3). The DEK is encrypted with the tenant's KEK
-        and stored alongside the encrypted data. This allows key rotation without re-encrypting
-        all data - only the DEKs need to be re-encrypted.
+        The DEK is encrypted with the tenant's current KEK and stored beside the data it
+        sealed, with the KEK's fingerprint, so a rotation of the KEK re-encrypts nothing:
+        each wrap stays under the version that made it.
         
         Args:
             dek: Data encryption key to wrap (typically 32 bytes for AES-256)
@@ -452,7 +408,7 @@ class EncryptionService:
         try:
             # Get tenant KEK (key encryption key)
             kek = self.get_tenant_key(tenant_id)
-            kek_fingerprint = hashlib.sha256(kek).hexdigest()
+            kek_fingerprint = fingerprint(kek)
             
             # Create AES-GCM cipher with KEK
             aesgcm = AESGCM(kek)
@@ -468,10 +424,8 @@ class EncryptionService:
                 "iv": base64.b64encode(iv).decode('utf-8'),
                 "tenant_id": tenant_id,
                 "encryption_version": "aes-256-gcm-v1",
-                # ADR-0056 hardening: include KEK identity metadata to support rotation/audit.
-                # Note: Vault-backed KEK versioning is not yet implemented; this fingerprint
-                # provides a stable identifier for the KEK material in use.
-                "kek_id": f"encryption:tenant:{tenant_id}",
+                # The fingerprint names the key version that opens it after rotations.
+                "kek_id": current_credential_id(tenant_id),
                 "kek_fingerprint_sha256": kek_fingerprint,
             }
             
@@ -488,60 +442,30 @@ class EncryptionService:
                         exc_info=True)
             raise EncryptionError(f"Key wrapping failed: {e}") from e
     
-    def _previous_tenant_keys(self, tenant_id: str) -> list[bytes]:
-        """KEKs stored as ``encryption:tenant:{tid}:previous`` after a rotation.
+    def _unwrap_kek(self, tenant_id: str, fpr: Any) -> bytes:
+        """The key version whose fingerprint the wrap records.
 
-        Lease mode (a seat) reads it through the resolve
-        endpoint, under the same tenant check as the current KEK. Only an
-        absent row is cached as "no previous KEK". A fetch that fails raises
-        as itself (``VaultUnavailable``, ``EncryptionError``) and is not
-        cached, so an outage never makes an older record read as
-        undecryptable; a row that does not decrypt raises ``RecordUnreadable``.
+        A fingerprint no version of the cached row has may be a key made
+        since the row was read (another process rotated it): the row is read
+        again once. One no version has after that is the record's fault.
         """
-        if tenant_id in self._previous_key_cache:
-            prev = self._previous_key_cache[tenant_id]
-            return [prev] if prev else []
-        if not self._lease_mode and self.vault is None:
-            self._previous_key_cache[tenant_id] = None
-            return []
-        try:
-            key = self._fetch_kek(f"encryption:tenant:{tenant_id}:previous", tenant_id)
-        except RecordUnreadable:
-            # The row is there and does not open: not "no previous KEK", and not cached as such.
-            raise
-        except Exception as exc:
-            # The vault unreachable: not "no previous KEK" either. Treating it as
-            # none would make a record sealed before the rotation look
-            # undecryptable, and a caller may replace a record that is unreadable.
-            logger.error("previous_tenant_kek_retrieve_failed", tenant_id=tenant_id, error=str(exc),
-                         error_type=type(exc).__name__)
-            raise
-        self._previous_key_cache[tenant_id] = key
-        if key is None:
-            return []
-        logger.info("previous_tenant_kek_retrieved", tenant_id=tenant_id)
-        return [key]
-
-    def _unwrap_keks(self, tenant_id: str, expected_fpr: Optional[str]) -> Iterator[bytes]:
-        """KEKs to try, a fingerprint match first; the previous KEK is fetched only when the current one is not enough."""
-        current = self.get_tenant_key(tenant_id)
-        if not expected_fpr or hashlib.sha256(current).hexdigest() == expected_fpr:
-            yield current
-            yield from (k for k in self._previous_tenant_keys(tenant_id) if k != current)
-            return
-        previous = [k for k in self._previous_tenant_keys(tenant_id) if k != current]
-        matched = [k for k in previous if hashlib.sha256(k).hexdigest() == expected_fpr]
-        yield from matched
-        yield current
-        yield from (k for k in previous if k not in matched)
+        if not isinstance(fpr, str) or not fpr:
+            raise SealedDataMismatch("Missing kek_fingerprint_sha256 in wrapped blob")
+        matched = self.tenant_key_row(tenant_id).version_of(fpr)
+        if matched is None:
+            matched = self.tenant_key_row(tenant_id, fresh=True).version_of(fpr)
+        if matched is None:
+            raise SealedDataMismatch(f"Key unwrapping failed: the wrap names a key (fingerprint {fpr[:12]}) that "
+                                     f"no version of tenant {tenant_id}'s key has")
+        return self.version_key(tenant_id, matched)
 
     def unwrap_key(self, wrapped_blob: Dict[str, Any], *, aad: Optional[bytes] = None) -> bytes:
         """
         Unwrap (decrypt) a data encryption key (DEK) using tenant key encryption key (KEK).
         
-        Used for envelope encryption (Phase 3). Decrypts the wrapped DEK so it can be used
-        to decrypt the actual data. Tries the current tenant KEK, then a stored previous
-        KEK when fingerprints differ after rotation.
+        Decrypts the wrapped DEK so it can be used
+        to decrypt the actual data, under the key version whose fingerprint the wrap
+        records (``_unwrap_kek``).
         
         Args:
             wrapped_blob: Dictionary with wrapped_key, iv, tenant_id, encryption_version
@@ -570,24 +494,15 @@ class EncryptionService:
             
             wrapped_dek = base64.b64decode(wrapped_key_b64)
             iv = base64.b64decode(iv_b64)
-            expected_fpr = wrapped_blob.get("kek_fingerprint_sha256")
-            last_error: Optional[Exception] = None
-            for kek in self._unwrap_keks(tenant_id, expected_fpr if isinstance(expected_fpr, str) else None):
-                try:
-                    dek = AESGCM(kek).decrypt(iv, wrapped_dek, aad)
-                    logger.debug(
-                        "DEK unwrapped successfully",
-                        tenant_id=tenant_id,
-                        dek_size_bytes=len(dek),
-                    )
-                    return dek
-                except Exception as exc:
-                    last_error = exc
-            # Every KEK was fetched and none opens the DEK: the record's, not the vault's, problem.
-            raise SealedDataMismatch(
-                f"Key unwrapping failed: no KEK of tenant {tenant_id} opens the DEK "
-                f"({type(last_error).__name__ if last_error else 'no KEK'})"
-            ) from last_error
+            kek = self._unwrap_kek(tenant_id, wrapped_blob.get("kek_fingerprint_sha256"))
+            try:
+                return AESGCM(kek).decrypt(iv, wrapped_dek, aad)
+            except (InvalidTag, ValueError) as exc:
+                # The key the wrap names was fetched and does not open the DEK (or the wrap's IV is malformed):
+                # the record's, not the vault's, problem.
+                raise SealedDataMismatch(
+                    f"Key unwrapping failed: the KEK of tenant {tenant_id} the wrap names does not open the DEK"
+                ) from exc
             
         except EncryptionError:
             raise
@@ -600,19 +515,19 @@ class EncryptionService:
     
     def clear_key_cache(self, tenant_id: Optional[str] = None) -> None:
         """
-        Clear key cache (for testing or key rotation).
-        
-        Args:
-            tenant_id: Specific tenant to clear (None = clear all)
+        Drop the cached key rows and kept versions of ``tenant_id`` (None: of every tenant).
+
+        A rotation and the vault's change event call it; the cache bound
+        drops them anyway in a process that missed both.
         """
         if tenant_id:
-            if tenant_id in self._key_cache:
-                del self._key_cache[tenant_id]
-                logger.debug("Cleared key cache for tenant", tenant_id=tenant_id)
-            self._previous_key_cache.pop(tenant_id, None)
+            self._key_cache.pop(tenant_id, None)
+            for cached in [k for k in self._version_cache if k[0] == tenant_id]:
+                self._version_cache.pop(cached, None)
+            logger.debug("Cleared key cache for tenant", tenant_id=tenant_id)
         else:
             self._key_cache.clear()
-            self._previous_key_cache.clear()
+            self._version_cache.clear()
             logger.debug("Cleared all key caches")
 
 

@@ -118,7 +118,6 @@ import "./App.css";
 import { HomePage } from "./pages/HomePage";
 import { BudgetsPage } from "./pages/BudgetsPage";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage";
-import { InstanceManagersPage } from "./pages/InstanceManagersPage";
 import { MCPServersPage } from "./pages/MCPServersPage";
 import { WorkspacesPage } from "./pages/WorkspacesPage";
 import { SeatsPage } from "./pages/SeatsPage";
@@ -670,7 +669,7 @@ function AppContent({
             <Route path="/agents/surfaces" element={<SurfacesPage scope={scope} />} />
             <Route path="/agents/models" element={<ModelsPage tab="specs" scope={scope} authority={authority} />} />
             <Route path="/automations" element={<EntryLanding entryKey="automations" reader={reader} />} />
-            <Route path="/automations/schedules" element={<SchedulesPage scope={scope} authority={authority} />} />
+            <Route path="/automations/schedules" element={<SchedulesPage scope={scope} />} />
             <Route path="/automations/handlers" element={<HandlersPage scope={scope} />} />
             <Route path="/automations/workflows" element={<WorkflowsPage scope={scope} />} />
             <Route path="/tools" element={<ToolsPage scope={scope} />} />
@@ -789,7 +788,6 @@ function AppContent({
                 </RequireAuthority>
               }
             />
-            <Route path="/infrastructure/instance-managers" element={<InstanceManagersPage scope={scope} />} />
             <Route path="/infrastructure/workspaces" element={<WorkspacesPage scope={scope} />} />
             <Route
               path="/infrastructure/model-profile"

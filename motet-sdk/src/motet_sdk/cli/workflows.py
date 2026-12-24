@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-17
 
 Description:
     CLI for workflows — calls /api/v1/workflows.
     List/validate/register/share/unregister/execute templates, plus run control for
-    checkpointed runs (list/get/pause/cancel/resume) matching the HTTP surface
-    from #149 and the workflow builder design note.
+    checkpointed runs (list/get/watch/pause/cancel/resume): your own runs, and for an
+    organization's admin every person's, which the admin can pause or cancel but not resume.
 
 Dependencies:
     - click: CLI framework
@@ -324,7 +324,7 @@ def watch_run(workflow_run_id: str, follow: bool, after: Optional[str], api_url:
 @json_option()
 @api_url_option()
 def list_runs(status: str, limit: int, offset: int, as_json: bool, api_url: str) -> None:
-    """List paused workflow runs (GET /api/v1/workflows/runs)."""
+    """List your paused workflow runs; an organization's admin gets every person's (GET /api/v1/workflows/runs)."""
     base = normalize_base_url(api_url)
     r = api_request(
         "GET",

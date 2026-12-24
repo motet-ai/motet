@@ -54,6 +54,12 @@ motet checks set tool_injection flag --project default
 motet checks flags
 ```
 
+## Which agent's settings apply
+
+A rule, a check, the provider-tool setting or an approver set for one agent applies to everything that agent does in a turn: its own tool calls, the sub-agents it starts and any workflow it runs. When it calls another agent (a hand-off, or a workflow step that runs an agent), that agent works under its own settings, and the first agent is back under its own when the call returns. A workflow that someone runs directly, or that a schedule runs, belongs to no agent: your project's and organization's settings apply to it.
+
+Nothing a workflow, a bundle or a schedule writes can change which agent's settings apply. An agent's name on a workflow's `core.agent_loop` step is a label for the run.
+
 ## The limits
 
 - **A rule cannot name a role.** It applies to everyone, to one project or to one agent, not to "people in finance".

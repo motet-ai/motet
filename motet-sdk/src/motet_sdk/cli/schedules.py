@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-17
 
 Description:
     CLI for schedule management — calls /api/v1/schedules.
@@ -149,7 +149,6 @@ def get_schedule(schedule_id: str, api_url: str) -> None:
 @click.option("--max-executions", type=click.IntRange(min=1), help="Stop after this many runs (for recurring)")
 @click.option("--until", "recurring_until", help="Stop after this ISO datetime; no offset means UTC (for recurring)")
 @click.option("--timeout-seconds", default=300, type=int, help="Command timeout (default: 300)")
-@click.option("--priority", default=5, type=int, help="Priority (default: 5)")
 @api_url_option()
 def create_schedule(
     command_type: str,
@@ -162,7 +161,6 @@ def create_schedule(
     max_executions: Optional[int],
     recurring_until: Optional[str],
     timeout_seconds: int,
-    priority: int,
     api_url: str,
 ) -> None:
     """Create a schedule (POST /api/v1/schedules)."""
@@ -172,7 +170,6 @@ def create_schedule(
         "command_data": json.loads(command_data),
         "schedule_type": schedule_type,
         "timeout_seconds": timeout_seconds,
-        "priority": priority,
     }
     if name:
         payload["name"] = name

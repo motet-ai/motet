@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-24
 
 Description:
     OpenAI provider adapter that targets the OpenAI **Responses API** (`/v1/responses`) and
@@ -40,6 +40,8 @@ Notes:
     - System/developer messages are extracted into `instructions` to avoid double-injection; the
       turn's per-turn system text (`cache_volatile`) goes at the start of its user message instead,
       so `instructions` is the same every turn and the provider's cache reaches the history.
+    - OpenAI models from GPT-6.2 on do not cache `instructions`, so the same text goes as a
+      leading developer message in `input` on those.
     - Multimodal rendering is fail-closed and requires RequestContext isolation.
     - Streaming support is best-effort because SDK event objects can vary by version; we parse by dict keys.
     - LLMRequest.output_contract maps to the Responses `text.format`
@@ -137,7 +139,7 @@ from ...specs import (
 )
 from ...registry import get_model_spec
 from .message_history_sanitizer import sanitize_orphan_tool_call_messages
-from .openai_reasoning import is_openai_reasoning_model, openai_reasoning_effort
+from .openai_reasoning import is_openai_reasoning_model, openai_model_caches_instructions, openai_reasoning_effort
 
 logger = structlog.get_logger(__name__)
 
@@ -446,14 +448,16 @@ def _parse_response_to_canonical(
             item_type = item.get("type")
             # ADR-0064 R10: Capture reasoning from output items.
             # - "thinking" items: o1/o3-style raw reasoning text
-            # - "reasoning" items: gpt-5/o-series reasoning with optional summaries
+            # - "reasoning" items: optional summaries, or raw ``reasoning_text`` content
             if item_type == "thinking":
                 t = item.get("thinking") or item.get("text")
                 if isinstance(t, str) and t.strip():
                     reasoning_chunks.append(t)
             if item_type == "reasoning":
-                # gpt-5/o-series return reasoning items with summaries (not raw reasoning text).
+                # gpt-5/o-series send summaries; DeepSeek sends raw text in ``content``.
                 summaries = item.get("summary")
+                if not summaries:
+                    summaries = item.get("content")  # raw reasoning text, from servers that send no summary
                 if isinstance(summaries, list):
                     for s in summaries:
                         if isinstance(s, dict):
@@ -850,6 +854,8 @@ class OpenAIResponsesAdapter:
             base_url=creds.get("base_url"),
             organization=creds.get("organization"),
             project=creds.get("project"),
+            default_headers=creds.get("default_headers"),
+            endpoint_ranges=creds.get("endpoint_ranges"),
         )
 
     def _web_search_canonical_names(self) -> Set[str]:
@@ -859,6 +865,12 @@ class OpenAIResponsesAdapter:
         if provider:
             names.add(f"{provider}.web_search")
         return names
+
+    def _reasoning_params(self, settings: Dict[str, Any], model_name: str) -> Optional[Dict[str, Any]]:
+        return _reasoning_params(settings, model_name)
+
+    def _supports_temperature(self, model_name: str) -> bool:
+        return _supports_temperature(model_name)
 
     def _web_search_wire_type(self) -> str:
         return "web_search"
@@ -875,6 +887,13 @@ class OpenAIResponsesAdapter:
             web_search_names=self._web_search_canonical_names(),
             web_search_wire_type=self._web_search_wire_type(),
         )
+
+    def _set_system_prompt(self, params: Dict[str, Any], instructions: str, model_name: str) -> None:
+        """Put the system prompt where the provider's prompt cache covers it."""
+        if self.provider != "openai" or openai_model_caches_instructions(model_name):
+            params["instructions"] = instructions
+        else:
+            params["input"] = [{"role": "developer", "content": instructions}, *params["input"]]
 
     def _finalize_responses_params(
         self,
@@ -1095,14 +1114,14 @@ class OpenAIResponsesAdapter:
             # Note: usage is included by default in Responses API responses
         }
         if instructions:
-            params["instructions"] = instructions
-        if temperature is not None and _supports_temperature(model_name):
+            self._set_system_prompt(params, instructions, model_name)
+        if temperature is not None and self._supports_temperature(model_name):
             params["temperature"] = temperature
         if max_output_tokens is not None:
             params["max_output_tokens"] = int(max_output_tokens)
 
         # The turn's effort on every reasoning-model call; thinking adds summaries for ThinkingEvent.
-        reasoning = _reasoning_params(settings, model_name)
+        reasoning = self._reasoning_params(settings, model_name)
         if reasoning is not None:
             params["reasoning"] = reasoning
 
@@ -1136,10 +1155,10 @@ class OpenAIResponsesAdapter:
                 )
                 start = time.perf_counter()
                 tracer = get_tracer("imf.model")
-                with tracer.start_as_current_span(f"model:openai:{model_name}"):
+                with tracer.start_as_current_span(f"model:{self.provider}:{model_name}"):
                     cfg = get_config()
                     br = get_breaker_configured(
-                        f"model:openai:{model_name}",
+                        f"model:{self.provider}:{model_name}",
                         default_failure_threshold=int(getattr(cfg, "breaker_model_failure_threshold", 5) or 5),
                         default_reset_timeout_seconds=float(getattr(cfg, "breaker_model_reset_timeout_seconds", 60.0) or 60.0),
                     )
@@ -1250,14 +1269,14 @@ class OpenAIResponsesAdapter:
             # Note: usage is included by default in Responses API streaming responses
         }
         if instructions:
-            params["instructions"] = instructions
-        if temperature is not None and _supports_temperature(model_name):
+            self._set_system_prompt(params, instructions, model_name)
+        if temperature is not None and self._supports_temperature(model_name):
             params["temperature"] = temperature
         if max_output_tokens is not None:
             params["max_output_tokens"] = int(max_output_tokens)
 
         # The turn's effort on every reasoning-model call; thinking adds summaries for ThinkingEvent.
-        reasoning = _reasoning_params(settings, model_name)
+        reasoning = self._reasoning_params(settings, model_name)
         if reasoning is not None:
             params["reasoning"] = reasoning
 
@@ -1305,10 +1324,10 @@ class OpenAIResponsesAdapter:
                 max_attempts=1,
             )
             tracer = get_tracer("imf.model")
-            with tracer.start_as_current_span(f"model_stream:openai:{model_name}"):
+            with tracer.start_as_current_span(f"model_stream:{self.provider}:{model_name}"):
                 cfg = get_config()
                 br = get_breaker_configured(
-                    f"model:openai:{model_name}",
+                    f"model:{self.provider}:{model_name}",
                     default_failure_threshold=int(getattr(cfg, "breaker_model_failure_threshold", 5) or 5),
                     default_reset_timeout_seconds=float(getattr(cfg, "breaker_model_reset_timeout_seconds", 60.0) or 60.0),
                 )
@@ -1345,7 +1364,7 @@ class OpenAIResponsesAdapter:
                         emitted_text = True
                     continue
 
-                if t == "response.reasoning_summary_text.delta":
+                if t in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
                     delta = getattr(ev, "delta", None)
                     if delta is None:
                         delta = ev_raw.get("delta")
@@ -1357,6 +1376,7 @@ class OpenAIResponsesAdapter:
 
                 if t in {
                     "response.reasoning_summary_text.done",
+                    "response.reasoning_text.done",
                     "response.reasoning_summary_part.done",
                     "response.reasoning_summary.done",
                 }:

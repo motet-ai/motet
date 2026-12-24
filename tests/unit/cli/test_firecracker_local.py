@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-16
 
 Description:
     Unit tests for motet local Firecracker worker-backend preflight:
@@ -346,12 +346,3 @@ def test_lima_shell_prefix_forwards_lifecycle_env(
     assert "--workdir" in prefix
     assert lima_compose_file().endswith("docker-compose.distributed.yml")
     assert any(item.startswith("MOTET_LIFECYCLE_BACKEND=") for item in prefix)
-
-
-def test_agent_vault_problem_follows_the_agents_vault_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MOTET_FC_COMPOSE_HOST", "172.28.0.1")
-    problem = fc_local._agent_vault_problem({"vault_mode": "lease", "vault_resolve_url": False, "vault_key": False})
-    assert problem and "MOTET_FC_GUEST_VAULT_RESOLVE_URL=http://172.28.0.1:8000/api/v1/vault/resolve" in problem
-    assert fc_local._agent_vault_problem({"vault_mode": "lease", "vault_resolve_url": True, "vault_key": False}) is None
-    assert "master key" in (fc_local._agent_vault_problem({"vault_mode": "master_key", "vault_key": False}) or "")
-    assert fc_local._agent_vault_problem({"vault_mode": "master_key", "vault_key": True}) is None

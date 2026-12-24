@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-21
 
 Description:
     Control-plane catalog of tenant compute domains. A domain is the unit of
@@ -878,9 +878,12 @@ class TenantDomainRegistry:
 
         A tenant whose Valkey sleeps is left out unless this is its work
         (``tenant_valkey_sleep.waking``): its domain record is in that
-        Valkey, and a listing across tenants never wakes one.
+        Valkey, and a listing across tenants never wakes one. So is one
+        whose Valkey does not answer (``skipped_tenant``): the listing names
+        the tenants it could read, not every tenant there is
+        (``stored_domains`` answers for the others).
         """
-        from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, is_asleep_error, wakes_for
+        from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_tenant, wakes_for
 
         asleep = asleep_not_woken()
         results: List[TenantDomainRecord] = []
@@ -892,8 +895,8 @@ class TenantDomainRegistry:
             except TenantDomainValidationError:
                 continue
             except Exception as exc:
-                if not wakes_for(tid) and is_asleep_error(exc):
-                    continue  # it fell asleep after the set was read
+                if not wakes_for(tid) and skipped_tenant(exc, what="tenant_domains", tenant_id=tid):
+                    continue
                 raise
             if record is not None:
                 results.append(record)

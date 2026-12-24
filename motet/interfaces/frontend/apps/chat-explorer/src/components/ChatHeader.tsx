@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-20
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Top application header bar providing authentication controls and settings.
@@ -18,7 +18,7 @@
  *       organization. Plain text with nothing to switch.
  *     - User menu (JWT): Person icon + display name (the organization is
  *       the scope switcher's); dropdown with signed-in identity, Lockbox,
- *       Motet Settings, Auth Settings, Logout.
+ *       Manage (the organization's admins), Motet Settings, Auth Settings, Logout.
  *     - Service Account / API Key menu: Motet Settings, Auth Settings, and Logout (clears SA/API key).
  *     - Unauthenticated: Motet Settings + Auth Settings icon buttons.
  *     - Support button (signed in, a conversation open): opens Send to
@@ -44,7 +44,7 @@
  *
  * Dependencies:
  *     - Ant Design: Button, Dropdown, Flex, Layout, Modal, Select, Space, Switch, Tooltip, Typography
- *     - @ant-design/icons: CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined
+ *     - @ant-design/icons: ControlOutlined, CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined
  *     - @motet/ui-common: AuthState, identity labels, the person's organizations
  *     - ./ScopeSwitcher: organization and project
  *     - ../utils/costDisplay: CostDisplayPrefs, cost toggles
@@ -63,7 +63,7 @@
  */
 import { useMemo, useState } from "react";
 import { Button, Dropdown, Flex, Layout, Modal, Select, Space, Switch, Tooltip, Typography } from "antd";
-import { CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined } from "@ant-design/icons";
+import { ControlOutlined, CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined } from "@ant-design/icons";
 import {
   formatSignedInAs,
   formatUserIdentity,
@@ -152,6 +152,8 @@ interface ChatHeaderProps {
   onSelectAgentId: (agentId: string) => void;
   /** Opens the rail's Lockbox view; omitted, the menu item is hidden (signed out). */
   onOpenLockbox?: () => void;
+  /** Manage for the tab's organization, for an admin of it; the menu has no item without it. */
+  manageHref?: string | null;
   /** Opens Send to support; omitted, the Support button is hidden (signed out or no conversation). */
   onOpenSupport?: () => void;
   /** A narrow window: tighter padding and spacing (labels and logo go by CSS) */
@@ -199,6 +201,7 @@ export function ChatHeader({
   onSelectProjectId,
   onOpenScopeSwitcher,
   onOpenLockbox,
+  manageHref,
   onOpenSupport,
   availableAgents,
   selectedAgentId,
@@ -262,6 +265,9 @@ export function ChatHeader({
     { type: "divider" as const },
     ...(onOpenLockbox
       ? [{ key: "lockbox", icon: <LockOutlined />, label: "Lockbox", onClick: onOpenLockbox }]
+      : []),
+    ...(manageHref
+      ? [{ key: "manage", icon: <ControlOutlined />, label: <a href={manageHref}>Manage</a> }]
       : []),
     ...settingsMenuItems,
     { type: "divider" as const },

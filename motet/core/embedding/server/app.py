@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-18
 
 Description:
     FastAPI application for the sibling embedding server. It exposes text
@@ -26,7 +26,10 @@ Notes:
     - The server loads the configured text model and runs one embedding at
       startup, before it accepts requests, so the first caller after a restart
       does not pay the model load. ``/healthz`` answers only once that is done.
-    - ``/healthz`` includes ``motet_version`` for stack version inspection.
+    - ``/healthz`` includes ``motet_version`` for stack version inspection, and
+      ``machine`` and ``text_backbone`` (``int8-x86``, ``int8-qnnpack`` or
+      ``float32``): what this process embeds with. A search-quality
+      measurement is comparable only with one taken on the same pair.
     - A single-text request encodes on ``MOTET_EMBEDDING_SERVER_TEXT_THREADS``
       torch threads (default 1) and a batch request on
       ``MOTET_EMBEDDING_SERVER_BATCH_THREADS`` (default 4), each set on the
@@ -48,6 +51,7 @@ Notes:
 
 from __future__ import annotations
 
+import platform
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -126,6 +130,8 @@ def healthz() -> HealthResponse:
         model=backend.default_model,
         dimension=backend.get_embedding_dimension(),
         motet_version=get_version(),
+        machine=platform.machine().lower(),
+        text_backbone=backend.text_backbone(),
     )
 
 

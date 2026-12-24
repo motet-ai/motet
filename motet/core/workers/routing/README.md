@@ -132,14 +132,13 @@ flowchart TD
 
 ## Available Strategies
 
-`STRATEGY_REGISTRY` in `strategies/__init__.py` holds six strategies. The
+`STRATEGY_REGISTRY` in `strategies/__init__.py` holds five strategies. The
 router picks one per command from the routing context, in this order:
 
 | Key | Class | Selected when | Behavior |
 |-----|-------|---------------|----------|
 | `specific_worker` | `SpecificWorkerStrategy` (`strategies/specific.py`) | The command names a target worker or requires a specific worker | Routes to that worker if it is in the filtered set and ready |
 | `seat_spread` | `SeatSpreadStrategy` (`strategies/spread.py`) | The command carries a tenant id (or names a bundle's component) | Least `current_load` among the tenant's seats that passed the filters; seats tied at the lowest load taken in turn per tenant and component |
-| `fastest_response` | `FastestResponseStrategy` (`strategies/performance.py`) | Priority is `CRITICAL` | Lowest estimated response time, estimated from `current_load` |
 | `geographic_proximity` | `GeographicProximityStrategy` (`strategies/geographic.py`) | The context names a preferred region | Least loaded worker in that region, else least loaded overall |
 | `cost_optimized` | `CostOptimizedStrategy` (`strategies/cost.py`) | The context sets a max cost | Lowest `cost_per_hour` |
 | `least_loaded` | `LeastLoadedStrategy` (`strategies/load_based.py`) | Otherwise (the default) | Lowest `current_load` |
@@ -183,7 +182,6 @@ async def route_ai_command:
  # Create a command with tenant context; its component (core) comes from its type
  command = DistributedCommand(command_id="ai-inference-123",
  tenant_id="enterprise-customer-a",
- priority=8, # High priority
  timeout_seconds=120)
 
  # Route the command
@@ -227,7 +225,7 @@ async def advanced_routing_example:
  ])
 
  # Get a strategy instance by key
- strategy = get_strategy("fastest_response")
+ strategy = get_strategy("cost_optimized")
 
  # Initialize router
  router = WorkerRouter
@@ -237,7 +235,7 @@ async def advanced_routing_example:
 
  # Route with custom strategy
  decision = await router.route_command(command,
- strategy_override="fastest_response")
+ strategy_override="cost_optimized")
 
  return decision
 ```
@@ -522,9 +520,7 @@ flowchart TD
  B -->|Yes| C[specific_worker]
  B -->|No| D{Tenant id?}
  D -->|Yes| E[seat_spread]
- D -->|No| F{CRITICAL priority?}
- F -->|Yes| G[fastest_response]
- F -->|No| H{Preferred region?}
+ D -->|No| H{Preferred region?}
  H -->|Yes| I[geographic_proximity]
  H -->|No| J{Max cost?}
  J -->|Yes| K[cost_optimized]
@@ -547,7 +543,6 @@ graph TB
  F --> GF[GeographicFilter]
 
  S --> LB[Load-Based<br/>least_loaded]
- S --> P[Performance<br/>fastest_response]
  S --> G[Geographic<br/>geographic_proximity]
  S --> CO[Cost<br/>cost_optimized]
  S --> T[Spread<br/>seat_spread]

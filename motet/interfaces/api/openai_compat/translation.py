@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-05
+Last Modified: 2026-12-23
 
 Description:
     Translation between the OpenAI wire format and Motet canonical types for the
@@ -104,7 +104,7 @@ def facade_model_id(provider: str, registry_key: str) -> str:
     return f"{provider}/{registry_key}"
 
 
-def resolve_model(model: str, policy: FacadePolicy) -> Tuple[str, str, Any]:
+def resolve_model(model: str, policy: FacadePolicy, tenant_id: Optional[str] = None) -> Tuple[str, str, Any]:
     """Resolve a client model string to a registry entry, enforcing the allowlist.
 
     Accepts ``provider/registry_key`` and, when unambiguous, a bare
@@ -125,7 +125,7 @@ def resolve_model(model: str, policy: FacadePolicy) -> Tuple[str, str, Any]:
 
     matches = [
         (prov, registry_key, spec)
-        for prov, registry_key, spec in list_models_with_keys()
+        for prov, registry_key, spec in list_models_with_keys(tenant_id=tenant_id)
         if registry_key == key and (provider is None or prov == provider)
     ]
 
@@ -166,11 +166,11 @@ def resolve_model(model: str, policy: FacadePolicy) -> Tuple[str, str, Any]:
     return prov, registry_key, spec
 
 
-def allowed_models(policy: FacadePolicy) -> List[Tuple[str, str, Any]]:
-    """List registry entries this credential may use."""
+def allowed_models(policy: FacadePolicy, tenant_id: Optional[str] = None) -> List[Tuple[str, str, Any]]:
+    """List registry entries this credential may use, its organization's endpoints included."""
     return [
         (provider, key, spec)
-        for provider, key, spec in list_models_with_keys()
+        for provider, key, spec in list_models_with_keys(tenant_id=tenant_id)
         if policy.allows_model(provider, key)
     ]
 

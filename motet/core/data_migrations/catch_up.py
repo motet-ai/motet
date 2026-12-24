@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-18
 
 Description:
     A deploy's run leaves every sleeping tenant Valkey asleep and gives
@@ -38,6 +38,7 @@ Dependencies:
     - motet.core.data_migrations.at_wake: ``catching_up``, so the catch-up's own wake runs no migration
     - motet.core.distributed.tenant_valkey_sleep: whether a Valkey sleeps, its wake and its sleep
     - motet.core.distributed.redis_manager: the per-tenant migration lease (``DistributedLock``)
+    - motet.core.workers.platform_member: the member's token the lease carries
     - motet.core.workers.concurrency_primitives: the pass's pool
 
 Usage:
@@ -46,7 +47,7 @@ Usage:
     result = catch_up_tenant(ctx, record, "acme")      # one tenant, now
     result.ok, result.ran, result.left, result.reslept
     report = migrate_asleep_pass(ctx, record)          # the platform job's pass
-    behind_report(record)  # {"tenants": {"acme": ["0034_x"]}, "pass_runs": True, "pass_will_run": True, ...}
+    behind_report(record, redis)  # {"tenants": {"acme": ["0034_x"]}, "failed": {"acme": "0034_x: ..."}, ...}
 
 Notes:
     - Settings: ``MOTET_TENANT_VALKEY_MIGRATE_ASLEEP`` (on by default) turns
@@ -59,8 +60,14 @@ Notes:
       logged at error.
     - With sleep off (``MOTET_TENANT_VALKEY_SLEEP``) the pass does nothing:
       a deploy migrates every tenant.
-    - The lease is ``lock:platform:tenant_migrate:{T}``. A pass that finds it
-      held skips the tenant (its rows wait for the next pass).
+    - The lease is ``lock:platform:tenant_migrate:{T}`` (``take_lease``). A
+      pass that finds it held skips the tenant (its rows wait for the next
+      pass). A lost platform member's leases are dropped within seconds.
+    - A catch-up reaches its own tenant's Valkey and the platform's, never
+      another tenant's (``runner.run_checked``, ``plane_router.covering``):
+      tenants caught up side by side cannot fail each other.
+    - Why a tenant's last try failed is kept in
+      ``motet:data_migrations:catch_up_failed`` until it succeeds.
     - The pass holds the stack's migration lock (``try_locked``) for its
       span, so it never runs beside a deploy's run; a run that starts during
       a pass waits for it. A pass that finds the lock held does nothing.
@@ -72,6 +79,9 @@ Notes:
       tenant that keeps failing goes behind the others.
     - A pending id this build's registry does not hold fails the tenant: the
       row is kept for the build that has it.
+      The re-key step (``REKEY_ID``, recorded by an emergency key rotation)
+      is not a registry migration: it runs first, before any registry row,
+      through ``motet.core.retrieval.rekey.rekey_tenant``.
     - Unreadable records fail a tenant's migration unless the id is in
       ``accept_unreadable`` (the command line's ``catch-up --tenant T
       --accept-unreadable ID``); the pass never accepts them.
@@ -94,10 +104,11 @@ import structlog
 from motet.core.data_migrations.base import DataMigration, MigrationContext
 from motet.core.data_migrations.record import DataMigrationRecord
 from motet.core.data_migrations.runner import (
-    INDEX_CHECK_ID, IndexCheck, MigrationFailed, counts, index_checker, run_checked, run_index_check,
+    INDEX_CHECK_ID, REKEY_ID, IndexCheck, MigrationFailed, counts, index_checker, run_checked, run_index_check,
 )
 from motet.core.distributed.tenant_keys import normalize_tenant_id, product_key, scoped_lock_key
 from motet.core.utils.env import env_flag, env_int
+from motet.core.utils.redis_decode import redis_text
 
 logger = structlog.get_logger(__name__)
 
@@ -113,9 +124,29 @@ TRIED_KEY = product_key("data_migrations:catch_up_tried")
 LEASE_TTL_SECONDS = 1800
 
 
+MIGRATE_LOCK_PREFIX = scoped_lock_key(None, "tenant_migrate:")
+# Why each tenant's last catch-up failed (a hash); a tenant that caught up, or has nothing pending, is not in it.
+FAILED_KEY = product_key("data_migrations:catch_up_failed")
+FAILURE_CHARS = 300
+
+
 def lease_key(tenant_id: str) -> str:
     """``lock:platform:tenant_migrate:{T}``: one migrator a tenant."""
-    return scoped_lock_key(None, f"tenant_migrate:{normalize_tenant_id(tenant_id)}")
+    return f"{MIGRATE_LOCK_PREFIX}{normalize_tenant_id(tenant_id)}"
+
+
+def take_lease(tenant_id: str) -> Any:
+    """The tenant's migration lease, or None while another migrator holds it.
+
+    Taken on a platform member it carries the member's token, so a member
+    that dies holding it loses it within seconds (``platform_member.sweep``),
+    not at the end of its TTL.
+    """
+    from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
+    from motet.core.workers.platform_member import member_lock_holder
+
+    return acquire_distributed_lock_sync(client_id="tenant_migrate", lock_key=lease_key(tenant_id),
+                                         lock_value=member_lock_holder(), ttl_seconds=LEASE_TTL_SECONDS)
 
 
 @dataclass
@@ -173,6 +204,20 @@ def _stamp(ctx: MigrationContext, tenant_id: str) -> bool:
     return True
 
 
+def _rekey(ctx: MigrationContext, tenant_id: str) -> List[Dict[str, Any]]:
+    """The tenant's re-key step; any failure is the step's (``MigrationFailed``), so its row stays pending."""
+    from motet.core.retrieval.rekey import rekey_tenant
+
+    try:
+        return rekey_tenant(ctx, tenant_id)
+    except MigrationFailed:
+        raise
+    except Exception as exc:
+        logger.error("tenant_rekey_failed", tenant_id=tenant_id, error=str(exc), error_type=type(exc).__name__,
+                     exc_info=True)
+        raise MigrationFailed(REKEY_ID, f"{type(exc).__name__}: {exc}") from exc
+
+
 def run_tenant_pending(ctx: MigrationContext, record: DataMigrationRecord, tenant_id: str, pending: List[str],
                        registry: Sequence[DataMigration], check: IndexCheck, accept: frozenset,
                        result: CatchUpResult) -> None:
@@ -181,8 +226,15 @@ def run_tenant_pending(ctx: MigrationContext, record: DataMigrationRecord, tenan
     The pass runs every pending row; a wake (``at_wake``) only its ``at_wake`` ones.
     """
     known = {m.id for m in registry}
-    unknown = [m for m in pending if m != INDEX_CHECK_ID and m not in known]
+    unknown = [m for m in pending if m not in (INDEX_CHECK_ID, REKEY_ID) and m not in known]
     one = replace(ctx, tenants=[tenant_id])
+    if REKEY_ID in pending:
+        # Search under the tenant's new key comes before any migration reads or writes it.
+        rows = _rekey(one, tenant_id)
+        record.clear_pending(tenant_id, [REKEY_ID])
+        result.ran.append(REKEY_ID)
+        logger.info("data_migration_tenant_caught_up_one", tenant_id=tenant_id, migration=REKEY_ID,
+                    counts=counts(rows))
     for migration in registry:
         if migration.id not in pending:
             continue
@@ -210,6 +262,7 @@ def catch_up_tenant(
     check_indexes: Optional[IndexCheck] = None,
     accept_unreadable: Iterable[str] = (),
     seat_registry: Any = None,
+    only: Optional[Iterable[str]] = None,
 ) -> CatchUpResult:
     """Bring ``tenant_id`` up to the stack's migrations, under its migration lease.
 
@@ -217,16 +270,16 @@ def catch_up_tenant(
     check over it, stamps the stack's generation when nothing is left, and
     puts a Valkey that slept back to sleep at once. A failure is in
     ``result.failure`` (logged at error); the tenant keeps the rows not run.
+    ``only`` runs just those of its pending rows and leaves the rest
+    pending (an emergency key rotation runs its re-key step alone).
     """
     from motet.core.data_migrations.at_wake import catching_up
-    from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
     from motet.core.distributed.tenant_valkey_sleep import valkey_asleep, wake, wake_cause, waking
 
     tid = normalize_tenant_id(tenant_id)
     result = CatchUpResult(tenant_id=tid)
     started = time.perf_counter()
-    lease = acquire_distributed_lock_sync(client_id="tenant_migrate", lock_key=lease_key(tid),
-                                          ttl_seconds=LEASE_TTL_SECONDS)
+    lease = take_lease(tid)
     if lease is None:
         result.skipped = "another migrator holds the tenant's migration lease"
         logger.info("data_migration_catch_up_skipped", tenant_id=tid, reason=result.skipped)
@@ -240,6 +293,9 @@ def catch_up_tenant(
                 if result.was_asleep:
                     wake(tid)
                 pending = record.pending(tid).get(tid, [])
+                if only is not None:
+                    wanted = set(only)
+                    pending = [m for m in pending if m in wanted]
                 run_tenant_pending(ctx, record, tid, pending, _registry(registry), index_checker(check_indexes),
                                    frozenset(accept_unreadable), result)
         except MigrationFailed as failure:
@@ -252,13 +308,14 @@ def catch_up_tenant(
         if result.failure is None and not result.left:
             result.stamped = _stamp(ctx, tid)
         if result.was_asleep:
-            result.reslept = _resleep(tid, seat_registry)
+            result.reslept = resleep(tid, seat_registry)
     finally:
         try:
             lease.release_sync()
         except Exception as exc:
             logger.warning("data_migration_catch_up_lease_release_failed", tenant_id=tid, error=str(exc))
     result.duration_ms = round((time.perf_counter() - started) * 1000)
+    _note_failure(ctx.redis, tid, result.failure)
     if result.failure is not None:
         logger.error("tenant_valkey_migration_failed", tenant_id=tid, migration=result.failure.migration_id,
                      reason=result.failure.reason, left=result.left, note="retried on the next pass")
@@ -269,7 +326,29 @@ def catch_up_tenant(
     return result
 
 
-def _resleep(tenant_id: str, seat_registry: Any) -> str:
+def _note_failure(redis: Any, tenant_id: str, failure: Optional[MigrationFailed]) -> None:
+    """Keep why the tenant's catch-up failed for ``behind_report``, or forget an earlier failure; never raises."""
+    try:
+        if failure is None:
+            redis.hdel(FAILED_KEY, tenant_id)
+        else:
+            redis.hset(FAILED_KEY, tenant_id, f"{failure.migration_id}: {failure.reason}"[:FAILURE_CHARS])
+    except Exception as exc:
+        logger.warning("data_migration_catch_up_failure_not_kept", tenant_id=tenant_id, error=str(exc),
+                       error_type=type(exc).__name__, note="the log has the reason")
+
+
+def _failures(redis: Any, tenants: Iterable[str]) -> Dict[str, str]:
+    """Why the last catch-up of each of ``tenants`` failed, for those whose did (empty when it cannot be read)."""
+    try:
+        kept = {redis_text(t): redis_text(reason) for t, reason in (redis.hgetall(FAILED_KEY) or {}).items()}
+    except Exception as exc:
+        logger.warning("data_migration_catch_up_failures_unread", error=str(exc), error_type=type(exc).__name__)
+        return {}
+    return {t: kept[t] for t in sorted(tenants) if t in kept}
+
+
+def resleep(tenant_id: str, seat_registry: Any = None) -> str:
     """Put a tenant the catch-up woke back to sleep; the answer, or why the sleep failed (logged)."""
     from motet.core.distributed.tenant_valkey_sleep import sleep_now
 
@@ -340,16 +419,18 @@ def pass_state(now: Optional[datetime] = None) -> PassState:
     return PassState(True, True)
 
 
-def behind_report(record: DataMigrationRecord, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+def behind_report(record: DataMigrationRecord, redis: Any, *, now: Optional[datetime] = None) -> Dict[str, Any]:
     """The tenants behind the stack's migrations (their pending rows) and whether the pass will catch them up.
 
+    ``failed`` says why the last try of each of them failed, where it did.
     ``finish-deploy`` reads it (``python -m motet.core.data_migrations
     behind``) before the contract phase. ``pass_will_run`` False means
     nothing but the ``catch-up`` command clears the rows.
     """
     state = pass_state(now)
-    return {"tenants": record.pending(), "pass_runs": state.runs, "pass_will_run": state.will_run,
-            "pass_reason": state.reason}
+    pending = record.pending()
+    return {"tenants": pending, "pass_runs": state.runs, "pass_will_run": state.will_run,
+            "pass_reason": state.reason, "failed": _failures(redis, pending) if pending else {}}
 
 
 def _tried(redis: Any) -> Dict[str, float]:
@@ -390,6 +471,7 @@ def migrate_asleep_pass(
         gone = [t for t in tried if t not in pending]
         if gone:
             ctx.redis.zrem(TRIED_KEY, *gone)
+            ctx.redis.hdel(FAILED_KEY, *gone)
         if not pending:
             return {"status": "success", "tenants": 0, "pending_tenants": 0}
         picked = pick_tenants(pending, tried, k)
@@ -432,4 +514,4 @@ def migrate_asleep_pass(
 
 __all__ = ["BEHIND_MARKER", "CatchUpResult", "DEFAULT_BATCH", "ENV_BATCH", "ENV_HOURS", "ENV_ON", "TRIED_KEY", "catch_up_tenant",
            "PassState", "behind_report", "lease_key", "migrate_asleep_pass", "parse_hours", "pass_state",
-           "pick_tenants", "run_tenant_pending", "within_hours"]
+           "pick_tenants", "resleep", "run_tenant_pending", "take_lease", "within_hours"]

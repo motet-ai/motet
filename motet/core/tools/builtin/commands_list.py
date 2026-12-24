@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-29
+Last Modified: 2026-12-17
 
 Description:
     Commands list tool for the Motet distributed framework.
@@ -38,7 +38,7 @@ Notes:
     - Lists available command types from command_type_registry
     - Bundle commands are registered in the worker's in-memory registry by the
       bundle sync (sync_installs), so they appear here automatically
-    - Includes command metadata (timeout, priority, streaming)
+    - Includes command metadata (timeout, streaming)
     - Shows data class schema information
     - Supports filtering by name, implementation type, bundle
     - Returns example command_data structures
@@ -64,7 +64,7 @@ class CommandsListParams(BaseModel):
     implementation_type: Optional[str] = Field(default=None, description="Filter by implementation type: 'class' or 'decorator'")
     bundle_id: Optional[str] = Field(default=None, description="Filter by bundle ID (manifest name)")
     include_schema: bool = Field(default=False, description="Include JSON schema for command data classes")
-    include_metadata: bool = Field(default=True, description="Include command metadata (timeout, priority, streaming)")
+    include_metadata: bool = Field(default=True, description="Include command metadata (timeout, streaming)")
     include_example: bool = Field(default=True, description="Include example command_data structure")
     limit: Optional[int] = Field(default=100, ge=1, le=500, description="Maximum number of commands to return")
     offset: int = Field(default=0, ge=0, description="Number of commands to skip")

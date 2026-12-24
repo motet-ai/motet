@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-23
 
 Description:
     Await official async provider SDKs from sync adapter methods. On a Taskiq
@@ -55,6 +55,9 @@ Notes:
       loop and builds new clients. A snapshot drops every cached client
       (``sdk_clients`` in ``snapshot_state``). Off-portal awaits reuse one
       loop so a stream can be read after it is created.
+    - A call to an address someone configured (a model endpoint, or a key
+      with its own ``base_url``) passes ``endpoint_ranges`` and goes through
+      ``endpoint_client``.
 """
 
 from __future__ import annotations
@@ -65,7 +68,7 @@ import inspect
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, Optional, Sequence, Set, Tuple
 
 import structlog
 
@@ -158,6 +161,9 @@ def _cached_or_build(cache: "OrderedDict[Any, Any]", key: Any, factory: Any) -> 
         return client
 
 
+_ENDPOINT_CONNECT_SECONDS = 10.0
+
+
 def sdk_client_policy() -> Dict[str, Any]:
     """``timeout`` and ``max_retries`` for a provider SDK client, from Config (not the SDK defaults)."""
     from motet.core.config import get_config
@@ -169,12 +175,37 @@ def sdk_client_policy() -> Dict[str, Any]:
     }
 
 
+def _guarded(endpoint_ranges: Optional[Sequence[str]], policy: Dict[str, Any]) -> Dict[str, Any]:
+    """``http_client`` and the connect timeout for a configured address; nothing for a provider's own.
+
+    ``endpoint_ranges`` is None for a provider's own address. Otherwise the client
+    connects only to public addresses and to those ranges, and follows no redirect.
+    """
+    if endpoint_ranges is None:
+        return {}
+    from motet.core.models.endpoint_addresses import parse_private_ranges
+    from motet.core.models.endpoint_client import guarded_http_client
+
+    import openai
+
+    # A typed-in address may answer nothing; give up on connecting long before a reply would time out.
+    timeout = openai.Timeout(policy["timeout"], connect=min(_ENDPOINT_CONNECT_SECONDS, policy["timeout"]))
+    return {"http_client": guarded_http_client(parse_private_ranges(list(endpoint_ranges)), timeout=policy["timeout"]),
+            "timeout": timeout}
+
+
+def _frozen_ranges(endpoint_ranges: Optional[Sequence[str]]) -> Optional[Tuple[str, ...]]:
+    return None if endpoint_ranges is None else tuple(endpoint_ranges)
+
+
 def build_async_openai(
     *,
     api_key: Optional[str],
     base_url: Optional[str] = None,
     organization: Optional[str] = None,
     project: Optional[str] = None,
+    default_headers: Optional[Dict[str, str]] = None,
+    endpoint_ranges: Optional[Sequence[str]] = None,
 ) -> Any:
     """Construct or reuse the official AsyncOpenAI client, with Motet's timeout and retry policy."""
     try:
@@ -183,16 +214,22 @@ def build_async_openai(
         raise RuntimeError("openai package not available") from exc
 
     def _build() -> Any:
-        kwargs: Dict[str, Any] = {"api_key": api_key, **sdk_client_policy()}
+        policy = sdk_client_policy()
+        kwargs: Dict[str, Any] = {"api_key": api_key, **policy, **_guarded(endpoint_ranges, policy)}
         if base_url:
             kwargs["base_url"] = base_url
         if organization:
             kwargs["organization"] = organization
         if project:
             kwargs["project"] = project
+        if default_headers:
+            kwargs["default_headers"] = dict(default_headers)
         return AsyncOpenAI(**kwargs)
 
-    return _cached_or_build(_openai_clients, (api_key, base_url or None, organization or None, project or None), _build)
+    # The headers can carry the sign-in, so they are part of whose client this is.
+    key = (api_key, base_url or None, organization or None, project or None,
+           tuple(sorted((default_headers or {}).items())), _frozen_ranges(endpoint_ranges))
+    return _cached_or_build(_openai_clients, key, _build)
 
 
 def build_async_anthropic(
@@ -200,6 +237,7 @@ def build_async_anthropic(
     api_key: Optional[str],
     default_headers: Optional[Dict[str, str]] = None,
     base_url: Optional[str] = None,
+    endpoint_ranges: Optional[Sequence[str]] = None,
 ) -> Any:
     """Construct or reuse the official AsyncAnthropic client."""
     try:
@@ -209,12 +247,15 @@ def build_async_anthropic(
     header_items = tuple(sorted((default_headers or {}).items()))
 
     def _build() -> Any:
-        kwargs: Dict[str, Any] = {"api_key": api_key, "default_headers": default_headers, **sdk_client_policy()}
+        policy = sdk_client_policy()
+        kwargs: Dict[str, Any] = {"api_key": api_key, "default_headers": default_headers, **policy,
+                                  **_guarded(endpoint_ranges, policy)}
         if base_url:
             kwargs["base_url"] = base_url
         return AsyncAnthropic(**kwargs)
 
-    return _cached_or_build(_anthropic_clients, (api_key, header_items, base_url or None), _build)
+    key = (api_key, header_items, base_url or None, _frozen_ranges(endpoint_ranges))
+    return _cached_or_build(_anthropic_clients, key, _build)
 
 
 def build_gemini_client(*, api_key: Optional[str]) -> Any:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-23
 
 Description:
     Tone and emotional state analysis command using LLM.
@@ -24,7 +24,7 @@ Usage:
         conversation_id="conv-456",
         data=ToneAnalysisData(
             user_text="I'm frustrated with this issue",
-            analysis_model="gpt-4o-mini"
+            analysis_model="gpt-6-luna"
         )
     )
     result = motet.do(command)
@@ -45,18 +45,19 @@ import structlog
 from typing import Dict, Any
 from motet import motet
 from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
-from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     ToneAnalysisData,
     ToneAnalysisResult,
 )
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Detect user tone and emotional state from the message to adapt reply style and urgency.",
-    timeout_seconds=30, priority=EventPriority.NORMAL)
+    timeout_seconds=30)
 def tone_analysis(
     data: ToneAnalysisData) -> Dict[str, Any]:
     """

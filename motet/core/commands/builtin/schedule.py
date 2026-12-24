@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-01
+Last Modified: 2026-12-17
 
 Description:
     Distributed scheduling command system for the Motet distributed framework.
@@ -21,7 +21,7 @@ Dependencies:
     - Scheduled command manager
     - motet.core.bundles.installed_commands / hosted_proxies: a bundle
       target's descriptor from the tenant's install, and the proxy built from it
-    - motet.core.commands.api_exposure: which core commands a schedule may run
+    - motet.core.commands.open_to: which core commands a schedule may run
     - jsonschema: a bundle target's data against its descriptor's schema
 
 Usage:
@@ -91,7 +91,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, Optional, Tuple, Type
 from datetime import datetime, timedelta, timezone
 
 import structlog
@@ -100,7 +100,7 @@ from motet.core.commands.distributed import DistributedCommand
 
 from motet import motet
 from motet.core.commands.command_data_classes import ScheduleChangeData, ScheduleData, ScheduleListData
-from motet.core.workers.observers import EventPriority
+from motet.core.commands.open_to import OpenTo
 from motet.core.distributed.tenant_keys import is_platform_tenant_id, normalize_tenant_id
 from motet.core.orchestration.turn.turn_context import strip_turn_stamps
 
@@ -144,7 +144,7 @@ def resolve_schedule_target(
 
     - A bare name (no dot) is a core command: ``agent_turn`` is ``core.agent_turn``.
     - A ``core.`` name must be a command any member may run
-      (``api_exposure.schedule_target_refusal``), and is looked up in this
+      (``open_to.schedule_target_refusal``), and is looked up in this
       process's command registry.
     - A ``<namespace>.<command>`` name must be a command of the version the
       tenant runs of the installed bundle that serves it
@@ -173,7 +173,7 @@ def resolve_schedule_target(
         if registration is None:
             raise ScheduleTargetError(f"Unknown core command: {name}")
         # The platform worker sends the target with no gateway stamp: only what any member may run.
-        from motet.core.commands.api_exposure import schedule_target_refusal
+        from motet.core.commands.open_to import schedule_target_refusal
 
         refused = schedule_target_refusal(name)
         if refused:
@@ -224,6 +224,8 @@ def _check_descriptor_data(command_type: str, schema: Dict[str, Any], data: Dict
 class ScheduleCommand(DistributedCommand):
     """Schedule a Motet command for later or recurring execution: once now, once after a delay, or on a cron or interval recurrence; list and manage schedules."""
 
+    open_to = OpenTo.AUTHORS
+
     #: Whether the schedule counts toward the person's and the organization's caps. Only the platform's own
     #: reconcile of a bundle's declared schedules, which runs this command in-process, sets it False; nothing a
     #: request carries does.
@@ -235,9 +237,6 @@ class ScheduleCommand(DistributedCommand):
     def _get_default_timeout(self) -> int:
         return 30  # Schedule operations should be fast
     
-    def _get_default_priority(self) -> int:
-        return EventPriority.NORMAL
-    
     def _setup_command_specifics(self):
         """Set up command-specific configuration"""
         # The platform worker holds the schedule record: ``core.schedule`` is
@@ -246,8 +245,6 @@ class ScheduleCommand(DistributedCommand):
         if hasattr(self.data, 'schedule_type') and self.data.schedule_type:
             from motet.core.commands.distributed_types import parse_schedule_type
             self.distributed_context.schedule_type = parse_schedule_type(self.data.schedule_type)
-        # Worker targeting on ScheduleData applies to the scheduled target
-        # command (applied in _do_execute), not to this ScheduleCommand itself.
     
     def _do_execute(self, worker_context: Dict[str, Any]) -> Dict[str, Any]:
         """Store the schedule; a ``BaseCommandResponse`` whose data names the schedule id."""
@@ -285,13 +282,7 @@ class ScheduleCommand(DistributedCommand):
                 project_id=self.distributed_context.project_id,
                 trace_id=self.distributed_context.trace_id,
                 timeout_seconds=self.data.timeout_seconds,
-                priority=self.data.priority,
                 max_retries=self.data.max_retries,
-                # Worker targeting
-                target_worker_id=self.data.target_worker_id,
-                preferred_worker_ids=self.data.preferred_worker_ids,
-                worker_affinity=self.data.worker_affinity,
-                avoid_worker_ids=self.data.avoid_worker_ids
             )
 
             # Write schedule_context into envelope metadata so scheduled runs retain
@@ -390,8 +381,7 @@ class ScheduleCommand(DistributedCommand):
     ) -> Dict[str, Any]:
         """Dispatch an immediate schedule's target fire-and-forget (issue #129).
 
-        Routes the target through the worker router (honoring
-        ``target_worker_id`` and ``worker_affinity``), enqueues it
+        Routes the target through the worker router, enqueues it
         with its own per-command time limits, and returns dispatch info
         without waiting for completion. The schedule record is then marked
         COMPLETED — matching ``check_delayed_schedules`` semantics — so the
@@ -418,9 +408,7 @@ class ScheduleCommand(DistributedCommand):
                 f"Immediate schedule {schedule_id}: worker router unavailable for dispatch"
             )
 
-        routing_decision = router.route_command(
-            target_command, target_worker_id=self.data.target_worker_id
-        )
+        routing_decision = router.route_command(target_command)
         selected_worker = routing_decision.selected_worker
         if not selected_worker or not selected_worker.get("worker_id"):
             reason = str(routing_decision.error or "no suitable workers available")
@@ -504,7 +492,7 @@ class ScheduleCommand(DistributedCommand):
 
         return should_wake_for(
             tenant_id=str(getattr(target_command.distributed_context, "tenant_id", "") or ""),
-            target_worker_id=self.data.target_worker_id,
+            target_worker_id=None,
             error=reason,
             command_type=str(target_command.get_command_type()),
         )
@@ -616,12 +604,7 @@ class ScheduleCommand(DistributedCommand):
             "timezone": self.data.timezone,
             "interval_seconds": self.data.interval_seconds,
             "timeout_seconds": self.data.timeout_seconds,
-            "priority": self.data.priority,
             "max_retries": self.data.max_retries,
-            "target_worker_id": self.data.target_worker_id,
-            "preferred_worker_ids": self.data.preferred_worker_ids,
-            "worker_affinity": self.data.worker_affinity,
-            "avoid_worker_ids": self.data.avoid_worker_ids
         })
         return base_dict
 
@@ -652,12 +635,7 @@ class ScheduleCommandService:
         recurring_until: Optional[Any] = None,
         timeout_seconds: int = 300,
         timezone: Optional[str] = None,
-        priority: int = 5,
         max_retries: int = 3,
-        target_worker_id: Optional[str] = None,
-        preferred_worker_ids: Optional[List[str]] = None,
-        worker_affinity: Optional[str] = None,
-        avoid_worker_ids: Optional[List[str]] = None,
         schedule_context: Optional[Dict[str, Any]] = None,
         **distributed_params
     ) -> ScheduleCommand:
@@ -680,12 +658,7 @@ class ScheduleCommandService:
             max_executions=max_executions,
             recurring_until=recurring_until,
             timeout_seconds=timeout_seconds,
-            priority=priority,
             max_retries=max_retries,
-            target_worker_id=target_worker_id,
-            preferred_worker_ids=preferred_worker_ids or [],
-            worker_affinity=worker_affinity,
-            avoid_worker_ids=avoid_worker_ids or [],
             schedule_context=schedule_context,
         )
         
@@ -709,6 +682,7 @@ def _requester(motet: Any, command: str) -> Optional[str]:
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description=(
         "Suspend, resume, cancel or delete one of the caller's schedules. Runs on the platform worker, "
         "which holds the schedule record."
@@ -735,6 +709,7 @@ def schedule_change(data: ScheduleChangeData, motet: Any = None) -> Dict[str, An
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description=(
         "List the caller's schedules (its tenant and project; its own when it names a principal). Runs on the "
         "platform worker, which holds the schedule record."

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-18
 
 Description:
     The stack's text model is EmbeddingGemma 2 (768 dimensions, query and
@@ -179,9 +179,10 @@ def reembed_memory_vectors(redis: Any, binary: Any, encryption_service: Any, *, 
             embedder = _default_embedder()
         vectors = embedder([row.content or "" for _s, row, _t, _l in pending])
         for (store, row, tenant_id, logical), vector in zip(pending, vectors):
-            stored = transform_for(encryption_service, tenant_id, project_id=(row.project_id or "") or "none",
-                                   surface=SURFACE_MEMORY, dim=dim).apply(vector)
-            _rewrite_with_retries(binary, tenant_id, logical, vector_row_mapping(row, float32_bytes(stored)))
+            transform = transform_for(encryption_service, tenant_id, project_id=(row.project_id or "") or "none",
+                                      surface=SURFACE_MEMORY, dim=dim)
+            _rewrite_with_retries(binary, tenant_id, logical, vector_row_mapping(
+                row, float32_bytes(transform.apply(vector)), derivation_version=transform.derivation_version))
         pending.clear()
 
     for raw in scan_each_tenant(redis, f"{prefix}*", platform=True, count=1000):

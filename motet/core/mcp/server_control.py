@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-21
 
 Description:
     What an operator's disable, enable and restart of an MCP server mean,
@@ -218,7 +218,7 @@ def server_statuses(tenant_id: str, *, redis_client: Any = None) -> List[MCPServ
     from motet.core.bundles.mcp_installs import installed_mcp_services
     from motet.core.distributed.seats.registry import STATE_RUNNING, get_seat_registry
     from motet.core.distributed.seats.roles import MCP_SERVER
-    from motet.core.distributed.tenant_valkey_sleep import skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
     from motet.core.mcp.remote_servers import is_remote, remote_auth_config
     from motet.core.security.vault_mcp_integration import person_entry
 
@@ -227,7 +227,7 @@ def server_statuses(tenant_id: str, *, redis_client: Any = None) -> List[MCPServ
         disabled = disabled_servers(tenant_id, redis_client=redis_client)
     except Exception as exc:
         # A tenant whose Valkey sleeps runs nothing and is never woken to be asked.
-        if skipped_asleep(exc, what="mcp_server_statuses", tenant_id=tenant_id):
+        if is_asleep_error(exc):
             return []
         raise
     now = time.time()

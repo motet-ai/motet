@@ -30,16 +30,16 @@ All REST APIs use the prefix `/api/v1/{resource}` and shared authentication (see
 | `/api/v1/tools` | List tools (`?tenant_id=` / `?project_id=` optional), MCP discover, plugin load |
 | `/api/v1/mcp` | Per-service MCP health and control (ops **MCP Servers** page) |
 | `/api/v1/workflows` | List, execute, validate/register/unregister/export `user.*` definitions; see [Workflows HTTP](#workflows-http) |
-| `/api/v1/workflows/runs` | List paused workflow runs (`?status=paused`) |
-| `/api/v1/workflows/runs/{workflow_run_id}` | Get a paused/running run summary |
+| `/api/v1/workflows/runs` | List the caller's paused workflow runs (`?status=paused`); every person's for the organization's admin |
+| `/api/v1/workflows/runs/{workflow_run_id}` | Get a paused/running run summary: the caller's own run, or any run for the organization's admin (who can also pause and cancel it, and cannot resume it) |
 | `/api/v1/workflows/runs/{workflow_run_id}/resume` | Resume with tagged payload (`kind`, observations/answers/decision); use `kind=operator` after an operator pause |
 | `/api/v1/workflows/runs/{workflow_run_id}/pause` | Operator pause (no-op if already paused; cooperative signal if running) |
 | `/api/v1/workflows/runs/{workflow_run_id}/cancel` | Cancel (immediate if paused; cooperative if running; cascades to nested child/parent) |
-| `/api/v1/schedules` | CRUD scheduled commands, suspend, resume. Create takes `max_executions` and `recurring_until` to end a schedule, refuses a timing more often than once a minute (`interval_seconds` under 60, a six-field cron: 400) and a create past the person's or the organization's schedule cap (409); list and detail show them beside `execution_count` |
+| `/api/v1/schedules` | CRUD scheduled commands, suspend, resume. Create takes `max_executions` and `recurring_until` to end a schedule, refuses a timing more often than once a minute (`interval_seconds` under 60, a six-field cron: 400) and a create past the person's or the organization's schedule cap (409); list and detail show them beside `execution_count`. A recurring schedule in the list has `repeats`, how often it fires in words |
 | `/api/v1/tasks` | Live orchestration tasks: list (`GET /live`), get, cooperative cancel (`POST /{task_id}/cancel`). Manage Tasks uses cancel on running rows. |
 | `/api/v1/workers` | Workers under the prefix: `/readiness`, `/health`, a worker's `/{worker_id}/start`, `/stop`, `/restart`, `/terminate` (the prefix itself answers nothing) |
 | `/api/v1/version` | Motet product versions for this API process, registered workers, and the configured sibling (embedding-server), plus a `skew` flag (authenticated) |
-| `/api/v1/models` | List models (includes `requires_api_key` / `has_api_key` / `key_source`), get/update model config. Catalog: [Supported models](./supported-models.md) |
+| `/api/v1/models` | List models (includes `requires_api_key` / `has_api_key` / `key_source` / `available`), get/update model config. Catalog: [Supported models](./supported-models.md) |
 | `/api/v1/vault` | Credentials (store, retrieve, list, delete), MCP environment/servers, health, stats, metrics |
 | `/api/v1/debug` | Task flow, commands, traces, routing stats (platform admin + `MOTET_DEBUG_MODE=true`) |
 | `GET /api/v1/health` | An organization's health for its admin (24 h unless `hours`): each agent's turns, failures and median reply; runs and failed runs by cause (agents, tools, files, handlers, other); agents that could not start; approvals waiting; what needs the admin now (`attention`). `/health/agents` (7 days) and `/health/connections` (people who must reconnect a service); `tenant_id` for a platform admin |
@@ -108,6 +108,8 @@ Details for a given resource live in the corresponding topic (e.g. [Artifacts](.
 | 429 | `budget_exceeded` | A spending limit refused a model call: the organization's daily or monthly limit, or your own per-person limit. The message names which, its amount and when it resets (00:00 UTC, or the 1st of the month); a tenant admin can raise it |
 | 500 | `turn_failed`, `internal_error` | The work failed |
 | 400 | `invalid_request` | `/api/v1/chat`: the request cannot run as sent (Continue without `conversation_id`, an agent not allowed on the surface, an override with an invalid value) |
+| 409 | `turn_running` | `/api/v1/chat`: a turn is running in the conversation and the message cannot join it, or `if_running` is `refuse`. `task_id` names the turn |
+| 409 | `queue_full`, `not_queued` | Ten messages already wait in the conversation; the queued message named has started its turn or was deleted |
 | 400 | `invalid_redirect_uri` | `GET /api/v1/auth/login`: `redirect_uri` is not a path on this server |
 
 `/api/v1/chat`, `/api/v1/conversations`, `/api/v1/agents`, the project check on every request that works in a project, artifact upload (`POST /api/v1/artifacts`) and command execute use this shape. Validation errors from the request body stay FastAPI's `422` with `detail` as a list. On a seat, a command that raised also leaves a `runtime` line with its error in the tenant's [seat logs](#rest-api-endpoints-overview) (`/api/v1/logs?command_id=...`).
@@ -154,6 +156,42 @@ lower a limit but never raise or remove it. Other keys are ignored.
 `output_contract` and `max_tools`. Any other key is dropped and logged; model
 choice and limits go in `overrides`. Handoffs come from the agent's own
 `handoffs` list, never from the request.
+
+**`if_running`** says what to do when a turn is already running in the
+conversation. Leave it out and the message joins that turn: the agent reads it
+before its next step, and the request is answered with that turn's reply. The
+stream opens with a [`steered`](./chat-stream-reference.md#steered) frame, whose
+`not_applied` names settings the running turn did not take; with
+`stream: false` the reply names the turn in `joined_turn`.
+
+| `if_running` | With a turn running |
+|---|---|
+| (absent) | The message joins the running turn |
+| `queue` | `202` with `message_id`, `place` and `running_task_id`: the message gets a turn of its own, with this request's settings, after the running one. At most 10 wait in a conversation (`409 queue_full`) |
+| `interrupt` | The running turn is stopped, then the message runs |
+| `refuse` | `409 turn_running`, with the running turn's `task_id` |
+
+A message that needs a turn of its own kind (client tools, an output contract,
+`prefilled_tool_calls`, Continue, another agent or surface) cannot join and
+gets `409 turn_running`. With no turn running, every value starts one.
+
+**`mentions`** names other conversations the last user message is about:
+
+```json
+{
+  "messages": [{"role": "user", "content": "Ask the finance chat what is left for travel."}],
+  "conversation_id": "conv-abc",
+  "mentions": [{"conversation_id": "conv-finance"}]
+}
+```
+
+For this turn the agent may ask their agents (`core.ask_agent`) without the
+person confirming, and they read what the person wrote. Send only conversations
+the person picked. Up to 5, each another of the caller's conversations in the
+project; anything else is `400`.
+
+A conversation has one agent: a request on an existing conversation that names
+another `agent_id` is `400`.
 
 **Optional `prefilled_tool_calls`.** For a fully deterministic turn — where the
 caller already knows both the tool(s)/workflow(s) to run and their arguments —
@@ -226,9 +264,9 @@ Chat Explorer folds the stream with `reduceChatEvent` from `@motet/client`, a re
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | /api/v1/commands | List registered command types (`?tenant_id=` / `?project_id=` optional) |
+| GET | /api/v1/commands | List registered command types (`?tenant_id=` / `?project_id=` optional). Each row has `open_to`: `members`, `authors` or `internal` |
 | GET | /api/v1/commands/{command_type} | Describe one command and its schema |
-| POST | /api/v1/commands/{command_type}/execute | Run a command as you. Your bundle's commands and the member core commands (models, tools, memory, conversations, agents, workflows) are open to members; platform commands need the platform role (`api_access` on the describe route says which) |
+| POST | /api/v1/commands/{command_type}/execute | Run a command as you. Your bundle's commands and the core commands open to members (models, tools, memory, conversations, agents, workflows) run for any member; any other core command needs the platform role. `open_to` on the describe route says where a core command may be named: `members` (here, in a schedule, and everywhere an author may), `authors` (a workflow step, a turn hook or bundle code), or `internal` (only Motet sends it) |
 
 A command you published answers on its namespaced type; this one is the `text-tools` bundle from [Building your first command](./building-your-first-command.md):
 
@@ -246,10 +284,15 @@ Conversations are chat sessions for a principal in a tenant. The API lists, retr
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/v1/conversations` | List conversations (id, title, created_at, updated_at, optional agent_id, surface_id, turn_agent_id, and `parent_conversation_id` — null for root chats). Spawn children stay listed under the parent chat agent, set `turn_agent_id` to `core.subagent`, and set `parent_conversation_id` to the parent chat |
-| GET | `/api/v1/conversations/{id}` | Get conversation details (a page of history, counts, optional summary). The history is the newest `page_size` turns (default 50, at most 200), oldest message first; `cursor` (the previous answer's `next_cursor`) reads the turns before them, and `next_cursor` is null on the page that starts the conversation. History items are `user` and `assistant` messages; an assistant item's tools are its `tool_summaries` (name, status, `code` on failure, preview, and `output`, the end of what a command printed). History items may include `citations` (the turn's file citations, as on the `end` frame), `cost_usd`, `history_sent` (how much of the conversation the turn's model was sent, as on the `end` frame) `spawn_children` (child thinking, tool summaries, and cost when stored on the child) and `stopped` (true on a reply the person stopped: the text that had streamed); the conversation may include a priced `cost_usd` rollup, `turn_agent_id` when follow-up uses a different agent than the list scope, and `parent_conversation_id` (null for root chats) |
+| GET | `/api/v1/conversations/{id}` | Get conversation details (a page of history, counts, optional summary). The history is the newest `page_size` turns (default 50, at most 200), oldest message first; `cursor` (the previous answer's `next_cursor`) reads the turns before them, and `next_cursor` is null on the page that starts the conversation. History items are `user` and `assistant` messages; a `user` item an agent wrote has `inbox.sender` (`parent`, or `agent` for another conversation's, with `inbox.from_conversation_id` and `inbox.from_title`); an assistant item's tools are its `tool_summaries` (name, status, `code` on failure, preview, and `output`, the end of what a command printed). History items may include `citations` (the turn's file citations, as on the `end` frame), `cost_usd`, `history_sent` (how much of the conversation the turn's model was sent, as on the `end` frame) `spawn_children` (child thinking, tool summaries, and cost when stored on the child) and `stopped` (true on a reply the person stopped: the text that had streamed); the conversation may include a priced `cost_usd` rollup, `turn_agent_id` when follow-up uses a different agent than the list scope, and `parent_conversation_id` (null for root chats) |
 | PATCH | `/api/v1/conversations/{id}` | Rename conversation (body: `{"title": "..."}`) |
 | POST | `/api/v1/conversations/{id}/clear` | Clear conversation (registry + memory/vector) |
 | DELETE | `/api/v1/conversations/{id}` | Delete conversation and isolated descendants (same as clear) |
+| PUT | `/api/v1/conversations/{id}/queue/{message_id}` | Change what a queued message says (body: `{"text": "..."}`); it keeps its place and settings |
+| DELETE | `/api/v1/conversations/{id}/queue/{message_id}` | Take a message off the queue |
+| POST | `/api/v1/conversations/{id}/queue/{message_id}/send` | Send a queued message now. `outcome` is `joined` (the running turn, `task_id`), `started` (its own turn, `task_id`) or `held` |
+
+`GET /api/v1/conversations/{id}` lists your queued messages in `queue.messages`. `queue.held` says why the queue waits for you, or is null while it runs on its own: a turn that was stopped, failed or hit a limit holds it until you send or delete a message. A queued turn has no request of its own: the `end` frame of the turn before it names it in `next_task_id`, and `GET /api/v1/tasks/{task_id}/events` follows it. The queue routes answer `409 not_queued` once a message's turn has started.
 
 New conversations are created implicitly when starting a chat with a new conversation ID; no separate create endpoint. Until its first turn, an ID is unknown: `GET`, `PATCH`, `clear` and `DELETE` of it answer `404` with code `conversation_not_found` (a client that mints IDs treats that as an empty new chat). Another principal's conversation is `403`. When the list or history cannot be read the answer is `503` with a code and retry hint, never an empty list or history.
 
@@ -296,7 +339,7 @@ A credential is bound to one of three depths when it is created, and that bindin
 | **Best for** | Open WebUI, SDKs, CLIs, “just give me models” | Server-side Motet/MCP tools without memory/RAG | Cursor / IDE backends that want Motet memory, tools, and client IDE tools together |
 | **Cookbook** | [`openai-gateway`](../../motet-sdk/examples/bundles/openai-gateway/) | Same gateway setup + allowlist + `--facade-mode hosted_tools` | [`cursor`](../../motet-sdk/examples/bundles/cursor/) |
 
-Mode selection, most specific first: request `motet_mode` / `X-Motet-Facade-Mode` (only when `MOTET_OPENAI_COMPAT_ALLOW_REQUEST_MODE_OVERRIDE=true`), then a model-id suffix such as `openai/gpt-4o-mini:agent`, then the service-account binding. The bound mode remains the ceiling.
+Mode selection, most specific first: request `motet_mode` / `X-Motet-Facade-Mode` (only when `MOTET_OPENAI_COMPAT_ALLOW_REQUEST_MODE_OVERRIDE=true`), then a model-id suffix such as `openai/gpt-6-luna:agent`, then the service-account binding. The bound mode remains the ceiling.
 
 Bind mode and model access when you mint the token. The facade needs an `api` token: the default `deploy` scope reaches only the deploy routes.
 
@@ -306,10 +349,10 @@ motet service-account create \
     --tenant acme \
     --scope api \
     --facade-mode passthrough \
-    --allowed-models openai/gpt-4o-mini,anthropic/*
+    --allowed-models openai/gpt-6-luna,anthropic/*
 ```
 
-Model access is deny-by-default: a token with no allowlist can call nothing. To pick a weaker mode per request, append it to the model string, for example `openai/gpt-4o-mini:passthrough`.
+Model access is deny-by-default: a token with no allowlist can call nothing. To pick a weaker mode per request, append it to the model string, for example `openai/gpt-6-luna:passthrough`.
 
 ### Sessions and correlation
 

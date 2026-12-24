@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-09
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Calls waiting for approval under the organization's tool policy
@@ -17,7 +17,8 @@
  *     - Review opens a request (GET /api/v1/approvals/{id}; the read is
  *       recorded in Audit): each call of the waiting step with its tool and
  *       arguments; the waiting calls' arguments can be edited before
- *       approving. Approve runs them as shown (the edit is recorded with the
+ *       approving. A call its tool describes leads with that description (what
+ *       it runs, when and how often), its arguments under "Details". Approve runs them as shown (the edit is recorded with the
  *       original); Reject refuses them with an optional note the agent
  *       reads. Either resumes the person's turn; the reply lands in their
  *       chat. A request nobody decides in 24 hours expires as a refusal.
@@ -43,7 +44,7 @@ import type { ColumnsType } from "antd/es/table";
 import { CheckCircleOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRecordsRefetch } from "../hooks/useRecordsRefetch";
-import type { Authority } from "@motet/ui-common";
+import { CallSummaryView, type Authority } from "@motet/ui-common";
 import { message } from "../antdApp";
 import { PrincipalName } from "../components/PrincipalName";
 import {
@@ -57,6 +58,7 @@ import {
   fetchApprovals,
   openApproval,
   rejectRequest,
+  type ApprovalCall,
   type ApprovalDetail,
   type ApprovalView,
 } from "../api/oversight";
@@ -216,6 +218,42 @@ interface ReviewDialogProps {
   onDecided: () => void;
 }
 
+/** A call's arguments, to read or to edit; a call its tool describes leads with those words, arguments under "Details". */
+function CallArguments({ call, editable, text, onChange }: {
+  call: ApprovalCall;
+  editable: boolean;
+  text: string;
+  onChange: (value: string) => void;
+}) {
+  const written = JSON.stringify(call.parameters, null, 2);
+  const args = editable ? (
+    <Input.TextArea
+      aria-label={`Arguments of ${call.tool_name}`}
+      value={text}
+      onChange={(e) => onChange(e.target.value)}
+      autoSize={{ minRows: 3, maxRows: 14 }}
+      style={{ fontFamily: "monospace", marginTop: 4 }}
+    />
+  ) : (
+    <pre style={{ whiteSpace: "pre-wrap", margin: "4px 0 0" }}>{written}</pre>
+  );
+  if (!call.summary) return args;
+  return (
+    <div style={{ marginTop: 4 }}>
+      <CallSummaryView
+        summary={call.summary}
+        note={editable && text && text !== written ? (
+          <div>
+            <Text type="warning">You changed the arguments; the lines above describe what the agent wrote.</Text>
+          </div>
+        ) : null}
+      >
+        {args}
+      </CallSummaryView>
+    </div>
+  );
+}
+
 function ReviewDialog({ approvalId, labels, onClose, onDecided }: ReviewDialogProps) {
   const [texts, setTexts] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
@@ -311,17 +349,12 @@ function ReviewDialog({ approvalId, labels, onClose, onDecided }: ReviewDialogPr
                   ))}
                 </div>
               ) : null}
-              {c.gated && edits ? (
-                <Input.TextArea
-                  aria-label={`Arguments of ${c.tool_name}`}
-                  value={texts[c.tool_call_id] ?? ""}
-                  onChange={(e) => setTexts((t) => ({ ...t, [c.tool_call_id]: e.target.value }))}
-                  autoSize={{ minRows: 3, maxRows: 14 }}
-                  style={{ fontFamily: "monospace", marginTop: 4 }}
-                />
-              ) : (
-                <pre style={{ whiteSpace: "pre-wrap", margin: "4px 0 0" }}>{JSON.stringify(c.parameters, null, 2)}</pre>
-              )}
+              <CallArguments
+                call={c}
+                editable={c.gated && edits}
+                text={texts[c.tool_call_id] ?? ""}
+                onChange={(value) => setTexts((t) => ({ ...t, [c.tool_call_id]: value }))}
+              />
             </div>
           ))}
           {decides ? (

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-17
 
 Description:
     Intent classification command using LLM for conversation analysis.
@@ -44,18 +44,19 @@ import structlog
 from typing import Dict, Any
 from motet import motet
 from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
-from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     IntentAnalysisData,
     IntentAnalysisResult,
 )
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Classify user intent from the latest message and conversation context using an LLM (goals, request type, next-action hints).",
-    timeout_seconds=30, priority=EventPriority.NORMAL)
+    timeout_seconds=30)
 def intent_analysis(
     data: IntentAnalysisData) -> Dict[str, Any]:
     """

@@ -53,7 +53,7 @@ Code that stores or reads data takes the organization from the signed-in person,
 
 ## The limits
 
-- **Motet holds the keys.** That admins and staff cannot read your content is enforced by the product and its records, not by a key only you hold. There is no operation to rotate an organization's key.
+- **Motet holds the keys.** That admins and staff cannot read your content is enforced by the product and its records, not by a key only you hold. An organization's key is replaced yearly and on request, by a person at Motet, and the keys it replaces are kept so older data still opens ([Isolation and encryption](./isolation-and-encryption.md#key-rotation)).
 - **Many organizations share the physical servers.** The boundary between them is the virtual machine.
 - **A stack you host yourself on Docker is different.** Its seats are containers, not virtual machines, and the gateway, the network rules and signed grants are at their defaults until you turn them on ([Run it yourself](./run-it-yourself.md#what-you-take-on)).
 

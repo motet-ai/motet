@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-29
+Last Modified: 2026-12-19
 
 Description:
     Helpers for attaching tool-produced images to the next model step.
@@ -34,10 +34,14 @@ Usage:
     refs = offload_inband_observation_images(result)
     if wants_observation_media(result, observation_media="image"):
         ...
+    parts = nested_media(workflow_result["step_results"])  # a workflow's steps' media
 
 Notes:
     - Fleet clip ceilings stay on observation_clip. This module only decides
       whether an image artifact is the product of the tool.
+    - A workflow's result carries its steps' ``media`` at its top level
+      (``nested_media``), so a screenshot a step took reaches the reply and
+      the model as it does when the agent calls the tool itself.
     - A tool image (a screenshot included) is the person's file from a
       chat: kept until they delete it, alone, with every chat file or with
       the conversation it came from.
@@ -114,6 +118,34 @@ def latest_media(parts: Iterable[Any]) -> List[Dict[str, Any]]:
                if str(kept["artifact_id"]) != artifact_id and not (filename and kept.get("filename") == filename)]
         out.append(dict(part))
     return out
+
+
+def nested_media(value: Any, *, depth: int = 12) -> List[Dict[str, Any]]:
+    """Every ``media`` part found anywhere under ``value``, in order, each artifact once (``latest_media``).
+
+    A workflow's step results keep each tool's result inside the step
+    (``{status, data: {..., media: [...]}}``), and a nested workflow's
+    results inside its step; this gathers their media for the workflow's own
+    result. ``staged_media`` (shown to the model only) is not gathered.
+    """
+    found: List[Any] = []
+
+    def _walk(node: Any, left: int) -> None:
+        if left <= 0:
+            return
+        if isinstance(node, dict):
+            for key, item in node.items():
+                if key == "media" and isinstance(item, list):
+                    found.extend(part for part in item if isinstance(part, dict))
+                elif isinstance(item, (dict, list)):
+                    _walk(item, left - 1)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _walk(item, left - 1)
+
+    _walk(value, depth)
+    return latest_media(found)
 
 
 def _merge_media_list(result: Dict[str, Any], parts: List[Dict[str, Any]]) -> None:

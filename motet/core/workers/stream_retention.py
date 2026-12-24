@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-21
 
 Description:
     Taskiq keeps every command envelope on its streams (``worker.{id}``
@@ -38,6 +38,8 @@ Notes:
       trimmed in batches (up to 200 a run).
     - Streams are found with SCAN (type stream, ``worker.*`` and a tenant's ``*:worker.*``) plus
       ``command_processing``; empty streams keep their consumer groups.
+    - A tenant whose Valkey sleeps, or falls asleep during the run, is passed
+      over: its streams are trimmed by a run that finds it awake.
 """
 
 from __future__ import annotations
@@ -80,6 +82,7 @@ def trim_command_streams(*, redis: Any = None, now: Optional[float] = None,
         redis = get_sync_redis_client("stream_retention")
     window = retention_seconds()
     cutoff_ms = int(((time.time() if now is None else now) - window) * 1000)
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
     from motet.core.tenancy.tenant_projection import scan_each_tenant
 
     keys = {redis_text(k) for k in redis.scan_iter(match=PLATFORM_WORKER_QUEUE_PATTERN, _type="stream", count=500)}
@@ -91,11 +94,16 @@ def trim_command_streams(*, redis: Any = None, now: Optional[float] = None,
         # (100 x stream-node-max-entries), so a stream far behind the
         # window is caught up in batches; each call stays short.
         count = 0
-        for _ in range(MAX_BATCHES_PER_STREAM):
-            batch = int(redis.xtrim(key, minid=f"{cutoff_ms}-0", approximate=True) or 0)
-            count += batch
-            if batch < BATCH_FULL:
-                break
+        try:
+            for _ in range(MAX_BATCHES_PER_STREAM):
+                batch = int(redis.xtrim(key, minid=f"{cutoff_ms}-0", approximate=True) or 0)
+                count += batch
+                if batch < BATCH_FULL:
+                    break
+        except Exception as exc:
+            # A tenant that fell asleep since the scan is trimmed on a later run; the others go on.
+            if not skipped_tenant(exc, what="command stream trim", tenant_id=key.split(":", 1)[0]):
+                raise
         if count:
             removed[key] = count
     total = sum(removed.values())

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-10
+Last Modified: 2026-12-21
 
 Description:
     Unit tests for conversation_clear: isolated descendants are cleared
@@ -104,6 +104,7 @@ def _run_clear(
         return answer
 
     files_of: List[str] = []
+    emptied: List[str] = []
     forgotten_activity: List[str] = []
 
     def _delete_files(store: Any, **kwargs: Any) -> tuple[int, int]:
@@ -172,11 +173,14 @@ def _run_clear(
               side_effect=lambda tenant_id, **kw: forgotten_activity.append(kw["conversation_id"])),
         patch("motet.core.distributed.seats.workspace_tombstones.mark_conversations_deleted", side_effect=_mark),
         patch("motet.core.execution.workspace_seat_client.discard_conversation_workspaces", side_effect=_discard),
+        patch("motet.core.conversations.inbox.ConversationInbox.forget", autospec=True,
+              side_effect=lambda box: emptied.append(box.conversation_id)),
     ):
         out = conversation_clear.__wrapped__(
             ClearConversationData(conversation_id=conversation_id, delete_files=delete_files)
         )
     assert files_of == removed  # each cleared conversation's stored tool data goes with it
+    assert emptied == removed  # and its queued messages
     assert forgotten_activity == removed  # and its activity record entries
     return out, removed, forgotten
 

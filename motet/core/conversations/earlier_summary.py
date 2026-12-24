@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     When a long conversation's history no longer reaches its first turn, the
@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from motet.core.types import MemoryItem, MemoryScopeType, Message
+from motet.core.types import MemoryItem, MemoryScopeType, Message, speaker
 
 EARLIER_SUMMARY_TYPE = "earlier_turns_summary"
 #: ``metadata.source`` of the system message that holds the summary.
@@ -196,7 +196,7 @@ def _message_lines(msg: Any) -> List[str]:
     lines: List[str] = []
     text = _text(msg)
     if role == "user" and text.strip():
-        lines.append(f"User: {_clip(text, USER_CHARS)}")
+        lines.append(f"{speaker(msg)}: {_clip(text, USER_CHARS)}")
     elif role == "assistant":
         if text.strip():
             lines.append(f"Assistant: {_clip(text, ASSISTANT_CHARS)}")

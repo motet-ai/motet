@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-23
 
 Description:
     Context dependency analysis command using LLM.
@@ -25,7 +25,7 @@ Usage:
         data=ContextAnalysisData(
             user_text="Can you explain that again?",
             conversation_context=[...],
-            analysis_model="gpt-4o-mini"
+            analysis_model="gpt-6-luna"
         )
     )
     result = motet.do(command)
@@ -46,18 +46,19 @@ import structlog
 from typing import Dict, Any
 from motet import motet
 from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
-from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     ContextAnalysisData,
     ContextAnalysisResult,
 )
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Analyze which prior conversation context and dependencies matter for answering the current user request.",
-    timeout_seconds=30, priority=EventPriority.NORMAL)
+    timeout_seconds=30)
 def context_analysis(
     data: ContextAnalysisData) -> Dict[str, Any]:
     """

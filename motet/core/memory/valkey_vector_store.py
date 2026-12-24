@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-18
 
 Description:
     Valkey Search (RediSearch-compatible) implementation of VectorStoreBase for long-term
@@ -79,6 +79,8 @@ Notes:
       current schema, and the stored-data migrations rebuild an index whose
       schema has drifted from it.
     - Writes, queries, deletes and clears require a tenant.
+    - A row records the derivation version of the tenant key its vector
+      was transformed under (``dv``) beside the transform version (``vt``).
     - Every FT.SEARCH (``query``, ``clear_all``) logs and raises on
       failure; a failed search never reads as "no memories". A missing tenant
       index raises ``SearchIndexNotProvisioned``
@@ -125,6 +127,7 @@ from motet.core.retrieval.vector_transform import (
     SURFACE_MEMORY,
     VECTOR_TRANSFORM_VERSION,
     VT_FIELD,
+    DV_FIELD,
     VectorTransform,
     transform_for,
 )
@@ -207,8 +210,12 @@ def row_time(item: MemoryItem) -> float:
     return created.timestamp()
 
 
-def vector_row_mapping(item: MemoryItem, vector_bytes: bytes) -> dict:
-    """The vector row of ``item``: retrieval fields and the embedding, never memory text."""
+def vector_row_mapping(item: MemoryItem, vector_bytes: bytes, *, derivation_version: Optional[int] = None) -> dict:
+    """The vector row of ``item``: retrieval fields and the embedding, never memory text.
+
+    ``derivation_version`` is the tenant's key version the vector's transform
+    derives from (``VectorTransform.derivation_version``), stored as ``dv``.
+    """
     tenant = (item.tenant_id or "") or "none"
     principal = (item.principal_id or "") or "none"
     project = (item.project_id or "") or "none"
@@ -249,6 +256,7 @@ def vector_row_mapping(item: MemoryItem, vector_bytes: bytes) -> dict:
         b"at": f"{at:.3f}".encode("utf-8"),
         b"embedding": vector_bytes,
         VT_FIELD.encode("utf-8"): str(VECTOR_TRANSFORM_VERSION).encode("utf-8"),
+        **({DV_FIELD.encode("utf-8"): str(int(derivation_version)).encode("utf-8")} if derivation_version else {}),
     }
 
 
@@ -382,10 +390,6 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         compared with."""
         tid = _require_tenant(tenant_id)
         return self._to_float32_bytes(self._transform(tid, project_id).apply(self._embed_query(text)))
-
-    def stored_vector(self, vector: Sequence[float], *, tenant_id: Optional[str], project_id: Optional[str]) -> List[float]:
-        """The form in which ``vector`` is stored, logged and compared for this tenant and project."""
-        return self._transform(_require_tenant(tenant_id), project_id).apply(vector)
 
     def _hash_index_create_args(self, index_name: str, prefix: str) -> List[Any]:
         """FT.CREATE arguments for a memory HASH + HNSW index on ``prefix``: retrieval fields, never text."""
@@ -654,8 +658,9 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
     def add(self, items: List[MemoryItem]) -> None:
         for m in items:
             emb = self._embed_text(m.content)
-            vec_bytes = self._to_float32_bytes(self.stored_vector(emb, tenant_id=m.tenant_id, project_id=m.project_id))
-            mapping = self._memory_item_to_mapping(m, vec_bytes)
+            transform = self._transform(_require_tenant(m.tenant_id), m.project_id)
+            vec_bytes = self._to_float32_bytes(transform.apply(emb))
+            mapping = vector_row_mapping(m, vec_bytes, derivation_version=transform.derivation_version)
             self._ensure_tenant_index(m.tenant_id)
             self._write_row(_require_tenant(m.tenant_id), m.id, mapping)
 
@@ -664,8 +669,9 @@ class ValkeyVectorStore(VectorStoreBase, CacheMixin):
         if len(items) != len(vectors):
             raise ValueError(f"items ({len(items)}) and vectors ({len(vectors)}) must have same length")
         for m, vec in zip(items, vectors):
-            vec_bytes = self._to_float32_bytes(self.stored_vector(vec, tenant_id=m.tenant_id, project_id=m.project_id))
-            mapping = self._memory_item_to_mapping(m, vec_bytes)
+            transform = self._transform(_require_tenant(m.tenant_id), m.project_id)
+            vec_bytes = self._to_float32_bytes(transform.apply(vec))
+            mapping = vector_row_mapping(m, vec_bytes, derivation_version=transform.derivation_version)
             self._ensure_tenant_index(m.tenant_id)
             self._write_row(_require_tenant(m.tenant_id), m.id, mapping)
 

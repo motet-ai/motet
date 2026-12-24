@@ -10,7 +10,7 @@
 export const INTERFACE = {
   protocol: "motet.bundle",
   version: 1,
-  sha256: "e8abda045ad88339d36bdda7dd440897ae8a86710d3448ea45348d34aa40aeec",
+  sha256: "04d492d49db8501c56460adf94d914235659bffd4cf2a315fde3fabbae004406",
 } as const;
 
 export const FRAME = {
@@ -362,7 +362,6 @@ export type CommandsRunParams = {
   data: unknown;
   kwargs?: {
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     metadata?: Record<string, unknown> | null;
   };
@@ -381,7 +380,6 @@ export type ComposeApplyParams = {
   suspend?: boolean;
   kwargs?: {
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     metadata?: Record<string, unknown> | null;
   };
@@ -400,7 +398,6 @@ export type ComposeDispatchParams = {
   max_parallel?: number | null;
   kwargs?: {
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     metadata?: Record<string, unknown> | null;
   };
@@ -417,7 +414,6 @@ export type ComposeDoParams = {
   command_template?: Record<string, unknown> | null;
   kwargs?: {
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     metadata?: Record<string, unknown> | null;
   };
@@ -437,7 +433,6 @@ export type ComposeJoinParams = {
   suspend?: boolean;
   kwargs?: {
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     metadata?: Record<string, unknown> | null;
   };
@@ -455,7 +450,6 @@ export type ComposeMaybeParams = {
   command_template?: Record<string, unknown> | null;
   kwargs?: {
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     metadata?: Record<string, unknown> | null;
   };
@@ -531,6 +525,7 @@ export type ConversationsSearchParams = {
   until?: string | null;
   include_current?: boolean;
   include_older?: boolean;
+  conversation_id?: string | null;
 };
 export type ConversationsSearchResult = {
   result: ConversationSearchResult;
@@ -556,7 +551,6 @@ export type DescribeResult = {
     description: string;
     schema: Record<string, unknown>;
     timeout_seconds?: number | null;
-    priority?: number | null;
     resumable?: boolean;
     streaming_enabled?: boolean;
     stream_key?: string | null;
@@ -845,7 +839,6 @@ export type SchedulesCreateParams = {
     interval_seconds?: number | null;
     timezone?: string | null;
     timeout_seconds?: number | null;
-    priority?: number | null;
     max_retries?: number | null;
     schedule_context?: Record<string, unknown> | null;
   };
@@ -1192,19 +1185,19 @@ export const WIRE_NAMES = {
   "artifacts.update_metadata": { artifact_id: "artifact_id", metadata_patch: "metadata_patch" },
   "commands.get": { command_type: "command_type" },
   "commands.list": { bundle_id: "bundle_id" },
-  "commands.run": { command_type: "command_type", data: "data", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
-  "compose.apply": { command: "command", inputs: "inputs", command_template: "command_template", batch_size: "batch_size", suspend: "suspend", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
-  "compose.dispatch": { commands: "commands", max_parallel: "max_parallel", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
-  "compose.do": { command: "command", data: "data", suspend: "suspend", command_template: "command_template", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
-  "compose.join": { commands: "commands", fail_fast: "fail_fast", suspend: "suspend", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
-  "compose.maybe": { command: "command", data: "data", suspend: "suspend", command_template: "command_template", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
+  "commands.run": { command_type: "command_type", data: "data", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
+  "compose.apply": { command: "command", inputs: "inputs", command_template: "command_template", batch_size: "batch_size", suspend: "suspend", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
+  "compose.dispatch": { commands: "commands", max_parallel: "max_parallel", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
+  "compose.do": { command: "command", data: "data", suspend: "suspend", command_template: "command_template", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
+  "compose.join": { commands: "commands", fail_fast: "fail_fast", suspend: "suspend", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
+  "compose.maybe": { command: "command", data: "data", suspend: "suspend", command_template: "command_template", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", metadata: "kwargs.metadata" },
   "context.replaying": {  },
   "conversations.clear": { conversation_id: "conversation_id" },
   "conversations.get": { conversation_id: "conversation_id", cursor: "cursor", page_size: "page_size" },
   "conversations.list": { limit: "limit", agent_id: "agent_id", surface_id: "surface_id" },
   "conversations.register": { conversation_id: "conversation_id", title: "title", agent_id: "agent_id", surface_id: "surface_id" },
   "conversations.rename": { conversation_id: "conversation_id", title: "title" },
-  "conversations.search": { query: "query", limit: "limit", since: "since", until: "until", include_current: "include_current", include_older: "include_older" },
+  "conversations.search": { query: "query", limit: "limit", since: "since", until: "until", include_current: "include_current", include_older: "include_older", conversation_id: "conversation_id" },
   "events.observe": { event_types: "event_types", priority: "priority", window: "window" },
   "events.publish": { event: "event" },
   "events.unobserve": { subscription: "subscription" },
@@ -1218,7 +1211,7 @@ export const WIRE_NAMES = {
   "models.list": { provider: "provider" },
   "models.stream": { provider: "provider", model_name: "model_name", messages: "messages", model_settings: "kwargs.model_settings", temperature: "kwargs.temperature", max_tokens: "kwargs.max_tokens", stop: "kwargs.stop", enable_thinking: "kwargs.enable_thinking", reasoning_effort: "kwargs.reasoning_effort", tools: "kwargs.tools", request_context: "kwargs.request_context" },
   "schedules.cancel": { schedule_id: "schedule_id", run_as: "run_as" },
-  "schedules.create": { target_command_type: "target_command_type", target_command_data: "target_command_data", schedule_type: "schedule_type", run_as: "run_as", max_executions: "kwargs.max_executions", recurring_until: "kwargs.recurring_until", name: "kwargs.name", scheduled_at: "kwargs.scheduled_at", delay_seconds: "kwargs.delay_seconds", cron_expression: "kwargs.cron_expression", interval_seconds: "kwargs.interval_seconds", timezone: "kwargs.timezone", timeout_seconds: "kwargs.timeout_seconds", priority: "kwargs.priority", max_retries: "kwargs.max_retries", schedule_context: "kwargs.schedule_context" },
+  "schedules.create": { target_command_type: "target_command_type", target_command_data: "target_command_data", schedule_type: "schedule_type", run_as: "run_as", max_executions: "kwargs.max_executions", recurring_until: "kwargs.recurring_until", name: "kwargs.name", scheduled_at: "kwargs.scheduled_at", delay_seconds: "kwargs.delay_seconds", cron_expression: "kwargs.cron_expression", interval_seconds: "kwargs.interval_seconds", timezone: "kwargs.timezone", timeout_seconds: "kwargs.timeout_seconds", max_retries: "kwargs.max_retries", schedule_context: "kwargs.schedule_context" },
   "schedules.delete": { schedule_id: "schedule_id", run_as: "run_as" },
   "schedules.get": { schedule_id: "schedule_id", run_as: "run_as" },
   "schedules.list": { run_as: "run_as", status: "status" },
@@ -1326,7 +1319,6 @@ export type CommandsRunOptions = {
   command_type: string;
   data: unknown;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   metadata?: Record<string, unknown> | null;
 };
@@ -1338,7 +1330,6 @@ export type ComposeApplyOptions = {
   batch_size?: number | null;
   suspend?: boolean;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   metadata?: Record<string, unknown> | null;
 };
@@ -1350,7 +1341,6 @@ export type ComposeDispatchOptions = {
   }>;
   max_parallel?: number | null;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   metadata?: Record<string, unknown> | null;
 };
@@ -1361,7 +1351,6 @@ export type ComposeDoOptions = {
   suspend?: boolean;
   command_template?: Record<string, unknown> | null;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   metadata?: Record<string, unknown> | null;
 };
@@ -1374,7 +1363,6 @@ export type ComposeJoinOptions = {
   fail_fast?: boolean;
   suspend?: boolean;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   metadata?: Record<string, unknown> | null;
 };
@@ -1385,7 +1373,6 @@ export type ComposeMaybeOptions = {
   suspend?: boolean;
   command_template?: Record<string, unknown> | null;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   metadata?: Record<string, unknown> | null;
 };
@@ -1427,6 +1414,7 @@ export type ConversationsSearchOptions = {
   until?: string | null;
   include_current?: boolean;
   include_older?: boolean;
+  conversation_id?: string | null;
 };
 /** The options of events.observe; the context sends those under kwargs inside kwargs. */
 export type EventsObserveOptions = {
@@ -1536,7 +1524,6 @@ export type SchedulesCreateOptions = {
   interval_seconds?: number | null;
   timezone?: string | null;
   timeout_seconds?: number | null;
-  priority?: number | null;
   max_retries?: number | null;
   schedule_context?: Record<string, unknown> | null;
 };

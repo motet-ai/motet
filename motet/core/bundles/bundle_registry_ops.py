@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-21
 
 Description:
     What the deploy commands do to the bundle registries, one per owner (a
@@ -230,7 +230,7 @@ def _install_published(
     if shared:
         # A pass over every tenant, the platform's own work: a sleeping tenant is skipped, never woken. Its
         # first seat start gives it the shared install (``ensure_shared_installs``, by the shared generation).
-        from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep, sweeping
+        from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant, sweeping
 
         with sweeping():
             for tenant in awake_only(views.known_tenants(redis_client, also=live_tenants or [])):
@@ -259,7 +259,7 @@ def _install_published(
                     try:
                         forget_uses_on_entry_change(redis_client, tenant, bundle_id, package_catalog)
                     except Exception as exc:
-                        if skipped_asleep(exc, what="shared_bundle_install", tenant_id=tenant):
+                        if skipped_tenant(exc, what="shared_bundle_install", tenant_id=tenant):
                             continue
                         # One tenant's Valkey does not stop the pass: this tenant is skipped, and its next seat
                         # start installs the shared version (``ensure_shared_installs``, by the generation below).
@@ -275,7 +275,7 @@ def _install_published(
                     )
                     owners.append(tenant)
                 except Exception as exc:
-                    if skipped_asleep(exc, what="shared_bundle_install", tenant_id=tenant):
+                    if skipped_tenant(exc, what="shared_bundle_install", tenant_id=tenant):
                         continue
                     raise
     if shared:

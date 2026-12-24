@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-18
 
 Description:
     ``motet grants`` calls ``/api/v1/grants`` with the tenant when one
@@ -50,6 +50,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> List[Dict[str, Any]]:
             return _Resp({"tenant_id": tenant, "principal_id": "user-1", "disabled": True})
         if url.endswith("/enable"):
             return _Resp({"tenant_id": tenant, "principal_id": "user-1", "disabled": False})
+        if url.endswith("/sign-out"):
+            return _Resp({"tenant_id": tenant, "principal_id": "user-1", "signed_out": True, "sessions_ended": 2,
+                          "seen": url.endswith("/user-1/sign-out")})
         if url.endswith("/disabled"):
             return _Resp({"tenant_id": tenant, "principals": ["user-1", "user-2"]})
         return _Resp({"tenant_id": tenant, "jti": kwargs["json"]["jti"]})
@@ -78,6 +81,18 @@ def test_disable_enable_disabled_revoke(calls: List[Dict[str, Any]]) -> None:
     assert calls[3]["url"] == "http://x/api/v1/grants/revoke" and calls[3]["json"] == {"jti": "9f2c"}
     assert "Grant 9f2c is denied in acme for the next day." in out.output
     assert "The id was not checked" in out.output  # a jti no grant has is denied like any other
+
+
+def test_sign_out_says_what_ended_and_warns_on_an_id_nobody_has(calls: List[Dict[str, Any]]) -> None:
+    runner = CliRunner()
+    out = runner.invoke(grants_group, ["sign-out", "user-1", "--tenant-id", "beta", "--api-url", "http://x"])
+    assert out.exit_code == 0, out.output
+    assert calls[0]["method"] == "POST" and calls[0]["url"] == "http://x/api/v1/grants/principals/user-1/sign-out"
+    assert calls[0]["params"] == {"tenant_id": "beta"}
+    assert "user-1 in beta: signed out" in out.output and "2 sign-in session(s) ended" in out.output
+    assert "Warning" not in out.output
+    unknown = runner.invoke(grants_group, ["sign-out", "typo", "--api-url", "http://x"])
+    assert unknown.exit_code == 0 and "no sign-in session was ended" in unknown.output
 
 
 def test_disabled_json(calls: List[Dict[str, Any]]) -> None:

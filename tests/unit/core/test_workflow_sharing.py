@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-20
 
 Description:
     An authored (``user.*``) workflow is its author's: personal until its
     author shares it with the project it was registered in, under the
     project's ``workflow_sharing`` setting, each share and unshare recorded
-    first. These tests run the builder against the in-process registry
-    (``persist=False``) with the audit row captured, and check who lists,
+    first. These tests run the builder against an in-memory tenant catalog
+    (``user_workflow_catalog``) with the audit row captured, and check who lists,
     finds, runs, exports and deletes a workflow, the discovery scope, the
     "Shared by" note and which ``core.workflow_builder`` calls ask the person.
 
@@ -64,11 +64,9 @@ ADA_ELSEWHERE = catalog.WorkflowCaller(tenant_id="acme", project_id="legal", pri
 
 
 @pytest.fixture(autouse=True)
-def _clean() -> Any:
-    yield
-    for wf in list(WorkflowRegistry.list_all()):
-        if catalog.is_user_workflow_id(wf.workflow_id):
-            WorkflowRegistry.unregister(wf.workflow_id)
+def _catalog(user_workflow_catalog: Any) -> Any:
+    """Saved workflows live in an in-memory catalog for every test."""
+    return user_workflow_catalog
 
 
 @pytest.fixture()
@@ -83,8 +81,6 @@ def _run(caller: catalog.WorkflowCaller, *, setting: Optional[ProjectSharing] = 
          **kwargs: Any) -> Any:
     registry = ToolRegistry()
     register_math(registry)
-    kwargs.setdefault("persist", False)
-    kwargs.setdefault("fan_out", False)
     return run_workflow_builder(principal_id=caller.principal_id, tenant_id=caller.tenant_id,
                                 project_id=caller.project_id, tool_registry=registry,
                                 sharing_for=lambda _t, _p: setting, **kwargs)
@@ -105,7 +101,7 @@ def test_a_registered_workflow_is_personal_in_every_project(audit: List[tuple]) 
     assert wid == f"user.{author_handle(ADA)}.weekly_report"
     assert wid in _visible_ids(ADA_HERE) and wid in _visible_ids(ADA_ELSEWHERE)
     assert wid not in _visible_ids(BOB_HERE)
-    workflow = WorkflowRegistry.get(wid)
+    workflow = catalog.find_user_workflow(wid, "acme")
     assert catalog.author_of(workflow) == ADA and catalog.project_of(workflow) == "research"
     assert catalog.share_of(workflow) is None and audit == []
     assert catalog.assert_user_workflow_invokable(wid, ADA_ELSEWHERE).workflow_id == wid
@@ -117,7 +113,7 @@ def test_a_share_reaches_everyone_in_its_project_only(audit: List[tuple]) -> Non
     wid = _register()
     shared = _run(ADA_ELSEWHERE, mode="share", workflow_id=wid, sharer_name="Ada Lovelace")
     assert shared.ok and shared.data == {"workflow_id": wid, "shared": True, "project_id": "research",
-                                         "changed": True, "fan_out": {}}
+                                         "changed": True}
     assert audit == [("workflow.shared", "workflow", wid, ADA, ADA, "research")]
     assert wid in _visible_ids(BOB_HERE) and wid not in _visible_ids(BOB_ELSEWHERE)
     assert catalog.assert_user_workflow_invokable(wid, BOB_HERE).workflow_id == wid
@@ -172,7 +168,7 @@ def test_only_the_author_shares_and_a_personal_workflow_is_not_found_by_others(a
 def test_an_admin_deletes_anyones_workflow() -> None:
     wid = _register()
     assert _run(BOB_HERE, mode="unregister", workflow_id=wid, is_admin=True).ok
-    assert WorkflowRegistry.get(wid) is None
+    assert catalog.find_user_workflow(wid, "acme") is None
 
 
 def test_a_shared_workflow_is_unshared_before_it_is_replaced(audit: List[tuple]) -> None:
@@ -197,17 +193,17 @@ def test_a_share_record_in_the_document_is_dropped(audit: List[tuple]) -> None:
     result = _run(ADA_HERE, mode="register", yaml_text=planted)
     assert result.ok, result.to_dict()
     wid = result.data["workflow_id"]
-    workflow = WorkflowRegistry.get(wid)
+    workflow = catalog.find_user_workflow(wid, "acme")
     assert catalog.share_of(workflow) is None and catalog.author_of(workflow) == ADA
     assert wid not in _visible_ids(BOB_HERE) and audit == []
 
 
 def test_the_discovery_scope_is_the_author_and_once_shared_the_project() -> None:
     wid = _register()
-    personal = catalog.scope_for_user_workflow(WorkflowRegistry.get(wid)).scope_keys()
+    personal = catalog.scope_for_user_workflow(catalog.find_user_workflow(wid, "acme")).scope_keys()
     assert personal == [f"acme:*:*:{ADA}"]
     _run(ADA_HERE, mode="share", workflow_id=wid)
-    shared = catalog.scope_for_user_workflow(WorkflowRegistry.get(wid)).scope_keys()
+    shared = catalog.scope_for_user_workflow(catalog.find_user_workflow(wid, "acme")).scope_keys()
     assert sorted(shared) == sorted([f"acme:*:*:{ADA}", "acme:research:*:*"])
 
 

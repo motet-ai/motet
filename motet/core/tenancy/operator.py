@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-21
 
 Description:
     ``operator`` is the organization platform staff sign in to: the one
@@ -36,6 +36,10 @@ Usage:
     from motet.core.tenancy.operator import ensure_operator_domain
     ensure_operator_domain()  # at the platform worker's boot
 
+    # In the platform container, as finish-deploy runs it; prints one
+    # OPERATOR_DOMAIN_REPORT line with JSON and exits 1 on a failure:
+    python -m motet.core.tenancy.operator
+
 Notes:
     - The platform worker runs it at boot on the thread that then ensures
       each tenant's search indexes, so a fresh stack's ``operator`` gets its
@@ -44,12 +48,19 @@ Notes:
       before it writes operator's key or domain, which live there; on a new
       stack the Valkey does not exist yet. A Valkey that sleeps is woken
       first (``tenant_valkey_sleep.wake_if_asleep``, logged as ``operator_boot``).
-    - Failures are logged and never stop the worker's boot.
+    - Failures are logged and never stop the worker's boot. A boot that
+      fails to make the domain (a first Firecracker install, whose platform
+      workers start before the host's shelf holds ``valkey.small``) leaves
+      ``operator`` without one; ``finish-deploy`` runs this module once
+      every seat host is ready, before it publishes or checks anything that
+      needs a seat of ``operator``.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+import json
+import sys
+from typing import List, Optional
 
 import structlog
 
@@ -110,4 +121,26 @@ def ensure_operator_domain_logged() -> None:
                      error_type=type(e).__name__, exc_info=True)
 
 
-__all__ = ["OPERATOR_GRANT_MODE", "ensure_operator_domain", "ensure_operator_domain_logged"]
+#: The line ``main`` prints, which ``finish-deploy`` reads (``hosting.deployer.finish_deploy``).
+REPORT_MARKER = "OPERATOR_DOMAIN_REPORT"
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Ensure the domain and print one ``REPORT_MARKER`` line: what was done, or the error (exit 1)."""
+    del argv
+    try:
+        done = ensure_operator_domain()
+    except Exception as exc:
+        logger.error("operator_domain_ensure_failed", tenant_id=OPERATOR_TENANT_ID, error=str(exc),
+                     error_type=type(exc).__name__, exc_info=True)
+        print(f"{REPORT_MARKER} " + json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), flush=True)
+        return 1
+    print(f"{REPORT_MARKER} " + json.dumps({"ok": True, "done": done or ""}), flush=True)
+    return 0
+
+
+__all__ = ["OPERATOR_GRANT_MODE", "REPORT_MARKER", "ensure_operator_domain", "ensure_operator_domain_logged", "main"]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

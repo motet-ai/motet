@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-20
 
 
 Description:
@@ -88,8 +88,6 @@ logger = structlog.get_logger(__name__)
 ENV_LIFECYCLE_BACKEND = "MOTET_LIFECYCLE_BACKEND"
 DEFAULT_BACKEND = "docker"
 KNOWN_BACKENDS = ("docker", "firecracker")
-# How a seat reaches the vault: a tenant-scoped lease, or the master key (a host flag).
-VAULT_MODES = ("lease", "master_key")
 
 
 # What a backend answers happened to a seat (``outcome`` on its answer).
@@ -192,13 +190,17 @@ class SeatBackend(Protocol):
 
     def restart_seat(self, seat_id: str) -> Dict[str, Any]: ...
 
-    def discard_seat(self, seat_id: str, volume_id: str = "") -> Dict[str, Any]:
+    def discard_seat(self, seat_id: str, volume_id: str = "", *, keep_volume_history: bool = False) -> Dict[str, Any]:
         """Stop a seat, forget every snapshot of it (never a golden) and its volume; its record goes (``discarded``).
 
         The volume is the record's (``fields["volume_id"]``, a tenant
         Valkey's seat id); ``volume_id`` names it when the record is gone. A
         seat already gone is discarded. When the volume is not forgotten the
         answer fails and the record stays, so a later discard finishes.
+        ``keep_volume_history`` leaves a volume that has a bucket copy and a
+        generation (a Firecracker one) to its next push, which replaces both,
+        for a seat started again on a blank volume; a volume with neither
+        goes as always.
         """
         ...
 
@@ -216,10 +218,6 @@ class SeatBackend(Protocol):
                       record: Any = None) -> Dict[str, Any]: ...
 
     # --- the host ---
-
-    def vault_mode(self) -> str:
-        """How the backend's seats reach the vault: ``lease`` or ``master_key``."""
-        ...
 
     def running_seat_ids(self) -> Optional[Iterable[str]]:
         """The seats the substrate runs now; None when it cannot say (never "nothing runs")."""
@@ -326,5 +324,5 @@ def get_lifecycle_backend() -> SeatBackend:
 __all__ = [
     "Capability", "DEFAULT_BACKEND", "ENV_LIFECYCLE_BACKEND", "KNOWN_BACKENDS", "OUTCOMES", "OUTCOME_BUSY",
     "OUTCOME_DISCARDED", "OUTCOME_HIBERNATED", "OUTCOME_STOPPED", "PROTOCOL_METHODS", "SeatBackend",
-    "SeatBackendUnsupported", "SeatStart", "VAULT_MODES", "check_backend", "get_lifecycle_backend", "unsupported",
+    "SeatBackendUnsupported", "SeatStart", "check_backend", "get_lifecycle_backend", "unsupported",
 ]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-19
 
 Description:
     Workflow execution facade. The executor instance holds no
@@ -34,6 +34,9 @@ Usage:
 
 Notes:
     - Mixins keep a single ``self`` surface; import WorkflowExecutor only.
+    - A completed run's result carries the media its steps produced
+      (``media``: a screenshot, a generated image, a file for the person),
+      so the turn that ran the workflow hands them to the reply.
     - ``execute_workflow`` stamps the steps it starts from on the workflow
       (``start_step_ids``) and writes a running record before the first level
       whenever the run has an id and the command is not replaying.
@@ -50,6 +53,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from ..tools.observation_media import nested_media
 from ..workers.concurrency_primitives import worker_sleep  # noqa: F401 — test patch target
 from .executor_resume import WorkflowResumeMixin
 from .executor_steps import WorkflowStepsFailed, WorkflowStepsMixin, required_step_failures
@@ -303,6 +307,9 @@ class WorkflowExecutor(WorkflowSuspendMixin, WorkflowResumeMixin, WorkflowStepsM
                     (workflow.completed_at - workflow.started_at).total_seconds() * 1000
                 ),
             }
+            media = nested_media(results)
+            if media:
+                result["media"] = media
             if run_id:
                 result["workflow_run_id"] = run_id
                 self._persist_run_state(

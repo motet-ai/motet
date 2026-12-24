@@ -87,6 +87,7 @@ def test_resolve_model_identity_prefers_params() -> None:
         ("deepseek", "deepseek-v4-pro"),
         ("meta", "muse-spark-1.1"),
         ("meta", "muse-spark-1.2"),
+        ("meta", "muse-spark-1.3"),
     ],
 )
 def test_llm_web_search_usable_for_responses_hosts(provider: str, model_name: str) -> None:

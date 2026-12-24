@@ -2,11 +2,11 @@
 
 Build the agent, not the platform: Motet runs your team's AI agents, each organization on machines of its own.
 
-You write agents, commands and tools in Python or TypeScript with the Motet SDK (Apache 2.0), test them on your machine, and publish them with `motet deploy`. Motet runs them: each organization's work runs in its own seats, small virtual machines that wake when work arrives and sleep when it is done, with memory, MCP connections, a credentials vault, cost tracking and traces already in place. Your agents use your model keys and reach your systems through MCP; your apps call them over a REST and streaming API.
+You write agents, commands and tools in Python or TypeScript with the Motet SDK (Apache 2.0), add skills that teach your agents how you work, test it all on your machine, and publish it with `motet deploy`. Motet runs them: each organization's work runs in its own seats, small virtual machines that wake when work arrives and sleep when it is done, with memory, sandboxed workspaces for running code, MCP connections, a credentials vault, cost tracking and traces already in place. Your agents use your model keys and reach your systems through MCP; your apps call them over a REST and streaming API.
 
 Prefer to host it yourself? The whole stack runs on Docker with `motet local up`, and running it for your own company is allowed under the FSL: see [Run it yourself](#run-it-yourself).
 
-Motet is the layer agents run *on*. Commands are the unit of work, workers are the scheduler, built-in tools and MCP are I/O, memory and artifacts are storage, and **bundles are how you extend it**: installable packages of commands, tools, and workflows, written against the Apache-licensed SDK and deployed without touching the runtime.
+Motet is the layer agents run *on*. Commands are the unit of work, workers are the scheduler, built-in tools and MCP are I/O, memory and artifacts are storage, and **bundles are how you extend it**: installable packages of commands, tools, skills, and workflows, written against the Apache-licensed SDK and deployed without touching the runtime.
 
 Motet is built to coordinate agents working together. **Multi-agent orchestration is a first-class promise of the runtime**, not a special mode: a registry holds many agent configurations, any agent can hand work to another, and a workflow can fan several out in parallel and synthesize the results. See [Advanced Motet Concepts](docs/developer_onboarding/advanced-concepts.md).
 
@@ -30,7 +30,7 @@ These are stack defaults rather than library defaults. On the local Compose stac
 
 The whole stack runs on Docker (`motet local up`): on your machine for development and evaluation, and it is the stack you host yourself. Running Motet for your own company is allowed under the FSL; offering it to others as a service is not. On Docker each organization's seats are containers, not virtual machines, and the Valkey gateway, the egress policy and user grants stay at their code defaults until you turn them on ([Deploying](#deploying)). A production setup of your own (TLS, backups, upgrades) is yours to build; it is not documented.
 
-Python 3.14, [uv](https://docs.astral.sh/uv/) and Docker required. Put `MOTET_OPENAI_API_KEY` in `.env` before `local up`. Details: [Quick Start](docs/developer_onboarding/quick-start-guide.md#model-api-key).
+Python 3.14, [uv](https://docs.astral.sh/uv/), Docker and a C compiler (Xcode Command Line Tools, or `build-essential`) required. Put `MOTET_OPENAI_API_KEY` in `.env` before `local up`. Details: [Quick Start](docs/developer_onboarding/quick-start-guide.md#model-api-key).
 
 ```bash
 uv sync && source .venv/bin/activate   # runtime + SDK from uv.lock, editable
@@ -68,6 +68,9 @@ Administration and monitoring are part of the runtime, not an add-on: Manage giv
 ### Agents and conversations
 - **Agent command**: tool-using loop for chat and sub-agents. The loop runs on the agent worker; model, tool, and workflow steps are distributed commands.
 - **Conversations**: list, rename, clear, register; scope by agent and surface.
+- **Steer a running turn**: send a message while the agent works and it joins the turn. The agent reads it before its next step and answers in the same reply. You can queue it for a turn of its own instead, and you can steer a sub-agent from its own chat.
+- **Agents working together**: an agent can run sub-agents and tool calls in the background, message a running sub-agent, give a finished one more work, and ask the agent in another of your chats. If you didn't @-mention that chat, it asks you first.
+- **New chat from a chat**: ask to take something up separately and the agent drafts a brief. Your click creates the chat.
 - **Details:** [Agent Loop](docs/developer_onboarding/agent-loop.md), [Conversations](docs/developer_onboarding/conversations.md)
 
 ### Commands and workers
@@ -80,6 +83,17 @@ Administration and monitoring are part of the runtime, not an add-on: Manage giv
 - **MCP** servers each run in their own MCP server seat, started by the first call. Workers talk to a server over Valkey streams, so each worker stays thin.
 - **Tools** come from three places: built-in (`core.*`), MCP (`mcp.server.tool`), and bundles (`{bundle_id}.*`).
 - **Details:** [How an MCP server runs](docs/developer_onboarding/how-an-mcp-server-runs.md), [Tools reference](docs/developer_onboarding/tool-ecosystem.md)
+
+### Workspaces
+- **Agents run code** in a sandboxed workspace for each conversation: a container on the local Docker stack, a microVM on a Firecracker host. Python, Node, git, `gh`, LibreOffice and pandoc are included. Files stay between calls, and results can be saved as artifacts.
+- **Isolation:** code in a workspace cannot reach Motet's platform, its data or its credentials, another conversation's workspace or the host. It reaches the public internet; a skill can be held to named hosts.
+- **More than one command:** file editing, long-running processes, preview addresses for a web app, and a personal workspace you can attach to several conversations.
+- **Details:** [Workspaces](docs/developer_onboarding/workspaces.md), [Workspace tools](docs/developer_onboarding/workspace-tools-reference.md)
+
+### Skills
+- **Skills** teach an agent how to do a job: a `SKILL.md` with instructions, plus any scripts it needs. The model sees a short catalog and loads a skill's instructions only when they apply.
+- **Bring your own**: skills use the public Agent Skills format, so `motet bundle init my-skills --type skills --from <git URL, zip or folder>` imports published ones.
+- **Details:** [Write a skill](docs/developer_onboarding/write-a-skill.md), [Skills reference](docs/developer_onboarding/skills-reference.md)
 
 ### Models
 - Orchestration uses a **canonical, provider-agnostic** request/stream protocol. Adapters map OpenAI, Anthropic, Gemini, and local APIs.
@@ -106,7 +120,7 @@ Administration and monitoring are part of the runtime, not an add-on: Manage giv
 - **Details:** [Reasoning](docs/developer_onboarding/reasoning.md)
 
 ### Bundles, schedules, streaming
-- **Bundles** are Motet's extensibility mechanism — think extensions for the runtime. A bundle packages commands, tools, workflows, and config, and installs onto the running stack with lint, deploy, reload, and rollback. New capabilities reach every worker through this first-class path; you never rewrite workers to get a need met.
+- **Bundles** are Motet's extensibility mechanism — think extensions for the runtime. A bundle packages commands, tools, skills, workflows, and config, and installs onto the running stack with lint, deploy, reload, and rollback. New capabilities reach every worker through this first-class path; you never rewrite workers to get a need met.
 - **Schedules**: cron, delayed, and recurring commands — work that continues without a live chat turn (`motet.schedules`, `motet.dispatch`).
 - **Streaming**: SSE for chat and UI events.
 - **Details:** [First bundle](docs/developer_onboarding/your-first-bundle.md), [Schedules](docs/developer_onboarding/scheduled-commands.md), [Streaming](docs/developer_onboarding/streaming-responses.md)

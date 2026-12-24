@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-24
 
 Description:
     Unit tests for RedisCommandDataManager, which stores command payloads
@@ -100,7 +100,7 @@ class TestRedisCommandDataManager:
             def hgetall(self, key):
                 self.keys.append(key)
 
-            def execute(self):
+            def execute(self, raise_on_error=True):
                 return [hgetall(k) for k in self.keys]
 
         mock_redis.pipeline.side_effect = lambda transaction=True: _Pipe()

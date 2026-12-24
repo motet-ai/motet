@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-23
 
 Description:
     Holds the history budget of ``core.prepare_context`` and the Anthropic
@@ -202,7 +202,7 @@ def test_the_turns_notes_move_into_its_user_message() -> None:
     out = move_turn_notes_into_user_message([Message(role="user", content="old"), Message(role="system",
                                              content="prompt"), facts, turn])
     assert [m.role for m in out] == ["user", "system", "user"]
-    assert [p.text for p in out[-1].content_parts] == ["FACTS", "hi"]
+    assert [p.text for p in out[-1].content_parts] == ["FACTS\n\n<user_message>", "hi", "</user_message>"]
     assert move_turn_notes_into_user_message([facts]) == [facts]  # no user message: nothing moves
 
 
@@ -219,7 +219,7 @@ def test_anthropic_caches_the_earlier_turns_and_the_newest_message() -> None:
                                                       enable_prompt_caching=True)
     assert system == [{"type": "text", "text": "PROMPT", "cache_control": {"type": "ephemeral"}}]
     assert _cache_points(rendered) == ["old a", "FACTS\n"]
-    assert rendered[-1]["content"][0]["text"] == "FACTS\n\nnew q"
+    assert rendered[-1]["content"][0]["text"] == "FACTS\n\n<user_message>\nnew q\n</user_message>"
 
     call = ToolCallRequest(call_id="t1", tool_name="core.current_time", arguments_json="{}")
     later = [*messages, Message(role="assistant", content="", tool_calls_canonical=[call]),
@@ -251,9 +251,9 @@ def test_responses_and_gemini_keep_the_turns_notes_out_of_the_system_text() -> N
     instructions, remaining = _extract_instructions_and_messages(_turn_with_notes())
     assert instructions == "PROMPT"
     rendered = _format_messages_for_openai(messages=remaining, model_name="gpt-5.6", request_context=None)
-    assert rendered[-1] == {"role": "user", "content": "FACTS\n\nnew q"}
+    assert rendered[-1] == {"role": "user", "content": "FACTS\n\n<user_message>\nnew q\n</user_message>"}
 
     system_instruction, contents = _format_gemini_contents(messages=_turn_with_notes(), request_context=None)
     assert system_instruction == "PROMPT"
     assert [(c.role, [part.text for part in c.parts]) for c in contents] == [
-        ("user", ["old q"]), ("model", ["old a"]), ("user", ["FACTS\n\nnew q"])]
+        ("user", ["old q"]), ("model", ["old a"]), ("user", ["FACTS\n\n<user_message>\nnew q\n</user_message>"])]

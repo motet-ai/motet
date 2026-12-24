@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-21
 
 Description:
     Every tenant has a Valkey of its own: one ``valkey`` seat with its AOF
@@ -154,7 +154,7 @@ class TenantValkey:
     tenant_id: str
     seat_id: str
     size_class: str
-    # The password, sealed under MOTET_TENANT_VALKEY_SEAL_KEY (``VaultEncryption``).
+    # The password, sealed for this tenant under MOTET_TENANT_VALKEY_SEAL_KEY (``VaultEncryption``).
     password_sealed: str
     # From the seat record; empty when the seat has none (``recorded``).
     host_id: str = ""
@@ -258,6 +258,11 @@ def _seal() -> Any:
     return seal
 
 
+def _binding(tenant_id: str) -> str:
+    """What a map password is sealed for: its tenant, so one tenant's entry copied to another's does not open."""
+    return f"tenant.valkey.password:{normalize_tenant_id(tenant_id)}"
+
+
 def read_entry(tenant_id: str, client: Any = None) -> Optional[TenantValkey]:
     """``tenant_id``'s Valkey (its map entry and its seat's record, one ``MGET``), or None when the map has none.
 
@@ -340,7 +345,8 @@ def provision_tenant_valkey(tenant_id: str, *, size_class: str = "", vault: Any 
     """Start or wake ``tenant_id``'s Valkey with its password and write its map entry; raises when it does not start.
 
     Every start passes the fence (``advance_fence``): a Valkey that came up
-    on a copy older than its last start is discarded and started fresh.
+    on a copy older than its last start is discarded and started again on a
+    blank volume, never the bucket's copy (``discard_tenant_valkey_seat``).
     """
     from motet.core.distributed.seats.tenant import discard_tenant_valkey_seat
 
@@ -363,7 +369,8 @@ def provision_tenant_valkey(tenant_id: str, *, size_class: str = "", vault: Any 
     if advance_fence(tid, levels=levels) == "stale":
         _took("fence")
         discard_tenant_valkey_seat(tenant_id=tid)
-        entry = _start_and_map(tid, password, entry.size_class)
+        # Blank, never the bucket's copy: that copy is the one just refused.
+        entry = _start_and_map(tid, password, entry.size_class, blank=True)
         _took("restart")
         levels = {}
         advance_fence(tid, fresh=True, levels=levels)
@@ -432,8 +439,9 @@ def advance_fence(tenant_id: str, *, fresh: bool = False, levels: Optional[Dict[
     Valkey fresh (``fresh=True`` counts that start without a check); the
     restore gate at the next seat start rebuilds the tenant from its
     records. ``first`` for a Valkey's first count, else ``ok``. A count that
-    cannot be written leaves both sides as they were (the Valkey is written
-    first, so it is never behind for that).
+    cannot be read or written raises, and the wake fails: a copy nobody
+    checked could be the older one. The Valkey is written first, so it is
+    never behind for a count that stopped halfway.
 
     The same two reads carry the stack's migration generation (platform)
     and the tenant's migration stamp (its Valkey) into ``levels``
@@ -467,12 +475,15 @@ def advance_fence(tenant_id: str, *, fresh: bool = False, levels: Optional[Dict[
         _platform().set(fence_key(tid), str(count))
     except Exception as exc:
         logger.error("tenant_valkey_fence_failed", tenant_id=tid, error=str(exc), error_type=type(exc).__name__)
-        return "unchecked"
+        raise RuntimeError(f"tenant {tid!r}'s Valkey could not be checked against its last start: {exc}") from exc
     return "first" if not fence else "ok"
 
 
-def _start_and_map(tid: str, password: str, size_class: str) -> TenantValkey:
-    """Start or wake the seat, then map it: its class and sealed password, written when either is new."""
+def _start_and_map(tid: str, password: str, size_class: str, *, blank: bool = False) -> TenantValkey:
+    """Start or wake the seat, then map it: its class and sealed password, written when either is new.
+
+    ``blank`` starts it on an empty volume (the restart after the fence).
+    """
     from motet.core.distributed.seats.roles import VALKEY_DEFAULT_CLASS, valkey_seat_id
     from motet.core.distributed.seats.tenant import ensure_tenant_valkey_seat
 
@@ -480,11 +491,11 @@ def _start_and_map(tid: str, password: str, size_class: str) -> TenantValkey:
         # A start that names no class keeps the class the Valkey has; a new one gets the default.
         mapped = read_entry(tid)
         size_class = mapped.size_class if mapped is not None and mapped.size_class else VALKEY_DEFAULT_CLASS
-    ensure_tenant_valkey_seat(tenant_id=tid, password=password, size_class=size_class)
+    ensure_tenant_valkey_seat(tenant_id=tid, password=password, size_class=size_class, blank=blank)
     entry = read_entry(tid)
     if entry is None or entry.size_class != size_class or _open_password(entry) != password:
         write_entry(TenantValkey(tenant_id=tid, seat_id=valkey_seat_id(tid), size_class=size_class,
-                                 password_sealed=_seal().encrypt_credential({"password": password})))
+                                 password_sealed=_seal().encrypt_credential({"password": password}, _binding(tid))))
         entry = read_entry(tid)
     if entry is None or not entry.recorded:
         raise RuntimeError(f"tenant {tid!r}'s Valkey seat started but its record names no service address")
@@ -495,7 +506,7 @@ def _open_password(entry: TenantValkey) -> str:
     """``entry``'s password, opened under the seal; "" when it holds none."""
     if not entry.password_sealed:
         return ""
-    return str(_seal().decrypt_credential(entry.password_sealed).get("password") or "")
+    return str(_seal().decrypt_credential(entry.password_sealed, _binding(entry.tenant_id)).get("password") or "")
 
 
 # (tenant, sweep) -> (url, read at); a mapped tenant's fleet URL. Short: a step-up
@@ -771,16 +782,12 @@ def silent_key(tenant_id: str) -> str:
 
 def ask(entry: TenantValkey) -> None:
     """One ``PING`` to ``entry``'s Valkey over its fleet address, waiting ``ANSWER_TIMEOUT_S``; raises when it does not answer."""
-    import redis
+    from motet.core.distributed.tenant_valkey_reach import ping
 
     url = tenant_valkey_url(entry.tenant_id)
     if not url:
         raise RuntimeError(f"tenant {entry.tenant_id!r}'s Valkey has no URL")
-    client = redis.Redis.from_url(url, socket_timeout=ANSWER_TIMEOUT_S, socket_connect_timeout=ANSWER_TIMEOUT_S)
-    try:
-        client.ping()
-    finally:
-        client.close()
+    ping(url, ANSWER_TIMEOUT_S)
 
 
 def check_tenant_valkeys_answer() -> Dict[str, Any]:

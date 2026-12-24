@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-16
 
 Description:
     Distributed commands for artifact RAG. These commands prepare artifacts via
@@ -50,6 +50,7 @@ import structlog
 from motet import motet
 from motet.core.commands.command_data_classes import PrepareArtifactIndexData, RagRetrieveContextData
 from motet.core.commands.decorator import get_motet_context
+from motet.core.commands.open_to import OpenTo
 from motet.core.artifacts.preparation.models import embedding_text
 from motet.core.artifacts.types import PROJECT_SHARE_KEY
 from motet.core.artifacts.preparation.strategies.text import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
@@ -250,6 +251,7 @@ def _update_source_prep_metadata(
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Chunk and index an artifact or derived artifact into artifact RAG so it can be retrieved later.",
     timeout_seconds=300,
 )
@@ -628,6 +630,7 @@ def shared_file_index_command(meta: Any, *, tenant_id: str, project_id: str) -> 
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Retrieve the artifact chunks in the asker's scope that best answer a question about their files.",
     timeout_seconds=45,
 )

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-25
+Last Modified: 2026-12-21
 
 Description:
     The consent path of ADR-0193 decision 6, with the organization's own
@@ -111,7 +111,7 @@ def turns_of(history: Iterable[Dict[str, Any]]) -> List[Turn]:
     turns: List[Turn] = []
     pending: List[Dict[str, Any]] = []
     for item in history:
-        if item.get("role") == "user":
+        if item.get("role") == "user" and not item.get("inbox"):  # a message sent while a turn ran is part of it
             turns.append(Turn(at=str(item.get("created_at") or ""), items=[item]))
             if pending and len(turns) == 1:
                 turns[0].items[:0] = pending

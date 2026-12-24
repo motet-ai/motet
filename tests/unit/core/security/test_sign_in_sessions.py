@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     Pins the refresh-handle rules of ``motet.core.security.sign_in_sessions``:
@@ -106,6 +106,17 @@ def test_malformed_or_unknown_handles_are_ended(redis, handle) -> None:
         sessions.claim(redis, handle)
 
 
+def test_ending_all_leaves_nobody_signed_in(redis) -> None:
+    handles = [_start(redis, sid="sid-1"), _start(redis, sid=None, principal="agent:x:y")]
+    redis.set("motet:unrelated", "kept")
+    assert sessions.end_all(redis) == 2
+    for handle in handles:
+        with pytest.raises(sessions.SignInEnded):
+            sessions.claim(redis, handle)
+    assert list(redis.scan_iter(match="*auth:sign_in*")) == [] and redis.get("motet:unrelated")
+    assert sessions.end_all(redis) == 0
+
+
 def test_an_expired_session_is_ended(redis) -> None:
     handle = _start(redis)
     session, _ = sessions.parse_handle(handle)
@@ -123,6 +134,22 @@ def test_end_person_session_ends_that_sid_and_returns_its_refresh_tokens(redis) 
             sessions.claim(redis, handle)
     assert sessions.claim(redis, kept).idp_refresh_token == "rt-kept"
     assert sessions.end_person_session(redis, "user-1", "sid-1") == []
+
+
+def test_ending_a_person_ends_every_sign_in_of_theirs_and_nobody_elses(redis) -> None:
+    mine = [_start(redis, rt="rt-a"), _start(redis, sid="sid-2", rt="rt-b"), _start(redis, sid=None, rt="rt-c")]
+    # Ids that begin the same way, or that would match as a pattern, are other people.
+    others = [_start(redis, principal="user-1:x", rt="rt-x"), _start(redis, principal="user-10", rt="rt-y"),
+              _start(redis, principal="user-?", rt="rt-z")]
+    assert sorted(sessions.end_person(redis, "user-1")) == ["rt-a", "rt-b", "rt-c"]
+    for handle in mine:
+        with pytest.raises(sessions.SignInEnded):
+            sessions.claim(redis, handle)
+    for handle, token in zip(others, ("rt-x", "rt-y", "rt-z")):
+        assert sessions.claim(redis, handle).idp_refresh_token == token
+    assert sessions.end_person(redis, "user-1") == []
+    assert sessions.end_person(redis, "user-*") == []  # a pattern is a name, not a search
+    assert sessions.end_person(redis, "user-?") == ["rt-z"]
 
 
 def test_the_refresh_token_is_sealed_to_its_session(redis) -> None:

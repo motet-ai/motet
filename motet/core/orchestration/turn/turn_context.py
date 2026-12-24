@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     Which keys of an agent turn come from whom. A turn's data holds only
@@ -14,8 +14,9 @@ Description:
     calls: a chat request, a scheduled turn, a workflow step, a bundle's
     ``motet.agents.turn`` or the command API. What Motet
     itself knows about the turn (the person's roles, the surface, the memory
-    policy, whether approvals can wait, the handoff chain, the transcript's
-    primary agent, the tool filter) travels only on the turn command's
+    policy, whether approvals can wait, the agent whose oversight settings
+    apply, the handoff chain, the transcript's primary agent, the tool
+    filter) travels only on the turn command's
     metadata (``TURN_STAMP_KEYS``), written by Motet's own code: the chat
     and OpenAI-compatible routes (``split_turn_context``), ``core.handoff``,
     the grant check (roles) and the turn itself. ``strip_turn_stamps``
@@ -41,8 +42,9 @@ Usage:
 Notes:
     - The caller's model choice, temperature and limits are options; a limit
       only lowers the agent's (``agent_turn._lowered_limit``).
-    - ``tool_filter_metadata`` and ``handoffs`` are never read from metadata:
-      the turn sets its own from the agent (``agent_turn``).
+    - ``tool_filter_metadata``, ``handoffs`` and ``oversight_agent_id`` are
+      never read from metadata: the turn sets its own from the agent
+      (``agent_turn``).
     - ``conversation_primary_agent_id`` counts only for a turn with a parent
       command; a root turn names itself.
 """
@@ -61,6 +63,7 @@ from motet.core.commands.command_data_classes import (
     TurnOptions,
     TurnOverrides,
 )
+from motet.core.oversight.oversight_agent import OVERSIGHT_AGENT_KEY
 
 logger = structlog.get_logger(__name__)
 
@@ -76,14 +79,14 @@ TURN_OPTION_KEYS = set(TurnOptions.model_fields) | set(TURN_OVERRIDE_KEYS) | {"o
 # What only Motet's own code writes, on the turn command's metadata.
 TURN_STAMP_KEYS: Tuple[str, ...] = (
     "principal_roles", "role", "surface_id", "memory_agent_scope_mode", "memory_tools_starting",
-    "conversation_primary_agent_id", *OVERSIGHT_CONTEXT_KEYS, *HANDOFF_CONTEXT_KEYS, *TOOL_FILTER_CONTEXT_KEYS,
+    "conversation_primary_agent_id", "asked_by", "mentions", *OVERSIGHT_CONTEXT_KEYS, *HANDOFF_CONTEXT_KEYS, *TOOL_FILTER_CONTEXT_KEYS,
 )
 
 # Read from the command's metadata into the turn: the stamps (less what the turn sets itself) and the schedule's
 # settings (agent and model).
 _FROM_METADATA = tuple(
     key for key in dict.fromkeys((*SCHEDULE_CONTEXT_KEYS, *TURN_STAMP_KEYS))
-    if key not in ("handoffs", *TOOL_FILTER_CONTEXT_KEYS)
+    if key not in ("handoffs", "asked_by", "mentions", OVERSIGHT_AGENT_KEY, *TOOL_FILTER_CONTEXT_KEYS)
 )
 
 

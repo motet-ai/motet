@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     Answers every upcall a bundle process makes for a call with the
@@ -39,8 +39,9 @@ Description:
     (``lockbox_ask.scopes_card``).
 
     Composition upcalls (``compose.*``, ``commands.run``) resolve the child
-    by its registered name through ``motet.commands.get`` and run the
-    real ``do`` / ``join`` / ``apply`` / ``maybe`` / ``dispatch``, so
+    by its registered name through ``motet.commands.get``, refuse one that
+    is internal (``motet.core.commands.open_to``) whatever the manifest
+    lists, and run the real ``do`` / ``join`` / ``apply`` / ``maybe`` / ``dispatch``, so
     journaling, suspension and the grant travel as they do for core
     commands. A suspended wait raises the runtime's ``CommandSuspended``
     through ``Suspended`` on the wire; the call's thread keeps the
@@ -349,14 +350,23 @@ class CallServicer:
         return kwargs
 
     def _handle(self, command_type: str) -> Any:
+        from motet.core.commands.command_type_registry import command_type_registry
+        from motet.core.commands.open_to import OpenTo, open_to_refusal
+
         handle = self.motet.commands.get(command_type)
-        if handle is None:
+        registration = command_type_registry.get(handle.name) if handle is not None else None
+        if handle is None or registration is None:
             from motet.core.commands.response_models import CommandExecutionError
 
             raise CommandExecutionError(
                 error_type="UnknownCommandType", message=f"Unknown command type: {command_type}", details={},
                 recoverable=False, command_type=command_type, command_id="",
             )
+        # Whatever the manifest lists: a command only Motet itself sends is not a bundle's to name. The
+        # core.gather and core.map behind motet.join and motet.apply are sent by Motet's code and never come here.
+        refused = open_to_refusal(registration, needs=OpenTo.AUTHORS)
+        if refused:
+            raise PermissionError(refused)
         return handle
 
     # --- the methods ---
@@ -467,7 +477,8 @@ class CallServicer:
         if method == "conversations.search":
             return {"result": _jsonable(m.conversations.search(
                 p["query"], limit=int(p.get("limit") or 5), since=p.get("since"), until=p.get("until"),
-                include_current=bool(p.get("include_current")), include_older=bool(p.get("include_older"))))}
+                include_current=bool(p.get("include_current")), include_older=bool(p.get("include_older")),
+                conversation_id=p.get("conversation_id") or None))}
         # vault
         if method in _SPACE_UPCALLS:
             self._check_space_name(method, p)

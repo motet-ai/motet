@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-23
+Last Modified: 2026-12-23
 
 Description:
     Which OpenAI models reason, which reasoning efforts each accepts, and the
@@ -31,7 +31,8 @@ Usage:
 Notes:
     - Verified against the live API (2026-10-23): ``none`` is accepted by
       gpt-5.1, gpt-5.2, gpt-5.4 (and mini, nano), gpt-5.5, gpt-5.6 (and sol,
-      terra, luna) and gpt-6-luna, and refused by gpt-6-astra, gpt-5,
+      terra, luna), gpt-6-luna and gpt-6.1-terra, and refused by gpt-6-astra,
+      gpt-6.2-sol, gpt-6.3-astra, gpt-5,
       gpt-5-mini, gpt-5-nano, o3 and o4-mini. A model without ``none`` gets
       its cheapest rung.
     - ``max`` is gpt-5.6 and gpt-6 on Responses only; Chat Completions clamps to ``xhigh``.
@@ -61,10 +62,16 @@ def openai_model_supports_max_effort(model_name: str) -> bool:
     return model == "gpt-5.6" or model.startswith("gpt-5.6-") or model.startswith("gpt-6")
 
 
+def openai_model_caches_instructions(model_name: str) -> bool:
+    """False from GPT-6.2 on: those models put ``instructions`` after ``input``, where the prompt cache misses it."""
+    match = re.match(r"gpt-(\d+)(?:\.(\d+))?", (model_name or "").lower().strip())
+    return not match or (int(match.group(1)), int(match.group(2) or 0)) < (6, 2)
+
+
 def openai_model_supports_no_reasoning(model_name: str) -> bool:
-    """True when the model accepts ``reasoning.effort=none`` (gpt-5.1 and later, gpt-6-luna)."""
+    """True when the model accepts ``reasoning.effort=none`` (gpt-5.1 and later, gpt-6-luna, gpt-6.1-terra)."""
     model = (model_name or "").lower().strip()
-    return bool(_GPT5_POINT_RELEASE.match(model)) or model.startswith("gpt-6-luna")
+    return bool(_GPT5_POINT_RELEASE.match(model)) or model.startswith(("gpt-6-luna", "gpt-6.1-terra"))
 
 
 def openai_reasoning_efforts(model_name: str, *, responses: bool) -> FrozenSet[str]:

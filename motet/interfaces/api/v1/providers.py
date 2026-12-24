@@ -45,7 +45,7 @@ Notes:
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -240,6 +240,14 @@ def _all(tenant_id: str, *, editable: bool = False) -> ProvidersResponse:
     )
 
 
+def _policy_names() -> Tuple[str, ...]:
+    """The names a policy may hold terms for: the providers, and the operator's model endpoints."""
+    from motet.core.models.endpoint_store import operator_endpoints
+    from motet.core.models.provider_keys import KNOWN_PROVIDERS
+
+    return KNOWN_PROVIDERS + tuple(e.name for e in operator_endpoints().endpoints)
+
+
 def _policy(tenant_id: Optional[str]) -> PolicyResponse:
     from motet.core.models.provider_policy import (
         DEFAULT_OWNER, SHIPPING_DEFAULT, allowance_used, get_provider_policy_record, record_effective,
@@ -257,7 +265,6 @@ def _policy(tenant_id: Optional[str]) -> PolicyResponse:
 
 def set_tenant_policy(principal: Principal, tenant_id: str, body: PolicyDocument) -> PolicyResponse:
     """A tenant's override: every field for a platform admin; only ``own_keys_only`` for the tenant's own admin."""
-    from motet.core.models.provider_keys import KNOWN_PROVIDERS
     from motet.core.models.provider_policy import get_provider_policy_record, write_policy
 
     from motet.core.models.provider_policy import DEFAULT_OWNER
@@ -266,7 +273,8 @@ def set_tenant_policy(principal: Principal, tenant_id: str, body: PolicyDocument
     if scope == DEFAULT_OWNER:
         raise HTTPException(status_code=400, detail="The platform's row is the default: set it with "
                                                     "PUT /api/v1/providers/policy")
-    unknown = [p for p in list(body.providers) + list(body.own_keys_only) if p not in KNOWN_PROVIDERS]
+    names = _policy_names()
+    unknown = [p for p in list(body.providers) + list(body.own_keys_only) if p not in names]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown provider(s): {', '.join(sorted(set(unknown)))}")
     if is_platform_admin(principal):
@@ -360,14 +368,14 @@ async def set_default_provider_policy(
     principal: Principal = Depends(get_authenticated_principal),
 ) -> PolicyResponse:
     """Set the platform default every organization without its own terms inherits (platform admins)."""
-    from motet.core.models.provider_keys import KNOWN_PROVIDERS
     from motet.core.models.provider_policy import DEFAULT_OWNER, write_policy
 
     if not is_platform_admin(principal):
         raise HTTPException(status_code=403, detail="Only a platform admin sets the default provider policy")
     if body.own_keys_only:
         raise HTTPException(status_code=400, detail="own_keys_only is an organization's own choice, not a default")
-    unknown = [p for p in body.providers if p not in KNOWN_PROVIDERS]
+    names = _policy_names()
+    unknown = [p for p in body.providers if p not in names]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown provider(s): {', '.join(sorted(unknown))}")
     await asyncio.to_thread(write_policy, DEFAULT_OWNER, body, actor=principal.id)

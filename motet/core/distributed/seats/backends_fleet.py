@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     The lifecycle backend for Firecracker hosts: one ``FirecrackerSeatBackend``
@@ -47,7 +47,13 @@ Usage:
 Notes:
     - The fleet adds ``PLACE_BY_LOAD`` and ``MULTI_HOST`` to a host's
       capabilities; ``backends()`` lists the hosts and ``move_tenant``
-      re-homes a released tenant.
+      re-homes a released tenant: all its released seats or none, once
+      every one's version and volume is in the bucket. A moved tenant
+      Valkey's address is its new host's gateway, which holds its logins
+      and asks for the wake; the host it left refuses them, and so does a
+      host it slept on when it wakes on another. A host that rebooted lost
+      the hand-offs its gateway knows sleeping Valkeys by: they are written
+      again from the records (``_restore_hand_offs``).
     - Placement: a seat with a snapshot restores where it is; a new seat
       goes to the active host with the least work on its hibernate gate,
       then the fewest running seats plus tenant versions per vCPU (the
@@ -78,8 +84,13 @@ Notes:
       is not a start in flight, and that is not stopped as an orphan) is
       stopped when the role keeps no state of its own, by the host alone
       (``stop_stray``: no record or roster row is touched). A workspace or
-      a tenant Valkey is never stopped this way: it is reported (``kept``)
-      and left running. The first sighting of each stray is kept per host
+      a tenant Valkey with a released record and its volume's newest copy
+      here (``newest_copy_host``) is taken back (recorded running, so its idle release hibernates and uploads it);
+      one with no record is stopped as the fence stops one (below), its
+      volume held and uploaded (``kept``), and one whose newest copy is on
+      another host is stopped as a fork (``forked``). A seat whose role cannot
+      be told is left running and logged at error. The first sighting of
+      each stray is kept per host
       in ``motet:seats:strays:{host}``. At most ``STRAYS_STOPS_PER_PASS`` are
       stopped a host each pass, and none when strays are most of what a
       host runs (an operator decides). Anything that cannot be read stops
@@ -87,10 +98,16 @@ Notes:
     - A lost host that answers again is fenced (``_fence``): every seat it
       runs that no running record names is stopped before it takes seats.
       A workspace or tenant Valkey is stopped by the host alone: with no
-      record under its id (or one released on this host) its volume is
-      held and pushed (``kept``), so its next wake opens it; with a record
-      on another host the copy is a fork, stopped without a hold or a push
-      and logged at error (``forked``).
+      record under its id, or its volume's newest copy here, its volume is
+      held and pushed (``kept``), so its next wake opens it; with the newest
+      copy on another host this one is a fork, stopped without a hold or a
+      push and logged at error (``forked``).
+    - A pass also has a host upload the volume of a seat that ended there
+      without a release (``_push_unreleased``) and drop its copies of
+      volumes that live on another host now (``_drop_left_copies``).
+    - A stack that ran its seats in Docker has a host row for that
+      (``DOCKER_HOST_URL``), which nothing answers for here. The reconcile
+      removes it once no seat record names it (``_forget_docker_host``).
     - A host's backend is built by its row's ``substrate`` (``HOST_BACKENDS``),
       and a start is placed only on hosts whose ``offers`` cover the role's
       ``needs``: a mixed fleet is host rows naming their substrate and what
@@ -99,14 +116,17 @@ Notes:
 
 from __future__ import annotations
 
+import contextvars
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 import structlog
 
 from motet.core.distributed.seats.backends import Capability, SeatBackend
-from motet.core.distributed.seats.backends_firecracker import FirecrackerSeatBackend
+from motet.core.distributed.seats.backends_firecracker import (
+    GATEWAY_FIELDS, NOTHING_RAN_NOTES, VOLUME_ELSEWHERE, FirecrackerSeatBackend, gateway_fields,
+)
 from motet.core.distributed.seats.roles import (
     BUNDLE,
     MCP_SERVER,
@@ -115,12 +135,16 @@ from motet.core.distributed.seats.roles import (
     WORKER,
     WORKSPACE,
     SeatStart,
+    keeps_volume,
     volume_for,
 )
-from motet.core.distributed.seats.shelf_keys import note_volume_push
+from motet.core.distributed.seats.shelf_keys import (
+    PUSH_PLANNED, VolumeCopy, claim_volume, newest_copy_host, note_volume_push, volume_copy,
+)
 from motet.core.distributed.tenant_keys import scoped_lock_key
-from motet.core.workers.concurrency_primitives import worker_sleep
+from motet.core.workers.concurrency_primitives import WorkerExecutor, worker_sleep
 from motet.core.distributed.seats.registry import (
+    DOCKER_HOST_URL,
     HOST_STATE_ACTIVE,
     HOST_STATE_LOST,
     host_lost_after_seconds,
@@ -167,6 +191,14 @@ def _firecracker_host(host: SeatHost, *, timeout_seconds: int, token: str) -> Fi
 HOST_BACKENDS: Dict[str, Callable[..., SeatBackend]] = {"firecracker": _firecracker_host}
 
 
+class _Push(NamedTuple):
+    """What a host still has to upload for a released seat: a version, a volume, or neither ("")."""
+
+    host_id: str
+    version: str
+    volume_id: str
+
+
 class Placement(NamedTuple):
     """Where a start may go, best first, each host with the version to hint at.
 
@@ -197,6 +229,14 @@ STRAYS_STOPS_PER_PASS = 4
 STRAYS_HOLD_AT = 3
 PLACEMENT_LOCK_KEY = scoped_lock_key(None, "seats:placement")
 _PLACEMENT_LOCK_WAIT_S = 2.0
+# A move asks its seats' hosts for their pushes at once, at most this many calls open (each waits for its own pushes).
+MOVE_PUSHES_AT_ONCE = 8
+# How long a start waits for the host with its volume's newest copy to upload it (seconds, more after a mass sleep).
+VOLUME_WAIT_S = 120.0
+# Uploads one reconcile pass asks a host for, of volumes whose seats died with it.
+UNRELEASED_PUSHES_PER_PASS = 8
+# On a moved Valkey's record: the host it left, until that host's gateway has been told.
+LEFT_HOST_FIELD = "left_host"
 
 
 class SentStarts:
@@ -250,12 +290,16 @@ class SentStarts:
         except Exception as exc:
             logger.warning("seat_fleet_sent_start_unremoved", seat_id=seat_id, error=str(exc))
 
-    def on(self, host_id: str) -> set:
-        """Seat ids sent to ``host_id`` whose entries have not lapsed."""
+    def read(self, host_id: str) -> Set[str]:
+        """Seat ids any member sent to ``host_id`` and has no answer for yet; raises when the set cannot be read."""
+        members = self._client().zrangebyscore(SENT_STARTS_KEY.format(host=host_id), time.time(), "+inf") or []
+        return {redis_text(m) for m in members}
+
+    def on(self, host_id: str) -> Set[str]:
+        """``read``, or this process's own starts when Valkey cannot be read."""
         now = time.time()
         try:
-            members = self._client().zrangebyscore(SENT_STARTS_KEY.format(host=host_id), now, "+inf") or []
-            return {redis_text(m) for m in members}
+            return self.read(host_id)
         except Exception as exc:
             logger.warning("seat_fleet_sent_starts_unread", host_id=host_id, error=str(exc))
             return {s for s, (h, sent) in self._local.items() if h == host_id and sent > now - self.ttl}
@@ -453,7 +497,7 @@ class FirecrackerSeatFleet:
         # records of one alias re-homed together tie on time, and the older
         # version is the one the bucket has already dropped.
         for record in sorted(records, key=lambda r: (snapshot_version_stamp(r.snapshot_id), r.updated_at), reverse=True):
-            host_id = record.snapshot_host or record.host_id
+            host_id = record.home_host
             if host_id not in backends or record.snapshot_id in self._stale_on(host_id):
                 continue
             return record
@@ -507,7 +551,7 @@ class FirecrackerSeatFleet:
         """
         backends = self.backends()
         hosts = {h.host_id: h for h in self.hosts()}
-        home_id = record.snapshot_host or record.host_id
+        home_id = record.home_host
         home = hosts.get(home_id)
         hint = record.snapshot_id or ""
         first: List[Candidate] = []
@@ -616,7 +660,7 @@ class FirecrackerSeatFleet:
         placed = Placement([])
         # A released record wakes where it was put away: a hibernated one from its version, a stopped one
         # on the host that holds its volume (no snapshot, so ``_from_record`` names only that host).
-        if record is not None and is_released(record.state) and (record.snapshot_host or record.host_id) in backends:
+        if record is not None and is_released(record.state) and record.home_host in backends:
             placed = self._from_record(record)
         if placed.empty():
             by_snapshot = self._snapshot_record(tenant_id, role, instance_key=instance_key)
@@ -678,8 +722,9 @@ class FirecrackerSeatFleet:
             host.host_id,
         )
 
-    # A start that got no answer or no room passes to the next candidate.
-    _PASS_NOTES = ("no_capacity", "host_unreachable")
+    # A start passes to the next candidate when it got no answer or no room, or its volume's newest copy could not be
+    # had from the host that holds it (which may be a later candidate itself).
+    _PASS_NOTES = (*NOTHING_RAN_NOTES, VOLUME_ELSEWHERE)
 
     def _start_on(self, candidates: Placement, start: SeatStart) -> Dict[str, Any]:
         """Run a start on the candidates in order; a host that refuses for capacity or does not answer passes the start to the next."""
@@ -706,8 +751,14 @@ class FirecrackerSeatFleet:
         yield from silent
 
     def _start_placed(self, candidates: Placement, start: SeatStart) -> Tuple[Dict[str, Any], str]:
-        """``_start_on``, also naming the host that gave the last answer. Each host gets the version to hint at."""
+        """``_start_on``, also naming the host that gave the last answer. Each host gets the version to hint at.
+
+        A start refused because another host has its volume's newest copy
+        waits for that host's upload, once, then goes to the same candidate
+        again.
+        """
         seat_id = start.seat_id
+        asked = False
         result: Dict[str, Any] = {"success": False, "error": "no candidate host"}
         answered = ""
         try:
@@ -715,6 +766,12 @@ class FirecrackerSeatFleet:
                 self._sent.add(seat_id, backend.registry_host_id)
                 result = backend.start_seat(start.with_hint(hint) if hint else start)
                 answered = backend.registry_host_id
+                if result.get("note") == VOLUME_ELSEWHERE and not asked:
+                    asked = True
+                    hint = self._await_newest_copy(start, str(result.get("volume_host") or ""))
+                    # The wait can outlast what the first note of this start was kept for.
+                    self._sent.add(seat_id, backend.registry_host_id)
+                    result = backend.start_seat(start.with_hint(hint) if hint else start)
                 if result.get("note") == "host_unreachable":
                     self._mark_unreachable(backend.registry_host_id)
                 elif result.get("success"):
@@ -726,6 +783,22 @@ class FirecrackerSeatFleet:
         finally:
             # Answered, the host lists the seat (or never will): its own report counts it from here.
             self._sent.remove(seat_id)
+
+    def _await_newest_copy(self, start: SeatStart, holder: str) -> str:
+        """Have ``holder`` upload the start's volume, and the version that pairs with it, and wait; the version to hint at then.
+
+        Whatever comes of it, the start is asked again: the volume's
+        ``VolumeCopy`` says whether the bucket's copy is the newest now.
+        """
+        began = time.monotonic()
+        record = self._registry().get(start.seat_id)
+        volume_id = str(start.option("volume_id") or volume_for(record))
+        push = self._owed_by_host(record, volume_id)
+        answer = self._push(push, record, wait_seconds=VOLUME_WAIT_S)
+        logger.info("seat_fleet_waited_for_volume", seat_id=start.seat_id, volume_id=volume_id, holder=holder,
+                    waited_s=round(time.monotonic() - began, 1), error=self._push_error(push, answer) or None)
+        in_bucket = record is not None and self._is_warm_version(record) and (record.snapshot_pushed or answer.get("pushed"))
+        return record.snapshot_id if in_bucket and record is not None else ""
 
     def _link_for_owner(self, seat_id: str, result: Dict[str, Any], seat_host: str, owner_host: Optional[str]) -> Dict[str, Any]:
         """The link as the owner must use it: the host address when the seat landed on another host than the owner's.
@@ -752,6 +825,103 @@ class FirecrackerSeatFleet:
         logger.info("seat_fleet_link_across_hosts", seat_id=seat_id, seat_host=seat_host, owner_host=owner_host, host=handed["host"], port=handed.get("port"))
         return {**result, "link": handed}
 
+    # --- what a host still has to upload ---
+
+    def _owed_by_host(self, record: Optional[SeatRecord], volume_id: str) -> _Push:
+        """What must reach the bucket before the released seat may start on another host, and which host has it.
+
+        The volume when its newest copy is a host's own (``VolumeCopy``),
+        and the version the record names when that same host wrote it. A
+        volume nothing was ever recorded for is its record's host's.
+        """
+        host = record.home_host if record is not None else ""
+        version = record.snapshot_id if record is not None and self._is_warm_version(record) and not record.snapshot_pushed else ""
+        if volume_id:
+            copy = volume_copy(self._registry(), volume_id, record)
+            if copy.host and copy.host != host:
+                return _Push(copy.host, "", volume_id)  # the version is a memory of an older copy
+            if not copy.host and copy != VolumeCopy():
+                volume_id = ""  # the bucket's is the newest
+        return _Push(host, version, volume_id)
+
+    def _push(self, push: _Push, record: Optional[SeatRecord], *, wait_seconds: float) -> Dict[str, Any]:
+        """Ask the host for what it owes, sealed under the shelf key the record holds."""
+        if not push.version and not push.volume_id:
+            return {"success": True}
+        backend = self.backends().get(push.host_id)
+        if backend is None:
+            return {"success": False, "error": f"its host {push.host_id!r} is not registered"}
+        answer: Dict[str, Any] = backend.push_snapshot(push.version, volume_id=push.volume_id, wait_seconds=wait_seconds, record=record)
+        return answer
+
+    @staticmethod
+    def _push_error(push: _Push, answer: Dict[str, Any]) -> str:
+        """Why what the host owed is not in the bucket; "" when it is.
+
+        A version the host no longer has holds up nothing when the volume
+        went up: the seat starts from its golden on it.
+        """
+        if not answer.get("success"):
+            return str(answer.get("error") or answer.get("note") or "push failed")
+        for what, ident, landed in (("version", push.version, "pushed"), ("volume", push.volume_id, "volume_pushed")):
+            if what == "version" and push.volume_id and answer.get("version_note"):
+                continue
+            if ident and not answer.get(landed):
+                return f"{what} {ident} is not in the bucket yet ({answer.get('note') or 'push pending'})"
+        return ""
+
+    def _push_unreleased(self, host_id: str, running: Iterable[str]) -> List[str]:
+        """Ask ``host_id`` to upload the volumes of seats that ended there without a release (it rebooted, its agent died).
+
+        Their records are released and their ``VolumeCopy`` still open: no
+        release planned a push, so nothing but this puts the host's copy in
+        the bucket. A seat that runs or is being started there is left alone.
+        """
+        registry = self._registry()
+        busy = set(running) | self._sent.read(host_id)
+        asked: List[str] = []
+        for record in registry.list(host_id=host_id):
+            volume_id = volume_for(record)
+            if not keeps_volume(record) or not is_released(record.state) or record.seat_id in busy:
+                continue
+            copy = volume_copy(registry, volume_id, record)
+            if copy.host != host_id or not copy.open:
+                continue
+            answer = self._push(self._owed_by_host(record, volume_id), record, wait_seconds=0.0)
+            asked.append(record.seat_id)
+            logger.warning("seat_fleet_unreleased_volume_pushed", host_id=host_id, seat_id=record.seat_id, volume_id=volume_id,
+                           push=answer.get("volume_push") or None, note=answer.get("volume_note") or None,
+                           error=answer.get("error") or None)
+            if len(asked) >= UNRELEASED_PUSHES_PER_PASS:
+                break
+        return asked
+
+    def _drop_left_copies(self, host_id: str, backend: Any) -> List[str]:
+        """Have ``host_id`` drop its copies of volumes whose seats moved to, or woke on, another host.
+
+        A volume is left there when no record of a seat on this host names
+        it, its newest copy is not this host's (``VolumeCopy``), and the
+        bucket has one. The host checks its own file and keeps one the
+        bucket does not have yet.
+        """
+        registry = self._registry()
+        here = set((registry.host_observation(host_id) or {}).get("volume_bytes") or {})
+        strangers = here - {volume_for(record) for record in registry.list(host_id=host_id)}
+        copies = {volume_id: volume_copy(registry, volume_id) for volume_id in sorted(strangers)}
+        left = {volume_id: copy.gen for volume_id, copy in copies.items() if copy.gen and copy.host != host_id}
+        if left:
+            # Read last: a start notes itself before it claims its volume, so one that is not here has claimed nothing.
+            for seat_id in self._sent.read(host_id):
+                left.pop(volume_for(registry.get(seat_id)), None)
+        if not left:
+            return []
+        answer = backend.drop_left_volumes(left)
+        dropped = [*(answer.get("removed") or []), *(answer.get("set_aside") or [])]
+        if dropped:
+            logger.info("seat_fleet_left_copies_dropped", host_id=host_id, volumes=answer.get("removed") or [],
+                        set_aside=answer.get("set_aside") or [], versions=answer.get("versions_deleted") or [])
+        return dropped
+
     # --- moving a tenant between hosts ---
 
     @staticmethod
@@ -761,14 +931,21 @@ class FirecrackerSeatFleet:
         return bool(spec is not None and record.snapshot_id and spec.warm_version(record))
 
     def move_tenant(self, tenant_id: str, host_id: str = "", *, wait_seconds: float = 120.0) -> Dict[str, Any]:
-        """Name a host as where a released tenant's seats wake next; their versions and volumes are pushed first.
+        """Name a host as where a released tenant's seats wake next, all of them or none; their versions and volumes are pushed first.
 
-        Runs after the tenant is released (every seat hibernated). For each
-        hibernated record the source host is asked to push the version it
-        names (a workspace's volume with it) and to wait for the push; the
-        record is then re-homed to the target, which pulls on the wake.
-        Without ``host_id`` the least loaded active host is the target. A
-        seat whose push fails stays where it is and is reported.
+        Runs after the tenant is released (every seat hibernated, its
+        Valkey asleep); a seat still running moves nothing. Each
+        released record's source host is asked, all at once, to push the
+        version it names (a workspace's or tenant Valkey's volume with it)
+        and to wait for those pushes; a host waits for the pushes asked of
+        it, not for other tenants'. Only when every record's push is in the
+        bucket are the records re-homed to the target, which pulls on the
+        wake; otherwise none is (``note: not_moved``, ``not_moved`` lists
+        them, ``errors`` says why), so a tenant's workers never end up on
+        one host and its Valkey on another. A record retired while the pushes ran
+        has nothing left to wake and holds nothing back. Run again, the move finishes
+        what is in the bucket by then. Without ``host_id`` the least loaded
+        active host is the target.
         """
         registry = self._registry()
         hosts = {h.host_id: h for h in self.hosts()}
@@ -784,47 +961,160 @@ class FirecrackerSeatFleet:
             if not ranked:
                 raise NoSeatHostError("no active Firecracker host is registered")
             target = ranked[0]
-        report: Dict[str, Any] = {"tenant_id": tenant_id, "target": target.host_id, "moved": [], "stayed": [], "running": [], "errors": {}}
+        report: Dict[str, Any] = {"tenant_id": tenant_id, "target": target.host_id, "moved": [], "stayed": [], "running": [],
+                                  "errors": {}}
+        plan: List[Tuple[SeatRecord, _Push]] = []
         for record in registry.list(tenant_id=tenant_id):
             # A released record moves: a hibernated one with its version, a stopped one (no version) with its volume.
             if not is_released(record.state):
+                # A seat still up (the Valkey that would not sleep, one started since) keeps the whole tenant put.
                 report["running"].append(record.seat_id)
-                continue
-            if record.host_id == target.host_id:
+                report["errors"][record.seat_id] = f"still {record.state}: a move takes a released tenant"
+            elif record.host_id == target.host_id:
                 report["stayed"].append(record.seat_id)
-                continue
-            source = backends.get(record.snapshot_host or record.host_id)
-            if source is None:
-                report["errors"][record.seat_id] = f"its host {record.snapshot_host or record.host_id!r} is not registered"
-                continue
-            # A role whose state is its volume (a workspace, a tenant Valkey) moves it too.
-            volume_id = volume_for(record)
-            # A version the bucket already has (a warm workspace's volume
-            # went with it) needs no host to push it; its host may not even
-            # have it any more after an earlier move.
-            snapshot_id = record.snapshot_id if self._is_warm_version(record) and not record.snapshot_pushed else ""
-            if record.snapshot_pushed and self._is_warm_version(record):
-                volume_id = ""
-            if snapshot_id or volume_id:
-                # Sealed under the seat's shelf key, which the record holds.
-                answer = source.push_snapshot(snapshot_id, volume_id=volume_id, wait_seconds=wait_seconds, record=record)
-                if not answer.get("success"):
-                    report["errors"][record.seat_id] = str(answer.get("error") or answer.get("note") or "push failed")
-                    continue
-                if snapshot_id and not answer.get("pushed"):
-                    report["errors"][record.seat_id] = f"version {snapshot_id} is not in the bucket yet ({answer.get('note') or 'push pending'})"
-                    continue
-                if volume_id and not answer.get("volume_pushed"):
-                    report["errors"][record.seat_id] = f"volume {volume_id} is not in the bucket yet ({answer.get('note') or 'push pending'})"
-                    continue
-            if registry.rehome(record.seat_id, target.host_id, pushed=True if snapshot_id else None) is None:
-                # It woke (or went) while its version was being pushed: it is
-                # not hibernated any more, so it stays where it is.
-                report["errors"][record.seat_id] = "no longer hibernated when its version was in the bucket; left where it is"
-                continue
-            report["moved"].append(record.seat_id)
-        logger.info("seat_fleet_tenant_moved", tenant_id=tenant_id, target=target.host_id, moved=len(report["moved"]), errors=len(report["errors"]))
+                if record.role == VALKEY.name:
+                    self._finish_valkey_move(registry, record)  # an earlier move that stopped before its last step
+            elif record.home_host not in backends:
+                report["errors"][record.seat_id] = f"its host {record.home_host!r} is not registered"
+            else:
+                plan.append((record, self._owed_by_host(record, volume_for(record))))
+        pushing = [(record, push) for record, push in plan if push.version or push.volume_id]
+        if pushing and not report["errors"]:
+            # At once: each host runs them several at a time, and one push's wait is not another's.
+            with WorkerExecutor(max_workers=min(MOVE_PUSHES_AT_ONCE, len(pushing))) as pool:
+                # Each call in a copy of this context: the registry and key lookups run as the move does.
+                asked = [(record, push, pool.submit(contextvars.copy_context().run, self._push, push, record,
+                                                    wait_seconds=wait_seconds)) for record, push in pushing]
+                for record, push, future in asked:
+                    error = self._push_error(push, future.result())
+                    if error:
+                        report["errors"][record.seat_id] = error
+        # The tenant's Valkey, when it moves: the target's gateway is told it sleeps there before any record names the target.
+        valkey = next((record for record, _push in plan if record.role == VALKEY.name), None)
+        arrived: Dict[str, Any] = {}
+        if not report["errors"] and valkey is not None:
+            arrived = self._hand_off_valkey(tenant_id, backends.get(target.host_id), asleep=True)
+            if not arrived.get("success"):
+                report["errors"][valkey.seat_id] = f"its new host's gateway took no hand-off: {arrived.get('error') or arrived.get('note')}"
+        if not report["errors"]:
+            for record, push in plan:
+                # A Valkey's address is the gateway of the host it wakes on, written with its new host: a move that
+                # stops here leaves no record that names one host and is reached at another.
+                moved_to = None if record is not valkey else {
+                    **gateway_fields(arrived.get("gateway") or {}), LEFT_HOST_FIELD: record.host_id}
+                if registry.rehome(record.seat_id, target.host_id, pushed=True if push.version else None, fields=moved_to) is None:
+                    if record is not valkey and registry.get(record.seat_id) is None:
+                        # Retired while the pushes ran (a worker's record for a version a later one replaced, a
+                        # workspace deleted): nothing of it is left to wake anywhere.
+                        logger.info("seat_fleet_move_record_gone", tenant_id=tenant_id, seat_id=record.seat_id, role=record.role)
+                        continue
+                    # It woke (or went) while the pushes ran: it is not
+                    # hibernated any more, so it stays where it is, and so do the rest.
+                    report["errors"][record.seat_id] = "no longer hibernated when its version was in the bucket; left where it is"
+                    break
+                report["moved"].append(record.seat_id)
+            if report["errors"]:
+                self._put_back(registry, plan, report["moved"])
+                report["moved"] = []
+        if valkey is not None and arrived.get("success"):
+            if report["errors"]:
+                self._hand_off_valkey(tenant_id, backends.get(target.host_id), asleep=False)
+            else:
+                self._finish_valkey_move(registry, registry.get(valkey.seat_id) or valkey)
+        if report["errors"]:
+            report["note"] = "not_moved"
+            report["not_moved"] = [record.seat_id for record, _push in plan]
+            logger.warning("seat_fleet_tenant_not_moved", tenant_id=tenant_id, target=target.host_id,
+                           seats=len(plan), errors=report["errors"])
+            return report
+        logger.info("seat_fleet_tenant_moved", tenant_id=tenant_id, target=target.host_id, moved=len(report["moved"]), errors=0)
         return report
+
+    @staticmethod
+    def _hand_off_valkey(tenant_id: str, backend: Any, *, asleep: bool) -> Dict[str, Any]:
+        """Tell ``backend``'s gateway the tenant's released Valkey sleeps on its host (``asleep``) or left it."""
+        if backend is None:
+            return {"success": False, "error": "its host is not registered"}
+        password = ""
+        if asleep:
+            from motet.core.distributed.tenant_valkeys import read_password
+
+            try:
+                password = read_password(tenant_id)
+            except Exception as exc:
+                logger.error("seat_fleet_valkey_password_unreadable", tenant_id=tenant_id, error=str(exc),
+                             error_type=type(exc).__name__)
+                return {"success": False, "note": "password_unreadable", "error": f"its password could not be read: {exc}"}
+        answer: Dict[str, Any] = backend.hand_off_tenant_valkey(tenant_id, asleep=asleep, password=password)
+        return answer
+
+    def _restore_hand_offs(self, host_id: str, backend: Any) -> List[str]:
+        """Hand off again each tenant Valkey that sleeps on ``host_id`` and that its gateway does not know; the tenants told.
+
+        A host keeps the hand-offs in memory and a reboot empties them:
+        its gateway then refuses a sleeping tenant's logins and asks for
+        no wake. The record says who sleeps there, the host's last
+        observation whom its gateway knows (``valkey_handoffs``). A Valkey
+        recorded as running is left to the answer check, which finds it by
+        that refusal.
+        """
+        registry = self._registry()
+        held = _known_valkeys(registry, host_id)
+        if held is None:
+            return []
+        told: List[str] = []
+        for record in registry.list(host_id=host_id, role=VALKEY.name):
+            if record.tenant_id in held:
+                continue
+            now = registry.get(record.seat_id)  # it may have woken or moved while the ones before it were told
+            if now is None or now.host_id != host_id or not is_released(now.state):
+                continue
+            answer = self._hand_off_valkey(record.tenant_id, backend, asleep=True)
+            if answer.get("success"):
+                told.append(record.tenant_id)
+                continue
+            logger.warning("seat_fleet_valkey_hand_off_not_restored", host_id=host_id, tenant_id=record.tenant_id,
+                           note=answer.get("note"), error=answer.get("error"))
+            if not answer.get("note"):
+                break  # the host does not answer: the next pass asks again
+        if told:
+            logger.info("seat_fleet_valkey_hand_offs_restored", host_id=host_id, count=len(told), tenant_ids=told)
+        return told
+
+    def _finish_valkey_move(self, registry: Any, record: SeatRecord) -> None:
+        """A re-homed Valkey's last step: the host it left refuses its logins from now.
+
+        The record names that host until it was told, then its own.
+        """
+        left = str((record.fields or {}).get(LEFT_HOST_FIELD) or "")
+        if left and left != record.host_id and self._valkey_left(record.tenant_id, self.backends().get(left)):
+            registry.set_fields(record.seat_id, {LEFT_HOST_FIELD: record.host_id})
+
+    def _valkey_left(self, tenant_id: str, backend: Any) -> bool:
+        """The tenant's Valkey left ``backend``'s host: its gateway refuses the tenant's logins at once, and this process
+        re-reads the address. False when the host could not be told."""
+        from motet.core.distributed.tenant_valkeys import forget_tenant_valkey_url
+
+        answer = self._hand_off_valkey(tenant_id, backend, asleep=False)
+        if not answer.get("success"):
+            # Its gateway goes on holding logins that reach it by an old address until each times out.
+            logger.warning("seat_fleet_valkey_left_not_told", tenant_id=tenant_id,
+                           host_id=getattr(backend, "registry_host_id", ""), error=answer.get("error") or answer.get("note"))
+        forget_tenant_valkey_url(tenant_id)
+        return bool(answer.get("success"))
+
+    @staticmethod
+    def _put_back(registry: Any, plan: List[Tuple[SeatRecord, _Push]], moved: List[str]) -> None:
+        """Re-home the records a move had already re-homed to the host they came from (one later in the move woke)."""
+        before = {record.seat_id: record for record, _push in plan}
+        for seat_id in moved:
+            record = before[seat_id]
+            back = record.home_host
+            # Its version is in the bucket now: it wakes from its own host's copy or the bucket's.
+            address = {name: str((record.fields or {}).get(name) or "")
+                       for name in (*GATEWAY_FIELDS, LEFT_HOST_FIELD)} if record.role == VALKEY.name else None
+            if registry.rehome(seat_id, back, pushed=True if record.snapshot_id else None, fields=address) is None:
+                logger.error("seat_fleet_move_put_back_failed", seat_id=seat_id, host_id=back)
 
     # --- SeatBackend protocol: starts are placed, actions on a seat go to its host ---
 
@@ -859,6 +1149,14 @@ class FirecrackerSeatFleet:
                                  owner_host=owner_host), start,
             )
             return self._link_for_owner(start.seat_id, result, host, owner_host)
+        if start.role == VALKEY.name:
+            # A Valkey woken on another host than it slept on: the host it left refuses its logins from now.
+            before = self._registry().get(start.seat_id)
+            result, host = self._start_placed(self._candidates(start.seat_id, role=VALKEY.name, tenant_id=start.tenant_id), start)
+            if result.get("success") and before is not None:
+                for left in {before.host_id, str((before.fields or {}).get(LEFT_HOST_FIELD) or "")} - {host, ""}:
+                    self._valkey_left(start.tenant_id, self.backends().get(left))
+            return result
         # A side seat (media, the device broker) restores its own warm version only:
         # the tenant's other seats of the role are other seats.
         instance_key = start.seat_id if start.spec.side else ""
@@ -905,9 +1203,9 @@ class FirecrackerSeatFleet:
     def restart_seat(self, seat_id: str) -> Dict[str, Any]:
         return self._for_seat(seat_id).restart_seat(seat_id)
 
-    def discard_seat(self, seat_id: str, volume_id: str = "") -> Dict[str, Any]:
+    def discard_seat(self, seat_id: str, volume_id: str = "", *, keep_volume_history: bool = False) -> Dict[str, Any]:
         """Stop a seat and forget its snapshots and volume, on the host its record names."""
-        return self._for_seat(seat_id).discard_seat(seat_id, volume_id)
+        return self._for_seat(seat_id).discard_seat(seat_id, volume_id, keep_volume_history=keep_volume_history)
 
     def running_link(self, seat_id: str) -> Optional[Dict[str, Any]]:
         """Asked of the host the seat's record names only: a seat the registry does not place is not running anywhere it knows."""
@@ -940,7 +1238,7 @@ class FirecrackerSeatFleet:
             if record is None and snapshot_id:
                 record = next((r for r in self._registry().list(state=STATE_HIBERNATED) if r.snapshot_id == snapshot_id),
                               None)
-            named = (record.snapshot_host or record.host_id) if record is not None else ""
+            named = record.home_host if record is not None else ""
         except Exception as exc:
             logger.warning("seat_fleet_push_lookup_failed", snapshot_id=snapshot_id, error=str(exc))
         backend = backends.get(named) or self._default()
@@ -963,7 +1261,7 @@ class FirecrackerSeatFleet:
                 "the tenant's hibernated records", lambda: self._registry().list(tenant_id=tenant_id, role=role, state=STATE_HIBERNATED),
                 tenant_id=tenant_id, role=role, host_id=host.host_id,
             )
-            pushed = [r for r in hibernated if r.snapshot_id and r.snapshot_pushed and (r.snapshot_host or r.host_id) == host.host_id]
+            pushed = [r for r in hibernated if r.snapshot_id and r.snapshot_pushed and r.home_host == host.host_id]
             yield max(pushed, key=lambda r: r.updated_at).snapshot_id if pushed else None
 
     def tenant_snapshot_id(self, tenant_id: str) -> Optional[str]:
@@ -981,7 +1279,7 @@ class FirecrackerSeatFleet:
         backends = self.backends()
         try:
             named = {
-                r.snapshot_host or r.host_id
+                r.home_host
                 for r in self._registry().list(state=STATE_HIBERNATED)
                 if r.snapshot_id == snapshot_id
             }
@@ -1002,9 +1300,6 @@ class FirecrackerSeatFleet:
 
     def build_bundle_disk(self, oci_image_ref: str, *, size_class: str = "", packages_only: bool = False) -> Dict[str, Any]:
         return self._build_host().build_bundle_disk(oci_image_ref, size_class=size_class, packages_only=packages_only)
-
-    def vault_mode(self) -> str:
-        return self._default().vault_mode()
 
     def running_seat_ids(self) -> Optional[List[str]]:
         """Every host's running seats together; None when any host cannot say (unknown is never "nothing runs").
@@ -1037,18 +1332,52 @@ class FirecrackerSeatFleet:
     # --- reconcile ---
 
     def observe_seat_hosts(self) -> Dict[str, bool]:
-        """Record every non-lost host's observation now; {host_id: answered}. See ``SeatRegistryHooks.observe_seat_hosts``."""
-        lost = {h.host_id for h in self.hosts() if h.state == HOST_STATE_LOST}
+        """Record every non-lost host's observation now; {host_id: answered}. See ``SeatRegistryHooks.observe_seat_hosts``.
+
+        A host whose gateway knows fewer tenant Valkeys than the last time
+        (it rebooted) is handed off its sleeping ones at once, not at the
+        next reconcile.
+        """
+        hosts = {h.host_id: h for h in self.hosts()}
+        registry = self._registry()
         answered: Dict[str, bool] = {}
+        emptied: List[Tuple[str, Any]] = []
         for host_id, backend in self.backends().items():
-            if host_id in lost:
+            host = hosts.get(host_id)
+            if host is not None and host.state == HOST_STATE_LOST:
                 continue
             try:
+                before = _known_valkeys(registry, host_id)
                 answered.update(backend.observe_seat_hosts())
+                lost = (before or set()) - (_known_valkeys(registry, host_id) or set())
+                if lost and not (host is not None and host.fence):
+                    emptied.append((host_id, backend))
             except Exception as exc:
                 logger.warning("seat_fleet_observe_failed", host_id=host_id, error=str(exc))
                 answered[host_id] = False
+        for host_id, backend in emptied:  # once every host's observation is recorded: routing reads those
+            try:
+                self._restore_hand_offs(host_id, backend)
+            except Exception as exc:
+                logger.warning("seat_fleet_valkey_hand_offs_unread", host_id=host_id, error=str(exc), error_type=type(exc).__name__)
         return answered
+
+    def _tend_host(self, host_id: str, backend: Any, report: Dict[str, Any]) -> None:
+        """What a pass does on a host that answers; each step that did something is in ``report``, and one that fails stops no other."""
+        steps: Dict[str, Callable[[], Any]] = {
+            "strays": lambda: self._stop_strays(host_id, backend, report),
+            "unreleased_pushed": lambda: self._push_unreleased(host_id, report.get("running_seat_ids") or []),
+            "left_copies_dropped": lambda: self._drop_left_copies(host_id, backend),
+            "valkey_handoffs_restored": lambda: self._restore_hand_offs(host_id, backend),
+        }
+        for name, step in steps.items():
+            try:
+                done = step()
+                if done:
+                    report[name] = done
+            except Exception as exc:
+                logger.warning("seat_fleet_host_step_failed", host_id=host_id, step=name, error=str(exc),
+                               error_type=type(exc).__name__)
 
     def reconcile_seat_registry(self, *, act: bool = True) -> Optional[Dict[str, Any]]:
         """Reconcile every host and refresh each host row from what its shelf answered.
@@ -1082,16 +1411,15 @@ class FirecrackerSeatFleet:
                     registry.note_host_answered(host_id)
                     host = hosts.get(host_id)
                     if host is not None and host.fence:
-                        report["fenced"] = self._fence(host_id, backend, report)
+                        report["fenced"] = self._fence(host_id, backend)
                     elif host is not None:
-                        strays = self._stop_strays(host_id, backend, report)
-                        if strays:
-                            report["strays"] = strays
+                        self._tend_host(host_id, backend, report)
             except Exception as exc:
                 logger.warning("seat_fleet_host_refresh_failed", host_id=host_id, error=str(exc))
         lost: Dict[str, Any] = {}
         if act and reports:
             lost = self._lose_silent_hosts(unanswered, answered=list(reports))
+            self._forget_docker_host()
         if not reports:
             return None
         shelves = {h: r.pop("warm_snapshots") for h, r in reports.items() if isinstance(r.get("warm_snapshots"), list)}
@@ -1179,6 +1507,26 @@ class FirecrackerSeatFleet:
             logger.warning("seat_fleet_host_lost", host_id=host_id, silent_for=round(now - host.silent_since), **{k: len(v) for k, v in result.items()})
         return out
 
+    def _forget_docker_host(self) -> None:
+        """Remove the host row a Docker seat backend left, once no seat record names it.
+
+        Its running seats are retired when it is declared lost. A released
+        one (a stopped workspace or tenant Valkey) keeps the row: its data
+        is in a Docker volume on that host, and the row is what says so.
+        """
+        registry = self._registry()
+        for host in registry.list_hosts():
+            if host.agent_url != DOCKER_HOST_URL:
+                continue
+            try:
+                if registry.forget_host(host.host_id):
+                    self._backends.pop(host.host_id, None)
+                    self._substrates.pop(host.host_id, None)
+                    self._unreachable.pop(host.host_id, None)
+            except Exception as exc:
+                logger.warning("seat_fleet_docker_host_not_forgotten", host_id=host.host_id, error=str(exc),
+                               error_type=type(exc).__name__)
+
     @staticmethod
     def _remove_rows(seat_ids: List[str]) -> List[str]:
         """Roster rows of retired seats: routing must not see them."""
@@ -1202,7 +1550,7 @@ class FirecrackerSeatFleet:
                     logger.warning("seat_fleet_row_remove_failed", seat_id=seat_id, error=str(exc))
         return removed
 
-    def _fence(self, host_id: str, backend: Any, report: Dict[str, Any]) -> Dict[str, Any]:
+    def _fence(self, host_id: str, backend: Any) -> Dict[str, Any]:
         """A lost host answered: stop every seat it runs that the registry does not know, then let it take seats.
 
         Its tenants may already run elsewhere; a seat that kept running
@@ -1225,7 +1573,7 @@ class FirecrackerSeatFleet:
                     if answer.get("success"):
                         (kept if held else forked).append(seat_id)
                 else:
-                    answer = backend.stop_seat(seat_id)
+                    answer = backend.stop_stray(seat_id)  # a record under its id (a version kept from before) stays
             except Exception as exc:
                 logger.warning("seat_fleet_fence_stop_failed", host_id=host_id, seat_id=seat_id, error=str(exc),
                                error_type=type(exc).__name__)
@@ -1241,29 +1589,29 @@ class FirecrackerSeatFleet:
     def _fence_volume_seat(registry: SeatRegistry, host_id: str, backend: Any, seat_id: str) -> Tuple[Dict[str, Any], bool]:
         """Stop a workspace or tenant Valkey a fenced host runs that no running record of it names: ``(answer, kept)``.
 
-        The host's stop alone (``stop_stray``): no record is written. Who
-        owns the volume next decides how:
+        The host's stop alone (``stop_stray``): no record is written. Where
+        the volume's newest copy is decides how (``newest_copy_host``):
 
-        - No record under the id, or one released on this host: nothing has
-          woken the seat since the loss, so this host's copy is the newest.
+        - On this host, or no record says: nothing has woken the seat
+          elsewhere, so this host's copy is the newest.
           The host holds the volume and pushes it (``keep_volume``); the push
-          is noted on the volume's seal, so the seat's next wake opens this
-          copy, from this host's disk or pulled from the bucket elsewhere.
-        - A record on another host: a replacement woke from the bucket's copy
+          is noted on the volume's entry, or, when none could be queued, the
+          host is recorded as the newest copy's: the seat's next wake opens
+          this copy, here or elsewhere once it is in the bucket.
+        - On another host: a replacement woke from the bucket's copy
           and owns the volume. This copy is a fork. It is stopped without a
-          hold or a push (a held copy could be opened by a later wake here;
-          a push could take the generation the replacement's release pushes
-          at) and logged at error with the volume id; the host's volume gc
+          hold or a push (no start opens it) and logged at error with the volume id; the host's volume gc
           drops it after its grace unless an operator takes it first.
 
         A record that cannot be read raises: nothing is stopped.
         """
         record = registry.get(seat_id)
-        if record is not None and record.host_id != host_id:
+        newest_on = newest_copy_host(registry, record) if record is not None else host_id
+        if record is not None and newest_on != host_id:
             answer = backend.stop_stray(seat_id)
             if answer.get("success"):
                 logger.error("seat_fleet_fence_volume_forked", host_id=host_id, seat_id=seat_id,
-                             volume_id=volume_for(record), owner_host=record.host_id, owner_state=record.state,
+                             volume_id=volume_for(record), owner_host=newest_on, owner_state=record.state,
                              reason="a replacement owns the volume: this host's copy is left to its volume gc")
             return answer, False
         answer = backend.stop_stray(seat_id, keep_volume=True)
@@ -1272,12 +1620,14 @@ class FirecrackerSeatFleet:
         push = answer.get("volume_push") if isinstance(answer.get("volume_push"), dict) else {}
         volume_id = str(push.get("volume_id") or answer.get("volume_id") or "")
         state = str(push.get("state") or "")
-        if volume_id and state in ("queued", "unchanged"):
-            note_volume_push(registry, volume_id, state, int(push.get("gen") or 0))
+        if volume_id and state in PUSH_PLANNED:
+            note_volume_push(registry, volume_id, state, int(push.get("gen") or 0), host_id=host_id)
         else:
+            if volume_id:
+                claim_volume(registry, volume_id, host_id)  # a wake elsewhere asks this host for it first
             logger.error("seat_fleet_fence_volume_not_pushed", host_id=host_id, seat_id=seat_id, volume_id=volume_id or None,
                          outcome=answer.get("outcome"), push=state or None,
-                         reason="held on this host only: a wake elsewhere opens the bucket's older copy")
+                         reason="held on this host only: a wake elsewhere waits until it is uploaded")
         return answer, True
 
     # --- seats no record names ---
@@ -1289,21 +1639,35 @@ class FirecrackerSeatFleet:
         rebuilt: the hosts' seats keep running, refused by the vault and the
         gateway, and a tenant's next wake starts a new worker beside the old
         one. A start the platform gave up on that the host finished late is
-        the same. A stray is a seat in this pass's observation
-        (``running_seat_ids``) that is not a start any member has in flight
-        (``SentStarts``), that no record of this host names unless released,
-        and that this pass did not stop as an orphan.
+        the same, and so is a start whose answer the platform never recorded
+        (its process killed while the start was in flight): a tenant Valkey
+        left so takes its tenant's writes on this host alone, with no idle
+        release to put it to sleep and upload its volume. A stray is a seat
+        in this pass's observation (``running_seat_ids``) that is not a start
+        any member has in flight (``SentStarts``), that no record of this
+        host names unless released, and that this pass did not stop as an
+        orphan.
 
-        - Only a role that keeps no state of its own is stopped; a workspace,
-          a tenant Valkey or a role that cannot be told is reported under
-          ``kept`` and left running.
         - A stray is stopped on a pass at least ``RECONCILE_GRACE_SECONDS``
           after its first sighting, and only after its record is read again
           and does not name it running here (the host index can lag a record).
-        - The stop is the host's alone (``stop_stray``): a record under the
-          id (a version rebuilt as hibernated, a replacement elsewhere) is
-          left as it is, and so is the roster (the ghost-row pass removes a
-          row once the host no longer runs the seat).
+        - A role that keeps no state of its own is stopped by the host alone
+          (``stop_stray``): a record under the id (a version rebuilt as
+          hibernated, a replacement elsewhere) is left as it is, and so is the
+          roster (the ghost-row pass removes a row once the host no longer
+          runs the seat).
+        - A workspace or tenant Valkey with a released record, whose volume's
+          newest copy is this host's (``newest_copy_host``),
+          is taken back (``take_back``, ``taken_back``): recorded running from
+          the host's answer, so its idle release hibernates it with memory
+          matched to its volume and uploads the volume; nothing it wrote is
+          lost. One with no record is stopped as the fence stops one
+          (``_fence_volume_seat``): its volume held and uploaded (``kept``)
+          and its older memory dropped by the host, so the next wake is the
+          golden with this volume. One whose newest copy is on another host is a
+          fork: stopped without a hold or an upload (``forked``) and logged
+          at error. A seat whose role cannot be told is never stopped: it is
+          reported under ``unknown_role`` and logged at error.
         - At most ``STRAYS_STOPS_PER_PASS`` a host each pass. When strays are
           most of what a host runs (``STRAYS_HOLD_AT`` or more), nothing is
           stopped and ``seat_fleet_strays_held`` is logged at error: a lost
@@ -1319,7 +1683,7 @@ class FirecrackerSeatFleet:
             self._strays_seen(host_id, [])
             return {}
         try:
-            in_flight = self._in_flight_strict(host_id)
+            in_flight = self._sent.read(host_id)
             registry = self._registry()
             known = {r.seat_id for r in registry.list(host_id=host_id) if not is_released(r.state)}
         except Exception as exc:
@@ -1329,15 +1693,21 @@ class FirecrackerSeatFleet:
         if not unknown:
             self._strays_seen(host_id, [])
             return {}
-        kept = sorted(s for s in unknown if _keeps_state(s))
-        seen = sorted(s for s in unknown if not _keeps_state(s))
+        unknown_role = sorted(s for s in unknown if _role_of(s) is None)
+        seen = sorted(s for s in unknown if _role_of(s) is not None)
+        if unknown_role:
+            logger.error("seat_fleet_strays_unknown_role", host_id=host_id, seat_ids=unknown_role,
+                         reason="no role has this id's prefix: left running")
         due = self._strays_seen(host_id, seen)
         if len(seen) >= STRAYS_HOLD_AT and 2 * len(seen) > len(running):
             logger.error("seat_fleet_strays_held", host_id=host_id, strays=len(seen), running=len(running),
                          seen=seen, reason="most of what the host runs has no record: stopping none")
-            return {"seen": seen, "kept": kept, "stopped": [], "failed": [], "held": True}
+            return {"seen": seen, "unknown_role": unknown_role, "stopped": [], "failed": [], "held": True}
         stopped: List[str] = []
         failed: List[str] = []
+        kept: List[str] = []
+        forked: List[str] = []
+        taken_back: List[str] = []
         for seat_id in due[:STRAYS_STOPS_PER_PASS]:
             try:
                 record = registry.get(seat_id)
@@ -1347,22 +1717,31 @@ class FirecrackerSeatFleet:
             if record is not None and record.host_id == host_id and not is_released(record.state):
                 continue  # named here after all (the host index lagged the record)
             try:
-                answer = backend.stop_stray(seat_id)
+                if (_keeps_state(seat_id) and record is not None and is_released(record.state)
+                        and newest_copy_host(registry, record) == host_id):
+                    answer = backend.take_back(record)
+                    if answer.get("success"):
+                        taken_back.append(seat_id)
+                    elif answer.get("note") != "not_running":  # gone since the observation: nothing to do
+                        failed.append(seat_id)
+                    continue
+                if _keeps_state(seat_id):
+                    answer, held = self._fence_volume_seat(registry, host_id, backend, seat_id)
+                    if answer.get("success"):
+                        (kept if held else forked).append(seat_id)
+                else:
+                    answer = backend.stop_stray(seat_id)
             except Exception as exc:
                 logger.warning("seat_fleet_stray_stop_failed", host_id=host_id, seat_id=seat_id, error=str(exc))
                 failed.append(seat_id)
                 continue
             (stopped if answer.get("success") else failed).append(seat_id)
-        self._strays_forget(host_id, stopped)
-        log = logger.warning if stopped or failed else logger.info
-        log("seat_fleet_strays", host_id=host_id, seen=seen, kept=kept, stopped=stopped, failed=failed)
-        return {"seen": seen, "kept": kept, "stopped": stopped, "failed": failed}
-
-    @staticmethod
-    def _in_flight_strict(host_id: str) -> set:
-        """Starts any member has sent ``host_id`` and not had answered; raises when the set cannot be read."""
-        members = SentStarts._client().zrangebyscore(SENT_STARTS_KEY.format(host=host_id), time.time(), "+inf") or []
-        return {redis_text(m) for m in members}
+        self._strays_forget(host_id, stopped + taken_back)
+        log = logger.warning if stopped or failed or taken_back else logger.info
+        log("seat_fleet_strays", host_id=host_id, seen=seen, stopped=stopped, kept=kept, forked=forked,
+            taken_back=taken_back, failed=failed, unknown_role=unknown_role)
+        return {"seen": seen, "unknown_role": unknown_role, "stopped": stopped, "kept": kept, "forked": forked,
+                "taken_back": taken_back, "failed": failed}
 
     def _strays_seen(self, host_id: str, seen: List[str]) -> List[str]:
         """Note this pass's strays on ``host_id`` and forget the rest; the ones first seen a grace ago or more.
@@ -1399,9 +1778,20 @@ class FirecrackerSeatFleet:
             logger.warning("seat_fleet_strays_forget_failed", host_id=host_id, error=str(exc))
 
 
+def _known_valkeys(registry: Any, host_id: str) -> Optional[set]:
+    """The tenants whose Valkey ``host_id``'s gateway has a hand-off for, as last observed; None when the host names none."""
+    held = (registry.host_observation(host_id) or {}).get("valkey_handoffs")
+    return {str(tenant_id) for tenant_id in held} if isinstance(held, list) else None
+
+
+def _role_of(seat_id: str) -> Any:
+    """The role whose prefix the seat id has; None when no role's does."""
+    return next((spec for spec in SEAT_ROLES.values() if seat_id.startswith(spec.prefix)), None)
+
+
 def _keeps_state(seat_id: str) -> bool:
-    """Whether a seat of this id's role keeps state of its own (a volume), or its role cannot be told: never stopped as a stray."""
-    spec = next((spec for spec in SEAT_ROLES.values() if seat_id.startswith(spec.prefix)), None)
+    """Whether a seat of this id's role keeps state of its own (a volume), or its role cannot be told."""
+    spec = _role_of(seat_id)
     return spec is None or bool(spec.volume_state)
 
 

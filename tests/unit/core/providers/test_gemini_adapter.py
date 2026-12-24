@@ -13,6 +13,9 @@ from motet.core.models.adapters.providers.gemini_generate_content import (
 from motet.core.types import Message, StopReason, ToolCallRequest
 
 
+from motet.core.models.adapters.providers.gemini_generate_content import _thinking_level
+
+
 def test_select_adapter_registered() -> None:
     from motet.core.models.adapters import adapter_registry
 
@@ -87,7 +90,7 @@ def test_format_contents_coalesces_tool_messages() -> None:
 
 def test_capabilities_from_registry() -> None:
     ad = GeminiGenerateContentAdapter(provider="gemini", adapter_name="generate_content", credentials={"gemini_api_key": "x"})
-    caps = ad.capabilities(model="gemini-2.5-pro")
+    caps = ad.capabilities(model="gemini-3.8-flash")
     assert caps.supports_streaming is True
     assert caps.supports_tool_call_id is False
     assert caps.supports_reasoning is True
@@ -98,7 +101,7 @@ def test_registry_includes_gemini_3_preview_models() -> None:
 
     assert get_model_spec("gemini", "gemini-3-flash-preview") is not None
     assert get_model_spec("gemini", "gemini-3.1-pro-preview") is not None
-    assert get_model_spec("gemini", "gemini-3.1-flash-lite-preview") is not None
+    assert get_model_spec("gemini", "gemini-3.1-flash-lite") is not None
     assert get_model_spec("gemini", "gemini-2.5-flash-lite") is not None
 
 
@@ -260,3 +263,17 @@ def test_format_contents_tolerates_invalid_thought_signature() -> None:
     part = contents[0].parts[0]
     assert part.function_call is not None
     assert part.thought_signature is None
+
+
+@pytest.mark.parametrize(
+    ("model", "settings", "level"),
+    [
+        ("gemini-helium", {}, "minimal"),
+        ("gemini-4-carbon", {}, "low"),
+        ("gemini-3.8-flash", {"enable_thinking": True, "reasoning_effort": "max"}, "high"),
+        ("gemini-4-neon", {"enable_thinking": True}, "medium"),
+        ("gemini-2.5-flash-lite", {}, None),
+    ],
+)
+def test_gemini_thinking_level(model: str, settings: dict, level: str | None) -> None:
+    assert _thinking_level(settings, model) == level

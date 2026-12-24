@@ -439,44 +439,6 @@ def _create_worker_context() -> Dict[str, Any]:
         from .event_observer_manager import get_event_observer_manager
         observer_manager = get_event_observer_manager()
         
-        # Initialize local inference client if local inference is enabled (ADR-0042)
-        local_inference_client = None
-        if _local_inference_enabled():
-            try:
-                from ..models.local.inference_client import LocalInferenceClient
-                from ..distributed.redis_manager import UnifiedRedisManager
-                
-                redis_manager = UnifiedRedisManager()
-                redis_client = redis_manager.get_sync_client()
-                local_inference_client = LocalInferenceClient(redis_client)
-                # ADR-0105: the worker runs no LocalInferenceManager of its own.
-                # The client routes requests to the sibling ``local-inference`` service over
-                # the shared manager_id-keyed Redis Streams. If that service isn't running,
-                # inference calls will time out (not crash the worker) — surface the contract
-                # here so a missing sibling manager is diagnosable from worker logs.
-                logger.info(
-                    "Local inference client initialized in worker context",
-                    manager_id=local_inference_client.manager_id,
-                    note="connects to the sibling 'local-inference' manager service (ADR-0105); "
-                         "ensure it is running with a matching MOTET_LOCAL_INFERENCE_MANAGER_ID",
-                )
-                # ADR-0105 §R3: record which sibling LocalInferenceManager this worker
-                # routes to, so the manager's served workers can be read from the roster. Best-effort:
-                # never fail worker startup over an observability binding.
-                try:
-                    from ..distributed.worker_readiness import WorkerReadinessService
-                    WorkerReadinessService().update_worker_local_inference_manager_binding(
-                        worker_id=worker_id,
-                        local_inference_manager_id=local_inference_client.manager_id,
-                    )
-                except Exception as bind_err:
-                    logger.debug(
-                        "local_inference_manager_binding_publish_failed",
-                        error=str(bind_err),
-                    )
-            except Exception as e:
-                logger.warning("Failed to initialize local inference client", error=str(e))
-                # Continue without local inference support - worker can still do other tasks
         
         # Set runtime stack for tools (enables memory/tool operations)
         stack.tool_registry.set_runtime_stack(stack)
@@ -535,7 +497,6 @@ def _create_worker_context() -> Dict[str, Any]:
                 "tool_registry": stack.tool_registry,
                 "redis": redis_client,
                 "embedding_service": None,
-                "local_inference_client": local_inference_client,
                 "function_discovery_store": None,
                 "memory_manager": getattr(stack, 'memory_manager', None),
                 "event_bus": global_bus,
@@ -664,7 +625,7 @@ def _create_worker_context() -> Dict[str, Any]:
         redis_client = get_sync_redis_client()
         _startup_log("Sync Redis client obtained", worker_id=worker_id)
         
-        # Create worker context (ADR-0038: no monitor fields, ADR-0033: added pool_type and embedding_service, ADR-0042: added local_inference_client, ADR-0051: added function_discovery_store)
+        # Create worker context (ADR-0038: no monitor fields, ADR-0033: added pool_type and embedding_service)
         _startup_log("Creating worker context dict", worker_id=worker_id)
         event_bus_for_context = global_bus
         worker_context = {
@@ -674,7 +635,6 @@ def _create_worker_context() -> Dict[str, Any]:
             "tool_registry": stack.tool_registry,
             "redis": redis_client,  # Add Redis client for streaming and distributed operations
             "embedding_service": embedding_service,  # ADR-0033: Synchronous embedding generation
-            "local_inference_client": local_inference_client,  # ADR-0042: Local inference client (pure I/O, any pool type)
             "function_discovery_store": function_discovery_store,  # ADR-0051: Semantic search for tool/workflow discovery
             "memory_manager": getattr(stack, 'memory_manager', None),  # Add memory manager for memory operations
             "event_bus": event_bus_for_context,  # Add event bus for custom event publishing (ADR-0030, ADR-0065)
@@ -766,11 +726,6 @@ def _clear_worker_context_cache(pid: Optional[int] = None) -> None:
         cleared_count = len(_worker_context_cache)
         _worker_context_cache.clear()
         logger.info("Cleared all worker context cache", entries=cleared_count)
-
-
-def _local_inference_enabled() -> bool:
-    """Whether local inference is turned on for this worker (``MOTET_LOCAL_INFERENCE_ENABLED``)."""
-    return env_flag('MOTET_LOCAL_INFERENCE_ENABLED')
 
 
 __all__ = [

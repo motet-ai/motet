@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-23
 
 Description:
     Exclusive nav grouping for the human developer-docs surface. Filename
@@ -135,6 +135,7 @@ NAV_ENTRIES: Tuple[Tuple[str, str], ...] = (
     ("tour-of-manage", "administer"),
     ("people-and-roles", "administer"),
     ("model-keys", "administer"),
+    ("model-endpoints", "administer"),
     ("integrations-and-packages", "administer"),
     ("add-an-mcp-server", "administer"),
     ("tool-policy-and-approvals", "administer"),

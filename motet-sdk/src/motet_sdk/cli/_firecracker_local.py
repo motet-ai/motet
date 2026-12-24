@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-16
 
 Description:
     Preflight and environment setup so lima / Firecracker local mode
@@ -34,14 +34,11 @@ Notes:
       MOTET_LIFECYCLE_FC_BASE_URL (default host.docker.internal:9400).
       The CLI probes MOTET_FC_HOST_PROBE_URL (default 127.0.0.1:9400)
       and falls back to curl inside Lima when that forward is missing.
-    - /healthz reports ``vault_mode``, ``vault_resolve_url``, ``vault_key``
-      and ``env_secrets`` (booleans and names only). Seats get model
-      provider keys from the API over the resolve URL, so the keys belong
-      in the Compose stack's ``MOTET_<PROVIDER>_API_KEY`` settings, not the
-      agent's environment. Lima / firecracker
-      up refuses an agent whose seats could not read the vault: a lease
-      mode agent (the default) without a resolve URL, or a master_key
-      mode agent without the key.
+    - Seats read the vault and get model provider keys from the API over
+      ``MOTET_FC_GUEST_VAULT_RESOLVE_URL``, so the keys belong in the
+      Compose stack's ``MOTET_<PROVIDER>_API_KEY`` settings, not the
+      agent's environment. An agent without that URL refuses a seat's start
+      and says so.
     - ``drop_offline_worker_rows`` removes roster rows of workers that are
       not listening (``local up`` and ``local recreate`` run it after the
       seat templates replace their old containers): the unprefixed rows of
@@ -305,29 +302,8 @@ def lima_compose_host() -> str:
 
 
 def guest_vault_resolve_url() -> str:
-    """Where a lease-mode seat resolves vault reads: the API on the Compose host."""
+    """Where a seat resolves vault reads: the API on the Compose host."""
     return f"http://{lima_compose_host()}:8000/api/v1/vault/resolve"
-
-
-def _agent_vault_problem(health: Dict[str, Any]) -> Optional[str]:
-    """Why woken seats could not read the vault, from the agent's /healthz (None when they can)."""
-    restart = "  sudo -E motet-firecracker serve --host 0.0.0.0 --port 9400"
-    mode = str(health.get("vault_mode") or "lease")
-    if mode == "lease" and health.get("vault_resolve_url") is False:
-        return (
-            "Firecracker host agent is up in vault lease mode but has no resolve URL. "
-            "Worker seats cannot read vault credentials.\n"
-            "Restart the agent with:\n"
-            f"  export MOTET_FC_GUEST_VAULT_RESOLVE_URL={guest_vault_resolve_url()}\n" + restart
-        )
-    if mode == "master_key" and health.get("vault_key") is False:
-        return (
-            "Firecracker host agent is up in master_key vault mode but has no vault master key "
-            "for wake payloads. Worker seats cannot decrypt vault credentials.\n"
-            "Restart the agent with the key Compose uses in MOTET_FC_GUEST_VAULT_MASTER_KEY, "
-            "or drop MOTET_FC_GUEST_VAULT_MODE for lease mode:\n" + restart
-        )
-    return None
 
 
 def print_lima_compose_notes() -> None:
@@ -362,11 +338,6 @@ def _prepare_firecracker(*, probe_health: Callable[[str], bool]) -> None:
             f"{compose_fc_base_url()}. "
             "Guest disks and goldens (once per image): sudo motet-firecracker provision"
         )
-    if probe_health is agent_is_healthy:
-        health = fetch_agent_health(probe) or {}
-        vault_problem = _agent_vault_problem(health)
-        if vault_problem:
-            raise click.ClickException(vault_problem)
     os.environ["MOTET_LIFECYCLE_BACKEND"] = "firecracker"
     os.environ.setdefault("MOTET_LIFECYCLE_FC_BASE_URL", compose_fc_base_url())
     os.environ.setdefault("MOTET_LIFECYCLE_FC_TIMEOUT", "300")

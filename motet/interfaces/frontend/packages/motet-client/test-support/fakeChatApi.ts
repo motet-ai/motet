@@ -41,7 +41,8 @@ function openStream(signal?: AbortSignal | null) {
   };
 }
 
-export function fakeChatApi() {
+/** ``answer`` may answer a request itself (a JSON route); every other request opens a stream. */
+export function fakeChatApi(answer?: (call: FakeCall) => Response | undefined) {
   const calls: FakeCall[] = [];
   const streams: Array<ReturnType<typeof openStream>> = [];
   const send = (async (url: string, init: RequestInit = {}) => {
@@ -49,6 +50,8 @@ export function fakeChatApi() {
       url, method: String(init.method || "GET"), headers: { ...(init.headers as Record<string, string>) },
       body: init.body ? JSON.parse(String(init.body)) : null,
     });
+    const own = answer?.(calls[calls.length - 1]);
+    if (own) return own;
     if (url.endsWith("/cancel")) return new Response("{}", { status: 200 });
     const stream = openStream(init.signal);
     streams.push(stream);

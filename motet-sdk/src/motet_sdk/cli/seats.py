@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-16
 
 
 Description:
@@ -151,7 +151,7 @@ def list_hosts(as_json: bool, api_url: str) -> None:
             f"{host.get('host_id'):<14} {host.get('state'):<8} {host.get('agent_url')}  "
             f"stamp={worker_rootfs} fc={stamp.get('firecracker_version') or '-'} "
             f"intended={host.get('intended_running')} running={len(obs.get('running_seat_ids') or [])} "
-            f"vault={obs.get('vault_mode') or '-'} committed_ratio={adm.get('committed_ratio', '-')} "
+            f"committed_ratio={adm.get('committed_ratio', '-')} "
             f"observed={'never' if age is None else f'{age}s ago'}{'' if host.get('observation_fresh') else ' (stale)'}"
         )
         hw = host.get("hardware") or {}

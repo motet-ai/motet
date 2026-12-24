@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-22
 
 Description:
     Memory manager for the Motet distributed framework: one store (sealed KV
@@ -2585,13 +2585,18 @@ class MemoryManager:
         exclude_conversation: Optional[str] = None,
         motet_context: Optional[Any] = None,
         include_older: bool = False,
+        conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Passages from the caller's own conversations in this project (``conversation_search``); with
-        ``include_older`` the detailed search over shelved conversations runs too."""
-        from .conversation_search import search_conversations
+        ``include_older`` the detailed search over shelved conversations runs too. With ``conversation_id``,
+        only that conversation is searched and its best exchanges come back in full."""
+        from .conversation_search import search_conversations, search_one_conversation
 
         identity_context = self._resolve_identity_context(motet_context=motet_context,
                                                           operation="search_conversations")
+        if conversation_id:
+            return search_one_conversation(self, identity_context, query, conversation_id, limit=limit,
+                                           since=since, until=until)
         return search_conversations(self, identity_context, query, limit=limit, since=since, until=until,
                                     exclude_conversation=exclude_conversation, include_older=include_older)
 

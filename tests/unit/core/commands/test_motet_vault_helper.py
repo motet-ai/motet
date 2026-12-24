@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-16
+Last Modified: 2026-12-18
 
 Description:
     motet.vault binds identity from MotetContext: callers cannot pass a
@@ -124,7 +124,7 @@ class TestVaultHelperRejectsContextArg:
 _PLATFORM_AND_KEK_IDS = [
     "openai_api_key", "anthropic_api_key", "github_personal_token",
     "langfuse", "langfuse:cms", "system_config", "platform:user_grant_signing_key", "encryption:tenant:tenant-a",
-    "encryption:tenant:tenant-a:previous",
+    "encryption:tenant:tenant-a:v1",
 ]
 
 

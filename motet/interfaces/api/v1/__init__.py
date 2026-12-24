@@ -21,6 +21,7 @@ from .developer_docs import router as developer_docs_router
 from .deploy import router as deploy_router
 from .bundles import router as bundles_router
 from .providers import router as providers_router
+from .model_endpoints import router as model_endpoints_router
 from .agents import router as agents_router
 from .devices import router as devices_router
 from .image_stacks import router as image_stacks_router
@@ -76,6 +77,7 @@ __all__ = [
     "deploy_router",
     "bundles_router",
     "providers_router",
+    "model_endpoints_router",
     "agents_router",
     "devices_router",
     "image_stacks_router",

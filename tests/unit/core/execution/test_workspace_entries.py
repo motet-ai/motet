@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-18
 
 Description:
     ``workspace_entries`` answers which entries the call's person lets a
@@ -883,14 +883,31 @@ def test_a_skill_that_acts_as_its_person_is_marked_for_the_injection_check_and_i
 def test_a_process_keeps_the_newest_authorities_and_derives_an_older_one_again(monkeypatch) -> None:
     derived: List[str] = []
     monkeypatch.setattr("motet.core.security.encryption_service.get_encryption_service",
-                        lambda: SimpleNamespace(get_tenant_key=lambda tenant: b"k" * 32))
+                        lambda: SimpleNamespace(get_tenant_key=lambda tenant: b"k" * 32,
+                                                derivation_key=lambda tenant: (1, b"k" * 32)))
     monkeypatch.setattr(entries, "derive_authority", lambda key, tenant, name: derived.append(name)
                         or mint_authority(name))
     monkeypatch.setattr(entries, "_authorities", {})
     monkeypatch.setattr(entries, "_AUTHORITIES_KEPT", 2)
     for name in ("a", "b", "a", "c", "b", "a"):
         entries._authority("acme", name)
-    assert derived == ["a", "b", "c", "a"] and list(entries._authorities) == [("acme", "c"), ("acme", "a")]
+    assert derived == ["a", "b", "c", "a"] and list(entries._authorities) == [("acme", "c", 1), ("acme", "a", 1)]
+
+
+def test_an_authority_is_derived_again_when_the_derivation_version_moves(monkeypatch) -> None:
+    """An emergency rotation moves the derivation version: the next workspace gets the new key's authority."""
+    derived: List[tuple] = []
+    current = [(1, b"k" * 32)]
+    monkeypatch.setattr("motet.core.security.encryption_service.get_encryption_service",
+                        lambda: SimpleNamespace(derivation_key=lambda tenant: current[0]))
+    monkeypatch.setattr(entries, "derive_authority", lambda key, tenant, name: derived.append((key, name))
+                        or mint_authority(name))
+    monkeypatch.setattr(entries, "_authorities", {})
+    entries._authority("acme", "a")
+    entries._authority("acme", "a")
+    current[0] = (2, b"n" * 32)
+    entries._authority("acme", "a")
+    assert derived == [(b"k" * 32, "a"), (b"n" * 32, "a")]
 
 
 # --- what a fire may not ride on: a hold a person's own turn left in the workspace's proxy ---

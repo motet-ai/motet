@@ -103,7 +103,7 @@ MOTET_MODEL_SDK_MAX_RETRIES=2               # SDK retries of a retryable failure
 
 ```bash
 # Opt-in cheap pin. Unset inherits the turn's provider/model.
-# MOTET_ANALYSIS_MODEL=gpt-4o-mini
+# MOTET_ANALYSIS_MODEL=gpt-6-luna
 # MOTET_ANALYSIS_PROVIDER=openai
 ```
 
@@ -217,7 +217,7 @@ Registered providers and flagship ids: [Supported models](./supported-models.md)
 
 ```bash
 # Model Provider (stack default: Anthropic Claude Haiku 5.5; any provider via override)
-MOTET_MODEL_PROVIDER=anthropic               # mock|openai|anthropic|gemini|moonshot|deepseek|xai|meta|local
+MOTET_MODEL_PROVIDER=anthropic               # mock|openai|anthropic|gemini|moonshot|deepseek|xai|meta, or a model endpoint's name
 MOTET_MODEL_NAME=claude-haiku-5-5            # Model name
 
 # Provider-Specific. The *_API_KEY settings are the platform's own keys, set on the API and
@@ -225,7 +225,7 @@ MOTET_MODEL_NAME=claude-haiku-5-5            # Model name
 # /api/v1/providers) and fall back to these only when its provider policy allows it.
 # Seats never hold them; they ask the API for one when they need it. Only the MOTET_
 # names are read: a vendor variable such as OPENAI_API_KEY in the host environment is ignored.
-MOTET_OPENAI_MODEL_NAME=gpt-4o-mini
+MOTET_OPENAI_MODEL_NAME=gpt-6-luna
 MOTET_ANTHROPIC_MODEL_NAME=claude-haiku-5-5
 MOTET_OPENAI_API_KEY=your-openai-key
 MOTET_ANTHROPIC_API_KEY=your-anthropic-key
@@ -233,7 +233,7 @@ MOTET_GEMINI_API_KEY=your-gemini-key
 MOTET_MOONSHOT_API_KEY=your-moonshot-key     # when using moonshot/kimi-k3
 MOTET_DEEPSEEK_API_KEY=your-deepseek-key     # deepseek-v4.1-flash / deepseek-flash; also deepseek-v4-flash / deepseek-v4-pro
 MOTET_XAI_API_KEY=your-xai-key
-MOTET_META_API_KEY=your-meta-key             # muse-spark-1.2
+MOTET_META_API_KEY=your-meta-key             # muse-spark-1.3
 MOTET_SDK_CLIENT_CACHE_SIZE=256              # Provider SDK clients kept per SDK in a worker (least recently used dropped)
 
 # Opt-in live adapter capability matrix (incurs provider spend).
@@ -245,6 +245,13 @@ MOTET_SDK_CLIENT_CACHE_SIZE=256              # Provider SDK clients kept per SDK
 MOTET_ENABLE_THINKING=false
 MOTET_REASONING_EFFORT=medium                # none|low|medium|high|xhigh|max
 MOTET_HISTORY_TOKENS=100000                  # Conversation history a turn sends, in tokens (less where the model's limits are lower)
+```
+
+Your own model servers and gateways ([Model endpoints](./model-endpoints.md)), set on the API and the platform's processes:
+
+```bash
+MOTET_MODEL_ENDPOINTS_FILE=                  # The settings file; unset reads config/model_endpoints.yaml when it exists
+MOTET_MODEL_ENDPOINT_PRIVATE_RANGES=         # Private ranges endpoints may be in, as CIDR:port, comma separated (none by default)
 ```
 
 ## Observability
@@ -356,9 +363,8 @@ MOTET_VALKEY_GATEWAY_FLEET_LISTEN=           # host:port of a second listener fo
 
 # Host agent (motet-firecracker)
 MOTET_FC_EGRESS_POLICY=log                   # off | log | enforce. Code default log; the deployer sets enforce. Egress is by role: worker seats reach the internet, MCP server and workspace seats DNS and the internet only; IMDS, the host agent and private ranges are denied to all
-MOTET_FC_GUEST_VAULT_MODE=lease              # lease (default) | master_key. lease: a seat reads the vault through /api/v1/vault/resolve with its own tenant's lease. master_key: every worker seat is handed the platform master key (lab only)
-MOTET_FC_GUEST_VAULT_RESOLVE_URL=            # Required in lease mode; the deployer points it at the stack's public HTTPS URL, or at the API on the host's own address for a stack without a public name
-MOTET_FC_GUEST_REDIS_GATEWAY_URL=            # Set by the deployer: the gateway address seats get as their Redis URL (lease mode only)
+MOTET_FC_GUEST_VAULT_RESOLVE_URL=            # Required: where a seat reads the vault (/api/v1/vault/resolve) with its own tenant's lease. The deployer points it at the stack's public HTTPS URL, or at the API on the host's own address for a stack without a public name
+MOTET_FC_GUEST_REDIS_GATEWAY_URL=            # Set by the deployer: the gateway address seats get as their Redis URL
 MOTET_FC_GUEST_DEVICE_RELAYS=                # Set by the deployer: each device relay's broker port (host:port,...) a device broker seat dials; without it a host starts no broker seat
 
 # User grants: a signed statement of which user a command is for. A seat verifies it before running the command, and the vault before resolving a credential on that user's behalf
@@ -389,6 +395,7 @@ MOTET_DEVELOPER_DOCS_DIR=                    # Override onboarding markdown root
 # When enabled, publish_bundle builds the exec image on the deployer worker for any bundle whose config/exec.yaml declares requirements_path and NO oci_image_ref: its image stack (base_image_stack or runtime_capabilities, else python:3.14-slim; a stack must be CPython 3.14 with pip and venv) plus those packages in /opt/bundle, resolved against the stack's own packages (a conflict fails publish), hash-pinned, wheels only, audited with pip-audit (a HIGH or CRITICAL finding with a fixed version fails publish) and recorded with a CycloneDX SBOM in /opt/bundle.meta. The catalog exec block gets oci_image_ref (image@sha256:...) and exec_build (base image, stack, packages, findings, SBOM hash). Bundle-supplied oci_image_ref always wins. Build failures fail the publish (no half-publish). Runtime workers never build images; only the deployer does. docker/images/bundle-exec-from-requirements/Dockerfile is that build.
 MOTET_DEPLOYER_BUILD_ENABLED=true            # true (current early-stage default — flip to false once SaaS deploys with separate CI become common) | false. When true, deployer-worker container needs Docker Engine access (mount /var/run/docker.sock or DinD).
 MOTET_DEPLOYER_BUILD_REGISTRY=               # Required when ENABLED=true. Destination registry/namespace for built images, e.g. "registry.example.com/acme". Image is tagged "{registry}/{prefix}-{bundle_id}:{bundle_version}", pushed, then pinned to "image@sha256:..." in the catalog.
+MOTET_DEPLOYER_BUILD_REGISTRY_API=http://registry:5000  # Where the stack's own build registry answers the platform worker. Set, a daily job removes the images no package version has named for 7 days (local compose sets it). Leave it empty for a registry of your own: Motet removes nothing there.
 MOTET_DEPLOYER_BUILD_TAG_PREFIX=motet-bundle-exec  # Tag prefix used when composing the build image ref. Lowercased and OCI-tag-sanitized.
 MOTET_DEPLOYER_BUILD_TIMEOUT_SECONDS=600     # Hard timeout on the docker build subprocess (capped to keep a stuck builder from wedging the deployer worker).
 MOTET_DEPLOYER_PUSH_TIMEOUT_SECONDS=300      # Hard timeout on the docker push subprocess.

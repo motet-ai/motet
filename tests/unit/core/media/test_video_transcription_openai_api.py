@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-10
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for the hosted OpenAI /v1/audio/transcriptions backend:
@@ -128,19 +128,37 @@ def test_verbose_json_segments_are_mapped(monkeypatch: pytest.MonkeyPatch, wav_f
 
     monkeypatch.setattr(vp, "portal_request", fake_request)
 
-    segments = vp._transcribe_openai_api(wav_file, _config())
+    segments = vp._transcribe_openai_api(wav_file, _config(video_transcription_model="whisper-1"))
 
     assert captured["method"] == "POST"
     assert captured["url"] == "https://api.openai.com/v1/audio/transcriptions"
     assert captured["headers"]["Authorization"] == "Bearer sk-test"
     assert captured["timeout"] == vp._OPENAI_API_TIMEOUT_SECONDS
-    # Local whisper model name "base" must be mapped to the hosted default.
     assert captured["data"]["model"] == "whisper-1"
     assert captured["data"]["response_format"] == "verbose_json"
     assert [(s.start_ms, s.end_ms, s.text) for s in segments] == [
         (0, 1500, "hello"),
         (1500, 3000, "world"),
     ]
+
+
+def test_gpt_transcribe_sends_its_language_list_and_times_the_whole_chunk(
+    monkeypatch: pytest.MonkeyPatch, wav_file: str
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> _FakeResponse:
+        captured["data"] = kwargs.get("data")
+        return _FakeResponse(payload={"text": "bonjour"})
+
+    monkeypatch.setattr(vp, "portal_request", fake_request)
+    monkeypatch.setattr(vp, "_wav_duration_ms", lambda path: 4000)
+
+    # Local whisper model name "base" must be mapped to the hosted default.
+    segments = vp._transcribe_openai_api(wav_file, _config(video_transcription_model="gpt-transcribe", video_transcription_language="fr"))
+
+    assert captured["data"] == {"model": "gpt-transcribe", "languages[]": ["fr"], "response_format": "json"}
+    assert [(s.start_ms, s.end_ms, s.text) for s in segments] == [(0, 4000, "bonjour")]
 
 
 def test_explicit_hosted_model_and_language_pass_through(monkeypatch: pytest.MonkeyPatch, wav_file: str) -> None:

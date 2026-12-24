@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-23
 
 Description:
     When a turn's agent calls a tool its organization's policy says needs
@@ -52,7 +52,10 @@ Description:
     ``waiting_asleep``), and ``decide`` refuses an approval past a
     request's end whether or not the pass has reached it. ``core.tool_execution`` runs a tool needing
     approval only when ``approved_for_task`` finds it, with those very
-    arguments, approved for its task.
+    arguments, approved for its task. Both sides hash the arguments as the
+    tool reads them (``approval_arguments_hash``: its call policy, or its
+    Pydantic schema with defaults filled in), so a call approved as the
+    model wrote it still matches when ``core.tool_call`` runs it validated.
 
     A request the person decides that no client of theirs has shown
     (``mark_seen``: a chat or task stream delivered its ``suspended``
@@ -282,12 +285,26 @@ def arguments_hash(parameters: Mapping[str, Any]) -> str:
 
 
 def approval_arguments_hash(tool_name: str, parameters: Mapping[str, Any]) -> str:
-    """The hash an approval binds a call with: for a tool with a call policy, its arguments as the tool reads them
-    (a command's defaults filled in), so where it runs, the arguments match the ones the person approved."""
+    """The hash an approval binds a call with: its arguments as the tool reads them, so where it runs they match
+    the ones the person approved. A tool with a call policy reads them through it (a command's defaults filled
+    in); any other tool through its Pydantic schema (``call_checks.schema_arguments``), the form
+    ``core.tool_call`` hands its target, so a call approved as the model wrote it matches the call that runs.
+    Arguments that do not fit the schema are hashed as given: such a call is refused before it runs."""
+    from pydantic import ValidationError
+
+    import motet.core.tools  # noqa: F401  (registers the built-ins on the shared registry)
     from motet.core.oversight.call_policy import call_policy
+    from motet.core.tools.call_checks import schema_arguments
+    from motet.core.tools.registry import registry
 
     policy = call_policy(tool_name)
-    return arguments_hash(policy.arguments(parameters) if policy is not None else parameters)
+    if policy is not None:
+        return arguments_hash(policy.arguments(parameters))
+    try:
+        read = schema_arguments(registry, tool_name, dict(parameters or {}))
+    except ValidationError:
+        read = dict(parameters or {})
+    return arguments_hash(read)
 
 
 def call_target(call: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -325,14 +342,17 @@ def request_approval(motet: Any, *, checkpoint_id: str, calls: Sequence[Mapping[
                      notes: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Approval:
     """Append the request for a suspended turn and its ``approval.requested`` Audit row; the request.
 
-    ``notes`` (by call id) is what a gated command on the person's device
-    keeps with its call (``ShellDecision.note``), sealed with its arguments.
+    ``notes`` (by call id) is what a gated call keeps with its arguments,
+    sealed with them: a command on the person's device (``ShellDecision.note``)
+    or the conversation an ask names (``ask``). A gated call with neither keeps
+    its tool's words for it (``call_summary``).
 
     Raises when either cannot be appended: a turn must never wait on a
     request nobody can see.
     """
     from motet.core.audit.events import record_api_action
     from motet.core.distributed.redis_manager import get_portal_redis_client
+    from motet.core.oversight.call_summary import summarize_call
     from motet.core.privacy.sealed_record import SealedRecord
 
     tenant_id = str(getattr(motet, "tenant_id", "") or "")
@@ -346,7 +366,15 @@ def request_approval(motet: Any, *, checkpoint_id: str, calls: Sequence[Mapping[
         entry: Dict[str, Any] = {"tool_call_id": call_id, "tool_name": target, "parameters": params,
                                  "gated": call_id in gated_ids}
         if notes and call_id in notes:
-            entry["shell"] = dict(notes[call_id])
+            note = dict(notes[call_id])
+            if "ask" in note:
+                entry["ask"] = dict(note["ask"])  # the conversation it asks, as Motet's record titles it
+            else:
+                entry["shell"] = note
+        elif entry["gated"]:
+            summary = summarize_call(target, params)
+            if summary:
+                entry["summary"] = summary
         entries.append(entry)
     tool_names = sorted({str(e["tool_name"]) for e in entries if e["gated"]})
     approval = Approval(
@@ -770,26 +798,32 @@ def _audit_decision(approval: Approval, decision: Decision, actor: str, *, edite
     }, strict=True)
 
 
-def _waiting_turn(approval: Approval, call_ids: Sequence[str]) -> Optional[str]:
-    """The turn checkpoint waiting on a workflow's paused steps (found by their ids), or None for a run on its own.
+def _waits_for_run(approval: Approval, run_id: str,
+                   call_ids: Sequence[str]) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+    """What waits on a paused workflow run: a turn's checkpoint (found by the paused steps' ids), or the background
+    call that runs it (where that reports). Neither, for a run on its own.
 
-    A turn running the workflow stores its checkpoint just after the run
-    pauses; a request made inside an agent's run waits a few seconds for it.
+    An agent's turn stores its checkpoint just after the run pauses, and a
+    call its link; a request made inside an agent's run waits a few seconds.
     """
     import time
 
     from motet.core.checkpoints import find_checkpoint_id_by_tool_call
+    from motet.core.orchestration.turn.subagent_wait import background_link
 
     tries = 10 if approval.agent_id else 1
     for attempt in range(tries):
+        background = background_link(approval.tenant_id, run_id)
+        if background:
+            return None, background
         for call_id in call_ids:
             found = find_checkpoint_id_by_tool_call(tenant_id=approval.tenant_id,
                                                     project_id=approval.project_id or "default", tool_call_id=call_id)
             if found:
-                return str(found)
+                return str(found), None
         if attempt + 1 < tries:
             time.sleep(0.5)
-    return None
+    return None, None
 
 
 def _resume_command(approval: Approval, task_id: str, observations: List[Dict[str, Any]],
@@ -803,8 +837,13 @@ def _resume_command(approval: Approval, task_id: str, observations: List[Dict[st
     if approval.waits == Waits.WORKFLOW.value:
         decision = "reject" if observations else "approve"
         edited = next(iter(overrides.values()), None) if overrides else None
-        turn_checkpoint = _waiting_turn(approval, call_ids)
-        if turn_checkpoint:
+        run_id = str(approval.workflow_run_id or approval.checkpoint_id)
+        turn_checkpoint, background = _waits_for_run(approval, run_id, call_ids)
+        if background:
+            from motet.core.orchestration.turn.background_tools import resume_call
+
+            command = resume_call(identity, background, run_id=run_id, decision=decision, edited=edited)
+        elif turn_checkpoint:
             from motet.core.orchestration.turn.resume_agent_turn import ResumeAgentTurnData, resume_agent_turn
 
             note = observations[0]["content"] if observations else "approved"
@@ -816,7 +855,7 @@ def _resume_command(approval: Approval, task_id: str, observations: List[Dict[st
             from motet.core.commands.command_data_classes import ResumeWorkflowData
 
             command = resume_workflow(**identity, data=ResumeWorkflowData(
-                workflow_run_id=approval.workflow_run_id or approval.checkpoint_id, kind="confirmation",
+                workflow_run_id=run_id, kind="confirmation",
                 decision=decision, edited_parameters=edited))
         metadata = {"agent_id": approval.agent_id}
     elif approval.waits == Waits.SUBAGENT.value:
@@ -835,7 +874,8 @@ def _resume_command(approval: Approval, task_id: str, observations: List[Dict[st
         metadata = {"agent_id": approval.agent_id}
     # The constructor fills a None parent from the running command; a resume is always a root.
     command.distributed_context.parent_command_id = None
-    # The resumed calls are held to the same agent's rules as the call that waited.
+    # The request's agent labels the resumed command's stream frames. The rules the resumed calls are held to
+    # are the checkpoint's oversight agent, which the resume itself puts back (``carry_oversight_agent``).
     ctx_metadata = getattr(command.distributed_context, "metadata", None)
     if isinstance(ctx_metadata, dict) and approval.agent_id:
         ctx_metadata.update(metadata)
@@ -1077,7 +1117,7 @@ def notify_unseen(*, now: Optional[datetime] = None, start: Any = None) -> Dict[
     tenant's device broker seat, and a pass never wakes a tenant.
     """
     from motet.core.commands.builtin.devices import DeviceNotifyData, device_notify
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
 
     record = get_approval_record()
     moment = now or datetime.now(timezone.utc)
@@ -1110,7 +1150,7 @@ def notify_unseen(*, now: Optional[datetime] = None, start: Any = None) -> Dict[
             record.mark_notified(tenant_id, approval_id)
             sent += 1
         except Exception as exc:
-            if skipped_asleep(exc, what="approvals.notify", tenant_id=tenant_id):
+            if skipped_tenant(exc, what="approvals.notify", tenant_id=tenant_id):
                 waiting_asleep += 1
                 continue
             failed += 1

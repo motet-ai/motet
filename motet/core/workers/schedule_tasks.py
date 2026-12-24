@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-22
 
 Description:
     Worker schedule tasks for the Motet distributed framework.
@@ -39,8 +39,9 @@ Notes:
     - Job locks (``lock:platform:job:<name>``, ``platform_job``): every
       periodic job but ``imf.audit.ingest`` (safe in parallel) runs one at a
       time; a firing that finds the lock held skips and returns
-      ``{"status": "skipped"}``. The lock is released when the run ends, so
-      a crashed run holds it only for its TTL.
+      ``{"status": "skipped"}``. The lock is released when the run ends; a
+      lost platform member's is dropped by the others' sweep, and any other
+      crashed run holds it for its TTL.
     - Every pass of every periodic job, the ingest included
       (``reported_job``), is measured and reported (``job_passes``): a line
       when it did work, was skipped by its lock or gap, failed or outlived
@@ -100,6 +101,10 @@ Notes:
       publisher's bucket retention reads before it removes a disk
       (``motet.core.bundles.disk_retention``). It reads the bundle record
       and wakes no tenant.
+    - ``imf.bundles.registry_images`` (daily, platform worker queue) removes
+      the images in the stack's build registry that nothing has named for a
+      week, and frees their layers (``motet.core.bundles.registry_images``).
+      It reads the bundle record and wakes no tenant.
     - ``imf.bundles.reaudit`` (every ``MOTET_BUNDLE_REAUDIT_HOURS``, default
       24, platform worker queue) audits every publisher's pinned hosted
       bundle images against OSV and records the findings on the image
@@ -165,7 +170,7 @@ Notes:
       set until its result: counted and completed, or due again after a
       failure. A run is counted once, by ``record_execution_result``.
     - A fire whose core target is not a member command does not run it
-      (``api_exposure.schedule_target_refusal``, the rule the create holds
+      (``open_to.schedule_target_refusal``, the rule the create holds
       to): recorded failed with ``target_not_schedulable``, not retried.
     - A fire runs its target through the invoker's ``execute_command``,
       which wakes a parked tenant or hosted bundle seat once and routes
@@ -205,7 +210,6 @@ import structlog
 from .job_passes import job_pass, reported_job
 from .taskiq_app import broker, current_transport_task_id, enqueue_named_task
 from motet.core.commands.distributed import DistributedCommand
-from motet.core.distributed.tenant_keys import scoped_lock_key
 from motet.core.commands.public_errors import PublicErrorCode, envelope_error
 from motet.core.security.record_errors import RecordUnreadable, describe
 from ..orchestration.scheduling import ScheduledCommandManager, ScheduleExecutionResult, ScheduleStatus
@@ -222,7 +226,6 @@ def _lifecycle_queue() -> str:
     return lane_stream(PLATFORM_TARGET, CONTROL_LANE)
 
 
-JOB_LOCK_PREFIX = scoped_lock_key(None, "job:")
 # When a job with a minimum gap last started a run that finished (epoch seconds), per job.
 JOB_LAST_RUN_PREFIX = "motet:platform_job:last_run:"
 
@@ -261,7 +264,9 @@ def platform_job(name: str, ttl_seconds: int, *, min_gap_seconds: float = 0.0, s
 
     Overlap comes from a run longer than the job's interval, a second
     scheduler, or two platform members reading the role's stream. The lock
-    TTL outlives the interval; the run releases it when it ends.
+    TTL outlives the interval; the run releases it when it ends. It carries
+    the platform member's token, so when the member is lost the others drop
+    it within seconds (``platform_member.sweep``).
 
     A job is not tenant work: a tenant whose own Valkey sleeps answers it
     ``ASLEEP`` and is not woken by it, so a job that reads every tenant on a
@@ -289,10 +294,12 @@ def platform_job(name: str, ttl_seconds: int, *, min_gap_seconds: float = 0.0, s
         @functools.wraps(fn)
         def run(*args: Any, **kwargs: Any) -> Dict[str, Any]:
             from ..distributed.redis_manager import acquire_distributed_lock_sync
+            from .platform_member import JOB_LOCK_PREFIX, member_lock_holder
 
             with job_pass(name, lock_ttl_seconds=ttl_seconds, saw=saw, deferred=deferred) as current:
                 lock = acquire_distributed_lock_sync(
-                    client_id="platform_jobs", lock_key=f"{JOB_LOCK_PREFIX}{name}", ttl_seconds=ttl_seconds,
+                    client_id="platform_jobs", lock_key=f"{JOB_LOCK_PREFIX}{name}", lock_value=member_lock_holder(),
+                    ttl_seconds=ttl_seconds,
                 )
                 if lock is None:
                     return current.skipped("another run holds the job lock")
@@ -642,6 +649,10 @@ def _schedule_distributed_command(schedule_data: str) -> Dict[str, Any]:
                 "task_id": execution_task_id
             }
 
+        # A fire is a command made now: rebuilt from the stored schedule, it would keep the time the schedule
+        # was stored, which keys its audit row.
+        command.distributed_context.created_at = datetime.utcnow()
+
         # Everything a fire dispatches inherits its cancel scopes, so this one says a schedule started the
         # work: the agent's own code in it uses no account of a person (``workspace_entries.held_entries``).
         # The mark names the schedule and a digest of what this fire runs: a person's approval of the schedule
@@ -668,7 +679,7 @@ def _schedule_distributed_command(schedule_data: str) -> Dict[str, Any]:
 
         # What the create refuses, a fire refuses too: this dispatch carries no gateway stamp, so a platform or
         # runtime command as the target would run as if the platform had asked for it.
-        from motet.core.commands.api_exposure import schedule_target_refusal
+        from motet.core.commands.open_to import schedule_target_refusal
 
         not_schedulable = schedule_target_refusal(schedule.command_type)
         if not_schedulable:
@@ -717,17 +728,7 @@ def _schedule_distributed_command(schedule_data: str) -> Dict[str, Any]:
                     "execution_time_ms": int((time.time() - start_time) * 1000), "worker_id": worker_id,
                     "task_id": execution_task_id}
 
-        # Apply worker targeting from schedule to command context
-        if schedule.target_worker_id:
-            command.distributed_context.target_worker_id = schedule.target_worker_id
-        if schedule.preferred_worker_ids:
-            command.distributed_context.preferred_worker_ids = schedule.preferred_worker_ids.copy()
-        if schedule.worker_affinity:
-            command.distributed_context.worker_affinity = schedule.worker_affinity
-        if schedule.avoid_worker_ids:
-            command.distributed_context.avoid_worker_ids = schedule.avoid_worker_ids.copy()
-        
-        # Execute the command using the distributed invoker to respect worker targeting
+        # Execute the command using the distributed invoker
         try:
             from .tasks import _create_worker_context
             from .invoker_context import set_worker_context, get_distributed_invoker, set_current_command_id, clear_current_command_id
@@ -795,7 +796,7 @@ def _schedule_distributed_command(schedule_data: str) -> Dict[str, Any]:
                 # Get the distributed invoker from worker context
                 invoker = get_distributed_invoker()
                 
-                # Execute the command with proper worker targeting
+                # Execute the command
                 execution_start = time.time()
                 result = invoker.execute_command(command=command)
                 execution_time_ms = int((time.time() - execution_start) * 1000)
@@ -812,7 +813,7 @@ def _schedule_distributed_command(schedule_data: str) -> Dict[str, Any]:
                 execution_result_dict = {
                     "status": "success",
                     "result": result,
-                    "worker_id": schedule.target_worker_id or "unknown"
+                    "worker_id": "unknown"
                 }
             
             # The target ran: whether it failed is in its own envelope, not in the transport's status.
@@ -1628,6 +1629,25 @@ def publish_bundle_disks_in_use() -> Dict[str, Any]:
         return publish()
     except Exception as e:
         logger.error("bundle_disks_in_use_failed", error=str(e), error_type=type(e).__name__, exc_info=True)
+        return {"status": "error", "error": str(e)}
+
+
+@broker.task(
+    task_name="imf.bundles.registry_images",
+    # The build registry's images nothing names; reads the bundle record, wakes no tenant.
+    schedule=[{"interval": timedelta(hours=24), "labels": {"queue_name": _lifecycle_queue()}}],
+)
+@platform_job("imf.bundles.registry_images", ttl_seconds=3600,
+              # A scheduler's start (each deploy) must not read the whole registry again.
+              min_gap_seconds=24 * 3600 - 300.0, saw=("images", "unused"), deferred=("waiting",))
+def remove_unused_registry_images() -> Dict[str, Any]:
+    """Remove the build registry's images no package version, index entry or pinned stack has named for a week."""
+    try:
+        from motet.core.bundles.registry_images import remove_unused_images
+
+        return remove_unused_images()
+    except Exception as e:
+        logger.error("build_registry_cleanup_failed", error=str(e), error_type=type(e).__name__, exc_info=True)
         return {"status": "error", "error": str(e)}
 
 

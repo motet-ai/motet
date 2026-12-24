@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-30
+Last Modified: 2026-12-17
 
 Description:
     A bundle seat registers its bundle's commands and tools from the
     process's ``describe`` reply, not from imported code. Each command is a
     decorated command (``@motet.command`` with the descriptor's timeout,
-    priority, ``resumable`` and ``activity`` label) whose body forwards the call
+    ``resumable`` and ``activity`` label) whose body forwards the call
     to the bundle process and returns what it answered, so the envelope,
     the lifecycle events, the journal and the context are the runtime's as
     for any command; its data class accepts any field and reports the
@@ -57,8 +57,8 @@ from motet_sdk.bundle_types import declared_namespace, namespace_of
 logger = structlog.get_logger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 60
-_DESCRIPTOR_COMMAND_KEYS = ("kind", "name", "description", "schema", "scope_keys", "timeout_seconds", "priority",
-                            "resumable", "streaming_enabled", "stream_key", "activity")
+_DESCRIPTOR_COMMAND_KEYS = ("kind", "name", "description", "schema", "scope_keys", "timeout_seconds", "resumable",
+                            "streaming_enabled", "stream_key", "activity")
 _DESCRIPTOR_TOOL_KEYS = ("kind", "name", "description", "keywords", "category", "schema", "scope_keys",
                          "presentation", "timeout_seconds")
 
@@ -140,7 +140,6 @@ def register_command(bundle_id: str, desc: Dict[str, Any], targeting: Optional[D
     command_type = str(desc["name"])
     data_class = descriptor_data_class(command_type, desc.get("schema") or {})
     timeout = int(desc.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
-    priority = desc.get("priority")
     description = str(desc.get("description") or "")
     stub = _command_stub(bundle_id, command_type, data_class)
     activity = desc.get("activity")
@@ -150,7 +149,6 @@ def register_command(bundle_id: str, desc: Dict[str, Any], targeting: Optional[D
         activity = None
     wrapper = motet_command(
         timeout_seconds=timeout,
-        priority=int(priority) if priority is not None else None,
         streaming_enabled=bool(desc.get("streaming_enabled")),
         stream_key=desc.get("stream_key") or None,
         resumable=bool(desc.get("resumable")),
@@ -162,7 +160,6 @@ def register_command(bundle_id: str, desc: Dict[str, Any], targeting: Optional[D
     command_class = getattr(wrapper, "__command_class__")
     metadata: Dict[str, Any] = {
         "timeout_seconds": timeout,
-        "priority": int(priority) if priority is not None else None,
         "bundle_process": True,
     }
     if targeting:

@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-10-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     A platform admin's editor for the platform's terms on model provider
@@ -80,6 +80,7 @@ export function PolicyTermsModal({ open, tenantId, onClose, onSaved }: PolicyTer
       period: doc?.allowance?.period ?? "month",
       on_exhausted: doc?.allowance?.on_exhausted ?? "refuse",
       markup_pct: doc?.markup_pct ?? null,
+      own_endpoints: tri(doc?.own_endpoints),
     };
     for (const p of PROVIDERS) values[`fb_${p}`] = tri(doc?.providers?.[p]?.platform_fallback);
     form.setFieldsValue(values);
@@ -102,6 +103,7 @@ export function PolicyTermsModal({ open, tenantId, onClose, onSaved }: PolicyTer
             ? { usd: 0, period: "month", on_exhausted: "bill_overage" }
             : null,
         markup_pct: values.markup_pct === null || values.markup_pct === undefined ? null : Number(values.markup_pct),
+        own_endpoints: fromTri(values.own_endpoints),
       };
       if (isDefault) return setDefaultPolicy(body);
       return setTenantPolicy(tenantId, { ...body, own_keys_only: query.data?.override?.own_keys_only ?? [] });
@@ -186,6 +188,13 @@ export function PolicyTermsModal({ open, tenantId, onClose, onSaved }: PolicyTer
         <Form.Item name="markup_pct" label="Markup on platform-key spend (%)"
                    extra={isDefault ? "Empty means 0." : "Empty inherits the default."}>
           <InputNumber min={0} step={5} />
+        </Form.Item>
+        <Form.Item name="own_endpoints" label="Model endpoints of its own">
+          <Select options={[
+            { value: "inherit", label: isDefault ? "allowed (shipping default)" : "inherit the default" },
+            { value: "allowed", label: "allowed" },
+            { value: "denied", label: "not allowed" },
+          ]} />
         </Form.Item>
         {!isDefault ? (
           <Text type="secondary" style={{ fontSize: 12 }}>

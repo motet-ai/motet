@@ -6,6 +6,306 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
+**Upgrading from 0.5.0: start a new stack on empty volumes.** Credentials that
+0.5.0 stored are not read, and neither is what an organization's key encrypted
+(see Changed). If your settings name a model listed under Removed, change it
+first.
+
+### Added
+
+- **Model endpoints: your own model servers and gateways.** Anything that
+  answers Chat Completions or Responses (Ollama, llama.cpp's server, vLLM,
+  LiteLLM, a hosted service) can be added with its address, sign-in and models,
+  and picked like any other model. An organization's admin adds its own on a
+  public `https` address in Manage › Credentials › Model keys, with
+  `motet model-endpoints`, or through `/api/v1/model-endpoints`. Whoever runs
+  the install adds them for everyone in `config/model_endpoints.yaml`
+  (`MOTET_MODEL_ENDPOINTS_FILE`), and may list private ranges with
+  `MOTET_MODEL_ENDPOINT_PRIVATE_RANGES`.
+  `motet providers policy set --own-endpoints off` stops organizations adding
+  their own.
+- **New models:** `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`,
+  `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gemini-4-carbon`,
+  `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-helium`, `gemini-3.8-flash`,
+  `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`,
+  `muse-spark-1.3`, `grok-4.7`, `kimi-k3.1-pro` and
+  `kimi-k3.1-pro-highspeed`.
+- **Approval cards in your own React app.** `@motet/react` has `useApprovals`:
+  what waits for the person, what it will do, `decide`, and the rest of the
+  turn shown after a decision. `useChat` gains `load`, `followResumed`,
+  `startedFrom` and `started`; `@motet/client` gains `ApprovalWatcher` and
+  `approvalLine`.
+- **Start a new chat from a conversation.** Ask to discuss or do something in
+  a new chat and the agent shows a card with a brief (`core.start_conversation`);
+  your click creates the chat, with a link back to the original, which the
+  agent there can search. API clients get a `conversation_offer` frame and
+  create the chat with `POST /api/v1/conversations/{id}/start`;
+  `@motet/client` has `startConversationFrom`.
+- **Short names for sub-agent chats.** A `core.spawn_agents` task takes a
+  `title`, so sub-agents given similar instructions can be told apart in the
+  chat list.
+- **Search one conversation.** `core.conversation_search` and
+  `motet.conversations.search` take `conversation_id`: the best exchanges of
+  that conversation come back with the text of both sides.
+- **Message the agent while it works.** A message sent during a turn joins
+  it: the agent reads the message before its next step and answers in the
+  same reply. In Chat Explorer, Enter joins the running turn, and
+  Cmd/Ctrl+Enter or **Queue** keeps the message for a turn of its own. A
+  queued message can be sent now, edited or deleted while it waits; a
+  conversation holds up to 10. A turn that is stopped or fails holds the
+  queue until the person sends or deletes a message.
+- On `POST /api/v1/chat`, `if_running` asks for something else than joining:
+  `interrupt`, `refuse` (409 `turn_running`) or `queue` (202). A stream has
+  two new frames, `steered` and `steer_taken`.
+  `GET /api/v1/conversations/{id}` lists the caller's queued messages, and
+  `PUT`, `DELETE` and `POST .../queue/{message_id}/send` act on one.
+  `@motet/client` and `@motet/react` do the same.
+- **Steer a sub-agent.** A message sent in a running sub-agent's chat joins
+  that sub-agent's work, and the agent that started it is told what you said.
+- **Work in the background.** With `wait: false`, `core.spawn_agents` and
+  `core.tool_call` return at once and the agent goes on; it reads each result
+  when it is ready, and its turn stays open until then. An agent can have 8
+  sub-agents and 4 tool calls out at once. `core.message_agent` lets it tell
+  a running sub-agent something. Stopping the turn stops this work.
+- **Follow up with a sub-agent.** With `core.ask_agent`, an agent gives a
+  finished sub-agent of its conversation more work instead of starting a new
+  one. The sub-agent keeps its task, earlier replies and tool calls, with
+  short previews of their results, and a turn can ask at most 8 times.
+- **Ask another chat.** Mention one of your chats with @ in Chat Explorer and
+  the agent can ask that chat's agent a question, or to do something there,
+  with `core.ask_agent`; the work stays in that chat. For a chat you did not
+  mention, it shows you the chat and the exact message and waits for your yes.
+  API clients send `mentions` with `POST /api/v1/chat`, and `@motet/client`
+  takes `send(text, { mentions })`.
+- **Sign a person out everywhere.** `motet grants sign-out` and
+  `POST /api/v1/grants/principals/{id}/sign-out` refuse every token the
+  organization was given for a person before now, and end their browser and
+  CLI sign-ins, which signs them out of their other organizations too. The
+  person stays enabled and can sign in again. An organization's admin can
+  run it.
+- **Rotate an organization's key.** `motet tenants rotate-key` and
+  `POST /api/v1/tenants/{id}/key/rotate` make a new encryption key. The
+  replaced key is kept, so everything stored stays readable and nothing goes
+  offline. `--emergency` also moves the organization's search and workspace
+  authority to the new key: the organization is offline meanwhile, and its
+  workspaces keep their files while running programs stop. Neither kind
+  encrypts stored conversations, files and credentials again: the new key
+  protects what is written after it. It needs the platform role, and the
+  reason goes on the organization's Audit record.
+- **Approved work shows live.** After a person approves a call, Chat Explorer
+  streams the rest of the reply as it is written. `@motet/client` has
+  `ChatTurns.follow` for the same in your own app.
+- An agent that uses a person's GitHub sign-in is told which accounts the
+  GitHub App is installed on and whether it has all their repositories, with
+  the link to add more. GitHub leaves out what the app cannot see, so a short
+  list looked complete.
+- `core.artifact_view` takes `show`, which puts the person's own image or
+  video under the reply.
+- `pip install motet-ai` installs the SDK and the `motet` command.
+- An organization's admin has **Manage** in Chat Explorer's account menu.
+
+### Changed
+
+- Installing from a checkout (`uv sync`) now needs a C compiler: the Xcode
+  Command Line Tools on macOS, or `build-essential` on Debian and Ubuntu.
+- The default Gemini model is `gemini-3.5-flash-lite` (was `gemini-2.5-flash`).
+- The default OpenAI model is `gpt-6-luna` (was `gpt-4o-mini`, which OpenAI
+  shuts down on 2027-01-14). If your settings name `MOTET_OPENAI_MODEL_NAME`,
+  change it there.
+- Opening an install's bare address in a browser now goes to Chat Explorer
+  (`/chat`). Other clients still get the API's name and version from `GET /`.
+- Under Activity in Chat Explorer, hovering a tool's line (for example
+  "Listing schedules") shows the tool's name
+  (`core.scheduled_commands_list`).
+- The model list in Chat Explorer holds only models you can pick. One whose
+  provider has no API key is left out (it was greyed out), and so is the mock test
+  model, which a request can still name. `GET /api/v1/models` says which with
+  `available`.
+- **Approval cards say what will happen.** A request to schedule a task, or to
+  save or share a workflow, leads with a plain description (what runs, when,
+  how often, when it stops). Any other tool reads as "Run “send gmail message”
+  from google_workspace" with every argument shown whole; a scheduled prompt
+  and every step of a workflow are shown whole too. The tool and its raw
+  arguments are under **Details**, in Chat Explorer and in Manage's review
+  (where an approver opens Details to edit them).
+  `GET /api/v1/approvals/{id}` gives it as `calls[].summary`, and
+  `@motet/client` has `summaryLineText`. `callsOf` no longer cuts long values.
+- **Schedules say how often in words.** Chat Explorer's Automations and
+  Manage's Schedules read "Weekdays at 9:00 AM (UTC time)" where they showed
+  the cron expression (Manage keeps it underneath). Each schedule in
+  `GET /api/v1/schedules` has it as `repeats`.
+- `core.spawn_agents` takes a single task, waited for or not, so asking for
+  one sub-agent works. A waiting call needed at least two and answered with an
+  error.
+- **A conversation keeps one agent.** `POST /api/v1/chat` answers `400` to a
+  request that names another agent than the conversation's. Start a new
+  conversation to use it.
+- **One turn at a time runs in a conversation.** A second chat request used to
+  start a turn beside the first. It now joins the running turn, unless
+  `if_running` says otherwise. A request for a different kind of turn (client
+  tools, an output contract, a prefilled call, Continue, another agent or
+  surface) answers 409 `turn_running`, and so does the OpenAI-compatible
+  endpoint for any request. A schedule or a bundle's `motet.agents.turn` waits
+  its turn.
+- **Disabling or removing a person takes effect at the API within 5 seconds**,
+  whichever way they signed in; a service account is checked too. Before, the
+  person could go on reading their own conversations and files until their
+  token expired. A token issued before they were enabled again stays refused.
+  A stream that is already open is not cut off. An admin can no longer
+  disable themselves.
+- `core.http_get_browser` returns the whole page's text, menus and footer
+  included, not the block the page marks as its main one.
+- **Stored credentials are bound to their owner.** Each is sealed with
+  AES-256-GCM together with its organization, name and access settings, so a
+  copy placed in another organization's record, or a record whose access was
+  edited in the database, does not open. Credentials stored by 0.5.0 or
+  earlier are not read, and neither is what their organization's key
+  encrypted: start a new stack on empty volumes.
+- `vault-init` has no built-in master key and exits when
+  `MOTET_VAULT_MASTER_KEY` is not set.
+- `git`, `docker` and `cosign`, which the platform worker runs to build
+  bundles, start without Motet's settings and secrets.
+- **Each core command says who can use it.** A core command has one of
+  three levels: `members` (the API's execute route, a schedule, and
+  everything an author writes), `authors` (only inside a workflow step, an
+  agent's turn hook or a bundle's code) or `internal` (only Motet itself
+  runs it). `GET /api/v1/commands`, Manage's Commands page and
+  `motet command list` show each command's level as `open_to`. Who may run
+  what through the execute route or a schedule is as it was. A bundle's own
+  commands are open, as before.
+- A workflow step, a turn hook and a bundle's code can no longer name an
+  internal command, such as `core.gather`, `core.map` or a seat or tenant
+  command. The call is refused, and publishing a bundle that names one
+  fails with the command's name. In a bundle, use `motet.join` and
+  `motet.apply` for parallel work; a workflow runs a list one item at a
+  time.
+- A workflow step's `execution_context` takes `timeout_seconds` and nothing
+  else. A step can no longer choose or avoid a worker or set `max_retries`
+  or `metadata`; any other key is an error.
+- Only an organization's admin changes its model profile or lists the
+  organization's workspaces.
+- **Paused workflow runs are listed per person.**
+  `GET /api/v1/workflows/runs`, `motet workflows runs list` and
+  `core.workflow_runs_list` give the caller's own paused runs; they gave
+  every person's in the project. An organization's admin still gets every
+  person's from the API and the CLI, and can now read, watch, pause and
+  cancel any of them. Only the person a run belongs to resumes it.
+- **An agent's oversight settings follow the agent whose turn is running.**
+  The tool rules, checks, provider-tool setting, approvers and action record
+  an admin sets for one agent apply to everything that agent's turn starts:
+  its tool calls, its sub-agents and the workflows it runs, their
+  `core.agent_loop` steps included. An agent it calls works under its own
+  settings. Before, a `core.agent_loop` step, a bundle's `metadata=` on a
+  call or a schedule's context could name the agent the settings were read
+  by, and a loop step that named none ran under the organization's general
+  settings even inside a stricter agent's turn. `agent_id` on a loop step
+  and in command metadata is now a label only. To run under an agent's
+  settings, run that agent (`core.agent_turn`, `motet.agents.turn`). A
+  workflow that no agent's turn started is held to the project's and the
+  organization's settings.
+- **Unused bundle images are removed.** The local stack's image registry kept
+  every image a publish built. A daily job now removes the ones no bundle or
+  MCP server version has used for 7 days. A publish that comes while it runs
+  waits for it, about a minute on a small stack. A registry of your own
+  (`MOTET_DEPLOYER_BUILD_REGISTRY`) is left alone.
+
+### Removed
+
+- Motet no longer runs local models itself: the `local-inference` service, the
+  `local` provider with its models, the `MOTET_LOCAL_*` model settings,
+  `GET /api/v1/workers/managers/status`, `motet workers managers` and Manage's
+  Local inference page are gone. Run a model with Ollama, llama.cpp's server,
+  vLLM or a gateway and add it as a model endpoint.
+- `gemini-2.5-flash`, `gemini-2.5-pro` and `gemini-3.1-flash-lite-preview`,
+  which Google has shut down. Use `gemini-3.5-flash-lite` for Flash and
+  Flash-Lite and `gemini-3.8-flash` for Pro, and change
+  `MOTET_GEMINI_MODEL_NAME` if your settings name one of them.
+- `claude-sonnet-4-5-20250929` and its alias `claude-sonnet-4.5`, which
+  Anthropic retired on 2026-11-30. Pin `claude-sonnet-5-6` instead.
+- The `master_key` vault mode (`MOTET_FC_GUEST_VAULT_MODE`,
+  `MOTET_DOCKER_SEAT_VAULT_MODE`). Every seat reads the vault with a lease of
+  its own, and none can be given the platform's master key.
+- **A command's `priority`.** It never ordered work. It is gone from
+  `@motet.command`, from `motet.do`, `join`, `apply`, `maybe` and
+  `dispatch`, from `motet.commands.run` and `motet.schedules.create`, from
+  the schedule API's request and rows, and from `motet schedules create`
+  (`--priority`). An installed bundle that passes `priority` to one of
+  those calls is refused at that call. One that only sets it on
+  `@motet.command` keeps working until it is published again, and that
+  publish fails. In both cases remove it and publish the bundle again. The
+  Python and TypeScript SDKs are 0.6.0 for this.
+- A schedule's worker options: `target_worker_id`, `preferred_worker_ids`,
+  `worker_affinity` and `avoid_worker_ids`. Motet picks the worker a
+  schedule's command runs on.
+
+### Fixed
+
+- An `output_contract` with a `json_schema` and no `format` now asks the model
+  for JSON in that shape, and the reply is checked against it. The schema was
+  ignored before, so a turn that answered in free text can now fail if the
+  model does not return that shape. An agent in a bundle published earlier
+  keeps answering in free text until you publish the bundle again.
+- Built-in web search works again on DeepSeek Flash, which had stopped
+  searching and returned no sources.
+- DeepSeek models no longer reason when thinking is off (calls with built-in
+  web search still reason a little), and `low` effort is sent as `low`.
+- DeepSeek's reasoning now shows when thinking is on.
+- Gemini 3 and later think at their lowest level when thinking is off, and
+  follow the effort setting when it is on. They used to run at their own
+  default, which could use up a short reply's whole output limit.
+- Spend on `deepseek-v4-pro` is counted at its own price, not the much lower
+  Flash price, and on `grok-4.5` cached input at $0.30 per million tokens.
+  `grok-4.5`'s context window is 500,000 tokens, not 1,000,000.
+- A conversation whose turn waits for your approval shows your message, what
+  the agent wrote before it asked, and the steps it had taken (under Activity),
+  after a reload. It showed only the approval card until the turn had gone on.
+- A small model reads saved instructions and recalled facts apart from what you
+  wrote. Both reached it as one message, so it could reply to your saved
+  instructions, or ask whether to do what you had just asked for. Your words are
+  now marked `<user_message>` in the model's request.
+- A reloaded conversation shows what the agent wrote before using a tool, as
+  it did while the reply streamed. It showed only the text after the last tool
+  call.
+- A turn that waited for an approval keeps its tool calls in the conversation,
+  the approved ones included. A reload shows them, and later turns know they
+  ran, so an agent no longer repeats an action it had already taken.
+- A sub-agent's conversation keeps the tool calls it made, so a later message
+  there sees them.
+- `POST /api/v1/schedules` creates a schedule with or without the trailing
+  slash. Without it the route answered 405.
+- A command running in a workspace no longer holds up every other turn on the
+  same worker.
+- An approved call runs when its tool fills in default values. It was refused
+  because its arguments no longer matched what the person had approved.
+- An agent goes on after a person approves its sub-agent's call. The
+  sub-agent finished and the agent's own turn never resumed.
+- Chat Explorer shows the reply that follows an approval without the chat
+  being opened again.
+- A saved workflow runs right after it is saved, shared or changed. A worker
+  that had not loaded it answered "unknown workflow".
+- A screenshot or image a workflow makes shows under the reply.
+- An agent is told why a tool could not run (its MCP server is off, is not
+  installed or does not offer the tool). It saw an empty error and tried
+  again.
+- `core.http_get_browser` gives the agent the links, images and script result
+  it asked for. They were collected and left out.
+- An MCP server that uses a public multi-platform image is recorded under the
+  name the stack's registry holds, so the image can be pulled again. Publish
+  the server from its source again to correct one already installed.
+- An organization created on a running stack has long-term memory at once.
+  It had none until the platform worker restarted.
+- One organization whose Valkey does not answer no longer holds up the
+  others.
+- A new chat stays open when Chat Explorer's list loads. The page could jump
+  to an older chat, and the next message went there. The page's address
+  follows the open chat.
+- Text an agent writes before and after a tool call no longer runs together
+  while it streams.
+- A turn that paused and resumed is one row in Manage's Tasks list. Its
+  earlier parts stayed listed as suspended.
+
 ## [0.5.0] - 2026-12-15
 
 The snapshot after 0.2.3: each organization runs on seats of its own

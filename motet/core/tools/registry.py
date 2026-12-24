@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 
 Description:
     Comprehensive tool registry system for the Motet distributed framework.
@@ -57,6 +57,8 @@ Notes:
       the person first (``oversight.call_gate.asks_person``); a predicate
       over the call's arguments makes the calls it names ask
       (``RegisteredTool.asks_person_for``)
+    - ``describe_call`` gives a waiting call in words for the approval card
+      (``oversight.call_summary``)
     - ``register_many`` and ``unregister_by_prefix`` log one line per batch,
       not per tool: a seat's console drains at serial speed and blocks the
       process when it falls behind
@@ -262,6 +264,10 @@ class RegisteredTool(BaseModel):
     # by name. True asks on every call; a predicate over the call's arguments asks on the calls it names.
     asks_person: Union[bool, Callable[[Dict[str, Any]], bool]] = False
 
+    # A call in words, for its approval card: built from the arguments by the tool's own code
+    # (``oversight.call_summary.CallSummary``), or None.
+    describe_call: Optional[Callable[[Dict[str, Any]], Any]] = None
+
     def asks_person_for(self, params: Dict[str, Any]) -> bool:
         """Whether a call with ``params`` asks the person first (``asks_person``)."""
         return bool(self.asks_person(params) if callable(self.asks_person) else self.asks_person)
@@ -331,6 +337,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         prep_manifest: Optional[Any] = None,
         expose_to_agents: Optional[bool] = None,
         asks_person: Union[bool, Callable[[Dict[str, Any]], bool]] = False,
+        describe_call: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         if item is None:
             item = self._build_tool(
@@ -356,6 +363,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
                 prep_manifest=prep_manifest,
                 expose_to_agents=expose_to_agents,
                 asks_person=asks_person,
+                describe_call=describe_call,
             )
 
         super().register(name, item, scope=scope or scope_from_qualified_name(name), metadata=metadata)
@@ -414,6 +422,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
         prep_manifest: Optional[Any] = None,
         expose_to_agents: Optional[bool] = None,
         asks_person: Union[bool, Callable[[Dict[str, Any]], bool]] = False,
+        describe_call: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> RegisteredTool:
         """The ``RegisteredTool`` that :meth:`register`'s keyword arguments describe."""
         if description is None or func is None:
@@ -444,6 +453,7 @@ class ToolRegistry(ScopedRegistry[RegisteredTool]):
             prep_manifest=prep_manifest,
             expose_to_agents=resolved_expose_to_agents,
             asks_person=asks_person,
+            describe_call=describe_call,
         )
 
     # get / get_entry / list_items / list_entries inherited from ScopedRegistry

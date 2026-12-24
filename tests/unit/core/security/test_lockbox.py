@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     The store: an entry for every project is used from a second project
@@ -1893,6 +1893,45 @@ def test_where_a_github_sign_in_reaches_is_asked_with_its_own_token(box: _Box) -
 def test_a_github_token_has_no_installations_to_list(box: _Box) -> None:
     _run(box.lockbox.save_token("github", "acme", "ada", TOKEN))
     assert _run(box.lockbox.installations("github", "acme", "default", "ada")) is None
+    assert _run(box.lockbox.reach("github", "acme", "default", "ada")) is None
+
+
+def test_an_app_sign_ins_reach_names_its_accounts_and_the_install_link(box: _Box,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _signed_in_to_github(box)
+    client: Dict[str, Any] = {"client_id": "Iv1.a", "slug": "motet-acme"}
+    monkeypatch.setattr(box.oauth, "platform_client", lambda entry: dict(client))
+    reach = _run(box.lockbox.reach("github", "acme", "default", "ada"))
+    assert reach == lb.SignInReach(title="GitHub", install_url="https://github.com/apps/motet-acme/installations/new",
+                                   installations=(lb.Installation("ada-lovelace", "all"),
+                                                  lb.Installation("acme-corp", "selected")))
+    client.pop("slug")
+    assert _run(box.lockbox.reach("github", "acme", "default", "ada")).install_url == ""
+    app.installations = {"total_count": 0, "installations": []}
+    assert _run(box.lockbox.reach("github", "acme", "default", "ada")).installations == ()
+    app.installations_status = 500
+    assert _run(box.lockbox.reach("github", "acme", "default", "ada")) is None  # no verdict, never "nowhere"
+    assert _run(box.lockbox.reach("google_workspace", "acme", "default", "ada")) is None  # no app's sign-in
+    assert _run(box.lockbox.reach("github", "acme", "default", "seat:w1")) is None
+
+
+def test_a_seats_lockbox_asks_the_api_where_an_app_sign_in_reaches(redis: MemoryRedis,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.security.seat_vault_client import HttpVaultClient
+
+    seat = HttpVaultClient(resolve_url="http://10.0.0.1:8000/api/v1/vault/resolve", auth_token="sl_lease")
+    asked: List[Any] = []
+    answer: Dict[str, Any] = {"known": True, "title": "GitHub", "install_url": "https://github.com/x",
+                              "installations": [{"account": "acme-corp", "repositories": "selected"}]}
+    monkeypatch.setattr(seat, "entry_reach", lambda entry, ctx: asked.append(
+        (entry, ctx.principal_id, ctx.project_id)) or answer)
+    lockbox = lb.Lockbox(vault=seat, oauth=object(), redis=redis)
+    assert _run(lockbox.reach("github", "acme", "research", "ada")) == lb.SignInReach(
+        title="GitHub", installations=(lb.Installation("acme-corp", "selected"),), install_url="https://github.com/x")
+    assert asked == [("github", "ada", "research")]
+    assert _run(lockbox.reach("google_workspace", "acme", "research", "ada")) is None and len(asked) == 1  # not asked
+    answer = {"known": False}
+    assert _run(lockbox.reach("github", "acme", "research", "ada")) is None
 
 
 # ------------------------------------------------------------------ the organization's narrowing (ADR-0215 step 2)

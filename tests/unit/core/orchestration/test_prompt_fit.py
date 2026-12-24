@@ -14,7 +14,7 @@ Description:
       - a calibration record is used only by a turn of the same model, the
         first call's ratio is what the next turn reads, and the history
         budget scales its estimates by it;
-      - a local model's window is llama.cpp's ``n_ctx``, and a window a
+      - a window a
         refusal named lowers the history size;
       - over the prompt limit, the turn's own older tool outputs are cleared
         (never the newest round's, small ones or stored history), with a
@@ -52,7 +52,6 @@ from motet.core.orchestration.context.prompt_fit import (
     TOKEN_CALIBRATION_KEY,
     TOOL_ARTIFACT_KEY,
     clearing_notice_text,
-    context_window,
     fit_prompt,
     has_clearing_notice,
     note_call,
@@ -175,12 +174,7 @@ def test_the_history_budget_scales_its_estimate_by_the_ratio() -> None:
     assert doubled["history_tokens"] <= 12_000
 
 
-def test_a_local_model_takes_its_n_ctx_and_a_named_window_lowers_the_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MOTET_LOCAL_N_CTX", raising=False)
-    assert context_window("local", "gemma-4-e4b") == 16_384
-    assert resolve_history_tokens(100_000, provider="local", model="gemma-4-e4b") == (8_192, "context_window")
-    monkeypatch.setenv("MOTET_LOCAL_N_CTX", "32768")
-    assert resolve_history_tokens(100_000, provider="local", model="gemma-4-e4b") == (16_384, "context_window")
+def test_a_window_a_refusal_named_lowers_the_size() -> None:
     assert resolve_history_tokens(100_000, provider="anthropic", model="claude-sonnet-5-5",
                                   learned_window=120_000) == (60_000, "context_window")
     assert resolve_history_tokens(40_000, provider="anthropic", model="claude-sonnet-5-5",
@@ -190,7 +184,7 @@ def test_a_local_model_takes_its_n_ctx_and_a_named_window_lowers_the_size(monkey
 def test_every_hosted_chat_model_records_its_window() -> None:
     from motet.core.models.specs import CAP_TOOL_USE, MODEL_REGISTRY
 
-    missing = [f"{provider}/{name}" for provider, models in MODEL_REGISTRY.items() if provider not in ("local", "mock")
+    missing = [f"{provider}/{name}" for provider, models in MODEL_REGISTRY.items() if provider != "mock"
                for name, spec in models.items()
                if CAP_TOOL_USE in spec.capabilities and not spec.context_window_tokens]
     assert missing == []

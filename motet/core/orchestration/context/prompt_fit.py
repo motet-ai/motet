@@ -71,8 +71,6 @@ Notes:
       cleared: its tool results are already 200-character previews.
     - The ratio is clamped to 0.5..3.0 and rounded to two places, so a
       small change does not move the history's cut.
-    - A local model's window is its llama.cpp ``n_ctx``
-      (``MOTET_LOCAL_N_CTX``, 16,384) when the catalog records none.
 """
 
 from __future__ import annotations
@@ -216,24 +214,13 @@ def stored_calibration(calibration: Optional[Mapping[str, Any]]) -> Dict[str, An
     return {TOKEN_CALIBRATION_KEY: record} if len(record) > 1 else {}
 
 
-def local_context_window() -> int:
-    """The local models' context window: llama.cpp's ``n_ctx`` (``MOTET_LOCAL_N_CTX``, 16,384)."""
-    from motet.core.models.local.model_cache import DEFAULT_LLAMA_N_CTX
-    from motet.core.utils.env import env_int
-
-    value = env_int("MOTET_LOCAL_N_CTX", DEFAULT_LLAMA_N_CTX)
-    return value if value > 0 else DEFAULT_LLAMA_N_CTX
-
-
 def context_window(provider: Optional[str], model: Optional[str],
                    learned_window: Optional[int] = None) -> Optional[int]:
-    """The model's context window: the catalog's (a local model's ``n_ctx``), lowered to one a refusal named."""
+    """The model's context window: the catalog's, lowered to one a refusal named."""
     from motet.core.models.registry import get_model_spec
 
     spec = get_model_spec(provider, model) if provider and model else None
     window = getattr(spec, "context_window_tokens", None) if spec is not None else None
-    if not window and provider == "local":
-        window = local_context_window()
     if learned_window:
         window = min(int(window), learned_window) if window else learned_window
     return int(window) if window else None
@@ -452,7 +439,7 @@ __all__ = [
     "CLEARED_KEY", "CLEARING_NOTICE_PREFIX", "CLEAR_MIN_CHARS", "FitResult",
     "clearing_notice_text", "has_clearing_notice", "NO_STORE_KEY", "PROMPT_TOO_LONG_CODE", "SaveOutputs", "RETRY_WINDOW_SHARE",
     "TOKEN_CALIBRATION_KEY", "TOOL_ARTIFACT_KEY", "calibration_ratio", "calibration_window", "cleared_output_text",
-    "context_window", "first_price_step", "fit_prompt", "is_prompt_too_long", "local_context_window", "model_key",
+    "context_window", "first_price_step", "fit_prompt", "is_prompt_too_long", "model_key",
     "note_call", "note_window", "prompt_limit", "stored_calibration", "tools_tokens", "turn_calibration",
     "window_from_refusal",
 ]

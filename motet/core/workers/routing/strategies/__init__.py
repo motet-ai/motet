@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-17
 
 Description:
     Routing strategies the WorkerRouter picks between when it selects a
@@ -13,13 +13,12 @@ Description:
     routing context and instantiates it through STRATEGY_REGISTRY:
     specific_worker (a target worker id), seat_spread (an unpinned
     command that carries a tenant: spread over that tenant's seats),
-    fastest_response (critical priority), geographic_proximity (a
-    preferred region), cost_optimized (a max cost) and least_loaded (the
-    default).
+    geographic_proximity (a preferred region), cost_optimized (a max cost)
+    and least_loaded (the default).
 
 Dependencies:
     - strategies.base: RoutingStrategy, RoutingContext and WorkerScore
-    - load_based, performance, geographic, cost, specific, spread: the six
+    - load_based, geographic, cost, specific, spread: the five
       strategy implementations
 
 Usage:
@@ -38,7 +37,6 @@ Notes:
 
 from .base import RoutingStrategy, WorkerScore
 from .load_based import LeastLoadedStrategy
-from .performance import FastestResponseStrategy
 from .geographic import GeographicProximityStrategy
 from .cost import CostOptimizedStrategy
 from .specific import SpecificWorkerStrategy
@@ -46,7 +44,6 @@ from .spread import SeatSpreadStrategy
 
 STRATEGY_REGISTRY = {
     'least_loaded': LeastLoadedStrategy,
-    'fastest_response': FastestResponseStrategy,
     'geographic_proximity': GeographicProximityStrategy,
     'cost_optimized': CostOptimizedStrategy,
     'specific_worker': SpecificWorkerStrategy,
@@ -72,7 +69,6 @@ __all__ = [
     'RoutingStrategy',
     'WorkerScore',
     'LeastLoadedStrategy',
-    'FastestResponseStrategy',
     'GeographicProximityStrategy',
     'CostOptimizedStrategy',
     'SpecificWorkerStrategy',

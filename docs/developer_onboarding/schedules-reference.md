@@ -43,7 +43,6 @@ The first three arguments are positional: the target command's registered name, 
 | `max_executions` | Stop after this many runs, at least 1. The run that reaches it marks the schedule `completed` |
 | `recurring_until` | Stop after this time: a datetime or an ISO 8601 string, and a time without an offset is UTC. It must be in the future |
 | `timeout_seconds` | The longest one run may take (300 through the API when omitted) |
-| `priority` | 1 is highest and 10 lowest (5 through the API when omitted) |
 | `max_retries` | Retries of one run after a failure (3 through the API when omitted) |
 | `schedule_context` | Model, agent and surface for each run (`agent_id`, `surface_id`, `model_provider`, `model_name`, `model_profile_name`, `enable_thinking`, `reasoning_effort`). Roles and Motet's other turn settings in it are dropped |
 | `run_as` | One of the bundle's own service principals: see [Running a schedule as a service principal](./sdk-permissions-and-credentials.md#running-a-schedule-as-a-service-principal). Without it a run is the schedule owner's |
@@ -56,7 +55,7 @@ When both `max_executions` and `recurring_until` are set, the schedule stops at 
 - **A bundle command installed for your organization**, `<bundle>.<command>`. Its data is checked against that command's schema when the schedule is created. A bundle or command your organization does not have is refused with an error naming it.
 - **From bundle code**: the bundle's own commands, a `depends_on` bundle's, and the core commands its manifest's `permissions` allow among those above.
 
-The platform's own commands (seats, schedules, deployment) and the steps the runtime runs for itself (`core.gather`, `core.resume_agent_turn`, `core.memory_summarize`) are refused as a target with "cannot be scheduled", whoever asks.
+Every other core command is refused as a target with "cannot be scheduled", whoever asks: the ones only Motet sends (seats, deployment, `core.gather`) and the ones that run only inside a workflow, a turn hook or a bundle's code (`core.schedule`, `core.resume_agent_turn`, `core.memory_summarize`).
 
 Where a run executes is decided by its target command, never by the schedule: a core command runs on the organization's workers, a bundle's command where that bundle runs. `motet.schedules.create` has no worker-targeting keyword.
 
@@ -165,7 +164,7 @@ Through the API it is `GET` and `PUT /api/v1/deploy/{id}/schedules`, with `proje
 
 ## API routes
 
-All are under `/api/v1/schedules` and take a bearer token.
+All are under `/api/v1/schedules` and take a bearer token. The list and create routes answer with or without the trailing slash.
 
 | Method and path | What it does |
 |---|---|
@@ -186,7 +185,7 @@ There is no list of a schedule's past runs on the schedule. Each run's target is
 The body of `POST /` takes `command_type`, `command_data`, `schedule_type` and the keywords of `create` above under the same names, except `run_as`:
 
 ```bash
-curl -H "Authorization: Bearer $MOTET_JWT_TOKEN" -X POST $MOTET_API_URL/api/v1/schedules/ \
+curl -H "Authorization: Bearer $MOTET_JWT_TOKEN" -X POST $MOTET_API_URL/api/v1/schedules \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Daily Report",
@@ -199,26 +198,13 @@ curl -H "Authorization: Bearer $MOTET_JWT_TOKEN" -X POST $MOTET_API_URL/api/v1/s
   }'
 ```
 
-### Worker targeting
-
-`POST /` takes four routing fields beside the schedule itself. `motet.schedules.create` takes none of them.
-
-| Field | What it does |
-|---|---|
-| `target_worker_id` | Every run goes to this worker. Platform role only |
-| `preferred_worker_ids` | Runs prefer these workers, in order. Platform role only |
-| `worker_affinity` | A key that keeps runs on the same worker while it serves the command |
-| `avoid_worker_ids` | Runs never go to these workers |
-
-An organization's schedule that names `target_worker_id` or `preferred_worker_ids` answers 403: its runs are routed within the organization's own workers.
-
 ## CLI commands
 
 | Command | What it does |
 |---|---|
 | `motet schedules list` | What exists, its status, runs against its limit and end time. `--status`, `--schedule-type`, `--limit`, `--offset` |
 | `motet schedules get <id>` | One schedule, with its failure count and last error |
-| `motet schedules create` | `--command-type` and `--schedule-type` are required; `--command-data` (JSON), `--name`, `--cron`, `--interval-seconds`, `--scheduled-at`, `--max-executions`, `--until`, `--timeout-seconds`, `--priority`. A cron given here is read in UTC |
+| `motet schedules create` | `--command-type` and `--schedule-type` are required; `--command-data` (JSON), `--name`, `--cron`, `--interval-seconds`, `--scheduled-at`, `--max-executions`, `--until`, `--timeout-seconds`. A cron given here is read in UTC |
 | `motet schedules suspend <id>` | Pauses it |
 | `motet schedules resume <id>` | Resumes it |
 | `motet schedules cancel <id>` | Cancels it; the record stays |

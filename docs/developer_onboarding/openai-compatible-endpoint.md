@@ -7,7 +7,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="https://motet.example.com/v1", api_key="sa_2026...")
 client.chat.completions.create(
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6-luna",
     messages=[{"role": "user", "content": "hello"}],
 )
 ```

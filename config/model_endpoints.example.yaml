@@ -1,0 +1,39 @@
+# Your own model servers, for every organization on this install.
+#
+# Copy this file to config/model_endpoints.yaml (not committed), or name another file with
+# MOTET_MODEL_ENDPOINTS_FILE. An organization's own endpoints are not listed here: its admin
+# adds them in Manage, with the CLI or by API.
+#
+# ${NAME} is replaced by the environment variable NAME of the API and platform worker.
+#
+# A server on a private address also needs its range and port listed, for example:
+#   MOTET_MODEL_ENDPOINT_PRIVATE_RANGES=192.168.65.0/24:11434
+# (that is where Docker Desktop's host.docker.internal is; on Linux it is usually 172.17.0.1/32).
+
+endpoints:
+  # Ollama on the machine that runs the local stack.
+  - name: ollama
+    base_url: http://host.docker.internal:11434/v1
+    protocol: chat_completions        # or: responses
+    models:
+      - name: qwen3:8b                # the name the server knows it by
+        display_name: Qwen 3 8B
+        context_window_tokens: 32768
+        max_output_tokens: 4096
+        tools: true
+        thinking: true
+
+  # A gateway on the public internet, with a key and a header of its own.
+  # - name: gateway
+  #   base_url: https://llm.example.com/v1
+  #   sign_in:
+  #     api_key: ${GATEWAY_API_KEY}
+  #     headers:
+  #       x-gateway-team: motet
+  #     # or, in place of api_key: username and password
+  #   models:
+  #     - name: gpt-4o
+  #       context_window_tokens: 128000
+  #       structured_output: true
+  #       vision: true
+  #       price: {input_per_mtok: 2.5, output_per_mtok: 10.0}

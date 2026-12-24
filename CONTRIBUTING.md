@@ -41,6 +41,8 @@ and anyone we have invited). Style, tests, and setup still apply.
 ### Prerequisites
 
 - Python 3.14 (the repo's `.python-version`; `uv sync` downloads it when it is not installed)
+- A C compiler (`uv sync` builds one small package from source): the Xcode Command Line Tools on macOS,
+  `build-essential` on Debian and Ubuntu
 - Docker and Docker Compose (for integration tests)
 - Redis (for distributed features)
 - PostgreSQL (the command audit record and catalogs)

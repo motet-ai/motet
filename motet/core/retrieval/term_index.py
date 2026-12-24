@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-21
+Last Modified: 2026-12-18
 
 Description:
     The lexical candidate source for a surface of sealed text (artifact
@@ -30,8 +30,8 @@ Description:
 Dependencies:
     - motet.core.retrieval.terms: tokenizer, handles, BM25
     - motet.core.distributed.tenant_keys: the tenant prefix
-    - motet.core.security.encryption_service: the tenant key the index key
-      derives from
+    - motet.core.security.encryption_service: the tenant's derivation
+      version of its key (``derivation_key``), which the index key derives from
 
 Usage:
     index = TermIndex.for_tenant(tenant_id, project_id="default", surface="chunk")
@@ -44,8 +44,12 @@ Notes:
     - A document whose row is gone (an expired chunk) can still be named by
       its postings; a reader that finds no row for a candidate calls
       ``queue_remove`` for it, so the index heals as it is used.
-    - Key derivation is per tenant, project and surface; a handle says
-      nothing outside the postings it is in.
+    - Key derivation is per tenant, project and surface, from the
+      derivation version of the tenant's key; a handle says nothing outside
+      the postings it is in. An emergency rotation moves the derivation
+      version and the re-key step (``motet.core.retrieval.rekey``) indexes
+      every document again under it (``TermIndex.under`` is the index under
+      a named version's key).
     - ``candidates`` is a pipeline of ZRANGE WITHSCORES per query handle,
       one ZCARD and one ZSCORE per candidate; no key is read whole.
 """
@@ -78,12 +82,17 @@ class TermIndex:
 
     @classmethod
     def for_tenant(cls, tenant_id: str, *, project_id: str, surface: str, encryption_service: Any = None) -> "TermIndex":
-        """The index under the key derived from the tenant's key (``EncryptionService.get_tenant_key``)."""
+        """The index under the key derived from the tenant's derivation version (``EncryptionService.derivation_key``)."""
         if encryption_service is None:
             from motet.core.security.encryption_service import get_encryption_service
 
             encryption_service = get_encryption_service()
-        tenant_secret = encryption_service.get_tenant_key(tenant_id)
+        _version, tenant_secret = encryption_service.derivation_key(tenant_id)
+        return cls.under(tenant_secret, tenant_id=tenant_id, project_id=project_id, surface=surface)
+
+    @classmethod
+    def under(cls, tenant_secret: bytes, *, tenant_id: str, project_id: str, surface: str) -> "TermIndex":
+        """The index under the key derived from a given version of the tenant's key (the re-key step)."""
         return cls(tenant_id=tenant_id, project_id=project_id, surface=surface,
                    key=index_key(tenant_secret, project_id=project_id, surface=surface))
 

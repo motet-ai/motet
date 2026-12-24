@@ -67,10 +67,8 @@ rm -rf /var/lib/apt/lists/*
 
 # Chromium: installed by Playwright in configure_runtime.sh (single version, symlinked to /usr/local/bin/chromium)
 
-# NOTE: the C/C++ build toolchain (build-essential/cmake/gcc/g++) was only needed to
-# compile llama-cpp-python, which moved to the dedicated `local-inference` image
-# (ADR-0105). All remaining worker deps install from prebuilt wheels (verified on
-# linux/arm64 + linux/amd64 manylinux), so no compiler is required at build time.
+# Worker deps install from prebuilt wheels (linux/arm64 + linux/amd64 manylinux),
+# so no compiler is required at build time.
 pip install --no-cache-dir --require-hashes --no-deps -r /app/docker/locked/worker.txt
 pip check
 

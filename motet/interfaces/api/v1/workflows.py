@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-12
+Last Modified: 2026-12-20
 
 Description:
     Workflow management API for the Motet distributed framework.
@@ -39,14 +39,18 @@ Notes:
     - POST /validate and /register share the core.workflow_builder pipeline;
       a registered workflow is the caller's own (``user.<handle>.<name>``)
       and personal until shared. Every builder route (validate, register, export, unregister,
-      share) runs the builder in a worker thread: register and unregister
-      wait on the live core seats, which may call this API back first
+      share) runs the builder in a worker thread: it reads and writes the
+      tenant's catalog and discovery source with blocking Valkey calls
     - POST /{workflow_id}/share shares it with the project it was registered
       in, or stops, under that project's ``workflow_sharing`` (from the
       catalog), with the audit row first
     - DELETE /{workflow_id} unregisters user.* definitions only: the
       author's own, or anyone's for a tenant admin
-    - Paused runs are queryable via GET /api/v1/workflows/runs
+    - GET /api/v1/workflows/runs lists the caller's own paused runs. The
+      organization's admin lists, reads, watches, pauses and cancels any
+      person's run in the project (the admin's requests go out as the
+      internal ``core.workflow_runs_list_all`` and
+      ``core.workflow_run_control_any``); only a run's own person resumes it
     - Resume uses the same tagged payload as resume_workflow (kind union)
     - POST.../pause and.../cancel are cooperative for running runs
     - POST /execute runs the body's ``steps``: each has a YAML step's fields
@@ -73,7 +77,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Body, Query, Requ
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..shared.auth import get_current_principal, require_tenant_access
+from ..shared.auth import get_current_principal, is_tenant_admin, require_tenant_access
 from ..shared.identity import get_principal_context
 from ..shared.scope import (
     ManageAppScope,
@@ -89,7 +93,7 @@ router = APIRouter(prefix="/api/v1/workflows", tags=["workflows"])
 
 
 def _steps_from_request(raw_steps: List[Dict[str, Any]]) -> List[Any]:
-    """The request's steps as ``WorkflowStep``s; 400 when one is not a step or names an unknown command.
+    """The request's steps as ``WorkflowStep``s; 400 when one is not a step or names a command no step may run.
 
     A step has the fields of a YAML step (``WorkflowStep.from_dict``), so the
     same definition runs from a file, the builder or this route. The check
@@ -98,7 +102,7 @@ def _steps_from_request(raw_steps: List[Dict[str, Any]]) -> List[Any]:
     """
     from ....core.commands.public_errors import PublicErrorCode, public_error
     from ....core.workflow import WorkflowStep
-    from ....core.workflow.utils import lookup_command_registration
+    from ....core.workflow.utils import step_command
     from ..shared.errors import PublicHTTPException
 
     def refuse(message: str) -> PublicHTTPException:
@@ -112,8 +116,10 @@ def _steps_from_request(raw_steps: List[Dict[str, Any]]) -> List[Any]:
         command_type = str(step_data.get("command_type") or "").strip()
         if not command_type:
             raise refuse(f"Step '{step_id}' has no command_type.")
-        if lookup_command_registration(command_type) is None:
-            raise refuse(f"Step '{step_id}' names an unknown command '{command_type}'.")
+        try:
+            step_command(command_type)
+        except ValueError as exc:
+            raise refuse(f"Step '{step_id}': {exc}") from exc
         try:
             steps.append(WorkflowStep.from_dict({**step_data, "step_id": step_id, "name": step_data.get("name") or step_id}))
         except (TypeError, ValueError) as exc:
@@ -138,9 +144,9 @@ class WorkflowExecuteRequest(BaseModel):
         description=(
             "The workflow's steps, each with the fields of a YAML step: `command_type` (required; a core command "
             "such as `core.tool_execution` or a bundle command), `command_data`, and optionally `step_id`, `name`, "
-            "`dependencies`, `execution_context`, `continue_on_failure`, `fallback_step_id`, `skip_condition`, "
+            "`dependencies`, `execution_context` (its one key is `timeout_seconds`), `continue_on_failure`, `fallback_step_id`, `skip_condition`, "
             "`step_retry_attempts`, `foreach` and the other step controls. A step naming a command that does not "
-            "exist is refused with 400 before anything runs."
+            "exist, or one only Motet itself sends, is refused with 400 before anything runs."
         ),
         json_schema_extra={"example": [
             {
@@ -324,8 +330,6 @@ async def validate_workflow_definition(
         workflow_dict=req.workflow,
         workflow_id=req.workflow_id,
         motet=None,
-        persist=False,
-        fan_out=False,
         **_caller_ids(principal),
     )
     return _builder_http_result(result)
@@ -338,7 +342,7 @@ async def validate_workflow_definition(
         "Validate and register a workflow as the caller's own user.<handle>.<name> definition, callable "
         "as workflow_<id>. It is personal: only its author lists, finds and runs it, in any project, until "
         "they share it with the project it was registered in (POST /{workflow_id}/share). Persists to the "
-        "tenant's workflow catalog and fans out to live workers."
+        "tenant's workflow catalog, where every worker reads it."
     ),
     response_description="Registered workflow id and tool_name",
     responses={
@@ -364,8 +368,6 @@ async def register_workflow_definition(
         workflow_id=req.workflow_id,
         replace=bool(req.replace),
         motet=None,
-        persist=True,
-        fan_out=True,
         side="api",
         **_caller_ids(principal),
     )
@@ -394,8 +396,6 @@ async def export_workflow_definition(
         mode="export",
         workflow_id=workflow_id,
         motet=None,
-        persist=False,
-        fan_out=False,
         **_caller_ids(principal),
     )
     return _builder_http_result(result)
@@ -405,7 +405,7 @@ async def export_workflow_definition(
     "/{workflow_id}",
     summary="Unregister a user.* workflow definition",
     description=(
-        "Remove a registered user.* workflow from the tenant's catalog and the workers. Its author "
+        "Remove a registered user.* workflow from the tenant's catalog. Its author "
         "removes their own; a tenant admin removes anyone's. Core and bundle ids are refused."
     ),
     responses={
@@ -421,15 +421,12 @@ async def unregister_workflow_definition(
 ):
     """Unregister a user.* workflow definition (not a run cancel)."""
     from ....core.workflow.builder import run_workflow_builder
-    from ..shared.auth import is_tenant_admin
 
     result = await asyncio.to_thread(
         run_workflow_builder,
         mode="unregister",
         workflow_id=workflow_id,
         motet=None,
-        persist=True,
-        fan_out=True,
         is_admin=is_tenant_admin(principal, principal.tenant_id),
         **_caller_ids(principal),
     )
@@ -485,7 +482,6 @@ async def share_workflow_definition(
     from ....core.security.principal_directory import principal_label
     from ....core.tenancy.tenant_registry import TenantRegistry
     from ....core.workflow.builder import run_workflow_builder
-    from ..shared.auth import is_tenant_admin
 
     labels = principal_label(principal)
 
@@ -495,8 +491,6 @@ async def share_workflow_definition(
             workflow_id=workflow_id,
             shared=req.shared,
             motet=None,
-            persist=True,
-            fan_out=True,
             sharer_name=labels[0] or labels[1] or None,
             is_admin=is_tenant_admin(principal, principal.tenant_id),
             sharing_for=lambda tenant, project: TenantRegistry().get_project(tenant, project).workflow_sharing,
@@ -708,10 +702,13 @@ async def get_active_workflows(
 @router.get(
     "/runs",
     summary="List paused workflow runs",
-    description="Enumerate checkpointed workflow runs awaiting resume (issue #149).",
+    description=(
+        "The caller's own paused workflow runs in the current project, newest first. The organization's admin "
+        "gets every person's."
+    ),
     response_description="Paused run summaries",
     responses={
-        200: {"description": "Paused runs for the caller's tenant/project"},
+        200: {"description": "The caller's paused runs in the project; every person's for the organization's admin"},
         401: {"description": "Unauthorized"},
     },
 )
@@ -724,16 +721,18 @@ async def list_workflow_runs(
     offset: int = Query(default=0, ge=0),
     principal: Principal = Depends(get_current_principal),
 ):
-    """List paused workflow runs for the authenticated principal's tenant."""
+    """List the caller's paused workflow runs in the project; every person's for the organization's admin."""
     try:
         from motet.core.commands.builtin.workflow import (
             workflow_runs_list,
+            workflow_runs_list_all,
             WorkflowRunsListData,
         )
         from ....core.workers import global_invoker
 
         project_id, tenant_id, principal_id = get_principal_context(principal)
-        command = workflow_runs_list(
+        list_runs = workflow_runs_list_all if is_tenant_admin(principal, tenant_id) else workflow_runs_list
+        command = list_runs(
             task_id=str(uuid.uuid4()),
             conversation_id="",
             data=WorkflowRunsListData(status=status, limit=limit, offset=offset),
@@ -760,20 +759,11 @@ async def list_workflow_runs(
         raise HTTPException(status_code=500, detail=f"Failed to list workflow runs: {str(e)}")
 
 
-@router.get(
-    "/runs/{workflow_run_id}",
-    summary="Get a workflow run checkpoint summary",
-    description="Load a WorkflowCheckpoint summary by run id.",
-    responses={
-        200: {"description": "Run summary"},
-        404: {"description": "Run not found or expired"},
-    },
-)
-async def get_workflow_run(
-    workflow_run_id: str,
-    principal: Principal = Depends(get_current_principal),
-):
-    """Return an operator-facing summary for a checkpointed run."""
+def _readable_run(principal: Principal, workflow_run_id: str) -> Any:
+    """The run's checkpoint when it is the caller's own, or the caller is the organization's admin.
+
+    404 when the project has no such run, 403 when it is another person's.
+    """
     from motet.core.workflow.checkpoint import load_workflow_checkpoint
 
     project_id, tenant_id, principal_id = get_principal_context(principal)
@@ -786,9 +776,27 @@ async def get_workflow_run(
         raise HTTPException(status_code=404, detail=f"workflow run '{workflow_run_id}' not found")
     recorded = str(checkpoint.principal_id or "").strip()
     caller = str(principal_id or "").strip()
-    if recorded and caller and recorded != caller:
+    if recorded and caller and recorded != caller and not is_tenant_admin(principal, tenant_id):
         raise HTTPException(status_code=403, detail="workflow run belongs to a different principal")
-    return checkpoint.summary()
+    return checkpoint
+
+
+@router.get(
+    "/runs/{workflow_run_id}",
+    summary="Get a workflow run checkpoint summary",
+    description="A run's summary by id: the caller's own run, or any run of the project for the organization's admin.",
+    responses={
+        200: {"description": "Run summary"},
+        403: {"description": "The run belongs to a different principal"},
+        404: {"description": "Run not found or expired"},
+    },
+)
+async def get_workflow_run(
+    workflow_run_id: str,
+    principal: Principal = Depends(get_current_principal),
+):
+    """Return the summary of one of the caller's runs; of any run for the organization's admin."""
+    return _readable_run(principal, workflow_run_id).summary()
 
 
 @router.get(
@@ -798,7 +806,8 @@ async def get_workflow_run(
         "Server-sent events for a workflow run across its tasks: the current task's frames to its `task_end` "
         "(status completed, failed, cancelled or paused), then, with follow=true, the resumed task's, until the run "
         "ends. Each frame's SSE id is `{task_id}:{entry_id}`; Last-Event-ID resumes on the right task. Closing the "
-        "connection does not cancel the run."
+        "connection does not cancel the run. The caller's own run, or any run of the project for the "
+        "organization's admin."
     ),
     response_class=StreamingResponse,
     responses={
@@ -814,20 +823,11 @@ async def workflow_run_events(
     last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
     principal: Principal = Depends(get_current_principal),
 ) -> StreamingResponse:
-    """Stream a run's frames as SSE, task by task; the run's principal only."""
-    from motet.core.workflow.checkpoint import load_workflow_checkpoint
-
+    """Stream a run's frames as SSE, task by task: the run's principal, or the organization's admin."""
     from ..shared.task_stream_sse import SSE_HEADERS, workflow_run_frames
 
-    project_id, tenant_id, principal_id = get_principal_context(principal)
-    checkpoint = load_workflow_checkpoint(
-        tenant_id=tenant_id, project_id=project_id or "default", workflow_run_id=workflow_run_id,
-    )
-    if checkpoint is None:
-        raise HTTPException(status_code=404, detail=f"workflow run '{workflow_run_id}' not found")
-    recorded = str(checkpoint.principal_id or "").strip()
-    if recorded and principal_id and recorded != principal_id:
-        raise HTTPException(status_code=403, detail="workflow run belongs to a different principal")
+    _readable_run(principal, workflow_run_id)
+    project_id, tenant_id, _principal_id = get_principal_context(principal)
     return StreamingResponse(
         workflow_run_frames(workflow_run_id, tenant_id, project_id or "default", start_id=last_event_id,
                             follow=follow, is_disconnected=request.is_disconnected),
@@ -839,9 +839,13 @@ async def workflow_run_events(
 @router.post(
     "/runs/{workflow_run_id}/resume",
     summary="Resume a paused workflow run",
-    description="Resume via tagged payload (same contract as resume_workflow).",
+    description=(
+        "Resume via tagged payload (same contract as resume_workflow). Only the run's own person resumes it: a "
+        "resume answers for them, and the run goes on as them."
+    ),
     responses={
         200: {"description": "Resume result (completed or re-suspended)"},
+        403: {"description": "The run belongs to a different principal"},
         409: {"description": "Resume conflict (already running, terminal, or wrong epoch)"},
         404: {"description": "Run not found"},
     },
@@ -913,15 +917,17 @@ async def _invoke_workflow_run_control(
     reason: Optional[str],
     principal: Principal,
 ) -> Dict[str, Any]:
-    """Shared path for POST .../pause and .../cancel."""
+    """Shared path for POST .../pause and .../cancel: the caller's own run, or any for the organization's admin."""
     from motet.core.commands.builtin.workflow import (
         workflow_run_control,
+        workflow_run_control_any,
         WorkflowRunControlData,
     )
     from ....core.workers import global_invoker
 
     project_id, tenant_id, principal_id = get_principal_context(principal)
-    command = workflow_run_control(
+    control = workflow_run_control_any if is_tenant_admin(principal, tenant_id) else workflow_run_control
+    command = control(
         task_id=str(uuid.uuid4()),
         conversation_id="",
         data=WorkflowRunControlData(
@@ -956,10 +962,12 @@ async def _invoke_workflow_run_control(
     description=(
         "Request an operator pause. Already-paused runs are a no-op success. "
         "Running runs pause cooperatively at the next level boundary "
-        "(suspend_reason=operator); resume with kind=operator."
+        "(suspend_reason=operator); resume with kind=operator. The caller's own run, or any run of the project "
+        "for the organization's admin."
     ),
     responses={
         200: {"description": "Pause applied or requested"},
+        403: {"description": "The run belongs to a different principal"},
         404: {"description": "Run not found"},
         409: {"description": "Run is terminal"},
     },
@@ -999,10 +1007,12 @@ async def pause_workflow_run(
     description=(
         "Cancel a paused run immediately (terminal cancelled), or request cancel "
         "for a running run (honored at the next level boundary). Cascades to nested "
-        "child runs and to a parent blocked on this child."
+        "child runs and to a parent blocked on this child. The caller's own run, or any run of the project for "
+        "the organization's admin."
     ),
     responses={
         200: {"description": "Cancel applied or requested"},
+        403: {"description": "The run belongs to a different principal"},
         404: {"description": "Run not found"},
         409: {"description": "Run is already completed/failed"},
     },

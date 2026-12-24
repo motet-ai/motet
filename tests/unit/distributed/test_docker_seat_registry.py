@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-16
 
 Description:
     A Docker seat is a first-class registry record. Mint, wake, stop and
@@ -39,7 +39,6 @@ Notes:
       _docker_inspect and _is_container_running; the template container is
       motet_dev-worker-1-1 and template_image models a deploy.
     - Docker seats carry no lease; the host's agent_url is docker://local
-      and its vault_mode is "compose".
 """
 
 from __future__ import annotations
@@ -146,8 +145,6 @@ class _Docker:
 
 @pytest.fixture()
 def docker(monkeypatch: pytest.MonkeyPatch) -> _Docker:
-    # Park/wake mechanics below are the master-key mode's; lease mode has its own test.
-    monkeypatch.setenv("MOTET_DOCKER_SEAT_VAULT_MODE", "master_key")
     fake = _Docker()
     fake.containers["motet_dev-worker-1-1"] = {"running": True, "labels": {"com.docker.compose.service": "worker-1"}}
     monkeypatch.setattr(wl, "_run_docker_cli", fake.run)
@@ -173,7 +170,7 @@ def test_mint_park_wake_and_destroy_are_registry_records_on_the_docker_host(dock
     assert record.role == "worker" and record.tenant_id == "acme" and record.host_id == "docker-local"
     assert record.state == "running" and record.slots == 50 and record.snapshot_id == "" and record.fields["container"] == "motet-seat-core_d1"
     assert registry.get_host("docker-local").agent_url == "docker://local"
-    assert not record.lease_hash  # master_key mode: no lease
+    assert record.lease_hash
 
     # Already running: touched (a new ensure generation), not restarted.
     again = backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme"))
@@ -213,7 +210,6 @@ def test_observe_host_reads_docker_ps_and_the_reconcile_caches_it(docker: _Docke
     observation = backend.observe_host()
     assert observation["running_seat_ids"] == ["core_ghost"] and observation["stopped_seat_ids"] == ["core_d1"]
     assert observation["seats"] == [{"seat_id": "core_ghost", "role": "worker", "tenant_id": "acme", "container": "motet-seat-ghost"}]
-    assert observation["vault_mode"] == "compose"
 
     report = backend.reconcile_seat_registry(act=False)  # the report shape; acting is covered with the Firecracker backend
     assert report == {"host_id": "docker-local", "running_on_host": 1, "running_seat_ids": ["core_ghost"], "missing_on_host": ["core_d1"], "unknown_to_registry": ["core_ghost"], "leases_revoked": []}
@@ -239,22 +235,18 @@ def test_running_seat_ids_cannot_tell_without_a_docker_cli(monkeypatch: pytest.M
     assert wl.DockerSeatBackend().running_seat_ids() is None
 
 
-def test_a_stopped_seat_from_a_replaced_image_is_reminted_at_wake(docker: _Docker, registry: SeatRegistry) -> None:
-    """A deploy recreates the template from a new image. A stopped seat woken as itself would serve
-    the old code for as long as it lived (Firecracker has the guest code stamp for this); it is
-    re-minted from today's template instead. Same image: a plain restart, as before."""
+def test_a_stopped_seat_is_reminted_from_todays_template_with_a_new_lease(docker: _Docker, registry: SeatRegistry) -> None:
+    """Its container holds a lease the stop revoked; the mint also gives it the image a deploy put in place."""
     backend = wl.DockerSeatBackend()
     backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme", concurrency=50))
+    first = _seat_env_of(docker, "motet-seat-core_d1")["MOTET_VAULT_AUTH_TOKEN"]
     docker.containers["motet-seat-core_d1"]["running"] = False  # stopped outside the platform
-    woken = backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme"))
-    assert woken["resumed"] is True and "reminted" not in woken  # same image: restarted
-
-    docker.containers["motet-seat-core_d1"]["running"] = False
     docker.template_image = "sha256:v2"  # the deploy
     woken = backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme", concurrency=50))
-    assert woken["method"] == "docker_run" and woken["reminted"] == "stale_image"
+    assert woken["method"] == "docker_run" and woken["reminted"] == "lease"
     assert ["docker", "rm", "-f", "motet-seat-core_d1"] in docker.calls  # the old container went first
     assert docker.containers["motet-seat-core_d1"]["image"] == "sha256:v2" and docker.containers["motet-seat-core_d1"]["running"]
+    assert _seat_env_of(docker, "motet-seat-core_d1")["MOTET_VAULT_AUTH_TOKEN"] != first
     assert registry.get("core_d1").state == "running"
 
 
@@ -304,11 +296,9 @@ def test_a_seat_whose_grant_keys_cannot_be_read_gets_the_mode_without_them(
     assert [e for e in env if e.startswith("MOTET_USER_GRANT_")] == ["MOTET_USER_GRANT_MODE=enforce"]
 
 
-def test_a_stopped_seat_is_reminted_when_its_grant_mode_or_the_keys_changed(
+def test_a_stopped_seat_wakes_with_todays_grant_mode_and_keys(
         docker: _Docker, registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stopped container keeps the environment it was minted with. A Firecracker seat gets today's
-    mode and keys on every wake; a Docker seat is minted again when either differs, and wakes as
-    itself when neither does."""
+    """As a Firecracker seat gets them on every wake: a stopped container is minted again with today's."""
     jwks: Dict[str, Any] = {"keys": [{"kty": "OKP", "kid": "k1", "x": "abc"}]}
     modes = {"acme": "enforce"}
     _grants(monkeypatch, modes, jwks)
@@ -317,40 +307,14 @@ def test_a_stopped_seat_is_reminted_when_its_grant_mode_or_the_keys_changed(
     backend.start_seat(start)
 
     docker.containers["motet-seat-core_g1"]["running"] = False
-    woken = backend.start_seat(start)
-    assert woken["resumed"] is True and "reminted" not in woken  # nothing changed: restarted
-
-    docker.containers["motet-seat-core_g1"]["running"] = False
     jwks["keys"].append({"kty": "OKP", "kid": "k2", "x": "def"})  # a rotation
-    woken = backend.start_seat(start)
-    assert woken["method"] == "docker_run" and woken["reminted"] == "grant_settings"
+    assert backend.start_seat(start)["method"] == "docker_run"
     assert json.loads(_seat_env_of(docker, "motet-seat-core_g1")["MOTET_USER_GRANT_JWKS"]) == jwks
 
     docker.containers["motet-seat-core_g1"]["running"] = False
     modes["acme"] = "off"  # the tenant turned grants off
-    woken = backend.start_seat(start)
-    assert woken["reminted"] == "grant_settings"
-    assert [e for e in docker.containers["motet-seat-core_g1"]["env"] if e.startswith("MOTET_USER_GRANT_")] == ["MOTET_USER_GRANT_MODE=off"]
-
-
-def test_a_stopped_seat_minted_without_a_grant_mode_wakes_as_itself_while_grants_are_off(
-        docker: _Docker, registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
-    _grants(monkeypatch, {}, {})
-    backend = wl.DockerSeatBackend()
-    start = SeatStart(role="worker", seat_id="core_g1", tenant_id="acme")
     backend.start_seat(start)
-    seat = docker.containers["motet-seat-core_g1"]
-    seat["env"] = [e for e in seat["env"] if not e.startswith("MOTET_USER_GRANT_")]  # minted before seats were told
-    seat["running"] = False
-    assert backend.start_seat(start)["resumed"] is True
-
-
-def test_a_wake_does_not_depend_on_being_able_to_inspect_the_template(docker: _Docker, registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = wl.DockerSeatBackend()
-    backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme"))
-    docker.containers["motet-seat-core_d1"]["running"] = False  # stopped outside the platform
-    monkeypatch.setattr(wl, "_resolve_seat_template", lambda role: None)  # the Compose service is down
-    assert backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme"))["resumed"] is True  # unknown is not stale
+    assert [e for e in docker.containers["motet-seat-core_g1"]["env"] if e.startswith("MOTET_USER_GRANT_")] == ["MOTET_USER_GRANT_MODE=off"]
 
 
 def test_the_observation_names_the_running_seats_a_deploy_left_on_the_old_image(docker: _Docker, registry: SeatRegistry) -> None:
@@ -412,9 +376,9 @@ def test_a_leased_docker_seat_holds_its_lease_not_the_master_key() -> None:
     assert "MOTET_VAULT_RESOLVE_URL=http://motet-api:8000/api/v1/vault/resolve" in env
     assert "MOTET_REDIS_URL=redis://core_ab12cd34:sl_lease123@valkey-gateway:6390/1" in env
     assert not any(e.startswith("OPENAI_API_KEY=") for e in env)
-    # Without a lease (master_key mode) the template's vault key stays.
+    # A container minted with no lease does not get the template's key either.
     plain = _seat_env(template, seat_id="core_ab12cd34", tenant_id="acme", role="worker", concurrency=0)
-    assert "MOTET_VAULT_MASTER_KEY=docker-dev-master-key" in plain
+    assert not any(e.startswith("MOTET_VAULT_MASTER_KEY=") for e in plain)
 
 
 def test_no_docker_seat_holds_a_provider_key_or_a_platform_secret() -> None:
@@ -455,8 +419,7 @@ def test_a_docker_seat_keeps_the_template_workers_artifact_rag_settings() -> Non
         assert {e for e in env if e.startswith("MOTET_ARTIFACT_RAG_")} == set(template[:3])
 
 
-def test_lease_mode_mints_with_a_lease_and_reminting_is_the_wake(docker: _Docker, registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MOTET_DOCKER_SEAT_VAULT_MODE", "lease")
+def test_a_seat_is_minted_with_a_lease_and_reminting_is_the_wake(docker: _Docker, registry: SeatRegistry) -> None:
     backend = wl.DockerSeatBackend()
     minted = backend.start_seat(SeatStart(role="worker", seat_id="core_d1", tenant_id="acme"))
     assert minted["success"]
@@ -503,9 +466,8 @@ BUNDLE_IMAGE = "localhost:5050/motet-bundle-worker-sales@sha256:" + "a" * 64
 
 
 def test_a_bundle_seat_runs_its_pinned_image_with_its_bundle_and_no_docker_socket(
-    docker: _Docker, registry: SeatRegistry, monkeypatch: pytest.MonkeyPatch,
+    docker: _Docker, registry: SeatRegistry,
 ) -> None:
-    monkeypatch.setenv("MOTET_DOCKER_SEAT_VAULT_MODE", "lease")
     backend = wl.DockerSeatBackend()
     out = backend.start_seat(SeatStart(role="bundle", seat_id="bundle_sales", tenant_id="acme", options={"bundle_id": "sales", "image_ref": BUNDLE_IMAGE, "namespace": "sales", "namespace": "sales"}))
     assert out["success"] and out["method"] == "docker_run"
@@ -644,13 +606,13 @@ def test_a_bundle_seat_is_reminted_on_another_class_running_or_stopped(docker: _
     assert registry.get("bundle_sales").size_class == "medium"
 
 
-def test_a_stopped_bundle_seat_on_its_class_wakes_as_itself(docker: _Docker, registry: SeatRegistry) -> None:
+def test_a_stopped_bundle_seat_is_minted_again_as_a_pair(docker: _Docker, registry: SeatRegistry) -> None:
     backend = wl.DockerSeatBackend()
     assert backend.start_seat(_bundle_start("large"))["success"]
     docker.containers["motet-seat-bundle_sales"]["running"] = False
     out = backend.start_seat(_bundle_start("large"))
-    assert out["success"] and out.get("resumed") and "reminted" not in out
-    assert sum(1 for c in docker.calls if c[1] == "run") == 2
+    assert out["success"] and out["reminted"] == "lease"
+    assert sum(1 for c in docker.calls if c[1] == "run") == 4
 
 
 def test_retiring_a_bundle_seat_removes_its_container_and_its_record(docker: _Docker, registry: SeatRegistry) -> None:

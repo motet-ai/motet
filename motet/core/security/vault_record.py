@@ -5,15 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-17
 
 Description:
     The system of record for vault rows, tenant KEKs among them. A row is
     keyed by its home (a tenant id, or ``motet`` for the platform's rows:
     the first segment of its Valkey keys) and its credential id, and holds
-    exactly what Valkey holds for it: the Fernet ciphertext of the
-    ``vault:credential`` hash and the ``vault:metadata`` hash as its string
-    fields. ``DistributedVaultService`` writes here first and reads Valkey
+    exactly what Valkey holds for it: the ciphertext of the
+    ``vault:credential`` hash (AES-256-GCM, bound to the row's home, id and
+    access fields) and the ``vault:metadata`` hash as its string fields. ``DistributedVaultService`` writes here first and reads Valkey
     first, filling Valkey from here on a miss.
 
     Two backends, chosen from the environment by ``get_vault_record``:
@@ -231,7 +231,8 @@ _LOCATE_SQL = (
 _EXISTS_SQL = f"SELECT 1 FROM {TABLE} WHERE home = %s AND credential_id = %s"
 
 
-def _row_from_db(values: Sequence[Any]) -> VaultRow:
+def row_from_db(values: Sequence[Any]) -> VaultRow:
+    """A ``(home, credential_id, encrypted_data, metadata, expires_at)`` row of the table."""
     home, credential_id, encrypted_data, metadata, expires_at = values
     return VaultRow(
         home=home,
@@ -254,7 +255,7 @@ class PostgresVaultRecord(VaultRecord):
         def _fn(cur: Any) -> Optional[VaultRow]:
             cur.execute(_GET_SQL, (home, credential_id))
             found = cur.fetchone()
-            return _row_from_db(found) if found else None
+            return row_from_db(found) if found else None
 
         return self._pool.run("get", _fn)
 
@@ -482,6 +483,7 @@ __all__ = [
     "parse_expires_at",
     "record_from_env",
     "record_slot",
+    "row_from_db",
     "serve_record_request",
     "set_vault_record",
     "sign_record_request",

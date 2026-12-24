@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-23
 
 Description:
     An organization's model provider keys over /api/v1/providers: list
@@ -211,6 +211,8 @@ def _echo_policy(body: Dict[str, Any], as_json: bool) -> None:
     else:
         click.echo("  allowance  none")
     click.echo(f"  markup     {float(effective.get('markup_pct') or 0):g}%")
+    if not effective.get("own_endpoints", True):
+        click.echo("  endpoints  the organization's own model endpoints are not allowed")
 
 
 @policy_group.command("show")
@@ -242,11 +244,13 @@ def _switch(value: str, flag: str) -> bool:
               show_default=True)
 @click.option("--markup", type=float, default=None, help="Percent over cost platform-key spend is billed at")
 @click.option("--own-key-only", "own_key_only", multiple=True, help="A provider the organization uses only its own key for")
+@click.option("--own-endpoints", type=click.Choice(["on", "off"]), default=None,
+              help="Whether organizations (or the one named) may use model endpoints of their own")
 @json_option(help="Print the API's answer as JSON")
 @api_url_option()
 def policy_set(tenant_id: Optional[str], fallbacks: Tuple[str, ...], default_fallback: Optional[str],
                allowance: Optional[float], period: str, on_exhausted: str, markup: Optional[float],
-               own_key_only: Tuple[str, ...], as_json: bool, api_url: str) -> None:
+               own_key_only: Tuple[str, ...], own_endpoints: Optional[str], as_json: bool, api_url: str) -> None:
     """Replace the platform default (no --tenant-id) or an organization's override with what the flags say."""
     body: Dict[str, Any] = {"providers": {}, "own_keys_only": list(own_key_only)}
     for item in fallbacks:
@@ -260,6 +264,8 @@ def policy_set(tenant_id: Optional[str], fallbacks: Tuple[str, ...], default_fal
         body["allowance"] = {"usd": allowance, "period": period, "on_exhausted": on_exhausted}
     if markup is not None:
         body["markup_pct"] = markup
+    if own_endpoints is not None:
+        body["own_endpoints"] = own_endpoints == "on"
     if tenant_id and tenant_id.strip().lower() != "platform":
         url = f"{normalize_base_url(api_url)}/api/v1/tenants/{quote(tenant_id, safe='')}/provider-policy"
     else:

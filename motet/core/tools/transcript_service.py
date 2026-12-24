@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-10
+Last Modified: 2026-12-23
 
 Description:
     Reconstructs schema-correct tool transcripts for model context from persisted
@@ -41,7 +41,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import structlog
 
@@ -58,6 +58,7 @@ def parse_and_dedupe_tool_invocation_memories(
     memory_items: Iterable[Any],
     *,
     task_id: Optional[str] = None,
+    earlier_task_ids: Sequence[str] = (),
     supported_schema_versions: Optional[set[str]] = None,
     log_started_only: bool = True,
     log_context: Optional[Dict[str, Any]] = None,
@@ -65,7 +66,8 @@ def parse_and_dedupe_tool_invocation_memories(
     """
     Parse tool_invocation memory items, filter by task_id, dedupe by tool_call_id, return final-only list.
 
-    Used by finalize_turn (with task_id) and by reconstruct_tool_transcripts (no task_id).
+    Used by finalize_turn (with task_id, and earlier_task_ids for a turn that suspended) and by
+    reconstruct_tool_transcripts (no task_id).
     When log_started_only is True, logs a warning for tool_call_ids that had only STARTED records.
     log_context is merged into that warning (e.g. conversation_id, task_id for tracing).
     """
@@ -74,7 +76,7 @@ def parse_and_dedupe_tool_invocation_memories(
     for memory in memory_items:
         try:
             metadata = getattr(memory, "metadata", {}) or {}
-            if task_id is not None and metadata.get("task_id") != task_id:
+            if task_id is not None and metadata.get("task_id") not in (task_id, *earlier_task_ids):
                 continue
             inv = ToolInvocation.model_validate(metadata)
             if inv.schema_version not in supported:

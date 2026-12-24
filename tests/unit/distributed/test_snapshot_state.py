@@ -139,8 +139,7 @@ NOT_REGISTERED = {
     ),
     "motet/core/workers/tasks.py": (
         "the worker context outlives a snapshot: a wake rebinds its redis client and observer manager "
-        "(seat entry _rebind_context_redis), and the discovery store resolves its client per use; "
-        "the local inference client (a private manager) is built only on a Compose GPU worker, never in a snapshot"
+        "(seat entry _rebind_context_redis), and the discovery store resolves its client per use"
     ),
     "motet/core/workers/parent_coordinator.py": "threads and stop events; shutdown_parent_coordination runs before the registry at quiesce",
     "motet/core/workers/mcp_watcher.py": "the watcher's pid and thread; stop_mcp_watcher runs before the registry at quiesce, and its pubsub sockets register as mcp_watcher_pubsub",

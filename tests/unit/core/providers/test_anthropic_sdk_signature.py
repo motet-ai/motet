@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-29
+Last Modified: 2026-12-23
 
 Description:
     Builds the Anthropic Messages request for every registered Claude model in
@@ -188,9 +188,15 @@ def test_request_binds_to_installed_sdk_signature(
     settings, schema = SCENARIOS[scenario]
     calls = _run(real_anthropic, monkeypatch, model_name, settings, schema=schema)
 
-    expected_prefix = "beta.messages" if scenario == "cache_diagnostics_beta" else "messages"
+    from motet.core.models.adapters.providers.anthropic_messages import _parse_claude_model
+
+    binds_thinking = scenario == "thinking_on" and _parse_claude_model(model_name).rejects_changed_thinking_prefix
+    expected_prefix = "beta.messages" if scenario == "cache_diagnostics_beta" or binds_thinking else "messages"
     assert [name for name, _ in calls] == [f"{expected_prefix}.create", f"{expected_prefix}.stream"]
     for _, params in calls:
+        if binds_thinking:
+            assert params["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
+            assert "thinking-binding-controls-2026-08-01" in params["betas"]
         for key in SAMPLING_KEYS:
             assert key not in params, f"{key} must travel in extra_body, not as a typed argument"
 
@@ -222,8 +228,6 @@ def test_temperature_rides_extra_body_only_where_accepted(
 @pytest.mark.parametrize(
     "model_name",
     [
-        "claude-sonnet-4-5-20250929",
-        "claude-sonnet-4.5",
         "claude-haiku-4-5-20251001",
         "claude-opus-4-5-20251101",
     ],

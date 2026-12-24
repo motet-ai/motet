@@ -7,6 +7,8 @@ For a developer trying Motet for the first time: get up and running in 30 minute
 Before you begin, ensure you have:
 
 - **Python 3.14** installed (the repo's `.python-version`; `uv sync` uses an installed 3.14 or downloads one)
+- **A C compiler** (`uv sync` builds one small package from source): the Xcode Command Line Tools on macOS
+  (`xcode-select --install`), `build-essential` on Debian and Ubuntu
 - **[uv](https://docs.astral.sh/uv/)** installed (installs dependencies from `uv.lock`)
 - **Docker** and **Docker Compose** installed
 - **Git** installed

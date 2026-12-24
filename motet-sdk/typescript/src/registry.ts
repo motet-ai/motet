@@ -24,7 +24,6 @@ export interface CommandSpec<I extends z.ZodType> {
   /** The data's schema; the host validates each call's data with it. */
   input: I;
   timeout_seconds?: number;
-  priority?: number;
   /** The body may suspend its waits (do / join / apply / maybe with suspend: true) and re-enters from the top. */
   resumable?: boolean;
   streaming_enabled?: boolean;

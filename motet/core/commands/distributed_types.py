@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-17
 
 Description:
     Shared types for the distributed command system: the command context,
@@ -78,9 +78,7 @@ class DistributedCommandContext(CommandContext):
     # Distribution settings
     timeout_seconds: int = 60
     
-    # Routing and priority
-    preferred_worker_ids: List[str] = Field(default_factory=list)
-    priority: int = 5  # EventPriority.NORMAL
+    # Routing
     preferred_pool_type: Optional[str] = None  # ADR-0033: "high_concurrency", "process", or None
 
     # Continuation (journaled re-entry). resumable commands may suspend at
@@ -91,7 +89,6 @@ class DistributedCommandContext(CommandContext):
     resume_epoch: int = 0
     continuation_parent_id: Optional[str] = None
     target_worker_id: Optional[str] = None  # Force execution on specific worker
-    worker_affinity: Optional[str] = None  # Affinity key for consistent worker selection
     avoid_worker_ids: List[str] = Field(default_factory=list)  # Workers to avoid
     
     # Retry and resilience

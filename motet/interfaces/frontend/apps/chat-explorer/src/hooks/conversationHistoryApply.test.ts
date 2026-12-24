@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-09-28
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Unit tests for the useXChat store-ready and apply gates used when
@@ -26,6 +26,7 @@ import {
   shouldWriteSendToStore,
   firstUserMessageText,
   autoTitleFromUserText,
+  historyHasUnseenTurn,
 } from "./conversationHistoryApply";
 
 test("shouldFetchConversationHistory: skip while this chat owns the live stream", () => {
@@ -136,6 +137,34 @@ test("shouldApplyHistory: empty existing thread hydrates", () => {
     }),
     true,
   );
+});
+
+test("shouldApplyHistory: a reload the page asked for replaces a new chat's streamed rows", () => {
+  // A turn that stopped for the person's approval resumed under another task; its reply is in the history only.
+  const base = {
+    pendingKey: "conv-a",
+    activeKey: "conv-a",
+    storeReadyKey: "conv-a",
+    isRequesting: false,
+    localMessageCount: 2,
+    alreadyHydrated: false,
+  };
+  assert.equal(shouldApplyHistory(base), false);
+  assert.equal(shouldApplyHistory({ ...base, reloadAsked: true }), true);
+});
+
+test("shouldApplyHistory: a reload the page asked for waits while a turn of that chat is in flight", () => {
+  const base = {
+    pendingKey: "conv-a",
+    activeKey: "conv-a",
+    storeReadyKey: "conv-a",
+    localMessageCount: 2,
+    alreadyHydrated: true,
+    reloadAsked: true,
+  };
+  assert.equal(shouldApplyHistory({ ...base, isRequesting: true }), false);
+  assert.equal(shouldApplyHistory({ ...base, isRequesting: false, ownerLiveActive: true }), false);
+  assert.equal(shouldApplyHistory({ ...base, isRequesting: false, storeReadyKey: "conv-b" }), false);
 });
 
 test("shouldApplyHistory: skip while a turn is in flight", () => {
@@ -381,4 +410,25 @@ test("pendingTitlesToFlush: wait until that chat has been in flight", () => {
     }),
     [],
   );
+});
+
+test("historyHasUnseenTurn: a request the thread lacks, even one worded like an earlier one", () => {
+  const user = (content: string) => ({ message: { role: "user", content } });
+  const reply = { message: { role: "assistant", content: "ok" } };
+  assert.equal(historyHasUnseenTurn([user("a"), reply], [user("a"), reply, user("b"), reply]), true);
+  assert.equal(historyHasUnseenTurn([user("a"), reply], [user("a"), reply, user("a"), reply]), true);
+  assert.equal(historyHasUnseenTurn([user("a"), reply], [user("a"), reply]), false);
+  assert.equal(historyHasUnseenTurn([user("a"), reply, user("b")], [user("a"), reply]), false);
+  assert.equal(historyHasUnseenTurn([], []), false);
+});
+
+test("historyHasUnseenTurn: the last turn went on elsewhere and its reply grew", () => {
+  const user = (content: string) => ({ message: { role: "user", content } });
+  const reply = (content: string) => ({ message: { role: "assistant", content } });
+  const shown = [user("a"), reply("I'll ask.")];
+  assert.equal(historyHasUnseenTurn(shown, [user("a"), reply("I'll ask.\n\nIt is set.")]), true);
+  assert.equal(historyHasUnseenTurn(shown, [user("a"), reply("I'll ask.")]), false);
+  // A shorter or differently grouped snapshot keeps what the page streamed.
+  assert.equal(historyHasUnseenTurn(shown, [user("a"), reply("I'll")]), false);
+  assert.equal(historyHasUnseenTurn(shown, [user("a"), reply("Something else entirely, and longer.")]), false);
 });

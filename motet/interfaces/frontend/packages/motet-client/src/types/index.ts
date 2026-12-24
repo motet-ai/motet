@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-15
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     The shapes of what the chat stream carries and what the reducer keeps
@@ -99,6 +99,7 @@ export type ToolSummaryRow = {
   tool_name: string;
   /** The tool's plain-word row label, as its live ``tool_execution_started`` frame carried it. */
   label?: string;
+  /** ``success``, ``error``, ``auth_required``, or ``no_result``: a background call the turn ended without. */
   status: string;
   /** Public error code of a failed call (tool_failed, timeout, ...) */
   code?: string;
@@ -107,12 +108,28 @@ export type ToolSummaryRow = {
   duration_ms?: number;
   /** The end of what a command printed (stdout, then stderr), kept with the call for reload. */
   output?: string;
+  /** The new-chat card this call showed (``core.start_conversation``), kept for reload. */
+  conversation_offer?: ConversationOffer;
+};
+
+/** A card offering a new chat on one topic of a conversation; the person's click creates it. */
+export type ConversationOffer = {
+  /** Pass to ``startConversationFrom``; one card creates one chat */
+  offer_id: string;
+  title: string;
+  /** What the new chat starts from, written by the agent */
+  brief: string;
+  /** ``discuss`` opens the chat for the person to write in; ``do`` also sends the brief as their message */
+  mode: "discuss" | "do";
 };
 
 /** One line under a step in the reasoning panel: its text and, for a command, the output it printed. */
 export type StepLine = {
   text: string;
-  /** A word in ``text`` that shows more on hover (``model`` on a model call shows the model's name). */
+  /**
+   * Words in ``text`` that show more on hover: ``model`` on a model call shows the model's name, and a
+   * labelled tool's label shows the tool's name.
+   */
   hint?: { term: string; title: string };
   output?: string;
   /** Earlier output was dropped to keep the window bounded. */
@@ -201,6 +218,8 @@ export type AgentStreamSlice = {
     /** Set when a workflow step ran this call; the step's own row shows it. */
     workflowStepId?: string;
     toolCallId?: string;
+    /** The agent does not wait for the call: it runs until its result, or the turn's end (status ``no_result``). */
+    background?: boolean;
     status?: string;
     preview?: string;
     durationMs?: number;

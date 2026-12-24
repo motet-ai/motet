@@ -47,7 +47,21 @@ from .providers.xai_responses import XAIResponsesAdapter
 from .providers.meta_responses import MetaResponsesAdapter
 from .providers.gemini_generate_content import GeminiGenerateContentAdapter
 from .providers.mock import MockAdapter
-from .providers.local import LocalAdapter
+from .providers.endpoint import EndpointChatCompletionsAdapter, EndpointResponsesAdapter
+
+
+def _register_endpoint_adapters() -> None:
+    """The adapters for a model endpoint, whatever it is named (``endpoint_store``)."""
+    for adapter_class in (("chat_completions", EndpointChatCompletionsAdapter), ("responses", EndpointResponsesAdapter)):
+        name, cls = adapter_class
+        adapter_registry.register_for_endpoints(
+            name,
+            factory=lambda *, provider, adapter_name, credentials=None, _cls=cls, **kw: _cls(
+                provider=provider,
+                adapter_name=adapter_name,
+                credentials=credentials,
+            ),
+        )
 
 
 def _register_default_adapters() -> None:
@@ -152,18 +166,10 @@ def _register_default_adapters() -> None:
         ),
     )
 
-    adapter_registry.register(
-        "local",
-        "local",
-        factory=lambda *, provider, adapter_name, credentials=None, **kw: LocalAdapter(
-            provider=provider,
-            adapter_name=adapter_name,
-            credentials=credentials,
-        ),
-    )
 
 
 _register_default_adapters()
+_register_endpoint_adapters()
 
 __all__ = [
     "CapabilityDescriptor",
@@ -180,6 +186,5 @@ __all__ = [
     "MetaResponsesAdapter",
     "GeminiGenerateContentAdapter",
     "MockAdapter",
-    "LocalAdapter",
 ]
 

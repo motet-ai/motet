@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-06-10
+Last Modified: 2026-12-23
 
 Description:
 Unit tests for mapping the canonical LLMRequest.output_contract onto each
@@ -59,6 +59,29 @@ def _req(contract: OutputContract | None, *, tools=None) -> LLMRequest:
         output_contract=contract,
         tools=tools,
     )
+
+
+# --------------------------------------------------------------------------- #
+# A schema without a format
+# --------------------------------------------------------------------------- #
+
+
+def test_schema_without_format_is_json_on_every_provider() -> None:
+    contract = OutputContract.model_validate({"json_schema": _SCHEMA})
+    assert contract.format == "json"
+    assert OutputContract.model_validate(contract.model_dump()) == contract
+    assert moon._build_response_format(_req(contract))["type"] == "json_schema"
+    assert oai_cc._build_response_format(_req(contract))["type"] == "json_schema"
+    assert oai_resp._build_text_format(_req(contract))["format"]["type"] == "json_schema"
+    assert anth._structured_output_tool(_req(contract))["input_schema"] == _SCHEMA
+
+
+def test_a_contract_that_says_text_stays_text_and_loads() -> None:
+    """A published bundle's catalog holds every field, so a stored contract may name text and a schema."""
+    stored = {"format": "text", "json_schema": _SCHEMA, "strict": False, "fallback_policy": "repair_and_validate"}
+    contract = OutputContract.model_validate(stored)
+    assert contract.format == "text"
+    assert moon._build_response_format(_req(contract)) is None
 
 
 # --------------------------------------------------------------------------- #

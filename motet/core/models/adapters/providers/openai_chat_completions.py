@@ -323,6 +323,8 @@ def _build_openai_client(credentials: Optional[Dict[str, Any]]) -> Any:
         base_url=creds.get("base_url"),
         organization=creds.get("organization"),
         project=creds.get("project"),
+        default_headers=creds.get("default_headers"),
+        endpoint_ranges=creds.get("endpoint_ranges"),
     )
 
 
@@ -331,6 +333,34 @@ class OpenAIChatCompletionsAdapter:
     provider: str
     adapter_name: str
     credentials: Optional[Dict[str, Any]] = None
+
+    def _client(self) -> Any:
+        return _build_openai_client(self.credentials)
+
+    def _sampling_params(self, settings: Dict[str, Any], model_name: str) -> Dict[str, Any]:
+        """The output limit, temperature and reasoning effort a request carries."""
+        from ...output_limits import resolve_max_output_tokens
+
+        params: Dict[str, Any] = {}
+        max_tokens = resolve_max_output_tokens(settings, provider=self.provider, model_name=model_name, fallback=None)
+        if max_tokens is not None:
+            if model_name and ("gpt-4.1" in model_name or "gpt-5" in model_name or "gpt-6" in model_name):
+                params["max_completion_tokens"] = max_tokens
+            else:
+                params["max_tokens"] = max_tokens
+        temperature = _temperature_for_request(model_name, settings.get("temperature"))
+        if temperature is not None:
+            params["temperature"] = temperature
+        # The turn's effort on every reasoning-model call (Chat Completions
+        # has no max: openai_reasoning clamps it to xhigh).
+        if settings.get("enable_thinking") or is_openai_reasoning_model(model_name):
+            params["reasoning_effort"] = openai_reasoning_effort(settings, model_name, responses=False)
+        return params
+
+    def _thinking_text(self, carrier: Any) -> Optional[str]:
+        """The thinking text on a reply's message or a stream's delta, when there is some."""
+        text = getattr(carrier, "reasoning_content", None)
+        return text if isinstance(text, str) and text else None
 
     def capabilities(self, *, model: str) -> CapabilityDescriptor:
         spec = get_model_spec(self.provider, model)
@@ -357,7 +387,7 @@ class OpenAIChatCompletionsAdapter:
         settings = request.model_settings or {}
         model_name = require_model_name(request, adapter="OpenAI chat_completions")
 
-        client = _build_openai_client(self.credentials)
+        client = self._client()
         openai_tools = _canonical_tools_to_openai(request.tools)
         safe_messages, sanitize_stats = sanitize_orphan_tool_call_messages(request.messages)
         if sanitize_stats["removed_assistant_calls"] > 0 or sanitize_stats["removed_tool_messages"] > 0:
@@ -394,26 +424,7 @@ class OpenAIChatCompletionsAdapter:
                             "model": model_name,
                             "messages": formatted,
                         }
-                        temperature = _temperature_for_request(model_name, settings.get("temperature"))
-                        from ...output_limits import resolve_max_output_tokens
-
-                        max_tokens = resolve_max_output_tokens(
-                            settings,
-                            provider=self.provider,
-                            model_name=model_name,
-                            fallback=None,
-                        )
-                        if max_tokens is not None:
-                            if model_name and (
-                                "gpt-4.1" in model_name
-                                or "gpt-5" in model_name
-                                or "gpt-6" in model_name
-                            ):
-                                params["max_completion_tokens"] = max_tokens
-                            else:
-                                params["max_tokens"] = max_tokens
-                        if temperature is not None:
-                            params["temperature"] = temperature
+                        params.update(self._sampling_params(settings, model_name))
                         if openai_tools:
                             params["tools"] = openai_tools
                         # ADR-0114: structured output via response_format when requested.
@@ -424,12 +435,6 @@ class OpenAIChatCompletionsAdapter:
                                 "openai_chat_completions_structured_output_constrained",
                                 model=model_name,
                                 mode=response_format.get("type"),
-                            )
-                        # The turn's effort on every reasoning-model call (Chat Completions
-                        # has no max: openai_reasoning clamps it to xhigh).
-                        if settings.get("enable_thinking") or is_openai_reasoning_model(model_name):
-                            params["reasoning_effort"] = openai_reasoning_effort(
-                                settings, model_name, responses=False
                             )
                         # ADR-0124: prompt_cache_key when enabled + capable.
                         apply_prompt_cache_key(params, request, provider=self.provider)
@@ -501,9 +506,7 @@ class OpenAIChatCompletionsAdapter:
                 reasoning_content: Optional[str] = None
                 if hasattr(result, "choices") and result.choices:
                     msg = result.choices[0].message
-                    reasoning_content = getattr(msg, "reasoning_content", None)
-                    if reasoning_content is not None and not isinstance(reasoning_content, str):
-                        reasoning_content = None
+                    reasoning_content = self._thinking_text(msg)
 
                 observe_model_latency("openai", model_name, time.perf_counter() - start)
 
@@ -551,7 +554,7 @@ class OpenAIChatCompletionsAdapter:
         settings = request.model_settings or {}
         model_name = require_model_name(request, adapter="OpenAI chat_completions")
 
-        client = _build_openai_client(self.credentials)
+        client = self._client()
         openai_tools = _canonical_tools_to_openai(request.tools)
         safe_messages, sanitize_stats = sanitize_orphan_tool_call_messages(request.messages)
         if sanitize_stats["removed_assistant_calls"] > 0 or sanitize_stats["removed_tool_messages"] > 0:
@@ -580,26 +583,7 @@ class OpenAIChatCompletionsAdapter:
                     "messages": formatted,
                     "stream": True,
                 }
-                temperature = _temperature_for_request(model_name, settings.get("temperature"))
-                from ...output_limits import resolve_max_output_tokens
-
-                max_tokens = resolve_max_output_tokens(
-                    settings,
-                    provider=self.provider,
-                    model_name=model_name,
-                    fallback=None,
-                )
-                if max_tokens is not None:
-                    if model_name and (
-                        "gpt-4.1" in model_name
-                        or "gpt-5" in model_name
-                        or "gpt-6" in model_name
-                    ):
-                        stream_params["max_completion_tokens"] = max_tokens
-                    else:
-                        stream_params["max_tokens"] = max_tokens
-                if temperature is not None:
-                    stream_params["temperature"] = temperature
+                stream_params.update(self._sampling_params(settings, model_name))
                 if openai_tools:
                     stream_params["tools"] = openai_tools
 
@@ -611,13 +595,6 @@ class OpenAIChatCompletionsAdapter:
                         "openai_chat_completions_structured_output_constrained",
                         model=model_name,
                         mode=response_format.get("type"),
-                    )
-
-                # The turn's effort on every reasoning-model call (Chat Completions
-                # has no max: openai_reasoning clamps it to xhigh).
-                if settings.get("enable_thinking") or is_openai_reasoning_model(model_name):
-                    stream_params["reasoning_effort"] = openai_reasoning_effort(
-                        settings, model_name, responses=False
                     )
 
                 # ADR-0124: prompt_cache_key when enabled + capable.
@@ -647,11 +624,10 @@ class OpenAIChatCompletionsAdapter:
                         yield TextDeltaEvent(text=delta.content)
 
                     # Some models may stream reasoning_content
-                    if delta and getattr(delta, "reasoning_content", None):
-                        rct = delta.reasoning_content
-                        if isinstance(rct, str):
-                            reasoning_chunks.append(rct)
-                            yield ThinkingEvent(text=rct, is_complete=False)
+                    rct = self._thinking_text(delta) if delta else None
+                    if rct:
+                        reasoning_chunks.append(rct)
+                        yield ThinkingEvent(text=rct, is_complete=False)
 
                     if delta and getattr(delta, "tool_calls", None):
                         for tool_call_delta in delta.tool_calls:

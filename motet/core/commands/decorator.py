@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-17
 
 Description:
     Decorator-based command system for the Motet distributed framework.
@@ -22,7 +22,9 @@ Description:
 
     Registration stores a first-class ``description`` on ``CommandRegistration``
     (from an explicit decorator ``description=`` or the function docstring) for
-    function discovery / ``core.help`` (#194).
+    function discovery / ``core.help`` (#194). ``open_to=`` says who can use a core
+    command (``motet.core.commands.open_to``); without it
+    the command is ``OpenTo.INTERNAL``.
 
 Dependencies:
     - functools: Function decorators and wrapping
@@ -76,9 +78,9 @@ from pydantic import BaseModel, ConfigDict
 
 from motet.core.commands.activity import write_activity
 from motet.core.commands.distributed import DistributedCommand
+from motet.core.commands.open_to import OpenTo
 
 from motet.core.commands.command_data_classes import BaseCommandData
-from motet.core.workers.observers import EventPriority
 
 # Lazy imports for tool execution delegation (ADR-0084) to avoid circular import
 # tool_execution and ToolExecutionData imported inside MotetToolsHelper.execute
@@ -96,7 +98,6 @@ def _continuation_suspended_type() -> Type[BaseException]:
 class DecoratedCommandConfig(BaseModel):
     """Configuration for decorated command behavior."""
     timeout_seconds: Optional[int] = None
-    priority: Optional[int] = None
     streaming_enabled: bool = False
     stream_key: Optional[str] = None  # Stream key pattern: None=unified task stream, "auto"=command-specific, or custom pattern
     preferred_pool_type: Optional[PoolType] = None  # ADR-0033: PoolType.HIGH_CONCURRENCY or PoolType.PROCESS
@@ -124,7 +125,6 @@ def is_rerun_safe(command_type: str) -> bool:
 
 def motet_command(
     timeout_seconds: Optional[int] = None,
-    priority: Optional[int] = None,
     streaming_enabled: bool = False,
     stream_key: Optional[str] = None,
     preferred_pool_type: Optional[PoolType] = None,
@@ -134,6 +134,7 @@ def motet_command(
     bundle_id: Optional[str] = None,
     rerun_safe: bool = False,
     activity: Optional[str] = None,
+    open_to: OpenTo = OpenTo.INTERNAL,
 ) -> Callable[[Callable[..., Any]], Callable[..., DistributedCommand]]:
     """
     Decorator for creating distributed commands from functions.
@@ -149,7 +150,6 @@ def motet_command(
     
     Args:
         timeout_seconds: Command timeout (default: 60)
-        priority: Execution priority (default: NORMAL)
         streaming_enabled: Enable streaming support
         stream_key: Stream key pattern. None=unified task stream (default, recommended),
                    "auto"=command-specific stream ({tenant}:stream:{command_type}_stream:{task_id}:events),
@@ -172,6 +172,11 @@ def motet_command(
                  first starts and when it returns or raises
                  (``motet.core.commands.activity``). Plain text, at most 80
                  characters; None writes nothing.
+        open_to: Who can use a core command, outside Motet's own code
+                 (``motet.core.commands.open_to``): ``OpenTo.MEMBERS`` for the execute route
+                 and schedules too, ``OpenTo.AUTHORS`` for workflow steps, turn hooks and
+                 bundle code, ``OpenTo.INTERNAL`` (the default) for a command only Motet's
+                 own code sends.
         description: Discovery prose for help/search (#194). Defaults to the first
                    non-empty line of the function docstring (then data-class docstring).
         namespace: Explicit namespace prefix (e.g. "core" → "core.func_name"). When None (default),
@@ -274,7 +279,6 @@ def motet_command(
         # Create configuration
         config = DecoratedCommandConfig(
             timeout_seconds=timeout_seconds,
-            priority=priority or EventPriority.NORMAL,
             streaming_enabled=streaming_enabled,
             stream_key=stream_key,
             preferred_pool_type=preferred_pool_type,
@@ -314,10 +318,6 @@ def motet_command(
             def _get_default_timeout(self) -> int:
                 """Return configured timeout."""
                 return config.timeout_seconds if config.timeout_seconds is not None else 60
-            
-            def _get_default_priority(self) -> int:
-                """Return configured priority."""
-                return config.priority if config.priority is not None else 60
             
             def _get_preferred_pool_type(self) -> Optional[str]:
                 """Return preferred worker pool type for optimal execution (ADR-0033)."""
@@ -738,10 +738,10 @@ def motet_command(
             description=resolved_description,
             metadata={
                 "timeout_seconds": config.timeout_seconds or 60,
-                "priority": config.priority,
                 "streaming_enabled": config.streaming_enabled,
             },
-            version="1.0.0"
+            version="1.0.0",
+            open_to=open_to,
         )
         
         # CRITICAL: Also register the data class in CommandDataRegistry

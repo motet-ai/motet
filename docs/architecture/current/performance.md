@@ -45,6 +45,8 @@ check it would count as a 36 s sample.
 | `mcp_call_first_cold` | The same call when the MCP server seat restores from the service's golden and starts the server first: the first call to an instance, and to each instance after a deploy (whose own snapshots are stale). The bench files each first-call sample by the seat's `wake`; reported, not gated | median | — | — |
 | `wake_burst` | Many tenants waking at once: 30 bench tenants (one worker each, released to zero) on every active seat host, all sent `ensure_tenant_seat` together, then a pinned `core.current_time`; a sample is one tenant's time from the burst's start to that reply | max | 25.0 | 10.0 |
 | `wake_burst_mcp` | The same tenants with an MCP echo as each one's first reply (`MOTET_BENCH_BURST_MCP=1`): a worker and the MCP server seat it starts per tenant; reported, not gated | max | — | — |
+| `tenant_move` | The bench tenant released with its Valkey, moved to another active seat host and read there: from the release to the first read, which wakes the Valkey through that host's gateway. A key or a workspace file written before the move that does not read back fails the run, and so does a full run with no result from this step. Two seat hosts or more (skipped with one); its time is reported, not gated | max | — | — |
+| `tenant_move_back` | The same tenant moved back to the bench host: both keys and both lines of the workspace's file, one written before the first move and one on the other host, read back; its time is reported, not gated | max | — | — |
 | `builtin_tool` | `core.current_time`, pinned, warm worker seat | median | 0.30 | 0.10 |
 | `mcp_call_warm` | `mcp.everything_http_test.echo`, pinned, instance already created | median | 0.40 | 0.20 |
 | `tool_list` | `core.tool_list` (about 200 tools), pinned | median | 0.60 | 0.40 |
@@ -224,7 +226,7 @@ A metric with no target is reported, not gated, until it is measured.
   reports the seconds it yielded (`shelf_sync.yielded_to_starts_s`).
   What goes to the bucket is sealed under the seat's shelf key: a push
   adds the seal of the compressed file (about 80 ms for a 90 MB memory
-  file, on the push thread after the release), and a pull that brings a
+  file, on a push thread after the release), and a pull that brings a
   version from the bucket opens it inside the same pipeline as its
   decompress, with no staged plaintext (no slower than the plaintext pull
   in a local measurement). A start from a version on the host's own shelf

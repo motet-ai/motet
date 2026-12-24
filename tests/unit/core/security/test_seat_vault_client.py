@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     A seat stores and deletes through /api/v1/vault/store and /delete
@@ -46,6 +46,7 @@ Notes:
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -219,27 +220,69 @@ def test_the_encryption_service_reports_an_unreachable_api_as_such(monkeypatch) 
         service.get_tenant_key("acme")
 
 
-def test_local_mode_reads_the_previous_kek_after_a_rotation(monkeypatch) -> None:
-    """D6: a lease-mode seat must still read what the old KEK wrapped."""
+def test_lease_mode_reads_a_kept_key_version_after_a_rotation(monkeypatch) -> None:
+    """A lease-mode seat still reads what an older key version wrapped: it asks for that version's row."""
     import base64
 
     from motet.core.security.encryption_service import EncryptionService
+    from motet.core.security.tenant_key_versions import KeyRow, fingerprint
 
     monkeypatch.setenv("MOTET_VAULT_RESOLVE_URL", URL)
     monkeypatch.setenv("MOTET_VAULT_AUTH_TOKEN", "sl_lease")
-    old_key = bytes(range(32))
-    posts = _api(monkeypatch, {"ok": True, "found": True, "credential_data": {"key": base64.b64encode(old_key).decode()}})
-    service = EncryptionService()
-    assert service._previous_tenant_keys("acme") == [old_key]
-    assert posts[-1]["json"]["credential_key"] == "encryption:tenant:acme:previous"
-    assert service._previous_tenant_keys("acme") == [old_key] and len(posts) == 1  # cached
-    _api(monkeypatch, {"ok": True, "found": False})
-    assert EncryptionService()._previous_tenant_keys("globex") == []  # never rotated: no previous key
+    old_key, new_key = bytes(range(32)), bytes(range(32, 64))
+    rows = {"encryption:tenant:acme": KeyRow(key=new_key, version=2, versions={1: fingerprint(old_key)}).to_data(),
+            "encryption:tenant:acme:v1": {"key": base64.b64encode(old_key).decode(), "version": 1}}
+    posts: List[Dict[str, Any]] = []
 
+    def _request(method, url, **kw):
+        posts.append({"json": kw.get("json")})
+        data = rows[kw["json"]["credential_key"]]
+        return SimpleNamespace(status_code=200, text=json.dumps({"ok": True, "found": True, "credential_data": data}),
+                               headers={})
+
+    monkeypatch.setattr("motet.core.tools.portal_http.portal_request", _request)
+    service = EncryptionService()
+    assert service.version_key("acme", 1) == old_key
+    assert service.version_key("acme", 1) == old_key  # cached
+    assert [p["json"]["credential_key"] for p in posts] == ["encryption:tenant:acme", "encryption:tenant:acme:v1"]
+
+
+def test_a_seat_that_missed_a_rotation_opens_a_record_wrapped_under_the_new_key(monkeypatch) -> None:
+    """A wrap that names a key the seat's cached row does not know makes it ask the vault again, past its own
+    cache of resolve answers: the record opens, it is not reported as unreadable."""
+    from motet.core.security.encryption_service import EncryptionService
+    from motet.core.security.tenant_key_versions import KeyRow, encode_key, fingerprint
+
+    monkeypatch.setenv("MOTET_VAULT_RESOLVE_URL", URL)
+    monkeypatch.setenv("MOTET_VAULT_AUTH_TOKEN", "sl_lease")
+    old_key, new_key = bytes(range(32)), bytes(range(32, 64))
+    rows = {"encryption:tenant:acme": {"key": encode_key(old_key)}}
+    asked: List[str] = []
+
+    def _request(method, url, **kw):
+        asked.append(kw["json"]["credential_key"])
+        data = rows[kw["json"]["credential_key"]]
+        return SimpleNamespace(status_code=200, text=json.dumps({"ok": True, "found": True, "credential_data": data}),
+                               headers={})
+
+    monkeypatch.setattr("motet.core.tools.portal_http.portal_request", _request)
+    seat = EncryptionService()
+    assert seat.get_tenant_key("acme") == old_key  # the seat's row, and its resolve answer, are cached
+
+    # The platform rotates; the seat hears nothing.
+    rows["encryption:tenant:acme"] = KeyRow(key=new_key, version=2, versions={1: fingerprint(old_key)}).to_data()
+    rows["encryption:tenant:acme:v1"] = {"key": encode_key(old_key), "version": 1}
+    monkeypatch.delenv("MOTET_VAULT_RESOLVE_URL")
+    platform = EncryptionService(vault_service=SimpleNamespace())
+    platform._key_cache["acme"] = (KeyRow.from_data(rows["encryption:tenant:acme"]), time.monotonic())
+    wrapped = platform.wrap_key(bytes(32), "acme")
+
+    assert seat.unwrap_key(wrapped) == bytes(32)
+    assert asked == ["encryption:tenant:acme", "encryption:tenant:acme"]
 
 
 def test_a_first_unwrap_fetches_only_the_current_kek(monkeypatch) -> None:
-    """The previous KEK is asked for only when the current one does not open the DEK."""
+    """A kept version is asked for only when the wrap names it."""
     import base64
 
     from motet.core.security.encryption_service import EncryptionService
@@ -423,6 +466,33 @@ def test_a_seat_asks_the_api_to_describe_an_entry_and_gets_no_value(monkeypatch)
                         lambda *a, **k: SimpleNamespace(status_code=502, text="<html>bad gateway</html>", headers={}))
     with pytest.raises(VaultUnavailable):
         seat.describe_entry("github", context)
+
+
+def test_a_seat_keeps_where_a_sign_in_reaches_briefly_and_a_failure_too(monkeypatch) -> None:
+    reach = {"known": True, "title": "GitHub", "install_url": "https://github.com/x",
+             "installations": [{"account": "acme-corp", "repositories": "selected"}]}
+    posts = _api(monkeypatch, reach)
+    urls: List[str] = []
+    seat = hv.HttpVaultClient(resolve_url=URL, auth_token="sl_lease")
+    monkeypatch.setattr(seat, "_write_url", lambda op: urls.append(op) or f"http://10.0.0.1:8000/api/v1/vault/{op}")
+    context = SimpleNamespace(project_id="research", principal_id="ada", tenant_id="acme")
+    assert seat.entry_reach("github", context) == reach and urls == ["entry-reach"]
+    assert posts[-1]["json"] == {"entry": "github", "principal_id": "ada", "project_id": "research"}
+    assert seat.entry_reach("github", context) == reach and len(posts) == 1  # kept
+    grace = SimpleNamespace(project_id="research", principal_id="grace", tenant_id="acme")
+    assert seat.entry_reach("github", grace) == reach and len(posts) == 2  # per person
+    assert hv.ENTRY_REACH_TTL_SECONDS <= 30  # a person who installs the app is not told for long that it is not
+
+    # A new sign-in (a change to either row) drops what was kept.
+    assert seat.evict_credential("lockbox:entry:github:acme:_all:ada") >= 1
+    assert seat.entry_reach("github", context) == reach and len(posts) == 3
+
+    for answer, status in (({"detail": "user grant refused: missing"}, 403), ({"ok": True}, 200)):
+        hv.reset_http_vault_cache()
+        posts = _api(monkeypatch, answer, status_code=status)
+        with pytest.raises(VaultUnavailable):
+            seat.entry_reach("github", context)
+        assert seat.entry_reach("github", context) == {"known": False} and len(posts) == 1  # not asked at every call
 
 
 def test_a_seat_asks_the_api_to_remove_the_entry_in_use(monkeypatch) -> None:

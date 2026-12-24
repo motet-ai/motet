@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-21
 
 Description:
     One model call with an empty tool list. Used when the turn gate marks a
@@ -13,6 +13,9 @@ Description:
     Not a command and not a second executor — just the reply path next to
     ``run_agent``. After the model call, emits a chat ``usage`` frame with
     the token envelope and top-level ``cost_usd`` when priced.
+    ``answer_messages_without_tools`` also reads the conversation's inbox
+    when the reply is done: a message sent meanwhile is answered in the same
+    turn, by another such reply or, after a greeting, by the agent loop.
 
 Dependencies:
     - motet.core.commands.builtin.model.model_stream: the streamed model call
@@ -40,7 +43,7 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from motet.core.commands.builtin.model import model_stream
 from motet.core.commands.command_data_classes import ModelStreamData
@@ -130,3 +133,43 @@ def answer_without_tools(
     if isinstance(result.get("model_call"), dict):
         payload["model_calls"] = [result["model_call"]]
     return payload
+
+
+def answer_messages_without_tools(
+    motet: Any, inbox: Any, *, messages: List[Message], reason: Optional[str], **settings: Any,
+) -> Tuple[Dict[str, Any], List[Message]]:
+    """The reply, and the history to go on from when messages arrived while it was written.
+
+    A turn the caller asked to run without tools answers those messages the same way, and returns no history.
+    A trivial message's turn returns the history with them: they may need tools, so the loop answers them.
+    """
+    result = answer_without_tools(motet, messages=messages, reason=reason, **settings)
+    while True:
+        reply = Message(role="assistant", content=str(result.get("content") or ""))
+        late = inbox.close(reply=reply)
+        if not late:
+            return result, []
+        messages = [*messages, *([reply] if str(reply.content).strip() else []), *late]
+        if reason == "trivial":
+            return result, messages
+        result = with_first_reply(answer_without_tools(motet, messages=messages, reason=reason, **settings), result)
+
+
+def with_first_reply(result: Any, first: Dict[str, Any]) -> Any:
+    """``result`` with the usage, cost, thinking and model calls of the reply that came before it in the turn."""
+    if not isinstance(result, dict):
+        return result
+    total = empty_usage_accumulator()
+    for part in (first, result):
+        accumulate_usage(total, {**dict(part.get("usage") or {}), "cost_usd": part.get("cost_usd")})
+    merged = {**result, "usage": usage_token_envelope(total)}
+    if "cost_usd" in total:
+        merged["cost_usd"] = total["cost_usd"]
+    thinking = "\n\n".join(str(p["thinking_text"]) for p in (first, result) if p.get("thinking_text"))
+    if thinking:
+        merged["thinking_text"] = thinking
+        merged["thinking_ms"] = sum(int(p.get("thinking_ms") or 0) for p in (first, result))
+    calls = [*(first.get("model_calls") or []), *(result.get("model_calls") or [])]
+    if calls:
+        merged["model_calls"] = calls
+    return merged

@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-02
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Processes streaming chat message metadata into Reasoning sidebar panels.
@@ -40,8 +40,9 @@
  *     - Sidebar steps are newest-first (live and restored)
  *     - A tool call a workflow step runs has no line of its own; the step's
  *       line stands for it
- *     - A model call's line shows its model when you hover the word "model"
- *       (``StepLine.hint``), live and after a reload
+ *     - A model call's line shows its model when you hover the word "model",
+ *       and a labelled tool's line shows the tool's name when you hover the
+ *       label (``StepLine.hint``), live and after a reload
  *     - Between sending and the reply's first frame the rail lists no
  *       steps; it is never rebuilt from the previous turn's message then
  */
@@ -64,7 +65,9 @@ import {
   isConductorSidebarThought,
   knownCostUsd,
   modelHint,
+  toolHint,
   positiveLoopStep,
+  toolRowStatus,
   workflowStepKey,
 } from "@motet/client";
 import { ToolOutputBox } from "../components/ToolOutputBox";
@@ -170,6 +173,8 @@ function applyStatusLine(
     output?: string;
     outputClipped?: boolean;
     label?: string;
+    /** The tool a labelled row ran, shown on hover; a workflow step's row names none. */
+    toolName?: string;
   } = {}
 ): void {
   // A tool's plain-word label reads like an activity row; without one the line names the tool.
@@ -178,7 +183,10 @@ function applyStatusLine(
     : formatExecutionStatusLine(name, status, opts);
   if (!text) return;
   // A call that streamed output carries it to its own window under the line, running or finished.
-  const line: StepLine = opts.output ? { text, output: opts.output, outputClipped: opts.outputClipped } : { text };
+  const hint = opts.toolName ? toolHint(opts.label, opts.toolName) : {};
+  const line: StepLine = opts.output
+    ? { text, output: opts.output, outputClipped: opts.outputClipped, ...hint }
+    : { text, ...hint };
   upsertStepLine(accum, opts.stepNum ?? accum.currentStep ?? 1, slotKey, line);
 }
 
@@ -242,6 +250,18 @@ function applySliceToAccum(
 ): void {
   const accum = getOrCreateAccum(aid);
 
+  // A turn resumed on a page loaded while it waited: the steps it took before are in the reply's
+  // stored rows, which no live event repeats.
+  if (accum.stepLines.size === 0 && (slice.modelCalls?.length || slice.toolSummaries?.length)) {
+    const earlier = stepsFromAgentStreamSlice({ modelCalls: slice.modelCalls, toolSummaries: slice.toolSummaries });
+    for (const { step, lines } of earlier) {
+      // As stored: two calls that read the same are still two calls.
+      accum.stepLines.set(step, lines);
+      accum.stepLineSets.set(step, new Set(lines.map((line) => line.text)));
+      accum.currentStep = Math.max(accum.currentStep ?? 0, step);
+    }
+  }
+
   for (const rs of (slice.reasoningSteps || []) as ReasoningStepEvent[]) {
     const rsSig = JSON.stringify(rs);
     const rsKey = typeof rs?.step === "number" ? `reasoning:${rs.step}:${rsSig}` : `reasoning:auto:${rsSig}`;
@@ -291,7 +311,7 @@ function applySliceToAccum(
         accum,
         `tool:${toolExec?.toolCallId || toolName}`,
         toolName,
-        toolExec?.status || "",
+        toolRowStatus(toolExec),
         {
           durationMs: toolExec?.durationMs,
           error: failureDetail(toolExec?.error, toolExec?.errorCode),
@@ -299,6 +319,7 @@ function applySliceToAccum(
           output: toolExec?.output,
           outputClipped: toolExec?.outputClipped,
           label: toolExec?.label,
+          toolName: toolExec?.toolName,
         }
       );
     }

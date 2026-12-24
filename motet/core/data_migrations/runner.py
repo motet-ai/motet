@@ -5,12 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-18
 
 Description:
     Runs the stored-data migrations in ``REGISTRY`` order against one
     stack. ``plan`` runs each pending migration as a dry run and the search
-    index schema check without changing anything, and writes nothing.
+    index schema check, over the tenants an apply would reach, and writes
+    no record.
     ``apply`` holds the stack's migration lock, runs each pending migration,
     records it in ``catalog.data_migrations`` when it succeeded, then
     rebuilds every search index whose schema drifted. A migration recorded
@@ -55,13 +56,17 @@ Notes:
     - The index check runs only when every migration before it succeeded.
     - A plan on a stack whose migrator has not created the record table
       plans every migration (``record_missing``); an apply there fails.
-    - An apply limited to some tenants (``ctx.tenants``) wakes those of them
-      that sleep, writes their records and records nothing: only a run over
-      every tenant marks a migration done for the stack.
+    - A run limited to some tenants (``ctx.tenants``) wakes those of them
+      that sleep. Such an apply changes their data but marks no migration
+      done: only an apply over every tenant does that for the stack.
+    - A plan over every tenant looks at the awake ones; ``asleep`` names the
+      others.
     - A migration of platform data only (``reaches_tenant_valkeys=False``)
       runs over every tenant whether or not some sleep.
     - The index check's record row (``search_index_schema``) holds the
       fingerprint it last ran at; it is not a registry migration.
+    - ``REKEY_ID`` names an emergency key rotation's re-key step: a
+      pending row for one tenant, run by its catch-up, never by a run.
     - Stamping the generation is a hint for waking tenants: a stamp that
       fails (a host gateway on the previous build refusing the key) is
       logged and the run still succeeds. The stack's generation is written
@@ -78,6 +83,7 @@ Notes:
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -90,6 +96,9 @@ logger = structlog.get_logger(__name__)
 
 # The index check's row in the record: its fingerprint, not a registry migration.
 INDEX_CHECK_ID = "search_index_schema"
+# A tenant's pending re-key step after an emergency rotation of its key (``motet.core.retrieval.rekey``): recorded
+# for that tenant alone, run at its wake before any seat starts, never by a deploy's run.
+REKEY_ID = "tenant_key_rekey"
 
 
 class MigrationFailed(RuntimeError):
@@ -116,7 +125,7 @@ class RunResult:
     live_seats: Optional[int] = None
     # A plan on a stack whose migrator has not created the record table: every migration is pending.
     record_missing: bool = False
-    # Tenants whose Valkey slept through the run: recorded as pending rather than woken.
+    # Tenants whose Valkey slept through the run: not woken (an apply records them as pending, a plan only names them).
     asleep: List[str] = field(default_factory=list)
     # Migration id (or the index check's) -> the sleeping tenants recorded as needing it.
     pending: Dict[str, List[str]] = field(default_factory=dict)
@@ -193,8 +202,14 @@ def run_checked(migration: DataMigration, ctx: MigrationContext, apply: bool, *,
     Raises ``MigrationFailed`` when it raised, or found records it cannot
     read and ``accept_unreadable`` is False. The deploy's run and a
     tenant's catch-up (``catch_up``) both run each migration through here.
+    With ``ctx.tenants`` the migration covers those tenants alone
+    (``plane_router.covering``): any other may fall asleep meanwhile, and
+    reading its Valkey would fail this migration on its ``ASLEEP``.
     """
-    rows = _run_one(migration, ctx, apply)
+    from motet.core.distributed.plane_router import covering
+
+    with covering(*ctx.tenants) if ctx.tenants else nullcontext():
+        rows = _run_one(migration, ctx, apply)
     unreadable = [r for r in rows if r["status"] == UNREADABLE]
     if unreadable and not accept_unreadable:
         raise MigrationFailed(migration.id, f"{len(unreadable)} record(s) open under no known format; "
@@ -329,7 +344,7 @@ def run_migrations(
         registry = REGISTRY
     check = index_checker(check_indexes)
     fingerprint_of = index_fingerprint or _default_fingerprint
-    if apply and ctx.tenants:
+    if ctx.tenants:
         # An operator's run for named tenants reaches each of them: a sleeping one is woken first, here,
         # rather than by a wake request its gateway sends to platform workers a deploy may be restarting.
         from motet.core.distributed.tenant_valkey_sleep import wake_asleep, wake_cause
@@ -345,10 +360,11 @@ def run_migrations(
     wanted = set(only) if only else None
     rerun, accept = set(rerun), set(accept_unreadable)
     result = RunResult(apply=apply)
-    # Only an apply over every tenant is the stack's run: it records migrations, leaves sleeping tenants
-    # asleep as pending, and stamps the generation. A plan writes nothing; an operator's run for named
-    # tenants reaches just them.
-    stack_run = apply and not ctx.tenants
+    # Only an apply over every tenant is the stack's run: it records migrations and the sleeping tenants as
+    # pending, and stamps the generation. A plan records nothing; an operator's run for named tenants reaches
+    # just them.
+    every_tenant = not ctx.tenants
+    stack_run = apply and every_tenant
 
     from contextlib import ExitStack
 
@@ -362,20 +378,20 @@ def run_migrations(
                 raise MigrationFailed("record", str(missing)) from missing
             logger.warning("data_migration_record_missing", note="planning as if nothing were applied")
             applied, result.record_missing = {}, True
-        # The set and the seat records both: a tenant either names as asleep is recorded, never woken.
-        asleep = asleep_strict() if stack_run else frozenset()
+        # The set and the seat records both: a tenant either names as asleep is left out, never woken.
+        asleep = asleep_strict() if every_tenant else frozenset()
         awake = _awake_tenants(asleep) if asleep else None
-        # The tenants the index check reaches: the operator's list, or the awake ones when some sleep.
-        index_tenants = awake if asleep else ctx.tenants
+        # The tenants the index check reaches: the operator's list, or every awake one. Named, so each one's own
+        # Valkey is listed; an unnamed listing is only of the Valkeys this process has reached.
+        index_tenants = _awake_tenants(asleep) if every_tenant else ctx.tenants
         if asleep:
             result.asleep = sorted(asleep)
             logger.info("data_migrations_tenants_asleep", tenants=result.asleep,
-                        note="their Valkeys are not woken; what they miss is recorded as pending")
-        if apply:
-            # Tenant work for the tenants it migrates: the operator's named ones, or every awake one in a stack
-            # run (so none falls asleep under a migration that takes minutes). A sleeping tenant is not among
-            # them: its logins do not wake it.
-            scope.enter_context(waking(*(ctx.tenants or _awake_tenants(asleep) or [])))
+                        note="their Valkeys are not woken; an apply records what they miss as pending")
+        # Tenant work for the tenants it reads: the operator's named ones, or every awake one in a run over all
+        # (so one that falls asleep under a migration that takes minutes is woken again). A sleeping tenant is
+        # not among them: its logins do not wake it.
+        scope.enter_context(waking(*(ctx.tenants or index_tenants or [])))
         for migration in registry:
             if wanted is not None and migration.id not in wanted:
                 continue
@@ -442,5 +458,5 @@ def run_migrations(
     return result
 
 
-__all__ = ["INDEX_CHECK_ID", "IndexCheck", "MigrationFailed", "RunResult", "counts", "index_checker",
+__all__ = ["INDEX_CHECK_ID", "REKEY_ID", "IndexCheck", "MigrationFailed", "RunResult", "counts", "index_checker",
            "run_checked", "run_index_check", "run_migrations", "stack_context"]

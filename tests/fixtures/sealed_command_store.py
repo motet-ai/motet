@@ -117,6 +117,10 @@ class KeyService:
             raise EncryptionError(f"Failed to fetch KEK for tenant {tenant_id}: connection refused")
         return hashlib.sha256(f"kek:{tenant_id}".encode("utf-8")).digest()
 
+    def derivation_key(self, tenant_id: str) -> Tuple[int, bytes]:
+        """``(1, the tenant key)``: search keys derive from it."""
+        return 1, self.get_tenant_key(tenant_id)
+
 
 class SealedCommandStore:
     """A command data manager whose stored blobs a test can misplace, rekey or corrupt."""

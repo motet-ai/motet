@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-22
 
 Description:
     The body every conversation-analysis dimension shares (tone, intent,
@@ -57,7 +57,7 @@ from pydantic import BaseModel
 
 from motet.core.commands.decorator import get_motet_context
 from motet.core.commands.builtin.model import model_inference, ModelInferenceData
-from motet.core.types import Message, OutputContract
+from motet.core.types import Message, OutputContract, speaker
 
 logger = structlog.get_logger(__name__)
 
@@ -69,7 +69,7 @@ def history_block(conversation_context: Optional[Sequence[Any]]) -> str:
     if not conversation_context:
         return ""
     lines = [
-        f"{'User' if msg.role == 'user' else 'Assistant'}: {msg.content}"
+        f"{speaker(msg)}: {msg.content}"
         for msg in conversation_context[-HISTORY_MESSAGES:]
     ]
     return "\n\nConversation History:\n" + "\n".join(lines) if lines else ""

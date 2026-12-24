@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-20
 
 Description:
     ``check_call`` is the one set of checks a call by name passes before it
@@ -15,7 +15,8 @@ Description:
     prefix, category, no_workflows, meta-tool recursion), a device that
     offers a device tool, the person's view of an MCP server's tools, tools
     registered hidden from agents, the target exists (a registry tool, an
-    MCP tool, or a registered workflow), and the arguments against the
+    MCP tool, or a workflow the caller may run: ``find_visible_workflow``,
+    which reads a saved workflow from the tenant's catalog), and the arguments against the
     tool's Pydantic schema or the workflow's required fields.
 
 Dependencies:
@@ -23,7 +24,7 @@ Dependencies:
     - motet.core.devices.presence: drop_unoffered_for (device tools)
     - motet.core.mcp.user_tool_views: tool_offered_to_user (the person's MCP view)
     - motet.core.tools.builtin.tools_search: workflow schemas and name matches
-    - motet.core.workflow.WorkflowRegistry: whether a workflow exists
+    - motet.core.workflow.user_catalog: find_visible_workflow, whether the caller may run a workflow
 
 Usage:
     from motet.core.tools.call_checks import check_call
@@ -36,7 +37,11 @@ Usage:
 Notes:
     - ``params`` is the arguments as the tool's schema validated them
       (defaults filled), or the arguments as given when the target has no
-      Pydantic schema; ``None`` when refused.
+      Pydantic schema; ``None`` when refused. ``schema_arguments`` is that
+      reading on its own: an approval binds a call's arguments in the same
+      form (``approvals.approval_arguments_hash``), so a call approved as the
+      model wrote it matches the validated arguments ``core.tool_call``
+      hands its target.
     - ``refusal.meta`` carries ``tool_name`` and, as they apply, ``denied``,
       ``kind``, ``validation_errors``, ``expected_schema`` and ``matches``.
     - An MCP tool (``mcp.<server>.<tool>``) may exist only as a proxy on the
@@ -89,22 +94,34 @@ def workflow_schema_for(name: str) -> Optional[Dict[str, Any]]:
     return entry.get("schema") if entry is not None else None
 
 
-def _workflow_exists(name: str) -> bool:
-    from ..workflow import WorkflowRegistry
+def _workflow_exists(name: str, motet: Any) -> bool:
+    """A workflow the caller may run: a core or bundle one, or a saved one read from the tenant's catalog."""
+    from ..workflow.user_catalog import caller_of, find_visible_workflow
 
-    return WorkflowRegistry.get(workflow_id_from_tool_name(name)) is not None
+    return find_visible_workflow(workflow_id_from_tool_name(name), caller_of(motet)) is not None
+
+
+def _pydantic_schema(registry: ToolRegistry, name: str) -> Optional[type[BaseModel]]:
+    reg = registry.get(name)
+    schema = getattr(reg, "tool_schema", None) if reg else None
+    return schema if isinstance(schema, type) and issubclass(schema, BaseModel) else None
+
+
+def schema_arguments(registry: ToolRegistry, name: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
+    """The arguments as the tool's Pydantic schema reads them (its defaults filled in), or as given when the
+    tool has none. Raises ``ValidationError`` when they do not fit the schema."""
+    schema = _pydantic_schema(registry, name)
+    return schema(**parameters).model_dump() if schema is not None else dict(parameters)
 
 
 def _check_tool_params(
     registry: ToolRegistry, name: str, parameters: Dict[str, Any]
 ) -> Tuple[Optional[Dict[str, Any]], Optional[CallRefusal]]:
-    reg = registry.get(name)
-    schema = getattr(reg, "tool_schema", None) if reg else None
-    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
-        return dict(parameters), None
+    schema = _pydantic_schema(registry, name)
     try:
-        return schema(**parameters).model_dump(), None
+        return schema_arguments(registry, name, parameters), None
     except ValidationError as exc:
+        assert schema is not None  # only a schema raises it
         return None, CallRefusal(
             f"parameters for {name!r} failed validation; see expected_schema and repair the call",
             {"tool_name": name, "kind": "tool", "validation_errors": exc.errors(),
@@ -165,7 +182,7 @@ def check_call(
         )
 
     if is_workflow_tool_name(tool_name):
-        if not _workflow_exists(tool_name):
+        if not _workflow_exists(tool_name, motet):
             return None, CallRefusal(f"unknown workflow {tool_name!r}", {"tool_name": tool_name, "kind": "workflow"})
         return _check_workflow_params(tool_name, args)
 
@@ -185,4 +202,4 @@ def check_call(
     return _check_tool_params(registry, tool_name, args)
 
 
-__all__ = ["CallRefusal", "check_call", "workflow_schema_for"]
+__all__ = ["CallRefusal", "check_call", "schema_arguments", "workflow_schema_for"]

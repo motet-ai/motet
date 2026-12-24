@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-23
 
 Description:
     The vault client of a leased seat (lease mode): resolves credentials via
@@ -72,6 +72,11 @@ Notes:
       that old, while what a workspace's proxy enforces is read with
       each request. Any other answer is asked for again. A request the API refused or that failed
       raises ``VaultUnavailable``
+    - ``entry_reach`` asks the API where an app's sign-in reaches and where
+      the app is installed (``POST /api/v1/vault/entry-reach``), account
+      names and no value. Its answer is kept for
+      ``ENTRY_REACH_TTL_SECONDS`` under the entry's row ids, and so is a
+      failure, so a provider that is down does not slow every call.
     - ``describe_entry`` asks the API what a list shows for the running
       command's user's lockbox entry (``POST /api/v1/vault/entry-describe``,
       with the user grant): its state, kind, the account it acts as and a
@@ -134,6 +139,17 @@ _DEFAULT_TIMEOUT_SECONDS = 15.0
 LOCKBOX_CONSUMER = "lockbox_consumer"
 #: How long a seat keeps a ``connected`` answer about a lockbox entry's state.
 ENTRY_STATE_TTL_SECONDS = 60.0
+
+#: How long where an app's sign-in reaches is kept, a failure to learn it included. Short: a person who was just
+#: told the app is not installed installs it and asks again.
+ENTRY_REACH_TTL_SECONDS = 20.0
+
+#: How long a seat keeps an organization's or the operator's model endpoints, "none" included. Short: an admin
+#: calls the endpoint they have just saved, and nothing tells a seat it changed.
+ENDPOINT_ROW_TTL_SECONDS = 20.0
+
+#: The longest a tool call waits to learn it.
+ENTRY_REACH_TIMEOUT_SECONDS = 5.0
 
 
 # Hits are shared by every HttpVaultClient in the process: callers build a
@@ -279,6 +295,15 @@ def _raise_if_unreadable(resp: Any, credential_key: str) -> None:
     if code == "record_unreadable":
         logger.error("http_vault_record_unreadable", credential_key=credential_key, status_code=resp.status_code)
         raise RecordUnreadable("vault", credential_key, None, "the vault could not decrypt the row (HTTP 500)")
+
+
+def _secrets_in(credential_key: str, data: Any) -> Any:
+    """The part of a row a tenant's log must not hold: an endpoint row's sign-ins, not its addresses and models."""
+    from motet.core.models.endpoint_store import OPERATOR_ROW, ORGANIZATION_ROW
+
+    if credential_key not in (ORGANIZATION_ROW, OPERATOR_ROW) or not isinstance(data, dict):
+        return data
+    return [entry.get("sign_in") for entry in data.get("endpoints") or [] if isinstance(entry, dict)]
 
 
 class HttpVaultClient:
@@ -480,14 +505,18 @@ class HttpVaultClient:
         """
         _ = tenant_id
         failure = ""
+        from motet.core.models.endpoint_store import OPERATOR_ROW, ORGANIZATION_ROW
         from motet.core.tools.portal_http import portal_request
 
+        endpoints_row = credential_key in (ORGANIZATION_ROW, OPERATOR_ROW)
         cache_key = _cache_key(self.resolve_url, self.auth_token, credential_key, project_id, None, _grant_scope(None))
         cached = _cache_get(cache_key)
         if cached is not None:
             return cached, ""
         data, failure = self._resolve_checked(portal_request, credential_key, project_id)
-        if data is not None:
+        if endpoints_row and not failure:
+            _cache_put(cache_key, data or {}, ttl_seconds=ENDPOINT_ROW_TTL_SECONDS)
+        elif data is not None:
             _cache_put(cache_key, data)
         return data, failure
 
@@ -529,7 +558,7 @@ class HttpVaultClient:
         data = answer.get("credential_data")
         from motet.core.seat.tenant_log import register_secrets_from
 
-        register_secrets_from(data)
+        register_secrets_from(_secrets_in(credential_key, data))
         return data, ""
 
     def store_credential(
@@ -804,8 +833,11 @@ class HttpVaultClient:
                 "bundle_id": str(answer.get("bundle_id") or ""), "publisher": str(answer.get("publisher") or ""),
                 "hosts": [str(h) for h in hosts] if isinstance(hosts, list) else []}
 
-    def _ask_about_entry(self, op: str, entry: str, context: Any) -> "tuple[int, Dict[str, Any], List[str]]":
+    def _ask_about_entry(self, op: str, entry: str, context: Any, *, timeout_seconds: Optional[float] = None,
+                         ) -> "tuple[int, Dict[str, Any], List[str]]":
         """POST ``/entry-{op}`` for ``context``'s user's entry: (status, the JSON answer, the entry's row ids).
+
+        ``timeout_seconds`` is the request's time limit, the client's own when None.
 
         Raises ``VaultUnavailable`` when the API cannot be reached or
         answers something that is not a JSON object.
@@ -826,7 +858,8 @@ class HttpVaultClient:
         body = {"entry": entry, "principal_id": principal_id, "project_id": project_id}
         url = self._write_url(f"entry-{op}")
         try:
-            resp = portal_request("POST", url, json=body, headers=headers, timeout=self.timeout_seconds)
+            resp = portal_request("POST", url, json=body, headers=headers,
+                                  timeout=self.timeout_seconds if timeout_seconds is None else timeout_seconds)
         except Exception as e:
             logger.error(f"http_vault_entry_{op}_error", entry=entry, url=url, error=str(e),
                          error_type=type(e).__name__, exc_info=True)
@@ -854,6 +887,44 @@ class HttpVaultClient:
             raise VaultUnavailable(keys[0], getattr(context, "tenant_id", None),
                                    f"the API refused the description (HTTP {status})")
         return answer
+
+    def entry_reach(self, entry: str, context: Any) -> Dict[str, Any]:
+        """Where ``context``'s user's app sign-in reaches: ``known``, ``title``, ``installations`` (each an
+        ``account`` and its ``repositories``) and ``install_url``. Never a value.
+
+        ``known`` is false for an entry that is no app's sign-in and when
+        the provider gave no answer. An answer is kept for
+        ``ENTRY_REACH_TTL_SECONDS``. Raises ``VaultUnavailable`` when the API
+        refuses or cannot be reached, once: for the same time after it the
+        answer is ``known`` false.
+        """
+        from motet.core.security.lockbox import entry_vault_id
+
+        principal_id = getattr(context, "principal_id", None)
+        project_id = getattr(context, "project_id", None) or "default"
+        tenant_id = getattr(context, "tenant_id", None)
+        scope = _grant_scope(principal_id)
+        # Under both row ids the project may use, so a change to either drops it.
+        cache_keys = [] if scope is None else [
+            _cache_key(self.resolve_url, self.auth_token, key, f"reach:{project_id}", principal_id, scope)
+            for key in (entry_vault_id(entry, tenant_id, principal_id, project_id),
+                        entry_vault_id(entry, tenant_id, principal_id))]
+        cached = [_cache_get(key) for key in cache_keys]
+        if cached and all(found is not None for found in cached):
+            return dict(cached[0] or {})
+        found: Dict[str, Any] = {"known": False}
+        try:
+            status, answer, keys = self._ask_about_entry("reach", entry, context,
+                                                         timeout_seconds=ENTRY_REACH_TIMEOUT_SECONDS)
+            if status >= 400 or not isinstance(answer.get("known"), bool):
+                logger.warning("http_vault_entry_reach_refused", entry=entry, status_code=status,
+                               detail=str(answer.get("detail") or "")[:300])
+                raise VaultUnavailable(keys[0], tenant_id, f"the API refused the entry's reach (HTTP {status})")
+            found = answer
+        finally:
+            for key in cache_keys:
+                _cache_put(key, found, ENTRY_REACH_TTL_SECONDS)
+        return dict(found)
 
     def remove_entry(self, entry: str, context: Any) -> Optional[str]:
         """Have the API remove the entry ``context``'s user's project uses; its scope, or None when there is none.

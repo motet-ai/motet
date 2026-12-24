@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-15
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Pure formatting functions for rendering execution status lines
@@ -45,6 +45,11 @@ export function failureDetail(error: unknown, code: unknown): string | undefined
   return typeof error === "string" && error ? error : undefined;
 }
 
+/** A tool row's status as its line shows it: a running call the agent does not wait for is ``background``. */
+export function toolRowStatus(row: { status?: string; background?: boolean }): string {
+  return row.background && row.status === "running" ? "background" : row.status || "";
+}
+
 /** Format a status line for an execution event (workflow_step, tool execution, etc.). */
 export function formatExecutionStatusLine(
   name: string,
@@ -65,6 +70,10 @@ export function formatExecutionStatusLine(
       return `❌ ${name} failed${errorStr}${durationStr}`;
     case "auth_required":
       return `🔐 ${name} needs authorization`;
+    case "background":
+      return `⏳ ${name}: running in background`;
+    case "no_result":
+      return `⏹️ ${name}: no result${durationStr}`;
     default:
       return null;
   }
@@ -111,6 +120,10 @@ export function formatLabelledExecutionLine(
       return formatActivityLine(label, "failed", opts);
     case "auth_required":
       return label.trim() ? `🔐 ${label.trim()} needs authorization` : null;
+    case "background":
+      return formatActivityLine(label, "running", { detail: "running in background" });
+    case "no_result":
+      return label.trim() ? `⏹️ ${label.trim()}: no result` : null;
     default:
       return null;
   }
@@ -140,13 +153,14 @@ export function toolSummaryStatusLines(row: ToolSummaryRow): StepLine[] {
     : formatExecutionStatusLine(name, row.status || "success", { durationMs });
   const base = line || `${name} ${row.status || ""}`.trim();
   if (!base) return [];
+  const hint = label ? toolHint(label, row.tool_name) : {};
   if (row.output && row.status !== "error" && row.status !== "failed") {
-    return [{ text: base, output: row.output }];
+    return [{ text: base, output: row.output, ...hint }];
   }
   if (row.preview && row.status !== "error" && row.status !== "failed") {
-    return [{ text: `${base}\n${row.preview}` }];
+    return [{ text: `${base}\n${row.preview}`, ...hint }];
   }
-  return [{ text: base }];
+  return [{ text: base, ...hint }];
 }
 
 /**
@@ -175,6 +189,7 @@ export function toolExecutionsToSummaries(
         toolName?: string;
         label?: string;
         workflowStepId?: string;
+        background?: boolean;
         status?: string;
         preview?: string;
         durationMs?: number;
@@ -190,7 +205,7 @@ export function toolExecutionsToSummaries(
     return {
       tool_name: row.toolName || "unknown tool",
       ...(row.label ? { label: row.label } : {}),
-      status: row.status || "success",
+      status: toolRowStatus(row) || "success",
       preview: row.preview || row.error,
       ...(row.output ? { output: row.output } : {}),
       duration_ms: row.durationMs,
@@ -208,6 +223,13 @@ export function workflowStepKey(step: { workflow_id?: string; step_id?: string; 
 export function modelHint(model: unknown): Pick<StepLine, "hint"> {
   const name = typeof model === "string" ? model.trim() : "";
   return name ? { hint: { term: "model", title: name } } : {};
+}
+
+/** A labelled tool's line shows the tool's name on hover over the label; a line with no label already names it. */
+export function toolHint(label: unknown, toolName: unknown): Pick<StepLine, "hint"> {
+  const term = typeof label === "string" ? label.trim() : "";
+  const title = typeof toolName === "string" ? toolName.trim() : "";
+  return term && title ? { hint: { term, title } } : {};
 }
 
 /** Stored model calls from a history row or spawn card; anything without a label is dropped. */
@@ -249,6 +271,7 @@ export function stepsFromAgentStreamSlice(slice: {
   toolExecutions?: Array<{
     toolName?: string;
     label?: string;
+    background?: boolean;
     status?: string;
     preview?: string;
     durationMs?: number;

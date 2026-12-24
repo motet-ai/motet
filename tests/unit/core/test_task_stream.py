@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-21
 
 Description:
     A client can watch any task to its end: the worker writes a ``task_end``
@@ -239,7 +239,7 @@ def owned(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> MemoryRedis:
     tc.register_live_task(TASK, tenant_id=TENANT, project_id="default", principal_id="alice",
                           command_type="core.model_stream", root_command_id="cmd-root")
     tc.unregister_live_task(TASK, tenant_id=TENANT, principal_id="alice", status=ts.COMPLETED)  # ended: row kept
-    monkeypatch.setattr("motet.core.distributed.redis_manager.get_pubsub_redis_client",
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_redis_client",
                         lambda *_a, **_k: _AsyncRedis(redis))
     return redis
 

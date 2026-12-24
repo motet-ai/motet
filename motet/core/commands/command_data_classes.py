@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-23
 
 Description:
     Comprehensive command data classes for the Motet distributed framework.
@@ -35,7 +35,7 @@ Usage:
         messages=[Message(role="user", content="Hello")],
         model_settings={
             "provider": "openai",
-            "model_name": "gpt-4o-mini",
+            "model_name": "gpt-6-luna",
             "temperature": 0.7,
             "max_tokens": 1000
         }
@@ -73,6 +73,7 @@ from motet.core.types import CanonicalToolSchema, FactKind, FactSource, OutputCo
 
 
 # Import enum for tool discovery
+from motet.core.oversight.oversight_agent import OVERSIGHT_AGENT_KEY
 from motet.core.tools.distributed_discovery import ToolDiscoveryContext
 
 
@@ -112,12 +113,17 @@ HANDOFF_CONTEXT_KEYS: tuple = (
     "handoffs",
 )
 
-# A caller that cannot show a turn waiting for approval (the OpenAI-compatible API):
-# a call needing approval is refused instead of suspending the turn.
-OVERSIGHT_CONTEXT_KEYS: tuple = ("approvals_unavailable",)
+# ``approvals_unavailable``: a caller that cannot show a turn waiting for approval (the
+# OpenAI-compatible API); a call needing approval is refused instead of suspending the turn.
+# ``OVERSIGHT_AGENT_KEY``: the agent whose oversight settings apply, written by core.agent_turn
+# and inherited by every command the turn starts (``motet.core.oversight.oversight_agent``).
+OVERSIGHT_CONTEXT_KEYS: tuple = ("approvals_unavailable", OVERSIGHT_AGENT_KEY)
 
+#: Who asked the turn (``core.ask_agent``) and which conversations the person mentioned: Motet writes both.
+ASK_CONTEXT_KEYS: tuple = ("asked_by", "mentions")
 DELEGATED_CONTEXT_KEYS: tuple = (
     SCHEDULE_CONTEXT_KEYS
+    + ASK_CONTEXT_KEYS
     + TOOL_FILTER_CONTEXT_KEYS
     + HANDOFF_CONTEXT_KEYS
     + OVERSIGHT_CONTEXT_KEYS
@@ -137,12 +143,6 @@ DELEGATED_CONTEXT_KEYS: tuple = (
 class ModelInferenceData(MessageFieldMixin, BaseCommandData):
     """
     Data payload for model inference operations.
-    
-    For local inference, set provider="local" in model_settings:
-        model_settings = {
-            "provider": "local",  # Triggers local inference
-            "model_name": "phi-4-mini"  # Resolved via model registry
-        }
     
     For API-based inference:
         model_settings = {
@@ -244,6 +244,13 @@ class ModelStreamData(MessageFieldMixin, BaseCommandData):
     stream_key: str = Field(
         default="",
         description="Redis stream key to write streaming tokens/events to.",
+    )
+    new_paragraph: bool = Field(
+        default=False,
+        description=(
+            "The reply on this stream already shows text: put a blank line before this call's first text. "
+            "Only the streamed tokens carry it; final_content does not."
+        ),
     )
     tools: Optional[List[Union[Dict[str, Any], CanonicalToolSchema]]] = Field(
         default=None,
@@ -411,6 +418,10 @@ class ToolExecutionData(BaseCommandData):
     stream_key: Optional[str] = Field(
         default=None,
         description="Optional Redis stream key for streaming tool execution events to the frontend.",
+    )
+    background: bool = Field(
+        default=False,
+        description="True when the agent does not wait for the call: its row says so until the result comes.",
     )
     # conversation_history inherited from BaseCommandData with automatic Message conversion
 
@@ -684,6 +695,9 @@ class ConversationSearchData(BaseCommandData):
         "Also run the detailed search over the caller's shelved conversations (no turn for 30 days): every older "
         "exchange is compared with the query, which takes a few seconds. It runs on its own when nothing else "
         "matches; the result's older block says whether it ran or was refused (one at a time per person)."))
+    conversation_id: Optional[str] = Field(default=None, max_length=200, description=(
+        "Search only this conversation of the caller's in this project: its best exchanges come back with the "
+        "text of both sides, in the order they were said."))
 
 
 class MemorySummarizeData(BaseCommandData):
@@ -781,6 +795,22 @@ class ClearConversationData(BaseCommandData):
             "Also delete the files the conversations made (screenshots, generated images, files tools wrote). "
             "Without it they stay with the person's files; the turns' stored tool data is deleted either way."
         ),
+    )
+
+
+class StartConversationData(BaseCommandData):
+    """Data payload for creating a conversation from another one, on the person's click on its card."""
+    conversation_id: str = Field(..., description="The conversation the card is in.")
+    offer_id: str = Field(..., min_length=1, max_length=64,
+                          description="The card's offer_id; one card creates one conversation.")
+    title: str = Field(default="", max_length=200, description="The new conversation's title.")
+    brief: str = Field(
+        default="", max_length=8000,
+        description="For mode discuss: the brief written as the new conversation's first message.",
+    )
+    mode: Literal["discuss", "do"] = Field(
+        default="discuss",
+        description="discuss writes the brief and runs nothing; do writes nothing, the caller sends the brief as a message.",
     )
 
 
@@ -1141,6 +1171,24 @@ class ReleaseTenantSeatsData(BaseCommandData):
     )
 
 
+class RotateTenantKeyData(BaseCommandData):
+    """Rotate an organization's encryption key: routine (no outage) or emergency (its search and workspaces move
+    to the new key; an outage of that organization)."""
+
+    tenant_id: str = Field(..., description="Organization whose key to rotate.", json_schema_extra={"example": "acme"})
+    emergency: bool = Field(
+        default=False,
+        description=("Also move the organization's search and workspace authority to the new key: every seat of it is "
+                     "released, its stored vectors and keyword entries are re-keyed before any seat starts again. "
+                     "For an organization whose last emergency rotation did not finish its re-key, no key is made "
+                     "and the re-key is finished."),
+        json_schema_extra={"example": False},
+    )
+    reason: str = Field(default="operator", description="Why the key is rotated; the API puts it on the organization's Audit row.",
+                        json_schema_extra={"example": "yearly"})
+    requested_by: Optional[str] = Field(default=None, description="Principal requesting the rotation.")
+
+
 class ReleaseSeatData(BaseCommandData):
     """Release one seat with its role's usual outcome, under its tenant's seat lock."""
 
@@ -1181,7 +1229,7 @@ class MoveTenantSeatsData(BaseCommandData):
     reason: str = Field(default="operator", description="Recorded on the release for the audit trail.")
     push_wait_seconds: float = Field(
         default=120.0, ge=0.0, le=600.0,
-        description="Seconds to wait for each host's push of the seat's version and volume before re-homing it.",
+        description="Seconds to wait for the hosts' pushes of the seats' versions and volumes (they run at once); when one is not in the bucket by then no seat is re-homed.",
     )
     requested_by: Optional[str] = Field(default=None, description="Principal requesting the move.")
 
@@ -1977,7 +2025,8 @@ class ResumeWorkflowData(BaseCommandData):
 
 
 class WorkflowRunsListData(BaseCommandData):
-    """List checkpointed workflow runs for the current tenant/project."""
+    """List the paused workflow runs of the current project: the caller's own, or every person's for the
+    organization's admin."""
 
     status: str = Field(
         default="paused",
@@ -1988,7 +2037,8 @@ class WorkflowRunsListData(BaseCommandData):
 
 
 class WorkflowRunControlData(BaseCommandData):
-    """Operator pause or cancel for a checkpointed workflow run."""
+    """Pause or cancel a checkpointed workflow run: the caller's own, or any person's for the organization's
+    admin."""
 
     workflow_run_id: str = Field(
         ...,
@@ -2000,7 +2050,7 @@ class WorkflowRunControlData(BaseCommandData):
     )
     reason: Optional[str] = Field(
         default=None,
-        description="Optional operator reason recorded on the control signal / cancel.",
+        description="Optional reason recorded on the control signal / cancel.",
     )
 
 
@@ -2130,31 +2180,9 @@ class ScheduleData(BaseModel):
         default=300,
         description="Timeout for the scheduled command execution (seconds).",
     )
-    priority: int = Field(
-        default=5,
-        description="Command priority (higher values run sooner / are more important).",
-    )
     max_retries: int = Field(
         default=3,
         description="Maximum retry attempts for the scheduled command execution.",
-    )
-    
-    # Worker targeting
-    target_worker_id: Optional[str] = Field(
-        default=None,
-        description="Optional specific worker_id to target for execution.",
-    )
-    preferred_worker_ids: List[str] = Field(
-        default_factory=list,
-        description="Optional list of preferred worker_ids (invoker will choose among these if possible).",
-    )
-    worker_affinity: Optional[str] = Field(
-        default=None,
-        description="Optional affinity key for consistent worker selection.",
-    )
-    avoid_worker_ids: List[str] = Field(
-        default_factory=list,
-        description="Optional list of worker_ids to avoid when routing the scheduled command.",
     )
     # Full execution context for the scheduled command run (agent_id, surface_id, principal_roles,
     # model_provider, model_name, model_profile_name, enable_thinking, reasoning_effort, etc.).

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-20
 
 Description:
     Tools search builtin for the Motet distributed framework.
@@ -250,16 +250,20 @@ def tool_search_pool(limit: int) -> int:
 def workflow_entries_by_name() -> Dict[str, Dict[str, Any]]:
     """Agent-callable workflows as describe-shaped entries, keyed by ``workflow_<id>``.
 
-    The one workflow lookup the meta tools share: search, ``core.tool_describe``
-    and ``core.tool_call`` schema checks.
+    The workflows the running command's caller may run (``list_visible_workflows``:
+    core and bundle ones, and their saved ones read from the tenant's catalog),
+    shared by search, ``core.tool_describe`` and ``core.tool_call``'s parameter
+    check.
     """
     try:
         from ...workflow import WorkflowRegistry
+        from ...workflow.user_catalog import caller_of, list_visible_workflows
     except Exception:
         return {}
 
     try:
-        schemas = WorkflowRegistry.export_canonical_schemas() or []
+        visible = {str(workflow.workflow_id): workflow for workflow in list_visible_workflows(caller_of())}
+        schemas = WorkflowRegistry.export_canonical_schemas(workflows=list(visible.values())) or []
     except Exception as exc:
         logger.warning(
             "tools_search_workflow_export_failed",
@@ -279,7 +283,7 @@ def workflow_entries_by_name() -> Dict[str, Dict[str, Any]]:
             json_schema = getattr(schema, "json_schema", None) or {}
             if hasattr(json_schema, "model_dump"):
                 json_schema = json_schema.model_dump()
-            live = WorkflowRegistry.get(workflow_id)
+            live = visible.get(workflow_id)
             keywords = live.discovery_keywords() if live is not None else []
             by_name[name] = {
                 "name": name,

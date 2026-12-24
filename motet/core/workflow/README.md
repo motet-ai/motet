@@ -16,20 +16,23 @@ Workflow runtime package for. This package exposes a stable public API at
  (`run_workflow_builder`; shared by `core.workflow_builder` and HTTP).
  The tool description points at `core.docs_read` (`workflow-system`
  YAML structure) rather than embedding the full YAML manual.
-- `user_catalog.py`: tenant-prefixed Redis durability for `user.*` workflows
- (`{tid}:user_wf:{id}`, `{tid}:user_wf:index`) + fan-out helpers, and who sees
+- `user_catalog.py`: the tenant catalog of `user.*` workflows
+ (`{tid}:user_wf:{id}`, `{tid}:user_wf:index`), their only copy, and who sees
  one: its author in any project, and everyone in its project once shared
- (`user_workflow_visible` over a `WorkflowCaller`). List / invoke / export
- filter fail-closed through `list_visible_workflows` and
- `assert_user_workflow_invokable`; `find_user_workflow` is the tenant-level
- lookup register, unregister and share decide on. Function-discovery docs are
+ (`user_workflow_visible` over a `WorkflowCaller`). `find_visible_workflow`
+ is the one lookup (a `user.*` id from the caller's catalog, any other from
+ the registry); list / invoke / export filter fail-closed through it,
+ `list_visible_workflows` and `assert_user_workflow_invokable`;
+ `find_user_workflow` is the tenant-level lookup register, unregister and
+ share decide on. Function-discovery docs are
  `workflow:{tid}:{id}`, scoped to the author and the shared project.
 - `executor.py`: `WorkflowExecutor` facade (`execute_workflow`; composes mixins)
 - `executor_suspend.py`: enter-pause mixin (checkpoint, operator control, nested/OAuth)
 - `executor_resume.py`: leave-pause mixin (tagged resume, parent–child continue)
 - `executor_steps.py`: level / step / foreach-until / events / conditions mixin. Independent levels use `portal_run_many`.
-- `checkpoint.py`: `WorkflowCheckpoint` Redis store for mid-graph suspension (a sealed hash under the tenant's key, change-logged as stored; a run needs a tenant)
-- `registry.py`: `WorkflowRegistry` scoped registry and schema export
+- `checkpoint.py`: `WorkflowCheckpoint` Redis store for mid-graph suspension (a sealed hash under the tenant's key, change-logged as stored; a run needs a tenant; it keeps the schedule's fire the run belongs to and the agent whose oversight settings its steps are held to, and `resume_workflow` puts both back on the resuming command)
+- `registry.py`: `WorkflowRegistry` scoped registry of core and bundle
+ workflows (it refuses a `user.*` id) and schema export
 - `utils.py`: command lookup, validation, and parameter substitution helpers
 - `builtins.py`: built-in workflow definitions and registration
 
@@ -56,7 +59,11 @@ A handed-back tool is the client's and need not be registered on the server.
 Default `ownership` is `motet`. Nested under an agent turn, **only handback** is
 consumable; other suspend reasons fail fast with `WorkflowSuspendNotConsumable`
 and stay resumable via the command/HTTP surface. List paused runs with
-`GET /api/v1/workflows/runs?status=paused` or `workflow_runs_list`.
+`GET /api/v1/workflows/runs?status=paused` or `workflow_runs_list`: the caller's
+own runs (`list_paused_workflow_runs(principal_id=...)`). For the
+organization's admin the API sends `workflow_runs_list_all` (every person's
+runs in the project) and `workflow_run_control_any` (pause or cancel any of
+them); both are internal commands. Only a run's own person resumes it.
 
 **Operator control:** `POST.../runs/{id}/pause` and `.../cancel` (or
 `workflow_run_control`) write a Redis sticky control signal for running runs
@@ -86,16 +93,16 @@ from motet.core.workflow import (Workflow,
  WorkflowStep,
  WorkflowExecutor,
  WorkflowRegistry,
- get_command_by_name,
+ StepExecutionContext,
+ step_command,
  validate_workflow,
- validate_execution_context,
  substitute_parameters,)
 ```
 
 ### Execution Flow
 ```mermaid
 graph TD
- A["WorkflowRegistry.get(workflow_id)"] --> B["WorkflowExecutor.execute_workflow"]
+ A["find_visible_workflow(workflow_id, caller)"] --> B["WorkflowExecutor.execute_workflow"]
  B --> C["Resolve execution levels from dependencies"]
  C --> D["Execute step command via CommandTypeRegistry + motet.do"]
  D --> E["Store step output into workflow.context"]

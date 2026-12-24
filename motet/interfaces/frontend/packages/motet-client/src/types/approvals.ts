@@ -5,12 +5,13 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-12
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     The shapes /api/v1/approvals returns: a request (ApprovalView), its
  *     calls (ApprovalCall, with ApprovalShell for a command on the person's
- *     device) and a request with its calls (ApprovalDetail). Chat Explorer
+ *     device and ApprovalSummary for a call in words) and a request with its calls
+ *     (ApprovalDetail). Chat Explorer
  *     shows the person's own requests as cards; Manage lists and decides
  *     the organization's.
  *
@@ -59,6 +60,13 @@ export interface ApprovalShell {
   suggested_patterns: string[];
 }
 
+/** A waiting call in words, built from its arguments by its tool. */
+export interface ApprovalSummary {
+  title: string;
+  /** ``time`` is the line's instant (ISO 8601) when its value is one. */
+  lines: { label: string; text: string; time?: string }[];
+}
+
 /** One call of the step a request holds. */
 export interface ApprovalCall {
   tool_call_id: string;
@@ -66,6 +74,10 @@ export interface ApprovalCall {
   parameters: Record<string, unknown>;
   gated: boolean;
   shell?: ApprovalShell | null;
+  /** For core.ask_agent asking another of the person's conversations: which one. */
+  ask?: { title: string } | null;
+  /** The call in words, for every waiting call but a device command or an ask. */
+  summary?: ApprovalSummary | null;
 }
 
 /** A request with its step's calls. */

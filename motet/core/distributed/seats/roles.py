@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Everything the platform knows about a seat role that is not a
@@ -381,10 +381,12 @@ DEVICE_BROKER = SeatRoleSpec(
 # A tenant's own Valkey: one per tenant, never a Taskiq worker, no lease. Its
 # password rides the start to the guest only (``valkey_password``); the record
 # keeps its volume, class and the address its host's gateway reaches.
+# ``fresh_volume`` starts it on a blank volume that is never looked for in the
+# bucket: the restart after the fence refused a copy older than its last start.
 VALKEY = SeatRoleSpec(
     name=VALKEY_SEAT_ROLE, prefix="valkey_", label="Valkey", shelf="valkey", component="", taskiq=False,
     on_demand=False, side=False, linked=False,
-    start_fields=frozenset({"volume_id", "size_class", "valkey_password"}),
+    start_fields=frozenset({"volume_id", "size_class", "valkey_password", "fresh_volume"}),
     required_fields=frozenset({"volume_id", "valkey_password"}),
     warm_version=lambda record: snapshot_alias(record.snapshot_id).startswith("valkey-"),
     volume_state=True,
@@ -439,6 +441,12 @@ def mcp_server_entry_checked_at(record: Any) -> float:
         return float((getattr(record, "fields", None) or {}).get(MCP_ENTRY_CHECKED_AT_FIELD) or 0.0)
     except (TypeError, ValueError):
         return 0.0
+
+
+#: Where a seat's record keeps its wrapped shelf key (a JSON string); kept across a re-start of the seat.
+SHELF_KEY_FIELD = "shelf_key"
+#: Where a volume role's record and inventory row keep its volume's seal generations as of their last change.
+VOLUME_SEAL_FIELD = "volume_seal"
 
 
 def keeps_volume(record: Any) -> bool:

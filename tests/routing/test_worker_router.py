@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-10
+Last Modified: 2026-12-17
 
 Description:
     WorkerRouter, the routing engine: every strategy and filter, and which
@@ -124,13 +124,10 @@ def sample_command():
     command.require_specific_worker = False
     command.target_worker_id = None
     command.distributed_context = Mock()
-    command.distributed_context.priority = 5
     command.distributed_context.tenant_id = None
     command.distributed_context.principal_id = None
     command.distributed_context.timeout_seconds = 60
     command.distributed_context.target_worker_id = None
-    command.distributed_context.preferred_worker_ids = []
-    command.distributed_context.worker_affinity = None
     command.distributed_context.avoid_worker_ids = []
     command.distributed_context.preferred_pool_type = None
     return command
@@ -165,10 +162,10 @@ class TestWorkerRouter:
         """Test strategy override functionality"""
         result = worker_router.route_command(
             sample_command,
-            strategy_override="fastest_response"
+            strategy_override="cost_optimized"
         )
 
-        assert result.strategy_used == "fastest_response"
+        assert result.strategy_used == "cost_optimized"
         assert result.selected_worker is not None
 
     def test_tenant_routing(self, worker_router, sample_command):
@@ -281,13 +278,10 @@ class TestWorkerRouter:
         sample_command.require_specific_worker = False
         sample_command.target_worker_id = None
         sample_command.distributed_context = Mock()
-        sample_command.distributed_context.priority = 5
         sample_command.distributed_context.tenant_id = None
         sample_command.distributed_context.principal_id = None
         sample_command.distributed_context.timeout_seconds = 60
         sample_command.distributed_context.target_worker_id = None
-        sample_command.distributed_context.preferred_worker_ids = []
-        sample_command.distributed_context.worker_affinity = None
         sample_command.distributed_context.avoid_worker_ids = []
         sample_command.distributed_context.preferred_pool_type = None
 
@@ -393,13 +387,10 @@ class TestPerformance:
             cmd.require_specific_worker = False
             cmd.target_worker_id = None
             cmd.distributed_context = Mock()
-            cmd.distributed_context.priority = 5
             cmd.distributed_context.tenant_id = cmd.tenant_id
             cmd.distributed_context.principal_id = None
             cmd.distributed_context.timeout_seconds = 60
             cmd.distributed_context.target_worker_id = None
-            cmd.distributed_context.preferred_worker_ids = []
-            cmd.distributed_context.worker_affinity = None
             cmd.distributed_context.avoid_worker_ids = []
             cmd.distributed_context.preferred_pool_type = None
             commands.append(cmd)

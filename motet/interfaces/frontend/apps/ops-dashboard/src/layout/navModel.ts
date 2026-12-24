@@ -232,7 +232,6 @@ export const NAV_GROUPS: NavGroup[] = [
           { path: "/infrastructure/seats", label: "Seats", need: "platform" },
           { path: "/infrastructure/hosts", label: "Hosts", need: "platform" },
           { path: "/infrastructure/snapshots", label: "Snapshots", need: "platform" },
-          { path: "/infrastructure/instance-managers", label: "Local inference", need: "platform" },
           { path: "/infrastructure/workspaces", label: "Workspaces", need: "platform" },
           { path: "/infrastructure/model-profile", label: "Model profile", need: "platform" },
         ],
@@ -278,7 +277,6 @@ export const MOVED_ROUTES: Record<string, string> = {
   "/vault": "/credentials",
   "/seats": "/infrastructure/seats",
   "/workers": "/infrastructure/seats",
-  "/instance-managers": "/infrastructure/instance-managers",
   "/workspaces": "/infrastructure/workspaces",
   "/models": "/agents/models",
 };

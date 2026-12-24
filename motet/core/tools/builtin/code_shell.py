@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-22
 
 Description:
     Runs a shell command (``bash -lc``) in a workspace on the built-in
@@ -116,7 +116,9 @@ def register(registry: ToolRegistry) -> None:
             "output_paths keeps other files without sending them. To read, write or edit one file, or to look at "
             "an image you made, use core.code_file_read, core.code_file_write or core.code_file_edit instead; "
             "search with rg or find here. A process this call leaves running ends with the call: start a server, "
-            "watcher or REPL that must keep running with core.code_process instead. Do not use it for an activated "
+            "watcher or REPL that must keep running with core.code_process instead. For a slow command that ends by "
+            "itself, while you do other work, call this tool through core.tool_call with wait set to false: the result "
+            "then comes to you when the command ends. Do not use it for an activated "
             "skill's commands: use core.skill_shell instead. When a command needs the user's account for a service "
             "(gh or git says it is not logged in), call core.lockbox_ask with for_code set to true (through "
             "core.tool_call where it is not in your tool list) and never ask the user for a token; the user's "

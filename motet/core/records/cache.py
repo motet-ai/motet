@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-21
 
 Description:
     Valkey copies of Postgres records, in two modes.
@@ -65,6 +65,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
+import redis as redis_lib
 import structlog
 
 from motet.core.utils.redis_decode import redis_text
@@ -234,7 +235,7 @@ def _project_one(redis: Any, revision_key: str, revision: int, ops: Sequence[Pro
 
 
 # The revision a sleeping tenant's key reads as: never behind, so a pass leaves it for the pass after its wake.
-_ASLEEP_REVISION = 2**62
+_NOT_READ_REVISION = 2**62
 
 
 def _revisions_on_valkey(redis: Any, keys: Sequence[str]) -> Dict[str, int]:
@@ -242,29 +243,33 @@ def _revisions_on_valkey(redis: Any, keys: Sequence[str]) -> Dict[str, int]:
 
     A key in the Valkey of a sleeping tenant whose work this is not is not
     read: it counts as current, and the first pass after the tenant wakes
-    projects what it missed.
+    projects what it missed. So it is with one whose Valkey does not answer,
+    and the first pass that reads it again.
     """
-    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, is_asleep_error, sleep_enabled
+    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken, skipped_tenant
 
-    sweep = sleep_enabled()
-    asleep = asleep_not_woken() if sweep else frozenset()
+    asleep = asleep_not_woken()
     by_plane: Dict[Plane, List[str]] = {}
     seen: Dict[str, int] = {}
     for key in keys:
         plane = plane_of(key)
         if plane.tenant_id and plane.tenant_id in asleep:
-            seen[key] = _ASLEEP_REVISION
+            seen[key] = _NOT_READ_REVISION
             continue
         by_plane.setdefault(plane, []).append(key)
-    for plane_keys in by_plane.values():
-        pipe = redis.pipeline()
-        for key in plane_keys:
-            pipe.get(key)
-        for key, value in zip(plane_keys, pipe.execute(raise_on_error=False) if sweep else pipe.execute()):
+    for plane, plane_keys in by_plane.items():
+        try:
+            pipe = redis.pipeline()
+            for key in plane_keys:
+                pipe.get(key)  # the first key picks the Valkey, and is refused if it does not answer
+            values = pipe.execute(raise_on_error=False)
+        except (redis_lib.exceptions.RedisError, OSError) as exc:
+            values = [exc] * len(plane_keys)
+        for key, value in zip(plane_keys, values):
             if isinstance(value, Exception):
-                if not is_asleep_error(value):
+                if not skipped_tenant(value, what="catalog_projection", tenant_id=plane.tenant_id or ""):
                     raise value
-                seen[key] = _ASLEEP_REVISION
+                seen[key] = _NOT_READ_REVISION
                 continue
             seen[key] = int(redis_text(value)) if value is not None else 0
     return seen

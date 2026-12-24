@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-17
 
 Description:
     ``status`` lists each migration as applied (with when and which
@@ -14,7 +14,7 @@ Description:
     whether the scheduled catch-up pass will reach them, for
     ``finish-deploy``. ``plan`` is a dry run of the pending migrations and
     the search index check: one line per record that would change, then
-    counts per store and status; it writes nothing. ``apply`` runs them,
+    counts per store and status; it changes no record. ``apply`` runs them,
     records each, and rebuilds drifted indexes. The exit status is 1 when a
     migration raised or found records it cannot read.
 
@@ -41,9 +41,11 @@ Notes:
     - ``--phase`` limits a run to that phase's migrations: a deploy applies
       ``expand``, and ``contract`` once no seat runs the previous build;
       ``all`` (the default) runs every phase.
-    - ``--tenant`` limits a plan or an apply to some tenants; an apply
-      limited that way records nothing, so the next full run still sweeps
-      every tenant.
+    - ``--tenant`` limits a plan or an apply to some tenants and wakes those
+      that sleep; an apply limited that way records nothing, so the next
+      full run still sweeps every tenant.
+    - Without it, neither wakes a sleeping tenant: an apply records it as
+      pending, a plan names it at the end and does not look at it.
     - ``catch-up`` runs the pending migrations of the named tenants (every
       tenant with pending rows when none is named) now, as the scheduled
       pass does: it wakes a sleeping one, clears its rows as each migration
@@ -89,7 +91,8 @@ def _print_result(result: RunResult, *, limited: bool) -> None:
     recorded = ", ".join(result.applied) or ("nothing (limited to tenants)" if limited else "nothing new")
     print(f"{verb}: ok" + (f"; recorded {recorded}" if result.apply else ""))
     if result.asleep:
-        print(f"note: {len(result.asleep)} tenant(s) slept through this run and were not woken: "
+        print(f"note: {len(result.asleep)} tenant(s) slept through this run and were not "
+              + ("woken: " if result.apply else "looked at (--tenant wakes and plans one): ")
               + ", ".join(result.asleep))
         for migration_id, tenants in result.pending.items():
             print(f"pending\t{migration_id}\t{len(tenants)} tenant(s)")
@@ -153,8 +156,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.action == "behind":
         from motet.core.data_migrations.catch_up import BEHIND_MARKER, behind_report
+        from motet.core.distributed.redis_manager import get_sync_redis_client
 
-        print(f"{BEHIND_MARKER} " + json.dumps(behind_report(record)))
+        print(f"{BEHIND_MARKER} " + json.dumps(behind_report(record, get_sync_redis_client("data_migrations"))))
         return 0
     if args.action == "catch-up":
         return _catch_up(record, args.tenant, args.accept_unreadable)

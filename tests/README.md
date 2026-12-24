@@ -7,8 +7,7 @@
 | **A — Unit (local)** | Fast tests, no Docker stack | `pytest tests/unit/ -v` |
 | **B — Docker integration (CI default)** | Unit + integration in Compose with Redis, Postgres, Keycloak. The `test-runner` command uses `-m "not distributed"`. | `cd tests && docker compose -f docker-compose.test.yml run --rm test-runner` |
 | **C — Full stack / distributed E2E** | Tests marked `@pytest.mark.distributed` dispatch to real Taskiq workers (`--profile workers`). Native chat uses in-process ASGI + `WorkerReadinessService`; a few suites still need `MOTET_DISTRIBUTED_STACK_HTTP_URL`. | See [TESTING_GUIDE.md](./TESTING_GUIDE.md); `--profile workers` + optional embedding env for artifact/RAG. |
-| **D — Live local models** | Gated GGUF smoke suite for all configured local models: chat/stop behavior plus capability-scoped structured output, tool use, and thinking controls. | `MOTET_RUN_LOCAL_MODEL_TESTS=1 MOTET_LOCAL_MODEL_DIR="$(pwd)/models" pytest tests/local_models/ -s` |
-| **E — Live onboarding samples** | The onboarding docs' curl and Python samples run against a running local stack: the quick start's health, chat and Python samples, the streaming page's clients, every chat stream frame against the stream reference, and (with a deploy credential) the first-command tutorial's publish and execute. The static checks and the no-stack tutorial runs are in lane A (`tests/unit/docs/`). | `MOTET_DOCS_LIVE=1 MOTET_JWT_TOKEN=<token> pytest tests/docs_live -m docs_live -o addopts=`; add `MOTET_DOCS_LIVE_DEPLOY_TOKEN=<sa_ token with deploy rights>` for the tutorial publish |
+| **D — Live onboarding samples** | The onboarding docs' curl and Python samples run against a running local stack: the quick start's health, chat and Python samples, the streaming page's clients, every chat stream frame against the stream reference, and (with a deploy credential) the first-command tutorial's publish and execute. The static checks and the no-stack tutorial runs are in lane A (`tests/unit/docs/`). | `MOTET_DOCS_LIVE=1 MOTET_JWT_TOKEN=<token> pytest tests/docs_live -m docs_live -o addopts=`; add `MOTET_DOCS_LIVE_DEPLOY_TOKEN=<sa_ token with deploy rights>` for the tutorial publish |
 
 Lane B is **not** the same as full E2E: it matches CI and skips distributed tests by default.
 
@@ -192,7 +191,6 @@ See **[TESTING_GUIDE.md](./TESTING_GUIDE.md)** for full documentation.
 | `unit/` | Unit tests (run locally): `core/`, `interfaces/`, `evaluation/` and more |
 | `integration/` | Integration tests (Docker only): `api/` (with its `conftest.py`), `distributed/`, `memory/` and more |
 | `evaluation/` | Evaluations scored against a committed baseline: `memory/` (layer 1 in Docker, layer 2 opt-in with a real model) |
-| `local_models/` | Gated live GGUF tests (`MOTET_RUN_LOCAL_MODEL_TESTS=1`) |
 | `docs_live/` | Gated onboarding samples against a live stack (`MOTET_DOCS_LIVE=1`) |
 | `e2e/` | End-to-end tests (Docker only) |
 

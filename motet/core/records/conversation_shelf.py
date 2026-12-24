@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-21
 
 Description:
     The platform's side of shelved conversations (the seat's side and the
@@ -549,7 +549,7 @@ def shelve_idle_conversations(redis: Any, connect: Callable[[], Any], tenants: S
     row's newest change is compared. A tenant whose Valkey sleeps is left
     for the first pass after it wakes.
     """
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
     from motet.core.tenancy.tenant_status import tenant_disabled
 
     report: Dict[str, Any] = {"status": "success", "conversations": 0, "removed": 0, "differs": 0, "skipped": 0,
@@ -576,7 +576,7 @@ def shelve_idle_conversations(redis: Any, connect: Callable[[], Any], tenants: S
                     report["removed"] += counts["removed"]
                     report["differs"] += counts["differs"]
         except Exception as exc:
-            if skipped_asleep(exc, what="conversation_shelving", tenant_id=tenant_id):
+            if skipped_tenant(exc, what="conversation_shelving", tenant_id=tenant_id):
                 continue
             logger.error("conversation_shelving_failed", tenant_id=tenant_id, error=str(exc),
                          error_type=type(exc).__name__, exc_info=True)

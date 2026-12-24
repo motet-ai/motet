@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-12
+Last Modified: 2026-12-18
 
 Description:
     Unit tests for ``motet tenants seat-budget``: it shows the budget, or
@@ -150,3 +150,43 @@ def test_create_names_the_first_admin(monkeypatch: pytest.MonkeyPatch) -> None:
     sent.clear()
     CliRunner().invoke(tenants_group, ["create", "quiet", "--api-url", "http://x"])
     assert "admin_email" not in sent[0]["json"]
+
+
+def _rotate(monkeypatch: pytest.MonkeyPatch, report: Dict[str, Any], args: List[str]) -> Any:
+    seen: List[Dict[str, Any]] = []
+
+    def fake(method: str, url: str, **kwargs: Any) -> _Resp:
+        seen.append({"method": method, "url": url, **kwargs})
+        return _Resp(report)
+
+    monkeypatch.setattr("motet_sdk.cli.tenants.api_request", fake)
+    monkeypatch.setattr("motet_sdk.cli.tenants.get_api_headers", lambda: {})
+    out = CliRunner().invoke(tenants_group, ["rotate-key", "acme", *args, "--api-url", "http://x"])
+    assert out.exit_code == 0, out.output
+    return out, seen[-1]
+
+
+def test_rotate_key_posts_the_reason_and_says_which_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    report = {"tenant_id": "acme", "emergency": False, "previous_version": 1, "version": 2,
+              "derivation_version": 1, "seconds": 0.03}
+    out, call = _rotate(monkeypatch, report, ["--reason", "yearly"])
+    assert call["method"] == "POST" and call["url"] == "http://x/api/v1/tenants/acme/key/rotate"
+    assert call["json"] == {"emergency": False, "reason": "yearly", "timeout_seconds": 1800}
+    assert "Rotated of 'acme': key version 1 -> 2, search on version 1 (0.03 s)" in out.output
+    missing = CliRunner().invoke(tenants_group, ["rotate-key", "acme", "--api-url", "http://x"])
+    assert missing.exit_code != 0 and "--reason" in missing.output
+
+
+def test_rotate_key_says_when_the_rekey_is_not_finished_and_when_a_run_finished_one(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    report = {"tenant_id": "acme", "emergency": True, "previous_version": 1, "version": 2, "derivation_version": 2,
+              "seconds": 4.4, "rekey_unfinished": "tenant_key_rekey: boom", "rekey_failed": True}
+    out, call = _rotate(monkeypatch, report, ["--reason", "leak", "--emergency"])
+    assert call["json"]["emergency"] is True
+    assert "Emergency rotation of 'acme': key version 1 -> 2" in out.output
+    assert "Re-key not finished: tenant_key_rekey: boom. Run the emergency rotation again" in out.output
+
+    resumed = {**report, "previous_version": 2, "resumed": True, "rekey_unfinished": None, "rekey_failed": False}
+    out, _ = _rotate(monkeypatch, resumed, ["--reason", "finish", "--emergency"])
+    assert "Finished the re-key of 'acme' (no new key): key version 2, search on version 2" in out.output
+    assert "Re-key not finished" not in out.output

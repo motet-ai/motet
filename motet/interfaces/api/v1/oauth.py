@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-17
 
 Description:
     The sign-in flow for MCP servers and other external services: a popup
@@ -143,7 +143,6 @@ def _store_oauth_login_memory(
         from ....core.memory.constants import CONVERSATION_SCOPE_TAG_PREFIX
         from motet.core.commands.builtin.memory import memory_store, MemoryStoreData
         from ....core.workers import global_invoker
-        from ....core.workers.observers import EventPriority
         
         # Create memory store command with context parameters
         # The decorated function returns a DistributedCommand instance
@@ -165,7 +164,6 @@ def _store_oauth_login_memory(
             principal_id=principal_id,
             tenant_id=tenant_id,
             project_id=project_id,
-            priority=EventPriority.NORMAL.value if hasattr(EventPriority.NORMAL, 'value') else EventPriority.NORMAL
         )
         
         # Execute command synchronously (background task runs in thread pool)

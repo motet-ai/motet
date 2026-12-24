@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     The memory commands every worker runs: ``core.memory_store`` (one row;
@@ -77,6 +77,7 @@ from motet.core.commands.command_data_classes import (
     MemoryForgetData,
     MemoryRecallData,
 )
+from motet.core.commands.open_to import OpenTo
 from motet.core.types import MemoryItem
 from motet.core.distributed.tenant_keys import normalize_tenant_id
 
@@ -118,7 +119,7 @@ def _log_memory_context(motet: MotetContext, operation: str, extra: Optional[Dic
 
 
 def _trusted_store_conversation_id(motet: MotetContext, requested: Optional[str]) -> Optional[str]:
-    """Allow a store override for the current conversation or a recorded child."""
+    """Allow a store override for the current conversation, a recorded child, or one started from it."""
     cid = str(requested or "").strip()
     if not cid:
         return None
@@ -130,6 +131,11 @@ def _trusted_store_conversation_id(motet: MotetContext, requested: Optional[str]
 
     parent = parent_conversation_id_of(cid, tenant_id=tenant_id)
     if parent and parent == current:
+        return cid
+    from motet.core.conversations.started import was_started_from
+
+    if current and was_started_from(str(getattr(motet, "project_id", None) or "default"), tenant_id or "",
+                                    str(getattr(motet, "principal_id", None) or ""), cid, current):
         return cid
     logger.warning(
         "memory_store_conversation_id_override_rejected",
@@ -143,6 +149,7 @@ def _trusted_store_conversation_id(motet: MotetContext, requested: Optional[str]
 # === Memory Storage ===
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=(
         "Store one memory row in the caller's tenant and project. A principal row (long_term, or scope_type "
         "principal) is a fact with source, kind and subject; other rows are conversation episodes and turn "
@@ -235,6 +242,7 @@ def store_in_scope(motet: MotetContext, data: MemoryStoreData) -> Dict[str, Any]
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Load a memory row by id and upsert its embedding into the vector store for semantic search.",
     timeout_seconds=120,
     preferred_pool_type=PoolType.HIGH_CONCURRENCY,
@@ -309,6 +317,7 @@ def memory_vector_index(data: MemoryVectorIndexData) -> Dict[str, Any]:
 # === Memory Recall ===
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=(
         "Recall the caller's facts and the project's facts: by meaning for a query, else the newest. "
         "Current facts only unless include_superseded."
@@ -352,6 +361,7 @@ def memory_recall(data: MemoryRecallData) -> Dict[str, Any]:
 # === Memory Forget ===
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=(
         "Forget the caller's facts by id, description (by meaning) or subject, with the older facts they "
         "superseded; their vectors go too."
@@ -418,6 +428,7 @@ def memory_forget(data: MemoryForgetData) -> Dict[str, Any]:
 # === Conversation Search ===
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description=(
         "Search the caller's own conversations in this project for what was said: passages by the person and "
         "the agent with their dates. Date phrases in the query filter by when."
@@ -449,7 +460,8 @@ def conversation_search(data: ConversationSearchData) -> Dict[str, Any]:
     exclude = None if data.include_current else (motet_ctx.conversation_id or None)
     return motet_ctx.memory.search_conversations(data.query, limit=data.limit, since=data.since,
                                                  until=data.until, exclude_conversation=exclude,
-                                                 motet_context=motet_ctx, include_older=data.include_older)
+                                                 motet_context=motet_ctx, include_older=data.include_older,
+                                                 conversation_id=data.conversation_id)
 
 
 __all__ = [

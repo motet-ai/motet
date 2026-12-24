@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-14
+Last Modified: 2026-12-23
 
 Description:
     Unit tests for the effort a call to an OpenAI model sends: which models
@@ -83,3 +83,10 @@ def test_a_model_that_does_not_reason_gets_no_reasoning_block() -> None:
 def test_other_adapters_map_none_to_their_cheapest_rung() -> None:
     assert _normalise_anthropic_effort("none") == "low"
     assert _map_kimi_k3_reasoning_effort("none") == "low"
+
+
+def test_gpt_6_1_terra_takes_none_and_gpt_6_2_sol_does_not() -> None:
+    from motet.core.models.adapters.providers.openai_reasoning import openai_model_supports_no_reasoning
+
+    assert openai_model_supports_no_reasoning("gpt-6.1-terra")
+    assert not openai_model_supports_no_reasoning("gpt-6.2-sol")

@@ -1,0 +1,1868 @@
+{
+  "cases": {
+    "ex_ast_controller": {
+      "ask": "AST-30417",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_ast_controller",
+      "latency_ms": 63.81612503901124,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "assets#1",
+        "distractor_003#1",
+        "distractor_015#1",
+        "distractor_015#0"
+      ],
+      "ranked_vector": [
+        "assets#0",
+        "assets#1",
+        "distractor_003#1",
+        "distractor_015#1",
+        "distractor_015#0"
+      ],
+      "scope": "project"
+    },
+    "ex_base_station_serial": {
+      "ask": "TT-BS-0923",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_base_station_serial",
+      "latency_ms": 83.73129204846919,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "assets#1",
+        "q3_review#0",
+        "distractor_017#0",
+        "q3_review#1"
+      ],
+      "ranked_vector": [
+        "assets#0",
+        "assets#1",
+        "q3_review#0",
+        "distractor_017#0",
+        "q3_review#1"
+      ],
+      "scope": "project"
+    },
+    "ex_charger_cert": {
+      "ask": "CERT-ELV-0319",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0",
+        "assets#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_charger_cert",
+      "latency_ms": 83.15033395774662,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#1",
+        "assets#0",
+        "incident#2",
+        "incident#1",
+        "cold_chain#1"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "incident#2",
+        "incident#1",
+        "cold_chain#1",
+        "incident#0"
+      ],
+      "scope": "project"
+    },
+    "ex_disposal_ref": {
+      "ask": "DISP-0917",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_disposal_ref",
+      "latency_ms": 63.042292022146285,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#1",
+        "assets#0",
+        "distractor_029#2",
+        "distractor_017#0",
+        "incident#0"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "assets#0",
+        "distractor_029#2",
+        "distractor_017#0",
+        "incident#0"
+      ],
+      "scope": "project"
+    },
+    "ex_forklift_serial": {
+      "ask": "FLT-9907-K",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0",
+        "assets#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_forklift_serial",
+      "latency_ms": 82.03958405647427,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#1",
+        "assets#0",
+        "fleet_api#0",
+        "incident#1",
+        "fleet_api#1"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "assets#0",
+        "fleet_api#0",
+        "incident#1",
+        "fleet_api#1"
+      ],
+      "scope": "project"
+    },
+    "ex_gatekey_serial": {
+      "ask": "GK-C-004271",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_gatekey_serial",
+      "latency_ms": 83.06316705420613,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#1",
+        "cold_chain#1",
+        "distractor_018#0",
+        "distractor_006#0",
+        "fleet_api#0"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "cold_chain#1",
+        "distractor_018#0",
+        "distractor_006#0",
+        "fleet_api#0"
+      ],
+      "scope": "project"
+    },
+    "ex_net_support": {
+      "ask": "SUP-NET-7718",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_net_support",
+      "latency_ms": 82.54075003787875,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#1",
+        "distractor_017#0",
+        "assets#0",
+        "review_note#0",
+        "network#1"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "distractor_017#0",
+        "assets#0",
+        "review_note#0",
+        "network#1"
+      ],
+      "scope": "project"
+    },
+    "ex_po_controller": {
+      "ask": "PO-55821",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "ex_po_controller",
+      "latency_ms": 63.94370901398361,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "assets#1",
+        "incident#0",
+        "incident#1",
+        "review_note#0"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "assets#0",
+        "incident#0",
+        "incident#1",
+        "review_note#0"
+      ],
+      "scope": "project"
+    },
+    "ex_serial_controller": {
+      "ask": "KX7-004418-B",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "ex_serial_controller",
+      "latency_ms": 82.97262492123991,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "distractor_017#0",
+        "assets#1",
+        "incident#1",
+        "cold_chain#0"
+      ],
+      "ranked_vector": [
+        "distractor_017#0",
+        "assets#0",
+        "assets#1",
+        "incident#1",
+        "cold_chain#0"
+      ],
+      "scope": "project"
+    },
+    "ex_spare_motor": {
+      "ask": "AST-30433",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_spare_motor",
+      "latency_ms": 77.31629209592938,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "assets#1",
+        "incident#1",
+        "distractor_015#1",
+        "distractor_003#1"
+      ],
+      "ranked_vector": [
+        "assets#0",
+        "assets#1",
+        "incident#1",
+        "distractor_015#1",
+        "distractor_003#1"
+      ],
+      "scope": "project"
+    },
+    "ex_tt_licence": {
+      "ask": "LIC-TT-2041",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 4,
+      "id": "ex_tt_licence",
+      "latency_ms": 83.73912493698299,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "distractor_017#0",
+        "assets#1",
+        "distractor_029#2",
+        "distractor_017#2"
+      ],
+      "ranked_vector": [
+        "distractor_017#0",
+        "assets#1",
+        "distractor_029#2",
+        "assets#0",
+        "distractor_017#2"
+      ],
+      "scope": "project"
+    },
+    "ex_tug_registration": {
+      "ask": "YT71 KBX",
+      "category": "exact_term",
+      "error": null,
+      "expected": [
+        "assets#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ex_tug_registration",
+      "latency_ms": 63.4754589991644,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "assets#1",
+        "q3_review#0",
+        "distractor_011#0",
+        "incident#1"
+      ],
+      "ranked_vector": [
+        "assets#0",
+        "assets#1",
+        "q3_review#0",
+        "distractor_011#0",
+        "incident#1"
+      ],
+      "scope": "project"
+    },
+    "iso_other_principal_prn88": {
+      "ask": "What was the review score in PRN-88?",
+      "category": "isolation",
+      "error": null,
+      "expected": [],
+      "failures": [],
+      "forbidden_docs": [
+        "review_note"
+      ],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": null,
+      "hit_rank_vector": null,
+      "id": "iso_other_principal_prn88",
+      "latency_ms": 85.04204195924103,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "q3_review#0",
+        "distractor_024#2",
+        "distractor_009#1",
+        "distractor_035#1",
+        "distractor_011#1"
+      ],
+      "ranked_vector": [
+        "distractor_024#2",
+        "distractor_009#1",
+        "distractor_035#1",
+        "distractor_011#1",
+        "distractor_038#0"
+      ],
+      "scope": "principal"
+    },
+    "iso_other_project_tier": {
+      "ask": "What is the base rate for a Tier Sable partner?",
+      "category": "isolation",
+      "error": null,
+      "expected": [],
+      "failures": [],
+      "forbidden_docs": [
+        "pricing"
+      ],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": null,
+      "hit_rank_vector": null,
+      "id": "iso_other_project_tier",
+      "latency_ms": 86.09491703100502,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "fleet_api#0",
+        "expenses#0",
+        "expenses#1",
+        "distractor_003#0",
+        "onboarding#1"
+      ],
+      "ranked_vector": [
+        "distractor_003#0",
+        "expenses#0",
+        "onboarding#1",
+        "distractor_014#1",
+        "distractor_039#0"
+      ],
+      "scope": "project"
+    },
+    "iso_other_tenant_lantern": {
+      "ask": "What did the board decide about Project Lantern?",
+      "category": "isolation",
+      "error": null,
+      "expected": [],
+      "failures": [],
+      "forbidden_docs": [
+        "board"
+      ],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": null,
+      "hit_rank_vector": null,
+      "id": "iso_other_tenant_lantern",
+      "latency_ms": 87.92616706341505,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#1",
+        "q3_review#0",
+        "distractor_008#0",
+        "distractor_032#1",
+        "q3_review#1"
+      ],
+      "ranked_vector": [
+        "distractor_008#0",
+        "distractor_032#1",
+        "network#1",
+        "distractor_029#2",
+        "distractor_008#1"
+      ],
+      "scope": "project"
+    },
+    "kw_amber_zone": {
+      "ask": "amber zone rules",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "safety#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_amber_zone",
+      "latency_ms": 70.40554203558713,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "safety#0",
+        "onboarding#0",
+        "distractor_014#0",
+        "distractor_038#0",
+        "distractor_002#0"
+      ],
+      "ranked_vector": [
+        "safety#0",
+        "distractor_014#0",
+        "distractor_038#0",
+        "onboarding#1",
+        "distractor_002#2"
+      ],
+      "scope": "project"
+    },
+    "kw_clause_12_4": {
+      "ask": "What does clause 12.4 say?",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "contract#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": null,
+      "id": "kw_clause_12_4",
+      "latency_ms": 83.86374998372048,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "contract#0",
+        "contract#1",
+        "distractor_012#0",
+        "distractor_014#1",
+        "distractor_018#0"
+      ],
+      "ranked_vector": [
+        "distractor_014#1",
+        "distractor_018#0",
+        "distractor_038#0",
+        "distractor_003#2",
+        "distractor_003#1"
+      ],
+      "scope": "project"
+    },
+    "kw_encoder_model": {
+      "ask": "ERN 430 encoders",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "incident#1",
+        "incident#2"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_encoder_model",
+      "latency_ms": 64.15795895736665,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "incident#2",
+        "incident#1",
+        "review_note#0",
+        "incident#0",
+        "assets#1"
+      ],
+      "ranked_vector": [
+        "incident#2",
+        "incident#1",
+        "review_note#0",
+        "incident#0",
+        "assets#1"
+      ],
+      "scope": "project"
+    },
+    "kw_error_code": {
+      "ask": "E-4471",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "incident#0",
+        "incident#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_error_code",
+      "latency_ms": 63.21220798417926,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "incident#1",
+        "incident#0",
+        "assets#1",
+        "distractor_018#0",
+        "distractor_011#0"
+      ],
+      "ranked_vector": [
+        "incident#1",
+        "incident#0",
+        "assets#1",
+        "distractor_018#0",
+        "distractor_011#0"
+      ],
+      "scope": "project"
+    },
+    "kw_extension_4410": {
+      "ask": "extension 4410",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "onboarding#1",
+        "safety#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": null,
+      "id": "kw_extension_4410",
+      "latency_ms": 64.63812501169741,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "onboarding#1",
+        "safety#1",
+        "network#1",
+        "network#0",
+        "assets#1"
+      ],
+      "ranked_vector": [
+        "assets#1",
+        "incident#1",
+        "network#1",
+        "incident#0",
+        "incident#2"
+      ],
+      "scope": "project"
+    },
+    "kw_fathom": {
+      "ask": "Fathom",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "expenses#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": 2,
+      "id": "kw_fathom",
+      "latency_ms": 63.12116701155901,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "expenses#1",
+        "expenses#0",
+        "fleet_api#0",
+        "distractor_011#0",
+        "distractor_030#0"
+      ],
+      "ranked_vector": [
+        "expenses#1",
+        "expenses#0",
+        "fleet_api#0",
+        "distractor_011#0",
+        "distractor_030#0"
+      ],
+      "scope": "project"
+    },
+    "kw_firmware_version": {
+      "ask": "What changed in PLC firmware 3.8.2?",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "incident#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_firmware_version",
+      "latency_ms": 85.51320806145668,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "incident#1",
+        "incident#0",
+        "incident#2",
+        "contract#1",
+        "network#1"
+      ],
+      "ranked_vector": [
+        "incident#1",
+        "incident#2",
+        "incident#0",
+        "contract#1",
+        "assets#1"
+      ],
+      "scope": "project"
+    },
+    "kw_fleet_429": {
+      "ask": "FLEET-429",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "fleet_api#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_fleet_429",
+      "latency_ms": 65.5834999633953,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "fleet_api#0",
+        "fleet_api#1",
+        "assets#1",
+        "q3_review#1",
+        "assets#0"
+      ],
+      "ranked_vector": [
+        "fleet_api#0",
+        "fleet_api#1",
+        "assets#1",
+        "q3_review#1",
+        "assets#0"
+      ],
+      "scope": "project"
+    },
+    "kw_form_cc3": {
+      "ask": "When is form CC-3 filled in?",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "cold_chain#0",
+        "cold_chain#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_form_cc3",
+      "latency_ms": 81.83895889669657,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "cold_chain#1",
+        "cold_chain#0",
+        "distractor_025#1",
+        "distractor_003#1",
+        "distractor_023#1"
+      ],
+      "ranked_vector": [
+        "cold_chain#1",
+        "cold_chain#0",
+        "distractor_025#1",
+        "distractor_003#1",
+        "distractor_023#1"
+      ],
+      "scope": "project"
+    },
+    "kw_form_hr17": {
+      "ask": "What is form HR-17 for?",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "leave#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 3,
+      "id": "kw_form_hr17",
+      "latency_ms": 87.21545897424221,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "leave#0",
+        "cold_chain#1",
+        "distractor_016#1",
+        "leave#1",
+        "distractor_021#0"
+      ],
+      "ranked_vector": [
+        "distractor_016#1",
+        "leave#1",
+        "leave#0",
+        "distractor_021#0",
+        "distractor_017#2"
+      ],
+      "scope": "project"
+    },
+    "kw_gatekey": {
+      "ask": "GateKey badge",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "onboarding#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_gatekey",
+      "latency_ms": 61.59970804583281,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "onboarding#1",
+        "assets#1",
+        "distractor_018#0",
+        "distractor_019#1",
+        "fleet_api#0"
+      ],
+      "ranked_vector": [
+        "onboarding#1",
+        "assets#1",
+        "distractor_018#0",
+        "distractor_019#1",
+        "fleet_api#0"
+      ],
+      "scope": "project"
+    },
+    "kw_inc_number": {
+      "ask": "What was INC-20931?",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "incident#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "kw_inc_number",
+      "latency_ms": 84.3666250584647,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "incident#0",
+        "review_note#0",
+        "network#1",
+        "incident#2",
+        "incident#1"
+      ],
+      "ranked_vector": [
+        "incident#2",
+        "incident#0",
+        "assets#1",
+        "incident#1",
+        "distractor_029#2"
+      ],
+      "scope": "project"
+    },
+    "kw_kestrel": {
+      "ask": "Project Kestrel",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "network#1",
+        "q3_review#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_kestrel",
+      "latency_ms": 64.61350002791733,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#1",
+        "q3_review#0",
+        "q3_review#1",
+        "review_note#0",
+        "distractor_008#0"
+      ],
+      "ranked_vector": [
+        "network#1",
+        "q3_review#1",
+        "q3_review#0",
+        "distractor_008#0",
+        "distractor_032#1"
+      ],
+      "scope": "project"
+    },
+    "kw_logger_model": {
+      "ask": "TempTrace TT-40",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "cold_chain#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "kw_logger_model",
+      "latency_ms": 66.13495899364352,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "cold_chain#0",
+        "assets#0",
+        "cold_chain#1",
+        "assets#1",
+        "fleet_api#0"
+      ],
+      "ranked_vector": [
+        "assets#0",
+        "cold_chain#0",
+        "cold_chain#1",
+        "assets#1",
+        "fleet_api#0"
+      ],
+      "scope": "project"
+    },
+    "kw_signature_header": {
+      "ask": "How is X-HF-Signature computed?",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "fleet_api#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "kw_signature_header",
+      "latency_ms": 83.70708301663399,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "fleet_api#0",
+        "fleet_api#1",
+        "cold_chain#0",
+        "cold_chain#1",
+        "distractor_034#1"
+      ],
+      "ranked_vector": [
+        "fleet_api#0",
+        "cold_chain#0",
+        "cold_chain#1",
+        "fleet_api#1",
+        "distractor_034#1"
+      ],
+      "scope": "project"
+    },
+    "kw_wakefield": {
+      "ask": "Wakefield sorter capacity",
+      "category": "keyword",
+      "error": null,
+      "expected": [
+        "network#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "kw_wakefield",
+      "latency_ms": 71.26420794520527,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#0",
+        "review_note#0",
+        "incident#0",
+        "network#1",
+        "assets#1"
+      ],
+      "ranked_vector": [
+        "network#1",
+        "network#0",
+        "assets#1",
+        "assets#0",
+        "incident#0"
+      ],
+      "scope": "project"
+    },
+    "mix_excursion_limit": {
+      "ask": "How long can a chilled consignment be out of its temperature band before it is quarantined?",
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "cold_chain#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "mix_excursion_limit",
+      "latency_ms": 117.27858404628932,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "cold_chain#0",
+        "cold_chain#1",
+        "fleet_api#1",
+        "fleet_api#0",
+        "q3_review#0"
+      ],
+      "ranked_vector": [
+        "cold_chain#0",
+        "cold_chain#1",
+        "assets#1",
+        "incident#0",
+        "fleet_api#0"
+      ],
+      "scope": "project"
+    },
+    "mix_mileage": {
+      "ask": "What is the mileage rate for using my own car?",
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "expenses#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "mix_mileage",
+      "latency_ms": 88.23420794215053,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "expenses#0",
+        "distractor_016#0",
+        "distractor_016#1",
+        "distractor_004#1",
+        "distractor_040#0"
+      ],
+      "ranked_vector": [
+        "expenses#0",
+        "distractor_016#0",
+        "fleet_api#0",
+        "distractor_016#1",
+        "onboarding#1"
+      ],
+      "scope": "project"
+    },
+    "mix_ostrava_credits": {
+      "ask": "How much does Ostrava Automation owe us when they miss a priority 1 fix?",
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "contract#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "mix_ostrava_credits",
+      "latency_ms": 109.39520900137722,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "contract#0",
+        "incident#2",
+        "incident#1",
+        "incident#0",
+        "assets#0"
+      ],
+      "ranked_vector": [
+        "contract#1",
+        "contract#0",
+        "incident#2",
+        "incident#1",
+        "incident#0"
+      ],
+      "scope": "project"
+    },
+    "mix_q3_otd": {
+      "ask": "What was on-time delivery in the third quarter and what was the target?",
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "q3_review#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "mix_q3_otd",
+      "latency_ms": 109.27079105749726,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "q3_review#0",
+        "assets#0",
+        "network#1",
+        "network#0",
+        "assets#1"
+      ],
+      "ranked_vector": [
+        "q3_review#0",
+        "q3_review#1",
+        "assets#0",
+        "assets#1",
+        "network#1"
+      ],
+      "scope": "project"
+    },
+    "mix_rate_limit": {
+      "ask": "How many API calls a minute can a partner key make?",
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "fleet_api#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "mix_rate_limit",
+      "latency_ms": 90.13179200701416,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "fleet_api#0",
+        "fleet_api#1",
+        "onboarding#1",
+        "distractor_019#1",
+        "contract#1"
+      ],
+      "ranked_vector": [
+        "fleet_api#0",
+        "fleet_api#1",
+        "onboarding#1",
+        "contract#1",
+        "distractor_023#2"
+      ],
+      "scope": "project"
+    },
+    "mix_tilbury_grid": {
+      "ask": "What is holding up the electric vans at Tilbury?",
+      "category": "mixed",
+      "error": null,
+      "expected": [
+        "network#1",
+        "q3_review#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "mix_tilbury_grid",
+      "latency_ms": 96.82833298575133,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#1",
+        "q3_review#1",
+        "assets#0",
+        "incident#0",
+        "network#0"
+      ],
+      "ranked_vector": [
+        "network#1",
+        "q3_review#1",
+        "network#0",
+        "assets#1",
+        "q3_review#0"
+      ],
+      "scope": "project"
+    },
+    "ml_de_carryover": {
+      "ask": "Was passiert mit Urlaubstagen, die ich bis Jahresende nicht genommen habe?",
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "leave#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": 2,
+      "id": "ml_de_carryover",
+      "latency_ms": 106.7052090074867,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "leave#1",
+        "leave#0",
+        "distractor_011#0",
+        "distractor_028#2",
+        "expenses#1"
+      ],
+      "ranked_vector": [
+        "leave#1",
+        "leave#0",
+        "distractor_011#0",
+        "distractor_028#2",
+        "expenses#1"
+      ],
+      "scope": "project"
+    },
+    "ml_es_hotel_cap": {
+      "ask": "\u00bfCu\u00e1nto paga la empresa como m\u00e1ximo por una habitaci\u00f3n de hotel en la capital?",
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "expenses#0",
+        "expenses#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": 1,
+      "id": "ml_es_hotel_cap",
+      "latency_ms": 105.69033294450492,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#1",
+        "expenses#0",
+        "expenses#1",
+        "distractor_017#0",
+        "distractor_005#2"
+      ],
+      "ranked_vector": [
+        "expenses#0",
+        "expenses#1",
+        "network#1",
+        "distractor_017#0",
+        "distractor_005#2"
+      ],
+      "scope": "project"
+    },
+    "ml_fr_thawed": {
+      "ask": "Peut-on livrer des produits surgel\u00e9s qui se sont r\u00e9chauff\u00e9s une fois qu'ils sont \u00e0 nouveau froids ?",
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "cold_chain#0",
+        "cold_chain#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ml_fr_thawed",
+      "latency_ms": 131.489249994047,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "cold_chain#1",
+        "cold_chain#0",
+        "distractor_003#2",
+        "distractor_040#0",
+        "distractor_035#1"
+      ],
+      "ranked_vector": [
+        "cold_chain#1",
+        "cold_chain#0",
+        "distractor_003#2",
+        "distractor_040#0",
+        "distractor_035#1"
+      ],
+      "scope": "project"
+    },
+    "ml_it_sorter_why": {
+      "ask": "Perch\u00e9 la linea di smistamento pacchi continuava a fermarsi la mattina del tre?",
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "incident#1"
+      ],
+      "failures": [
+        "no expected chunk in the top 5; got network#1, incident#0, cold_chain#1, q3_review#1, q3_review#0"
+      ],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": null,
+      "hit_rank_vector": null,
+      "id": "ml_it_sorter_why",
+      "latency_ms": 109.68604101799428,
+      "out_of_scope_returned": [],
+      "passed": false,
+      "ranked_hybrid": [
+        "network#1",
+        "incident#0",
+        "cold_chain#1",
+        "q3_review#1",
+        "q3_review#0"
+      ],
+      "ranked_vector": [
+        "network#1",
+        "incident#0",
+        "cold_chain#1",
+        "q3_review#1",
+        "q3_review#0"
+      ],
+      "scope": "project"
+    },
+    "ml_nl_webhook": {
+      "ask": "Wanneer stopt het systeem met proberen het eindpunt van een partner te bereiken?",
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "fleet_api#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": 4,
+      "id": "ml_nl_webhook",
+      "latency_ms": 109.05591701157391,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "fleet_api#0",
+        "fleet_api#1",
+        "contract#0",
+        "contract#1",
+        "cold_chain#1"
+      ],
+      "ranked_vector": [
+        "contract#0",
+        "contract#1",
+        "fleet_api#0",
+        "fleet_api#1",
+        "cold_chain#1"
+      ],
+      "scope": "project"
+    },
+    "ml_pt_forklift": {
+      "ask": "Algu\u00e9m pode andar de carona numa empilhadeira?",
+      "category": "multilingual",
+      "error": null,
+      "expected": [
+        "safety#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "ml_pt_forklift",
+      "latency_ms": 84.35154194012284,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "safety#0",
+        "assets#1",
+        "safety#1",
+        "cold_chain#1",
+        "distractor_028#2"
+      ],
+      "ranked_vector": [
+        "safety#0",
+        "assets#1",
+        "safety#1",
+        "cold_chain#1",
+        "distractor_028#2"
+      ],
+      "scope": "project"
+    },
+    "sem_carryover": {
+      "ask": "What happens to holiday I did not use by the end of the year?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "leave#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": 5,
+      "id": "sem_carryover",
+      "latency_ms": 88.68674992118031,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#0",
+        "leave#0",
+        "distractor_011#0",
+        "leave#1",
+        "distractor_018#0"
+      ],
+      "ranked_vector": [
+        "distractor_011#0",
+        "leave#1",
+        "distractor_018#0",
+        "distractor_017#0",
+        "leave#0"
+      ],
+      "scope": "project"
+    },
+    "sem_dover_future": {
+      "ask": "What is going to happen to the people who work at the Kent coast site?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "network#0"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "sem_dover_future",
+      "latency_ms": 109.65533403214067,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#0",
+        "review_note#0",
+        "q3_review#1",
+        "network#1",
+        "assets#1"
+      ],
+      "ranked_vector": [
+        "network#0",
+        "q3_review#1",
+        "network#1",
+        "assets#1",
+        "distractor_035#0"
+      ],
+      "scope": "project"
+    },
+    "sem_ev_cost": {
+      "ask": "How did the battery vans compare with diesel on running cost?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "q3_review#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 2,
+      "hit_rank_vector": 2,
+      "id": "sem_ev_cost",
+      "latency_ms": 88.18775007966906,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "network#1",
+        "q3_review#1",
+        "q3_review#0",
+        "assets#1",
+        "assets#0"
+      ],
+      "ranked_vector": [
+        "network#1",
+        "q3_review#1",
+        "q3_review#0",
+        "network#0",
+        "assets#1"
+      ],
+      "scope": "project"
+    },
+    "sem_forklift_person": {
+      "ask": "Is anyone allowed to ride on a fork lift truck?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "safety#0"
+      ],
+      "failures": [
+        "no expected chunk in the top 5; got safety#1, distractor_010#1, distractor_034#1, distractor_034#2, distractor_022#1"
+      ],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": null,
+      "hit_rank_vector": 1,
+      "id": "sem_forklift_person",
+      "latency_ms": 91.4920000359416,
+      "out_of_scope_returned": [],
+      "passed": false,
+      "ranked_hybrid": [
+        "safety#1",
+        "distractor_010#1",
+        "distractor_034#1",
+        "distractor_034#2",
+        "distractor_022#1"
+      ],
+      "ranked_vector": [
+        "safety#0",
+        "assets#1",
+        "safety#1",
+        "distractor_010#1",
+        "cold_chain#1"
+      ],
+      "scope": "project"
+    },
+    "sem_hotel_cap": {
+      "ask": "What is the most the company will pay for a hotel room in the capital?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "expenses#0",
+        "expenses#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "sem_hotel_cap",
+      "latency_ms": 110.70283397566527,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "expenses#0",
+        "onboarding#1",
+        "expenses#1",
+        "network#1",
+        "distractor_017#0"
+      ],
+      "ranked_vector": [
+        "expenses#0",
+        "expenses#1",
+        "distractor_017#0",
+        "network#1",
+        "distractor_024#2"
+      ],
+      "scope": "project"
+    },
+    "sem_mentor_signoff": {
+      "ask": "Who decides when a new driver is allowed out on their own?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "onboarding#0",
+        "onboarding#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "sem_mentor_signoff",
+      "latency_ms": 88.4842500090599,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "onboarding#0",
+        "cold_chain#1",
+        "onboarding#1",
+        "q3_review#0",
+        "q3_review#1"
+      ],
+      "ranked_vector": [
+        "onboarding#1",
+        "onboarding#0",
+        "cold_chain#1",
+        "distractor_018#0",
+        "distractor_016#1"
+      ],
+      "scope": "project"
+    },
+    "sem_probation_leave": {
+      "ask": "How long do new starters have to wait before they can book holiday?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "leave#0"
+      ],
+      "failures": [
+        "no expected chunk in the top 5; got distractor_027#0, distractor_005#0, distractor_003#1, distractor_027#1, distractor_029#0"
+      ],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": null,
+      "hit_rank_vector": null,
+      "id": "sem_probation_leave",
+      "latency_ms": 89.6280420711264,
+      "out_of_scope_returned": [],
+      "passed": false,
+      "ranked_hybrid": [
+        "distractor_027#0",
+        "distractor_005#0",
+        "distractor_003#1",
+        "distractor_027#1",
+        "distractor_029#0"
+      ],
+      "ranked_vector": [
+        "onboarding#1",
+        "onboarding#0",
+        "distractor_030#0",
+        "distractor_018#0",
+        "distractor_027#0"
+      ],
+      "scope": "project"
+    },
+    "sem_sorter_why": {
+      "ask": "Why did the parcel sorting line keep stopping on the morning of the third?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "incident#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 4,
+      "hit_rank_vector": 2,
+      "id": "sem_sorter_why",
+      "latency_ms": 90.98745789378881,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "assets#0",
+        "q3_review#0",
+        "distractor_015#1",
+        "incident#1",
+        "network#1"
+      ],
+      "ranked_vector": [
+        "incident#0",
+        "incident#1",
+        "assets#1",
+        "distractor_028#2",
+        "distractor_003#2"
+      ],
+      "scope": "project"
+    },
+    "sem_sorter_workaround": {
+      "ask": "What should we do first next time a sorter controller fails?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "incident#2"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "sem_sorter_workaround",
+      "latency_ms": 93.02866703364998,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "incident#2",
+        "assets#1",
+        "incident#0",
+        "incident#1",
+        "network#1"
+      ],
+      "ranked_vector": [
+        "incident#2",
+        "incident#1",
+        "incident#0",
+        "assets#1",
+        "contract#0"
+      ],
+      "scope": "project"
+    },
+    "sem_terminate_repeat": {
+      "ask": "Can we walk away from the maintenance supplier if they keep missing their fix times?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "contract#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 2,
+      "id": "sem_terminate_repeat",
+      "latency_ms": 109.72000006586313,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "contract#1",
+        "contract#0",
+        "incident#2",
+        "incident#1",
+        "distractor_028#2"
+      ],
+      "ranked_vector": [
+        "contract#0",
+        "contract#1",
+        "distractor_028#2",
+        "incident#2",
+        "incident#0"
+      ],
+      "scope": "project"
+    },
+    "sem_thawed": {
+      "ask": "Can frozen goods that warmed up be delivered once they are cold again?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "cold_chain#0",
+        "cold_chain#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "sem_thawed",
+      "latency_ms": 88.40324997436255,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "cold_chain#0",
+        "assets#0",
+        "cold_chain#1",
+        "assets#1",
+        "distractor_003#2"
+      ],
+      "ranked_vector": [
+        "cold_chain#1",
+        "cold_chain#0",
+        "distractor_003#2",
+        "distractor_015#0",
+        "distractor_039#0"
+      ],
+      "scope": "project"
+    },
+    "sem_webhook_giveup": {
+      "ask": "When does the system stop trying to notify a partner's endpoint?",
+      "category": "semantic",
+      "error": null,
+      "expected": [
+        "fleet_api#1"
+      ],
+      "failures": [],
+      "forbidden_docs": [],
+      "forbidden_returned": [],
+      "hit_rank_hybrid": 1,
+      "hit_rank_vector": 1,
+      "id": "sem_webhook_giveup",
+      "latency_ms": 90.04445804748684,
+      "out_of_scope_returned": [],
+      "passed": true,
+      "ranked_hybrid": [
+        "fleet_api#1",
+        "fleet_api#0",
+        "contract#1",
+        "contract#0",
+        "distractor_023#0"
+      ],
+      "ranked_vector": [
+        "fleet_api#1",
+        "fleet_api#0",
+        "contract#1",
+        "contract#0",
+        "distractor_023#0"
+      ],
+      "scope": "project"
+    }
+  },
+  "categories": {
+    "exact_term": {
+      "mrr": 1.0,
+      "passed": 12,
+      "queries": 12,
+      "recall_at_5": 1.0,
+      "vector_only_mrr": 0.8542,
+      "vector_only_recall_at_5": 1.0
+    },
+    "isolation": {
+      "mrr": null,
+      "passed": 3,
+      "queries": 3,
+      "recall_at_5": null,
+      "vector_only_mrr": null,
+      "vector_only_recall_at_5": null
+    },
+    "keyword": {
+      "mrr": 0.9375,
+      "passed": 16,
+      "queries": 16,
+      "recall_at_5": 1.0,
+      "vector_only_mrr": 0.7083,
+      "vector_only_recall_at_5": 0.875
+    },
+    "mixed": {
+      "mrr": 1.0,
+      "passed": 6,
+      "queries": 6,
+      "recall_at_5": 1.0,
+      "vector_only_mrr": 0.9167,
+      "vector_only_recall_at_5": 1.0
+    },
+    "multilingual": {
+      "mrr": 0.5833,
+      "passed": 5,
+      "queries": 6,
+      "recall_at_5": 0.8333,
+      "vector_only_mrr": 0.625,
+      "vector_only_recall_at_5": 0.8333
+    },
+    "semantic": {
+      "mrr": 0.6875,
+      "passed": 10,
+      "queries": 12,
+      "recall_at_5": 0.8333,
+      "vector_only_mrr": 0.725,
+      "vector_only_recall_at_5": 0.9167
+    }
+  },
+  "commit": "80cffc818",
+  "date": "2026-12-19",
+  "metrics": {
+    "errors": 0,
+    "isolation_violations": 0,
+    "mrr": 0.8606,
+    "passed": 52,
+    "queries": 55,
+    "recall_at_1": 0.7885,
+    "recall_at_5": 0.9423,
+    "retrieve_p50_ms": 85.0,
+    "retrieve_p95_ms": 110.0,
+    "vector_only_mrr": 0.7603,
+    "vector_only_recall_at_1": 0.6346,
+    "vector_only_recall_at_5": 0.9231
+  },
+  "settings": {
+    "candidate_multiplier": 10,
+    "chunk_overlap": 300,
+    "chunk_size": 2000,
+    "chunks_total": 131,
+    "distractors": 40,
+    "documents": 51,
+    "embedding_dim": 768,
+    "embedding_model": "google/embeddinggemma-2",
+    "embedding_platform": "aarch64-int8-qnnpack",
+    "lexical_candidates": 20,
+    "lexical_weight": 0.5,
+    "seed": 7,
+    "similarity_threshold": 0.0,
+    "token_budget": 4000,
+    "top_k": 5,
+    "vector_candidates": 50,
+    "vector_weight": 0.5
+  }
+}

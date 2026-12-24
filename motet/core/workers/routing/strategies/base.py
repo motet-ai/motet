@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-30
+Last Modified: 2026-12-17
 
 Description:
     Base routing strategy interface for the Motet distributed framework.
@@ -14,7 +14,6 @@ Description:
 Dependencies:
     - abc: Abstract base classes
     - pydantic: Data validation and serialization
-    - enum: Enumeration types
     - typing: Type hints and annotations
 
 Usage:
@@ -36,15 +35,6 @@ Notes:
 from abc import ABC, abstractmethod
 from pydantic import BaseModel, Field
 from typing import Dict, List, Optional, Any
-from enum import Enum
-
-
-class RoutingPriority(Enum):
-    """Priority levels for routing decisions"""
-    LOW = 1
-    NORMAL = 5
-    HIGH = 8
-    CRITICAL = 10
 
 
 class WorkerScore(BaseModel):
@@ -60,7 +50,6 @@ class RoutingContext(BaseModel):
     command_type: str
     # The component the command belongs to (``motet.core.workers.components.component_of``).
     component: str
-    priority: RoutingPriority
     timeout_seconds: int
     tenant_id: Optional[str] = None
     principal_id: Optional[str] = None
@@ -70,10 +59,8 @@ class RoutingContext(BaseModel):
     require_specific_worker: bool = False
     target_worker_id: Optional[str] = None
     
-    # Worker targeting fields (ADR-0025)
-    preferred_worker_ids: List[str] = Field(default_factory=list)  # Preferred workers in order
-    worker_affinity: Optional[str] = None  # Affinity key for consistent worker selection
-    avoid_worker_ids: List[str] = Field(default_factory=list)  # Workers to avoid
+    # Workers this command must not go to (a reclaimed command avoids the one it was taken from)
+    avoid_worker_ids: List[str] = Field(default_factory=list)
     
     # Pool type preference (ADR-0033)
     preferred_pool_type: Optional[str] = None  # "high_concurrency", "process", or None
@@ -89,7 +76,6 @@ class RoutingContext(BaseModel):
         return cls(
             command_type=command.get_command_type(),
             component=component_of(command.get_command_type(), getattr(command, "data", None), tenant_id=tenant_id),
-            priority=RoutingPriority(getattr(command.distributed_context, 'priority', 5)),
             timeout_seconds=getattr(command.distributed_context, 'timeout_seconds', 60),
             tenant_id=tenant_id,
             principal_id=getattr(
@@ -100,9 +86,6 @@ class RoutingContext(BaseModel):
             max_cost=getattr(command, 'max_cost', None),
             require_specific_worker=getattr(command, 'require_specific_worker', False),
             target_worker_id=getattr(command.distributed_context, 'target_worker_id', None),
-            # Worker targeting fields (ADR-0025)
-            preferred_worker_ids=getattr(command.distributed_context, 'preferred_worker_ids', []),
-            worker_affinity=getattr(command.distributed_context, 'worker_affinity', None),
             avoid_worker_ids=getattr(command.distributed_context, 'avoid_worker_ids', []),
             # Pool type preference (ADR-0033)
             preferred_pool_type=getattr(command.distributed_context, 'preferred_pool_type', None),

@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Top-level React application for the Chat Explorer UI. This file is the main
@@ -53,7 +53,8 @@
  *     - A turn waiting for approval (the organization's tool policy) shows a
  *       card above the composer until an approver decides (ApprovalNotice);
  *       the tab's one records feed (RecordsFeedProvider) tells it when the
- *       person's requests or the resumed turn change
+ *       person's requests or the resumed turn change; after a decision the
+ *       thread shows the resumed turn as it runs (followResumedTurn)
  *     - When one of the chat's workspaces stopped being kept running (its
  *       job finished, its end time came, someone stopped it), one line
  *       above the composer says so on the person's return
@@ -157,6 +158,7 @@ import {
   shouldQueueAutoTitle,
   shouldQueueAutoTitleFromSend,
 } from "./hooks/conversationHistoryApply";
+import { mentionsIn, mentionsLast, shortTitle, type Mention, type MentionRow } from "./api/mentions";
 import {
   effectiveOverridesForRequest,
   useRequestContext,
@@ -164,6 +166,7 @@ import {
   SignedOutPage,
   NotInOrganizationPage,
   usePathOrganization,
+  organizationBasePath,
   markSignedOut,
   clearSignedOutFlag,
   wasSignedOut,
@@ -188,6 +191,8 @@ import { LeftSidebar } from "./components/LeftSidebar";
 import { RightSidebar, type RailExtraView, type RailViewKey } from "./components/RightSidebar";
 import { BulbOffOutlined } from "./components/icons";
 import { ChatInputArea } from "./components/ChatInputArea";
+import { BackgroundCalls } from "./components/BackgroundCalls";
+import { QueuedMessages } from "./components/QueuedMessages";
 import { ChatThread } from "./components/ChatThread";
 import { TurnErrorNotice } from "./components/TurnErrorNotice";
 import { RenameModal } from "./components/RenameModal";
@@ -250,6 +255,7 @@ type ModelInfo = {
   supported_builtin_tools: string[];
   requires_api_key?: boolean;
   has_api_key?: boolean;
+  available?: boolean;
 };
 
 type SurfacesListResponse = {
@@ -293,6 +299,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     userOrganizationName,
     userTenantId,
     userProjectId,
+    userIsAdmin,
     handleSsoLogin,
     authorizedMessages,
     openOAuthPopup,
@@ -381,6 +388,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     handleNewConversation,
     handleConversationChange,
     openConversation,
+    keepOpenConversation,
     handleRenameConversation,
     handleRenameSubmit,
     handleDeleteConversation,
@@ -448,7 +456,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     }
   }, [narrow]);
   const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
-  // Auto in the picker/request when the saved model is gone or uncredentialed.
+  // Auto in the picker/request when the saved model is gone or unavailable.
   // Stored overrides stay intact so the choice returns when the catalog can use it.
   const requestOverrides = useMemo(
     () => effectiveOverridesForRequest(overrides, availableModels),
@@ -670,6 +678,16 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     [openConversation, applyConversationTurnAgent]
   );
 
+  // A chat a new-chat card created: it keeps the model and thinking of the one it came from.
+  const openStartedConversation = useCallback(
+    (id: string, opts?: { title?: string; agentId?: string }) => {
+      seedNewConversation(id);
+      openConversationWithTurnAgent(id, opts);
+      void refreshConversationList();
+    },
+    [seedNewConversation, openConversationWithTurnAgent, refreshConversationList]
+  );
+
   const handleSelectConversation = useCallback(
     (key: string) => {
       handleConversationChange(key);
@@ -716,6 +734,12 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     storeMessages,
     bubbleListItems,
     onRequest,
+    sendWhileRunning,
+    messageQueue,
+    backgroundCalls,
+    sendQueuedNow,
+    editQueued,
+    deleteQueued,
     isRequesting,
     stopRequest,
     requestContext,
@@ -723,6 +747,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     thinkingState,
     historyError,
     reloadHistory,
+    followResumedTurn,
     hasOlderHistory,
     loadingOlderHistory,
     olderHistoryError,
@@ -731,6 +756,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     stoppedTurnCostUsd,
     storeReadyKey,
     inFlightConversationIds,
+    startedFrom,
   } = useMotetChat(
     requestAuth,
     conversationId,
@@ -749,7 +775,8 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     authorizedMessages,
     openOAuthPopup,
     openConversationWithTurnAgent,
-    applyConversationTurnAgent
+    applyConversationTurnAgent,
+    openStartedConversation
   );
   // A stopped turn has no end event; its cost comes from the conversation rollup.
   const turnCostUsd =
@@ -934,7 +961,8 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
 
   const applyAutoTitle = (key: string, content: string) => {
     const currentConv = conversations.find((c: any) => c.key === key);
-    const title = autoTitleFromUserText(content);
+    const named = conversations.filter((c: any) => c.key !== key).map((c: any) => shortTitle(String(c.label || "").trim()));
+    const title = autoTitleFromUserText(mentionsLast(content, named));
     if (!title) return;
     if (currentConv) {
       setConversation(key, { ...currentConv, label: title });
@@ -987,9 +1015,21 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
     refreshConversationList();
   }, [inFlightConversationIds, persistConversationTitle, refreshConversationList]);
 
+  // A list that arrives while a message is being written does not move the person to another conversation.
+  const writing = Boolean(inputValue.trim()) || attachmentList.length > 0 || draftUploads.length > 0;
+  useEffect(() => {
+    if (writing) keepOpenConversation();
+  }, [writing, keepOpenConversation]);
+
   // ─────────────────────────────────────────────────────────────────────────────
   // EVENT HANDLERS
   // ─────────────────────────────────────────────────────────────────────────────
+
+  /** The model settings the running turn started with. */
+  const turnOverridesRef = useRef<string>("");
+  const showQueueError = (error: unknown) => {
+    message.error(chatTurnErrorFromUnknown(error).message);
+  };
 
   /**
    * Handles sending a chat message.
@@ -997,17 +1037,17 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
    * - Packages attachments metadata with the message
    * - Clears input state after sending
    * - Blocks sending if user is not authenticated
+   * - While a turn runs the message joins it, or with ``queue`` waits for a
+   *   turn of its own; one that is refused comes back to the input
    */
-  const handleSend = () => {
+  /** Conversations picked with @ since the last message; only those its text still names are sent. */
+  const pickedMentionsRef = useRef<Mention[]>([]);
+  const handleSend = (queue = false) => {
     // Block sending if user is not authenticated
     if (!isAuthenticated(auth)) {
       setShowAuthModal(true);
       return;
     }
-    if (isRequesting) {
-      return;
-    }
-
     const trimmed = String(inputValue || "").trim();
     // Attachments validation is handled in ChatInputArea or here?
     // ChatInputArea checks for "uploading" status.
@@ -1027,7 +1067,10 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
       applyAutoTitle(activeConversationKey, trimmed);
     }
 
-    onRequest({
+    const mentions = mentionsIn(trimmed, pickedMentionsRef.current);
+    pickedMentionsRef.current = [];
+    const request = {
+      ...(mentions.length > 0 ? { mentions: mentions.map((conversation_id) => ({ conversation_id })) } : {}),
       messages: [{
         role: "user",
         content: trimmed,
@@ -1041,7 +1084,21 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
         } : {})
       }],
       ...requestContext
-    });
+    };
+    if (!isRequesting) {
+      turnOverridesRef.current = JSON.stringify(requestOverrides ?? null);
+      onRequest(request);
+    } else {
+      const attached = attachmentList;
+      if (!queue && turnOverridesRef.current && turnOverridesRef.current !== JSON.stringify(requestOverrides ?? null)) {
+        message.info("The running turn keeps the model and thinking it started with. Your change applies from the next turn.");
+      }
+      sendWhileRunning(request, queue).catch((error: unknown) => {
+        message.error(chatTurnErrorFromUnknown(error).message);
+        setInputValue((now) => now || trimmed);
+        setAttachmentList((now) => (now.length > 0 ? now : attached));
+      });
+    }
 
     setInputValue("");
     setAttachmentList([]);
@@ -1145,6 +1202,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
           selectedAgentId={selectedAgentId}
           onSelectAgentId={handleSelectHeaderAgent}
           onOpenLockbox={() => openRailView("lockbox")}
+          manageHref={userIsAdmin ? organizationBasePath("/manage", userTenantId || "") : null}
           onOpenSupport={auth.jwt && auth.jwt.trim().length > 20 && conversationId ? () => setSupportOpen(true) : undefined}
           narrow={narrow}
         />
@@ -1202,6 +1260,23 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
                   <Text strong className="conversation-header-name" ellipsis={{ tooltip: headerTitle }}>
                     {headerTitle}
                   </Text>
+                  {startedFrom ? (
+                    startedFrom.exists === false ? (
+                      <Text type="secondary" style={{ fontSize: 12 }}>From a deleted chat</Text>
+                    ) : (
+                      <Button
+                        type="link"
+                        size="small"
+                        className="conversation-header-origin"
+                        title={startedFrom.title ?? undefined}
+                        onClick={() => openConversationWithTurnAgent(startedFrom.conversation_id, {
+                          title: startedFrom.title ?? undefined,
+                        })}
+                      >
+                        From “{startedFrom.title || "another chat"}”
+                      </Button>
+                    )
+                  ) : null}
                   {thinkingState && (
                     <Badge
                       status="processing"
@@ -1279,19 +1354,33 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
                   conversationId={conversationId}
                   turnKey={bubbleListItems.length}
                   onResumed={reloadHistory}
+                  onFollow={followResumedTurn}
+                  chats={conversations}
+                  onOpenChat={(id, title) => openConversationWithTurnAgent(id, { title })}
                 />
                 <KeepAwakeEndedNotice
                   headers={memoryHeaders}
                   conversationId={conversationId}
                   turnKey={bubbleListItems.length}
                 />
+                <BackgroundCalls count={backgroundCalls} />
+                <QueuedMessages
+                  queue={messageQueue}
+                  onSendNow={(id) => sendQueuedNow(id).catch(showQueueError)}
+                  onEdit={(id, text) => editQueued(id, text).catch(showQueueError)}
+                  onDelete={(id) => deleteQueued(id).catch(showQueueError)}
+                />
                 <ChatInputArea
+                  mentionRows={conversations as MentionRow[]}
+                  conversationId={activeConversationKey}
+                  onMention={(picked) => { pickedMentionsRef.current = [...pickedMentionsRef.current, picked]; }}
                   token={token}
                   compact={narrow}
                   inputValue={inputValue}
                   setInputValue={setInputValue}
                   isRequesting={isRequesting}
-                  onSend={handleSend}
+                  onSend={() => handleSend()}
+                  onQueue={() => handleSend(true)}
                   onStop={stopRequest}
                   showAttachments={showAttachments}
                   setShowAttachments={setShowAttachments}

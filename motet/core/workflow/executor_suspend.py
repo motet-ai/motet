@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-17
 
 Description:
     Enter-pause path for WorkflowExecutor (issue #149 / #189): classify level
@@ -74,14 +74,15 @@ class WorkflowSuspendMixin:
 
     @staticmethod
     def _gate(motet: Any, calls: List[Dict[str, Any]], *, check_approved: bool) -> Any:
-        """``call_gate.gate_calls`` for the run's person and agent (a sub-agent's run is held to its parent's rules);
+        """``call_gate.gate_calls`` for the run's person and agent (the command's oversight agent: the agent
+        whose turn the run is part of, none for a run no agent's turn started);
         in a schedule's fire a tool that asks the person does not wait (it is refused where it runs)."""
         from motet.core.distributed.task_control import fire_of
         from motet.core.oversight.approvals import approved_for_task
         from motet.core.oversight.call_gate import CallContext, gate_calls
-        from motet.core.oversight.tool_policy import policy_agent_id
+        from motet.core.oversight.oversight_agent import oversight_agent_id
 
-        agent_id = policy_agent_id(motet)
+        agent_id = oversight_agent_id(motet)
         tenant_id, task_id = getattr(motet, "tenant_id", None), getattr(motet, "task_id", None)
         ctx = CallContext(tenant_id=tenant_id, principal_id=getattr(motet, "principal_id", None),
                           conversation_id=getattr(motet, "conversation_id", None),
@@ -484,7 +485,7 @@ class WorkflowSuspendMixin:
         """
         from motet.core.oversight.approvals import Waits, approval_frame, request_approval
         from motet.core.oversight.call_gate import Gated
-        from motet.core.oversight.tool_policy import policy_agent_id
+        from motet.core.oversight.oversight_agent import oversight_agent_id
 
         calls = [{"tool_call_id": i.interaction_id, "tool_name": i.tool_name or "",
                   "parameters": dict(i.parameters or {})} for i in interactions]
@@ -499,7 +500,7 @@ class WorkflowSuspendMixin:
         deciders = gate.deciders(author_confirms=by_author)
         approval = request_approval(
             motet, checkpoint_id=workflow_run_id, calls=calls, gated_ids={c["tool_call_id"] for c in calls},
-            agent_id=policy_agent_id(motet), waits=Waits.WORKFLOW, workflow_run_id=workflow_run_id,
+            agent_id=oversight_agent_id(motet), waits=Waits.WORKFLOW, workflow_run_id=workflow_run_id,
             deciders=deciders, notes=gate.notes)
         return approval_frame(approval, gate.notes)
 

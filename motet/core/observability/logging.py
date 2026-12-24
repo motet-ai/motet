@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-17
 
 Description:
     Logging configuration system for the Motet distributed framework.
@@ -117,7 +117,6 @@ PER_OPERATION_DEBUG_EVENTS = frozenset({
     "worker_router_filter_trace",
     "worker_router_get_all_workers_result",
     "worker_router_pool_type_preference_applied",
-    "worker_router_preferred_workers_found",
     "worker_communicator_result_rehydrated",
 })
 

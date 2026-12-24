@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-23
 
 Description:
     Schedule command tool for the Motet distributed framework.
@@ -72,6 +72,7 @@ Usage:
     })
 
 Notes:
+    - ``describe_call`` words a waiting call for its approval card.
     - Registered with ``asks_person``: each call waits for the person's
       approval (``oversight.call_gate``) and is refused where nothing can
       wait for them, unless the organization's tool policy allows the tool
@@ -109,6 +110,10 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from motet.core.oversight.call_summary import (
+    CallSummary, SummaryLine, command_words, instant_line, one_line, other_agent, quoted, step_lines,
+)
 
 from ..registry import ToolRegistry, get_runtime_stack, get_tool_execution_context
 
@@ -175,13 +180,7 @@ class ScheduleCommandParams(BaseModel):
     )
     # Command parameters
     timeout_seconds: int = Field(default=300, description="Command timeout in seconds")
-    priority: int = Field(default=5, ge=1, le=10, description="Command priority (1-10, higher is more important)")
     max_retries: int = Field(default=3, ge=0, description="Maximum retry attempts")
-    # Worker targeting
-    target_worker_id: Optional[str] = Field(default=None, description="Force execution on specific worker ID")
-    preferred_worker_ids: Optional[List[str]] = Field(default=None, description="Preferred worker IDs in order")
-    worker_affinity: Optional[str] = Field(default=None, description="Affinity key for consistent worker selection")
-    avoid_worker_ids: Optional[List[str]] = Field(default=None, description="Worker IDs to avoid")
 
 
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -346,12 +345,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
             max_executions=parsed.max_executions,
             recurring_until=recurring_until_dt,
             timeout_seconds=parsed.timeout_seconds,
-            priority=parsed.priority,
             max_retries=parsed.max_retries,
-            target_worker_id=parsed.target_worker_id,
-            preferred_worker_ids=parsed.preferred_worker_ids or [],
-            worker_affinity=parsed.worker_affinity,
-            avoid_worker_ids=parsed.avoid_worker_ids or [],
             schedule_context=schedule_context,
             conversation_id=conversation_id,
             tenant_id=tenant_id,
@@ -540,6 +534,55 @@ def accounts_waiting(schedule_id: str, tenant_id: Optional[str], conversation_id
     }
 
 
+def describe_call(params: Dict[str, Any]) -> CallSummary:
+    """A schedule in words for its approval card: when it runs, when it ends and what it does."""
+    from motet.core.orchestration.scheduling.cron_utils import describe_recurrence, duration_words
+
+    parsed = ScheduleCommandParams(**params)
+    kind = parsed.schedule_type.strip().lower()
+    when: List[SummaryLine] = []
+    if kind == "immediate":
+        when.append(SummaryLine("Runs", "Once, as soon as it is approved"))
+    elif kind == "delayed" and parsed.scheduled_at:
+        when.append(instant_line("Runs once at", datetime.fromisoformat(parsed.scheduled_at)))
+    elif kind == "delayed" and parsed.delay_seconds is not None:
+        when.append(SummaryLine("Runs", f"Once, {duration_words(parsed.delay_seconds)} after it is approved"))
+    elif kind == "recurring" and (parsed.cron_expression or parsed.interval_seconds):
+        words = describe_recurrence(parsed.cron_expression, parsed.interval_seconds, parsed.timezone)
+        if not parsed.cron_expression:
+            words = f"{words}, starting when approved"
+        when.append(SummaryLine("Runs", words))
+    else:
+        raise ValueError(f"no timing to describe for schedule_type {parsed.schedule_type!r}")
+    if parsed.max_executions:
+        runs = parsed.max_executions
+        when.append(SummaryLine("Stops after", f"{runs} run{'' if runs == 1 else 's'}"))
+    if parsed.recurring_until:
+        when.append(instant_line("Stops at", datetime.fromisoformat(parsed.recurring_until)))
+    if kind == "recurring" and not parsed.max_executions and not parsed.recurring_until:
+        when.append(SummaryLine("Stops", "When you cancel it"))
+
+    data = parsed.command_data
+    words, given = command_words(parsed.command_type, data)
+    words = words[:1].upper() + words[1:]
+    if parsed.command_type == "core.agent_turn" and given:
+        what = [SummaryLine(words, given)]  # "Asks the agent: “…”"
+    else:
+        what = [SummaryLine("What it does", f"{words}\n{given}" if given else words)]
+    if parsed.command_type == "core.workflow_execution":
+        what.extend(step_lines(data.get("workflow_steps")))
+    context = parsed.context or {}
+    agent = other_agent(context.get("agent_id"))
+    if agent:
+        what.append(SummaryLine("As the agent", agent))
+    model = parsed.model_name or context.get("model_name") or parsed.model_profile_name \
+        or context.get("model_profile_name")
+    if model:
+        what.append(SummaryLine("With the model", one_line(model, 80)))
+    title = f"Schedule {quoted(parsed.name, 80)}" if parsed.name else "Schedule a task"
+    return CallSummary(title, (*when, *what))
+
+
 def _fmt(res: Dict[str, Any]) -> str:
     """Format result for observation."""
     if "error" in res:
@@ -605,6 +648,7 @@ def register(registry: ToolRegistry) -> None:
         presentation={"activity": "Scheduling a task"},
         # A schedule keeps acting as the person after the chat ends: the person says yes to each one.
         asks_person=True,
+        describe_call=describe_call,
     )
 
 

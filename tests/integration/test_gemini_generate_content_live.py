@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-24
 
 Description:
     Live integration test for `GeminiGenerateContentAdapter` (native Gemini API).
@@ -41,7 +41,7 @@ def test_gemini_generate_content_adapter_complete_live() -> None:
     from motet.core.models.adapters.providers.gemini_generate_content import GeminiGenerateContentAdapter
     from motet.core.types import LLMRequest, Message
 
-    model_name = os.getenv("MOTET_GEMINI_MODEL_NAME", "gemini-2.5-flash")
+    model_name = os.getenv("MOTET_GEMINI_MODEL_NAME", "gemini-3.5-flash-lite")
 
     adapter = GeminiGenerateContentAdapter(
         provider="gemini",

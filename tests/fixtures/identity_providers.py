@@ -5,16 +5,19 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-18
 
 Description:
     What tests of an organization's identity providers share: a signing
     key with its public JWK, a token signed with it, a provider record
-    with sensible fields, and an in-memory ``IdentityProviderRecord``.
+    with sensible fields, an in-memory ``IdentityProviderRecord``, and an
+    in-memory ``PrincipalCutoffRecord`` (who the API refuses whatever
+    token they hold).
 
 Dependencies:
     - cryptography / PyJWT: the keys and the tokens
     - motet.core.security.identity_providers: the record's interface
+    - motet.core.security.principal_cutoffs: the cut-off record's interface
 
 Usage:
     from tests.fixtures.identity_providers import MemoryProviderRecord, a_provider, signed, signing_key
@@ -43,6 +46,7 @@ from motet.core.security import identity_providers
 from motet.core.security.identity_providers import (
     IdentityProvider, IdentityProviderConflict, IdentityProviderRecord, provider_from_fields,
 )
+from motet.core.security.principal_cutoffs import Cutoff, PrincipalCutoffRecord
 
 ISSUER = "https://login.acme.example"
 AUDIENCE = "acme-portal"
@@ -148,3 +152,37 @@ def install(*providers: IdentityProvider) -> MemoryProviderRecord:
         record.rows[(provider.tenant_id, provider.provider_id)] = provider
     identity_providers.forget_providers()
     return record
+
+
+class MemoryCutoffRecord(PrincipalCutoffRecord):
+    """``catalog.principal_cutoffs`` in a dict of ``Cutoff`` by (organization, principal)."""
+
+    def __init__(self) -> None:
+        self.rows: Dict[Tuple[str, str], Cutoff] = {}
+        self.reads = 0
+        self.fail: Optional[Exception] = None
+
+    def _check(self) -> None:
+        if self.fail is not None:
+            raise self.fail
+
+    def cutoff(self, tenant_id: str, principal_id: str) -> Optional[Cutoff]:
+        self.reads += 1
+        self._check()
+        return self.rows.get((tenant_id, principal_id))
+
+    def disable(self, tenant_id: str, principal_id: str, *, actor: str) -> None:
+        self._check()
+        held = self.rows.get((tenant_id, principal_id))
+        self.rows[(tenant_id, principal_id)] = Cutoff(True, held.revoked_before if held else None)
+
+    def enable(self, tenant_id: str, principal_id: str, *, actor: str) -> None:
+        self._check()
+        held = self.rows.get((tenant_id, principal_id))
+        if held is not None and held.disabled:
+            self.rows[(tenant_id, principal_id)] = Cutoff(False, time.time())
+
+    def revoke(self, tenant_id: str, principal_id: str, *, actor: str) -> None:
+        self._check()
+        held = self.rows.get((tenant_id, principal_id))
+        self.rows[(tenant_id, principal_id)] = Cutoff(bool(held and held.disabled), time.time())

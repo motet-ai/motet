@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-22
 
 Description:
     When a sub-agent (``core.spawn_agents``) calls a tool that needs
@@ -33,7 +33,13 @@ Description:
     read from the marks themselves, and the resume is claimed by one more
     ``HSETNX``, so exactly one of them resumes the parent.
 
+    A sub-agent that works in the background (``core.spawn_agents`` with
+    ``wait: false``) has no fan-in to complete: its link
+    (``link_background``) names its parent's work record instead, and
+    ``core.resume_subagent`` reports there (``background_subagents``).
+
 Dependencies:
+    - .background_subagents: where a sub-agent reports that its parent does not wait for
     - motet.core.privacy.sealed_record: sub-agent results are content, sealed under the tenant's key
     - motet.core.orchestration.turn.runtime: resume_turn for the sub-agent
     - motet.core.distributed.redis_manager: the tenant's working set
@@ -48,6 +54,9 @@ Notes:
     - The records live as long as an approval's checkpoint (26 hours), and
       are change-logged with that expiry, so a rebuilt Valkey still holds
       the wait a rebuilt parent checkpoint points at.
+    - A sub-agent holds its conversation while it runs (``subagent_turn``)
+      and not while it waits: a message the person sends then starts a turn
+      of its own, and the resumed sub-agent waits for that one to end.
     - A sub-agent that needs a second approval suspends again in its own
       conversation; the parent keeps waiting on that conversation.
 """
@@ -57,16 +66,16 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import structlog
 from pydantic import Field
 
 from motet import motet
 from motet.core.commands.base_command_data import BaseCommandData
+from motet.core.commands.open_to import OpenTo
 from motet.core.distributed.tenant_keys import tenant_key
 from motet.core.utils.redis_decode import redis_text
-from motet.core.workers.observers import EventPriority
 
 logger = structlog.get_logger(__name__)
 
@@ -241,6 +250,20 @@ def link_children(motet: Any, *, wait_id: str, parent_checkpoint_id: str, child_
     return complete
 
 
+def link_background(motet: Any, waits_on: str, to: Mapping[str, str]) -> None:
+    """Background work waits for an approval: where it reports once it is resumed.
+
+    ``waits_on`` is what the decision resumes: a sub-agent's conversation, or a call's workflow run.
+    """
+    _put_string(_identity(motet)["tenant_id"], _link_logical(waits_on), json.dumps({"reports_to": dict(to)}))
+
+
+def background_link(tenant_id: str, waits_on: str) -> Optional[Dict[str, str]]:
+    """Where resumed background work reports; None when what it resumes is no background work."""
+    linked = _redis().get(link_key(tenant_id, waits_on))
+    return (json.loads(redis_text(linked)).get("reports_to") if linked is not None else None) or None
+
+
 def record_child_result(motet: Any, child_cid: str, raw: Any) -> Optional[Dict[str, Any]]:
     """Keep a resumed sub-agent's result; the parent's link when this result completes the wait, else None."""
     ident = _identity(motet)
@@ -268,21 +291,31 @@ def child_results(motet: Any, child_cids: Sequence[str]) -> Dict[str, Any]:
 
 
 def resume_parent(link: Dict[str, Any]) -> str:
-    """Start the parent turn's resume as its person (a new task); the task id."""
-    from motet.core.distributed.task_control import register_live_task
+    """Start the resume of the turn that waits, as its person (a new task); the task id.
+
+    A sub-agent's own loop can wait too, for work it started: it resumes as a sub-agent, and its parent hears of it.
+    """
+    from motet.core.distributed.task_control import append_cancel_scope, register_live_task
     from motet.core.orchestration.turn.resume_agent_turn import ResumeAgentTurnData, resume_agent_turn
+    from motet.core.security.user_grant_token import unverified_claims
     from motet.core.workers.command_invoker import new_global_invoker
 
     task_id = str(uuid.uuid4())
     # A root command of its own, though built inside the sub-agent's resume: the parent turn is not
     # that command's child (it stores the person's message and has its own cancel scope).
-    command = resume_agent_turn(
+    resume, data = (resume_subagent, ResumeSubagentData(checkpoint_id=link["parent_checkpoint_id"], approval_id=None)) \
+        if link.get("subagent") else (resume_agent_turn, ResumeAgentTurnData(checkpoint_id=link["parent_checkpoint_id"]))
+    command = resume(
         task_id=task_id, conversation_id=link.get("conversation_id") or None, tenant_id=link["tenant_id"],
         principal_id=link["principal_id"], project_id=link.get("project_id") or "default",
-        cancel_scopes=[], data=ResumeAgentTurnData(checkpoint_id=link["parent_checkpoint_id"]),
+        cancel_scopes=[], data=data,
     )
     ctx = command.distributed_context
     ctx.parent_command_id = None  # the constructor fills a None from the running command
+    if ctx.user_grant is not None:
+        # A seat mints no grant: this command carries the person's grant from the command running here. A worker
+        # takes a grant only where its root is the command or one of its cancel scopes.
+        ctx.cancel_scopes = append_cancel_scope(ctx.cancel_scopes, str(unverified_claims(ctx.user_grant).get("root") or ""))
     register_live_task(task_id, tenant_id=link["tenant_id"], project_id=ctx.project_id, principal_id=ctx.principal_id,
                        conversation_id=ctx.conversation_id, command_type=str(command.get_command_type()),
                        root_command_id=command.command_id, status="starting")
@@ -290,6 +323,19 @@ def resume_parent(link: Dict[str, Any]) -> str:
     logger.info("subagent_wait_parent_resumed", tenant_id=link["tenant_id"], wait_id=link.get("wait_id"),
                 parent_checkpoint_id=link["parent_checkpoint_id"], task_id=task_id)
     return task_id
+
+
+def _before(motet: Any, checkpoint_id: str) -> Tuple[List[str], str]:
+    """What the person told the sub-agent before it waited for the approval, and its task, from its checkpoint."""
+    from motet.core.checkpoints import load_turn_checkpoint
+    from motet.core.orchestration.turn.subagent_turn import told_by_person
+    from motet.core.types import Message
+
+    checkpoint = load_turn_checkpoint(tenant_id=getattr(motet, "tenant_id", None), checkpoint_id=checkpoint_id,
+                                      project_id=getattr(motet, "project_id", None) or "default")
+    history = (checkpoint.conversation_history if checkpoint is not None else None) or []
+    told = told_by_person([m if isinstance(m, Message) else Message.model_validate(m) for m in history])
+    return told, str(checkpoint.input or "") if checkpoint is not None else ""
 
 
 class ResumeSubagentData(BaseCommandData):
@@ -304,27 +350,51 @@ class ResumeSubagentData(BaseCommandData):
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     description="Resume a sub-agent's turn after an approval decision; when the last waiting sub-agent finishes, resume its parent turn.",
     timeout_seconds=600,
-    priority=EventPriority.HIGH,
     streaming_enabled=True,
+    # Only the wait for a newer turn in the sub-agent's conversation suspends; the body then runs in one slice.
+    resumable=True,
 )
 def resume_subagent(data: ResumeSubagentData) -> Dict[str, Any]:
     """Re-enter the sub-agent's loop; keep its result for the parent, and resume the parent when it is the last."""
+    from motet.core.agents.registry import CORE_SUBAGENT_ID
     from motet.core.commands.decorator import get_motet_context
+    from motet.core.orchestration.turn.background_subagents import report, report_failure, report_resumed
     from motet.core.orchestration.turn.runtime import ResumeTurnData, resume_turn
     from motet.core.orchestration.turn.runtime.result import TurnResultKind, coerce_turn_result
+    from motet.core.orchestration.turn.subagent_turn import finish_subagent
+    from motet.core.orchestration.turn.turn_inbox import RESUME_WAIT_SECONDS, enter_conversation
 
     ctx = get_motet_context()
-    result = coerce_turn_result(resume_turn(ResumeTurnData(
-        checkpoint_id=data.checkpoint_id, observations=list(data.observations or []), approval_id=data.approval_id,
-        parameter_overrides=dict(data.parameter_overrides or {}), orchestrated=True,
-    )))
-    payload = result.payload if isinstance(result.payload, dict) else {"final_response": str(result.payload or "")}
+    child_cid = str(getattr(ctx, "conversation_id", "") or "")
+    to = background_link(_identity(ctx)["tenant_id"], child_cid)
+    if to and not report_resumed(ctx, to):
+        return {"suspended": False, "child_conversation_id": child_cid, "dropped": True}
+    inbox = enter_conversation(ctx, agent_id=CORE_SUBAGENT_ID, suspension_id=data.checkpoint_id,
+                               wait_seconds=RESUME_WAIT_SECONDS)
+    ctx._continuation_journal = None  # nothing below is replayed
+    task = ""
+    try:
+        told, task = _before(ctx, data.checkpoint_id)
+        result = coerce_turn_result(resume_turn(ResumeTurnData(
+            checkpoint_id=data.checkpoint_id, observations=list(data.observations or []), approval_id=data.approval_id,
+            parameter_overrides=dict(data.parameter_overrides or {}), orchestrated=True,
+        )))
+        payload = result.payload if isinstance(result.payload, dict) else {"final_response": str(result.payload or "")}
+        payload = finish_subagent(ctx, payload, told_before=told)
+    except Exception as exc:
+        inbox.abandon(stored=False)
+        if to:
+            report_failure(ctx, to, task=task, error=exc)
+        raise
+    if to:
+        report(ctx, to, task=task, raw=payload)
+        return {"suspended": result.kind is TurnResultKind.SUSPENDED, "child_conversation_id": child_cid}
     if result.kind is TurnResultKind.SUSPENDED:
         logger.info("subagent_waiting_again", checkpoint_id=data.checkpoint_id)
         return {"suspended": True, "checkpoint_id": payload.get("checkpoint_id")}
-    child_cid = str(getattr(ctx, "conversation_id", "") or "")
     link = record_child_result(ctx, child_cid, payload)
     resumed_task = resume_parent(link) if link is not None else None
     return {"suspended": False, "child_conversation_id": child_cid, "parent_resumed": bool(resumed_task),
@@ -332,6 +402,6 @@ def resume_subagent(data: ResumeSubagentData) -> Dict[str, Any]:
 
 
 __all__ = [
-    "ResumeSubagentData", "child_results", "link_children", "load_wait", "record_child_result", "resume_parent",
-    "resume_subagent", "store_wait", "waiting_child",
+    "ResumeSubagentData", "background_link", "child_results", "link_background", "link_children", "load_wait",
+    "record_child_result", "resume_parent", "resume_subagent", "store_wait", "waiting_child",
 ]

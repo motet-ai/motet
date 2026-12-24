@@ -4,7 +4,7 @@ Token usage is converted to estimated USD, aggregated per tenant, and capped **b
 
 ## Metering
 
-Streaming and non-streaming calls record prompt, output, cache, and reasoning tokens, normalized across providers. Pricing ships with each registered **cloud** chat and reasoning model (including cache-read discounts) and with the image model. Local models are unpriced.
+Streaming and non-streaming calls record prompt, output, cache, and reasoning tokens, normalized across providers. Pricing ships with each registered **cloud** chat and reasoning model (including cache-read discounts) and with the image model. A model endpoint's model is priced as its declaration says and is unpriced without one: an unpriced call records no cost and adds nothing to a dollar budget.
 
 The image models (`core.image_generation`: `gpt-image-2.6-sunburst`, the default, `gpt-image-2.6-flare` and `gpt-image-2`) are $5 per MTok of input and $30 per MTok of image output. What an image costs is set by its quality: on `gpt-image-2.6-flare` at 1024x1024, measured 2026-12-09, `low` is about $0.025 and `medium` about $0.044; left to the model, an ordinary request cost $0.094. A request that names no quality is drawn at `medium` (`MOTET_IMAGE_DEFAULT_QUALITY`). On `gpt-image-2` the same request cost $0.006 with no quality named, so an image costs about seven times what it did. The adapter reports one input count, so the source images of an edit, which OpenAI charges at $8 per MTok, are priced at the $5 text rate: an edit's recorded cost is under what OpenAI charges by $3 per MTok of source image. Not built: a separate rate for image input tokens (G452).
 

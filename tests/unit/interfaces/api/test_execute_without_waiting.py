@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-19
+Last Modified: 2026-12-21
 
 Description:
     ``POST /api/v1/commands/{type}/execute`` and ``POST /api/v1/workflows/execute``
@@ -63,7 +63,7 @@ def started(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
                                                                           "_envelope": json.dumps(message_data)})
     monkeypatch.setattr("motet.core.security.envelope_decode_helpers.decode_command_stream_envelope",
                         lambda *, envelope_json, **_k: json.loads(envelope_json))
-    monkeypatch.setattr("motet.core.distributed.redis_manager.get_pubsub_redis_client",
+    monkeypatch.setattr("motet.core.distributed.redis_manager.get_redis_client",
                         lambda *_a, **_k: _AsyncRedis(redis))
 
     def _start(command: Any, *_a: Any) -> str:
@@ -166,4 +166,21 @@ def test_a_workflow_step_naming_an_unknown_command_is_refused_before_anything_ru
         "workflow_id": "wf-1", "workflow_name": "Bad", "wait": False,
         "steps": [{"step_id": "s1", "command_data": {}}]})
     assert response.status_code == 400 and "command_type" in response.json()["detail"]
+    assert started["started"] == [] and started["waited"] == []
+
+
+def test_a_workflow_step_naming_an_internal_command_is_refused_before_anything_runs(
+        started: Dict[str, Any]) -> None:
+    from motet.interfaces.api.v1.workflows import router
+
+    client = _client(router)
+    for command_type, command_data in (
+        ("core.discard_conversation_workspaces", {"tenant_id": "acme", "conversation_ids": ["alices"]}),
+        ("core.gather", {"commands": []}),
+    ):
+        response = client.post("/api/v1/workflows/execute", json={
+            "workflow_id": "wf-1", "workflow_name": "Bad", "wait": False,
+            "steps": [{"step_id": "s1", "command_type": command_type, "command_data": command_data}]})
+        assert response.status_code == 400, (command_type, response.text)
+        assert command_type in response.json()["detail"]
     assert started["started"] == [] and started["waited"] == []

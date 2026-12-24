@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-16
 
 
 Description:
@@ -57,8 +57,9 @@ Description:
         (detached everywhere, seat and volume discarded), or reset one.
 
     Authentication:
-    JWT or service account. A platform admin may omit ``tenant_id`` to
-    list every tenant; anyone else sees only their own tenant. The
+    JWT or service account. The list is an admin's: a tenant admin sees
+    its own tenant, a platform admin may omit ``tenant_id`` to list every
+    tenant, and a member is 403. The
     conversation routes answer only for the caller's own conversation,
     and the own-workspace routes only for the caller's own workspace (404
     otherwise; admins have no standing). Link secrets are never surfaced.
@@ -72,7 +73,7 @@ Dependencies:
     - ....core.execution.workspace_seat_client: ``reset_workspace``, the one discard a reset (and a delete) takes
     - ....core.distributed.seats.own_workspaces: the people's own workspace records and attachments
     - ....core.distributed.seats.tenant: ``require_workspace_storage``, the storage check at create
-    - ..shared.auth: the principal, tenant access and all-tenant scope
+    - ..shared.auth: the principal, tenant admins and all-tenant scope
     - ....core.distributed.seats.keep_awake: a workspace kept running, its record and the organization's setting
 
 Usage:
@@ -112,7 +113,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from ..shared.auth import get_authenticated_principal, is_platform_admin, require_tenant_access
+from ..shared.auth import get_authenticated_principal, is_platform_admin, require_tenant_admin
 from ..shared.models import PrincipalLabel
 from ..shared.ownership import own_conversation
 from ....core.types import Principal
@@ -359,9 +360,9 @@ def _tenant_storage(entries: List[WorkspaceEntry]) -> Dict[str, TenantStorage]:
     response_model=WorkspacesResponse,
     summary="List workspaces",
     responses={
-        200: {"description": "The workspace seats the caller may see, with the workspace settings"},
+        200: {"description": "The organization's workspace seats, with the workspace settings"},
         401: {"description": "Not authenticated"},
-        403: {"description": "The named tenant is not the caller's"},
+        403: {"description": "Not the tenant's admin"},
         500: {"description": "The seat registry could not answer"},
     },
 )
@@ -377,9 +378,11 @@ async def list_workspaces(
 ) -> JSONResponse:
     """Return the current set of workspace seats.
 
-    Requires authentication. Callers other than a platform admin are
-    limited to their own tenant even when ``tenant_id`` is omitted.
+    Needs ``tenant-admin`` of the tenant: the rows are every person's. A
+    platform admin sees every tenant, or the one it names; a tenant admin
+    its own. A person's own are under ``/own`` and ``/conversations/{id}``.
     """
+    authorized = None if is_platform_admin(principal) and not tenant_id else require_tenant_admin(principal, tenant_id)
     try:
         now = time.time()
         entries, held = _workspace_entries(now=now)
@@ -388,8 +391,7 @@ async def list_workspaces(
         for entry in entries:
             tenants[entry.tenant_id] = tenants.get(entry.tenant_id, 0) + 1
 
-        if tenant_id or not is_platform_admin(principal):
-            authorized = require_tenant_access(principal, tenant_id)
+        if authorized is not None:
             entries = [e for e in entries if e.tenant_id == authorized]
             if not is_platform_admin(principal):
                 tenants = {authorized: tenants.get(authorized, 0)}
@@ -957,8 +959,6 @@ async def list_kept_awake(
     principal: Principal = Depends(get_authenticated_principal),
 ) -> KeptAwakeList:
     """List the organization's kept-awake workspaces, for its admin."""
-    from ..shared.auth import require_tenant_admin
-
     tid = require_tenant_admin(principal, tenant_id)
     try:
         listed = await asyncio.to_thread(_tenant_kept, tid)
@@ -992,7 +992,6 @@ async def admin_stop_keep_awake(
     from ....core.distributed.seats import keep_awake
     from ....core.distributed.seats.registry import get_seat_registry
     from ....core.distributed.seats.roles import WORKSPACE_ROLE
-    from ..shared.auth import require_tenant_admin
     from ..shared.platform_actions import note_platform_action
 
     tid = require_tenant_admin(principal, tenant_id)

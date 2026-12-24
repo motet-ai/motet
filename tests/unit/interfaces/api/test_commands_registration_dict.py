@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-09
+Last Modified: 2026-12-17
 
 Description:
     Ensures GET /api/v1/commands list/detail payloads include the first-class
@@ -28,6 +28,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from motet.core.commands.command_type_registry import CommandImplementationType
+from motet.core.commands.open_to import OpenTo
 from motet.interfaces.api.v1.commands import _registration_to_dict
 
 
@@ -43,6 +44,7 @@ def test_registration_to_dict_includes_description() -> None:
         ),
         metadata={},
         data_class=None,
+        open_to=OpenTo.INTERNAL,
     )
     payload = _registration_to_dict(reg)
     assert payload["command_type"] == "core.memory_store"
@@ -59,6 +61,7 @@ def test_registration_to_dict_empty_description_becomes_none() -> None:
         description="   ",
         metadata={},
         data_class=None,
+        open_to=OpenTo.INTERNAL,
     )
     payload = _registration_to_dict(reg)
     assert payload["description"] is None

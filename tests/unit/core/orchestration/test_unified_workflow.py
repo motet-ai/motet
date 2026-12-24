@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-16
 
 Description:
     Unit tests for the workflow engine in motet.core.workflow: command
@@ -30,15 +30,15 @@ Notes:
 import pytest
 from unittest.mock import Mock, patch
 
+from motet.core.commands.open_to import OpenTo
 from motet.core.workflow import (
     Workflow,
     WorkflowStep,
     WorkflowStepStatus,
     WorkflowExecutor,
     WorkflowRegistry,
-    get_command_by_name,
+    step_command,
     validate_workflow,
-    validate_execution_context,
     substitute_parameters
 )
 from motet.core.workflow.executor_steps import WorkflowStepsFailed
@@ -88,29 +88,28 @@ class TestCommandRegistry:
                 metadata={"timeout_seconds": 60},
                 version="1.0.0",
                 overwrite=True,
+                open_to=OpenTo.MEMBERS,
             )
             register_command_data(command_type, data_class, overwrite=True)
 
-    def test_get_command_by_name(self):
+    def test_step_command(self):
         """Test retrieving registered commands (legacy + core-qualified names)."""
         self._ensure_core_commands_registered()
         from motet.core.workflow.utils import lookup_command_registration
 
-        retrieved = get_command_by_name("tool_execution")
+        retrieved = step_command("tool_execution")
         assert lookup_command_registration("tool_execution") is not None
         assert lookup_command_registration("core.tool_execution") is not None
-        assert retrieved is not None
-        assert callable(retrieved)
+        assert callable(retrieved.implementation)
         # Qualified form is the registry key; legacy name resolves via namespace fallback.
-        assert get_command_by_name("core.tool_execution") is retrieved
+        assert step_command("core.tool_execution") is retrieved
 
     def test_get_unknown_command_raises_error(self):
         """Test getting unknown command raises ValueError with helpful message."""
         with pytest.raises(ValueError) as exc_info:
-            get_command_by_name("nonexistent_command_123456789")
+            step_command("nonexistent_command_123456789")
 
         assert "Unknown command 'nonexistent_command_123456789'" in str(exc_info.value)
-        assert "Available commands:" in str(exc_info.value)
 
     def test_registry_lists_qualified_core_commands(self):
         """Core commands are registered under their qualified names only."""
@@ -483,7 +482,7 @@ class TestWorkflowStep:
             }
         )
         
-        assert step.execution_context["timeout_seconds"] == 180
+        assert step.run_options() == {"timeout_seconds": 180}
     
     def test_step_with_fallback(self):
         """Test step with fallback configuration."""
@@ -528,26 +527,6 @@ class TestWorkflowStep:
 
 class TestWorkflowValidation:
     """Test workflow validation."""
-    
-    def test_validate_execution_context_valid(self):
-        """Test validation with valid execution_context fields."""
-        # This should not raise
-        exec_ctx = {
-            "timeout_seconds": 30,
-            "priority": "HIGH",
-            "max_retries": 2,
-        }
-        
-        # Note: validation will pass or skip if DistributedCommandContext not available
-        try:
-            validate_execution_context(exec_ctx)
-        except ImportError:
-            pass  # Expected if commands not available
-
-    def test_validate_execution_context_refuses_routing_fields(self):
-        """A step names no routing requirement: its command's component decides where it runs."""
-        with pytest.raises(ValueError, match="required_capabilities"):
-            validate_execution_context({"required_capabilities": ["TOOL_EXECUTION"]})
     
     def test_validate_workflow_with_missing_dependencies(self):
         """Test workflow validation catches missing dependencies."""
@@ -603,8 +582,7 @@ class TestWorkflowExecutor:
     @patch('motet.core.commands.command_type_registry.command_type_registry')
     def test_execute_simple_workflow(self, mock_registry):
         """Test executing a simple workflow."""
-        # Executor uses command_type_registry.get(step.command_type), not get_command_by_name
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -644,7 +622,7 @@ class TestWorkflowExecutor:
     @patch('motet.core.commands.command_type_registry.command_type_registry')
     def test_execute_workflow_with_dependencies(self, mock_registry):
         """Test executing workflow with dependencies."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -815,8 +793,7 @@ class TestNavigateScreenshotWorkflow:
     @patch('motet.core.commands.command_type_registry.command_type_registry')
     def test_navigate_screenshot_execution_mock(self, mock_registry):
         """Test navigate_screenshot workflow execution with mocks."""
-        # Executor resolves steps via command_type_registry, not get_command_by_name
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -861,7 +838,7 @@ class TestWorkflowExecution:
     @patch('motet.core.commands.command_type_registry.command_type_registry')
     def test_parallel_execution(self, mock_registry):
         """Test parallel execution of independent steps."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -924,7 +901,7 @@ class TestWorkflowStepRetries:
     @patch('time.sleep')  # Mock sleep to speed up tests
     def test_step_retry_on_failure(self, mock_sleep, mock_registry):
         """Test that steps retry on failure."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -978,7 +955,7 @@ class TestWorkflowFallback:
     @patch('motet.core.commands.command_type_registry.command_type_registry')
     def test_fallback_step_execution(self, mock_registry):
         """Test that fallback step executes when primary fails."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1271,7 +1248,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_happy_path_and_carry(self, mock_registry):
         """Runs once per item; {{loop.previous}} carries prior unwrapped data."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         captured_data = []
 
@@ -1343,7 +1320,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_conversation_scope_step_mints_child_ids(self, mock_registry):
         """Each foreach iteration gets its own conversation_id override."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
 
         class _Data:
@@ -1498,7 +1475,7 @@ class TestWorkflowForeach:
         rebuilt = Workflow.from_execution_data(data, original_workflow=registered)
         assert rebuilt.conversation_scope == "run"
 
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
 
         class _Data:
@@ -1533,7 +1510,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_conversation_scope_run_shares_child_across_steps(self, mock_registry):
         """Both steps of one run share one iso-* conversation; a second run differs."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
 
         class _Data:
@@ -1600,7 +1577,7 @@ class TestWorkflowForeach:
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_empty_list(self, mock_registry):
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1641,7 +1618,7 @@ class TestWorkflowForeach:
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_exceeds_max_iterations(self, mock_registry):
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1683,7 +1660,7 @@ class TestWorkflowForeach:
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_fail_fast(self, mock_registry):
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1734,7 +1711,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_continue_on_failure_partial_results(self, mock_registry):
         """continue_on_failure keeps partial results and lets dependents run."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         captured = []
 
@@ -1803,7 +1780,7 @@ class TestWorkflowForeach:
     @patch("motet.core.workflow.executor_steps.worker_sleep")
     def test_foreach_per_iteration_retry(self, mock_sleep, mock_registry):
         """step_retry_attempts applies per iteration; loop continues after recovery."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1854,7 +1831,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_json_string_list(self, mock_registry):
         """Foreach path may resolve to a JSON array string (template round-trip)."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         captured = []
 
@@ -1902,7 +1879,7 @@ class TestWorkflowForeach:
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_missing_path_is_empty(self, mock_registry):
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1951,7 +1928,7 @@ class TestWorkflowForeach:
 
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_non_list_path_fails(self, mock_registry):
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -1992,7 +1969,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_downstream_templating(self, mock_registry):
         """Next step can read {{implement.results[0].final_response}}."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         captured = []
 
@@ -2089,7 +2066,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_emits_indexed_step_events(self, mock_registry):
         """Per-iteration workflow_step events use implement[i] step_ids."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         mock_reg.data_class = Mock(return_value=Mock())
         mock_registry.get.return_value = mock_reg
@@ -2140,7 +2117,7 @@ class TestWorkflowForeach:
     @patch("motet.core.commands.command_type_registry.command_type_registry")
     def test_foreach_previous_summaries_accumulate(self, mock_registry):
         """{{loop.previous_summaries}} carries ALL prior iteration summaries."""
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
         captured_data = []
 
@@ -2204,7 +2181,7 @@ class TestWorkflowUntil:
 
     @staticmethod
     def _registry(mock_registry, captured=None):
-        mock_reg = Mock()
+        mock_reg = Mock(command_type="core.tool_execution", open_to=OpenTo.MEMBERS)
         mock_reg.implementation = Mock()
 
         class _Data:

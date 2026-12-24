@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-21
 
 Description:
     Mapping between OpenAI session primitives and Motet conversations.
@@ -745,6 +745,25 @@ async def ensure_conversation_access(conversation_id: str, principal: Any) -> No
         )
 
 
+async def ensure_no_running_turn(conversation_id: str, principal: Any) -> None:
+    """Refuse a completion for a conversation whose agent is still working (409 ``turn_running``).
+
+    A completion answers its own request, so its messages do not join a running
+    turn as a chat message does.
+    """
+    from motet.core.conversations.inbox import ConversationInbox
+
+    tenant_id = normalize_tenant_id(getattr(principal, "tenant_id", ""))
+    if not conversation_id or not tenant_id:
+        return
+    marker = await asyncio.to_thread(ConversationInbox(tenant_id, conversation_id).running)
+    if marker is not None:
+        raise FacadeError(
+            409, "a turn is running in this conversation; send this once it has ended",
+            error_type="conflict_error", code="turn_running", param="conversation",
+        )
+
+
 __all__ = [
     "ResolvedConversation",
     "banner_guard_enabled",
@@ -752,6 +771,7 @@ __all__ = [
     "banner_mode",
     "build_session_banner",
     "ensure_conversation_access",
+    "ensure_no_running_turn",
     "infer_conversation_from_transcript",
     "lookup_response_conversation",
     "new_conversation_id",

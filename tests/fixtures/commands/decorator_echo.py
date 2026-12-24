@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-16
+Last Modified: 2026-12-16
 
 Description:
     Test command demonstrating decorator pattern in the Motet distributed framework.
@@ -48,6 +48,7 @@ from typing import Dict, Any
 from motet import motet
 from motet.core.commands.decorator import get_motet_context
 from motet.core.commands.base_command_data import BaseCommandData
+from motet.core.commands.open_to import OpenTo
 
 
 class TestDecoratorData(BaseCommandData):
@@ -59,6 +60,7 @@ class TestDecoratorData(BaseCommandData):
 
 
 @motet.command(
+    open_to=OpenTo.AUTHORS,
     namespace="core",
     description="Test-only command that exercises the decorator-based distributed command pattern in CI and local stacks.",
     timeout_seconds=30)

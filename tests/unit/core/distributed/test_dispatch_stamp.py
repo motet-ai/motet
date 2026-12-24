@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-20
 
 Description:
     The stamp end to end without a server: the gateway finds XADD's fields
@@ -298,7 +298,8 @@ def test_only_a_fleet_worker_running_platform_work_acts_for_a_tenant(monkeypatch
 
 
 def test_a_tenants_seat_that_enforces_grants_accepts_the_platforms_control_command(monkeypatch) -> None:
-    from motet.core.commands.builtin.sync_user_workflow import SyncUserWorkflowData, sync_user_workflow
+    from motet.core.commands.builtin.tenancy import claim_tenant_worker
+    from motet.core.commands.command_data_classes import ClaimTenantWorkerData
     from motet.core.commands.distributed import child_for_tenant
     from motet.core.security import user_grant_check
     from motet.core.workers import worker_assignment
@@ -307,8 +308,8 @@ def test_a_tenants_seat_that_enforces_grants_accepts_the_platforms_control_comma
     monkeypatch.setattr(worker_assignment, "serves_whole_fleet", lambda: False)
     motet = SimpleNamespace(task_id="t", conversation_id="c", tenant_id="platform", principal_id="motet-admin",
                             project_id="prod", command_id="parent")
-    data = SyncUserWorkflowData(op="register", workflow_id="user.w", target_worker_id="bundle_1")
-    child = child_for_tenant(motet, sync_user_workflow, "ACME", data, target_worker_id="bundle_1")
+    data = ClaimTenantWorkerData(tenant_id="acme", requested_by="platform")
+    child = child_for_tenant(motet, claim_tenant_worker, "ACME", data, target_worker_id="bundle_1")
     assert child.distributed_context.principal_id == "service:acme"
     assert child.distributed_context.parent_command_id == "parent"
     assert user_grant_check.check_command_grant(child) is None
@@ -316,7 +317,7 @@ def test_a_tenants_seat_that_enforces_grants_accepts_the_platforms_control_comma
     child.distributed_context.principal_id = "motet-admin"
     assert user_grant_check.check_command_grant(child) == "user grant refused: missing"
     # Under the caller's own tenant nothing changes.
-    own = child_for_tenant(motet, sync_user_workflow, "", data)
+    own = child_for_tenant(motet, claim_tenant_worker, "", data)
     assert (own.distributed_context.tenant_id, own.distributed_context.principal_id) == ("platform", "motet-admin")
 
 

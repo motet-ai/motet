@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-23
 
 Description:
     Per-turn user profile classification command using LLM.
@@ -24,7 +24,7 @@ Usage:
         conversation_id="conv-456",
         data=UserProfileAnalysisData(
             user_text="Can you help me optimize this algorithm?",
-            analysis_model="gpt-4o-mini"
+            analysis_model="gpt-6-luna"
         )
     )
     result = motet.do(command)
@@ -46,18 +46,19 @@ import structlog
 from typing import Dict, Any
 from motet import motet
 from motet.core.commands.builtin.conversation_analysis.classifier import history_block, run_classifier
-from motet.core.workers.observers import EventPriority
 from motet.core.commands.builtin.conversation_analysis.data_classes import (
     UserProfileAnalysisData,
     UserProfileAnalysisResult,
 )
+from motet.core.commands.open_to import OpenTo
 
 logger = structlog.get_logger(__name__)
 
 
 @motet.command(
+    open_to=OpenTo.MEMBERS,
     description="Infer user-profile signals from conversation (preferences, expertise, constraints) for personalization.",
-    timeout_seconds=30, priority=EventPriority.NORMAL)
+    timeout_seconds=30)
 def user_profile_analysis(
     data: UserProfileAnalysisData) -> Dict[str, Any]:
     """

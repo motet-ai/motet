@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-22
 
 Description:
     The system of record for every owner's bundle registry, in schema
@@ -134,6 +134,10 @@ class BundleRecord:
     def all_packages(self) -> List[Row]:
         """Every owner's package versions' records, in one read."""
         return [record for owner, _rev in self.revisions() for record, _at in self.packages(owner).values()]
+
+    def all_images(self) -> List[Row]:
+        """Every publisher's image index entries, in one read."""
+        return [entry for owner, _rev in self.revisions() for entry in self.snapshot(owner)[1].images.values()]
 
 
 def _loaded(raw: Any) -> Row:
@@ -362,11 +366,17 @@ class PostgresBundleRecord(CatalogTable, BundleRecord):
         return family_revisions(self.pool, FAMILY)
 
     def all_packages(self) -> List[Row]:
+        return self._all("bundle_all_packages", "SELECT record FROM catalog.bundle_packages")
+
+    def all_images(self) -> List[Row]:
+        return self._all("bundle_all_images", "SELECT entry FROM catalog.bundle_images")
+
+    def _all(self, name: str, query: str) -> List[Row]:
         def _txn(cur: Any) -> List[Row]:
-            cur.execute("SELECT record FROM catalog.bundle_packages")
+            cur.execute(query)
             return [_loaded(r) for (r,) in cur.fetchall()]
 
-        return self.pool.run("bundle_all_packages", _txn)
+        return self.pool.run(name, _txn)
 
 
 record_slot: RecordSlot[BundleRecord] = RecordSlot(PostgresBundleRecord)

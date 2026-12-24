@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-01
+Last Modified: 2026-12-17
 
 Description:
     A schedule's target is sent by the platform worker, at once for an
@@ -20,7 +20,7 @@ Description:
 
 Dependencies:
     - motet.core.commands.builtin.schedule: resolve_schedule_target, ScheduleCommandService
-    - motet.core.commands.api_exposure: the member commands, schedule_target_refusal
+    - motet.core.commands.open_to: schedule_target_refusal
     - motet.core.tenancy.caller: the caller checks a fired target meets
     - motet.core.workers.schedule_tasks: the fire
     - motet.interfaces.api.v1.schedules: the create route and its command-types listing
@@ -44,9 +44,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from motet.core.commands import api_exposure as exposure
 from motet.core.commands.builtin.schedule import ScheduleCommandService, ScheduleTargetError, resolve_schedule_target
 from motet.core.commands.distributed import ScheduleType
+from motet.core.commands.open_to import schedule_target_refusal
 from motet.core.distributed.dispatch_stamp import DispatchStamp, set_current_stamp
 from motet.core.orchestration.scheduling import due
 from motet.core.orchestration.scheduling.manager import ScheduledCommandManager
@@ -113,21 +113,16 @@ def test_member_commands_are_still_scheduled() -> None:
     assert name == "core.agent_turn"
 
 
-def test_the_refusal_follows_the_execute_routes_groups() -> None:
-    for name in exposure.MEMBER_COMMANDS:
-        assert exposure.schedule_target_refusal(name) is None, name
-    for name in exposure.PLATFORM_ONLY_COMMANDS | exposure.RUNTIME_COMMANDS:
-        assert exposure.schedule_target_refusal(name), name
-    assert exposure.schedule_target_refusal("core.something_new")  # in no group: closed
-    # A bundle's command is not decided here: the tenant's install decides it.
-    assert exposure.schedule_target_refusal("shop.sync") is None
+def test_an_unknown_core_command_is_refused_and_a_bundles_command_is_not_decided_here() -> None:
+    assert schedule_target_refusal("core.something_new")
+    assert schedule_target_refusal("shop.sync") is None  # the tenant's install decides it
 
 
 def test_a_seat_cannot_schedule_the_claim_of_a_blank_worker() -> None:
-    """The request a hostile seat would send: an immediate schedule, pinned to a blank worker."""
+    """The request a hostile seat would send: an immediate schedule of the claim."""
     command = ScheduleCommandService.create_schedule(
         task_id="t1", target_command_type="core.claim_tenant_worker", target_command_data={"tenant_id": "acme"},
-        schedule_type="immediate", target_worker_id="core_blank01",
+        schedule_type="immediate",
         conversation_id="c1", tenant_id="acme", principal_id="acme-user",
     )
     manager = MagicMock()
@@ -161,7 +156,7 @@ def fired(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
         schedule_id="s1", command_id="c1", command_type="core.claim_tenant_worker",
         schedule_type=ScheduleType.DELAYED, tenant_id="acme", project_id="default", scheduled_at=DUE,
         next_execution_at=DUE, status=ScheduleStatus.ACTIVE, created_by="u-1", made_by="u-1",
-        target_worker_id="core_blank01", max_consecutive_failures=5, metadata={}))
+        max_consecutive_failures=5, metadata={}))
     storage._redis.zrem(due.DUE_KEY, "s1")
     monkeypatch.setattr(schedule_tasks, "ScheduledCommandManager", lambda: manager)
 
@@ -227,4 +222,4 @@ def test_the_api_lists_only_what_a_schedule_may_run() -> None:
     client, create = _api(Principal(id="acme-user", roles=["user"], tenant_id="acme", project_id="default"))
     listed = {row["type"] for row in client.get(create.rstrip("/") + "/command-types").json()["command_types"]}
     assert {"core.agent_turn", "core.tool_execution", "core.workflow_execution"} <= listed
-    assert not [name for name in listed if exposure.schedule_target_refusal(name)]
+    assert not [name for name in listed if schedule_target_refusal(name)]

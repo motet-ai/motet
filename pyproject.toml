@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "motet"
-version = "0.5.0"
+version = "0.6.0"
 description = "Build the agent, not the platform: Motet runs your team's AI agents, each organization on machines of its own."
 readme = "README.md"
 license = { text = "FSL-1.1-ALv2" }
@@ -478,7 +478,7 @@ Repository = "https://github.com/motet-ai/motet"
 
 [tool.setuptools.packages.find]
 include = ["motet*"]
-exclude = ["tests*", "docs*", "motet-sdk*", "motet-placeholder*"]
+exclude = ["tests*", "docs*", "motet-sdk*", "pypi-motet-ai*"]
 
 [tool.setuptools.package-data]
 motet = [
@@ -510,7 +510,6 @@ markers = [
     "health: Health monitoring tests",
     "monitoring: Monitoring and observability tests",
     "alerting: Alerting system tests",
-    "local_models: Live local GGUF model smoke tests gated by MOTET_RUN_LOCAL_MODEL_TESTS=1",
     "live_llm: Live provider API adapter matrix gated by MOTET_LIVE_ADAPTER_MATRIX=1",
     "docs_live: Onboarding doc samples run against a live stack, gated by MOTET_DOCS_LIVE=1",
     "timeout: Tests with custom timeout settings",

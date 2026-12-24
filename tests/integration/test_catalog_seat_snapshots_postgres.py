@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-07
+Last Modified: 2026-12-20
 
 Description:
     ``PostgresSeatSnapshotRecord`` on the real schema (migration 0014): a
     copy per (snapshot, host); a later put fills blanks and never clears a
     seat's identity or an earlier ``pushed_at``; filters by host, tenant,
-    role and live; gone and pushed marks; retention deletes gone rows only.
+    role and live; gone and pushed marks; retention deletes gone rows only;
+    a volume's seal generations rise on its live rows and never fall.
 
 Dependencies:
     - pytest, psycopg; MOTET_POSTGRES_URL (the Docker test stack)
@@ -103,3 +104,17 @@ def test_filters_marks_and_retention(record: PostgresSeatSnapshotRecord, tenant:
     # Retention deletes gone rows older than the cut, nothing live.
     record.purge_gone(T0 + 301)
     assert record.list(tenant_id=tenant, live=False) == [] and len(record.list(tenant_id=tenant, live=True)) == 2
+
+
+def test_a_volumes_seal_rises_on_its_live_rows_and_never_falls(record: PostgresSeatSnapshotRecord, tenant: str) -> None:
+    sid, old, vol = f"valkey-{tenant}-1791399000", f"valkey-{tenant}-1791398000", f"vk-{tenant}"
+    record.put(_row(tenant, sid, "fc-host-1", role="valkey", fields={"volume_id": vol, "volume_seal": '{"gen":37,"pending":38}'}))
+    record.put(_row(tenant, sid, BUCKET, role="valkey", fields={"volume_id": vol}))
+    record.put(_row(tenant, old, "fc-host-1", role="valkey", fields={"volume_id": vol}, gone_at=T0))
+    record.put(_row(tenant, f"valkey-{tenant}x-1791399000", "fc-host-1", role="valkey", fields={"volume_id": vol + "x"}))
+    assert record.raise_volume_seal(vol, '{"gen":39}') == 2
+    assert record.raise_volume_seal(vol, '{"gen":38,"pending":40}') == 0
+    seals = {(r.snapshot_id, r.host_id): r.fields.get("volume_seal") for r in record.list(tenant_id=tenant, live=None)}
+    assert seals[(sid, "fc-host-1")] == seals[(sid, BUCKET)] == '{"gen":39}'
+    assert seals[(old, "fc-host-1")] is None  # a gone copy is left as it was
+    assert seals[(f"valkey-{tenant}x-1791399000", "fc-host-1")] is None

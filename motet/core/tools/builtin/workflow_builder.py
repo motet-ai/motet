@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-23
 
 Description:
     Built-in tool ``core.workflow_builder`` that lets an agent author a workflow
@@ -34,21 +34,24 @@ Notes:
       to the person only, and to everyone in its project once shared.
     - Register and share wait for the person's yes (``asks_person``, for those
       modes only); an organization tool-policy rule allowing the tool by name
-      turns that off.
+      turns that off. ``describe_call`` words them for the approval card.
     - Allowlisted step command_types: core.tool_execution, core.transform,
       core.workflow_execution.
     - YAML contract and placeholders live in developer docs; call
       ``core.docs_read`` rather than stuffing the manual into this description.
     - Prefer ``core.command_describe`` / ``core.tools_search`` for deep schemas.
+    - An execute run's ``media`` (a step's screenshot) is copied onto the tool
+      result, so it shows under the reply.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from ...workflow.builder import run_workflow_builder
+from ...oversight.call_summary import CallSummary, SummaryLine, one_line, quoted, step_lines
+from ...workflow.builder import parse_workflow_document, run_workflow_builder
 from ..protocol import err, ok
 from ..registry import ToolRegistry
 from motet.core.commands.context import get_motet_context_optional
@@ -166,6 +169,34 @@ def asks_person(params: Dict[str, Any]) -> bool:
     return str((params or {}).get("mode") or "").strip().lower() in ASKING_MODES
 
 
+def describe_call(params: Dict[str, Any]) -> Optional[CallSummary]:
+    """A register or a share in words for its approval card."""
+    parsed = WorkflowBuilderParams(**params)
+    mode = parsed.mode.strip().lower()
+    if mode == "share":
+        name = quoted(str(parsed.workflow_id or "").rsplit(".", 1)[-1], 80)
+        if parsed.shared:
+            return CallSummary(f"Share the workflow {name}",
+                               (SummaryLine("Who can run it", "Agents of everyone in this project"),))
+        return CallSummary(f"Stop sharing the workflow {name}", (SummaryLine("Who can run it", "Only you"),))
+    if mode != "register":
+        return None
+    document, _ = parse_workflow_document(yaml_text=parsed.yaml)
+    if not document:
+        return None
+    name = quoted(document.get("name") or document.get("workflow_id") or parsed.workflow_id, 80)
+    # The steps, not the definition's own description: the agent wrote that, and it can claim more than they do.
+    lines: List[SummaryLine] = []
+    required, optional = document.get("required_inputs"), document.get("optional_inputs")
+    inputs = [str(i) for i in required] if isinstance(required, list) else []
+    if inputs:
+        lines.append(SummaryLine("Asks for", one_line(", ".join(i.replace("_", " ") for i in inputs))))
+    lines.extend(step_lines(document.get("steps"), [*inputs, *(str(i) for i in optional or [])]))
+    if not parsed.replace:
+        lines.append(SummaryLine("Who can run it", "Only you, until you share it"))
+    return CallSummary(f"{'Replace' if parsed.replace else 'Save'} the workflow {name}", tuple(lines))
+
+
 def run(params: Dict[str, Any]) -> Dict[str, Any]:
     """Author / validate / execute / register / share / unregister / export a workflow definition."""
     try:
@@ -185,13 +216,16 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         side="command",
     )
     payload = result.to_dict()
+    run_result = payload.get("result") if result.ok else None
+    # A test run's media (a screenshot a step took) reaches the reply like the workflow's own run.
+    media = run_result.get("media") if isinstance(run_result, dict) else None
     if not result.ok:
         # Surface structured errors for LLM repair in both error + result.
         return err(
             "; ".join(e.message for e in result.errors) or "workflow builder failed",
             meta={"builder": payload},
         )
-    return ok(payload)
+    return ok(payload, media=media if isinstance(media, list) else None)
 
 
 def register(registry: ToolRegistry) -> None:
@@ -208,6 +242,7 @@ def register(registry: ToolRegistry) -> None:
         cost_class="medium",
         presentation={"activity": "Building a workflow"},
         asks_person=asks_person,
+        describe_call=describe_call,
     )
 
 

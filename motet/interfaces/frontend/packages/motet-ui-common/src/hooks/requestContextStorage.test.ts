@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Unit tests for per-conversation composer override persistence.
@@ -162,7 +162,7 @@ test("removeOverridesMapEntries drops deleted conversations", () => {
   assert.equal(map.gone, undefined);
 });
 
-test("isSavedOverrideModelUsable falls back when the catalog lacks a key", () => {
+test("isSavedOverrideModelUsable falls back when the model is unavailable", () => {
   const saved = defaultRequestOverrides({
     model_provider: "openai",
     model_name: "gpt-5",
@@ -170,13 +170,13 @@ test("isSavedOverrideModelUsable falls back when the catalog lacks a key", () =>
   assert.equal(isSavedOverrideModelUsable(saved, []), true);
   assert.equal(
     isSavedOverrideModelUsable(saved, [
-      { provider: "openai", name: "gpt-5", requires_api_key: true, has_api_key: false },
+      { provider: "openai", name: "gpt-5", available: false },
     ]),
     false,
   );
   assert.equal(
     isSavedOverrideModelUsable(saved, [
-      { provider: "openai", name: "gpt-5", requires_api_key: true, has_api_key: true },
+      { provider: "openai", name: "gpt-5", available: true },
     ]),
     true,
   );

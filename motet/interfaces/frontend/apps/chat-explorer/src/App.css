@@ -545,6 +545,20 @@ body {
   white-space: nowrap;
 }
 
+/* The link to the chat this one was started from gives way to the title and ends in "…". */
+.conversation-header-origin.ant-btn {
+  flex: 0 100 auto;
+  min-width: 48px;
+  max-width: 45%;
+  padding: 0;
+}
+
+.conversation-header-origin.ant-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .chat-container {
   flex: 1;
   min-height: 0;
@@ -707,6 +721,52 @@ body {
 .chat-thread .ant-bubble-start .ant-bubble-body {
   flex: 1;
   min-width: 0;
+}
+
+/* Messages waiting for their own turns, above the composer. */
+.background-calls {
+  flex-shrink: 0;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.queued-messages {
+  flex-shrink: 0;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--ant-color-border-secondary, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+}
+
+.queued-messages-heading {
+  font-size: 12px;
+}
+
+.queued-messages ol {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.queued-message {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+}
+
+.queued-message-text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Under a message sent while the agent worked. */
+.thread-inbox-note {
+  margin-top: 4px;
+  font-size: 12px;
+  opacity: 0.65;
 }
 
 .input-area {
@@ -959,9 +1019,14 @@ body {
   min-width: 0;
 }
 
-.assistant-turn-header .ant-think-content {
+/* Think puts the open text in an unnamed wrapper of its own, so the grid item
+   is whatever follows the title. */
+.assistant-turn-header .ant-think > :not(.ant-think-status-wrapper) {
   grid-column: 1 / -1;
   min-width: 0;
+}
+
+.assistant-turn-header .ant-think-content {
   margin-top: 0;
 }
 

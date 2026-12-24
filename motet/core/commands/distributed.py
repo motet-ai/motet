@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-19
 
 Description:
     Enhanced command system for distributed execution across worker pools with
@@ -56,12 +56,14 @@ from __future__ import annotations
 import traceback
 import uuid
 from abc import abstractmethod
-from typing import Any, Dict, Optional, Type, cast
+from datetime import datetime
+from typing import Any, ClassVar, Dict, Optional, Type, cast
 
 import structlog
 from pydantic import BaseModel
 
 from motet.core.commands.base import Command
+from motet.core.commands.open_to import OpenTo
 from motet.core.commands.distributed_types import (
     ScheduleType,
     DistributedCommandContext,
@@ -70,8 +72,6 @@ from motet.core.commands.distributed_serialization import DistributedCommandSeri
 from motet.core.commands.distributed_streaming import DistributedCommandStreamingMixin
 from motet.core.commands.distributed_responses import DistributedCommandResponseMixin
 from motet.core.distributed.tenant_keys import normalize_tenant_id
-# Note: Cannot import EventPriority here due to circular import with eventing.command_invoker
-# EventPriority values: LOW=1, NORMAL=5, HIGH=10, CRITICAL=15
 
 logger = structlog.get_logger(__name__)
 
@@ -183,6 +183,9 @@ class DistributedCommand(
     Command,
 ):
     """Simplified command class for distributed execution"""
+
+    # Who can use a class-based core command (motet.core.commands.open_to).
+    open_to: ClassVar[OpenTo] = OpenTo.INTERNAL
     
     def __init__(
         self, 
@@ -231,6 +234,10 @@ class DistributedCommand(
         # the retry hint; nothing increments it since the in-object
         # multi-worker tracking went (2026-09-23).
         self.retry_count: int = 0
+
+        # When the worker began this slice (``command_tasks`` sets it on a dequeued command); the
+        # budget handed to children counts from it, or from ``created_at`` when it is unset.
+        self.distribution_started_at: Optional[datetime] = None
 
         # Performance metrics
         self.queue_time_ms: Optional[float] = None
@@ -325,12 +332,9 @@ class DistributedCommand(
             cancel_scopes=list(cancel_scopes or []),
             own_cancel_scope=kwargs.get("own_cancel_scope"),
             timeout_seconds=kwargs.get('timeout_seconds', self._get_default_timeout()),
-            priority=kwargs.get('priority', self._get_default_priority()),
             max_retries=kwargs.get('max_retries', 3),
             # Worker targeting fields (ADR-0025)
             target_worker_id=kwargs.get('target_worker_id'),
-            preferred_worker_ids=kwargs.get('preferred_worker_ids', []),
-            worker_affinity=kwargs.get('worker_affinity'),
             avoid_worker_ids=kwargs.get('avoid_worker_ids', []),
             # Schedule configuration
             schedule_name=kwargs.get('schedule_name'),
@@ -338,20 +342,14 @@ class DistributedCommand(
             resumable=bool(kwargs.get("resumable", False)),
             resume_epoch=int(kwargs.get("resume_epoch", 0) or 0),
             continuation_parent_id=kwargs.get("continuation_parent_id"),
+            # A command rebuilt from its transport keeps the time it was made; a new one is made now.
+            **({"created_at": kwargs["created_at"]} if kwargs.get("created_at") else {}),
         )
 
 
     def _get_default_timeout(self) -> int:
         """Return default timeout for this command type - override in subclasses"""
         return 60
-
-
-    def _get_default_priority(self) -> int:
-        """Return default priority for this command type - override in subclasses.
-        
-        Priority values (EventPriority): LOW=1, NORMAL=5, HIGH=10, CRITICAL=15
-        """
-        return 5  # EventPriority.NORMAL
 
 
     def _get_preferred_pool_type(self) -> Optional[str]:
@@ -492,8 +490,6 @@ class DistributedCommand(
             try:
                 if hasattr(temp_instance, '_get_default_timeout'):
                     metadata['timeout_seconds'] = temp_instance._get_default_timeout()
-                if hasattr(temp_instance, '_get_default_priority'):
-                    metadata['priority'] = temp_instance._get_default_priority()
             except Exception:
                 pass  # metadata extraction is best-effort for registration
             
@@ -504,7 +500,8 @@ class DistributedCommand(
                 data_class=data_class,
                 description=first_docstring_line(command_class),
                 metadata=metadata,
-                version="1.0.0"
+                version="1.0.0",
+                open_to=command_class.open_to,
             )
             
             logger.debug(

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-18
 
 Description:
     A person's sign-in (one browser, or one ``motet auth login``) is kept
@@ -31,6 +31,7 @@ Usage:
     claim = sessions.claim(redis, handle)            # raises SignInEnded / SignInReused
     new_handle = sessions.rotate(redis, claim, next_idp_refresh_token, ttl_seconds=1800)
     sessions.end_person_session(redis, principal_id, sid)   # sign-out
+    sessions.end_person(redis, principal_id)                # sign-out everywhere
 
 Notes:
     - Keys: ``motet:auth:sign_in:{session}`` holds the session (principal,
@@ -269,6 +270,18 @@ def end(redis: Any, session: str) -> None:
         redis.srem(_person_key(record["principal_id"], record.get("session_id") or None), session)
 
 
+def end_all(redis: Any) -> int:
+    """End every sign-in session of every person here; how many there were.
+
+    For a replaced master key, which sealed their refresh tokens. The
+    identity provider's own sessions are the caller's to end.
+    """
+    ended = sum(int(redis.delete(key)) for key in redis.scan_iter(match=_session_key("*"), count=500))
+    for key in redis.scan_iter(match=_person_key("*", "*"), count=500):
+        redis.delete(key)
+    return ended
+
+
 def _read_quietly(redis: Any, session: str) -> Optional[dict]:
     try:
         return _read(redis, session)
@@ -295,6 +308,25 @@ def end_person_session(redis: Any, principal_id: str, session_id: Optional[str])
     return tokens
 
 
+def _glob_literal(value: str) -> str:
+    """``value`` as a literal in a key pattern: each character a pattern reads specially goes in a class of its own."""
+    return "".join({"*": "[*]", "?": "[?]", "[": "[[]", "\\": "[\\\\]"}.get(ch, ch) for ch in value)
+
+
+def end_person(redis: Any, principal_id: str) -> List[str]:
+    """End every sign-in session of one person, on every device; returns their refresh tokens (for the provider)."""
+    tokens: List[str] = []
+    prefix = _person_key(principal_id, "")[:-1]  # the person's keys, whatever the identity-provider session
+    for key in sorted({_text(k) for k in redis.scan_iter(match=_glob_literal(prefix) + "*", count=500)}):
+        owners = {(record or {}).get("principal_id")
+                  for record in (_read_quietly(redis, _text(s)) for s in (redis.smembers(key) or set()))}
+        if owners != {principal_id}:
+            continue  # another person's key that begins the same way, or one with no session left to read
+        tokens.extend(end_person_session(redis, principal_id, key[len(prefix):]))
+    logger.info("sign_in_sessions_ended_for_person", principal_id=principal_id[:8] + "...", sessions=len(tokens))
+    return tokens
+
+
 __all__ = [
     "Claim",
     "HANDLE_PREFIX",
@@ -304,6 +336,8 @@ __all__ = [
     "SignInReused",
     "claim",
     "end",
+    "end_all",
+    "end_person",
     "end_person_session",
     "lock",
     "parse_handle",

@@ -106,10 +106,10 @@ nothing about whether its tenant has a store:
 | Bundle, media, device broker seat | hibernated (`{role}-{seat_id}`) | discarded (both containers of a bundle seat) | its ensure is under way, or a command reached it while it was released (it is woken again to run it) |
 | Tenant Valkey | hibernated, its memory file kept (`valkey-{volume}`), stopped once that is dropped (7 days); `valkey.status` asleep | stopped behind its gateway (needs the gateway's control socket); `valkey.status` asleep | another seat of the tenant runs, its plan keeps it awake (`valkey_keep_awake`), a hold, undrained entries or handler work, a busy gateway, or sleep is off |
 
-One rule covers Docker in both vault modes: a role with no volume is
-discarded at release. In lease mode (the default) a stopped container's
-lease is revoked, so its next start would mint it again anyway; in
-`master_key` mode a wake costs one container creation, a few seconds.
+One rule covers Docker: a role with no volume is discarded at release. A
+stopped container's lease is revoked, so a seat found stopped is minted
+again, never started as it was; a wake costs one container creation, a few
+seconds.
 
 A seat already released answers its outcome with `changed: false` (a
 sleeping Valkey with `valkey.status` asleep); a seat
@@ -142,7 +142,7 @@ role, the outcome verbs (`hibernate_seat`, `stop_seat`, `discard_seat`),
 `restart_seat`, `seat_capabilities` (what the seat's own host provides), the
 shelf questions (`tenant_snapshot_id`,
 `forget_snapshot`, `forget_tenant_snapshot`, `push_snapshot`), the host
-(`vault_mode`, `running_seat_ids`, `shelf_status`, `observe_host`,
+(`running_seat_ids`, `shelf_status`, `observe_host`,
 `observe_seat_hosts`, `reconcile_seat_registry`, `seat_log_tail`,
 `build_bundle_disk`) and many hosts (`backends`, `move_tenant`). Roles are
 data: a `SeatStart` names the role, the seat, the tenant, its sizing and
@@ -227,7 +227,7 @@ tenant's warm version.
 | wake | restore, seconds | a new `docker run`, cold; a stopped workspace or tenant Valkey `docker start` |
 | MCP server seats | one per MCP instance, the generic golden of its class with the version's disk | one per MCP instance, a container of the version's pinned image on the Valkey gateway's network with the seat runtime mounted read-only, booted once from `MOTET_SEAT_WAKE` (below) |
 | registry and reconcile | yes (host `fc-host-1`) | yes (host `docker-local`, observation from `docker ps`) |
-| leases | worker and side seats; an MCP server seat holds one the Valkey gateway alone accepts | worker and side seats (`MOTET_DOCKER_SEAT_VAULT_MODE=lease`, the default): reserved at mint, the vault read over `MOTET_DOCKER_SEAT_VAULT_RESOLVE_URL`, never the master key; `master_key` keeps the Compose worker's vault access. An MCP server seat holds a gateway-only lease in either mode |
+| leases | worker and side seats; an MCP server seat holds one the Valkey gateway alone accepts | worker and side seats: reserved at mint, the vault read over `MOTET_DOCKER_SEAT_VAULT_RESOLVE_URL`, never the master key. An MCP server seat holds a gateway-only lease |
 | user grant mode and keys | in every start request, so every wake sets them | in the seat's environment at mint (`MOTET_USER_GRANT_MODE`, `MOTET_USER_GRANT_JWKS`; the template's own values are never copied); a stopped seat whose tenant's mode or the keys changed is minted again instead of started |
 
 Docker seats carry `motet.seat.id`, `motet.seat.role`,
@@ -240,12 +240,12 @@ only its own stack's seats and ones minted without the label; a tenant
 Valkey whose container name or volume another stack holds is refused
 (`docker_valkey_seat_held_by_other_stack`), and a discard keeps another
 stack's volume of the same name. A seat's env is its
-template's less what a Firecracker wake never carries, in either vault mode
+template's less what a Firecracker wake never carries
 (`backends_docker._seat_secret_drop`): every model provider key (the
 platform's `MOTET_{P}_API_KEY` and a vendor's own `{P}_API_KEY`), database
 and Keycloak credentials, the host agent token, `HF_TOKEN`, the Google
-OAuth client secret, and for a bundle seat the GitHub tokens; a leased seat
-also loses the vault master key. Model calls on a Docker seat resolve keys
+OAuth client secret, the vault master key, and for a bundle seat the GitHub
+tokens. Model calls on a Docker seat resolve keys
 over the vault, as on a Firecracker seat ([seat-access.md](./seat-access.md)). A bundle seat is
 a **container pair**: the runtime container clones the worker template
 (its image, network, binds and command) with `MOTET_WORKER_BUNDLE_ID` and
@@ -279,9 +279,7 @@ checkout is mounted into it. The pair starts and goes (`docker rm -f` of
 both and the volume, at a release or a discard) as one seat. A leased Docker
 seat reaches Valkey through the Valkey gateway as itself
 (`redis://<seat_id>:<lease>@valkey-gateway:6390/<db>`,
-`MOTET_DOCKER_SEAT_GATEWAY_URL`) whatever its template used; a
-`master_key` seat keeps its template's gateway URL with its own seat id as
-the claim (`log` mode only). A Docker worker,
+`MOTET_DOCKER_SEAT_GATEWAY_URL`) whatever its template used. A Docker worker,
 bundle, media or device broker seat runs its template's command, not the
 seat protocol, and a workspace runs the workspace link server; a Docker
 MCP server seat runs the seat runtime (`motet.core.seat.entry`, role
@@ -438,7 +436,8 @@ A drain that gives up on a command fails and acknowledges it, as an idle
 hibernate does. The replacement worker is `core.ensure_tenant_seat` sent as
 `system:seat-roll` (it claims the blank it restores). The job holds a
 10-minute job lock (`platform_job`): after a platform restart that killed a
-pass, the roll resumes when that lock expires. An ensure that fails after
+pass, the new members drop the lost member's lock within seconds and the
+roll resumes at its next firing. An ensure that fails after
 its seat started (no assignment, a failed claim) stops that seat. On Docker a seat's drain is its release (`docker rm -f`, or `docker stop` with a 10 s grace for a seat with a volume),
 shorter than the Firecracker drain; Docker bundle seats run their
 pin's own image and are not rolled. Removals of what the previous build

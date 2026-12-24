@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-01
+Last Modified: 2026-12-21
 
 Description:
     The platform's side of bundle event handlers. ``match_once`` is the
@@ -728,7 +728,7 @@ def trim_tenants_without_installs(redis: Any, tenant_ids: List[str], *, now: flo
     Nothing reads such a stream, and the Valkey sleep check counts an entry
     left in it as unfinished work. Returns how many streams were trimmed.
     """
-    from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
 
     trimmed = 0
     for tenant_id in tenant_ids:
@@ -737,8 +737,8 @@ def trim_tenants_without_installs(redis: Any, tenant_ids: List[str], *, now: flo
         try:
             redis.xtrim(keys.stream_key(tenant_id), maxlen=0)
         except Exception as exc:
-            if is_asleep_error(exc):
-                continue  # it fell asleep after the asleep set was read: its stream waits for its wake
+            if skipped_tenant(exc, what="event_stream_trim", tenant_id=tenant_id):
+                continue  # its stream waits
             logger.warning("event_stream_trim_failed", tenant_id=tenant_id, error=str(exc), error_type=type(exc).__name__)
             continue
         _no_installs_trimmed_at[tenant_id] = now
@@ -791,12 +791,10 @@ def match_once(*, redis: Any = None, tenants: Optional[List[str]] = None, consum
                                       send=send, now=now)
             report["started"] += started
         except Exception as exc:
-            from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
+            from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
 
-            if is_asleep_error(exc):
-                # It fell asleep after the asleep set was read: its work waits for its wake.
-                logger.info("event_match_tenant_asleep", tenant_id=tenant_id)
-                continue
+            if skipped_tenant(exc, what="event_match", tenant_id=tenant_id):
+                continue  # its events wait in its stream
             logger.error("event_match_tenant_failed", tenant_id=tenant_id, error=str(exc), exc_info=True)
             report["failed"][tenant_id] = str(exc)[:200]
     if others:

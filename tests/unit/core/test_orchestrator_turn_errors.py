@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-21
 
 Description:
     A failed turn reaches the client as an ``error`` event with a code, a
@@ -129,6 +129,17 @@ async def test_a_stop_after_the_turns_own_end_adds_nothing(monkeypatch: pytest.M
     events = await _events(orch)
 
     assert [ev["event"] for ev in events] == ["end"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_told_by_the_command_and_by_the_stream_is_one_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    orch = _orchestrator(monkeypatch, _raise(CommandDispatchError("Task cancelled (wait)", code="task_cancelled")),
+                         [{"event": "error", "code": "cancelled", "error": "Stopped"},
+                          {"event": "end", "content": "", "stop_reason": "cancelled"}])
+
+    events = await _events(orch)
+
+    assert [(ev["event"], ev["stop_reason"]) for ev in events] == [("end", "cancelled")]
 
 
 @pytest.mark.asyncio

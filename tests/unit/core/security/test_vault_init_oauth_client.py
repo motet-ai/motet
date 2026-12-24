@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-21
+Last Modified: 2026-12-24
 
 Description:
     ``docker/vault/vault_init.py`` stores the platform's Google OAuth client
@@ -232,6 +232,8 @@ GITHUB_KEY = "oauth:client_credentials:github"
 
 @pytest.fixture
 def github_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_APP_CLIENT_ID", "Iv23liTestClientId")
     monkeypatch.setenv("GITHUB_APP_CLIENT_SECRET", "test-github-app-secret")
     monkeypatch.setenv("GITHUB_APP_SLUG", "motet-test")

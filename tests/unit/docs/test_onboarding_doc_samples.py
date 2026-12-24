@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-09
+Last Modified: 2026-12-22
 
 Description:
     Static validation of the Python samples in docs/developer_onboarding/ against
@@ -1494,6 +1494,12 @@ def _expected_event_fields(name: str) -> Optional[Set[str]]:
         write_activity(writer, label="Calling the model", status="done", duration_ms=10)
         write_activity(writer, label="Calling the model", status="failed", duration_ms=10, error=ValueError("x"))
         return {key for body in sent for key in body} | _AGENT_FIELDS
+    if name == "steered":
+        # Written by the chat route onto the running turn's stream, for every client that reads it.
+        from motet.core.conversations.inbox import Owner
+        from motet.interfaces.api.shared.turn_delivery import Delivery
+
+        return set(Delivery("joined", Owner("t", "p", "u"), "c", "m").steered_body()) | _AGENT_FIELDS
     if name in _ROUTE_MADE_FRAMES:
         return set(_ROUTE_MADE_FRAMES[name])
     if name in _OPEN_BODIES:
@@ -1534,7 +1540,7 @@ def test_stream_reference_names_every_event_the_chat_route_sends() -> None:
 
 def test_every_chat_frame_has_a_producer() -> None:
     """The route sends no frame that nothing produces: a dead branch fails here."""
-    produced = set(_stream_event_producers()) | set(_orchestrator_event_literals()) | set(_ROUTE_MADE_FRAMES)
+    produced = set(_stream_event_producers()) | set(_orchestrator_event_literals()) | set(_ROUTE_MADE_FRAMES) | {"steered"}
     dead = sorted(set(_chat_sse_events()) - produced)
     assert not dead, f"the chat route forwards {dead}, but no stream_event call or orchestrator event produces them"
 
@@ -1570,7 +1576,7 @@ def test_stream_reference_fields_match_the_server(event: str) -> None:
 def test_stream_field_extraction_reads_known_producers() -> None:
     """Guard the extractor: if these stop resolving, the field check above goes quiet."""
     assert _expected_event_fields("tool_execution_started") == (
-        {"tool_name", "tool_call_id", "label", "workflow_id", "workflow_step_id"} | _AGENT_FIELDS
+        {"tool_name", "tool_call_id", "label", "workflow_id", "workflow_step_id", "background"} | _AGENT_FIELDS
     )
     assert {"content", "stop_reason", "media", "task_id"} <= (_expected_event_fields("end") or set())
     assert _expected_event_fields("agent_turn_start") == {"task_id"} | _AGENT_FIELDS

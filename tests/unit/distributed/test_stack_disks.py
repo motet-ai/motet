@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-21
 
 Description:
     The platform has the host export each pinned image stack's disk. A
@@ -208,7 +208,7 @@ def backend(monkeypatch: pytest.MonkeyPatch, registry: sr.SeatRegistry) -> Firec
             return {"success": False, "error": fc.fail_build}  # type: ignore[attr-defined]
         return {"success": True, "file": ts.bundle_disk_name(oci_image_ref), "changed": True}
 
-    def _request(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _request(payload: Dict[str, Any], first: Any = None) -> Dict[str, Any]:
         events.append(("start", payload.get("bundle")))
         if fc.refuse_start:  # type: ignore[attr-defined]
             return {"success": False, "error": fc.refuse_start}  # type: ignore[attr-defined]

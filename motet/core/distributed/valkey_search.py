@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-22
+Last Modified: 2026-12-18
 
 Description:
     The Valkey Search plumbing every vector index shares: function
@@ -213,6 +213,15 @@ def escape_tag_value(value: str) -> str:
 def float32_bytes(values: Iterable[float]) -> bytes:
     """A vector as the FLOAT32 bytes the index stores and a KNN query sends."""
     return array("f", [float(v) for v in values]).tobytes()
+
+
+def float32_values(raw: bytes) -> List[float]:
+    """The vector FLOAT32 bytes hold (``float32_bytes`` read back); ``ValueError`` when they are not whole values."""
+    if len(raw) % 4:
+        raise ValueError(f"{len(raw)} bytes are not FLOAT32 values")
+    values = array("f")
+    values.frombytes(raw)
+    return list(values)
 
 
 def hnsw_vector_field(dim: int) -> List[str]:

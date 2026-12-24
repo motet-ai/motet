@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-29
+Last Modified: 2026-12-19
 
 Description:
     Unit tests for the ADR-0120 core.artifact_view built-in tool: default
     poster + keyframe staging, timestamp/index selection, max_frames capping,
     not_found / not_ready statuses, and another person's image shared with
-    the project staged like the person's own (a private one stays not found).
+    the project staged like the person's own (a private one stays not found),
+    and ``show``: the person's own image or video handed to the reply as
+    ``media``, a shared file not, and the model told which.
 
 Dependencies:
     - types.SimpleNamespace for lightweight artifact store stubs
@@ -195,3 +197,45 @@ def test_another_persons_image_shared_with_the_project_is_staged(monkeypatch: An
 
     assert result["status"] == "ok" and result["staged_media"][0]["artifact_id"] == "chart-1"
     assert artifact_view_module.run({"artifact_id": "private-1"})["status"] == "not_found"
+
+
+def test_show_hands_the_persons_own_image_to_the_reply(monkeypatch: Any) -> None:
+    store = _ArtifactStoreStub()
+    store._meta["shot-1"] = _ArtifactMeta(artifact_id="shot-1", kind="tool_artifact", content_type="image/png")
+    _patch_context(monkeypatch, store)
+
+    shown = artifact_view_module.run({"artifact_id": "shot-1", "show": True})
+    assert [p["artifact_id"] for p in shown["media"]] == ["shot-1"] and "staged_media" not in shown
+    assert shown["shown"] is True
+    assert artifact_view_module._format_observation(shown).endswith("shown to the person")
+
+    seen = artifact_view_module.run({"artifact_id": "shot-1"})
+    assert "media" not in seen and seen["staged_media"][0]["artifact_id"] == "shot-1"
+    assert seen["shown"] is False and "show=true" in seen["message"]
+    assert artifact_view_module._format_observation(seen).endswith("not shown to the person")
+
+
+def test_show_hands_a_video_to_the_reply_and_its_frames_to_the_model(monkeypatch: Any) -> None:
+    _patch_context(monkeypatch, _ArtifactStoreStub(keyframe_timestamps=[1000]))
+
+    result = artifact_view_module.run({"artifact_id": "video-1", "show": True})
+
+    assert result["media"] == [{"type": "media", "media_type": "video", "mime_type": "video/quicktime",
+                                "artifact_id": "video-1"}]
+    assert [p["artifact_id"] for p in result["staged_media"]] == ["poster-1", "kf-0"]
+
+
+def test_show_does_not_hand_another_persons_shared_image_to_the_reply(monkeypatch: Any) -> None:
+    shared_image = _ArtifactMeta(artifact_id="chart-1", kind=ArtifactKind.GENERATED_IMAGE.value,
+                                 content_type="image/png")
+    project = SimpleNamespace(get_metadata=lambda aid: shared_image if aid == "chart-1" else None)
+    motet = SimpleNamespace(artifact_store=SimpleNamespace(get_metadata=lambda _aid: None))
+    monkeypatch.setattr(artifact_view_module, "get_motet_context_optional", lambda: motet)
+    monkeypatch.setattr(artifact_view_module, "project_file_store",
+                        lambda _motet, aid: project if aid == "chart-1" else None)
+
+    result = artifact_view_module.run({"artifact_id": "chart-1", "show": True})
+
+    assert "media" not in result and result["staged_media"][0]["artifact_id"] == "chart-1"
+    assert result["shown"] is False and "shared with the project" in result["message"]
+

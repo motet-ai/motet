@@ -19,6 +19,14 @@ In React, `useConversations({ agentId })` from `@motet/react` gives a list compo
 
 A conversation exists once its first turn has run, and is titled `New Chat` until your app gives it a title; the sample titles it with the person's first message. Read a conversation with `resume` (or `session.load()`) only when it is one the list returned: a new id has nothing stored yet.
 
+### Mentioning another conversation
+
+```typescript
+await session.send("Ask the finance chat what is left for travel.", { mentions: [financeId] });
+```
+
+The agent may then ask that conversation's agent without the person confirming. Without the mention, such an ask waits as an approval, whose `approvalDetail` gives the target's title and the message.
+
 ### What is sent
 
 `send` sends only the new message. Motet holds the conversation by its `conversation_id` and puts the earlier turns in front of the model itself, so a reload, a second tab and a second device all see the same history, and a client cannot rewrite it. The one exception is an agent built without a context-prepare step, whose turns do not read the stored conversation: for that agent pass `sendTranscript: true` and the messages so far travel with each new one.
@@ -39,7 +47,7 @@ A provider's person is listed the agents allowed on the provider's surfaces, eac
 
 A reply can carry more than text. Each of these arrives on the live message's `meta`, and each has its call in `@motet/client`:
 
-- **An approval.** A tool the organization's policy holds for the person. `myApprovals(access, conversationId)` lists them, `approvalDetail` gives what to show, and `decideApproval` approves or refuses. The turn continues by itself.
+- **An approval.** A tool the organization's policy holds for the person. In React, `useApprovals` from `@motet/react` does what follows and gives your card what waits, what it will do and `decide` (without React, `ApprovalWatcher`). The calls it makes: `myApprovals(access, conversationId)` lists them, `approvalDetail` gives what to show, and `decideApproval` approves or refuses. The turn continues by itself, as its own task: the decided approval names it (`resume_task_id`), and `turns.follow(conversationId, approval.resume_task_id, { from: pausedReply })` shows the rest of the turn in the reply it paused in as it runs. A sub-agent's approval (`waits: "subagent"`) resumes its parent turn under another task; read the conversation again for that one, and when `follow` ends `"lost"`. An approval whose `conversation_id` is not this conversation's was raised in one this conversation asked: its turn resumes there, so read this conversation again rather than following it.
 - **A question from an MCP server** (`meta.serverQuestions`, while the tool call waits). `questionFields(question)` gives the form's fields and `answerQuestion(access, askId, "accept", values)` sends the answer.
 - **The person's own account at a service** (`meta.auth_required`, after which the turn ends). Its `message` says what is needed in words. For a service the person signs in to, open a popup inside the click and hand it to the API:
 
@@ -78,6 +86,10 @@ await session.send("What changed in the last release?");
 const failed = turnErrorOf(session.getState().messages.at(-1));
 if (failed?.retryable) await session.retry();
 session.stop();                                     // the Stop button
+
+// While a turn runs:
+await session.send("Only the last month.");         // the working agent reads it before its next step
+await session.enqueue("Then draft the email.");     // a turn of its own, afterwards
 ```
 
 ## What the packages cover
@@ -109,7 +121,7 @@ Three calls are for people with the stack's own sign-in and answer `403` to a pe
 
 Not built: a named call for the action record (what agents did for the person). Reach a route without one with `apiJson(access, path, init)` or `apiFetch(access, path, init)`, which send the same headers to the same API; the [API Reference](./api-reference.md) has each route.
 
-`@motet/react` has hooks and no components: your app draws the message list, the composer and the cards for an approval, a question and an account. Not built: a hook that follows an upload while Motet prepares it (an image's sizes, a document's text, a video's frames); Chat Explorer's own hook does that for its Ant Design file cards.
+`@motet/react` has hooks and no components: your app draws the message list, the composer and the cards for an approval (`useApprovals` keeps what one shows), a question and an account. Not built: a hook that follows an upload while Motet prepares it (an image's sizes, a document's text, a video's frames); Chat Explorer's own hook does that for its Ant Design file cards.
 
 ## Where to go next
 

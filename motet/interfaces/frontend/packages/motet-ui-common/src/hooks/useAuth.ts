@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-23
  *
  * Description:
  *     Central authentication management hook for Motet UI applications.
@@ -62,6 +62,7 @@ import {
 import { installAuthSession } from "./authSession";
 import { openPopupWindow, signInThroughPopup } from "@motet/client";
 import { useActivityStamp } from "./useIdleSignOut";
+import { authorityFromIdentity } from "../components/auth/RequireAuthority";
 
 /**
  * Constructs HTTP headers for API requests based on current auth state.
@@ -156,12 +157,15 @@ export function useAuth(options: UseAuthOptions) {
   const [userOrganizationName, setUserOrganizationName] = useState<string | null>(null);
   const [userTenantId, setUserTenantId] = useState<string | null>(null);
   const [userProjectId, setUserProjectId] = useState<string | null>(null);
+  // Administers the tab's organization, as the identity reports it.
+  const [userIsAdmin, setUserIsAdmin] = useState<boolean>(false);
 
   const clearIdentity = useCallback(() => {
     setUserDisplayName(null);
     setUserOrganizationName(null);
     setUserTenantId(null);
     setUserProjectId(null);
+    setUserIsAdmin(false);
   }, []);
 
   const applyIdentity = useCallback((data: {
@@ -169,6 +173,8 @@ export function useAuth(options: UseAuthOptions) {
     organization_name?: string | null;
     tenant_id?: string | null;
     project_id?: string | null;
+    is_platform_admin?: boolean | null;
+    is_tenant_admin?: boolean | null;
   }) => {
     const nextName = data.display_name || null;
     const nextOrg = data.organization_name || null;
@@ -178,6 +184,7 @@ export function useAuth(options: UseAuthOptions) {
     setUserOrganizationName((prev) => (prev === nextOrg ? prev : nextOrg));
     setUserTenantId((prev) => (prev === nextTenant ? prev : nextTenant));
     setUserProjectId((prev) => (prev === nextProject ? prev : nextProject));
+    setUserIsAdmin(authorityFromIdentity(data).tenantAdmin);
   }, []);
 
   // Tracks messages that triggered OAuth and were successfully authorized
@@ -521,6 +528,7 @@ export function useAuth(options: UseAuthOptions) {
     userOrganizationName,
     userTenantId,
     userProjectId,
+    userIsAdmin,
     tokenStoragePrefix: tokenPrefix,
     authorizedMessages,
     setAuthorizedMessages,

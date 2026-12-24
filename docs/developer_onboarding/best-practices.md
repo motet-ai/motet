@@ -170,7 +170,7 @@ def process_data(data):
 @motet.command()
 def process_data(data: ProcessData, motet: MotetContext):
     """Answer the messages with a model."""
-    result = motet.models.infer("openai", "gpt-4o-mini", data.messages)
+    result = motet.models.infer("openai", "gpt-6-luna", data.messages)
     return result
 ```
 

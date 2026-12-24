@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-11
+Last Modified: 2026-12-17
 
 Description:
     Unit tests for worker pool types: how a worker detects its pool
@@ -42,7 +42,7 @@ from motet.core.commands.builtin.memory import memory_store
 from motet.core.commands.builtin.tool import ToolExecutionData, tool_execution
 from motet.core.commands.command_data_classes import MemoryStoreData
 from motet.core.distributed.worker_readiness import WorkerInfo, WorkerState
-from motet.core.workers.routing.strategies.base import RoutingContext, RoutingPriority
+from motet.core.workers.routing.strategies.base import RoutingContext
 from motet.core.workers.routing.worker_router import WorkerRouter
 from motet.core.workers.worker_utils import detect_worker_pool_type
 
@@ -180,7 +180,6 @@ def test_no_preference_leaves_the_order_alone() -> None:
     context = RoutingContext(
         command_type="test",
         component="core",
-        priority=RoutingPriority.NORMAL,
         timeout_seconds=60,
         command=None,
     )

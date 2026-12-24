@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-18
 
 Description:
     Stores and retrieves artifact text chunks in a tenant-scoped Valkey
@@ -46,6 +46,9 @@ Notes:
       in ``upsert_chunks``, removed in ``delete_source_chunks``, pruned on
       read when a row is gone) and is scored in the retriever over the
       opened text; nothing in either index is text.
+    - A chunk row records the derivation version of the tenant key its
+      vector and postings were made under (``dv``); an emergency key
+      rotation moves rows not at the current one.
       ``list_scoped_chunks`` lists the chunks of named artifacts only.
     - A read opens a chunk under the asker's isolation (tenant and project,
       plus the principal for a principal- or conversation-scoped read),
@@ -96,8 +99,10 @@ from ..security.encrypted_payload_store import SEALED_ROW_FIELDS, IsolationConte
 from ..security.encryption_contexts import EncryptionContext
 from motet.core.retrieval.vector_transform import (
     SURFACE_CHUNK as SURFACE_CHUNK_VECTORS,
+    DV_FIELD,
     VECTOR_TRANSFORM_VERSION,
     VT_FIELD,
+    VectorTransform,
     transform_for,
 )
 from motet.core.retrieval.term_index import SURFACE_CHUNK, TermIndex
@@ -378,10 +383,14 @@ class ArtifactChunkRepository:
     def _to_float32_bytes(values: Iterable[float]) -> bytes:
         return float32_bytes(values)
 
+    def transform(self, *, tenant_id: str, project_id: str) -> VectorTransform:
+        """The project's keyed transform of chunk vectors (its ``derivation_version`` goes on the row as ``dv``)."""
+        return transform_for(self._encryption_service, tenant_id, project_id=project_id or "none",
+                             surface=SURFACE_CHUNK_VECTORS, dim=self._dim)
+
     def stored_vector(self, vector: Sequence[float], *, tenant_id: str, project_id: str) -> list[float]:
         """The form in which a chunk vector is stored and compared: the project's keyed transform of it."""
-        return transform_for(self._encryption_service, tenant_id, project_id=project_id or "none",
-                             surface=SURFACE_CHUNK_VECTORS, dim=self._dim).apply(vector)
+        return self.transform(tenant_id=tenant_id, project_id=project_id).apply(vector)
 
     def ensure_index(self, *, tenant_id: str) -> None:
         """Create the tenant-scoped Valkey Search index when it does not exist."""
@@ -605,6 +614,7 @@ class ArtifactChunkRepository:
 
         written = 0
         for chunk, embedding in zip(chunks, embeddings):
+            transform = self.transform(tenant_id=chunk.tenant_id, project_id=chunk.project_id)
             key = self.chunk_key(
                 tenant_id=chunk.tenant_id,
                 source_artifact_id=chunk.source_artifact_id,
@@ -643,9 +653,9 @@ class ArtifactChunkRepository:
                 "created_at": float(chunk.created_at),
                 "expires_at": float(chunk.expires_at or 0),
                 "content_hash": chunk.content_hash,
-                "embedding": self._to_float32_bytes(
-                    self.stored_vector(embedding, tenant_id=chunk.tenant_id, project_id=chunk.project_id)),
+                "embedding": self._to_float32_bytes(transform.apply(embedding)),
                 VT_FIELD: str(VECTOR_TRANSFORM_VERSION),
+                DV_FIELD: str(transform.derivation_version),
             }
             mapping.update(self.seal_content(
                 key=key, content_text=chunk.content_text, structured_payload=chunk.structured_payload,

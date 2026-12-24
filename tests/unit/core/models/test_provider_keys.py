@@ -142,9 +142,9 @@ def test_an_invalid_key_document_is_refused() -> None:
     assert refused.value.reason == "invalid_key_document"
 
 
-def test_local_providers_need_no_key() -> None:
+def test_the_mock_provider_needs_no_key() -> None:
     with pytest.raises(ValueError):
-        resolve_provider_key(tenant_id="acme", provider="local", vault_client=_FakeVault(), cfg=_cfg())
+        resolve_provider_key(tenant_id="acme", provider="mock", vault_client=_FakeVault(), cfg=_cfg())
 
 
 def test_the_key_is_never_in_a_repr() -> None:

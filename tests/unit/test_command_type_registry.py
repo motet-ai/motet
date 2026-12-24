@@ -470,7 +470,6 @@ class TestMetadata:
         """Test registering command with metadata."""
         metadata = {
             "timeout_seconds": 120,
-            "priority": 5,
             "required_capabilities": ["model_inference", "tool_execution"],
             "streaming_enabled": True
         }

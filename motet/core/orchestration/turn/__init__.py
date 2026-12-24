@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-22
 
 Description:
     The turn lifecycle: everything between "a request arrived" and "the
@@ -109,10 +109,12 @@ from motet.core.orchestration.turn.resume_agent_turn import (
     ResumeAgentTurnData,
     resume_agent_turn,
 )
+from motet.core.orchestration.turn.background_tools import background_call
 from motet.core.orchestration.turn.subagent_wait import ResumeSubagentData, resume_subagent
 
 __all__ = [
     "agent_turn",
+    "background_call",
     "resume_agent_turn",
     "resume_subagent",
     "ResumeSubagentData",

@@ -17,7 +17,6 @@ export interface CommandSpec<I extends z.ZodType> {
   description: string;
   input: I;
   timeoutSeconds?: number;
-  priority?: number;
   resumable?: boolean;
   activity?: string;
 }

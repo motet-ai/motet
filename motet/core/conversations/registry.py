@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     Redis-backed registry of conversations per (project_id, tenant_id, principal_id) for the
@@ -320,6 +320,7 @@ def register_or_touch_conversation_sync(
     root_conversation_id: Optional[str] = None,
     turn_agent_id: Optional[str] = None,
     spawn_contract: Optional[Dict[str, Any]] = None,
+    started_from: Optional[str] = None,
 ) -> None:
     """Sync version: register or touch a conversation. Backfills agent_id/surface_id on touch if missing (ADR-0083)."""
     now = time.time()
@@ -336,6 +337,7 @@ def register_or_touch_conversation_sync(
     _backfill_registry_field(entry, "root_conversation_id", root_conversation_id)
     _backfill_registry_field(entry, "turn_agent_id", turn_agent_id)
     _backfill_registry_field(entry, "spawn_contract", spawn_contract)
+    _backfill_registry_field(entry, "started_from", started_from)
     _put_entry_sync(project_id, tenant_id, principal_id, entry)
     if created and not entry.get("parent_conversation_id"):
         from motet.core.distributed.seats.own_workspaces import attach_default
@@ -350,6 +352,20 @@ def register_or_touch_conversation_sync(
             "agent_id": entry.get("agent_id"),
             "surface_id": entry.get("surface_id"), "parent_conversation_id": entry.get("parent_conversation_id"),
         }, tenant_id=tenant_id, source="conversation_registry")
+
+
+def record_started_sync(project_id: str, tenant_id: str, principal_id: str, conversation_id: str, offer_id: str,
+                        started_id: str) -> None:
+    """Note on a conversation's row that its card ``offer_id`` created ``started_id``."""
+    entry = _get_entry_sync(project_id, tenant_id, principal_id, conversation_id)
+    if entry is None:
+        return
+    started = dict(entry.get("started") or {})
+    if started.get(offer_id) == started_id:
+        return
+    started[offer_id] = started_id
+    entry["started"] = started
+    _put_entry_sync(project_id, tenant_id, principal_id, entry)
 
 
 def set_memory_extraction_sync(

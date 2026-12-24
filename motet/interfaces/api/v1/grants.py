@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-18
 
 Description:
     The exchange a seat uses to refresh a user grant it holds. A seat
@@ -26,6 +26,8 @@ Dependencies:
     - motet.interfaces.api.shared.auth: seat-lease authentication
     - motet.core.security.user_grants / user_grant_keys: verification and minting
     - motet.core.security.user_grant_dispatch: MOTET_USER_GRANT_MODE
+    - motet.core.security.principal_cutoffs: disabling, enabling and signing out a principal
+    - motet.core.security.sign_in_sessions: the sign-in sessions a sign-out ends
 
 Usage:
     POST /api/v1/grants/exchange
@@ -34,6 +36,7 @@ Usage:
 
     POST /api/v1/grants/principals/{principal_id}/disable   (tenant admin)
     POST /api/v1/grants/principals/{principal_id}/enable    (tenant admin)
+    POST /api/v1/grants/principals/{principal_id}/sign-out  (tenant admin)
     GET  /api/v1/grants/principals/disabled                 (tenant admin)
     POST /api/v1/grants/revoke {"jti": "...", "root_command_id": "..."}  (tenant admin)
 
@@ -50,11 +53,21 @@ Notes:
       off; the answer's ``seen`` says whether the organization's directory
       has the id, and ``changed`` whether the call changed anything. A jti
       is not checked against anything: grants are not listed when issued.
+    - Disabling and enabling also write the cut-off record the API reads
+      for every principal a token authenticates (``principal_cutoffs``): a
+      disabled principal is refused on every route within 5 s, and after
+      enabling, a token issued before it stays refused. If that record
+      cannot be written the answer is 503; a disable has already stopped
+      the principal's commands by then. Nobody disables themself.
+    - Signing a person out refuses every token issued to them before that
+      moment and, when the organization's directory has them, ends the
+      sign-in sessions Motet holds for them (every browser and CLI) at the
+      identity provider too. They stay enabled and sign in again.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -265,6 +278,33 @@ class PrincipalStateResponse(BaseModel):
     )
 
 
+class PrincipalSignOutResponse(BaseModel):
+    """A principal signed out everywhere."""
+
+    tenant_id: str = Field(..., description="The tenant", json_schema_extra={"example": "acme"})
+    principal_id: str = Field(..., description="The principal", json_schema_extra={"example": "user-1"})
+    signed_out: bool = Field(..., description="True: every token issued to the principal before now is refused in the tenant",
+                             json_schema_extra={"example": True})
+    sessions_ended: int = Field(
+        ...,
+        description=(
+            "How many sign-in sessions of the person (a browser or a CLI signed in through the stack's own sign-in) "
+            "were ended. 0 for a person an organization's identity provider signs in, who has none here, and when "
+            "the organization's directory does not have the person"
+        ),
+        json_schema_extra={"example": 2},
+    )
+    seen: Optional[bool] = Field(
+        None,
+        description=(
+            "Whether the organization's directory has this principal. False usually means a mistyped id: its "
+            "tokens are refused all the same, and no sign-in session is ended. Null when the directory could not "
+            "be read"
+        ),
+        json_schema_extra={"example": True},
+    )
+
+
 class GrantRevokeRequest(BaseModel):
     """A user grant to deny before it expires (its jti), or all of one root command's work (its id); at least one."""
 
@@ -299,11 +339,28 @@ def _seen(tenant_id: str, principal_id: str) -> Optional[bool]:
         return None
 
 
-_ADMIN_RESPONSES = {401: {"description": "Not authenticated"}, 403: {"description": "Not the tenant's admin"}}
+_ADMIN_RESPONSES: Dict[Union[int, str], Dict[str, Any]] = {
+    401: {"description": "Not authenticated"}, 403: {"description": "Not the tenant's admin"}}
+_CUT_OFF_RESPONSES: Dict[Union[int, str], Dict[str, Any]] = {
+    **_ADMIN_RESPONSES, 503: {"description": "The change could not be recorded; try again"}}
+
+
+def _cut_off_change(change: Any, tenant_id: str, principal_id: str, actor: str) -> bool:
+    """Run ``disable_person``, ``enable_person`` or ``sign_out_person``; 503 when the record cannot be written."""
+    from motet.core.records.postgres import RecordError
+
+    try:
+        return bool(change(tenant_id, principal_id, actor=actor))
+    except RecordError as exc:
+        logger.error("principal_cut_off_unrecorded", tenant_id=tenant_id, principal_id=principal_id,
+                     error=str(exc), error_type=type(exc).__name__, exc_info=True)
+        raise HTTPException(status_code=503, detail="The change could not be recorded; try again") from exc
 
 
 @router.post("/principals/{principal_id}/disable", response_model=PrincipalStateResponse,
-             summary="Disable a principal's user grants", responses={200: {"description": "Disabled"}, **_ADMIN_RESPONSES})
+             summary="Disable a principal",
+             responses={200: {"description": "Disabled"}, 400: {"description": "The caller named themself"},
+                        **_CUT_OFF_RESPONSES})
 async def disable_principal(
     principal_id: str,
     tenant_id: Optional[str] = Query(None, description="Tenant (defaults to the caller's)"),
@@ -312,33 +369,87 @@ async def disable_principal(
     """Stop issuing and renewing grants for a principal, and stop resolving credentials on its behalf.
 
     Grants it already holds stop at their next refresh or resolve, within their 15-minute life.
+    The principal is also refused on every API route within 5 seconds, whatever token it holds
+    and however it signs in.
     Any id is disabled, known or not, so that someone already removed can be cut off; `seen` says
-    whether the organization's directory has it.
+    whether the organization's directory has it. Nobody disables themself.
     """
     import asyncio
 
-    from motet.core.security.user_grant_revocations import disable_principal as _disable
+    from motet.core.security.principal_cutoffs import disable_person
 
     tid = _admin_tenant(principal, tenant_id)
-    changed = _disable(tid, principal_id)
+    if principal_id == principal.id:
+        raise HTTPException(status_code=400, detail="You cannot disable yourself; ask another admin")
+    changed = await asyncio.to_thread(_cut_off_change, disable_person, tid, principal_id, principal.id)
     seen = await asyncio.to_thread(_seen, tid, principal_id)
     return PrincipalStateResponse(tenant_id=tid, principal_id=principal_id, disabled=True, changed=changed, seen=seen)
 
 
 @router.post("/principals/{principal_id}/enable", response_model=PrincipalStateResponse,
-             summary="Enable a principal's user grants again", responses={200: {"description": "Enabled"}, **_ADMIN_RESPONSES})
+             summary="Enable a principal again", responses={200: {"description": "Enabled"}, **_CUT_OFF_RESPONSES})
 async def enable_principal(
     principal_id: str,
     tenant_id: Optional[str] = Query(None, description="Tenant (defaults to the caller's)"),
     principal: Principal = Depends(get_authenticated_principal),
 ) -> PrincipalStateResponse:
-    """Let a disabled principal get grants and credential resolves again; `changed` is false when it was not disabled."""
-    from motet.core.security.user_grant_revocations import enable_principal as _enable
+    """Let a disabled principal get grants and credential resolves again; `changed` is false when it was not disabled.
+
+    A token issued to the principal before this moment stays refused, so nothing it held while
+    disabled works again: the person signs in again, or their application fetches a new token.
+    """
+    import asyncio
+
+    from motet.core.security.principal_cutoffs import enable_person
 
     tid = _admin_tenant(principal, tenant_id)
-    changed = _enable(tid, principal_id)
+    changed = await asyncio.to_thread(_cut_off_change, enable_person, tid, principal_id, principal.id)
     # Enabling checks no directory: an id that was disabled is enabled whoever it is.
     return PrincipalStateResponse(tenant_id=tid, principal_id=principal_id, disabled=False, changed=changed, seen=None)
+
+
+def _end_sign_in_sessions(principal_id: str) -> List[str]:
+    """End the sign-in sessions Motet holds for the person; their identity-provider refresh tokens."""
+    from motet.core.distributed.redis_manager import get_sync_redis_client
+    from motet.core.security import sign_in_sessions
+
+    return sign_in_sessions.end_person(get_sync_redis_client("auth"), principal_id)
+
+
+@router.post("/principals/{principal_id}/sign-out", response_model=PrincipalSignOutResponse,
+             summary="Sign a principal out everywhere",
+             responses={200: {"description": "Signed out"}, **_CUT_OFF_RESPONSES})
+async def sign_out_principal(
+    principal_id: str,
+    tenant_id: Optional[str] = Query(None, description="Tenant (defaults to the caller's)"),
+    principal: Principal = Depends(get_authenticated_principal),
+) -> PrincipalSignOutResponse:
+    """Refuse every token issued to a principal before now, and end the person's sign-in sessions.
+
+    For a lost device or a token that leaked. The principal stays enabled: the person signs in
+    again, or their application fetches a new token from the organization's identity provider.
+    Tokens are refused in this tenant within 5 seconds. When the organization's directory has the
+    person, the sign-in sessions the stack holds for them (each browser and CLI) are ended too,
+    here and at the stack's identity provider, which signs them out of every organization they
+    belong to. Work already running as the principal is not stopped; disable the principal for that.
+    """
+    import asyncio
+
+    from motet.core.config import get_config
+    from motet.core.security.principal_cutoffs import sign_out_person
+    from motet.interfaces.api.v1.auth import _end_at_identity_provider
+
+    tid = _admin_tenant(principal, tenant_id)
+    await asyncio.to_thread(_cut_off_change, sign_out_person, tid, principal_id, principal.id)
+    seen = await asyncio.to_thread(_seen, tid, principal_id)
+    refresh_tokens: List[str] = []
+    if seen:
+        refresh_tokens = await asyncio.to_thread(_end_sign_in_sessions, principal_id)
+        await _end_at_identity_provider(get_config(), refresh_tokens)
+    logger.info("principal_sign_out", tenant_id=tid, principal_id=principal_id, by=principal.id,
+                sessions_ended=len(refresh_tokens), seen=seen)
+    return PrincipalSignOutResponse(tenant_id=tid, principal_id=principal_id, signed_out=True,
+                                    sessions_ended=len(refresh_tokens), seen=seen)
 
 
 @router.get("/principals/disabled", response_model=DisabledPrincipalsResponse,

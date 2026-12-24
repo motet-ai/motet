@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-21
 
 Description:
     A worker whose code changed on disk after it booted can hold a module
@@ -113,7 +113,7 @@ def test_a_module_older_than_its_importer_costs_only_its_own_commands() -> None:
 _PLATFORM_WORK = re.compile(
     r"^core\.((ensure|discard)_\w+_seat|release_\w+|provision_\w+|\w*deploy\w*"
     r"|(publish|install|withdraw|rollback|validate|propagate)_bundle\w*|import_skills_bundle"
-    r"|schedule\w*|set_declared_schedules|set_bundle_seats|move_tenant_seats|delete_tenant|delete_project|announce_mcp_tools_changed|discard_conversation_workspaces|worker_lifecycle|admin_read|conversation_unshelve|conversation_shelf_\w+|conversation_older_search)$"
+    r"|schedule\w*|set_declared_schedules|set_bundle_seats|move_tenant_seats|delete_tenant|delete_project|rotate_tenant_key|announce_mcp_tools_changed|discard_conversation_workspaces|worker_lifecycle|admin_read|conversation_unshelve|conversation_shelf_\w+|conversation_older_search|conversation_turn_start)$"
 )
 
 

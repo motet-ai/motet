@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-17
 
 Description:
     Valkey working state that is rebuilt from a Postgres record after a
@@ -23,7 +23,7 @@ Description:
 
 Dependencies:
     - motet.core.distributed.redis_manager: ``acquire_distributed_lock_sync`` (the lease)
-    - motet.core.workers.platform_member: ``seat_lock_holder`` (the member token the lease carries)
+    - motet.core.workers.platform_member: ``member_lock_holder`` (the member token the lease carries)
     - motet.core.workers.concurrency_primitives: ``WorkerThread`` / ``WorkerEvent`` (the lease's renewal)
 
 Usage:
@@ -85,10 +85,10 @@ def rebuild_once(
     if redis.exists(marker_key):
         return None
     from motet.core.distributed.redis_manager import acquire_distributed_lock_sync
-    from motet.core.workers.platform_member import seat_lock_holder
+    from motet.core.workers.platform_member import member_lock_holder
 
     lease = acquire_distributed_lock_sync(
-        client_id="platform_jobs", lock_key=lock_key, lock_value=seat_lock_holder(), ttl_seconds=ttl_seconds,
+        client_id="platform_jobs", lock_key=lock_key, lock_value=member_lock_holder(), ttl_seconds=ttl_seconds,
     )
     if lease is None:
         logger.info("record_rebuild_skipped", family=label, lock_key=lock_key, reason="another caller holds the lease")

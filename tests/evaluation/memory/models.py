@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-21
+Last Modified: 2026-12-23
 
 Description:
     The memory evaluation calls the extraction model two ways:
@@ -41,8 +41,6 @@ Usage:
 Notes:
     - Live calls spend money: the runners make them only when asked
       (``MOTET_MEMORY_EVAL_LIVE=1`` or ``--record-extraction``).
-    - ``provider="local"`` goes through the local inference manager over
-      Valkey streams, so it runs inside a stack container.
 """
 
 from __future__ import annotations
@@ -89,7 +87,7 @@ class DirectModel:
         from tests.fixtures.live_adapter_matrix import resolve_credentials
 
         if self._adapter is None:
-            creds = {} if self.provider == "local" else resolve_credentials(self.provider)
+            creds = resolve_credentials(self.provider)
             if creds is None:
                 raise RuntimeError(f"no API key for {self.provider} (MOTET_{self.provider.upper()}_API_KEY)")
             self._adapter = adapter_registry.build(self.provider, self.spec.default_adapter, credentials=creds)

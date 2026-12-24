@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-18
 
 Description:
     An organization's people, for its admin (Manage's Organization ›
@@ -49,8 +49,9 @@ Description:
     change once their sign-in refreshes.
 
     Removing a person (``people.removed``) stops their work here at once:
-    they are disabled for user grants (no new command, no scheduled fire,
-    no credential resolved for them), marked removed in the identity
+    they are disabled (no new command, no scheduled fire, no credential
+    resolved for them, and the API refuses the tokens they hold in this
+    organization within 5 seconds), marked removed in the identity
     provider with their roles taken, their approver and reviewer duties are
     closed and their devices revoked. A sign-in that refreshes after that
     no longer lists the organization. Their account, their other
@@ -834,8 +835,9 @@ def remove_person(principal: Principal, tenant_id: str, person_id: str, *, platf
     from ....core.security.keycloak_organizations import (
         KeycloakNotFound, KeycloakNotMember, KeycloakPeopleError, people_client,
     )
+    from ....core.records.postgres import RecordError
     from ....core.security.platform_roles import TENANT_ADMIN_ROLE
-    from ....core.security.user_grant_revocations import disable_principal
+    from ....core.security.principal_cutoffs import disable_person
 
     if is_platform_tenant_id(tenant_id):
         raise HTTPException(status_code=400, detail=f"'{tenant_id}' holds the platform's own state and has no people")
@@ -859,8 +861,9 @@ def remove_person(principal: Principal, tenant_id: str, person_id: str, *, platf
                              error_type=type(exc).__name__, exc_info=True)
                 raise HTTPException(status_code=503,
                                     detail="The Audit record cannot be written; nothing was changed") from exc
-        # The cut-off first: from here no command, scheduled fire or credential resolve runs for them.
-        disable_principal(tenant_id, person_id)
+        # The cut-off first: from here no command, scheduled fire or credential resolve runs for them,
+        # and the API refuses the tokens they hold.
+        disable_person(tenant_id, person_id, actor=str(principal.id))
         taken = client.mark_removed(org_id, person_id)
     except KeycloakNotMember as exc:
         raise HTTPException(status_code=404, detail=f"No member '{person_id}' in '{tenant_id}'") from exc
@@ -871,6 +874,11 @@ def remove_person(principal: Principal, tenant_id: str, person_id: str, *, platf
         logger.error("people_removal_failed", tenant_id=tenant_id, person_id=person_id, status=exc.status,
                      error=str(exc), exc_info=True)
         raise HTTPException(status_code=502, detail=f"The identity provider did not make the change: {exc}") from exc
+    except RecordError as exc:
+        logger.error("people_removal_unrecorded_cut_off", tenant_id=tenant_id, person_id=person_id, error=str(exc),
+                     error_type=type(exc).__name__, exc_info=True)
+        raise HTTPException(status_code=503, detail="The removal could not be recorded; send it again. Their "
+                                                    "commands have stopped") from exc
     duties, devices, incomplete = _clean_up(tenant_id, person_id)
     logger.info("people_person_removed", tenant_id=tenant_id, person_id=person_id, by=principal.id,
                 roles_taken=taken or roles, duties_closed=duties, devices_revoked=devices, incomplete=incomplete)
@@ -883,7 +891,9 @@ def remove_person(principal: Principal, tenant_id: str, person_id: str, *, platf
 def restore_person(principal: Principal, tenant_id: str, person_id: str) -> PersonRemoval:
     """Undo a removal: enable the person again and take the identity provider's mark off."""
     from ....core.security.keycloak_organizations import KeycloakNotFound, KeycloakPeopleError, people_client
-    from ....core.security.user_grant_revocations import disabled_principals, enable_principal
+    from ....core.records.postgres import RecordError
+    from ....core.security.principal_cutoffs import enable_person
+    from ....core.security.user_grant_revocations import disabled_principals
 
     client = people_client()
     if client is None:
@@ -903,7 +913,7 @@ def restore_person(principal: Principal, tenant_id: str, person_id: str) -> Pers
             raise HTTPException(status_code=503,
                                 detail="The Audit record cannot be written; nothing was changed") from exc
         still_member = client.restore(org_id, person_id)
-        enable_principal(tenant_id, person_id)
+        enable_person(tenant_id, person_id, actor=str(principal.id))
     except KeycloakNotFound as exc:
         raise HTTPException(status_code=404,
                             detail=f"'{tenant_id}' has no organization in the identity provider") from exc
@@ -911,6 +921,10 @@ def restore_person(principal: Principal, tenant_id: str, person_id: str) -> Pers
         logger.error("people_restore_failed", tenant_id=tenant_id, person_id=person_id, status=exc.status,
                      error=str(exc), exc_info=True)
         raise HTTPException(status_code=502, detail=f"The identity provider did not make the change: {exc}") from exc
+    except RecordError as exc:
+        logger.error("people_restore_unrecorded_cut_off", tenant_id=tenant_id, person_id=person_id, error=str(exc),
+                     error_type=type(exc).__name__, exc_info=True)
+        raise HTTPException(status_code=503, detail="The restore could not be recorded; send it again") from exc
     logger.info("people_person_restored", tenant_id=tenant_id, person_id=person_id, by=principal.id,
                 still_member=still_member)
     return PersonRemoval(tenant_id=tenant_id, principal_id=person_id, removed=False, changed=True,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-20
 
 
 Description:
@@ -470,7 +470,7 @@ class SeatMoveRequest(BaseModel):
 
     host_id: str = Field(default="", description="Target seat host; empty picks the least loaded active host", json_schema_extra={"example": "fc-host-2"})
     reason: str = Field(default="operator", description="Recorded on the release")
-    push_wait_seconds: float = Field(default=120.0, ge=0.0, le=600.0, description="Seconds to wait for each host's push of a seat's version and volume")
+    push_wait_seconds: float = Field(default=120.0, ge=0.0, le=600.0, description="Seconds to wait for the hosts' pushes of the seats' versions and volumes (they run at once); when one is not in the bucket by then no seat is re-homed")
     timeout_seconds: int = Field(default=900, ge=30, le=1800, description="Seconds to wait for the move")
 
 
@@ -747,7 +747,7 @@ async def release_tenant_seats_endpoint(
 async def move_tenant_seats_endpoint(
     tenant_id: str, request: SeatMoveRequest, principal: Principal = Depends(get_authenticated_principal)
 ) -> SeatVerbResponse:
-    """Release the tenant, push its versions and volumes to the bucket, and re-home its records to the target host: ``core.move_tenant_seats``."""
+    """Release the tenant, push its versions and volumes to the bucket, and re-home its records to the target host, all of them or none (``not_moved``): ``core.move_tenant_seats``."""
     return await _tenant_verb(
         tenant_id, "core.move_tenant_seats",
         {"host_id": request.host_id, "reason": request.reason, "push_wait_seconds": request.push_wait_seconds}, principal,

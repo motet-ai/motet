@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-09-28
+Last Modified: 2026-12-16
 
 Description:
     Utility functions for workflow command discovery, validation, and parameter
@@ -19,6 +19,7 @@ Dependencies:
     - re/json: Parameter placeholder substitution
     - command_type_registry: Distributed command discovery
       (unprefixed names resolve to ``core.<name>``)
+    - motet.core.commands.open_to: which commands a step may name
 
 Usage:
     from motet.core.workflow.utils import substitute_parameters
@@ -41,11 +42,13 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, TYPE_CHECKING
+from typing import Any, Dict, TYPE_CHECKING
 
 from ..registry import qualify_with_default_namespace
 
 if TYPE_CHECKING:
+    from motet.core.commands.command_type_registry import CommandRegistration
+
     from . import Workflow
 
 
@@ -75,22 +78,21 @@ def lookup_command_registration(name: str) -> Any:
     return command_type_registry.get(qualify_with_default_namespace(name))
 
 
-def get_command_by_name(name: str) -> Callable:
-    """
-    Get command function by name using unified CommandTypeRegistry.
+def step_command(name: str) -> "CommandRegistration":
+    """The command a workflow step names. ``ValueError`` when there is none, or a step may not name it.
 
-    This is a convenience wrapper around CommandTypeRegistry for workflow execution.
-    All commands are automatically registered via the @motet.command decorator.
+    A step runs what is open to a workflow's author (``motet.core.commands.open_to``): never a command only
+    Motet itself sends.
     """
-    from motet.core.commands.command_type_registry import command_type_registry
+    from motet.core.commands.open_to import OpenTo, open_to_refusal
 
     registration = lookup_command_registration(name)
-    if not registration:
-        available_types = command_type_registry.get_command_types()
-        available = ", ".join(sorted(available_types))
-        raise ValueError(f"Unknown command '{name}'. Available commands: {available}")
-
-    return registration.implementation
+    if registration is None:
+        raise ValueError(f"Unknown command '{name}'")
+    refused = open_to_refusal(registration, needs=OpenTo.AUTHORS)
+    if refused:
+        raise ValueError(f"{refused}, so it cannot be a workflow step")
+    return registration
 
 
 def validate_workflow(workflow: Workflow) -> None:
@@ -165,21 +167,8 @@ def validate_workflow(workflow: Workflow) -> None:
         if step_type == "elicitation":
             continue
 
-        if step.command_type and lookup_command_registration(step.command_type) is None:
-            raise ValueError(f"Unknown command type: {step.command_type}")
-
-
-def validate_execution_context(execution_context: Dict[str, Any]) -> None:
-    """Validate execution context fields against DistributedCommandContext."""
-    try:
-        from motet.core.commands.distributed import DistributedCommandContext
-
-        valid_fields = set(DistributedCommandContext.model_fields.keys())
-        unknown = set(execution_context.keys()) - valid_fields
-        if unknown:
-            raise ValueError(f"Unknown fields: {unknown}")
-    except ImportError:
-        pass
+        if step.command_type:
+            step_command(step.command_type)
 
 
 def substitute_parameters(data: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:

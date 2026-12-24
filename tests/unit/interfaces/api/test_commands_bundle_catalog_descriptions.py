@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-14
+Last Modified: 2026-12-17
 
 Description:
     Covers catalog-sourced ``description`` and ``data_schema`` on
@@ -61,6 +61,7 @@ def test_bundle_catalog_commands_include_stored_descriptions(monkeypatch) -> Non
     assert len(items) == 1
     assert items[0]["command_type"] == "hello-world.hello_world"
     assert items[0]["description"] == "Return a greeting message."
+    assert items[0]["open_to"] == "members"  # a bundle's command: its targeting and install decide
 
 
 def test_bundle_catalog_commands_include_stored_schemas(monkeypatch) -> None:

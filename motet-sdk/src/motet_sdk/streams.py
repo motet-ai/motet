@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-22
 
 Description:
     One policy, applied in three places: the bundle's own context refuses a
@@ -66,7 +66,7 @@ TASK_RESPONSE_STREAM = re.compile(r"^task:([^:]+):response(?::.+)?$")
 #: the reader's internal events and the runtime's lifecycle events.
 MOTET_STREAM_EVENTS = frozenset({
     "token", "thinking", "turn", "usage", "auth_required", "mcp_not_installed", "seat_budget_full", "agent_turn_start",
-    "agent_turn_complete", "keep_awake_offer",
+    "agent_turn_complete", "keep_awake_offer", "conversation_offer", "steered", "steer_taken",
     "error", "suspended", "end", "task_end", "task_created", "task_cancelled",
     "model_error", "stream_complete", "tool_call_delta", "tool_use", "citations", "start",
     "lint_file", "lint_complete", "lint_error",

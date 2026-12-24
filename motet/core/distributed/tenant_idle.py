@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-20
 
 Description:
     The policy that drives seats to zero. ``ensure_tenant_seat`` and
@@ -73,6 +73,17 @@ Usage:
 Notes:
     - A tenant whose ensure lock is held (a wake in progress) is skipped this
       round, never released underneath the wake.
+    - ``release_and_run`` releases every seat of a tenant (kept-awake
+      workspaces too, its Valkey left up) and runs a piece of work under the
+      same seat lock, so no seat starts between the two: ``move_tenant``
+      re-homes the tenant there, and an emergency key rotation writes its
+      rows there with ``all_released``, which refuses the work
+      (``SeatsNotReleased``) when a seat did not release, and
+      ``workspace_memory=False``: its workspaces are stopped rather than
+      hibernated, and every memory file a hibernated workspace of the
+      tenant holds is dropped, so no managed process resumes from memory
+      after the work (a process started with ``restart: on_wake`` starts
+      again; any other is ``lost``).
     - A tenant with a live hold (``SeatRegistry.hold_tenant``: work no
       roster counts, such as a publish listing a version in a seat) is
       busy: not released while held, by the sweep or a quiet-only lease
@@ -172,7 +183,7 @@ Notes:
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import structlog
 
@@ -340,6 +351,8 @@ _VALKEY_SETTLING = ("undrained:", "busy at its gateway", "a seat of the tenant r
 # What it answers when the platform could not ask: a failure, not a refusal.
 _VALKEY_FAILED = ("drain check failed", "sleep failed")
 _VALKEY_POLL_S = 2.0
+# How long a move waits for the tenant's Valkey to sleep after its release (undrained streams, a busy gateway).
+MOVE_VALKEY_WAIT_S = 60.0
 
 
 def sleep_tenant_valkey(tid: str, backend: Any, *, wait_seconds: float = 0.0, registry: Any = None) -> Dict[str, Any]:
@@ -528,11 +541,13 @@ def _side_released(released: Dict[str, Any], seat_id: str) -> Dict[str, Any]:
     return {"outcome": released["outcomes"][seat_id], "changed": True, "release": released}
 
 
-def _release_locked(tid: str, backend: Any, *, reason: str, keep: int, spare_kept_awake: bool = True) -> Dict[str, Any]:
+def _release_locked(tid: str, backend: Any, *, reason: str, keep: int, spare_kept_awake: bool = True,
+                    workspace_memory: bool = True) -> Dict[str, Any]:
     """``release_tenant``'s work; the caller holds the tenant's seat lock.
 
     A workspace a person keeps awake stays running unless ``spare_kept_awake``
-    is False (a move, which re-homes every seat).
+    is False (a move, which re-homes every seat). Without ``workspace_memory``
+    a workspace is stopped with its volume, never hibernated with its memory.
     """
     from motet.core.distributed.seats.registry import get_seat_registry
 
@@ -545,7 +560,8 @@ def _release_locked(tid: str, backend: Any, *, reason: str, keep: int, spare_kep
         return now
 
     # A workspace is owned by a worker seat: it is released before the workers.
-    workspaces = (_release_workspace_seats(tid, backend, spare_kept_awake=spare_kept_awake) if keep == 0
+    workspaces = (_release_workspace_seats(tid, backend, spare_kept_awake=spare_kept_awake,
+                                           keep_memory=workspace_memory) if keep == 0
                   else {"released": [], "errors": {}, "kept_awake": []})
     t = _mark("workspaces", started)
     if workspaces.get("errors"):
@@ -636,9 +652,14 @@ def move_tenant(
     """Release a tenant and name a host as where its seats wake next.
 
     The release hibernates every seat (workspaces, workers, then its MCP
-    server seats); the fleet then has each seat's host push its version and
-    volume to the bucket, waits for the push, and re-homes the record to
-    ``host_id`` (the least loaded active host when empty). The tenant's next
+    server seats), and its own Valkey is put to sleep last, still under the
+    lock (``sleep_tenant_valkey``, waiting up to ``MOVE_VALKEY_WAIT_S`` for
+    the release's trailing work); a Valkey that does not sleep moves nothing
+    (``note: not_moved``, ``valkey`` says why). The fleet then has each
+    seat's host push its version and volume to the bucket, waits for the
+    pushes, and re-homes every record to ``host_id`` (the least loaded
+    active host when empty), the Valkey's with its volume, or none when one
+    is not in the bucket in time or a seat still runs. The tenant's next
     ensure wakes on the target, which pulls what it lacks and restores
     warm. Needs a fleet (``move_tenant`` on the backend).
     """
@@ -648,27 +669,131 @@ def move_tenant(
     backend = get_lifecycle_service()._backend
     if Capability.MULTI_HOST not in backend.capabilities:
         raise RuntimeError("moving a tenant needs a fleet of Firecracker hosts (Capability.MULTI_HOST); this backend has one host")
-    from motet.core.distributed.seats.registry import get_seat_registry, is_released
+    from motet.core.distributed.seats.registry import get_seat_registry
 
-    released: Dict[str, Any] = {"note": "nothing running"}
     records = get_seat_registry().list(tenant_id=tid)
     # One lock across the release and the re-homing: a wake in between would
     # start a seat on the old host while its record was being moved. The
-    # pushes run one after another, so the lock lasts as long as they may.
-    ttl = int(600 + push_wait_seconds * max(1, len(records)))
-    with _TenantSeatLock(tid, wait_seconds=wait_seconds, ttl_seconds=ttl):
-        if any(not is_released(r.state) for r in get_seat_registry().list(tenant_id=tid)):
-            released = _release_locked(tid, backend, reason=f"move ({reason})", keep=0, spare_kept_awake=False)
+    # pushes run at once, a few at a time; the lock outlasts them all.
+    ttl = int(600 + MOVE_VALKEY_WAIT_S + push_wait_seconds * max(1, len(records)))
+
+    def _move() -> Dict[str, Any]:
+        # The Valkey goes with the seats or nothing moves: a worker re-homed
+        # without it would wake where it cannot reach it, and the wake would
+        # start a new worker beside the Valkey instead.
+        valkey = _sleep_valkey_for_move(tid, backend)
+        if valkey is not None and valkey.get("status") != "asleep":
+            seats = sorted(r.seat_id for r in get_seat_registry().list(tenant_id=tid))
+            why = valkey.get("reason") or valkey.get("status")
+            return {"tenant_id": tid, "target": host_id, "moved": [], "stayed": [], "running": [valkey_seat_id(tid)],
+                    "errors": {valkey_seat_id(tid): f"its Valkey did not sleep: {why}"}, "note": "not_moved",
+                    "not_moved": seats, "valkey": valkey}
         moved = backend.move_tenant(tid, host_id, wait_seconds=push_wait_seconds)
+        if valkey is not None:
+            moved["valkey"] = valkey
+        return moved
+
+    released, moved = release_and_run(tid, _move, reason=f"move ({reason})", wait_seconds=wait_seconds, ttl_seconds=ttl)
     logger.info("tenant_moved", tenant_id=tid, target=moved.get("target"), moved=len(moved.get("moved") or []), errors=len(moved.get("errors") or {}))
     return {"tenant_id": tid, "released": released, **moved}
 
 
-def _release_workspace_seats(tenant_id: str, backend: Any, *, spare_kept_awake: bool = True) -> Dict[str, Any]:
+class SeatsNotReleased(RuntimeError):
+    """A release left seats of the tenant running; ``errors`` names each with why."""
+
+    def __init__(self, tenant_id: str, errors: Dict[str, str]) -> None:
+        super().__init__(f"tenant {tenant_id}: {len(errors)} seat(s) did not release: "
+                         + "; ".join(f"{seat}: {why}" for seat, why in sorted(errors.items())))
+        self.tenant_id, self.errors = tenant_id, errors
+
+
+def _sleep_valkey_for_move(tid: str, backend: Any) -> Optional[Dict[str, Any]]:
+    """Put the tenant's own Valkey to sleep for a move (the caller holds the seat lock); None when it has no Valkey
+    record or it already sleeps."""
+    from motet.core.distributed.seats.registry import get_seat_registry, is_released
+
+    registry = get_seat_registry()
+    record = registry.get(valkey_seat_id(tid))
+    if record is None or is_released(record.state):
+        return None
+    return sleep_tenant_valkey(tid, backend, wait_seconds=MOVE_VALKEY_WAIT_S, registry=registry)
+
+
+def release_errors(report: Dict[str, Any]) -> Dict[str, str]:
+    """Seat -> why it did not release, from every part of a release report (``_release_locked``)."""
+    found: Dict[str, str] = {}
+    for part in report.values():
+        if isinstance(part, dict) and isinstance(part.get("errors"), dict):
+            found.update({str(seat): str(why) for seat, why in part["errors"].items()})
+    return found
+
+
+def release_and_run(tenant_id: str, work: Callable[[], Any], *, reason: str, wait_seconds: float = 60.0,
+                    ttl_seconds: int = 900, all_released: bool = False,
+                    workspace_memory: bool = True) -> Tuple[Dict[str, Any], Any]:
+    """Release every seat of the tenant (kept-awake workspaces too; its Valkey stays up), then run ``work``, both
+    under the tenant's seat lock: ``(release report, work's result)``.
+
+    No seat of the tenant starts until ``work`` returns. With
+    ``all_released`` a seat the release left running raises
+    ``SeatsNotReleased`` and ``work`` does not run, so ``work`` sees the
+    tenant with nothing running (an emergency key rotation writes its rows
+    here); without it ``work`` runs whatever the release reported.
+
+    Without ``workspace_memory`` no workspace of the tenant keeps its memory:
+    a running one is stopped with its volume, and a hibernated one's memory
+    file is dropped (``workspace_memory_files`` in the report; a file not
+    dropped counts as a seat not released).
+    """
+    from motet.core.distributed.seats.lifecycle import get_lifecycle_service
+    from motet.core.distributed.seats.registry import get_seat_registry, is_released
+
+    tid = normalize_tenant_id(tenant_id)
+    backend = get_lifecycle_service()._backend
+    released: Dict[str, Any] = {"note": "nothing running"}
+    with _TenantSeatLock(tid, wait_seconds=wait_seconds, ttl_seconds=ttl_seconds):
+        if any(not is_released(r.state) for r in get_seat_registry().list(tenant_id=tid)):
+            released = _release_locked(tid, backend, reason=reason, keep=0, spare_kept_awake=False,
+                                       workspace_memory=workspace_memory)
+        if not workspace_memory:
+            released["workspace_memory_files"] = _drop_workspace_memory_files(tid)
+        failed = release_errors(released) if all_released else {}
+        if failed:
+            raise SeatsNotReleased(tid, failed)
+        return released, work()
+
+
+def _drop_workspace_memory_files(tenant_id: str) -> Dict[str, Any]:
+    """Drop the memory file of every hibernated workspace of the tenant, whatever its age (``drop_memory_files``
+    drops them by age): its next start restores the golden with its volume."""
+    from motet.core.distributed.seats.registry import STATE_HIBERNATED, get_seat_registry
+
+    report: Dict[str, Any] = {"dropped": [], "errors": {}}
+    for record in get_seat_registry().list(tenant_id=tenant_id, role=WORKSPACE_ROLE, state=STATE_HIBERNATED):
+        if not holds_memory_file(record):
+            continue
+        try:
+            answer = drop_memory_file(seat_id=record.seat_id, tenant_id=tenant_id, wait_seconds=10.0)
+        except RuntimeError as exc:
+            report["errors"][record.seat_id] = f"busy: {exc}"
+            continue
+        if not answer.get("success"):
+            report["errors"][record.seat_id] = str(answer.get("error") or "drop failed")
+        elif answer.get("snapshot_id"):
+            report["dropped"].append(record.seat_id)
+    if report["dropped"] or report["errors"]:
+        logger.info("tenant_workspace_memory_files_dropped", tenant_id=tenant_id, dropped=report["dropped"],
+                    errors=report["errors"])
+    return report
+
+
+def _release_workspace_seats(tenant_id: str, backend: Any, *, spare_kept_awake: bool = True,
+                             keep_memory: bool = True) -> Dict[str, Any]:
     """Release every running workspace seat of a tenant, each keeping its volume (the release discards a fresh one).
 
     One a person keeps awake stays running (``kept_awake`` in the report)
-    while ``spare_kept_awake``.
+    while ``spare_kept_awake``. Without ``keep_memory`` each is stopped, not
+    hibernated with its running processes.
     """
     from motet.core.distributed.seats.registry import STATE_RUNNING, get_seat_registry
 
@@ -681,7 +806,7 @@ def _release_workspace_seats(tenant_id: str, backend: Any, *, spare_kept_awake: 
             continue
         try:
             answer = release_workspace_seat(
-                seat_id=record.seat_id, tenant_id=tenant_id, keep_memory=True, generation=record.generation
+                seat_id=record.seat_id, tenant_id=tenant_id, keep_memory=keep_memory, generation=record.generation
             )
         except Exception as exc:
             logger.warning("tenant_release_workspace_failed", tenant_id=tenant_id, seat_id=record.seat_id, error=str(exc))
@@ -1541,7 +1666,8 @@ def _sweep_idle_tenants(*, now: Optional[float] = None) -> Dict[str, Any]:
 
 
 __all__ = [
-    "drop_memory_files", "mcp_server_snapshot_ttl_seconds", "memory_ttl_seconds", "release_seat", "release_tenant",
+    "SeatsNotReleased", "drop_memory_files", "mcp_server_snapshot_ttl_seconds", "memory_ttl_seconds",
+    "release_and_run", "release_errors", "release_seat", "release_tenant",
     "retire_idle_mcp_server_seats", "retire_idle_workspaces",
     "retire_own_workspaces", "SeatUnknown", "sleep_tenant_valkey", "sweep_idle_tenants", "tenant_activity",
     "workspace_retire_ttl_seconds",

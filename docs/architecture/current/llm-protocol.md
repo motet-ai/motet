@@ -32,7 +32,9 @@ MCP name forms:
 ## Routing and policy
 
 - **ModelSpec**: what a model is (capabilities, adapters, fallbacks)
-- **ModelProfile**: per-tenant (optional per-project) policy — preferred adapter, tool allowlists, default settings. Redis, or seed from `config/model_profiles.yaml`
+- **ModelProfile**: per-tenant (optional per-project) policy any member reads and only the organization's admin changes (`PUT /api/v1/models/profiles/{name}`) — preferred adapter, tool allowlists, default settings. Redis, or seed from `config/model_profiles.yaml`
+- **Availability**: `GET /api/v1/models` marks a model `available` when a call could be served: it has the key it needs. A model endpoint's declared models are always marked available to the organization that may use them; the server is not asked. Chat Explorer lists only available models.
+- **Model endpoints** (`motet/core/models/endpoints.py`): a configured server, over `chat_completions` (default) or `responses`, whose name is the provider name. The operator's come from `MOTET_MODEL_ENDPOINTS_FILE` and serve every organization its provider policy allows (a faulty one, or a file that cannot be read, is logged and left out, and the API starts); an organization's are its own vault row (`/api/v1/model-endpoints`), public HTTPS only. A call runs only a declared model over the endpoint's protocol, with the endpoint's sign-in and no other credential. A listed private range (`MOTET_MODEL_ENDPOINT_PRIVATE_RANGES`) is reachable by operator endpoints from worker seats only; a range over Motet's own networks or a metadata address stops the stack from starting. A name with a listed address is dialled at its listed addresses alone; otherwise one refused address refuses the name. Connecting to an address is given up after 10 seconds. The endpoint Responses adapter sends every message item typed and leaves out reasoning rebuilt from a summary. Built-in provider names are never endpoint names, and an operator's name wins over an organization's.
 
 Precedence: request override → ModelProfile → ModelSpec defaults → provider default.
 
@@ -66,7 +68,7 @@ A provider SDK's exception never leaves the provider boundary: it holds the HTTP
 
 ## Structured output
 
-`OutputContract` is the provider-independent constraint. Agents may declare it on `AgentConfig` / turn data. Local models use grammar-constrained decoding where the spec requires it.
+`OutputContract` is the provider-independent constraint. Agents may declare it on `AgentConfig` / turn data. A model endpoint is sent the schema as `response_format` (Chat Completions) or `text.format` (Responses); whether its server holds the reply to it is what the model's `structured_output` declaration says.
 
 Anthropic: models that reject a forced `tool_choice` (Fable 5.1+, Mythos 5.1+, Opus 5.5+, Sonnet 5.5+) get `output_config.format` with the schema passed through the SDK's `transform_schema`; it works with thinking on. Other Claude models force one schema tool and unwrap its input as the JSON text; that path is skipped when thinking is on. Caller tools degrade both to unconstrained.
 
@@ -85,7 +87,7 @@ The adapter parses family and version from the model id and builds the request f
 
 ## Per-turn system text and the cached prefix
 
-The turn's `cache_volatile` system messages (memory facts, the Files section, pending-action and hook notes) change from turn to turn. Every adapter that moves system text ahead of the messages renders them at the start of the turn's user message instead (`move_turn_notes_into_user_message`), so the text before the history is the agent's prompt alone and stays the same, and a provider's cache reaches into the history: Anthropic (with prompt caching on), the Responses adapters (OpenAI, xAI, Meta, DeepSeek; `instructions` is the prompt alone, with or without caching) and Gemini (`system_instruction`). The Chat Completions adapters (OpenAI, Moonshot, DeepSeek chat, local) send system messages where they stand, after the history, so the order is already stable.
+The turn's `cache_volatile` system messages (memory facts, the Files section, pending-action and hook notes) change from turn to turn. Every adapter that moves system text ahead of the messages renders them at the start of the turn's user message instead, with the person's own words after them in `<user_message>` (`move_turn_notes_into_user_message`; unmarked, a small model reads the two as one and answers the notes), so the text before the history is the agent's prompt alone and stays the same, and a provider's cache reaches into the history: Anthropic (with prompt caching on), the Responses adapters (OpenAI, xAI, Meta, DeepSeek; `instructions` is the prompt alone, with or without caching; OpenAI models from GPT-6.2 on do not cache `instructions`, so the same text goes to them as a leading developer message in `input`) and Gemini (`system_instruction`). The Chat Completions adapters (OpenAI, Moonshot, DeepSeek chat, local) send system messages where they stand, after the history, so the order is already stable.
 
 ## OpenAI reasoning effort
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-03
+Last Modified: 2026-12-17
 
 Description:
     Taskiq command streams keep only a recent window once the audit record
@@ -88,3 +88,24 @@ def test_a_stream_far_behind_is_caught_up_in_batches(monkeypatch: pytest.MonkeyP
     fake.backlog["command_processing"] = 605_000
     report = sr.trim_command_streams(redis=fake, now=10_000_000.0, require_audit=False)
     assert report["removed"]["command_processing"] == 605_000
+
+
+def test_a_tenant_that_falls_asleep_is_passed_over_and_the_rest_are_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import redis as redis_lib
+
+    class _Sleepy(_Redis):
+        def xtrim(self, key: str, minid: str, approximate: bool) -> int:
+            if key.startswith("acme:"):
+                raise redis_lib.ResponseError("ASLEEP tenant 'acme's Valkey is asleep")
+            return super().xtrim(key, minid, approximate)
+
+    fake = _Sleepy(["acme:worker.core_b", "globex:worker.core_c"])
+    report = sr.trim_command_streams(redis=fake, now=10_000_000.0, require_audit=False)
+    assert report["status"] == "success" and set(report["removed"]) == {"globex:worker.core_c", "command_processing"}
+
+    class _Down(_Redis):
+        def xtrim(self, key: str, minid: str, approximate: bool) -> int:
+            raise redis_lib.ConnectionError("down")
+
+    with pytest.raises(redis_lib.ConnectionError):
+        sr.trim_command_streams(redis=_Down(["acme:worker.core_b"]), now=10_000_000.0, require_audit=False)

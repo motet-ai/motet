@@ -5,14 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-05
+Last Modified: 2026-12-17
 
 Description:
     The function discovery retriever creates its Valkey Search index only
     on the platform worker; a tenant or blank worker (a
     seat) that finds it missing raises instead of sending FT.CREATE. The
     platform's index pass ends with the MULTI-queue drain, which logs an
-    index it skipped and never raises.
+    index it skipped and never raises. ``create_tenant_indexes`` creates
+    both indexes a tenant's seats read and reports one it could not.
 
 Dependencies:
     - motet.core.tools.fd_vector_retriever: _ValkeyVectorRetriever
@@ -122,6 +123,30 @@ def test_the_boot_drain_reports_every_index_and_never_raises(monkeypatch) -> Non
 
     monkeypatch.setattr(valkey_search, "drain_multi_queues", broken)
     assert search_indexes.drain_search_multi_queues(object()) == {}
+
+
+def test_a_tenant_gets_both_of_its_indexes_and_one_failure_is_reported(monkeypatch) -> None:
+    """Provision once created only the artifact index, so a new tenant's facts all failed to save (dev-ovh, 2026-12-17)."""
+    from motet.core.memory import valkey_vector_store
+    from motet.core.tenancy import search_indexes
+
+    monkeypatch.setattr("motet.core.workers.worker_assignment.get_worker_assignment", lambda: "platform")
+    monkeypatch.setattr("motet.core.rag.ensure_tenant_artifact_indexes",
+                        lambda tids, **_kw: {t: "ready" for t in tids})
+    sent: list = []
+    store = _memory_store(sent)
+    monkeypatch.setattr(valkey_vector_store, "ValkeyVectorStore", lambda **_kw: store)
+    both = {"artifact_index": "ready", "memory_index": "ready"}
+    assert search_indexes.create_tenant_indexes(["acme", "globex"], embedding_dim=3) == {"acme": both, "globex": both}
+    assert [index for command, index in sent if command == "FT.CREATE"] == [
+        "imf_memory_vectors_idx:acme", "imf_memory_vectors_idx:globex"]
+
+    def refused(*_command):
+        raise ConnectionError("valkey down")
+
+    store._portal_execute = refused
+    assert search_indexes.create_tenant_indexes(["acme"], embedding_dim=3) == {
+        "acme": {"artifact_index": "ready", "memory_index": "failed: ConnectionError"}}
 
 
 def test_a_seat_never_creates_memory_indexes(monkeypatch) -> None:

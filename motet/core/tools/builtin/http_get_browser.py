@@ -5,14 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-17
 
 Description:
     Browser-based HTTP GET tool for the Motet distributed framework.
     Provides comprehensive web content retrieval using Playwright browser
     automation with JavaScript execution, screenshot capabilities, and
     dynamic content processing. Includes security controls and content extraction.
-    ``main_content`` is the page's whole extract up to
+    ``main_content`` is the whole page's rendered text, menus and footer
+    included: pages mark their main block too loosely to choose one (a small
+    widget can be a page's only ``article``). It is kept up to
     ``MAIN_CONTENT_MAX_CHARS`` (5,000,000, a memory bound no real page
     reaches); ``content_length`` is the extract's size and ``truncated`` is
     set when that bound cut it. The loop keeps a 48k head
@@ -59,6 +61,9 @@ Notes:
     - Supports headless and non-headless browser modes
     - A link's text is its rendered text, so a card's headline and summary
       come back separated by a space rather than run together
+    - ``links``, ``images`` and ``javascript_result`` are there when the call
+      asks for them; ``result_formatting`` shows them to the model ahead of
+      the page text
     - Integrates with tool registry and protocol system
     - Includes comprehensive error handling and content analysis
     - ``main_content`` is bounded at MAIN_CONTENT_MAX_CHARS, a memory bound.
@@ -85,8 +90,6 @@ from ..registry import ToolRegistry
 # A memory bound, the same size as core.http_get's read cap: the page's whole
 # extract is stored, and the loop's clip is the only cut the model sees.
 MAIN_CONTENT_MAX_CHARS = 5_000_000
-
-
 
 # A link's text is its rendered text (innerText): block children such as a
 # card's headline and summary are separated, where textContent runs them
@@ -192,9 +195,12 @@ class BrowserParams(BaseModel):
     wait_timeout: float = Field(default=10, description="Seconds to wait for wait_for to appear (default 10).")
     extract_strategy: str = Field(
         default="auto",
-        description="'auto' (default) returns the page's main text; 'raw' returns the full HTML.",
+        description="'auto' (default) returns the page's text; 'raw' returns the full HTML.",
     )
-    include_links: bool = Field(default=False, description="Extract links from the page")
+    include_links: bool = Field(
+        default=False,
+        description="true also returns the page's links, each with its text and URL (up to 200). Use it to find pages to read next.",
+    )
     include_images: bool = Field(default=False, description="Extract images from the page")
     screenshot: bool = Field(
         default=False,
@@ -486,37 +492,9 @@ async def _extract_browser_content_async(
         html = await page.content()
         return {"raw_html": html}
     
-    # Get text content
     try:
-        # Try to get main content areas
-        main_content = ""
-        
-        # Try common content selectors
-        content_selectors = [
-            'main', 'article', '[role="main"]', '.content', '#content', 
-            '.main-content', '.post-content', '.entry-content', '.article-content'
-        ]
-        
-        for selector in content_selectors:
-            try:
-                element = await page.query_selector(selector)
-                if element:
-                    main_content = await element.inner_text()
-                    break
-            except Exception as e:  # fallback: try next selector
-                logger.debug("selector_failed", selector=selector, error=str(e))
-                continue
-        
-        # Fallback to body content
-        if not main_content:
-            try:
-                body = await page.query_selector('body')
-                if body:
-                    main_content = await body.inner_text()
-            except Exception as e:  # fallback: use empty if body fails
-                logger.debug("body_extract_failed", error=str(e))
-                main_content = ""
-        
+        main_content = await page.evaluate("document.body ? document.body.innerText : ''")
+
         result = {
             "content_type": "browser_extracted",
             **_bound_main_content(main_content),
@@ -631,7 +609,7 @@ def register_browser(registry: ToolRegistry) -> None:
             "Load a web page in a real browser (runs JavaScript) and read it. "
             "Use for most web pages: news, blogs, shops, single-page apps and "
             "sites behind bot protection such as Cloudflare. Returns the page "
-            "title and main text, plus links, images or a screenshot artifact "
+            "title and text, plus links, images or a screenshot artifact "
             "when asked. Do not use it for REST/JSON APIs or raw files, where "
             "core.http_get is faster, or to click and type on a page."
         ),

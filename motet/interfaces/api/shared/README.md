@@ -28,6 +28,10 @@ The public error contract over HTTP. A failure answers with its status and `{"de
 
 **`own_conversation(principal, conversation_id)`**: the caller's (project, tenant, principal) when the conversation is theirs, else 404 (another person's and an unclaimed conversation look like none; admins get no standing). The workspaces and previews routes use it for the person's own endpoints.
 
+#### `turn_delivery.py`
+
+What a chat request does in its conversation: **`deliver`** starts a turn, joins the running one, or queues, interrupts or refuses as `if_running` asks; **`joined_turn_frames`** is the stream of a request whose message joined a turn; **`edit_queued`**, **`delete_queued`** and **`send_queued`** serve the queue routes.
+
 #### `surfaces.py`
 
 HTTP mapping for conversation surface catalog membership (``require_catalog_surface``), used by the conversations API. The chat route and the agent turn check a surface with ``motet.core.surfaces.agent_surface`` (catalog membership and the agent's allow-list).

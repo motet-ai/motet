@@ -51,6 +51,7 @@ def _loop_data(**overrides: Any) -> AgenticLoopData:
         thinking_ms=4200,
         tool_summaries=[{"tool_name": "core.web_search", "status": "success"}],
         spawn_children=[{"child_conversation_id": "iso-abc", "title": "research"}],
+        sign_in={"service_id": "google", "tool_name": "mail", "tool_call_id": "c1"},
         handback_tool_names=["client.tool"],
         handback_tools=[{"type": "function", "function": {"name": "client.tool"}}],
         agent_id="core.chat",
@@ -85,6 +86,7 @@ def test_from_loop_data_round_trip_preserves_fields() -> None:
     assert restored.thinking_ms == 4200
     assert restored.tool_summaries == data.tool_summaries
     assert restored.spawn_children == data.spawn_children
+    assert restored.sign_in == data.sign_in
     assert restored.stream_key == data.stream_key
     assert restored.conversation_history == data.conversation_history
 
@@ -155,6 +157,7 @@ def test_checkpoint_round_trip_via_codec() -> None:
     assert resumed.thinking_ms == 4200
     assert resumed.tool_summaries == [{"tool_name": "core.web_search", "status": "success"}]
     assert resumed.spawn_children == [{"child_conversation_id": "iso-abc", "title": "research"}]
+    assert resumed.sign_in == {"service_id": "google", "tool_name": "mail", "tool_call_id": "c1"}
     assert resumed.observation_cache == data.observation_cache
 
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-22
 
 Description:
     MockMotetContext tests bundle commands without a running Motet runtime.
@@ -664,7 +664,8 @@ class MemoryConversations:
         return {"renamed": True, "conversation_id": str(conversation_id)}
 
     def search(self, query: str, *, limit: int = 5, since: Optional[Any] = None, until: Optional[Any] = None,
-               include_current: bool = False, include_older: bool = False) -> ConversationSearchResult:
+               include_current: bool = False, include_older: bool = False,
+               conversation_id: Optional[str] = None) -> ConversationSearchResult:
         wanted = str(query or "").strip().lower()
         if not wanted:
             raise ValueError("query must not be empty")
@@ -674,12 +675,14 @@ class MemoryConversations:
         now = datetime.now(timezone.utc)
         matches: List[ConversationMatch] = []
         for cid, record in self.conversations.items():
-            if cid == self.conversation_id and not include_current:
+            if conversation_id is not None and cid != conversation_id:
+                continue
+            if conversation_id is None and cid == self.conversation_id and not include_current:
                 continue
             said = []
             for message in record.get("messages") or []:
                 at = _when(message.get("at")) or now
-                if wanted not in str(message.get("content") or "").lower():
+                if conversation_id is None and wanted not in str(message.get("content") or "").lower():
                     continue
                 if (start is not None and at < start) or (end is not None and at > end):
                     continue

@@ -84,10 +84,9 @@ def _service_on(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> "wr.Work
         lambda s: s.update_worker_state("core_1234abcd", wr.WorkerState.ACCEPTING),
         lambda s: s.update_worker_tools("core_1234abcd", [], tool_count=63, mcp_tool_count=4),
         lambda s: s.update_worker_capacity("core_1234abcd", 50),
-        lambda s: s.update_worker_local_inference_manager_binding("core_1234abcd", "local-inference-default"),
         lambda s: s.update_worker_lifecycle_stamp("core_1234abcd", lifecycle_backend="firecracker", lifecycle_slot=3),
     ],
-    ids=["state", "tools", "capacity", "local_inference_binding", "lifecycle_stamp"],
+    ids=["state", "tools", "capacity", "lifecycle_stamp"],
 )
 def test_a_claim_between_an_updaters_read_and_write_survives(update, monkeypatch: pytest.MonkeyPatch) -> None:
     redis = MemoryRedis()

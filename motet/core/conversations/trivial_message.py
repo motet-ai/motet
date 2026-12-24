@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-26
+Last Modified: 2026-12-22
 
 Description:
     Closed allowlist for greetings, thanks, closers, and acknowledgements.
@@ -41,6 +41,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional
 
+from motet.core.types import is_from_agent
 from motet.core.conversations.pending_action import (
     AFFIRMATIVE_ACKS,
     NEGATIVE_ACKS,
@@ -72,7 +73,7 @@ def last_user_message(messages: Optional[List[Any]]) -> Optional[Any]:
     if not messages:
         return None
     for msg in reversed(messages):
-        if getattr(msg, "role", None) == "user":
+        if getattr(msg, "role", None) == "user" and not is_from_agent(msg):
             return msg
     return None
 

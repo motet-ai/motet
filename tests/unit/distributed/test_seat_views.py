@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-16
 
 Description:
     The read side of the seat surfaces: the registry joined with the
@@ -68,7 +68,7 @@ def registry(monkeypatch: pytest.MonkeyPatch) -> SeatRegistry:
 
 
 def _observe(reg: SeatRegistry, *running: str, at: float = NOW - 10) -> None:
-    reg.record_observation("fc-host-1", {"running_seat_ids": sorted(running), "vault_mode": "lease", "admission": {"committed_ratio": 1.2}, "observed_at": at})
+    reg.record_observation("fc-host-1", {"running_seat_ids": sorted(running), "admission": {"committed_ratio": 1.2}, "observed_at": at})
 
 
 def test_observed_is_running_missing_unknown_or_hibernated(registry: SeatRegistry) -> None:
@@ -122,7 +122,7 @@ def test_the_hosts_view_says_how_fresh_the_observation_is(registry: SeatRegistry
     _observe(registry, "core_w1", at=NOW - 20)  # hosts are observed every few seconds; 30 s is fresh
     (host,) = sv.hosts_view(registry=registry, now=NOW)
     assert host["observation_fresh"] is True and host["observation_age_seconds"] == 20
-    assert host["observation"]["vault_mode"] == "lease" and host["observation"]["admission"] == {"committed_ratio": 1.2}
+    assert host["observation"]["admission"] == {"committed_ratio": 1.2}
 
 
 def test_labels_the_live_join_and_the_brokers_devices(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:

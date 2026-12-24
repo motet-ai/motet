@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-18
 
 Description:
     Event-driven eviction of this process's in-process vault copies. The
@@ -17,7 +17,7 @@ Description:
       by ``DistributedVaultService`` on the row's tenant channel, the
       platform channel for a platform row): every principal's entry for the
       credential id goes, and for a tenant KEK (``encryption:tenant:{tid}``
-      or ``:previous``) the encryption service's KEK cache for that tenant,
+      or a kept version ``:v{n}``) the encryption service's KEK cache for that tenant,
       and for the grant signing key the grant key ring. OAuth tokens are
       vault rows like any other: a callback, a refresh and a revoke all
       write through the vault service and publish this event.
@@ -70,9 +70,9 @@ Notes:
 import structlog
 from typing import Callable, List, Optional, Tuple
 
-from ..distributed.tenant_keys import TENANT_KEK_CREDENTIAL_PREFIX
 from ..workers import Observer, EventFilter, Event, register_event_observer
 from ..workers.concurrency_primitives import WorkerLock
+from .tenant_key_versions import kek_tenant
 from .vault_record import VAULT_CHANGED_EVENT
 
 logger = structlog.get_logger(__name__)
@@ -202,6 +202,8 @@ class VaultCacheObserver(Observer):
         from .vault_client import existing_vault_client
 
         _bump_change_epoch(tenant_id)
+        # A key rotation it did not hear: the key row is read again, not kept for the rest of its cache bound.
+        self._drop_key_rows(tenant_id)
         client = existing_vault_client()
         if client is None:
             return  # no client made here: nothing is kept
@@ -212,6 +214,15 @@ class VaultCacheObserver(Observer):
             client.clear_cache()
             removed = -1
         logger.info("vault_change_events_missed", tenant_id=tenant_id, entries=removed)
+
+    @staticmethod
+    def _drop_key_rows(tenant_id: Optional[str]) -> None:
+        """Drop this process's cached key rows of ``tenant_id`` (None: of every tenant), if it has a key service."""
+        from . import encryption_service
+
+        service = encryption_service._encryption_service
+        if service is not None:
+            service.clear_key_cache(tenant_id)
 
     @staticmethod
     def _drop_provider_clients(credential_id: str, tenant_id: object) -> None:
@@ -234,13 +245,9 @@ class VaultCacheObserver(Observer):
 
         _bump_change_epoch(str(tenant_id) if tenant_id else None)
         removed = get_vault_client().evict_credential(credential_id)
-        if credential_id.startswith(TENANT_KEK_CREDENTIAL_PREFIX):
-            tenant_id = credential_id[len(TENANT_KEK_CREDENTIAL_PREFIX):].split(":", 1)[0]
-            from . import encryption_service
-
-            service = encryption_service._encryption_service
-            if service is not None and tenant_id:
-                service.clear_key_cache(tenant_id)
+        key_tenant = kek_tenant(credential_id)
+        if key_tenant:
+            self._drop_key_rows(key_tenant)
         from .user_grant_keys import USER_GRANT_KEY_CREDENTIAL_ID, reset_grant_key_cache
 
         if credential_id == USER_GRANT_KEY_CREDENTIAL_ID:

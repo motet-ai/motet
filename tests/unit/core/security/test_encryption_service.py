@@ -6,7 +6,6 @@ key management, and integration with RedisCommandDataManager.
 """
 
 import pytest
-import json
 import base64
 from unittest.mock import Mock, patch
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -128,7 +127,7 @@ class TestEncryptionService:
             
             # Verify key is cached
             assert tenant_id in encryption_service._key_cache
-            assert encryption_service._key_cache[tenant_id] == key
+            assert encryption_service._key_cache[tenant_id][0].key == key
     
     def test_get_tenant_key_existing_tenant(self, encryption_service, mock_vault_service):
         """Test getting encryption key for existing tenant (retrieves from vault)."""
@@ -180,8 +179,10 @@ class TestEncryptionService:
         vault.store_credential.assert_not_called()
         assert tenant_id not in service._key_cache
 
-    def test_unwrap_key_uses_previous_tenant_kek(self):
-        """After rotation, unwrap opens DEKs wrapped with the stored previous KEK."""
+    def test_unwrap_key_opens_a_dek_wrapped_under_a_kept_version(self):
+        """After a rotation, unwrap opens a DEK wrapped under the version the current row keeps, by fingerprint."""
+        from motet.core.security.tenant_key_versions import KeyRow, fingerprint
+
         tenant_id = "tenant-rotated"
         old_kek = AESGCM.generate_key(bit_length=256)
         new_kek = AESGCM.generate_key(bit_length=256)
@@ -193,24 +194,81 @@ class TestEncryptionService:
             credential_data={"key": base64.b64encode(old_kek).decode("utf-8")},
         )
         wrapped = EncryptionService(vault_service=old_vault).wrap_key(dek, tenant_id)
+        assert wrapped["kek_id"] == f"encryption:tenant:{tenant_id}"
 
-        new_vault = Mock()
+        current = KeyRow(key=new_kek, version=2, derivation_version=1, versions={1: fingerprint(old_kek)})
+        asked = []
 
         def retrieve(request):
-            if request.credential_key == f"encryption:tenant:{tenant_id}:previous":
+            asked.append(request.credential_key)
+            if request.credential_key == f"encryption:tenant:{tenant_id}:v1":
                 return CredentialAccessResponse(
-                    success=True,
-                    credential_data={"key": base64.b64encode(old_kek).decode("utf-8")},
-                )
-            return CredentialAccessResponse(
-                success=True,
-                credential_data={"key": base64.b64encode(new_kek).decode("utf-8")},
-            )
+                    success=True, credential_data={"key": base64.b64encode(old_kek).decode("utf-8"), "version": 1})
+            return CredentialAccessResponse(success=True, credential_data=current.to_data())
 
+        new_vault = Mock()
         new_vault.retrieve_credential.side_effect = retrieve
-        unwrapped = EncryptionService(vault_service=new_vault).unwrap_key(wrapped)
-        assert unwrapped == dek
-    
+        service = EncryptionService(vault_service=new_vault)
+        assert service.unwrap_key(wrapped) == dek
+        # The fingerprint named version 1: the current key was never tried, version 1 read once.
+        assert asked == [f"encryption:tenant:{tenant_id}", f"encryption:tenant:{tenant_id}:v1"]
+        assert service.unwrap_key(service.wrap_key(dek, tenant_id)) == dek  # new wraps are under version 2
+
+    def test_a_kept_version_whose_key_is_not_the_recorded_one_is_refused(self):
+        from motet.core.security.tenant_key_versions import KeyRow, fingerprint
+
+        tenant_id = "tenant-swapped"
+        recorded, swapped = AESGCM.generate_key(bit_length=256), AESGCM.generate_key(bit_length=256)
+        current = KeyRow(key=AESGCM.generate_key(bit_length=256), version=2, versions={1: fingerprint(recorded)})
+
+        def retrieve(request):
+            if request.credential_key.endswith(":v1"):
+                return CredentialAccessResponse(
+                    success=True, credential_data={"key": base64.b64encode(swapped).decode("utf-8")})
+            return CredentialAccessResponse(success=True, credential_data=current.to_data())
+
+        vault = Mock()
+        vault.retrieve_credential.side_effect = retrieve
+        with pytest.raises(EncryptionError, match="does not hold the key"):
+            EncryptionService(vault_service=vault).version_key(tenant_id, 1)
+
+    def test_a_row_is_read_again_past_the_cache_bound(self, monkeypatch):
+        """A process sees another process's rotation within the bound (MOTET_TENANT_KEY_CACHE_SECONDS)."""
+        from motet.core.security import encryption_service as es
+
+        clock = [1000.0]
+        monkeypatch.setattr(es.time, "monotonic", lambda: clock[0])
+        monkeypatch.setenv("MOTET_TENANT_KEY_CACHE_SECONDS", "60")
+        keys = [b"\x01" * 32, b"\x02" * 32]
+        vault = Mock()
+        vault.retrieve_credential.side_effect = lambda request: CredentialAccessResponse(
+            success=True, credential_data={"key": base64.b64encode(keys[0]).decode("utf-8")})
+        service = EncryptionService(vault_service=vault)
+        assert service.get_tenant_key("acme") == keys[0]
+        keys.pop(0)
+        clock[0] += 59
+        assert service.get_tenant_key("acme") == b"\x01" * 32  # inside the bound: cached
+        clock[0] += 2
+        assert service.get_tenant_key("acme") == keys[0]  # past it: read again
+        assert vault.retrieve_credential.call_count == 2
+
+    def test_the_derivation_key_is_the_derivation_versions(self):
+        from motet.core.security.tenant_key_versions import KeyRow, fingerprint
+
+        old, new = AESGCM.generate_key(bit_length=256), AESGCM.generate_key(bit_length=256)
+        routine = KeyRow(key=new, version=2, derivation_version=1, versions={1: fingerprint(old)})
+        rows = {"encryption:tenant:acme": routine.to_data(),
+                "encryption:tenant:acme:v1": {"key": base64.b64encode(old).decode("utf-8"), "version": 1}}
+        vault = Mock()
+        vault.retrieve_credential.side_effect = lambda request: CredentialAccessResponse(
+            success=True, credential_data=rows[request.credential_key])
+        service = EncryptionService(vault_service=vault)
+        assert service.derivation_key("acme") == (1, old)  # a routine rotation leaves search where it was
+        rows["encryption:tenant:acme"] = KeyRow(key=new, version=2, derivation_version=2,
+                                                versions={1: fingerprint(old)}, rekey_from=1).to_data()
+        service.clear_key_cache("acme")
+        assert service.derivation_key("acme") == (2, new)  # an emergency one moves it
+
     def test_get_tenant_key_caching(self, encryption_service, mock_vault_service):
         """Test that tenant keys are cached after first retrieval."""
         tenant_id = "tenant-789"
@@ -242,7 +300,7 @@ class TestEncryptionService:
             credential_data={"key": key_b64}
         )
         
-        with pytest.raises(EncryptionError, match="Invalid tenant key length"):
+        with pytest.raises(EncryptionError, match="holds 16 bytes"):
             encryption_service.get_tenant_key(tenant_id)
     
     def test_get_tenant_key_missing_key_field(self, encryption_service, mock_vault_service):
@@ -255,176 +313,8 @@ class TestEncryptionService:
             credential_data={"other_field": "value"}  # Missing 'key'
         )
         
-        with pytest.raises(EncryptionError, match="Tenant key missing 'key' field"):
+        with pytest.raises(EncryptionError, match="has no 'key' field"):
             encryption_service.get_tenant_key(tenant_id)
-    
-    def test_encrypt_decrypt_roundtrip(self, encryption_service, mock_vault_service):
-        """Test encryption and decryption roundtrip."""
-        tenant_id = "tenant-roundtrip"
-        test_data = b"Hello, encrypted world!"
-        
-        # Mock vault to return existing credential
-        key = AESGCM.generate_key(bit_length=256)
-        key_b64 = base64.b64encode(key).decode('utf-8')
-        mock_vault_service.retrieve_credential.return_value = CredentialAccessResponse(
-            success=True,
-            credential_data={"key": key_b64}
-        )
-        
-        # Encrypt
-        encrypted_blob = encryption_service.encrypt(test_data, tenant_id)
-        
-        # Verify encrypted blob structure
-        assert "encrypted_data" in encrypted_blob
-        assert "iv" in encrypted_blob
-        assert encrypted_blob["tenant_id"] == tenant_id
-        assert encrypted_blob["encryption_version"] == "aes-256-gcm-v1"
-        
-        # Verify encrypted data is different from plaintext
-        encrypted_bytes = base64.b64decode(encrypted_blob["encrypted_data"])
-        assert encrypted_bytes != test_data
-        
-        # Decrypt
-        decrypted_data = encryption_service.decrypt(encrypted_blob)
-        
-        # Verify decrypted data matches original
-        assert decrypted_data == test_data
-    
-    def test_encrypt_decrypt_json_data(self, encryption_service, mock_vault_service):
-        """Test encryption/decryption with JSON data."""
-        tenant_id = "tenant-json"
-        test_data_dict = {
-            "api_key": "sk-secret-123",
-            "user_id": "user-456",
-            "metadata": {"created_at": "2024-12-19"}
-        }
-        test_data_bytes = json.dumps(test_data_dict).encode('utf-8')
-        
-        # Mock vault to return existing credential
-        key = AESGCM.generate_key(bit_length=256)
-        key_b64 = base64.b64encode(key).decode('utf-8')
-        mock_vault_service.retrieve_credential.return_value = CredentialAccessResponse(
-            success=True,
-            credential_data={"key": key_b64}
-        )
-        
-        # Encrypt
-        encrypted_blob = encryption_service.encrypt(test_data_bytes, tenant_id)
-        
-        # Decrypt
-        decrypted_bytes = encryption_service.decrypt(encrypted_blob)
-        decrypted_dict = json.loads(decrypted_bytes)
-        
-        # Verify decrypted data matches original
-        assert decrypted_dict == test_data_dict
-    
-    def test_tenant_isolation(self, encryption_service, mock_vault_service):
-        """Test that tenant A cannot decrypt tenant B's data."""
-        tenant_a = "tenant-a"
-        tenant_b = "tenant-b"
-        test_data = b"Sensitive data for tenant A"
-        
-        # Generate different keys for each tenant
-        key_a = AESGCM.generate_key(bit_length=256)
-        key_b = AESGCM.generate_key(bit_length=256)
-        
-        # Mock vault to return different keys for different tenants
-        def mock_retrieve(request):
-            if "tenant-a" in request.credential_key:
-                return CredentialAccessResponse(
-                    success=True,
-                    credential_data={"key": base64.b64encode(key_a).decode('utf-8')}
-                )
-            elif "tenant-b" in request.credential_key:
-                return CredentialAccessResponse(
-                    success=True,
-                    credential_data={"key": base64.b64encode(key_b).decode('utf-8')}
-                )
-            return CredentialAccessResponse(success=False)
-        
-        mock_vault_service.retrieve_credential.side_effect = mock_retrieve
-        
-        # Encrypt with tenant A's key
-        encrypted_blob = encryption_service.encrypt(test_data, tenant_a)
-        encrypted_blob["tenant_id"] = tenant_b  # Try to decrypt with tenant B's key
-        
-        # Decryption should fail (wrong key)
-        with pytest.raises(EncryptionError):
-            encryption_service.decrypt(encrypted_blob)
-    
-    def test_decrypt_missing_fields(self, encryption_service, mock_vault_service):
-        """Test error handling for missing fields in encrypted blob."""
-        tenant_id = "tenant-missing-fields"
-        
-        # Mock vault
-        key = AESGCM.generate_key(bit_length=256)
-        key_b64 = base64.b64encode(key).decode('utf-8')
-        mock_vault_service.retrieve_credential.return_value = CredentialAccessResponse(
-            success=True,
-            credential_data={"key": key_b64}
-        )
-        
-        # Test missing encrypted_data
-        with pytest.raises(EncryptionError, match="Missing encrypted_data or iv"):
-            encryption_service.decrypt({
-                "iv": "test",
-                "tenant_id": tenant_id,
-                "encryption_version": "aes-256-gcm-v1"
-            })
-        
-        # Test missing iv
-        with pytest.raises(EncryptionError, match="Missing encrypted_data or iv"):
-            encryption_service.decrypt({
-                "encrypted_data": "test",
-                "tenant_id": tenant_id,
-                "encryption_version": "aes-256-gcm-v1"
-            })
-        
-        # Test missing tenant_id
-        with pytest.raises(EncryptionError, match="Missing tenant_id"):
-            encryption_service.decrypt({
-                "encrypted_data": "test",
-                "iv": "test",
-                "encryption_version": "aes-256-gcm-v1"
-            })
-    
-    def test_decrypt_unsupported_version(self, encryption_service, mock_vault_service):
-        """Test error handling for unsupported encryption version."""
-        tenant_id = "tenant-unsupported"
-        
-        with pytest.raises(EncryptionError, match="Unsupported encryption version"):
-            encryption_service.decrypt({
-                "encrypted_data": "test",
-                "iv": "test",
-                "tenant_id": tenant_id,
-                "encryption_version": "unsupported-v2"
-            })
-    
-    def test_decrypt_tampered_data(self, encryption_service, mock_vault_service):
-        """Test that tampered encrypted data is detected."""
-        tenant_id = "tenant-tampered"
-        test_data = b"Original data"
-        
-        # Mock vault
-        key = AESGCM.generate_key(bit_length=256)
-        key_b64 = base64.b64encode(key).decode('utf-8')
-        mock_vault_service.retrieve_credential.return_value = CredentialAccessResponse(
-            success=True,
-            credential_data={"key": key_b64}
-        )
-        
-        # Encrypt
-        encrypted_blob = encryption_service.encrypt(test_data, tenant_id)
-        
-        # Tamper with encrypted data
-        tampered_blob = encrypted_blob.copy()
-        tampered_data = base64.b64decode(tampered_blob["encrypted_data"])
-        tampered_data = tampered_data[:-1] + bytes([tampered_data[-1] ^ 0x01])  # flip a bit: always a change
-        tampered_blob["encrypted_data"] = base64.b64encode(tampered_data).decode('utf-8')
-        
-        # Decryption should fail (authentication tag verification)
-        with pytest.raises(EncryptionError):
-            encryption_service.decrypt(tampered_blob)
     
     def test_clear_key_cache(self, encryption_service, mock_vault_service):
         """Test clearing key cache."""
@@ -632,9 +522,6 @@ class TestEncryptionServiceWithDistributedCommand:
                 class TestCommand(DistributedCommand):
                     def _get_default_timeout(self):
                         return 60
-                    
-                    def _get_default_priority(self):
-                        return 5
                     
                     def _setup_command_specifics(self):
                         pass

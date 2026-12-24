@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-21
 
 Description:
     Holds what Stop leaves in the conversation:
@@ -197,6 +197,18 @@ def test_agent_turn_saves_then_raises_when_its_body_ends_stopped(monkeypatch: py
         turn_module.agent_turn.__wrapped__(data=SimpleNamespace())
     assert raised.value is cancelled
     assert seen == {"reply": "cut off"}
+
+
+@pytest.mark.parametrize("stopped,parent", [(True, None), (False, None), (True, "cmd-parent")])
+def test_a_stopped_root_turns_stream_says_it_is_over(stream: _Stream, stopped: bool, parent: Any) -> None:
+    frames: List[Tuple[str, Dict[str, Any]]] = []
+    motet = _motet(stream)
+    motet.stream_event = lambda event, **fields: frames.append((event, fields))
+    motet.distributed_context = SimpleNamespace(parent_command_id=parent)
+    with patch.object(stopped_turn, "turn_was_stopped", return_value=stopped):
+        stopped_turn.end_stopped_stream(motet, next_task_id="task-2")
+    end = ("end", {"content": "", "stop_reason": "cancelled", "next_task_id": "task-2"})
+    assert frames == ([end] if stopped and not parent else [])
 
 
 def test_only_a_root_agent_turn_resumes_after_a_stop() -> None:

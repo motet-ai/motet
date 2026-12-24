@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-23
 
 Description:
     Derives poster frames, keyframe images, and optional transcripts from
@@ -20,7 +20,7 @@ Description:
     "whisper_cli" (in-worker Whisper, zero egress) and "openai_api" (hosted
     /v1/audio/transcriptions; sends tenant audio to OpenAI). The openai_api
     backend supports speaker diarization when video_transcription_model is a
-    diarize-family model (e.g. gpt-4o-transcribe-diarize): segments gain
+    diarize-family model (gpt-4o-transcribe-diarize): segments gain
     speaker labels rendered inline in the transcript artifact. Labels are
     per-request, so multi-chunk uploads log a structured consistency warning.
 
@@ -62,6 +62,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import wave
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -97,7 +98,7 @@ _OPENAI_API_TIMEOUT_SECONDS = 300
 # openai_api without updating video_transcription_model, fall back to the
 # hosted default instead of sending an invalid model name.
 _LOCAL_WHISPER_MODEL_NAMES = {"tiny", "base", "small", "medium", "large", "turbo"}
-_OPENAI_API_DEFAULT_MODEL = "whisper-1"
+_OPENAI_API_DEFAULT_MODEL = "gpt-4o-transcribe-diarize"
 
 
 class KeyframeStrategy(str, Enum):
@@ -443,6 +444,17 @@ def _split_wav_for_api(wav_path: str) -> List[str]:
     return chunks
 
 
+def _wav_duration_ms(wav_path: str) -> int:
+    """Length of a WAV file, for a response that states no timestamps."""
+
+    try:
+        with wave.open(wav_path, "rb") as handle:
+            return int(handle.getnframes() * 1000 / (handle.getframerate() or 1))
+    except (wave.Error, EOFError, OSError) as exc:
+        logger.warning("video_transcription_duration_unknown", error=str(exc), error_type=type(exc).__name__)
+        return 0
+
+
 def _transcribe_openai_api(
     wav_path: str,
     config: Config,
@@ -474,12 +486,13 @@ def _transcribe_openai_api(
         key.base_url or getattr(config, "video_transcription_api_base", "") or "https://api.openai.com/v1"
     ).rstrip("/")
 
-    # whisper-1 returns per-segment timestamps via verbose_json; the
-    # gpt-4o-transcribe family only supports json/text (no segments); the
-    # diarize family returns speaker-labeled segments via diarized_json and
-    # requires chunking_strategy for audio longer than 30 seconds (ADR-0119).
+    # gpt-transcribe answers with the text alone (json) and takes its language
+    # hint as a "languages" list. whisper-1 returns per-segment timestamps via
+    # verbose_json; the diarize family returns speaker-labeled segments via
+    # diarized_json and requires chunking_strategy for audio over 30 seconds.
     diarize = "diarize" in model.lower()
-    verbose = not diarize and not model.startswith("gpt-4o")
+    gpt_transcribe = model.startswith("gpt-transcribe")
+    verbose = not diarize and not gpt_transcribe and not model.startswith("gpt-4o")
 
     chunks = _split_wav_for_api(wav_path)
     if diarize and len(chunks) > 1:
@@ -496,7 +509,9 @@ def _transcribe_openai_api(
         for chunk_index, chunk_path in enumerate(chunks):
             offset_ms = chunk_index * _OPENAI_API_CHUNK_SECONDS * 1000
             form: Dict[str, Any] = {"model": model}
-            if language:
+            if language and gpt_transcribe:
+                form["languages[]"] = [language]
+            elif language:
                 form["language"] = language
             if diarize:
                 form["response_format"] = "diarized_json"
@@ -566,6 +581,8 @@ def _transcribe_openai_api(
                 text = str((payload or {}).get("text") or "").strip()
                 if text:
                     duration_ms = int(float((payload or {}).get("duration") or 0.0) * 1000)
+                    if not duration_ms:
+                        duration_ms = _wav_duration_ms(chunk_path)
                     segments.append(
                         TranscriptSegment(
                             start_ms=offset_ms,

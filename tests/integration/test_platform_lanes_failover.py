@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-04
+Last Modified: 2026-12-18
 
 Description:
     On real Valkey: the platform worker's listen loop reads a lane only
@@ -95,6 +95,8 @@ def members(monkeypatch):
     tag = uuid.uuid4().hex[:8]
     monkeypatch.setattr(pm, "MEMBERS_KEY", f"motet:platform:members:it-{tag}")
     monkeypatch.setattr(pm, "MEMBER_LEASE_PREFIX", f"lock:platform:member:it-{tag}:")
+    # A member that joins becomes the process's own; put back none, or every later test's job lock names it.
+    monkeypatch.setattr(pm, "_ACTIVE", None)
     redis = get_sync_redis_client("platform_member_it")
     yield pm
     redis.delete(pm.MEMBERS_KEY, *(k for k in redis.scan_iter(match=f"lock:platform:member:it-{tag}:*")))

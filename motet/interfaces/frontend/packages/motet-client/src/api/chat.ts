@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-15
+ * Last Modified: 2026-12-22
  *
  * Description:
  *     Framework-agnostic protocol types and SSE event reducer for the
@@ -15,9 +15,17 @@
  *     The reducer handles all standard Motet SSE event types:
  *       task_created, token, thinking, usage, workflow_step, reasoning_step,
  *       conversation_analyzed, turn, end, auth_required, mcp_not_installed,
- *       seat_budget_full, keep_awake_offer, error, tool_execution_started,
+ *       seat_budget_full, keep_awake_offer, conversation_offer, error, tool_execution_started,
  *       tool_execution_completed, tool_execution_failed, tool_output,
- *       tool_question, activity.
+ *       tool_question, activity, steered, steer_taken, suspended.
+ *     ``steered`` and ``steer_taken`` are messages sent to the conversation
+ *       while the turn ran, kept on ``meta.joined`` with the place in the
+ *       reply where the agent read each (``replyParts`` shows them there).
+ *     ``next_task_id`` on ``end`` or ``suspended`` names the turn that
+ *       starts next in the conversation: kept as ``meta.nextTaskId``. The
+ *       messages this turn had not read are that turn's, and leave this one.
+ *     ``conversation_offer`` is the agent offering a new chat on one topic
+ *     (``meta.conversation_offer``, one card per offer_id).
  *     ``keep_awake_offer`` is the agent asking the person to keep a
  *       workspace running while they are away: kept on the message's
  *       ``meta.keep_awake_offer``, one card per workspace
@@ -91,9 +99,11 @@
  */
 
 import {
-  DEFAULT_STREAM_AGENT_KEY, type ActivityRow, type ServerQuestion, type WorkflowStepEvent,
+  type AgentStreamSlice,
+  DEFAULT_STREAM_AGENT_KEY, type ActivityRow, type ServerQuestion, type SpawnChildCard, type WorkflowStepEvent,
 } from "../types/index.ts";
 import { asSpawnChildCards } from "../utils/assistantTurn.ts";
+import { withSteerTaken, withSteered, withoutUnread } from "../utils/joinedMessages.ts";
 import { asHistorySent } from "../utils/historySent.ts";
 import { knownCostUsd, knownThinkingMs, positiveLoopStep, workflowStepKey } from "../utils/formatting.ts";
 import { chatTurnErrorFrom, isChatTurnError, type ChatTurnError } from "./errors.ts";
@@ -227,6 +237,8 @@ export type ChatMessage = {
   media?: MediaPart[];
   /** Places in the person's files the turn's file tools showed the model. */
   citations?: TurnCitation[];
+  /** The conversations a person's message mentions, by id. */
+  mentions?: string[];
 };
 
 /** Client-side event name for a turn the user stopped. */
@@ -269,6 +281,12 @@ export function turnErrorOf(message: Pick<ChatMessage, "meta"> | null | undefine
   return isChatTurnError(err) ? err : null;
 }
 
+/** The task of the turn that starts next in the conversation, on a turn's last frame; "" when none does. */
+function nextTaskIdOf(data: unknown): string {
+  const id = data && typeof data === "object" ? (data as { next_task_id?: unknown }).next_task_id : undefined;
+  return typeof id === "string" ? id.trim() : "";
+}
+
 /** Synthetic SSE ``error`` frame for a failure that happened outside the stream. */
 export function chatErrorOutput(error: ChatTurnError): ChatOutput {
   return {
@@ -304,10 +322,20 @@ export type ChatInput = {
   conversation_id?: string;
   agent_id?: string;
   surface_id?: string;
+  /**
+   * Other conversations of the person's that the message mentions. For this turn the agent may ask their agents
+   * without a confirmation, and they read the message. At most 5.
+   */
+  mentions?: Array<{ conversation_id: string }>;
   /** A new turn with a fresh budget, after one that stopped at its limit of steps or model calls. */
   continue_after_budget?: boolean;
   /** Per-turn options: ``mode`` (auto, no_tools, agentic), ``page_context``, ``max_tools``. */
   context?: Record<string, unknown>;
+  /**
+   * What a message does while a turn of its conversation runs. Without it the message joins that turn.
+   * ``queue`` waits for its own turn, ``interrupt`` stops the running turn first, ``refuse`` fails (409).
+   */
+  if_running?: "interrupt" | "refuse" | "queue";
 };
 
 /**
@@ -403,6 +431,27 @@ function stopRunningActivities(slice: Record<string, unknown>): { activities?: A
   return { activities: rows.map((row) => (row.status === "running" ? { ...row, status: "stopped", detail: undefined } : row)) };
 }
 
+/** ``streams`` with every background call still out marked ``no_result``: the turn ended, so nothing reads its result. */
+function endBackgroundCalls(streams: Record<string, Record<string, unknown>>): Record<string, Record<string, unknown>> {
+  return Object.fromEntries(Object.entries(streams).map(([aid, slice]) => {
+    const rows = slice.toolExecutions as AgentStreamSlice["toolExecutions"];
+    if (!rows?.some((row) => row.background && row.status === "running")) return [aid, slice];
+    return [aid, { ...slice, toolExecutions: rows.map((row) =>
+      row.background && row.status === "running" ? { ...row, status: "no_result" } : row) }];
+  }));
+}
+
+/** How many calls the agent started without waiting are still out, over ``messages``. */
+export function backgroundCallCount(messages: ReadonlyArray<{ meta?: Record<string, any> } | undefined>): number {
+  let count = 0;
+  for (const message of messages) {
+    for (const slice of Object.values((message?.meta?.agentStreams || {}) as Record<string, AgentStreamSlice>)) {
+      count += (slice?.toolExecutions || []).filter((row) => row.background && row.status === "running").length;
+    }
+  }
+  return count;
+}
+
 /**
  * Every agent stream of a turn that stopped or suspended, marked finished:
  * thinking and content complete, an open thinking segment added to
@@ -426,7 +475,8 @@ function closeAgentStreams(
       ...(stopped ? stopRunningActivities(slice) : {}),
     };
   }
-  return Object.keys(closed).length > 0 ? { agentStreams: closed } : {};
+  if (Object.keys(closed).length === 0) return {};
+  return { agentStreams: stopped ? endBackgroundCalls(closed) : closed };
 }
 
 export function withAgentStream(
@@ -456,6 +506,15 @@ export function attachSpawnChildConversationIds(meta: Record<string, any>): Reco
     changed = true;
   }
   return changed ? { ...meta, agentStreams: streams } : meta;
+}
+
+/** A turn's cards with those a frame brings: a known sub-agent's card is updated in place, a new one is added. */
+function mergeSpawnChildCards(shown: unknown, brought: unknown): SpawnChildCard[] {
+  const cards = new Map(asSpawnChildCards(shown).map((card) => [card.child_conversation_id, card]));
+  for (const card of asSpawnChildCards(brought)) {
+    cards.set(card.child_conversation_id, { ...cards.get(card.child_conversation_id), ...card });
+  }
+  return [...cards.values()];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -517,6 +576,12 @@ export function reduceChatEvent(
         agentKey: DEFAULT_STREAM_AGENT_KEY,
       };
     }
+
+    case "steered":
+      return { message: withSteered(base, data), agentKey: streamAgentKeyFromData(data) };
+
+    case "steer_taken":
+      return { message: withSteerTaken(base, data), agentKey: streamAgentKeyFromData(data) };
 
     case "token": {
       const tok = typeof data === "string" ? data : data?.t ?? "";
@@ -580,7 +645,7 @@ export function reduceChatEvent(
           ? (data as { spawn_children: unknown[] }).spawn_children
           : [];
       const nextMeta = spawnChildren.length
-        ? attachSpawnChildConversationIds({ ...meta, spawn_children: spawnChildren })
+        ? attachSpawnChildConversationIds({ ...meta, spawn_children: mergeSpawnChildCards(meta.spawn_children, spawnChildren) })
         : meta;
       return {
         message: {
@@ -671,7 +736,9 @@ export function reduceChatEvent(
           media: endMedia && endMedia.length > 0 ? endMedia : base.media,
           citations: endCitations.length > 0 ? endCitations : base.citations,
           meta: {
-            ...meta,
+            ...(event === "end" && nextTaskIdOf(data) ? withoutUnread(meta) : meta),
+            ...(event === "end" && nextTaskIdOf(data) ? { nextTaskId: nextTaskIdOf(data) } : {}),
+            ...(event === "end" && meta.agentStreams ? { agentStreams: endBackgroundCalls(meta.agentStreams) } : {}),
             ...(event === "end" && stopReason === "cancelled" ? closeAgentStreams(meta, true) : {}),
             thinkingState: event === "end" ? null : meta.thinkingState,
             ...(historySent ? { historySent } : {}),
@@ -696,7 +763,8 @@ export function reduceChatEvent(
           status: base.status === "error" ? "error" : "success",
           taskId: (typeof data === "object" && data?.task_id) || base.taskId,
           meta: {
-            ...prevMeta,
+            ...(nextTaskIdOf(data) ? withoutUnread(prevMeta) : prevMeta),
+            ...(nextTaskIdOf(data) ? { nextTaskId: nextTaskIdOf(data) } : {}),
             ...closeAgentStreams(prevMeta),
             thinkingState: null,
             suspended: true,
@@ -775,6 +843,16 @@ export function reduceChatEvent(
       };
     }
 
+    case "conversation_offer": {
+      // The agent offers a new chat on one topic: the turn goes on, and the message carries one card per offer.
+      const offers = { ...((base.meta?.conversation_offer as Record<string, unknown>) || {}) };
+      if (data?.offer_id) offers[String(data.offer_id)] = data;
+      return {
+        message: { ...base, meta: { ...(base.meta || {}), conversation_offer: offers } },
+        agentKey: DEFAULT_STREAM_AGENT_KEY,
+      };
+    }
+
     case "keep_awake_offer": {
       // The agent asks the person to keep a workspace running: the turn goes on, and the message carries one card per
       // workspace (the latest ask for each).
@@ -829,6 +907,7 @@ export function reduceChatEvent(
               ...(label ? { label } : {}),
               ...(workflowStepId ? { workflowStepId } : {}),
               toolCallId,
+              ...(data?.background === true ? { background: true } : {}),
               status: "running",
               startedAt: Date.now(),
               ...(step != null ? { step } : {}),

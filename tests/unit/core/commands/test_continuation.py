@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-17
 
 Description:
     Unit coverage for journaled re-entry: the resumable flag on decorated
@@ -1145,6 +1145,26 @@ def test_sweeper_cleans_cancelled_nodes(fake_redis) -> None:
     assert stats["cleaned"] == 1
     assert fake_redis.exists(cont.node_key("canc-1")) == 0
     assert fake_redis.exists(cont.journal_key("canc-1")) == 0
+
+
+def test_sweeper_passes_over_a_tenant_that_falls_asleep(fake_redis, monkeypatch) -> None:
+    import redis as redis_lib
+    from structlog.testing import capture_logs
+
+    for name in ("asleep-1", "canc-2"):
+        _suspended_node(fake_redis, name, epoch=1, status="cancelled")
+    load = cont._load_node_by_key
+
+    def _load(key: str):
+        if key.endswith("asleep-1"):
+            raise redis_lib.ResponseError("ASLEEP tenant 'acme's Valkey is asleep")
+        return load(key)
+
+    monkeypatch.setattr(cont, "_load_node_by_key", _load)
+    with capture_logs() as logs:
+        assert cont.sweep_continuations()["cleaned"] == 1
+    assert "continuation_sweep_node_failed" not in [e["event"] for e in logs]
+    assert fake_redis.exists(cont.node_key("asleep-1")) == 1
 
 
 def test_sweeper_ignores_claim_keys(fake_redis) -> None:

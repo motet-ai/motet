@@ -311,7 +311,7 @@ def test_extract_turn_cost_reads_loop_and_nested_shapes() -> None:
     assert extract_turn_cost({"cost_usd": 0.004}) == pytest.approx(0.004)
     # Nested envelopes still work if a caller wraps the loop result.
     assert extract_turn_cost({"data": {"cost_usd": 0.007}}) == pytest.approx(0.007)
-    # A genuine zero-cost turn (local inference) is not the same as no cost.
+    # A genuine zero-cost turn is not the same as no cost.
     assert extract_turn_cost({"cost_usd": 0.0}) == 0.0
 
 

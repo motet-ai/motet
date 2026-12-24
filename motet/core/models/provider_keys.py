@@ -95,7 +95,7 @@ logger = structlog.get_logger(__name__)
 KNOWN_PROVIDERS: Tuple[str, ...] = ("openai", "anthropic", "gemini", "xai", "moonshot", "deepseek", "meta")
 # Providers whose adapters honour a ``base_url`` on the key (the Gemini SDK client takes none).
 BASE_URL_PROVIDERS = frozenset(KNOWN_PROVIDERS) - {"gemini"}
-PROVIDERS_WITHOUT_API_KEY = frozenset({"local", "mock"})
+PROVIDERS_WITHOUT_API_KEY = frozenset({"mock"})
 
 PROVIDER_KEY_KIND_API_KEY = "api_key"
 
@@ -223,6 +223,11 @@ class ResolvedProviderKey:
     organization: Optional[str] = None
     project: Optional[str] = None
     models: Dict[str, ModelPrice] = field(default_factory=dict)
+    # Headers sent with every request; a model endpoint's sign-in can be one.
+    headers: Dict[str, str] = field(default_factory=dict, repr=False)
+    # None for a provider's own address. For an address someone configured: the private ranges it may
+    # resolve into (none for an organization's), and its connections are checked (``endpoint_client``).
+    endpoint_ranges: Optional[Tuple[str, ...]] = None
 
     @property
     def last_four(self) -> str:
@@ -237,6 +242,10 @@ class ResolvedProviderKey:
             out["organization"] = self.organization
         if self.project:
             out["project"] = self.project
+        if self.headers:
+            out["default_headers"] = dict(self.headers)
+        if self.endpoint_ranges is not None:
+            out["endpoint_ranges"] = list(self.endpoint_ranges)
         return out
 
     def price_for(self, model_name: Optional[str]) -> Optional[ModelPrice]:
@@ -377,6 +386,34 @@ def _tenant_key(
         organization=doc.organization,
         project=doc.project,
         models=dict(doc.models),
+        endpoint_ranges=() if doc.base_url else None,
+    )
+
+
+def _endpoint_key(client: Any, *, tenant_id: Optional[str], provider: str, purpose: str) -> ResolvedProviderKey:
+    """The sign-in of the model endpoint named ``provider``; never a platform provider key."""
+    from motet.core.models.endpoint_store import resolve_endpoint_call
+    from motet.core.seat.tenant_log import register_secrets_from
+
+    found = resolve_endpoint_call(provider, tenant_id, vault_client=client)
+    endpoint = found.endpoint
+    prices = {model.name: model.price for model in endpoint.models if model.price is not None}
+    # An operator's priced endpoint spends the platform's money, as its own keys do.
+    if found.operator and prices and purpose == "call" and platform_allowance_refused(tenant_id):
+        raise ProviderKeyRefused(
+            provider, "allowance_exhausted",
+            "This organization's allowance for the platform's models is used up for this period.",
+        )
+    credentials = endpoint.adapter_credentials()
+    register_secrets_from(credentials["default_headers"])
+    return ResolvedProviderKey(
+        provider=provider,
+        key_source=found.key_source,
+        api_key=credentials["api_key"],
+        base_url=endpoint.base_url,
+        models=prices,
+        headers=credentials["default_headers"],
+        endpoint_ranges=tuple(str(r) for r in found.ranges),
     )
 
 
@@ -410,11 +447,16 @@ def resolve_provider_key(
     cfg: Any = None,
     purpose: Literal["call", "status"] = "call",
 ) -> ResolvedProviderKey:
-    """The key a call for ``tenant_id`` to ``provider`` uses (principal → tenant → platform), or ``ProviderKeyRefused``."""
+    """The key a call for ``tenant_id`` to ``provider`` uses (principal → tenant → platform), or ``ProviderKeyRefused``.
+
+    A provider that is not a built-in one is a model endpoint: its own sign-in, or a refusal.
+    """
     provider = str(provider or "").strip().lower()
     if not provider_requires_api_key(provider):
         raise ValueError(f"provider {provider!r} needs no API key")
     client = _vault_client(vault_client)
+    if provider not in KNOWN_PROVIDERS:
+        return _endpoint_key(client, tenant_id=tenant_id, provider=provider, purpose=purpose)
 
     found = _principal_key(tenant_id=tenant_id, principal_id=principal_id, provider=provider)
     if found is None and tenant_id:

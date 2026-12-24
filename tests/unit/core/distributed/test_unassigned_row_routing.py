@@ -72,11 +72,10 @@ def test_the_hash_stores_none_as_text_and_workerinfo_reads_it_back_as_none() -> 
     info = WorkerInfo.from_dict({
         "worker_id": "worker-1", "state": WorkerState.READY, "serves": [], "implements": [],
         "last_heartbeat": 0.0, "warmup_completed": True,
-        "assigned_tenant_id": "None", "local_inference_manager_id": "null",
+        "assigned_tenant_id": "None",
         "motet_version": "", "pool_type": "None",
     })
     assert info.assigned_tenant_id is None
-    assert info.local_inference_manager_id is None
     assert info.motet_version is None and info.pool_type is None
     kept = WorkerInfo(worker_id="w", state=WorkerState.READY, serves=[], implements=[], last_heartbeat=0.0,
                       warmup_completed=True, assigned_tenant_id="acme")

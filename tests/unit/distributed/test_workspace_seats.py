@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-21
 
 Description:
     Workspace seats on the control plane: names, ensure, release, park and
@@ -107,7 +107,7 @@ def backend(monkeypatch: pytest.MonkeyPatch, registry: sr.SeatRegistry) -> Firec
     fc = FirecrackerSeatBackend(base_url="http://host:9400", token="t")
     sent: list = []
 
-    def _request(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _request(payload: Dict[str, Any], first: Any = None) -> Dict[str, Any]:
         sent.append(payload)
         if payload["action"] == "start":
             return {"success": True, "method": "firecracker", "shelf": "workspace", "snapshot_id": "workspace-python-office-1",
@@ -176,7 +176,7 @@ def test_an_ensure_whose_link_names_no_proof_fails_and_hands_nothing_out(
 
     sent: list = []
 
-    def _request(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _request(payload: Dict[str, Any], first: Any = None) -> Dict[str, Any]:
         sent.append(payload)
         return {"success": True, "method": "firecracker", "shelf": "workspace", "snapshot_id": "ws-1", "link": link,
                 "volume_id": payload["volume_id"]}
@@ -440,7 +440,7 @@ def test_the_idle_pass_drops_a_parked_workspaces_memory_file_after_its_ttl_and_k
     ensured = ts.ensure_workspace_seat(**TUPLE, owner_seat_id="core_w1")
     warm = f"workspace-{ensured['volume_id']}-1726400900"
     host_request = backend._request
-    monkeypatch.setattr(backend, "_request", lambda payload: (
+    monkeypatch.setattr(backend, "_request", lambda payload, first=None: (
         {"success": True, "method": "firecracker", "snapshot_id": warm, "processes": 1}
         if payload["action"] == "stop" else host_request(payload)))
     tenant_idle._release_workspace_seats("acme", backend)
@@ -478,7 +478,7 @@ def test_a_stopped_workspace_names_no_disk_and_starts_on_its_stacks_current_one(
     seat_id = ensured["seat_id"]
     assert registry.get(seat_id).fields["bundle_disk"] == old_disk
     host_request = backend._request
-    monkeypatch.setattr(backend, "_request", lambda payload: (
+    monkeypatch.setattr(backend, "_request", lambda payload, first=None: (
         {"success": True, "method": "firecracker", "note": "workspace_terminated", "outcome": "stopped",
          "snapshot_id": "workspace.medium-1", "volume_id": ensured["volume_id"]}
         if payload["action"] == "stop" else host_request(payload)))
@@ -497,7 +497,7 @@ def test_a_stopped_workspace_names_no_disk_and_starts_on_its_stacks_current_one(
     # Hibernated with a memory file (managed processes ran): the record keeps the disk its version ran on,
     # and drops it with the memory file.
     warm = f"workspace-{ensured['volume_id']}-1726400900"
-    monkeypatch.setattr(backend, "_request", lambda payload: (
+    monkeypatch.setattr(backend, "_request", lambda payload, first=None: (
         {"success": True, "method": "firecracker", "snapshot_id": warm, "processes": 1}
         if payload["action"] == "stop" else host_request(payload)))
     assert backend.hibernate_seat(seat_id, "acme")["outcome"] == sr.STATE_HIBERNATED
@@ -777,7 +777,7 @@ def test_a_failed_mcp_server_seat_discard_is_reported_and_logged(
     seats = _mcp_seats(registry)
     seat_locks[ts.seat_lock_key(seats["running"])] = "its manager releasing it"
     real_request = backend._request
-    monkeypatch.setattr(backend, "_request", lambda payload: {"success": False, "error": "host refused"}
+    monkeypatch.setattr(backend, "_request", lambda payload, first=None: {"success": False, "error": "host refused"}
                         if payload.get("seat_id") == seats["hibernated"] else real_request(payload))
     with capture_logs() as logs:
         report = ts.discard_conversation_workspaces(tenant_id="acme", conversation_ids=["conv-1"])

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-21
 
 Description:
     Continuation store for resumable commands. A command decorated with
@@ -329,6 +329,10 @@ class ContinuationJournal:
         idx = self._cursor
         self._cursor += 1
         return idx
+
+    def next_is(self, command_type: str) -> bool:
+        """True when the next recorded call is one of ``command_type`` (nothing is consumed)."""
+        return self._cursor < len(self._entries) and self._entries[self._cursor].get("command_type") == command_type
 
     def lookup(self, index: int, helper: str, command_type: str) -> Optional[Dict[str, Any]]:
         """Return the recorded entry for this call index, hydrating awaits.
@@ -1120,6 +1124,7 @@ def sweep_continuations(
     stats = {"scanned": 0, "expired": 0, "reenqueued": 0, "cleaned": 0}
     client = _client()
 
+    from motet.core.distributed.tenant_valkey_sleep import skipped_tenant
     from motet.core.tenancy.tenant_projection import scan_each_tenant
 
     # Each tenant's nodes in turn, the platform tenant's (a tenantless command's) included.
@@ -1129,14 +1134,17 @@ def sweep_continuations(
         if ":resume:" in key.split("cmd:continuation:", 1)[-1]:
             continue  # epoch claim key, not a node
         stats["scanned"] += 1
-        node = _load_node_by_key(key)
-        if not node:
-            continue
+        owner = key.split(":", 1)[0]
         command_id = key.rsplit("cmd:continuation:", 1)[-1]
-        tenant_id = node.get("tenant_id") or None
-        status = node.get("status") or ""
+        status = ""
 
         try:
+            node = _load_node_by_key(key)
+            if not node:
+                continue
+            tenant_id = node.get("tenant_id") or None
+            status = node.get("status") or ""
+
             if status == "cancelled":
                 client.delete(key, journal_key(command_id, tenant_id))
                 stats["cleaned"] += 1
@@ -1183,6 +1191,8 @@ def sweep_continuations(
                             resume_epoch=job["resume_epoch"],
                         )
         except Exception as e:
+            if skipped_tenant(e, what="continuation sweep", tenant_id=owner):
+                continue  # the tenant fell asleep since the scan: a sweep that finds it awake reads the node
             logger.error(
                 "continuation_sweep_node_failed",
                 command_id=command_id,
@@ -1260,7 +1270,12 @@ def run_continuation_sweep(lock_ttl_seconds: int = 55) -> Optional[Dict[str, int
     if not lock:
         return None
     try:
-        return sweep_continuations()
+        stats = sweep_continuations()
+        # Turns that wait for a conversation whose turn was lost with its worker.
+        from motet.core.orchestration.turn.turn_inbox import sweep_waiting_conversations
+
+        sweep_waiting_conversations()
+        return stats
     finally:
         try:
             lock.release_sync()

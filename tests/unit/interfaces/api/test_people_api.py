@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-12
+Last Modified: 2026-12-18
 
 Description:
     ``GET /api/v1/people``: the organization's admin (or a platform admin
@@ -25,6 +25,7 @@ Usage:
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -33,6 +34,7 @@ from fastapi.testclient import TestClient
 
 from motet.core.audit import events as audit_events
 from motet.core.privacy.grants import Grant, GrantKind
+from motet.core.security.principal_cutoffs import REFUSAL_DISABLED, REFUSAL_REVOKED, token_refusal
 from motet.core.security import keycloak_organizations as ko
 from motet.core.security import principal_directory as directory
 from motet.core.security.principal_directory import PrincipalDirectory, PrincipalEntry, PrincipalNote
@@ -466,6 +468,8 @@ def test_removing_a_person_cuts_them_off_takes_their_roles_and_closes_what_they_
     assert gone.json() == {"tenant_id": "acme", "principal_id": "u-ada", "removed": True, "changed": True,
                            "roles_taken": ["approver"], "duties_closed": 1, "devices_revoked": 2, "incomplete": []}
     assert ("acme", "u-ada") in cutoff["disabled"] and cutoff["devices"]["u-ada"] == []
+    # The API refuses the tokens they hold from now, not only their commands.
+    assert token_refusal("acme", "u-ada", issued_at=time.time()) == REFUSAL_DISABLED
     assert keycloak.is_removed("acme", "u-ada") and keycloak.member_roles("acme", "u-ada") == []
     assert [(r["command_type"], r["subject_id"], r["item_ref"]) for r in audit] == [
         ("people.removed", "u-ada", "person:u-ada")]
@@ -488,6 +492,8 @@ def test_a_removal_is_undone_without_giving_anything_back(
     back = client.post("/api/v1/people/u-ada/restore", headers=ADMIN).json()
     assert (back["removed"], back["changed"], back["incomplete"]) == (False, True, [])
     assert cutoff["disabled"] == set() and not keycloak.is_removed("acme", "u-ada")
+    assert token_refusal("acme", "u-ada", issued_at=time.time() - 60) == REFUSAL_REVOKED  # what they held
+    assert token_refusal("acme", "u-ada", issued_at=time.time() + 1) is None             # a new sign-in
     assert keycloak.member_roles("acme", "u-ada") == []
     assert [r["command_type"] for r in audit] == ["people.removed", "people.restored"]
     assert client.post("/api/v1/people/u-ada/restore", headers=ADMIN).json()["changed"] is False

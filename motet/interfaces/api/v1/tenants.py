@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-18
 
 Description:
     REST API for the tenant catalog and the projects inside each tenant,
@@ -57,6 +57,11 @@ Notes:
     - ``PUT`` / ``DELETE /{tenant_id}/provider-policy`` set or drop a tenant's
       override of the platform's provider terms (platform admins); a
       tenant's admin may only set its own ``own_keys_only``
+    - ``POST /{tenant_id}/key/rotate`` rotates the tenant's encryption key
+      (platform admins; ``core.rotate_tenant_key``): routine, or with
+      ``emergency`` an outage of that tenant while its search is re-keyed;
+      an Audit row (``api.tenant_key_rotate``: routine or emergency, and
+      the reason) is written first, and nothing rotates without it
     - A domain's ``workspace_storage_gib`` is the operator's plan for its
       kept workspaces' storage; ``PUT /{tenant_id}/workspace-storage`` is
       the tenant admin's lower limit
@@ -2131,6 +2136,125 @@ async def delete_tenant(
         "core.delete_tenant", {"tenant_id": target}, principal, timeout_seconds=600, action="tenant_delete",
     )
     return TenantDeleteResponse.model_validate(report)
+
+
+class TenantKeyRotateRequest(BaseModel):
+    """Rotate an organization's encryption key."""
+
+    emergency: bool = Field(
+        default=False,
+        description=("Also move the organization's search and workspace authority to the new key. Every seat of the "
+                     "organization is released and its search is re-keyed before any seat starts again: an outage "
+                     "of that organization, seconds for a small one, minutes for a large one. For an organization "
+                     "whose last emergency rotation did not finish its re-key, no key is made: the re-key is "
+                     "finished."),
+        json_schema_extra={"example": False},
+    )
+    reason: str = Field(..., min_length=1, max_length=300,
+                        description="Why the key is rotated (a yearly rotation, a change of who has production "
+                                    "access, the customer's request, a suspected leak); kept on the organization's "
+                                    "Audit row for the rotation, with who asked and when.",
+                        json_schema_extra={"example": "yearly"})
+    timeout_seconds: int = Field(default=1800, ge=30, le=3600,
+                                 description="Seconds to wait for the platform worker's answer.",
+                                 json_schema_extra={"example": 1800})
+
+
+class TenantKeyRotateResponse(BaseModel):
+    """What one rotation of an organization's key did."""
+
+    tenant_id: str = Field(..., description="The organization.", json_schema_extra={"example": "acme"})
+    emergency: bool = Field(..., description="Whether search and workspaces moved to the new key.",
+                            json_schema_extra={"example": False})
+    previous_version: int = Field(..., description="The key version replaced; it stays readable.",
+                                  json_schema_extra={"example": 1})
+    version: int = Field(..., description="The new key's version.", json_schema_extra={"example": 2})
+    derivation_version: int = Field(..., description="The key version search and workspace authorities derive from.",
+                                    json_schema_extra={"example": 1})
+    seconds: float = Field(..., description="How long the rotation took.", json_schema_extra={"example": 0.4})
+    released: Optional[Dict[str, Any]] = Field(default=None, description="Emergency: the release of the "
+                                                                         "organization's seats.")
+    resumed: bool = Field(default=False, description="Emergency: no key was made; this run finished the re-key an "
+                                                     "earlier emergency rotation left unfinished.",
+                          json_schema_extra={"example": False})
+    rekey_ran: List[str] = Field(default_factory=list, description="Emergency: the pending steps the catch-up ran.")
+    rekey_left: List[str] = Field(default_factory=list, description="Emergency: the pending steps still recorded.")
+    rekey_unfinished: Optional[str] = Field(
+        default=None,
+        description="Emergency: why the re-key step is not finished (it failed, or the organization's wake is "
+                    "running it). An organization that sleeps runs it again at its next wake, before any seat "
+                    "starts; for any organization, an emergency rotation run again finishes it.")
+    rekey_failed: bool = Field(default=False, description="Emergency: the re-key step failed here.",
+                               json_schema_extra={"example": False})
+
+
+TENANT_KEY_ROTATE = "api.tenant_key_rotate"
+
+
+@router.post(
+    "/{tenant_id}/key/rotate",
+    summary="Rotate an organization's key",
+    description=(
+        "Make a new encryption key for the organization. New records are wrapped under it from each process's "
+        "next read of the key (at once on the API and platform workers, within an hour on a seat); the replaced "
+        "key is kept, so every stored record stays readable. With `emergency` the organization's search and "
+        "workspace authority move to the new key too: its seats are released and its search is re-keyed before "
+        "any seat starts again. An emergency rotation of an organization whose last one did not finish its "
+        "re-key makes no key and finishes that re-key. Writes an Audit row on the organization's record "
+        "(api.tenant_key_rotate: routine or emergency, and the reason) before it rotates; if the row cannot be "
+        "written nothing rotates. Requires the platform role."
+    ),
+    response_model=TenantKeyRotateResponse,
+    responses={
+        200: {"description": "Rotated; the report says which versions"},
+        403: {"description": "The platform role required"},
+        404: {"description": "Not found"},
+        408: {"description": "The rotation did not answer within timeout_seconds"},
+        409: {"description": "Refused, nothing rotated: another rotation runs; a routine rotation while an "
+                             "emergency rotation's re-key is unfinished; an emergency rotation while a seat of "
+                             "the organization does not release or a catch-up of its stored data is running"},
+        503: {"description": "The Audit row could not be written; nothing rotated"},
+    },
+)
+async def rotate_tenant_key_endpoint(
+    tenant_id: str,
+    request: TenantKeyRotateRequest,
+    principal: Principal = Depends(get_authenticated_principal),
+) -> TenantKeyRotateResponse:
+    """Rotate the organization's key; the platform worker runs ``core.rotate_tenant_key``."""
+    require_platform_admin(principal, detail="Rotating an organization's key needs the platform role")
+    from ..shared.lifecycle_dispatch import run_lifecycle_command
+
+    try:
+        record = _registry().get_tenant(tenant_id)
+    except (TenantNotFoundError, TenantValidationError) as exc:
+        raise _http_from_registry(exc) from exc
+    note_platform_action(principal, record.id)
+    import asyncio
+    import uuid
+    from datetime import datetime, timezone
+
+    from ....core.audit.events import record_api_action
+
+    kind = "emergency" if request.emergency else "routine"
+    try:
+        await asyncio.to_thread(record_api_action, {
+            "command_id": str(uuid.uuid4()), "command_type": TENANT_KEY_ROTATE, "tenant_id": record.id,
+            "principal_id": principal.id, "created_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+            "detail": f"{kind}: {request.reason}",
+        }, strict=True)
+    except Exception as exc:
+        logger.error("tenant_key_rotation_unrecorded", tenant_id=record.id, error=str(exc),
+                     error_type=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="The Audit record cannot be written; nothing rotated")
+    report = await run_lifecycle_command(
+        "core.rotate_tenant_key",
+        {"tenant_id": record.id, "emergency": request.emergency, "reason": request.reason},
+        principal, timeout_seconds=request.timeout_seconds, action="tenant_key_rotate",
+    )
+    if (report or {}).get("status") == "refused":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=report.get("reason") or "refused")
+    return TenantKeyRotateResponse.model_validate({k: v for k, v in report.items() if k != "status"})
 
 
 @router.get(

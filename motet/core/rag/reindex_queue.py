@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-21
 
 Description:
     Chunks live only in Valkey. When the platform rebuilds a tenant's
@@ -141,7 +141,7 @@ def rehint(redis: Any) -> List[str]:
 
     if not redis.set(REHINTED_KEY, "1", nx=True, ex=REHINT_SECONDS):
         return []
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
 
     hinted = {redis_text(t) for t in (redis.smembers(TENANTS_KEY) or [])}
     added = []
@@ -150,7 +150,7 @@ def rehint(redis: Any) -> List[str]:
             if int(redis.hlen(queue_key(tenant_id)) or 0) > 0:
                 added.append(tenant_id)
         except Exception as exc:
-            if not skipped_asleep(exc, what="artifacts.reindex_lost", tenant_id=tenant_id):
+            if not skipped_tenant(exc, what="artifacts.reindex_lost", tenant_id=tenant_id):
                 raise
     if added:
         redis.sadd(TENANTS_KEY, *added)
@@ -209,7 +209,7 @@ def _take(redis: Any, tenant_id: str, limit: int) -> List[tuple]:
 
 def drain_once(redis: Any) -> Dict[str, Any]:
     """One pass: reindex a few queued artifacts of a few tenants; what ran, failed and remains."""
-    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_asleep
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant
     from motet.core.tenancy.tenant_status import tenant_disabled
     from motet.core.workers.concurrency_primitives import WorkerExecutor, WorkerLock
 
@@ -225,7 +225,7 @@ def drain_once(redis: Any) -> Dict[str, Any]:
         try:
             items = _take(redis, tenant_id, PER_TENANT_PER_PASS)
         except Exception as exc:
-            if skipped_asleep(exc, what="artifacts.reindex_lost", tenant_id=tenant_id):
+            if skipped_tenant(exc, what="artifacts.reindex_lost", tenant_id=tenant_id):
                 continue
             raise
         if not items:

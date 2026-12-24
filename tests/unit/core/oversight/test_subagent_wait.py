@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-25
+Last Modified: 2026-12-23
 
 Description:
     A parent turn waiting on its sub-agents' approvals:
@@ -30,6 +30,7 @@ Usage:
 
 from __future__ import annotations
 
+import base64
 import json
 from types import SimpleNamespace
 from typing import Any, List
@@ -85,23 +86,35 @@ def test_a_sub_agent_finishing_first_leaves_the_resume_to_the_parent(redis: Memo
 def test_the_resume_rebuilds_the_spawn_result_in_task_order(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> None:
     from motet.core.checkpoints import CheckpointKind, TurnCheckpoint
     from motet.core.orchestration.turn.runtime import resume
+    from motet.core.types import Message, ToolCallRequest
 
     monkeypatch.setattr("motet.core.reasoning.reasoning_events.emit_reasoning_event", lambda *a, **k: None)
     wait_id = subagent_wait.store_wait(PARENT, state={
         "tasks": [{"instruction": "Find prices", "tools": []}, {"instruction": "Open an issue", "tools": []}],
         "results": [{"final_response": "Prices are 12 EUR", "stop_reason": "stop"}, {"suspended": True}],
-        "child_cids": ["c1", "c2"], "brief_written": [], "parent_agent_id": "core.default", "undeclared": 0,
+        "child_cids": ["c1", "c2"], "child_ids": ["core.default.spawn-1", "core.default.spawn-2"], "brief_written": [], "parent_agent_id": "core.default", "undeclared": 0,
         "waiting": [{"index": 1, "child_conversation_id": "c2", "approval_id": "a1", "tool_names": ["x"]}],
     })
     subagent_wait.record_child_result(_child("c2"), "c2", {"final_response": "Issue #7 opened", "stop_reason": "stop"})
     checkpoint = TurnCheckpoint(checkpoint_kind=CheckpointKind.APPROVAL, tenant_id="acme", principal_id="ada",
                                 project_id="default", spawn_wait_id=wait_id, spawn_tool_call_id="call_spawn")
-    loop_data = SimpleNamespace(conversation_history=[], spawn_children=[], stream_key=None)
+    loop_data = SimpleNamespace(conversation_history=[], spawn_children=[], stream_key=None, tool_summaries=[],
+                                current_iteration=2)
     motet = SimpleNamespace(**vars(PARENT), artifact_store=None, stream_event=lambda *a, **k: None)
     (obs,) = resume._finish_spawn_wait(motet, loop_data, checkpoint)
     assert obs["tool_call_id"] == "call_spawn" and obs["name"] == "core.spawn_agents"
     assert obs["content"].index("Prices are 12 EUR") < obs["content"].index("Issue #7 opened")
     assert loop_data.conversation_history[-1].content == obs["content"]
+
+    # The result answers the call the model made, also one that named core.ask_agent.
+    loop_data.conversation_history = [Message(role="assistant", content="", tool_calls_canonical=[
+        ToolCallRequest(call_id="call_spawn", tool_name="core.ask_agent", arguments_json="{}")])]
+    (obs,) = resume._finish_spawn_wait(motet, loop_data, checkpoint)
+    assert obs["name"] == loop_data.conversation_history[-1].name == "core.ask_agent"
+    # The step skipped the waiting call, so its display row is written when the answer arrives.
+    row = loop_data.tool_summaries[-1]
+    assert (row["tool_name"], row["status"], row["step"]) == ("core.ask_agent", "success", 2)
+    assert "preview" not in row  # the result's text is the model's: a notice from Motet is not shown to the person
 
 
 def test_a_decision_on_a_sub_agents_request_resumes_the_sub_agent(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,3 +160,32 @@ def test_the_parents_resume_is_a_root_command_even_inside_the_sub_agents(monkeyp
     ctx = command.distributed_context
     assert ctx.parent_command_id is None and ctx.task_id == task_id != "child-task"
     assert ctx.conversation_id == "parent-c" and "child-task" not in (ctx.cancel_scopes or [])
+
+
+def test_the_parents_resume_keeps_the_root_of_the_grant_it_carries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker refuses a command whose grant is rooted in none of its scopes (``root_mismatch``)."""
+    from motet.core.security.user_grant_token import raw_grant
+    from motet.core.workers.invoker_context import reset_current_user_grant, set_current_user_grant
+
+    claims = {"tid": "acme", "sub": "ada", "root": "resume-subagent-cmd"}
+    grant = "h." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".s"
+    started: List[Any] = []
+    monkeypatch.setattr("motet.core.distributed.task_control.register_live_task", lambda *a, **k: None)
+    monkeypatch.setattr("motet.core.workers.command_invoker.new_global_invoker.start", started.append)
+    token = set_current_user_grant(grant)
+    try:
+        subagent_wait.resume_parent({"parent_checkpoint_id": "cp", "conversation_id": "parent-c", "tenant_id": "acme",
+                                     "project_id": "default", "principal_id": "ada"})
+    finally:
+        reset_current_user_grant(token)
+    ctx = started[0].distributed_context
+    assert raw_grant(ctx.user_grant) == grant and "resume-subagent-cmd" in ctx.cancel_scopes
+
+
+def test_a_sub_agents_own_loop_resumes_as_a_sub_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: List[Any] = []
+    monkeypatch.setattr("motet.core.distributed.task_control.register_live_task", lambda *a, **k: None)
+    monkeypatch.setattr("motet.core.workers.command_invoker.new_global_invoker.start", started.append)
+    subagent_wait.resume_parent({"parent_checkpoint_id": "cp", "conversation_id": "c2", "tenant_id": "acme",
+                                 "project_id": "default", "principal_id": "ada", "subagent": "1"})
+    assert started[0].get_command_type() == "core.resume_subagent" and started[0].data.checkpoint_id == "cp"

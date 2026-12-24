@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-12
+Last Modified: 2026-12-24
 
 Description:
     Unit tests for Meta Model API Responses adapter registration, Muse Spark
@@ -102,7 +102,7 @@ def test_meta_adapter_capabilities() -> None:
         adapter_name="responses",
         credentials={"api_key": "k"},
     )
-    for model_name in ("muse-spark-1.1", "muse-spark-1.2"):
+    for model_name in ("muse-spark-1.1", "muse-spark-1.2", "muse-spark-1.3"):
         caps = adapter.capabilities(model=model_name)
         assert caps.supports_tools is True
         assert caps.supports_reasoning is True

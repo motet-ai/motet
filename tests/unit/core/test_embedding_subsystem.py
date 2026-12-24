@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-18
 
 Description:
     Unit tests for the embedding subsystem: topology selection, the sibling
@@ -28,6 +28,7 @@ Notes:
 from __future__ import annotations
 
 import importlib
+import platform
 
 import pytest
 
@@ -53,6 +54,9 @@ class _FakeEmbeddingBackend:
 
     def get_embedding_dimension(self, model: str | None = None) -> int:
         return 2
+
+    def text_backbone(self, model: str | None = None) -> str:
+        return "int8-x86"
 
 
 class _FakeResponse:
@@ -526,6 +530,8 @@ def test_embedding_server_routes_use_cached_backend(monkeypatch) -> None:
     assert health.model == "test-model"
     assert health.dimension == 2
     assert health.motet_version == get_version()
+    # What this process embeds with: a search-quality run is comparable only on the same pair.
+    assert health.machine == platform.machine().lower() and health.text_backbone == "int8-x86"
 
     model_info = server_app.model_info()
     assert model_info.model == "test-model"

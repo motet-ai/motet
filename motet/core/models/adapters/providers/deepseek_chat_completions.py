@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-23
 
 Description:
     DeepSeek V4 provider adapter that extends OpenAI Chat Completions wire format
@@ -15,7 +15,7 @@ Description:
     enabled (omit → HTTP 400). Replay full assistant message including reasoning.
     - thinking toggle: ``extra_body={"thinking": {"type": "enabled"|"disabled"}}``
     (DeepSeek defaults thinking ON; Motet must send explicit disabled when off).
-    - reasoning_effort: ``high`` | ``max`` (Motet low/medium map to high).
+    - reasoning_effort: ``low`` | ``high`` | ``max`` (Motet medium maps to high).
     - max_tokens (not max_completion_tokens); sampling params ignored while thinking.
     - developer role rejected → mapped to system.
 
@@ -95,8 +95,7 @@ logger = structlog.get_logger(__name__)
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
-# DeepSeek only documents high/max; low/medium are mapped to high.
-_VALID_DEEPSEEK_EFFORTS = frozenset({"high", "max"})
+_VALID_DEEPSEEK_EFFORTS = frozenset({"low", "high", "max"})
 
 
 def _normalize_deepseek_credentials(credentials: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -114,7 +113,8 @@ def _normalize_deepseek_credentials(credentials: Optional[Dict[str, Any]]) -> Di
 def _build_deepseek_client(credentials: Optional[Dict[str, Any]]) -> Any:
     """Build OpenAI client configured for DeepSeek Chat Completions."""
     creds = _normalize_deepseek_credentials(credentials)
-    return build_async_openai(api_key=creds.get("api_key"), base_url=creds["base_url"])
+    return build_async_openai(api_key=creds.get("api_key"), base_url=creds["base_url"],
+                              endpoint_ranges=creds.get("endpoint_ranges"))
 
 
 def _get_reasoning_content(m: Any) -> Optional[str]:
@@ -127,21 +127,19 @@ def _get_reasoning_content(m: Any) -> Optional[str]:
 
 def _resolve_reasoning_effort(settings: Dict[str, Any]) -> str:
     """
-    Map Motet reasoning_effort onto DeepSeek's high|max vocabulary.
+    Map Motet reasoning_effort onto DeepSeek's low|high|max vocabulary.
 
-    Deliberately not the shared ``normalize_reasoning_effort`` clamp, which would round
-    ``xhigh`` down to ``high``. With only two rungs, "above high" is better served by
-    ``max``: DeepSeek's ``high`` already sits at the top of most callers' intent, so a
-    request for more should get more.
+    ``medium`` goes up to ``high`` and ``xhigh`` to ``max``. Turning reasoning off
+    is the caller's thinking toggle, so ``none`` asks for the cheapest rung.
     """
     raw = settings.get("reasoning_effort")
     if isinstance(raw, str):
         effort = raw.strip().lower()
         if effort in _VALID_DEEPSEEK_EFFORTS:
             return effort
-        if effort in {"none", "low", "medium"}:
-            return "high"
-        if effort in {"xhigh"}:
+        if effort in {"none", "minimal"}:
+            return "low"
+        if effort == "xhigh":
             return "max"
     return "high"
 

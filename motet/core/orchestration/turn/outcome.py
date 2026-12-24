@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-14
+Last Modified: 2026-12-21
 
 Description:
     Typed turn-outcome classifier and suspended-handback models for the
@@ -59,6 +59,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
+
+from motet.core.orchestration.turn.turn_inbox import hold_reason, turn_inbox
 
 logger = structlog.get_logger(__name__)
 
@@ -254,6 +256,10 @@ def _emit_suspended_response(
     if isinstance(approval, dict):
         # A call waits for an approver: the client shows the person it went to approval.
         suspend_fields["approval"] = approval
+    # The conversation is free while this turn waits: the next message starts a turn of its own.
+    next_task_id = turn_inbox(motet).settle(suspension_id=checkpoint_id)
+    if next_task_id:
+        suspend_fields["next_task_id"] = next_task_id
     logger.info(
         "agent_turn_suspended",
         agent_id=qualified_id,
@@ -331,6 +337,9 @@ def _emit_auth_required_response(
     }
     if usage is not None:
         auth_fields["usage"] = usage
+    next_task_id = turn_inbox(motet).settle(held=hold_reason("auth_required"))
+    if next_task_id:
+        auth_fields["next_task_id"] = next_task_id
     logger.info(
         "agent_turn_auth_required",
         agent_id=qualified_id,

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-17
 
 Description:
     Some models can run tools themselves, inside the provider (their own
@@ -349,9 +349,9 @@ def _record_call(motet: Any, name: str, arguments: Dict[str, Any], *, call_id: s
                  citations: Optional[Sequence[Mapping[str, Any]]]) -> None:
     from motet.core.activity.record import record_action
     from motet.core.oversight.action_record import actions_scope
-    from motet.core.oversight.tool_policy import policy_agent_id
+    from motet.core.oversight.oversight_agent import oversight_agent_id
 
-    agent_id = policy_agent_id(motet) or ""
+    agent_id = oversight_agent_id(motet) or ""
     scope = actions_scope(getattr(motet, "tenant_id", None), getattr(motet, "project_id", None), agent_id)
     if scope is None:
         return

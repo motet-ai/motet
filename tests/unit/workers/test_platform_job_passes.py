@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-14
+Last Modified: 2026-12-22
 
 Description:
     Every pass of a periodic platform job is reported by its wrapper
@@ -221,7 +221,7 @@ def _scheduled_tasks() -> List[Any]:
 def test_every_periodic_task_reports_its_passes_under_its_own_name_and_interval() -> None:
     job_passes.reset_for_tests()
     tasks = _scheduled_tasks()
-    assert len(tasks) == 30
+    assert len(tasks) == 31
     for task in tasks:
         wrapper = task.original_func
         assert getattr(wrapper, "report_job_name", None) == task.task_name, f"{task.task_name} is not reported"

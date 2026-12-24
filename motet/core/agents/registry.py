@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-22
 
 Description:
     Agent configuration registry. Lookup from fully-qualified agent_id
@@ -677,7 +677,7 @@ def builtin_subagent_config() -> AgentConfig:
                 "core.tools_search",
                 "core.tool_call",
             ],
-            exclude_tools=["core.spawn_agents"],
+            exclude_tools=["core.spawn_agents", "core.ask_agent", "core.message_agent"],
         ),
         turn_hooks=TurnHooks(
             conversation_analysis=None,

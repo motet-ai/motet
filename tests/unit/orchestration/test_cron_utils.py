@@ -166,11 +166,21 @@ class TestCronDescription:
     
     def test_custom_expressions(self):
         """Test descriptions for custom cron expressions"""
-        # Test a custom expression that should get a generated description
-        desc = describe_cron_expression("15 14 * * 2")
-        assert "at minute 15" in desc.lower()
-        assert "at hour 14" in desc.lower()
-        assert "tuesday" in desc.lower()
+        cases = {
+            "15 14 * * 2": "Every Tuesday at 2:15 PM",
+            "0 9,17 * * 1,3,5": "Every Monday, Wednesday and Friday at 9:00 AM and 5:00 PM",
+            "0 9 * * 6,0": "Every Saturday and Sunday at 9:00 AM",
+            "30 8 1,15 * *": "On day 1 and 15 of every month at 8:30 AM",
+            "5 * * * *": "Every hour at 5 minutes past",
+            "0 12 * * *": "Every day at noon",
+        }
+        for expr, words in cases.items():
+            assert describe_cron_expression(expr) == words, expr
+
+    def test_an_expression_with_no_plain_form_is_named_as_written(self):
+        """Words are never a guess: uneven steps, either-or days and one month keep the expression."""
+        for expr in ("*/7 * * * *", "0 */5 * * *", "0 9 1 * MON", "0 9 * 3 *", "*/15 9-17 * * *"):
+            assert describe_cron_expression(expr) == f"On the cron schedule “{expr}”"
     
     def test_invalid_expression_description(self):
         """Test description for invalid cron expression"""

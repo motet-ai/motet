@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-12
+Last Modified: 2026-12-16
 
 Description:
     Guest entry for hibernated Firecracker worker seats. The golden image
@@ -13,8 +13,8 @@ Description:
     from the host agent, builds the worker context, then closes Redis/HTTP
     sockets and waits for resume. The host snapshots that quiesced process.
     After restore, this process sets the guest clock from resume
-    ``unix_time``, applies ``worker_id``, wake secrets (vault lease or
-    master key, an optional GitHub token), network fields from resume
+    ``unix_time``, applies ``worker_id``, wake secrets (the seat's
+    vault lease, an optional GitHub token), network fields from resume
     (``redis_url`` and sibling Compose endpoints from the host agent),
     and the lifecycle seat stamp from resume (clone seats), opens new
     sockets on the existing pools, and starts Taskiq listen in-process
@@ -53,7 +53,7 @@ Notes:
       ``MOTET_SEAT_ID``; a payload without one fails the seat before
       anything is applied. Resume may carry ``worker_id`` so two restores
       of one golden register as different seats before reconnect
-    - Resume carries wake-only secrets (vault lease or master key, an
+    - Resume carries wake-only secrets (the seat's vault lease, an
       optional GitHub token). Apply them before reconnect so vault reads
       and decrypt work. No model provider key rides a wake: the seat
       resolves the platform's over ``/resolve`` when its tenant's
@@ -537,25 +537,15 @@ def _apply_wake_secrets(payload: dict) -> None:
     # The host must never pass this on, and a guest must never honour it: it
     # mints a random master key and writes unreadable ciphertext instead of failing.
     os.environ.pop("MOTET_ALLOW_EPHEMERAL_MASTER_KEY", None)
+    # A seat never holds the platform's vault key, whatever its image or golden set.
+    os.environ.pop("MOTET_VAULT_MASTER_KEY", None)
     if payload.get("vault_auth_token") and payload.get("vault_resolve_url"):
-        # Lease mode (vault note §6a): this seat reads the vault through the
-        # API as its tenant, and never holds the platform master key.
-        os.environ.pop("MOTET_VAULT_MASTER_KEY", None)
+        # This seat reads the vault through the API, as its tenant.
         os.environ["MOTET_VAULT_RESOLVE_URL"] = str(payload["vault_resolve_url"])
         os.environ["MOTET_VAULT_AUTH_TOKEN"] = str(payload["vault_auth_token"])
         os.environ["MOTET_VAULT_ENABLED"] = str(payload.get("vault_enabled") or "true")
         vault_set = True
         _reset_vault_singletons()
-    elif payload.get("vault_master_key"):
-        os.environ["MOTET_VAULT_MASTER_KEY"] = str(payload["vault_master_key"])
-        os.environ["MOTET_VAULT_ENABLED"] = str(payload.get("vault_enabled") or "true")
-        vault_set = True
-        try:
-            from motet.core.security import vault_client as vault_mod
-
-            vault_mod._vault_client = None
-        except Exception as exc:
-            _log(f"VAULT_CLIENT_RESET_WARN {type(exc).__name__}: {exc}")
     # User grants: the mode on every wake (a snapshot keeps the env it was cut
     # with, so no mode means off), and the public keys this seat verifies
     # with, replaced each wake so a seat restored after a rotation has the new ones.
@@ -633,7 +623,7 @@ def _clear_config_secret(config: Any, key: str) -> bool:
 def _scrub_wake_secrets() -> None:
     """Drop every wake-only secret before a snapshot (ADR-0152 point 6).
 
-    A tenant's snapshots must hold no vault master key, lease or
+    A tenant's snapshots must hold no vault lease or
     env secret: the next resume re-applies them from its own payload. Clears the
     process env, the warm stack config, and the cached vault client.
 
@@ -1020,10 +1010,8 @@ def _apply_identity(ident: dict) -> None:
         os.environ["MOTET_FC_DRAIN_TIMEOUT"] = str(ident["drain_timeout"])
     os.environ.pop("MOTET_WORKER_ASSIGNED_TENANT_ID", None)
     # identity.json is served to golden boots and is captured by every
-    # snapshot: it never carries secrets. The vault lease or master key and
-    # the env secrets ride resume.json only (_apply_wake_secrets).
-    if ident.get("vault_master_key"):
-        _log("IDENTITY_VAULT_KEY_IGNORED secrets ride resume.json only")
+    # snapshot: it never carries secrets. The vault lease and the env
+    # secrets ride resume.json only (_apply_wake_secrets).
 
     if ident.get("embedding_endpoint"):
         os.environ["MOTET_EMBEDDING_TOPOLOGY"] = "sibling"
@@ -1205,7 +1193,7 @@ def _rebind_memory_store() -> None:
     """Rebuild the stack's memory store from post-identity env.
 
     The golden's store is built at bake — before the seat has a Redis URL or
-    a vault master key — so whatever it holds (an in-memory fallback, a
+    a vault lease — so whatever it holds (an in-memory fallback, a
     localhost-pool client, a keyless encryption service) silently reads and
     writes nothing shared. Chat Explorer history lives in Valkey; the seat
     must serve it from there. MemoryManager resolves ``stack.memory`` per

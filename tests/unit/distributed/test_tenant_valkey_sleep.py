@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-25
+Last Modified: 2026-12-21
 
 Description:
     Inside ``sweeping()`` a fleet process logs in as ``fleet-nowake:<T>``.
@@ -19,7 +19,7 @@ Description:
     never released by idleness, and with sleep off it is skipped as before). A
     pass over every tenant inside a sweep leaves out the tenants in the
     asleep set; a pass with its own list drops them with ``awake_only`` and
-    takes an ASLEEP answer as a skip (``skipped_asleep``). Each sleep is counted
+    takes an ASLEEP answer as a skip (``skipped_tenant``). Each sleep is counted
     in the Valkey and on the platform; a wake on an older copy discards it.
     The asleep set is rebuilt from the Valkey seats' records. ``sleep_now``
     skips the sleep grace but keeps every other check, and leaves a Valkey
@@ -420,8 +420,8 @@ def test_a_pass_with_its_own_tenant_list_skips_the_sleeping_ones_and_never_fails
     monkeypatch.setenv("MOTET_TENANT_VALKEY_SLEEP", "0")
     sleep._ASLEEP["at"] = -1e9
     assert sleep.awake_only(["acme", "globex"]) == ["acme", "globex"]  # sleep off: nothing sleeps
-    assert sleep.skipped_asleep(Exception("ASLEEP tenant 'globex''s Valkey is going to sleep"), what="t", tenant_id="globex")
-    assert not sleep.skipped_asleep(Exception("NOPERM no rule"), what="t", tenant_id="globex")
+    assert sleep.skipped_tenant(Exception("ASLEEP tenant 'globex''s Valkey is going to sleep"), what="t", tenant_id="globex")
+    assert not sleep.skipped_tenant(Exception("NOPERM no rule"), what="t", tenant_id="globex")
 
 
 def test_a_pass_over_every_tenant_leaves_out_the_sleeping_ones_in_a_sweep(
@@ -472,13 +472,13 @@ def test_a_sweep_pipeline_passes_over_a_sleeping_tenant_and_raises_other_errors(
     with sleep.sweeping():
         acme, globex = plane_router.pipelined_by_valkey(store, ["acme:mem:m1", "globex:mem:m1"],
                                                        lambda pipe, key: pipe.get(key))
-        assert isinstance(acme, plane_router.TenantValkeyAsleepReply) and globex == "7"
+        assert isinstance(acme, plane_router.TenantNotRead) and globex == "7"
         seen = cache._revisions_on_valkey(store, ["acme:mem:m1", "globex:mem:m1"])
         assert seen["acme:mem:m1"] > 10**12 and seen["globex:mem:m1"] == 7  # never behind: no rebuild while asleep
     # Another tenant's work passes over it the same way; its own work reaches (and wakes) it.
     with sleep.waking("globex"):
         acme, = plane_router.pipelined_by_valkey(store, ["acme:mem:m1"], lambda pipe, key: pipe.get(key))
-        assert isinstance(acme, plane_router.TenantValkeyAsleepReply)
+        assert isinstance(acme, plane_router.TenantNotRead)
     with sleep.waking("acme"):
         assert plane_router.pipelined_by_valkey(store, ["acme:mem:m1"], lambda pipe, key: pipe.get(key)) == [None]
 
@@ -502,10 +502,10 @@ def test_every_start_passes_the_fence_and_a_copy_older_than_the_last_start_is_di
     tenant = MemoryRedis()
     tenant.close = lambda: None  # type: ignore[attr-defined]
     monkeypatch.setattr(tv, "_tenant_client", lambda tid: tenant)
-    starts: List[str] = []
+    starts: List[Any] = []
 
-    def _start(tid: str, password: str, size_class: str) -> "tv.TenantValkey":
-        starts.append(size_class)
+    def _start(tid: str, password: str, size_class: str, *, blank: bool = False) -> "tv.TenantValkey":
+        starts.append((size_class, blank))
         _map(tid)
         return tv.read_entry(tid)
 
@@ -531,7 +531,8 @@ def test_every_start_passes_the_fence_and_a_copy_older_than_the_last_start_is_di
     # The host was lost while it was awake: the start found the copy pushed before its last start.
     tenant.set(sleep.epoch_key("acme"), "1")
     tv.provision_tenant_valkey("acme", size_class="small")
-    assert discards == ["acme"] and starts == ["small", "small", "small"]
+    # The restart is on a blank volume: the bucket's copy is the one just refused.
+    assert discards == ["acme"] and starts == [("small", False), ("small", False), ("small", True)]
     # A start that found a stale copy and started again says so in its steps.
     [steps] = [fields["steps_ms"] for event, fields in said if event == "tenant_valkey_provisioned"]
     assert list(steps) == ["password", "start", "fence", "restart", "mark_awake", "catch_up"]
@@ -880,3 +881,10 @@ def test_the_strict_asleep_read_is_empty_with_sleep_off(platform: MemoryRedis, m
     monkeypatch.setenv("MOTET_TENANT_VALKEY_SLEEP", "0")
     platform.sadd(sleep.ASLEEP_KEY, "acme")
     assert sleep.asleep_strict() == frozenset()
+
+
+def test_a_start_whose_count_cannot_be_checked_fails(platform: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The copy it started on could be the older one: nobody would know."""
+    monkeypatch.setattr(tv, "_tenant_client", lambda tid: (_ for _ in ()).throw(ConnectionError("refused")))
+    with pytest.raises(RuntimeError):
+        tv.advance_fence("acme")

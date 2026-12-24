@@ -51,7 +51,6 @@ motet local doctor # Validate docker/compose/readiness
 ```bash
 motet workers readiness # Worker readiness summary
 motet workers health # Worker health status
-motet workers managers # Local-inference managers and their health
 motet workers skill-workspaces # Active skill workspace bindings
 ```
 
@@ -134,8 +133,9 @@ motet memories admin policy show [--agent-id core.default] # Stored and effectiv
 motet audit list --status failed --since 2026-10-18T00:00:00Z   # The command audit record, newest first; prints the next --cursor
 motet audit list --principal-id user-1 --command-type core.agent_turn --json
 motet audit principals ada                                       # People to filter by (name, email or id)
-motet grants disable user-1                                      # No new grants, no credential resolves for them
+motet grants disable user-1                                      # No new grants, no credential resolves, and the API refuses their tokens
 motet grants enable user-1
+motet grants sign-out user-1                                     # Signed out everywhere, still enabled
 motet grants disabled                                            # The tenant's disabled principals
 motet grants revoke <jti>                                        # One grant, by the jti the audit record shows
 ```
